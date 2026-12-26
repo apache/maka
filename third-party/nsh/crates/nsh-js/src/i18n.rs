@@ -563,7 +563,7 @@ mod tests {
         .unwrap();
 
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let rust_ops = ops
             .iter()
             .filter(|op| matches!(op, nsh_core::Op::Rust(_)))

@@ -134,7 +134,7 @@ test('a drag beside a text\'s lines and a triple click select as on a page', { s
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 // A list recycles its cells, so in the DOM they stay where they were made,
@@ -353,7 +353,7 @@ test('a list\'s recycled cells in a selectable view are selected and copied in t
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 // The cells are put in order by the press that may start a selection, or by
@@ -468,7 +468,7 @@ test('a press in a selectable view puts its lists\' cells in order, but for a se
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 // A field's selectionColor is its selection's background (#6037's rule,
@@ -511,5 +511,5 @@ test('an input\'s selectionColor is its selection\'s background', { skip: !chrom
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

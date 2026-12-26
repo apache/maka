@@ -81,13 +81,15 @@ impl Axis {
     }
 
     pub(crate) fn projected_content(&self, scroll: f64, projection: Anchor) -> f64 {
-        if scroll == projection.scroll {
-            projection
-                .content
-                .min((self.total - self.viewport).max(0.0))
-        } else {
-            self.content_offset(scroll)
+        // Resizing a scaled axis can keep the native bar in exactly the
+        // same place while changing which content point belongs there.
+        if scroll == projection.scroll && projection.content != 0.0 {
+            let current = self.project(projection.content);
+            if current.scroll == scroll {
+                return current.content;
+            }
         }
+        self.content_offset(scroll)
     }
 
     /// The content offset scroll offset `scroll` stands for, followed from
@@ -265,6 +267,21 @@ mod tests {
             assert_eq!(
                 axis.projected_content(anchor.scroll + 1.0, anchor),
                 axis.content_offset(anchor.scroll + 1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn resizing_a_scaled_axis_invalidates_an_old_projection() {
+        let old = Axis::new(3_500_000.0, 300.0);
+        let wide = Axis::new(4_000_000.0, 300.0);
+        let end = old.project(3_499_700.0);
+        assert!((wide.projected_content(end.scroll, end) - 3_999_700.0).abs() < 1e-6);
+        let middle = wide.project(1_000_000.0);
+        for resized in [old, Axis::new(wide.total, 600.0)] {
+            assert_eq!(
+                resized.projected_content(middle.scroll, middle),
+                resized.content_offset(middle.scroll)
             );
         }
     }

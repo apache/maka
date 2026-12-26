@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `f8a22fdf3201f2e95e7190604a991b509adf8dcb` (0.10.0).
+synchronized through revision `d5c9c3c45999f83fd8c6673f4c96cc2fc0f86d63` (0.11.0).
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -37,10 +37,18 @@ the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
 Original licenses, source, resources, tests and independent workspaces retain
 their attribution.
 
-Earlier backports (`#6306`, `#6358`, `#6812`) and the 31 upstreamed patches
-(`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`) are now part
-of the synced upstream baseline `f8a22fdf3`. Other modules remain at their
-individual recorded revisions.
+Earlier backports (`#6306`, `#6358`, `#6812`), the 31 upstreamed patches
+(`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`), and fixes
+superseded by upstream 0.11.0 (inline Markdown image clamping `#7214`,
+multi-digit ordered list indent `#7260`, cross-platform `blob:`/`data:` video
+playback `#7801`, iOS navigation `TopChange`, Windows WebView2 `plan_place`
+and AltGr dead-key `Translation`) are now part of the synced upstream baseline
+`d5c9c3c45`. `quickjs-jit` and `quickjs-jit-stdlib` remain temporarily pinned
+at `=0.15.1` (upstream 0.11.0 uses `=0.15.3`) to unify with `cua-driver-core`
+until CUA updates. Android local command opcodes sit at `77`–`79` after
+upstream `73`–`76`, and `EventKind` aligns upstream `TextInput = 111` ahead of
+local `Binary = 112`, `PointerLockChange = 113`, and `PointerDelta = 114`.
+Other modules remain at their individual recorded revisions.
 
 ## Upstream integration
 

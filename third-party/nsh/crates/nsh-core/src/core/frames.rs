@@ -7,7 +7,8 @@ impl<M: TextEngine> Core<M> {
     /// it at `origin`), as [`Core::emit_frames_in`] gives made views
     /// theirs and [`Core::cull_frames_in`] culled ones. With `mirror_rtl`,
     /// a child of a right-to-left horizontal scroll view is mirrored in its
-    /// content.
+    /// content, or in its viewport when the content is shorter and the view
+    /// cannot zoom: that starts at the right too.
     #[inline]
     pub(super) fn frame_geometry(
         &self,
@@ -43,19 +44,25 @@ impl<M: TextEngine> Core<M> {
             l.size.width,
             l.size.height,
         );
-        // Children of a right-to-left horizontal scroll view: mirrored in
-        // its content.
         if mirror_rtl
             && let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
             && parent.rtl
             && let Some(ScrollState {
                 horizontal: true,
                 content: Some(content),
+                behavior,
                 ..
             }) = parent.scroll.as_deref()
             && parent.kind == Kind::Scroll
         {
-            frame.origin.x = content.width - frame.origin.x - frame.size.width;
+            // Zoom scales the room beside short content too, which would push
+            // the content out of the view, and `centerContent` adds its own.
+            let width = if behavior.zooms() {
+                content.width
+            } else {
+                content.width.max(parent.frame.size.width)
+            };
+            frame.origin.x = width - frame.origin.x - frame.size.width;
         }
         FrameGeometry {
             escaping,
@@ -220,6 +227,15 @@ impl<M: TextEngine> Core<M> {
             }
             if node.events.contains(EventKind::ContentSizeChange) {
                 self.report_content_size(key, content.size.width.0);
+            }
+        }
+        if kind == Kind::Text {
+            // Its padding or border can change where its lines go in a frame
+            // that stays (a box of a fixed width), which `set_frame` leaves.
+            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
+                && cx.content_box != content_box(&l)
+            {
+                self.queue_text(key);
             }
         }
         if kind == Kind::Scroll {

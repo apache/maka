@@ -24,6 +24,7 @@ OTA（over-the-air，空中下发）更新把打包应用的 TSX 作为[签名�
 | 界面、逻辑、样式、导入的图片和字体（TSX） | 可以 | |
 | TSX 需要更新版本的 NSH | | 需要 |
 | 应用的 Rust 代码：其 crate 的组件、模块和原生视图 | | 需要 |
+| `nsh.json` [`assets`](./packaging.md#附带程序和其他文件) 列出的附带程序和文件 | | 需要 |
 | 平台从已安装应用读取的内容：名称、图标、URL scheme、`ios`、`android` 和 `macos` 键、权限 | | 需要 |
 | 超出已安装应用声明的[能力](./sandbox-and-capabilities.md) | | 需要：包最多获得已安装应用的能力 |
 | `nsh.json` 的 `"updater"`：清单来源、信任的根密钥 | | 需要 |
@@ -178,6 +179,18 @@ gh release create v1.2.1 dist/com.example.notes-13.nshpkg dist/latest.json dist/
 ```
 
 或放到自己服务器的同一目录：先传包，最后传清单和签名，这样应用不会找到一份包还没上传的清单。GitHub 上标记为 draft 或 prerelease 的版本不会被推送。
+
+### 更小的下载
+
+用 `--previous-package` 传入更早的包，`nsh update-manifest` 会在清单旁为每个旧包写出到新包的补丁（`<包>.from-<构建号>-<标识>.nshpatch`），并列在 `"package"` 的 `deltas` 中；和包一起上传即可。已装有其中某个包的应用会下载补丁，用已有的包还原出新包，按签名清单核对后，再像任何下载一样校验。补丁无法应用，或应用没有这些包（新安装、仍在运行构建时自带代码的应用）时，自动下载整个包。节省很少的补丁，以及大到设备不会打补丁的包之间的补丁，不会写出。
+
+```sh
+nsh update-manifest --package dist/com.example.notes-13.nshpkg \
+  --previous-package previous/com.example.notes-12.nshpkg --previous-package previous/com.example.notes-11.nshpkg \
+  --notes CHANGES.md --key keys/update.secret -o dist
+```
+
+旧版运行时的应用会忽略 `deltas`，照旧下载整个包。
 
 ### 从 GitHub Actions 发布
 

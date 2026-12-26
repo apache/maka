@@ -10,12 +10,31 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
+#[cfg(target_os = "android")]
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[cfg(windows)]
 use crate::shader_frame::SharedTexture;
 use crate::shader_frame::{Frame, PixelFormat};
+
+/// Starts tracking whether `device` was lost (destroyed, or its driver gone):
+/// the flag is set by wgpu's device-lost callback, from any thread.
+///
+/// wgpu hands a lost device's errors to that callback alone (error scopes and
+/// the uncaptured-error handler never see them), so whoever must not call into
+/// wgpu with a lost device, like a surface that cannot be told apart from an
+/// unconfigured one, reads this flag.
+pub(crate) fn track_device_loss(device: &wgpu::Device) -> Arc<AtomicBool> {
+    let lost = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&lost);
+    device.set_device_lost_callback(move |reason, msg| {
+        flag.store(true, Ordering::Release);
+        log::warn!("GPU device lost ({reason:?}): {msg}");
+    });
+    lost
+}
 
 /// Bytes to write into buffers just before a frame's commands run: a
 /// shader's built-ins and uniforms. They go with the frame, so they are
@@ -30,7 +49,7 @@ pub(crate) struct Writes {
 }
 
 /// Writes `writes` into their buffers.
-fn write(queue: &wgpu::Queue, writes: Writes) {
+pub(crate) fn write(queue: &wgpu::Queue, writes: &Writes) {
     if let Some((buffer, bytes)) = &writes.builtins {
         queue.write_buffer(buffer, 0, bytes);
     }
@@ -66,7 +85,7 @@ impl Submission {
 
     /// Writes its bytes, finishes and submits its commands.
     pub(crate) fn run(self, queue: &wgpu::Queue) {
-        write(queue, self.writes);
+        write(queue, &self.writes);
         queue.submit([self.encoder.finish()]);
         match self.completion {
             #[cfg(any(target_vendor = "apple", windows))]
@@ -185,7 +204,13 @@ pub(crate) enum Destination {
 /// HWUI composes the newest one under the view's children.
 #[cfg(target_os = "android")]
 struct Window {
-    surface: wgpu::Surface<'static>,
+    /// The surface on it, shared with the frame another thread presents;
+    /// `None` once the window goes.
+    surface: Arc<Mutex<Option<wgpu::Surface<'static>>>>,
+    /// How far the frame another thread presents is.
+    turn: Arc<AtomicU8>,
+    /// The device that renders to it was lost ([`track_device_loss`]).
+    lost: Arc<AtomicBool>,
     /// Its configuration, once made for the current size (`None`: to make,
     /// or none could be: [`FrameTarget::configure_window`]).
     config: Option<wgpu::SurfaceConfiguration>,
@@ -193,6 +218,87 @@ struct Window {
     current: Option<(wgpu::SurfaceTexture, wgpu::TextureView)>,
     /// A frame was presented since the last [`FrameTarget::collect`].
     presented: bool,
+}
+
+/// Where the frame a thread presents to a window is ([`WindowFrame`]).
+#[cfg(target_os = "android")]
+mod turn {
+    /// None is on its way.
+    pub(super) const IDLE: u8 = 0;
+    /// The thread has it: the window's next frame waits for a later tick.
+    pub(super) const BUSY: u8 = 1;
+    /// It was presented, which [`super::FrameTarget::collect`] has not said
+    /// yet.
+    pub(super) const PRESENTED: u8 = 2;
+    /// The window had no texture free: to render again.
+    pub(super) const MISSED: u8 = 3;
+    /// The window must be configured again, then rendered.
+    pub(super) const OUTDATED: u8 = 4;
+}
+
+/// Android: a frame for a window, to present on a thread of its own. While it
+/// is on its way its view has no other ([`FrameTarget::window_frame`]), and
+/// dropping the window waits for it.
+#[cfg(target_os = "android")]
+pub(crate) struct WindowFrame {
+    surface: Arc<Mutex<Option<wgpu::Surface<'static>>>>,
+    turn: Arc<AtomicU8>,
+    lost: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "android")]
+impl WindowFrame {
+    /// The window's next texture, `None` when it has none. The window stays
+    /// while the texture does.
+    pub(crate) fn acquire(&self) -> Option<AcquiredFrame<'_>> {
+        let surface = self.surface.lock().unwrap_or_else(PoisonError::into_inner);
+        // A surface whose device is lost must not be asked for a texture
+        // ([`FrameTarget::acquire`]).
+        let (texture, turn) = match surface.as_ref() {
+            Some(s) if !self.lost.load(Ordering::Acquire) => match s.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => (Some(t), turn::BUSY),
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    (None, turn::MISSED)
+                }
+                _ => (None, turn::OUTDATED),
+            },
+            _ => (None, turn::OUTDATED),
+        };
+        self.turn.store(turn, Ordering::Release);
+        Some(AcquiredFrame {
+            texture: texture?,
+            turn: &self.turn,
+            _surface: surface,
+        })
+    }
+}
+
+/// A window's texture, to render and [`Self::present`].
+#[cfg(target_os = "android")]
+pub(crate) struct AcquiredFrame<'a> {
+    pub(crate) texture: wgpu::SurfaceTexture,
+    turn: &'a AtomicU8,
+    _surface: MutexGuard<'a, Option<wgpu::Surface<'static>>>,
+}
+
+#[cfg(target_os = "android")]
+impl AcquiredFrame<'_> {
+    /// Presents it, its commands submitted.
+    pub(crate) fn present(self, queue: &wgpu::Queue) {
+        queue.present(self.texture);
+        self.turn.store(turn::PRESENTED, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for Window {
+    /// The `ANativeWindow` may go once this returns: a frame on its way is
+    /// presented first, the next finds none.
+    fn drop(&mut self) {
+        self.current = None;
+        *self.surface.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 /// The configuration of a window of `width` × `height` pixels from what its
@@ -277,6 +383,7 @@ impl FrameTarget {
     pub(crate) unsafe fn show_on_window(
         &mut self,
         instance: &wgpu::Instance,
+        lost: Arc<AtomicBool>,
         window: std::ptr::NonNull<std::ffi::c_void>,
     ) -> bool {
         use wgpu::rwh::{
@@ -291,7 +398,9 @@ impl FrameTarget {
         match unsafe { instance.create_surface_unsafe(target) } {
             Ok(surface) => {
                 self.window = Some(Window {
-                    surface,
+                    surface: Arc::new(Mutex::new(Some(surface))),
+                    turn: Arc::default(),
+                    lost,
                     config: None,
                     current: None,
                     presented: false,
@@ -331,6 +440,15 @@ impl FrameTarget {
         let Some(window) = &mut self.window else {
             return;
         };
+        if window.lost.load(Ordering::Acquire) {
+            log::debug!("shaders: the device was lost; reading frames back");
+            self.window = None;
+            return;
+        }
+        if window.turn.load(Ordering::Acquire) == turn::BUSY {
+            // The thread has its texture: configured once that is presented.
+            return;
+        }
         if window
             .config
             .as_ref()
@@ -339,9 +457,13 @@ impl FrameTarget {
             return;
         }
         window.current = None;
-        let caps = window.surface.get_capabilities(adapter);
+        let shared = Arc::clone(&window.surface);
+        let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let surface = guard.as_ref().expect("the window's surface");
+        let caps = surface.get_capabilities(adapter);
         let Some(config) = window_config(&caps, width, height) else {
             log::debug!("shaders: the view's window offers no format; reading frames back");
+            drop(guard);
             self.window = None;
             return;
         };
@@ -355,14 +477,17 @@ impl FrameTarget {
         // the frames were on their way) refuses its configuration. That is
         // no app error, and a surface that was never configured must not be
         // asked for a texture (wgpu panics then): the window goes, and frames
-        // wait for the next one.
+        // wait for the next one. A lost device refuses it too, but wgpu
+        // reports that to the device-lost callback only, so no scope sees it
+        // (and the surface stays unconfigured): the flag is read as well.
         let scopes = [
             wgpu::ErrorFilter::OutOfMemory,
             wgpu::ErrorFilter::Internal,
             wgpu::ErrorFilter::Validation,
         ]
         .map(|filter| device.push_error_scope(filter));
-        window.surface.configure(device, &config);
+        surface.configure(device, &config);
+        drop(guard);
         let mut refused = None;
         for scope in scopes.into_iter().rev() {
             refused = refused.or(pollster::block_on(scope.pop()));
@@ -372,15 +497,73 @@ impl FrameTarget {
             self.window = None;
             return;
         }
+        if window.lost.load(Ordering::Acquire) {
+            log::debug!("shaders: the device was lost configuring the view's window");
+            self.window = None;
+            return;
+        }
         window.config = Some(config);
     }
 
+    /// Its window's next frame, `width` × `height` pixels, for another thread
+    /// to present; `None` while one is on its way or the window is not
+    /// configured for it (skipped).
+    pub(crate) fn window_frame(&mut self, width: u32, height: u32) -> Option<WindowFrame> {
+        let window = self.window.as_mut()?;
+        let config = window.config.as_ref()?;
+        if (config.width, config.height) != (width, height)
+            || window.turn.load(Ordering::Acquire) == turn::BUSY
+        {
+            return None;
+        }
+        window.turn.store(turn::BUSY, Ordering::Release);
+        self.serial += 1;
+        self.frame.serial = self.serial;
+        Some(WindowFrame {
+            surface: Arc::clone(&window.surface),
+            turn: Arc::clone(&window.turn),
+            lost: Arc::clone(&window.lost),
+        })
+    }
+
+    /// Whether the last frame another thread was to present found no texture,
+    /// or an outdated window: it is to render again. Said once.
+    pub(crate) fn take_missed(&mut self) -> bool {
+        let Some(window) = &mut self.window else {
+            return false;
+        };
+        match window.turn.load(Ordering::Acquire) {
+            turn::MISSED => {}
+            turn::OUTDATED => window.config = None,
+            _ => return false,
+        }
+        window.turn.store(turn::IDLE, Ordering::Release);
+        true
+    }
+
     /// The texture of its window's next frame; `None` when none is free
-    /// (skipped) or the window must be configured again.
+    /// (skipped) or the window must be configured again. A device lost since
+    /// the window was configured drops it: wgpu panics, instead of returning
+    /// an error, when a texture is asked of a surface its lost device left
+    /// unconfigured.
+    ///
+    /// Only GPU views come here, on their own render thread: a shader's
+    /// frame goes to its window as a [`WindowFrame`].
     fn acquire(&mut self) -> Option<Destination> {
         let window = self.window.as_mut()?;
+        if window.lost.load(Ordering::Acquire) {
+            log::debug!("shaders: the device was lost; reading frames back");
+            self.window = None;
+            return None;
+        }
         window.config.as_ref()?;
-        let texture = match window.surface.get_current_texture() {
+        let texture = window
+            .surface
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()?
+            .get_current_texture();
+        let texture = match texture {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -549,7 +732,7 @@ impl FrameTarget {
             ),
             #[cfg(windows)]
             Destination::Surface(i) => {
-                write(queue, writes);
+                write(queue, &writes);
                 queue.submit([encoder.finish()]);
                 self.surfaces
                     .as_mut()
@@ -557,15 +740,16 @@ impl FrameTarget {
                     .submitted(i, self.serial, queue);
                 return;
             }
-            // Presented once submitted, on this thread: the next frame's
-            // texture is acquired only after.
+            // A GPU view's frame (see [`Self::acquire`]), presented once
+            // submitted, on this thread: the next frame's texture is
+            // acquired only after.
             #[cfg(target_os = "android")]
             Destination::Window => {
                 let _ = send;
                 let window = self.window.as_mut().expect("window");
                 let (texture, view) = window.current.take().expect("an acquired texture");
                 drop(view);
-                write(queue, writes);
+                write(queue, &writes);
                 queue.submit([encoder.finish()]);
                 queue.present(texture);
                 window.presented = true;
@@ -613,11 +797,29 @@ impl FrameTarget {
         }
     }
 
+    /// The frame for the last [`Self::destination`] is not coming. Android's
+    /// window is configured again before its next one: dropping the texture
+    /// acquired from it does not give it back on Vulkan, only a new swapchain
+    /// does. The other destinations are free until submitted to.
+    pub(crate) fn abandon(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(window) = &mut self.window {
+            window.current = None;
+            window.config = None;
+        }
+    }
+
     /// Whether a frame is on its way back from the GPU.
     pub(crate) fn pending(&self) -> bool {
         #[cfg(any(target_vendor = "apple", windows))]
         if self.surfaces.as_ref().is_some_and(|s| s.pending()) {
             return true;
+        }
+        // Readbacks from before the view had a window do not count: `collect`
+        // no longer takes them.
+        #[cfg(target_os = "android")]
+        if let Some(window) = &self.window {
+            return window.turn.load(Ordering::Acquire) != turn::IDLE;
         }
         self.target.as_ref().is_some_and(|t| {
             t.readbacks
@@ -722,7 +924,16 @@ impl FrameTarget {
         }
         #[cfg(target_os = "android")]
         if let Some(window) = &mut self.window {
-            return std::mem::take(&mut window.presented);
+            let presented = window
+                .turn
+                .compare_exchange(
+                    turn::PRESENTED,
+                    turn::IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok();
+            return std::mem::take(&mut window.presented) || presented;
         }
         self.target.as_ref().is_some_and(|target| {
             target
@@ -834,6 +1045,26 @@ pub(crate) mod tests {
             ..Default::default()
         });
         encoder
+    }
+
+    #[test]
+    fn a_destroyed_device_is_tracked_as_lost() {
+        let Some((device, _queue)) = Renderer::metal_device_for_test() else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let lost = track_device_loss(&device);
+        assert!(!lost.load(Ordering::Acquire));
+        device.destroy();
+        let start = std::time::Instant::now();
+        while !lost.load(Ordering::Acquire) {
+            let _ = device.poll(wgpu::PollType::Poll);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the device-lost callback never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

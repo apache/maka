@@ -2,7 +2,7 @@ import { Canvas, cleanup, computed, effect, Scroll, signal, Text, untracked, Vie
 import { createAnimatedValue, Easing, LayoutAnimation } from "nsh";
 import { Icon } from "../icons";
 import { nav } from "../nav";
-import { Button, colors, desktop, finish, motion, paneWidth, Press, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../ui";
+import { colors, desktop, motion, paneWidth, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../ui";
 import { Detail, StockView } from "./stocks/Detail";
 import { createMarket, grouped, INDEX_BASE, ISSUES, type Market, percent, price, type Stock, sectors, signed, time, toneOf } from "./stocks/market";
 import { alpha, calm, SpringBar } from "./stocks/parts";
@@ -85,23 +85,20 @@ function Breadth(props: { market: Market }) {
 
 /**
  * The market in one line, on the 16 pt gutters: the composite and its
- * change, the clock, pause. A tap opens breadth and sectors (a layout
- * animation; the chevron turns natively). One row in the terminal, pause
- * a text button.
+ * change, the clock. A tap opens breadth and sectors (a layout animation;
+ * the chevron turns natively). One row in the terminal.
  */
-function MarketStrip(props: { market: Market }) {
+function MarketStrip(props: { market: Market; clock: boolean }) {
   const opened = signal(false);
   const turn = createAnimatedValue(0);
   const level = () => props.market.composite();
   const change = () => ((level() - INDEX_BASE) / INDEX_BASE) * 100;
-  const running = () => props.market.running();
   const toggle = () => {
     LayoutAnimation.configureNext(relayout);
     opened.set(!opened());
     turn.spring(opened() ? 1 : 0, motion.settle);
   };
   const height = terminal ? TERMINAL_ROW : 56;
-  const pause = () => (running() ? props.market.stop() : props.market.start());
   return (
     <View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: terminal ? TERMINAL_GAP : 12, paddingHorizontal: terminal ? TERMINAL_COLUMN : 16, height }}>
@@ -120,25 +117,13 @@ function MarketStrip(props: { market: Market }) {
           </Text>
           <Text style={{ fontSize: 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>{signed(change())}%</Text>
           <If when={!terminal}>
-            <View style={{ rotate: turn.interpolate({ inputRange: [0, 1], outputRange: ["90deg", "-90deg"] }) }}>
-              <Icon name="chevron" size={12} tint={colors.faint} />
+            <View style={{ rotate: turn.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] }) }}>
+              <Icon name="chevron-down" size={12} tint={colors.faint} />
             </View>
           </If>
         </View>
-        <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{time(props.market.clock())}</Text>
-        <If
-          when={!terminal}
-          else={<Button label={running() ? "Pause" : "Resume"} accessibilityLabel={running() ? "Pause the market" : "Resume the market"} variant="secondary" onPress={pause} />}
-        >
-          <Press
-            onPress={pause}
-            hitSlop={6}
-            accessibilityLabel={running() ? "Pause the market" : "Resume the market"}
-            hoverStyle={running() ? finish.hover : { opacity: 0.94 }}
-            style={{ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", borderWidth: 1, ...(running() ? finish.pill : finish.accent) }}
-          >
-            <Icon name={running() ? "pause" : "play"} size={13} tint={running() ? colors.muted : colors.onAccent} />
-          </Press>
+        <If when={props.clock}>
+          <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{time(props.market.clock())}</Text>
         </If>
       </View>
       <If when={opened()}>
@@ -154,7 +139,9 @@ const SPARK_POINTS = 24;
 const SPARK_SMOOTH = 4;
 /** The newest point's ring at its widest: the canvas reaches this far past
  * the plot on every side, so the ring is never clipped. */
-const RING = 8;
+const RING = 6;
+/** The newest point's radius. */
+const DOT = 2.25;
 /** The plot's size. */
 const SPARK_W = 84;
 const SPARK_H = 22;
@@ -171,7 +158,7 @@ const PULSE_GAP = 600;
 function Sparkline(props: { stock: Stock }) {
   const scale = calm(0.1);
   const ring = createAnimatedValue(1);
-  const ringRadius = ring.interpolate({ inputRange: [0, 1], outputRange: [3, RING] });
+  const ringRadius = ring.interpolate({ inputRange: [0, 1], outputRange: [DOT, RING] });
   const haloAlpha = ring.interpolate({ inputRange: [0, 1], outputRange: [0.35, 0] });
   const strokeAlpha = ring.interpolate({ inputRange: [0, 1], outputRange: [0.9, 0] });
   let seen = untracked(() => props.stock.quote().changedAt);
@@ -261,7 +248,7 @@ function Sparkline(props: { stock: Stock }) {
         cx.beginPath();
         curve();
         cx.strokeStyle = tone;
-        cx.lineWidth = 1.75;
+        cx.lineWidth = 1.25;
         cx.lineJoin = "round";
         cx.lineCap = "round";
         cx.stroke();
@@ -276,13 +263,13 @@ function Sparkline(props: { stock: Stock }) {
         cx.arc(x, y, ringRadius, 0, Math.PI * 2);
         cx.fill();
         cx.globalAlpha = strokeAlpha;
-        cx.lineWidth = 1.5;
+        cx.lineWidth = 1;
         cx.beginPath();
         cx.arc(x, y, ringRadius, 0, Math.PI * 2);
         cx.stroke();
         cx.globalAlpha = 1;
         cx.beginPath();
-        cx.arc(x, y, 3, 0, Math.PI * 2);
+        cx.arc(x, y, DOT, 0, Math.PI * 2);
         cx.fill();
       }}
     />
@@ -298,30 +285,31 @@ function StockRow(props: { market: Market; stock: Stock; first: boolean; onPress
   return (
     <View
       onPress={props.onPress}
-      activeStyle={{ backgroundColor: colors.surface }}
+      activeStyle={{ backgroundColor: alpha(colors.text, 0.07) }}
       role="button"
       accessibilityLabel={props.stock.name}
       accessibilityState={props.wide ? { selected: !!props.active } : undefined}
-      class={props.wide ? (props.active ? "bg-accent" : "hover:bg-card") : undefined}
-      style={{ height: 64, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, cursor: props.wide ? "pointer" : undefined }}
+      class={props.wide ? (props.active ? "bg-accent" : "hover:bg-hover") : undefined}
+      // Beside the stock, a row is a rounded fill set in from the pane's edges, its text on the 16 pt gutter, a gap keeping it off the next row's.
+      style={{ height: props.wide ? 54 : 64, marginVertical: props.wide ? 1 : 0, marginHorizontal: props.wide ? 8 : 0, borderRadius: props.wide ? radius.inset : 0, borderCurve: "continuous", flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: props.wide ? 8 : 16, cursor: props.wide ? "pointer" : undefined }}
     >
-      <If when={!props.first}>
+      <If when={!props.first && !props.wide}>
         <View style={{ position: "absolute", top: 0, left: 16, right: 0, height: 1, backgroundColor: colors.line }} />
       </If>
-      <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ numberOfLines: 1, fontSize: 16, fontWeight: "600", color: colors.text }}>
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 14 : 16, fontWeight: "600", color: colors.text }}>
           {props.stock.code}
         </Text>
-        <Text style={{ numberOfLines: 1, fontSize: 13, color: colors.muted }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 12 : 13, color: colors.muted }}>
           {props.stock.name}
         </Text>
       </View>
       <Sparkline stock={props.stock} />
-      <View style={{ width: 84, alignItems: "flex-end", gap: 3 }}>
-        <Text style={{ numberOfLines: 1, fontSize: 16, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
+      <View style={{ width: 84, alignItems: "flex-end", gap: 2 }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 14 : 16, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
           {price(q().last, props.stock)}
         </Text>
-        <Text style={{ numberOfLines: 1, fontSize: 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 12 : 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>
           {signed(change())}%
         </Text>
       </View>
@@ -370,6 +358,8 @@ const TERMINAL_DETAIL = 48 * TERMINAL_COLUMN;
  * the list on desktops; leaving the demo stops the market. */
 export function Stocks() {
   const wide = computed(() => desktop() && !(terminal && paneWidth() < WATCHLIST + TERMINAL_DETAIL));
+  // A small window's list gives width to the stock beside it, whose header has the clock too.
+  const slim = computed(() => wide() && !terminal && paneWidth() < 860);
   const market = createMarket();
   market.start();
   cleanup(() => market.stop());
@@ -428,9 +418,10 @@ export function Stocks() {
   const shown = signal<Stock>(stocks[0]);
   const watchlist = () => (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
-      <MarketStrip market={market} />
-      <View style={terminal ? { paddingHorizontal: TERMINAL_COLUMN, paddingBottom: TERMINAL_ROW } : { paddingHorizontal: 16, paddingBottom: 6 }}>
-        <Segmented options={options} value={filter()} onChange={(f) => filter.set(f)} size="small" />
+      <MarketStrip market={market} clock={!slim()} />
+      <View style={terminal ? { paddingHorizontal: TERMINAL_COLUMN, paddingBottom: TERMINAL_ROW } : { paddingHorizontal: wide() ? 8 : 16, paddingBottom: 6 }}>
+        {/* As wide as the rows' fills under it, so the track and the fills share their edges. */}
+        <Segmented options={options} value={filter()} onChange={(f) => filter.set(f)} size="small" fill />
       </View>
       <Scroll style={{ flex: 1 }}>
         <View>
@@ -468,16 +459,18 @@ export function Stocks() {
   if (!desktop()) return watchlist();
   // The book and the tape go beside the chart when the stock has the room.
   const split = computed(() => paneWidth() - WATCHLIST >= 860);
+  // Narrower than that, the ranges and the book still sit side by side.
+  const pair = computed(() => !terminal && !split() && paneWidth() - WATCHLIST >= 560);
   // A terminal that narrows past the room for both keeps the list alone.
   return (
     <View style={{ flex: 1 }}>
       {wide() ? (
         <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.background }}>
-          <View style={{ width: WATCHLIST, borderRightWidth: 1, borderRightColor: colors.line }}>{watchlist()}</View>
+          <View style={{ width: slim() ? 320 : WATCHLIST, borderRightWidth: 1, borderRightColor: colors.line }}>{watchlist()}</View>
           <View style={{ flex: 1 }}>
             {(() => {
               const stock = shown();
-              return <StockView market={market} stock={stock} wide split={split} />;
+              return <StockView market={market} stock={stock} wide split={split} pair={pair} />;
             })()}
           </View>
         </View>

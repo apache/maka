@@ -4,9 +4,10 @@
 //! one below it while a transition runs): the others are hidden
 //! (`NSView.hidden`), so they are neither drawn nor picked. Changes of the
 //! app's screens are reconciled at the end of each batch, once every item
-//! is applied: a new top screen slides in from the right over the previous
-//! one (which moves left a bit); a top screen the app removes slides out as
-//! the image it last showed (rendered from its layers when it is detached,
+//! is applied: a new top screen shows at once, or with its `animation`: a
+//! `"slide"` comes in from the right over the previous one (which moves
+//! left a bit), and a top screen the app removes slides out as the image it
+//! last showed (rendered from its layers when it is detached,
 //! before the same batch tears its content down). The rendering leaves
 //! out what other processes draw, web pages and videos: their live views
 //! go with the image ([`crate::native::lend`]), so they do not go blank
@@ -654,7 +655,7 @@ fn image_of(surface: &Surface, view: &NshView) -> Option<CFRetained<CGImage>> {
         if detached {
             layer.setGeometryFlipped(true);
         }
-        layer.renderInContext(&context);
+        nsh_platform_apple::layer_picture::render(&layer, &context);
         if detached {
             layer.setGeometryFlipped(false);
         }
@@ -1068,6 +1069,14 @@ impl Nav {
             .get(&id)
             .filter(|_| !reduce && surface.shaders.renderer().is_some())
             .cloned()
+    }
+
+    /// Whether page `id` comes and goes with a motion, its own or its
+    /// shader's, rather than at once.
+    fn screen_moves(&self, surface: &Surface, id: NodeId) -> bool {
+        let animation = self.screens.get(&id).map(|s| s.config.animation);
+        Self::screen_motion(surface, animation.unwrap_or_default()).is_some()
+            || self.shader(surface, id).is_some()
     }
 
     /// Forgets stack `id`, deleted (its screens with it): it is reconciled
@@ -1739,13 +1748,18 @@ pub(crate) fn stack_changed(surface: &Rc<Surface>, stack: &NshView, added: Optio
         image: None,
     });
     // The top screen just left: keep what it shows before the rest of the
-    // batch takes its content apart.
-    if added.is_none()
-        && st.image.is_none()
-        && let Some(top) = st.top.clone()
-        && !top.has_parent()
+    // batch takes its content apart, unless it goes at once.
+    let left = st
+        .top
+        .clone()
+        .filter(|top| added.is_none() && st.image.is_none() && !top.has_parent());
+    if let Some(top) = left
+        && nav.screen_moves(surface, top.id())
     {
-        st.image = shot(surface, &top).map(|image| (top.id(), image));
+        let image = shot(surface, &top).map(|image| (top.id(), image));
+        if let Some(st) = nav.stacks.get_mut(&id) {
+            st.image = image;
+        }
     }
     if let Some(screen) = added.filter(|v| v.kind() == ViewKind::Screen) {
         nav.screen(surface, screen);

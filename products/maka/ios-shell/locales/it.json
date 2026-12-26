@@ -1077,5 +1077,6 @@
   "Running {detail}": "Esecuzione di {detail}",
   "Editing {detail}": "Modifica di {detail}",
   "Reading {detail}": "Lettura di {detail}",
-  "Worker running": "In corso"
+  "Worker running": "In corso",
+  "Expired": "Scaduto"
 }

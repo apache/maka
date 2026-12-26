@@ -420,10 +420,18 @@ export function executor(
         ...globSync(['scripts/ci/*.test.mjs'], { cwd: root }).sort(),
       ]);
     } else if (id === 'tooling-tests') {
+      // tools/harness-bench/bench.test.mjs requires a built maka-mock-ai binary and runs
+      // in the harness-bench suite on linux-checks (the tooling job runs with compile: false).
       await node([
         '--test',
         ...globSync(
-          ['scripts/**/*.test.mjs', 'packages/cli/tests/*.test.mjs', iosValidation.appTests],
+          [
+            'scripts/**/*.test.mjs',
+            'packages/cli/tests/*.test.mjs',
+            'tools/harness-bench/maka-ipc.test.mjs',
+            'tools/harness-bench/shared-servers.test.mjs',
+            iosValidation.appTests,
+          ],
           {
             cwd: root,
           },
@@ -543,6 +551,8 @@ export function executor(
       await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
       await run('rustup', ['component', 'add', 'llvm-tools']);
       await cargo(['build', '--locked', '-p', 'maka-ui-build', '--bin', 'maka-ui-build']);
+    } else if (id === 'harness-bench') {
+      await cargo(['build', '--locked', '-p', 'maka-mock-ai', '--bin', 'maka-mock-ai']);
     } else if (id === 'termina') {
       await run('rustup', ['target', 'add', 'x86_64-pc-windows-msvc']);
       const args = [
@@ -813,6 +823,8 @@ export function executor(
     } else if (id === 'product') {
       await node(['scripts/rust/product.mjs', 'test']);
       await check('notices');
+    } else if (id === 'harness-bench') {
+      await node(['--test', ...globSync('tools/harness-bench/*.test.mjs', { cwd: root }).sort()]);
     } else if (id === 'nsh') {
       const stages = ['native', 'docs', 'web-text', 'bootstrap', 'browser', 'mouse-browser'];
       await runSuites(stages, async (stage) => {

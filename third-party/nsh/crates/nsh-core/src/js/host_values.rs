@@ -844,21 +844,23 @@ fn menu_role(name: &str) -> Option<crate::desktop::MenuRole> {
 
 // --- Whole variants ---------------------------------------------------------
 
-/// `selectionMenu`: `nsh/desktop`'s `MenuItem` items. Handlers (`onSelect`)
-/// are taken by the JS runtime when it sets the prop; this decode leaves
-/// their ids at 0.
-pub(crate) fn selection_menu<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+/// `contextMenu`: `nsh/desktop`'s `MenuItem` items that replace the
+/// selection menu of a selectable view. Handlers (`onSelect`) are taken by
+/// the JS runtime when it sets the prop; this decode leaves their ids at 0.
+/// Nullish is unset: the platform's own menu. An array, even empty, replaces
+/// it.
+pub(crate) fn context_menu<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
     if input.is_nullish() {
-        return Some(Prop::SelectionMenu(Vec::new()));
+        return Some(Prop::ContextMenu(None));
     }
     input.as_list()?;
-    Some(Prop::SelectionMenu(
+    Some(Prop::ContextMenu(Some(
         input
             .items()
             .iter()
             .filter_map(|item| decode_menu_item(item, cx))
             .collect(),
-    ))
+    )))
 }
 
 /// `slot`: a recycling slot (a number) or a role.

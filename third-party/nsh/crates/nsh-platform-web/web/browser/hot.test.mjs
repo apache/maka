@@ -229,3 +229,92 @@ test("apply reports an update that throws, and reports whether update applied", 
   // Nothing calls update (the dev server's "nothing changed"): applied.
   assert.equal(await runtime.apply(async () => {}), true);
 });
+
+test("the core hears of the bundle before its first module, and of an update before the modules it runs", () => {
+  const log = [];
+  const { hot } = createHot(fakeReactive(), assert.fail, {
+    takeHotUpdates: () => log.push("takes"),
+    hotUpdate: () => log.push("update"),
+  });
+  hot.define("main", () => log.push("main 1"), false);
+  hot.start("main", {});
+  assert.equal(hot.update({ main: () => log.push("main 2") }), true);
+  assert.deepEqual(log, ["takes", "main 1", "update", "main 2"]);
+});
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+test("a module that awaits at its top level runs to its end before what imports it", async () => {
+  const { hot, runtime, errors } = setup();
+  const { mount, mounted } = fakeMount(runtime);
+  const store = word => async (module, exports) => { exports.word = await tick().then(() => word); };
+  const app = (module, exports, require) => {
+    const { word } = require("./store.js");
+    mount(hot.component("App.js", "App", () => word, "sig"));
+  };
+  hot.define("store.js", store("late"), false, []);
+  hot.define("App.js", app, false, ["store.js"]);
+  const started = hot.start("App.js", {});
+  assert.deepEqual(mounted, []);
+  await started;
+  assert.deepEqual(mounted.map(m => m.out()), ["late"]);
+
+  // An edit of the store runs it again, then the entry, which keeps its mount.
+  assert.equal(await runtime.apply(() => hot.update({ "store.js": store("second") })), true);
+  assert.deepEqual(mounted.map(m => m.out()), ["late"]);
+  await tick(); await tick();
+  assert.deepEqual(mounted.map(m => m.out()), ["second"]);
+
+  // One that fails after its `await` is reported; the next edit applies.
+  const broken = new Error("store failed");
+  hot.update({ "store.js": async () => { await tick(); throw broken; } });
+  await tick(); await tick();
+  assert.deepEqual(errors, [broken]);
+  hot.update({ "store.js": store("third") });
+  await tick(); await tick();
+  assert.deepEqual(mounted.map(m => m.out()), ["third"]);
+  assert.deepEqual(errors, [broken]);
+});
+
+test("a start without a top-level await stays synchronous", () => {
+  const { hot } = setup();
+  let ran = false;
+  hot.define("App.js", () => { ran = true; });
+  assert.equal(hot.start("App.js", {}), undefined);
+  assert.equal(ran, true);
+});
+
+test("an import cycle through a module that awaits starts, and a failure in it is reported", async () => {
+  const start = store => {
+    const { hot } = setup();
+    let seen = null;
+    hot.define("store.js", store, false, []);
+    hot.define("a.js", (module, exports, require) => {
+      const { value } = require("./store.js"), b = require("./b.js");
+      exports.label = "A";
+      exports.show = () => `A ${value} ${b.show()}`;
+    }, false, ["store.js", "b.js"]);
+    hot.define("b.js", (module, exports, require) => {
+      const a = require("./a.js");
+      exports.show = () => `B after ${a.label}`;
+    }, false, ["a.js"]);
+    hot.define("App.js", (module, exports, require) => { seen = require("./a.js").show(); }, false, ["a.js"]);
+    return hot.start("App.js", {}).then(() => seen);
+  };
+  assert.equal(await start(async (module, exports) => { exports.value = await "ready"; }), "A ready B after A");
+  await assert.rejects(start(async () => { await tick(); throw new Error("store failed"); }), /store failed/);
+});
+
+test("updates of a module that still awaits leave no module running once they end", async () => {
+  const { hot, runtime } = setup();
+  const store = () => tick().then(tick);
+  hot.define("store.js", store, false, []);
+  hot.define("App.js", (module, exports, require) => { require("./store.js"); }, false, ["store.js"]);
+  await hot.start("App.js", {});
+  hot.update({ "store.js": () => store() });
+  await tick();
+  hot.update({ "store.js": () => store() });
+  assert.equal(runtime.undoOnRerun(() => {}), true);
+  for (let i = 0; i < 6; i++) await tick();
+  assert.equal(runtime.undoOnRerun(() => {}), false);
+});

@@ -400,6 +400,14 @@ struct Lift {
     alpha: f32,
 }
 
+/// AppKit can reveal the next line before the input has its new height.
+#[derive(Clone, Copy)]
+enum InsertionScroll {
+    Native,
+    Fitting(CGFloat),
+    Deferred,
+}
+
 /// The native side of an input view ([`crate::view::ViewState::input`]).
 pub(crate) struct InputState {
     editor: RefCell<Editor>,
@@ -447,6 +455,9 @@ pub(crate) struct InputState {
     caret_queued: Cell<bool>,
     /// A selection set while the field was not edited, applied when it is.
     pending_selection: Cell<Option<(u32, u32)>>,
+    /// A field's selection when its editing last ended: its editor, which
+    /// held it, is gone while it is not edited ([`insert_text`]).
+    left_selection: Cell<Option<(u32, u32)>>,
     /// A pointer press (`mouseDown:`) is tracking on this input.
     pressing: Cell<bool>,
     /// A left mouse down gave this input the focus, and its `mouseDown:`
@@ -475,6 +486,7 @@ pub(crate) struct InputState {
     pending_placeholder: Cell<bool>,
     /// A user edit was allowed and is not reported yet.
     editing: Cell<bool>,
+    insertion_scroll: Cell<InsertionScroll>,
     /// A field is taking the focus.
     focusing: Cell<bool>,
     /// `config` is restyling a field. A new placeholder makes AppKit end
@@ -877,6 +889,21 @@ impl Ctx {
         let mut pending = None;
         if focused {
             let editor = input.style_editor();
+            let secure = matches!(&*input.editor.borrow(), Editor::Line { secure: true, .. });
+            if secure
+                && crate::view::left_pressing(view.ns().mtm())
+                && let Some(editor) = &editor
+                && editor.string().length() > 0
+                && editor.window().is_some_and(|w| w.isVisible())
+            {
+                // `NSSecureTextView` keeps plaintext glyphs until `drawRect:`
+                // enables bullet substitution and invalidates glyphs. Running
+                // that draw before `mouseDown:` aligns the click's down and up
+                // hit-tests on bullets; `setWantsLayer(true)` ensures the
+                // window's initial secure focus enters `drawRect:`.
+                editor.setWantsLayer(true);
+                editor.display();
+            }
             pending = input.pending_selection.take();
             if let Some((start, end)) = pending {
                 input.editor.borrow().select(start, end);
@@ -1605,6 +1632,45 @@ macro_rules! define_field {
                         .is_none_or(|(_, view, _)| view.can_reach())
                 }
 
+                /// AppKit draws a field's text (its content layer) only
+                /// while the field has a visible part. A scroll view moves
+                /// its content by its layer's transform and puts its bounds
+                /// right once it rests (`scroll::apply_offset`), so a field
+                /// outside the viewport at the last bounds commit would show
+                /// blank as a scroll brings it in, until that commit
+                /// (nsh#7123). A field wholly clipped away and not edited
+                /// counts as shown whole, so its text is drawn ahead, as
+                /// the rest of the content made near the viewport is.
+                /// Visibility is NSH's (hidden views and culling), not this.
+                #[unsafe(method(visibleRect))]
+                fn visible_rect(&self) -> NSRect {
+                    // SAFETY: NSView's own method.
+                    let visible: NSRect = unsafe { msg_send![super(self), visibleRect] };
+                    if visible.size.width > 0.0 && visible.size.height > 0.0 {
+                        return visible;
+                    }
+                    let bounds = self.bounds();
+                    if self.currentEditor().is_some()
+                        || bounds.size.width <= 0.0
+                        || bounds.size.height <= 0.0
+                    {
+                        return visible;
+                    }
+                    bounds
+                }
+
+                /// A field clipped away whole keeps no cursor rectangle,
+                /// whatever [`Self::visible_rect`] says to have it drawn.
+                #[unsafe(method(resetCursorRects))]
+                fn reset_cursor_rects(&self) {
+                    // SAFETY: NSView's own method.
+                    let visible: NSRect = unsafe { msg_send![super(self), visibleRect] };
+                    if visible.size.width > 0.0 && visible.size.height > 0.0 {
+                        // SAFETY: NSView's own method.
+                        let _: () = unsafe { msg_send![super(self), resetCursorRects] };
+                    }
+                }
+
                 // A combo box's field is the combo box, as WebKit's is: the
                 // element VoiceOver is on while the list is open, named and
                 // expanded as the input, its selected child the input's
@@ -1774,6 +1840,18 @@ macro_rules! define_field {
                         && let Some(input) = cx.input.upgrade()
                     {
                         terminal_cancel_input(&input);
+                    }
+                    // Its field editor drops the selection as it goes.
+                    if let Some(input) = self.ivars().get().and_then(|cx| cx.input.upgrade())
+                        && let Some(range) = notification
+                            .object()
+                            .and_then(|editor| editor.downcast::<NSTextView>().ok())
+                            .map(|editor| editor.selectedRange())
+                    {
+                        let end = range.location + range.length;
+                        input
+                            .left_selection
+                            .set(Some((range.location as u32, end as u32)));
                     }
                     // SAFETY: NSTextField's own handling of its field
                     // editor's end (it implements NSTextDelegate).
@@ -2160,6 +2238,50 @@ define_text_view!(
     unsafe impl NSObjectProtocol for TextArea {}
 
     impl TextArea {
+        /// Scope the deferral to AppKit's insertion. A scroll requested by
+        /// navigation or selection outside this call still takes effect at once.
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, replacement: NSRange) {
+            let fitting = if let Some(input) = self.ivars().get().and_then(Ctx::user_edit)
+                && matches!(input.insertion_scroll.get(), InsertionScroll::Native)
+                && !self.hasMarkedText()
+                && let Some(height) = self.enclosingScrollView().map(|s| s.contentSize().height)
+                && self.frame().size.height <= height
+            {
+                input.insertion_scroll.set(InsertionScroll::Fitting(height));
+                Some(input)
+            } else {
+                None
+            };
+            // SAFETY: NSTextInputClient's method, with the arguments AppKit supplied.
+            let _: () = unsafe {
+                msg_send![super(self), insertText: string, replacementRange: replacement]
+            };
+            if let Some(input) = fitting
+                && let InsertionScroll::Deferred =
+                    input.insertion_scroll.replace(InsertionScroll::Native)
+                && let Some((surface, view, _)) = input.cx.get()
+            {
+                surface.reveal_after_edit(view.id(), input.count.get());
+            }
+        }
+
+        #[unsafe(method(scrollRectToVisible:))]
+        fn scroll_rect_to_visible(&self, rect: NSRect) -> objc2::runtime::Bool {
+            if let Some(input) = self.ivars().get().and_then(|cx| cx.input.upgrade()) {
+                match input.insertion_scroll.get() {
+                    InsertionScroll::Fitting(height) if rect.origin.y + rect.size.height > height => {
+                        input.insertion_scroll.set(InsertionScroll::Deferred);
+                        return objc2::runtime::Bool::NO;
+                    }
+                    InsertionScroll::Deferred => return objc2::runtime::Bool::NO,
+                    _ => {}
+                }
+            }
+            // SAFETY: NSView's own method, with the rectangle it was given.
+            unsafe { msg_send![super(self), scrollRectToVisible: rect] }
+        }
+
         /// TextKit 2 lays out and draws only the lines in its viewport,
         /// which follows the visible rectangle; a scroll view moving its
         /// layer rather than its bounds (`crate::scroll`) leaves that
@@ -2233,6 +2355,7 @@ define_text_view!(
             {
                 return;
             }
+            focus_pressed(self);
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             if let Some(input) = &input {
                 input.track_press(event, || {
@@ -2795,16 +2918,18 @@ fn with_focused<R>(
 }
 
 /// The input focused in `window` leaves the tree
-/// ([`crate::input::removed`]): its focus is reported gone now, so the end
-/// of its editing says nothing to it.
-pub(crate) fn taken_out(window: &objc2_app_kit::NSWindow) {
-    let _ = with_focused(window, |_, cx| {
-        if let Some((surface, view, input)) = cx.get()
-            && input.focused.replace(false)
-        {
+/// ([`crate::input::end_focus`]): its focus is reported gone now, so the end
+/// of its editing says nothing to it. Returns the input's view.
+pub(crate) fn taken_out(window: &objc2_app_kit::NSWindow) -> Option<NshView> {
+    with_focused(window, |_, cx| {
+        let (surface, view, input) = cx.get()?;
+        input.focused.replace(false).then(|| {
             set_focused(&surface, &view, false);
-        }
-    });
+            view
+        })
+    })
+    .ok()
+    .flatten()
 }
 
 /// The input that has the keyboard focus, if one of the app's has it.
@@ -3664,6 +3789,22 @@ define_class!(
     }
 );
 
+/// Gives a pressed text view the keyboard focus before it handles the press.
+/// `NSWindow` does so only for a press with a click count of 1: when the focus
+/// moved elsewhere within the double-click interval, the next press at the
+/// same place counts 2 and reaches the text view without the focus.
+fn focus_pressed(text: &NSTextView) {
+    let Some(window) = text.window() else {
+        return;
+    };
+    let focused = crate::popup::focus_window(&window)
+        .firstResponder()
+        .is_some_and(|r| r.downcast_ref::<NSTextView>() == Some(text));
+    if !focused && text.acceptsFirstResponder() {
+        crate::popup::make_first_responder(&window, Some(text));
+    }
+}
+
 fn secure_editor(view: &NSView) -> bool {
     view.downcast_ref::<NSTextView>()
         .and_then(|text| text.delegate())
@@ -4122,14 +4263,26 @@ impl InputState {
         drop(config);
         let color = self.text_color();
         editor.apply_spacing(spacing, &color, locale);
-        if let Some(caret) = caret {
-            let len = utf16_len(text) as u32;
-            let caret = if caret >= old_len {
+        let len = utf16_len(text) as u32;
+        let moved = |caret: u32| {
+            if caret >= old_len {
                 len
             } else {
                 caret.min(len)
-            };
-            editor.select(caret, caret);
+            }
+        };
+        if let Some(caret) = caret {
+            editor.select(moved(caret), moved(caret));
+        } else {
+            // The selections kept for a field that is not edited. The one it
+            // had becomes a caret, as above: its range is another text now.
+            // The app's own stays, except a caret at the end.
+            if let Some((_, end)) = self.left_selection.get() {
+                self.left_selection.set(Some((moved(end), moved(end))));
+            }
+            if self.pending_selection.get() == Some((old_len, old_len)) {
+                self.pending_selection.set(Some((len, len)));
+            }
         }
         self.applying.set(false);
         self.flush_pending_placeholder_if_empty();
@@ -4235,6 +4388,20 @@ impl InputState {
         let storage = unsafe { view.textStorage() };
         apply_kern(&view, storage.as_deref(), input_kern(&config.style));
         apply_text_locale(&view, storage.as_deref(), config.locale);
+        // Restyling the storage drops its layout. Without laying it out here,
+        // the focusing click on a centered or right-aligned line lands at its
+        // start and selects from there on release. A multiline input's
+        // TextKit 2 view must not be asked for its `layoutManager`.
+        if let Editor::Line { .. } = &*self.editor.borrow() {
+            // SAFETY: the field editor's layout objects, on the main thread.
+            unsafe {
+                if let (Some(layout), Some(container)) =
+                    (view.layoutManager(), view.textContainer())
+                {
+                    layout.ensureLayoutForTextContainer(&container);
+                }
+            }
+        }
         Some(view)
     }
 
@@ -4258,6 +4425,16 @@ impl InputState {
         if let Some(surface) = surface {
             enter_changing(surface);
         }
+        if !self.focused.get()
+            && self.config.borrow().caret_hidden
+            && let Some((surface, _, _)) = self.cx.get()
+        {
+            // The user goes on in an Editor or a RichEditor: Copy and Select
+            // All are about its text, not one selected before around it
+            // ([`selects_around`]).
+            crate::text::clear(&surface);
+        }
+        let editor = self.editor.borrow().clone();
         editor.focus(keep);
         if let Some(surface) = surface {
             leave_changing(surface);
@@ -4350,6 +4527,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             caret: Cell::new(Bounds::default()),
             caret_queued: Cell::new(false),
             pending_selection: Cell::new(None),
+            left_selection: Cell::new(None),
             pressing: Cell::new(false),
             focus_click: Cell::new(false),
             known: RefCell::new(String::new()),
@@ -4360,6 +4538,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             pending_locale: Cell::new(false),
             pending_placeholder: Cell::new(false),
             editing: Cell::new(false),
+            insertion_scroll: Cell::new(InsertionScroll::Native),
             focusing: Cell::new(false),
             restyling: Cell::new(false),
             rehosting: Cell::new(false),
@@ -6276,6 +6455,22 @@ pub(crate) fn animated(view: &NshView) {
     }
 }
 
+/// A growing input already reveals its selection in `place`. A constrained
+/// one may have received no new frame at all.
+pub(crate) fn reveal_after_edit(view: &NshView, count: u32) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let editor = input.editor.borrow();
+    if input.count.get() == count
+        && let Editor::Area { scroller, view, .. } = &*editor
+        && view.frame().size.height > scroller.contentSize().height
+        && editor.focused()
+    {
+        reveal_caret_later(view);
+    }
+}
+
 /// `InputContent`.
 pub(crate) fn content(view: &NshView, content: Bounds<Points>) {
     let Some(input) = view.state().input.clone() else {
@@ -6371,6 +6566,185 @@ fn commit_marked(view: &NSTextView) {
     }
     // SAFETY: an NSString over the marked range, which is in the text.
     unsafe { view.insertText_replacementRange(&composed, range) };
+}
+
+/// Active composition state for a focused custom view listening with
+/// `onTextInput`, stored per-surface in [`crate::keyboard::KeyboardState`].
+pub(crate) struct CustomIme {
+    view: NshView,
+    text: String,
+}
+
+/// Whether `view` listens with `onTextInput` and is not an `Input`.
+pub(crate) fn custom_listening(view: &NshView) -> bool {
+    let state = view.state();
+    state.kind != nsh_core::ViewKind::Input && state.events.contains(nsh_core::EventKind::TextInput)
+}
+
+/// Whether a listening custom view of `surface` is composing.
+pub(crate) fn custom_composing(surface: &Surface, view: &NshView) -> bool {
+    surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .as_ref()
+        .is_some_and(|ime| ime.view == *view)
+}
+
+/// The marked text a listening custom view of `surface` composes.
+pub(crate) fn custom_marked(surface: &Surface, view: &NshView) -> Option<String> {
+    surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .as_ref()
+        .and_then(|ime| (ime.view == *view).then(|| ime.text.clone()))
+}
+
+fn take_if_owner(surface: &Surface, view: &NshView) -> bool {
+    let mut slot = surface.keyboard.custom_ime.borrow_mut();
+    let mine = slot.as_ref().is_some_and(|ime| ime.view == *view);
+    if mine {
+        *slot = None;
+    }
+    mine
+}
+
+fn send_custom_composition(surface: &Surface, view: &NshView, composing: bool, text: &str) {
+    if view
+        .state()
+        .events
+        .contains(nsh_core::EventKind::CompositionChange)
+    {
+        surface.event(
+            view.id(),
+            nsh_core::EventKind::CompositionChange,
+            nsh_core::EventPayload::Map(vec![
+                ("composing", nsh_core::PayloadValue::Bool(composing)),
+                ("text", nsh_core::PayloadValue::Str(text.to_owned())),
+            ]),
+        );
+    }
+}
+
+/// The input method marked `text` in `view`: reports its composition
+/// starting or changing, or ending when `text` is empty.
+pub(crate) fn custom_set_marked(surface: &Surface, view: &NshView, text: &str) {
+    if text.is_empty() {
+        custom_end(surface, view);
+        return;
+    }
+    let (previous, changed) = {
+        let mut slot = surface.keyboard.custom_ime.borrow_mut();
+        match slot.as_mut() {
+            Some(ime) if ime.view == *view && ime.text == text => (None, false),
+            Some(ime) if ime.view == *view => {
+                ime.text = text.to_owned();
+                (None, true)
+            }
+            Some(ime) => {
+                let prev_view = ime.view.clone();
+                *ime = CustomIme {
+                    view: view.clone(),
+                    text: text.to_owned(),
+                };
+                (Some(prev_view), true)
+            }
+            None => {
+                *slot = Some(CustomIme {
+                    view: view.clone(),
+                    text: text.to_owned(),
+                });
+                (None, true)
+            }
+        }
+    };
+    if let Some(prev_view) = previous {
+        send_custom_composition(surface, &prev_view, false, "");
+    }
+    if changed {
+        send_custom_composition(surface, view, true, text);
+    }
+}
+
+/// The input method committed `text` in `view`: reports it as
+/// `onTextInput`, then the composition's end if one was active.
+pub(crate) fn custom_insert(surface: &Surface, view: &NshView, text: &str) {
+    let was_composing = take_if_owner(surface, view);
+    if !text.is_empty() {
+        surface.event(
+            view.id(),
+            nsh_core::EventKind::TextInput,
+            nsh_core::EventPayload::Map(vec![(
+                "text",
+                nsh_core::PayloadValue::Str(text.to_owned()),
+            )]),
+        );
+    }
+    if was_composing {
+        send_custom_composition(surface, view, false, "");
+    }
+}
+
+/// The input method finished `view`'s composition with its text as it is
+/// (`unmarkText`): the marked text is committed as if it were inserted.
+pub(crate) fn custom_finish(surface: &Surface, view: &NshView) {
+    if let Some(text) = custom_marked(surface, view) {
+        custom_insert(surface, view, &text);
+    }
+}
+
+/// Ends `view`'s custom composition if one is active (when AppKit already
+/// cleared its marked text), reporting its end exactly once.
+pub(crate) fn custom_end(surface: &Surface, view: &NshView) {
+    if take_if_owner(surface, view) {
+        send_custom_composition(surface, view, false, "");
+    }
+}
+
+/// Cancels `view`'s active custom composition (blur, handler removal, view
+/// removal, or Escape), discarding AppKit's marked-text session and reporting
+/// its end exactly once.
+pub(crate) fn custom_cancel_view(surface: &Surface, view: &NshView) {
+    if take_if_owner(surface, view) {
+        view.discard_marked_text();
+        send_custom_composition(surface, view, false, "");
+    }
+}
+
+/// Cancels whatever custom composition `surface` has in progress (its
+/// window left the focus or the surface stopped), discarding AppKit's
+/// marked-text session and reporting its end exactly once.
+pub(crate) fn custom_cancel(surface: &Surface) {
+    let ended = surface.keyboard.custom_ime.borrow_mut().take();
+    if let Some(CustomIme { view, .. }) = ended {
+        view.discard_marked_text();
+        send_custom_composition(surface, &view, false, "");
+    }
+}
+
+/// The window of `root` stopped being the key window: a composition in it
+/// is cancelled, as when its view loses the focus.
+pub(crate) fn custom_window_resigned(surface: &Surface, root: &NshView) {
+    let composing = surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .as_ref()
+        .map(|ime| ime.view.clone());
+    if let Some(view) = composing
+        && view.ns().window() == root.ns().window()
+    {
+        custom_cancel_view(surface, &view);
+    }
+}
+
+/// `view`'s mounted events changed: a listening view that loses the
+/// listener cancels its composition.
+pub(crate) fn custom_events_changed(surface: &Surface, view: &NshView) {
+    if !custom_listening(view) {
+        custom_cancel_view(surface, view);
+    }
 }
 
 /// `commitComposition`: the marked text stays in place as text (it is in
@@ -6502,17 +6876,80 @@ fn fitting_text<'a>(
     clip_chars(text, (max as usize).saturating_sub(kept))
 }
 
+/// The range `start..end` of `string` without cutting a character it starts or
+/// ends in (an emoji is two UTF-16 units or more): a range takes the whole
+/// character, a caret goes before it.
+fn whole_characters(string: &NSString, start: usize, end: usize) -> (usize, usize) {
+    let around = |at: usize| {
+        if at < string.length() {
+            string.rangeOfComposedCharacterSequenceAtIndex(at)
+        } else {
+            NSRange::new(at, 0)
+        }
+    };
+    let first = around(start).location;
+    if start == end {
+        return (first, first);
+    }
+    let last = around(end);
+    let end = if last.location < end { last.end() } else { end };
+    (first, end)
+}
+
+/// Inserts text into a field that is not edited, which has neither an editor
+/// nor an undo history: over the selection the app set since, else the one it
+/// had when its editing ended, else at the end. The caret goes after the text,
+/// for the next insertion and the next focus.
+fn insert_unedited(input: &InputState, field: &NSTextField, text: &str) {
+    let (editable, max) = {
+        let config = input.config.borrow();
+        (config.editable, config.max_length)
+    };
+    if !editable {
+        return;
+    }
+    let string = field.stringValue();
+    let len = string.length();
+    let (start, end) = input
+        .pending_selection
+        .get()
+        .or(input.left_selection.get())
+        .map_or((len, len), |(start, end)| {
+            let start = (start as usize).min(len);
+            whole_characters(&string, start, (end as usize).clamp(start, len))
+        });
+    let text = nsh_core::text_edit::pasted(text, false);
+    let before = input_text(&string, NSRange::new(0, start));
+    let after = input_text(&string, NSRange::new(end, len - end));
+    let text = match max {
+        Some(max) => {
+            let kept = char_len(&before) + char_len(&after);
+            clip_chars(&text, (max as usize).saturating_sub(kept))
+        }
+        None => &text,
+    };
+    if text.is_empty() && start == end {
+        return;
+    }
+    let caret = (start + utf16_len(text)) as u32;
+    input.replace_text(&format!("{before}{text}{after}"));
+    input.pending_selection.set(Some((caret, caret)));
+    input.cx.changed();
+}
+
 /// Inserts the paste an app allowed into the field editor or text area as one undoable edit.
 pub(crate) fn insert_text(view: &NshView, text: &str) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
-    let Some(editor) = input
-        .editor
-        .borrow()
-        .editing()
-        .and_then(|e| e.downcast::<NSTextView>().ok())
-    else {
+    let native = input.editor.borrow().clone();
+    let Some(editor) = native.editing() else {
+        if let Editor::Line { field, .. } = &native {
+            insert_unedited(&input, field, text);
+        }
+        return;
+    };
+    let Ok(editor) = editor.downcast::<NSTextView>() else {
         return;
     };
     if !editor.isEditable() || editor.hasMarkedText() {
@@ -6563,6 +7000,35 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
         // A field only has a selection while it is edited.
         input.pending_selection.set(Some((start, end)));
     }
+    input.cx.caret_later();
+}
+
+/// Puts `view`'s caret where a click at `at` (its coordinates) puts it
+/// (`Command::SetSelectionAt`, after the focus a press passed on to the
+/// input gave it): nothing while it is not edited.
+pub(crate) fn set_selection_at(view: &NshView, at: Point<Points>) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let Some(editor) = input.editor.borrow().editing() else {
+        return;
+    };
+    let Some(text) = editor.downcast_ref::<NSTextView>() else {
+        return;
+    };
+    // `selectTextOnFocus`: the focus just selected all of it, as a click's
+    // does.
+    let all = text.selectedRange();
+    if input.config.borrow().select_text_on_focus
+        && all.length > 0
+        && all.location == 0
+        && all.length == text.string().length()
+    {
+        return;
+    }
+    let p = text.convertPoint_fromView(NSPoint::new(at.x.0.into(), at.y.0.into()), Some(view.ns()));
+    let index = text.characterIndexForInsertionAtPoint(p);
+    text.setSelectedRange(NSRange::new(index, 0));
     input.cx.caret_later();
 }
 

@@ -9,11 +9,12 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        TruncationGrowthCache, background_key, decoration_key, ellipsis_key,
-        ellipsis_reaching_past, ellipsis_token, fixed_line_tops, is_near_natural_line_height,
-        line_ends_paragraph, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
-        reaches_past, slant_fallbacks, starts_rtl, strikethrough_key, styled_face,
-        truncated_line_growth, truncated_line_x, underline_key,
+        TruncationGrowthCache, background_key, clamped_last_line, cuts_before_paragraph,
+        decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token, fixed_line_tops,
+        is_near_natural_line_height, line_ends_paragraph, line_metrics, measure_last_line_deficit,
+        paragraph_is_rtl, placed_line_ascent, reaches_past, segment_content_end, slant_fallbacks,
+        starts_rtl, strikethrough_key, styled_face, trimmed_line_width, truncated_line_growth,
+        truncated_line_x, underline_key,
     },
     generations::Generations,
 };
@@ -40,7 +41,8 @@ use objc2_ui_kit::{
     UIFontWeightThin, UIFontWeightUltraLight,
 };
 
-/// Identifies a font: size bits, weight, family, italic, OpenType features.
+/// Identifies a font: size bits, weight, family, italic, OpenType features,
+/// variable font axes.
 type FontKey = (
     u32,
     u16,
@@ -48,6 +50,7 @@ type FontKey = (
     bool,
     u8,
     nsh_core::FontFeatureSettings,
+    nsh_core::FontVariationSettings,
 );
 
 /// Caches fonts, two generations of 64 ([`Generations`]): an app animating
@@ -68,6 +71,7 @@ impl FontCache {
             style.italic,
             style.font_variant.0,
             style.font_feature_settings,
+            style.font_variation_settings,
         )
     }
 
@@ -1499,31 +1503,43 @@ impl Prepared {
                 };
                 token
             };
-            let Some(shown) = rest.truncated_line(width, kind, Some(&token)) else {
+            let shown = if self.ellipsize == EllipsizeMode::Tail
+                && segment_content_end(&self.string, line.start) < self.length
+            {
+                // Same `Tail` line as `truncate` on a hard-break segment;
+                // skip CoreText's width-only cut when `rest` already ellipsized.
+                clamped_last_line(
+                    &self.string,
+                    &typesetter,
+                    line.start,
+                    self.ellipsize,
+                    index,
+                    width,
+                )
+            } else {
+                rest.truncated_line(width, kind, Some(&token))
+            };
+            let Some(shown) = shown else {
                 return (0.0, 0.0);
             };
             truncated_line_growth(&self.framesetter, &self.string, &set, &shown, cache)
         }
     }
 
-    /// `line` (starting at `start`) cut to `width` with an ellipsis, as
-    /// `textOverflow` says, standing for the rest of the text.
-    fn truncate(&self, start: CFIndex, width: f64) -> Option<CFRetained<CTLine>> {
-        // SAFETY: the range and token index lie within the string.
-        unsafe {
-            let rest = self.typesetter().line(CFRange {
-                location: start,
-                length: self.length - start,
-            });
-            let Some(kind) = self.truncation_type() else {
-                // Clip the rest of the text where the box ends, not at
-                // the last word that fits.
-                return Some(rest);
-            };
-            let (index, _) = self.ellipsis_attr_index(start);
-            let token = ellipsis_token(&self.string, index);
-            rest.truncated_line(width, kind, Some(&token))
-        }
+    /// The last shown line `range` cut to `width` as `textOverflow` says,
+    /// standing for the text after it ([`clamped_last_line`]): text without a
+    /// hard break after `start` takes the original path; a cut line stops at a
+    /// hard break before the next paragraph instead of joining it.
+    fn truncate(&self, range: CFRange, width: f64) -> Option<CFRetained<CTLine>> {
+        let (index, _) = self.ellipsis_attr_index(range.location);
+        clamped_last_line(
+            &self.string,
+            &self.typesetter(),
+            range.location,
+            self.ellipsize,
+            index,
+            width,
+        )
     }
 }
 
@@ -1670,7 +1686,7 @@ impl TextEngine for CoreTextEngine {
         });
         let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
         let mut typesetting = prepared.typesetting.borrow_mut();
-        let size = match measured {
+        let mut size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
                     // SAFETY: `frame` is a live `CTFrame` laid out at `MEASURE_HEIGHT`.
@@ -1723,6 +1739,26 @@ impl TextEngine for CoreTextEngine {
                 size
             }
         };
+        // A last line cut before another paragraph draws that line plus `…`:
+        // the box must fit that ellipsized line's width AND the wider lines
+        // above it, not just the un-ellipsized prefix's width. Only this
+        // hard-break branch typesets one more CTLine; ordinary text keeps
+        // the single pass above.
+        if let (Some(last), Some(_)) = (&last, &cut)
+            && cuts_before_paragraph(&prepared.string, last.start, prepared.ellipsize)
+            && let Some(line) = prepared.truncate(
+                CFRange {
+                    location: last.start,
+                    length: last.end - last.start,
+                },
+                width,
+            )
+        {
+            size.width = size
+                .width
+                .max(trimmed_line_width(&line) + 1e-4)
+                .min(width.max(0.0));
+        }
         let size = Size::new(Points(size.width as f32), Points(size.height as f32));
         // The last line as the box this returns lays it out: truncated as
         // wide as the box.
@@ -1839,13 +1875,16 @@ impl TextEngine for CoreTextEngine {
         if prepared.max_lines > 0 {
             lines.truncate(prepared.max_lines as usize);
         }
+        // The metrics CoreText placed the last line by, and how far its ellipsis
+        // moved it down: the cut line that takes its place has its fonts' own.
+        let mut placed_by = None;
         // Text left over (cut by `numberOfLines` or the box): ellipsize the
         // last line.
         if let Some(last) = lines.last_mut() {
             // SAFETY: a valid line.
             let range = unsafe { last.line.string_range() };
             if range.location + range.length < prepared.length
-                && let Some(truncated) = prepared.truncate(range.location, width)
+                && let Some(truncated) = prepared.truncate(range, width)
             {
                 let paragraph_rtl = paragraph_is_rtl(
                     prepared.writing_direction,
@@ -1862,6 +1901,7 @@ impl TextEngine for CoreTextEngine {
                         width,
                     )
                 };
+                let mut moved = 0.0;
                 // As `measure` grew the box for it: below the line above.
                 if prepared.ellipsize != EllipsizeMode::Clip {
                     let mut typesetting = prepared.typesetting.borrow_mut();
@@ -1877,7 +1917,9 @@ impl TextEngine for CoreTextEngine {
                         )
                     };
                     last.origin.y -= up;
+                    moved = up;
                 }
+                placed_by = Some((line_metrics(&last.line), moved));
                 last.line = truncated;
                 last.caret_end = prepared.length;
                 last.truncated = true;
@@ -1888,54 +1930,58 @@ impl TextEngine for CoreTextEngine {
         // so move such a line down to the strut's baseline; a taller span or
         // attachment already reaches at least that far and is left as laid out.
         if let Some(strut_up) = prepared.strut_up {
-            let align_line = |line: &mut LaidLine, (ascent, descent, leading), line_top| {
+            let count = lines.len();
+            // Line `i`'s metrics as CoreText placed it, its move since, and
+            // the metrics it has now.
+            let placed = |i: usize, line: &LaidLine| {
+                let now = line_metrics(&line.line);
+                match placed_by {
+                    Some((by, moved)) if i + 1 == count => (by, moved, now),
+                    _ => (now, 0.0, now),
+                }
+            };
+            let align_line = |line: &mut LaidLine, (metrics, moved, now), line_top| {
+                let (ascent, descent, leading) = now;
                 let unexpanded = ascent + descent + leading < prepared.line_height - 0.01;
-                let placed_ascent = placed_line_ascent(
-                    ascent,
-                    descent,
-                    leading,
-                    line_top,
-                    line.origin.y,
-                    prepared.line_height,
-                );
-                if placed_ascent < strut_up
-                    && !line.truncated
-                    && !reaches_past_strut(&line.line, prepared.strut_size)
+                let (ascent, descent, leading) = metrics;
+                let placed_ascent = moved
+                    + placed_line_ascent(
+                        ascent,
+                        descent,
+                        leading,
+                        line_top,
+                        line.origin.y + moved,
+                        prepared.line_height,
+                    );
+                if placed_ascent < strut_up && !reaches_past_strut(&line.line, prepared.strut_size)
                 {
                     line.origin.y -= strut_up - placed_ascent;
                     line.strut_ascent = Some(strut_up);
                 } else if unexpanded {
                     // CoreText took its natural-line-height fast path and left
-                    // `typographic_bounds` unexpanded; record the placed ascent
-                    // so `lines()` and `boxes()` still report a full-height box.
+                    // `typographic_bounds` unexpanded (as a cut line's are);
+                    // record the placed ascent so that the boxes of `lines()`
+                    // still have the full height.
                     line.strut_ascent = Some(placed_ascent);
                 }
             };
             if prepared.max_line_height <= prepared.line_height + 1e-4 {
                 for (i, line) in lines.iter_mut().enumerate() {
-                    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                    // SAFETY: a valid line and out pointers.
-                    unsafe {
-                        line.line
-                            .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                    };
                     let line_top = height - i as CGFloat * prepared.line_height;
-                    align_line(line, (ascent, descent, leading), line_top);
+                    align_line(line, placed(i, line), line_top);
                 }
             } else {
-                let origins_y: Vec<CGFloat> = lines.iter().map(|l| l.origin.y).collect();
-                let bounds: Vec<(CGFloat, CGFloat, CGFloat)> = lines
+                let placed: Vec<_> = lines
                     .iter()
-                    .map(|l| {
-                        let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                        // SAFETY: a valid line and out pointers.
-                        unsafe {
-                            l.line
-                                .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                        };
-                        (ascent, descent, leading)
-                    })
+                    .enumerate()
+                    .map(|(i, l)| placed(i, l))
                     .collect();
+                let origins_y: Vec<CGFloat> = lines
+                    .iter()
+                    .zip(&placed)
+                    .map(|(l, (_, moved, _))| l.origin.y + moved)
+                    .collect();
+                let bounds: Vec<_> = placed.iter().map(|&(metrics, ..)| metrics).collect();
                 let line_tops = fixed_line_tops(
                     height,
                     prepared.line_height,
@@ -1943,8 +1989,8 @@ impl TextEngine for CoreTextEngine {
                     &origins_y,
                     &bounds,
                 );
-                for ((line, &b), line_top) in lines.iter_mut().zip(&bounds).zip(line_tops) {
-                    align_line(line, b, line_top);
+                for ((line, &by), line_top) in lines.iter_mut().zip(&placed).zip(line_tops) {
+                    align_line(line, by, line_top);
                 }
             }
         }
@@ -2094,16 +2140,26 @@ impl TextEngine for CoreTextEngine {
 
 /// Writes font data to `<temp>/nsh-fonts/<hash>.font` (once).
 fn font_file(data: &[u8]) -> std::io::Result<std::path::PathBuf> {
-    use std::hash::{Hash, Hasher};
+    use std::{
+        hash::{Hash, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+    };
     let mut hasher = std::hash::DefaultHasher::new();
     data.hash(&mut hasher);
     let dir = std::env::temp_dir().join("nsh-fonts");
     let path = dir.join(format!("{:016x}.font", hasher.finish()));
     if !path.exists() {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(&dir)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, &path)?;
+        // A file of this write's own: another process may store the same font
+        // at this moment, and would move away a name both write.
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, data)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
     }
     Ok(path)
 }
@@ -2254,6 +2310,45 @@ pub(crate) fn draw_backgrounds(
 #[cfg(test)]
 mod hit_regressions {
     use super::*;
+
+    /// Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+    #[test]
+    fn font_variations_change_measured_width_and_cache_key() {
+        let engine = CoreTextEngine::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        engine.register_font(&bytes).unwrap();
+        let width = |axes, font_weight| {
+            let mut text = AttributedText::default();
+            text.push(
+                "HHHHHHHH",
+                ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+                    font_size: Points(40.0),
+                    font_weight,
+                    font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal", 400);
+        // Both ends of the axis: the platform may pick one by the font size.
+        let small = width("'opsz' 14", 400);
+        let display = width("'opsz' 32", 400);
+        assert!((display - small).abs() > 1.0, "{display} {small}");
+        // The weight stays, and a `wght` axis wins over it, as in CSS.
+        let bold = width("normal", 900);
+        assert!((bold - normal).abs() > 1.0, "{bold} {normal}");
+        assert!((width("'opsz' 32", 900) - display).abs() > 1.0);
+        assert_eq!(width("'wght' 900", 400), bold);
+        // Out of range is the nearest end; an axis the font lacks is ignored.
+        assert_eq!(width("'opsz' 1000, 'GRAD' 150", 400), display);
+        assert_eq!(width("normal", 400), normal);
+    }
 
     #[test]
     #[ignore = "requires excluded OFL-1.1 font fixture"]
@@ -2466,6 +2561,48 @@ mod hit_regressions {
             );
         }
     }
+    /// A line cut with an ellipsis sits on the baseline of one that fits:
+    /// texts of one style side by side stay level when one is cut.
+    #[test]
+    fn a_cut_line_keeps_the_baseline_of_one_that_fits() {
+        let engine = CoreTextEngine::default();
+        let mut moved = Vec::new();
+        for size in 10..=20 {
+            for extra in [2.0, 3.0, 4.0, 5.5, 6.0, 8.0, 10.0] {
+                for (fits, long) in [
+                    ("Hxg", "Hxg the subject contains an invoice number"),
+                    ("H中文", "H主题包含发票并且发件人在合作伙伴名单里面"),
+                ] {
+                    let baseline = |content: &str| {
+                        let style = ResolvedTextStyle {
+                            font_size: Points(size as f32),
+                            line_height: Points(size as f32 + extra),
+                            ..Default::default()
+                        };
+                        let mut text = AttributedText {
+                            paragraph_strut: Some(style),
+                            max_lines: 1,
+                            ellipsize: nsh_core::EllipsizeMode::Tail,
+                            ..Default::default()
+                        };
+                        text.push(content, style);
+                        let prepared = engine.prepare(&text);
+                        let measured = engine.measure(&prepared, Some(Points(120.0)));
+                        let layout = engine.layout(&prepared, measured);
+                        let core = layout.downcast::<CoreTextLayout>().expect("layout");
+                        assert_eq!(core.lines.len(), 1);
+                        core.height - core.lines[0].origin.y
+                    };
+                    let (fits_at, cut_at) = (baseline(fits), baseline(long));
+                    if (fits_at - cut_at).abs() > 0.01 {
+                        moved.push(format!("{size}/+{extra} {fits}: {fits_at} -> {cut_at}"));
+                    }
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{moved:#?}");
+    }
+
     #[test]
     fn head_ellipsis_does_not_highlight_omitted_characters() {
         let (engine, layout) = layout("abcdefghijklmnopqrstuvwxyz", Some(EllipsizeMode::Head));
@@ -2960,6 +3097,93 @@ mod frame_measure {
 
     use super::*;
 
+    #[test]
+    fn hard_break_ellipsis_content_width_includes_the_token() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(18.0),
+            line_height: Points(24.0),
+            ..Default::default()
+        };
+        for (hard, full) in [
+            ("First\n\nThird", "First…"),
+            ("Alpha beta\n\nGamma", "Alpha beta…"),
+            ("第一行中文\n第二行中文", "第一行中文…"),
+        ] {
+            let mut th = AttributedText {
+                max_lines: 1,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            th.push(hard, style);
+            let mut tr = AttributedText {
+                max_lines: 1,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            tr.push(full, style);
+            let ph = engine.prepare(&th);
+            let pr = engine.prepare(&tr);
+            let mh = engine.measure(&ph, Some(Points(200.0)));
+            let mr = engine.measure(&pr, Some(Points(200.0)));
+            assert!(
+                (mh.width.0 - mr.width.0).abs() < 0.05,
+                "{hard:?}: measured {} vs full line + ellipsis {}",
+                mh.width.0,
+                mr.width.0
+            );
+            let narrow = engine.measure(&ph, Some(Points(60.0)));
+            assert!(
+                narrow.width.0 <= 60.01,
+                "{hard:?}: narrow constraint exceeded: {}",
+                narrow.width.0
+            );
+        }
+    }
+
+    #[test]
+    fn hard_break_ellipsis_multiline_width_keeps_widest_line() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(18.0),
+            line_height: Points(24.0),
+            ..Default::default()
+        };
+        for (hard, widest) in [
+            (
+                "A much longer first line\nShort\nThird",
+                "A much longer first line",
+            ),
+            (
+                "Short\nA much longer last line\nThird",
+                "A much longer last line…",
+            ),
+        ] {
+            let mut th = AttributedText {
+                max_lines: 2,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            th.push(hard, style);
+            let mut tr = AttributedText {
+                max_lines: 2,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            tr.push(widest, style);
+            let ph = engine.prepare(&th);
+            let pr = engine.prepare(&tr);
+            let mh = engine.measure(&ph, Some(Points(400.0)));
+            let mw = engine.measure(&pr, Some(Points(400.0)));
+            assert!(
+                mh.width.0 >= mw.width.0 - 0.05,
+                "{hard:?}: box {} narrower than widest line {} ({widest:?})",
+                mh.width.0,
+                mw.width.0
+            );
+        }
+    }
+
     /// The measure before it read the size from a frame: CoreText's own
     /// suggestion.
     fn suggested(p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -2970,7 +3194,7 @@ mod frame_measure {
             length: last.end,
         });
         // SAFETY: a range within the string, no frame attributes.
-        let size = unsafe {
+        let mut size = unsafe {
             p.framesetter.suggest_frame_size_with_constraints(
                 range,
                 None,
@@ -2978,6 +3202,19 @@ mod frame_measure {
                 std::ptr::null_mut(),
             )
         };
+        if let Some(last) = last
+            .as_ref()
+            .filter(|last| cuts_before_paragraph(&p.string, last.start, p.ellipsize))
+            && let Some(line) = p.truncate(
+                CFRange {
+                    location: last.start,
+                    length: last.end - last.start,
+                },
+                width,
+            )
+        {
+            size.width = size.width.max(trimmed_line_width(&line));
+        }
         let (up, down) = last.map_or((0.0, 0.0), |last| {
             p.truncation_growth(last, size.width as f32 as CGFloat, None)
         });
@@ -3138,10 +3375,11 @@ mod frame_measure {
                                         let width = width.map(Points);
                                         cases += 1;
                                         let measured = engine.measure(&p, width);
-                                        assert_eq!(
-                                            measured,
-                                            suggested(&p, width),
-                                            "{text:?} {t:?} at {width:?}"
+                                        let want = suggested(&p, width);
+                                        assert!(
+                                            (measured.width.0 - want.width.0).abs() < 0.01
+                                                && measured.height == want.height,
+                                            "{text:?} {t:?} at {width:?}: measured {measured:?} vs {want:?}"
                                         );
                                         let full = width.unwrap_or(measured.width);
                                         let boxes = [
@@ -3281,5 +3519,375 @@ mod hanging {
         let layout = engine.layout(&prepared, size);
         let laid = layout.downcast::<CoreTextLayout>().unwrap();
         assert!(laid.hanging_reach() <= size.width.0 as CGFloat + 0.5);
+    }
+}
+
+#[cfg(test)]
+mod hard_break_clamp_tests {
+    use objc2_core_text::CTRun;
+
+    use super::*;
+
+    fn non_token_runs(line: &CTLine) -> Vec<CFRange> {
+        let token: *const CFString = ellipsis_key();
+        // SAFETY: valid line.
+        unsafe {
+            let runs = line.glyph_runs();
+            (0..runs.count())
+                .filter_map(|i| {
+                    let r = &*runs.value_at_index(i).cast::<CTRun>();
+                    if r.attributes().contains_ptr_key(token.cast()) || r.glyph_count() <= 0 {
+                        None
+                    } else {
+                        Some(r.string_range())
+                    }
+                })
+                .collect()
+        }
+    }
+
+    fn lay_case(
+        content: &str,
+        mode: EllipsizeMode,
+        max_lines: u32,
+        width: f32,
+        direction: Option<bool>,
+    ) -> (CoreTextEngine, TextLayout, f32) {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            max_lines,
+            ellipsize: mode,
+            writing_direction: direction,
+            ..Default::default()
+        };
+        text.push(
+            content,
+            ResolvedTextStyle {
+                font_size: Points(16.0),
+                line_height: Points(20.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let measured = engine.measure(&prepared, Some(Points(width)));
+        let laid = engine.layout(&prepared, Size::new(Points(width), measured.height));
+        (engine, laid, measured.height.0)
+    }
+
+    fn assert_runs_within(
+        laid: &TextLayout,
+        line_idx: usize,
+        lo: CFIndex,
+        hi: CFIndex,
+        token: bool,
+    ) -> Vec<CFRange> {
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        let l = &core.lines[line_idx];
+        assert_eq!(
+            nsh_platform_apple::core_text::line_has_ellipsis_token(&l.line),
+            token,
+            "token flag line {line_idx}"
+        );
+        let runs = non_token_runs(&l.line);
+        for r in &runs {
+            assert!(
+                r.location >= lo && r.location + r.length <= hi,
+                "non-token run {}..{} outside {lo}..{hi}",
+                r.location,
+                r.location + r.length
+            );
+        }
+        runs
+    }
+
+    #[test]
+    fn narrow_paragraph_tail_ellipsizes_without_second_paragraph() {
+        let (engine, laid, h) = lay_case("First\nSecond", EllipsizeMode::Tail, 1, 200.0, None);
+        assert!((h - 20.0).abs() < 0.1, "measured height {h}");
+        assert_eq!(engine.lines(&laid).len(), 1);
+        assert_runs_within(&laid, 0, 0, 5, true);
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        // Drawn glyphs cover `First` (source 0..5).
+        let runs = non_token_runs(&core.lines[0].line);
+        let min_a = runs.iter().map(|r| r.location).min().unwrap();
+        let max_b = runs.iter().map(|r| r.location + r.length).max().unwrap();
+        assert_eq!((min_a, max_b), (0, 5));
+    }
+
+    #[test]
+    fn tight_box_tail_never_pulls_next_paragraph_chars_before_ellipsis() {
+        for (text, end_of_first, width) in [
+            ("First\nSecond paragraph words", 5, 55.0),
+            ("First\nSecond paragraph words", 5, 65.0),
+            ("First\nSecond paragraph words", 5, 90.0),
+            ("First\r\nSecond", 5, 60.0),
+        ] {
+            let (engine, laid, _) = lay_case(text, EllipsizeMode::Tail, 1, width, None);
+            assert_eq!(engine.lines(&laid).len(), 1, "{text:?} w={width}");
+            assert_runs_within(&laid, 0, 0, end_of_first, true);
+        }
+        // Segment with hard break after it: Tail fills line 1 from within the
+        // segment up to its hard break, never into the next paragraph.
+        let text = "First paragraph is much longer than the box\nSecond line";
+        let seg_end = text.find('\n').unwrap() as CFIndex;
+        let (_, laid, _) = lay_case(text, EllipsizeMode::Tail, 1, 60.0, None);
+        assert_runs_within(&laid, 0, 0, seg_end, true);
+    }
+
+    #[test]
+    fn clip_at_hard_break_draws_only_first_paragraph() {
+        for direction in [None, Some(false), Some(true)] {
+            let (engine, laid, _) =
+                lay_case("First\nSecond", EllipsizeMode::Clip, 1, 200.0, direction);
+            assert_eq!(engine.lines(&laid).len(), 1);
+            assert_runs_within(&laid, 0, 0, 5, false);
+            let mut rects = Vec::new();
+            engine.range_rects(&laid, 6..12, &mut rects);
+            assert!(
+                rects.is_empty(),
+                "hidden paragraph selection rects: {rects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn number_of_lines_two_with_hard_break_after_second_line() {
+        let text = "Line one two three\nSecond para here\nThird para";
+        let first_nl = text.find('\n').unwrap() as CFIndex;
+        let (engine, laid, h) = lay_case(text, EllipsizeMode::Tail, 2, 120.0, None);
+        assert!((h - 40.0).abs() < 0.1, "measured height {h}");
+        assert_eq!(engine.lines(&laid).len(), 2);
+        assert_runs_within(&laid, 0, 0, first_nl, false);
+        // Line 2 is "three\n": only `three` (up to first_nl) may be drawn on it.
+        assert_runs_within(&laid, 1, 13, first_nl, true);
+    }
+
+    #[test]
+    fn trailing_newline_draws_first_line_without_ellipsis() {
+        for mode in [EllipsizeMode::Tail, EllipsizeMode::Clip] {
+            let (engine, laid, h) = lay_case("First\n", mode, 1, 200.0, None);
+            assert!((h - 20.0).abs() < 0.1, "measured height {h} for {mode:?}");
+            assert_eq!(engine.lines(&laid).len(), 1);
+            assert_runs_within(&laid, 0, 0, 6, false);
+            let core = laid.downcast::<CoreTextLayout>().unwrap();
+            let runs = non_token_runs(&core.lines[0].line);
+            let max_b = runs
+                .iter()
+                .map(|r| r.location + r.length)
+                .max()
+                .unwrap_or(0);
+            assert!(max_b >= 5, "First fully drawn: {runs:?}");
+        }
+    }
+
+    #[test]
+    fn rtl_hard_break_clamps_tail_and_clip() {
+        // "שלום" is 4 UTF-16 units, `\n` at 4.
+        for direction in [None, Some(true)] {
+            for (mode, token) in [(EllipsizeMode::Tail, true), (EllipsizeMode::Clip, false)] {
+                for width in [200.0, 26.0] {
+                    let (engine, laid, _) =
+                        lay_case("שלום\nעולם ארוך יותר", mode, 1, width, direction);
+                    assert_eq!(engine.lines(&laid).len(), 1);
+                    assert_runs_within(&laid, 0, 0, 4, token);
+                    let mut rects = Vec::new();
+                    engine.range_rects(&laid, 5..15, &mut rects);
+                    assert!(rects.is_empty(), "second RTL paragraph selected: {rects:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_caret_and_selection_offsets_stay_valid_on_clamped_line() {
+        for (text, mode, width, visible_end) in [
+            ("First\nSecond", EllipsizeMode::Tail, 200.0, 4i64),
+            ("First\nSecond", EllipsizeMode::Tail, 34.0, 2i64),
+            ("First\nSecond", EllipsizeMode::Clip, 200.0, 4i64),
+        ] {
+            let (engine, laid, _) = lay_case(text, mode, 1, width, None);
+            let len = text.encode_utf16().count() as u32;
+            let core = laid.downcast::<CoreTextLayout>().unwrap();
+            let line_y = 20.0 - core.lines[0].origin.y as f32 - 8.0;
+            for x in [
+                0.0,
+                5.0,
+                15.0,
+                25.0,
+                40.0,
+                width - 5.0,
+                width - 0.5,
+                width + 5.0,
+            ] {
+                let pos = engine.hit_test(
+                    &laid,
+                    Point {
+                        x: Points(x),
+                        y: Points(line_y.max(1.0)),
+                    },
+                );
+                assert!(
+                    pos.offset <= len,
+                    "hit_test offset {} > len {len}",
+                    pos.offset
+                );
+            }
+            let mut xs = Vec::new();
+            for off in 0..=len {
+                let r = engine
+                    .caret_rect(&laid, TextPosition::new(off, Affinity::Downstream))
+                    .unwrap_or_else(|| panic!("no caret at {off}"));
+                assert!(r.origin.x.0.is_finite() && r.size.height.0.is_finite());
+                if (off as i64) <= visible_end {
+                    xs.push(r.origin.x.0);
+                }
+            }
+            for w in xs.windows(2) {
+                assert!(
+                    w[0] < w[1] + 0.01,
+                    "carets not ordered along visible prefix: {xs:?}"
+                );
+            }
+            assert!(
+                xs[visible_end as usize] > xs[0],
+                "visible caret span collapsed: {xs:?}"
+            );
+            let mut rects = Vec::new();
+            engine.range_rects(&laid, 0..5, &mut rects);
+            assert!(!rects.is_empty(), "selection of visible line text empty");
+            for r in &rects {
+                assert!(
+                    r.origin.x.0 >= -1.0 && r.origin.x.0 + r.size.width.0 <= width + 2.0,
+                    "selection rect out of box: {r:?}"
+                );
+            }
+            let _ = core;
+        }
+    }
+
+    #[test]
+    fn soft_wrap_without_hard_break_matches_original_fill() {
+        // English and Chinese paragraphs with none after them: 1 and 2 lines.
+        for text in [
+            "The quick brown fox jumps over the lazy dog and runs far",
+            "A break at the end of the text starts no paragraph to hide\n",
+            "中文文本没有硬换行，只是一段普通的软折行内容，用来核对截断宽度",
+        ] {
+            for max_lines in [1, 2] {
+                for width in [60.0f32, 110.0] {
+                    let (engine, laid, _) =
+                        lay_case(text, EllipsizeMode::Tail, max_lines, width, None);
+                    let core = laid.downcast::<CoreTextLayout>().unwrap();
+                    let lines = engine.lines(&laid);
+                    assert!(!lines.is_empty());
+                    // Every drawn non-token run is identical to running the
+                    // original whole-remainder line through CoreText's cut.
+                    let mut t = AttributedText {
+                        max_lines,
+                        ellipsize: EllipsizeMode::Tail,
+                        ..Default::default()
+                    };
+                    t.push(
+                        text,
+                        ResolvedTextStyle {
+                            font_size: Points(16.0),
+                            line_height: Points(20.0),
+                            ..Default::default()
+                        },
+                    );
+                    let p = engine.prepare(&t);
+                    let last = core.lines.last().unwrap();
+                    let ts = p.typesetter();
+                    let lstart = last.range.location;
+                    // SAFETY: valid line and range.
+                    let rest = unsafe {
+                        ts.line(CFRange {
+                            location: lstart,
+                            length: p.length - lstart,
+                        })
+                    };
+                    let token = unsafe { ellipsis_token(&p.string, lstart) };
+                    // SAFETY: valid line.
+                    let expected = unsafe {
+                        rest.truncated_line(width as f64, CTLineTruncationType::End, Some(&token))
+                    };
+                    let got_runs: Vec<(i64, i64)> = non_token_runs(&last.line)
+                        .iter()
+                        .map(|r| (r.location as i64, (r.location + r.length) as i64))
+                        .collect();
+                    let exp_runs: Vec<(i64, i64)> = expected
+                        .as_ref()
+                        .map(|l| {
+                            non_token_runs(l)
+                                .iter()
+                                .map(|r| (r.location as i64, (r.location + r.length) as i64))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    assert_eq!(
+                        got_runs, exp_runs,
+                        "original path changed for {text:?} lines={max_lines} w={width}"
+                    );
+                    let _ = (ts, core);
+                }
+            }
+        }
+        // `The quick brown fox…` must fill the line rather than leaving a gap.
+        let (_, laid, _) = lay_case(
+            "The quick brown fox jumps over",
+            EllipsizeMode::Tail,
+            1,
+            80.0,
+            None,
+        );
+        let lines = engine_lines_width(&laid);
+        assert!(
+            lines[0].1 <= 80.5 && lines[0].1 > 50.0,
+            "line width should fill box: {lines:?}"
+        );
+    }
+
+    fn engine_lines_width(laid: &TextLayout) -> Vec<(f32, f32)> {
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        core.lines
+            .iter()
+            .map(|l| {
+                // SAFETY: valid line.
+                let w = unsafe {
+                    l.line.typographic_bounds(
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                (l.origin.x as f32, w as f32)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn space_before_hard_break_is_not_drawn_before_ellipsis() {
+        let (_, laid, _) = lay_case("First \nSecond", EllipsizeMode::Tail, 1, 200.0, None);
+        assert_runs_within(&laid, 0, 0, 5, true);
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        let runs = non_token_runs(&core.lines[0].line);
+        let max_b = runs
+            .iter()
+            .map(|r| r.location + r.length)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_b, 5, "trailing space before break excluded: {runs:?}");
+    }
+
+    #[test]
+    fn empty_second_line_draws_bare_ellipsis_like_browser() {
+        let (engine, laid, h) = lay_case("First\n\nThird", EllipsizeMode::Tail, 2, 200.0, None);
+        assert!((h - 40.0).abs() < 0.1, "2-line measured height {h}");
+        assert_eq!(engine.lines(&laid).len(), 2);
+        assert_runs_within(&laid, 0, 0, 6, false);
+        // Line 2 is empty (`\n`): draws only `…` with no non-token characters.
+        assert_runs_within(&laid, 1, 6, 6, true);
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        assert!(non_token_runs(&core.lines[1].line).is_empty());
     }
 }

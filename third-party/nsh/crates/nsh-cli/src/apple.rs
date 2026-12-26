@@ -141,15 +141,16 @@ pub(crate) struct AppleConfig {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LaunchScreen {
     /// The screen's color (`"#131312"`, or `{ "light": .., "dark": .. }`).
+    #[serde(default, deserialize_with = "themed")]
     pub(crate) background: Option<Themed<Color>>,
     /// A PNG relative to `nsh.json`, drawn for 3x screens: the system
     /// shows it centered, at a third of its pixel size in points.
+    #[serde(default, deserialize_with = "themed")]
     pub(crate) image: Option<Themed<PathBuf>>,
 }
 
 /// One value for both appearances, or one for each.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Themed<T> {
     /// The value in light and dark appearance.
     Both(T),
@@ -160,6 +161,60 @@ pub(crate) enum Themed<T> {
         /// In dark appearance.
         dark: T,
     },
+}
+
+/// Read the map directly: an untagged enum buffers it, hiding unknown
+/// keys and the path and cause of a bad value from the manifest reader.
+fn themed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Themed<T>>, D::Error> {
+    use serde::de::{self, IntoDeserializer};
+
+    // A null appearance has no value. An absent one has already been
+    // diagnosed and removed by parse_config, so leave out the pair.
+    fn required<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        let value = Option::<T>::deserialize(deserializer)?;
+        value
+            .ok_or_else(|| de::Error::custom("missing value"))
+            .map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+    struct Pair<T> {
+        #[serde(default, deserialize_with = "required")]
+        light: Option<T>,
+        #[serde(default, deserialize_with = "required")]
+        dark: Option<T>,
+    }
+
+    struct Visitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Visitor<T> {
+        type Value = Option<Themed<T>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string or an object with `light` and `dark`")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            T::deserialize(value.into_deserializer()).map(|value| Some(Themed::Both(value)))
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            let Pair { light, dark } =
+                Pair::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            Ok(light
+                .zip(dark)
+                .map(|(light, dark)| Themed::Each { light, dark }))
+        }
+    }
+    deserializer.deserialize_any(Visitor(std::marker::PhantomData))
 }
 
 impl<T> Themed<T> {
@@ -224,6 +279,10 @@ impl LaunchScreen {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MacosConfig {
+    /// The files macOS packages ship besides `nsh.json` `assets`, relative to
+    /// `nsh.json` ([`crate::app_assets`]).
+    #[serde(default)]
+    pub(crate) assets: Vec<PathBuf>,
     /// Keys added to the app's `Info.plist`.
     #[serde(default)]
     pub(crate) info_plist: serde_json::Map<String, serde_json::Value>,

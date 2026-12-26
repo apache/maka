@@ -485,8 +485,7 @@ absent Left item
 tap text:Open thirds
 expect Third default
 prop id:third-none animation none
-# "slide" is the platform's push transition, as "default".
-prop id:third-slide animation default
+prop id:third-slide animation slide
 prop id:third-default animation default
 prop id:third-none popOnBack false
 covers [nsh/base] NavPage
@@ -845,7 +844,6 @@ covers [props] TextView.renderImage
 covers [events] TextView.onLinkPress
 covers [events] TextView.onCodeBlockAction
 covers [events] TextView.onImagePress
-covers [props] TextView.contextMenu
 # base-selectable-view
 tap id:case-base-selectable-view
 # One area around a text, a TextView, a label kept out and an inner
@@ -857,6 +855,7 @@ expect Area label
 expect Inner text
 expect Own selection
 expect Outside text
+expect App menu text
 prop id:area selectableView true
 prop id:inner selectableView true
 prop id:own selectableView true
@@ -895,6 +894,7 @@ event id:own onSelectionChange text=
 expect Own read: nothing
 expect Area selected: nothing
 covers [events] onSelectionChange
+covers [props] contextMenu
 # base-popups
 tap id:case-base-popups
 # Shown at first: a controlled popover, one with `defaultOpen`, a tooltip
@@ -2144,6 +2144,35 @@ covers [events] onChange
 covers [events] OtpInput.onComplete
 covers [events] onFocus
 covers [events] onBlur
+# base-shortcut-input
+tap id:case-base-shortcut-input
+# A button for screen readers, named for the command; the placeholder
+# while it holds no shortcut (`data-empty:`).
+expect Shortcut []
+expect Record
+prop label:"New Tab" role button
+prop label:"New Tab" accessibilityLabel New Tab
+style id:shortcut opacity 0.5
+frame id:shortcut 0 20 390 30
+# Its own shortcut, disabled, shown as menus show it.
+expect F5
+prop label:Reload accessibilityState disabled=true
+# Focused, it records; blurred, it stops. (Recording itself is a key
+# down with modifiers, which this script's `key` step does not send:
+# `crates/nsh-base/tests/base/shortcut_input.rs` covers it.)
+event id:shortcut onFocus
+expect Focused yes
+event id:shortcut onBlur
+expect Focused no
+expect Shortcut []
+covers [nsh/base] ShortcutInput
+covers [props] value
+covers [props] defaultValue
+covers [props] placeholder
+covers [props] disabled
+covers [props] accessibilityLabel
+covers [events] onFocus
+covers [events] onBlur
 # base-pagination
 tap id:case-base-pagination
 # A navigation landmark named by `accessibilityLabel`; page 5 of 20 with
@@ -2217,15 +2246,18 @@ tap id:disable
 prop label:Previous accessibilityState {}
 # `renderItem` draws every item from its state: its kind and page, the
 # current one, what takes no press, the pages an ellipsis leaves out.
+# As many pages show near either end as in the middle.
 expect previous 1 off
 expect page 1 now
 expect page 3
-expect 4-9999 hidden
+expect page 4
+expect 5-9999 hidden
 expect page 10000
 expect next 2
 tap text:page 10000
 expect page 10000 now
-expect 2-9997 hidden
+expect 2-9996 hidden
+expect page 9997
 expect next 10000 off
 expect previous 9999
 covers [nsh/base] Pagination
@@ -4911,8 +4943,9 @@ expect Accepted: println
 type label:Complete .
 expect Requested: 2 - character
 tap text:private
-expect Completed: println.private
-expect Accepted: private
+# additionalTextEdits apply to the text before the completion.
+expect Completed: use io; println.private
+expect Accepted: private with use io;
 # A pause in typing asks for an inline completion, shown at the caret.
 type label:Complete (
 expect Inlined: 1
@@ -5008,6 +5041,33 @@ expect Rows: 80 130
 covers [props] Editor.blocks
 covers [props] Editor.renderBlock
 
+# base-editor-view-state
+tap id:case-base-editor-view-state
+# Shown before the tap: the case before has a view named `measure` too.
+expect Reports: 52-60
+# The text opens with the app's folds and its line at the top.
+tap id:measure
+expect Top: 50 Folds: 52-60
+# A new text with its own folds and line at the top.
+tap id:switch
+tap id:measure
+expect Top: 22 Folds: 22-30
+# Restoring only the folds keeps the current scroll.
+tap id:reader
+tap id:switch-bare
+tap id:measure
+expect Top: 30 Folds: 70-80
+expect Reports: 52-60 | none | 22-30 | none | 70-80
+# A new text and its line at the top, in the app's own batch after an await:
+# the line is at the top.
+tap id:reveal
+tap id:measure
+expect Top: 90 Folds: 70-80
+# An edit at the end preserves the current view.
+tap id:stale
+tap id:measure
+expect Top: 90 Folds: 70-80
+
 # base-editor-props
 tap id:case-base-editor-props
 # The first editor's text is in the app's font, its rows the app's
@@ -5038,6 +5098,14 @@ expect Tabbed: "\t"
 # Moving the caret down keeps two rows below it in view.
 tap id:surround
 expect Read: scroll 160
+# A function gives the line numbers' texts, and another one replaces them;
+# the press still reports the editor's line.
+expect here 0
+expect away 2
+tap text:away 2
+expect here 2
+expect away 2
+absent here 0
 covers [props] Editor.fontFamily
 covers [props] Editor.fontSize
 covers [props] Editor.lineHeight
@@ -5069,6 +5137,22 @@ expect ReportPaste: insert:ok html 0 files 0 tooLarge 0 uris 0
 expect ReportValue: okinit
 covers [events] onPaste
 covers [props] pasteBehavior
+
+# base-editor-offset
+tap id:case-base-editor-offset
+# The point is over the third row before the scroll and the sixth after
+# the ancestor scrolls the editor up by 60 points, with the app's own
+# view over the editor (a cell's shield) taking its presses.
+expect Offset: none
+tap id:query
+expect Offset: 12
+scroll id:scroll 0 60
+tap id:query
+expect Offset: 30
+scroll id:scroll 0 0
+tap id:query
+expect Offset: 12
+covers [nsh/base] Editor
 
 # base-diff
 tap id:case-base-diff
@@ -5227,6 +5311,13 @@ tap id:sort:name
 expect Sorted: name descending
 tap id:sort:name
 expect Sorted: cleared
+# Same definition indexes, new keys: the title and sort button move together.
+tap id:swap-columns
+absent Name
+tap text:Fruit
+expect Column: 1 1
+tap id:sort:name
+expect Sorted: name ascending
 covers [events] DataTable.onRowPress
 covers [events] DataTable.onColumnPress
 covers [props] DataTable.cellClasses
@@ -5240,6 +5331,47 @@ covers [props] DataTable.sort
 covers [props] DataTable.renderCell
 covers [events] DataTable.onSortChange
 covers [events] DataTable.onVisibleRowsChange
+
+# base-data-table-render
+tap id:case-base-data-table-render
+expect Custom action:0 go0 old
+expect fruit0
+style text:fruit0 fontFamily Menlo
+style text:fruit0 fontSize 18
+style text:fruit0 textAlign right
+absent Custom name:0 fruit0 old
+tap id:custom-action-0
+expect Pressed: action:0
+expect Selected: none
+tap text:fruit0
+expect Selected: 0:1
+tap id:toggle-render
+expect Custom name:0 fruit0 old
+tap id:toggle-render
+expect fruit0
+absent Custom name:0 fruit0 old
+tap id:reverse
+tap id:dump
+expect Dump: Name,Action / fruit0,go0
+tap id:toggle-hidden
+absent Custom action:0 go0 old
+expect fruit0
+tap id:toggle-hidden
+expect Custom action:0 go0 old
+tap id:update
+expect Custom action:0 go0 new
+expect fruit0
+tap id:jump
+expect Custom action:80 go80 new
+expect fruit80
+absent Custom name:80 fruit80 new
+tap id:custom-action-80
+expect Pressed: action:80
+tap id:top
+expect Custom action:0 go0 new
+expect fruit0
+covers [props] DataTable.columns
+covers [props] DataTable.renderCell
 
 # base-data-table-props
 tap id:case-base-data-table-props
@@ -5270,6 +5402,13 @@ style parent:parent:text:fig backgroundColor #110000ff
 expect No fruit
 expect Fetching fruit
 expect More: 1
+# Changing the key sequence moves both titles and cells without a drag event.
+tap id:reverse
+tap id:dump
+expect Order: Qty,Name / 1,apple moves: 0
+tap id:reverse
+tap id:dump
+expect Order: Name,Qty / apple,1 moves: 0
 covers [props] DataTable.groups
 covers [props] DataTable.renderHeaderCell
 covers [props] DataTable.fontSize
@@ -5287,6 +5426,7 @@ covers [props] DataTable.hasMore
 tap id:case-base-data-table-rows
 # Rows and titles of the app's heights, cells in its font.
 expect apple
+expect red pear
 frame parent:parent:text:apple 0 0 120 40
 frame parent:parent:text:fig 0 40 120 40
 frame parent:text:Name 0 0 120 50
@@ -5331,6 +5471,23 @@ key enter
 expect Activated: 1
 covers [events] DataTable.onRowActivate
 
+# base-data-table-scroll
+# Both axes exceed the native scroll limit. The ref and the event use
+# logical points even when the native scroll views use scaled offsets.
+tap id:case-base-data-table-scroll
+expect Body 0,0 4000000x4000000 in 300x160
+tap id:partial
+expect Body 17,9 4000000x4000000 in 300x160
+tap id:read
+expect Read 17,9
+tap id:resize
+expect Body 17,9 3500000x4000000 in 300x160
+tap id:edge
+expect Body 0,3999840 3500000x4000000 in 300x160
+tap id:read
+expect Read 0,3999840
+covers [events] onScroll
+
 # base-data-table-fit-grow
 tap id:case-base-data-table-fit-grow
 # The name column fits its text once the rows come; the qty column grows
@@ -5345,14 +5502,25 @@ tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
+expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Link label: https://example.org /guide Guide
+expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png
 expect Destination tabs: true true
 expect Destination controls: true true
 expect Title blank lines: true true
+expect Label blank lines: /doc true /map.png true
 expect Literal entities: /&copy; /&#35;.png &amp;
+expect Paragraph indentation: 4 true
+expect Paragraph trailing whitespace: 1 true
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
+expect Heading whitespace: heading 2 true
+expect Multiline heading: 1 heading 2 true
+expect List item blocks: 1 heading blockquote codeBlock bulletList
+expect Adjacent lists: 2 1 5
+expect Code language: codeBlock a`b hello heading
+expect Code language whitespace: Objective C true two
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -5380,6 +5548,7 @@ expect Dispatch: all xy
 expect Node: true node
 expect Items: true true
 expect Takeover: true 1 ba
+expect Hooks: true filter:a append:a ba
 expect Empty: true
 expect Page: null null ab
 expect Positions: paragraph true RangeError RangeError RangeError RangeError TypeError TypeError
@@ -5570,6 +5739,8 @@ tap id:case-base-rich-editor-kit
 tap text:RunKit
 expect Kit: true true true
 expect Configure: false true unknown
+expect Block image: true false
+expect Inline image saved: true <p>a</p><img src="a.png"><p>b</p>
 expect Extension: bold mark 100 true
 expect Extend: 200 underline true
 expect Define: HEY extension xHI
@@ -5699,6 +5870,30 @@ absent Ticker IBMX selected
 tap text:UndoTicker
 expect Ticker IBMX selected
 covers [nsh/base] RichNodeViewProps
+
+# base-rich-editor-decoration-view
+tap id:case-base-rich-editor-decoration-view
+# The app's component is drawn in the text, once.
+expect 3 references
+expect DecorationViewFacts: true true missing refused
+expect DecorationViewMounts: 1 pos none
+# An edit before it moves it, and it is not in the document's text.
+tap text:TypeBeforeReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 8 in Go Plan
+# Set again elsewhere with the same key, it is kept.
+tap text:MoveReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 3 in Go Plan
+tap text:ClearReferences
+absent 3 references
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos null in Go Plan
+# A transaction the app commits later brings the component with it.
+absent Shown later
+tap text:CommitHeld
+expect Shown later
+covers [nsh/base] RichDecorationViewProps
 
 # base-rich-editor-paste-hooks
 tap id:case-base-rich-editor-paste-hooks
@@ -5970,6 +6165,15 @@ expect line 41
 tap id:reveal-patch
 expect Patch scrolled: 220
 expect b22
+# A card under row 39, between the row at the top of the revealed view (760)
+# and the line, is filled 100 ms after the reveal (200 points): the row at
+# the top does not move, so only aiming at the line again gets the view to
+# where the card's whole height puts it (row 40, 800 + 200, centered in
+# 100), not where the empty card did.
+tap id:reveal-late
+wait 600
+expect Late card
+expect Late scrolled: 960 1400
 covers [nsh/base] DiffView
 
 # base-rich-editor-content-size
@@ -6190,6 +6394,24 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-menu-header
+tap id:case-base-menu-header
+absent MhSortBy
+# The menu's sheet, from its top: the grabber (16), the header, the items.
+tap id:mh-menu
+expect MhSortBy
+expect MhName
+frame id:mh-header 0 0 390 24
+frame parent:id:mh-header 0 16 390 24
+# A choice closes it; the header comes with the next opening.
+tap text:MhName
+absent MhSortBy
+tap id:mh-menu
+expect MhSortBy
+tap text:MhName
+absent MhSortBy
+covers [props] Menu.header
+covers [props] ContextMenu.header
 # base-dropdown-presentation
 tap id:case-base-dropdown-presentation
 expect Presentation: popover
@@ -6219,6 +6441,33 @@ expect DpDateHeader
 frame parent:parent:text:DpDateHeader 20 167 120 100
 tap id:dp-date
 absent DpDateHeader
+# base-dropdown-header
+tap id:case-base-dropdown-header
+absent DhPickFood
+# The select's sheet, from its top: the header, the search field, the rows.
+tap id:dh-select
+expect DhPickFood
+frame id:dh-select-header 0 0 390 24
+frame id:dh-search 0 24 390 26
+frame scroll:label:DhApple 0 50 390 30
+# A choice closes both.
+tap text:DhApple
+absent DhPickFood
+# It is there again at the next opening.
+tap id:dh-select
+expect DhPickFood
+tap text:DhApple
+absent DhPickFood
+# The combobox's sheet: the header, the rows, the footer.
+tap id:dh-combobox
+expect DhPickTag
+frame id:dh-combobox-header 0 0 390 24
+frame scroll:label:DhRust 0 24 390 30
+frame parent:parent:id:dh-combobox-footer 0 54 390 20
+tap text:DhRust
+absent DhPickTag
+covers [props] Select.header
+covers [props] Combobox.header
 # base-text-view-search
 tap id:case-base-text-view-search
 # The plain text the ranges are of: the filler paragraph (40 times 34

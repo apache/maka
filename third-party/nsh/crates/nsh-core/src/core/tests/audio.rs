@@ -3,9 +3,14 @@ use std::{
     time::Duration,
 };
 
-use super::*;
+use super::{videos::Cache, *};
 use crate::{
-    audio::{AudioBackend, AudioCommand, AudioEvent, AudioSink, MAX_DECODED_BYTES},
+    audio::{
+        AudioBackend, AudioCommand, AudioError, AudioEvent, AudioEvents, AudioSink,
+        MAX_DECODED_BYTES, PlayerSettings,
+    },
+    element::{Action, AudioAction},
+    image::ImageData,
     prelude::*,
 };
 
@@ -548,4 +553,212 @@ fn a_player_opens_the_url_the_check_granted() {
         audio.log().first().map(String::as_str),
         Some("open https://example.com/voice.m4a false")
     );
+}
+
+/// A core whose platform plays sound.
+fn speaker() -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        audio: true,
+        ..Default::default()
+    });
+    c
+}
+
+fn act(c: &mut Core<FakeEngine>, action: AudioAction) {
+    c.components.executor.act(Action::Audio(action));
+    c.run_component_tasks();
+}
+
+/// Opens a player of `src` as `audio_player` does.
+fn open(c: &mut Core<FakeEngine>, src: &str, blob: Option<&[u8]>) -> (u32, AudioEvents) {
+    let id = crate::audio::ids();
+    let (sink, events) = crate::audio::channel();
+    let command = AudioCommand::Open {
+        id,
+        src: src.into(),
+        settings: PlayerSettings::default(),
+    };
+    let blob = blob.map(|b| ("audio/mpeg".to_owned(), ImageData::from(b.to_vec())));
+    act(
+        c,
+        AudioAction::Open {
+            command,
+            sink,
+            blob,
+        },
+    );
+    (id, events)
+}
+
+fn send(c: &mut Core<FakeEngine>, command: AudioCommand) {
+    act(c, AudioAction::Command(command));
+}
+
+/// What the platform was asked since the last call.
+fn asked(c: &mut Core<FakeEngine>) -> Vec<AudioCommand> {
+    c.run_component_tasks();
+    c.commit()
+        .map_or_else(Vec::new, |batch| batch.items)
+        .into_iter()
+        .filter_map(|i| match i {
+            MountItem::Command {
+                command: Command::Audio(command),
+                ..
+            } => Some(command),
+            _ => None,
+        })
+        .collect()
+}
+
+fn wait_asked(c: &mut Core<FakeEngine>) -> Vec<AudioCommand> {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let commands = asked(c);
+        if !commands.is_empty() {
+            return commands;
+        }
+        assert!(std::time::Instant::now() < end, "nothing asked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn opened(commands: &[AudioCommand]) -> std::path::PathBuf {
+    match commands.first() {
+        Some(AudioCommand::Open { src, .. }) => src.into(),
+        _ => panic!("no open: {commands:?}"),
+    }
+}
+
+const WAV: &str = "data:audio/wav;base64,AAECAw==";
+
+#[test]
+fn a_data_player_plays_from_a_file() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, _events) = open(&mut c, WAV, None);
+    assert_eq!(asked(&mut c), []);
+    assert!(!cache.0.join("media").exists());
+    send(&mut c, AudioCommand::Resume { id });
+    let commands = wait_asked(&mut c);
+    let path = opened(&commands);
+    assert!(path.starts_with(cache.0.join("media")), "{path:?}");
+    assert_eq!(path.extension().unwrap(), "wav");
+    assert_eq!(std::fs::read(&path).unwrap(), [0, 1, 2, 3]);
+    assert_eq!(commands[1..], [AudioCommand::Resume { id }]);
+    // From here on commands go straight out.
+    send(&mut c, AudioCommand::Pause { id });
+    assert_eq!(asked(&mut c), [AudioCommand::Pause { id }]);
+    send(&mut c, AudioCommand::Close { id });
+    assert_eq!(asked(&mut c), [AudioCommand::Close { id }]);
+    assert!(cache.files().is_empty());
+}
+
+#[test]
+fn a_blob_player_plays_from_a_file_of_its_type() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, _events) = open(&mut c, "blob:nsh://app/1", Some(&[7, 8]));
+    send(&mut c, AudioCommand::Preload { id });
+    let path = opened(&wait_asked(&mut c));
+    assert_eq!(path.extension().unwrap(), "mp3");
+    assert_eq!(std::fs::read(&path).unwrap(), [7, 8]);
+    drop(c);
+    assert!(cache.files().is_empty());
+}
+
+#[test]
+fn what_is_asked_while_the_file_is_written_follows_the_open() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, _events) = open(&mut c, WAV, None);
+    let settings = PlayerSettings {
+        volume: 0.5,
+        ..Default::default()
+    };
+    let seek = |secs| AudioCommand::Seek {
+        id,
+        position: Duration::from_secs(secs),
+    };
+    send(&mut c, seek(1));
+    send(&mut c, seek(2));
+    send(&mut c, AudioCommand::Set { id, settings });
+    assert!(!cache.0.join("media").exists());
+    send(&mut c, AudioCommand::Resume { id });
+    send(&mut c, AudioCommand::Resume { id });
+    let commands = wait_asked(&mut c);
+    let src = opened(&commands).to_str().unwrap().to_owned();
+    assert_eq!(
+        commands,
+        [
+            AudioCommand::Open { id, src, settings },
+            seek(2),
+            AudioCommand::Resume { id },
+        ]
+    );
+}
+
+#[test]
+fn closing_a_player_leaves_no_file() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, _events) = open(&mut c, WAV, None);
+    send(&mut c, AudioCommand::Close { id });
+    assert_eq!(asked(&mut c), []);
+    assert!(!cache.0.join("media").exists());
+
+    // Closed while it is written: the late file is dropped.
+    let (id, _events) = open(&mut c, WAV, None);
+    send(&mut c, AudioCommand::Preload { id });
+    send(&mut c, AudioCommand::Close { id });
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !(cache.0.join("media").exists() && cache.files().is_empty()) {
+        assert!(std::time::Instant::now() < end, "{:?}", cache.files());
+        assert_eq!(asked(&mut c), []);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_malformed_data_uri_fails_the_player() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, mut events) = open(&mut c, "data:audio/wav;base64,@secret@", None);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    // And again at the next `play()`.
+    for _ in 0..2 {
+        send(&mut c, AudioCommand::Resume { id });
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let event = loop {
+            assert_eq!(asked(&mut c), []);
+            if let std::task::Poll::Ready(event) = events.poll_next(&mut cx) {
+                break event;
+            }
+            assert!(std::time::Instant::now() < end, "no failure");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let Some(AudioEvent::Failed { error, message }) = event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(error, AudioError::NotSupported);
+        assert!(!message.contains("secret"), "{message}");
+    }
+    assert!(cache.files().is_empty());
+}
+
+#[test]
+fn a_backend_gets_a_data_uri_as_written() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let audio = FakeAudio::new();
+    let mut c = core();
+    c.set_audio(Some(audio.clone()));
+    let _player = open(&mut c, WAV, None);
+    assert_eq!(audio.log(), [format!("open {WAV} false")]);
+    assert!(!cache.0.join("media").exists());
 }

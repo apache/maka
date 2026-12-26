@@ -10,7 +10,7 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    Accessibility, AccessibilityCurrent, AccessibilityRole, Checked, ClipInset, EventKind,
+    Accessibility, AccessibilityCurrent, AccessibilityRole, Checked, ClipPath, EventKind,
     EventMask, EventPayload, FadingEdge, NodeId, PayloadValue, PointerEvents, Points, ViewProps,
     keymap::Keystroke,
     scroll::{EdgeFade, fading_edges},
@@ -44,9 +44,23 @@ use crate::target::EventTarget;
 struct NshScrollViewIvars {
     /// Outer scroll mask currently owned by [`crate::visual::Visual`].
     mask: RefCell<Option<Weak<CALayer>>>,
+    /// Viewport-fixed decoration overlays and backdrop layer, if any
+    /// ([`set_viewport_layers`]).
+    fixed_layers: RefCell<Option<FixedLayers>>,
     /// Its fading edges (`fadingEdgeLength`), while it has any
     /// ([`set_fade`]).
     fade: RefCell<Option<Fade>>,
+}
+
+/// The layers a scroll view keeps at its viewport (`front` and `back`
+/// overlays, and a backdrop effect view's layer) and whether each mirrors a
+/// `bounds.origin` animation.
+#[derive(Default)]
+struct FixedLayers {
+    front: Option<Weak<CALayer>>,
+    back: Option<Weak<CALayer>>,
+    backdrop: Option<Weak<CALayer>>,
+    mirrored: [bool; 3],
 }
 
 /// A scroll view's fading edges: a gradient masking the view that holds
@@ -122,6 +136,7 @@ define_class!(
             // SAFETY: calling UIScrollView's implementation.
             let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
             self.sync_mask();
+            self.sync_viewport_layers();
             self.sync_fade();
         }
 
@@ -163,6 +178,45 @@ impl NshScrollView {
         }
         crate::decor::quiet(|| mask.setPosition(self.bounds().origin));
         self.follow_origin(&mask);
+    }
+
+    /// Keeps the fixed decoration layers (and a backdrop effect layer) at
+    /// the viewport, like the mask. Nothing is clipped to the overlays.
+    fn sync_viewport_layers(&self) {
+        let mut slot = match self.ivars().fixed_layers.try_borrow_mut() {
+            Ok(slot) => slot,
+            Err(_) => return,
+        };
+        let Some(fixed) = slot.as_mut() else { return };
+        let layers = [
+            fixed.front.as_ref().and_then(Weak::load),
+            fixed.back.as_ref().and_then(Weak::load),
+            fixed.backdrop.as_ref().and_then(Weak::load),
+        ];
+        if layers.iter().all(Option::is_none) {
+            return;
+        }
+        let origin = self.bounds().origin;
+        // SAFETY: plain Core Animation getter on the view's layer.
+        let animating =
+            unsafe { self.layer().animationForKey(ns_string!("bounds.origin")) }.is_some();
+        for (i, l) in layers.iter().enumerate() {
+            let Some(l) = l else { continue };
+            // Overlays anchor at (0, 0); a view's layer anchors at (0.5, 0.5).
+            let target = if i == 2 {
+                let size = l.bounds().size;
+                CGPoint::new(origin.x + size.width / 2.0, origin.y + size.height / 2.0)
+            } else {
+                origin
+            };
+            if l.position() != target {
+                crate::decor::quiet(|| l.setPosition(target));
+            }
+            if fixed.mirrored[i] || animating {
+                self.follow_origin(l);
+            }
+            fixed.mirrored[i] = animating;
+        }
     }
 
     /// Mirrors a running `bounds.origin` animation (UIKit's keyboard
@@ -500,6 +554,29 @@ pub(crate) fn set_scroll_mask(view: &UIView, mask: Option<&CALayer>) {
     }
 }
 
+/// Keeps the given decoration overlays and backdrop layer of a scroll view at
+/// its viewport while the content scrolls; all `None` lets go of them.
+pub(crate) fn set_viewport_layers(
+    view: &UIView,
+    front: Option<&CALayer>,
+    back: Option<&CALayer>,
+    backdrop: Option<&CALayer>,
+) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        if front.is_none() && back.is_none() && backdrop.is_none() {
+            scroll.ivars().fixed_layers.replace(None);
+        } else {
+            scroll.ivars().fixed_layers.replace(Some(FixedLayers {
+                front: front.map(Weak::new),
+                back: back.map(Weak::new),
+                backdrop: backdrop.map(Weak::new),
+                mirrored: [true; 3],
+            }));
+        }
+        scroll.sync_viewport_layers();
+    }
+}
+
 pub(crate) fn sync_scroll_mask(view: &UIView) {
     if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
         scroll.sync_mask();
@@ -568,7 +645,7 @@ pub(crate) struct NshViewIvars {
     overflow: std::cell::Cell<Option<CGRect>>,
     /// `clipPath`: outside it, touches reach neither the view nor its
     /// subviews.
-    clip: std::cell::Cell<Option<ClipInset>>,
+    clip: RefCell<Option<ClipPath>>,
     /// The view that holds the children inside interactive glass
     /// (`Decor::set_glass`): a touch on it, between the children, is a touch
     /// on this view, which must land inside the glass for it to react.
@@ -580,6 +657,18 @@ pub(crate) struct NshViewIvars {
     /// A header bar button's custom view: its width and height constraints
     /// (the bar sizes such a view with Auto Layout).
     size: RefCell<Option<[Retained<NSLayoutConstraint>; 2]>>,
+    /// Invisible `UITextField` proxy created only while this view listens
+    /// with `onTextInput` and holds focus.
+    ime_field: RefCell<Option<Retained<crate::input::CustomImeField>>>,
+    /// True while handing first responder from this view to its own
+    /// `ime_field`, suppressing a spurious blur.
+    ime_redirect: std::cell::Cell<bool>,
+    /// True while restoring first responder from `ime_field` back to this
+    /// view when `onTextInput` is removed, suppressing a duplicate `onFocus`.
+    ime_restoring: std::cell::Cell<bool>,
+    /// True while `ime_field` gives up first responder: UIKit offers it to
+    /// the nearest view around it, this one, which is losing the focus too.
+    ime_leaving: std::cell::Cell<bool>,
 }
 
 define_class!(
@@ -754,13 +843,23 @@ define_class!(
         /// `onFocus` report it, as an input's do.
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
-            let was = self.isFirstResponder();
-            // SAFETY: calling the superclass implementation.
-            let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
-            if accepted && !was {
-                self.focus_changed(true);
+            if self.ivars().ime_leaving.get() {
+                false
+            } else if self.holds_ime_focus() {
+                // It has the focus already, through its input method proxy.
+                true
+            } else {
+                let was = self.isFirstResponder();
+                // SAFETY: calling the superclass implementation.
+                let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+                if accepted && !was && !self.ivars().ime_restoring.get() {
+                    self.focus_changed(true);
+                    if self.events().contains(EventKind::TextInput) {
+                        self.activate_ime_field();
+                    }
+                }
+                accepted
             }
-            accepted
         }
 
         /// The keyboard focus left the view: no key release is invented for
@@ -770,8 +869,12 @@ define_class!(
             // SAFETY: calling the superclass implementation.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
             // A component's view handing the focus to its component's own
-            // views keeps NSH's focus.
-            if resigned && !crate::component::handing_in(self.id()) {
+            // views keeps NSH's focus; so does handing off to this view's
+            // own hidden IME proxy.
+            if resigned
+                && !self.ivars().ime_redirect.get()
+                && !crate::component::handing_in(self.id())
+            {
                 self.focus_changed(false);
                 if let Some(target) = self.keyboard_target() {
                     // On the next turn the root takes the keys back only if
@@ -969,7 +1072,7 @@ impl NshView {
 
     /// The point is outside the view's `clipPath`.
     fn clipped_out(&self, point: CGPoint) -> bool {
-        self.ivars().clip.get().is_some_and(|clip| {
+        self.ivars().clip.borrow().as_ref().is_some_and(|clip| {
             let b = self.bounds();
             let size =
                 nsh_core::geometry::size(Points(b.size.width as f32), Points(b.size.height as f32));
@@ -1151,6 +1254,9 @@ impl NshView {
         let late = self.late_step_value(&props);
         *self.ivars().props.borrow_mut() = props;
         *self.ivars().control.borrow_mut() = Some(control.clone());
+        if !self.is_focus_stop() {
+            self.drop_ime_field();
+        }
         if let Some(value) = late {
             crate::system::announce(&value);
         }
@@ -1161,6 +1267,14 @@ impl NshView {
     /// both alive.
     pub(crate) fn set_target(&self, target: &EventTarget) {
         *self.ivars().target.borrow_mut() = Some(Weak::new(target));
+    }
+
+    /// VoiceOver, Tab and UIKit's focus engine find nothing in the view from
+    /// now on (they ask its props).
+    pub(crate) fn retire(&self) {
+        let accessibility = &mut self.ivars().props.borrow_mut().accessibility;
+        accessibility.hidden = true;
+        accessibility.state.disabled = true;
     }
 
     /// The events the app listens to (`MountItem::Events`).
@@ -1355,6 +1469,149 @@ impl NshView {
         target.view_focused(self.id(), focused, self.events());
     }
 
+    pub(crate) fn focus_changed_from_ime(&self, focused: bool) {
+        self.focus_changed(focused);
+        if !focused && let Some(target) = self.keyboard_target() {
+            target.restore_root_focus_for(self);
+        }
+    }
+
+    fn activate_ime_field(&self) {
+        if self.window().is_none() {
+            return;
+        }
+        let field = {
+            let mut slot = self.ivars().ime_field.borrow_mut();
+            let field = slot
+                .get_or_insert_with(|| crate::input::CustomImeField::new(self.mtm()))
+                .clone();
+            if field.superview().is_none() {
+                self.addSubview(&field);
+            }
+            field
+        };
+        if field.isFirstResponder() {
+            return;
+        }
+        self.ivars().ime_redirect.set(true);
+        let _ = field.becomeFirstResponder();
+        self.ivars().ime_redirect.set(false);
+    }
+
+    /// `ime_field` took first responder: reported unless this view handed
+    /// it over, having reported the focus itself. UIKit also gives it back
+    /// to the field directly, as after a back swipe that is cancelled.
+    pub(crate) fn ime_field_focused(&self) {
+        if !self.ivars().ime_redirect.get() {
+            self.focus_changed(true);
+        }
+    }
+
+    pub(crate) fn set_ime_leaving(&self, leaving: bool) {
+        self.ivars().ime_leaving.set(leaving);
+    }
+
+    /// Whether the view has the focus through its `ime_field`.
+    fn holds_ime_focus(&self) -> bool {
+        self.ivars()
+            .ime_field
+            .borrow()
+            .as_ref()
+            .is_some_and(|field| field.isFirstResponder())
+    }
+
+    /// Detaches `ime_field` as the view loses the focus or goes away: its
+    /// composition is cancelled, and a focus it held is reported lost.
+    fn drop_ime_field(&self) {
+        let field = self.ivars().ime_field.borrow_mut().take();
+        if let Some(field) = field {
+            let had_focus = field.isFirstResponder();
+            field.detach();
+            if had_focus {
+                self.focus_changed_from_ime(false);
+            }
+        }
+    }
+
+    /// Synchronizes the hidden IME proxy after `onTextInput` is added or
+    /// removed while this view is mounted.
+    pub(crate) fn sync_ime(&self) {
+        let listens = self.events().contains(EventKind::TextInput);
+        if listens {
+            if self.isFirstResponder() {
+                self.activate_ime_field();
+            }
+            return;
+        }
+        let field = self.ivars().ime_field.borrow_mut().take();
+        if let Some(field) = field {
+            let had_focus = field.isFirstResponder();
+            field.detach();
+            if had_focus {
+                self.ivars().ime_restoring.set(true);
+                let kept =
+                    self.is_focus_stop() && self.window().is_some() && self.becomeFirstResponder();
+                self.ivars().ime_restoring.set(false);
+                if !kept {
+                    self.focus_changed_from_ime(false);
+                }
+            }
+        }
+    }
+
+    /// Resigns keyboard focus whether held directly by this view or by its
+    /// hidden [`crate::input::CustomImeField`] proxy.
+    pub(crate) fn resign_focus(&self) -> bool {
+        let field = self.ivars().ime_field.borrow().clone();
+        if let Some(field) = field
+            && field.isFirstResponder()
+        {
+            return field.resignFirstResponder();
+        }
+        self.resignFirstResponder()
+    }
+}
+
+/// Whether `root` or any descendant `NshView` (even across intermediate
+/// `UIView` containers such as `UIScrollView`) has a focused `CustomImeField`.
+pub(crate) fn has_focused_ime_in(root: &UIView) -> bool {
+    if let Some(view) = root.downcast_ref::<NshView>()
+        && view.holds_ime_focus()
+    {
+        return true;
+    }
+    for subview in root.subviews().iter() {
+        if has_focused_ime_in(&subview) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cancels and detaches any active `CustomImeField` in `root`'s UIView subtree.
+pub(crate) fn cancel_ime_in(root: &UIView) {
+    if let Some(view) = root.downcast_ref::<NshView>() {
+        view.drop_ime_field();
+    }
+    for subview in root.subviews().iter() {
+        cancel_ime_in(&subview);
+    }
+}
+
+/// Cancels active custom IME compositions in `root`'s UIView subtree without
+/// detaching proxies (used on app/scene deactivation).
+pub(crate) fn cancel_ime_composition_in(root: &UIView) {
+    if let Some(view) = root.downcast_ref::<NshView>()
+        && let Some(field) = view.ivars().ime_field.borrow().clone()
+    {
+        field.cancel_composition();
+    }
+    for subview in root.subviews().iter() {
+        cancel_ime_composition_in(&subview);
+    }
+}
+
+impl NshView {
     /// The value an `increment` / `decrement` led to, when it arrives after
     /// VoiceOver read the element's value (the action is answered on the
     /// engine thread, so it usually does): VoiceOver reads the value right
@@ -1384,15 +1641,28 @@ impl NshView {
         self.ivars().props.borrow().selectable_view
     }
 
-    /// The app's items of the view's selection menu (`selectionMenu`).
-    pub(crate) fn selection_menu(&self) -> std::sync::Arc<[nsh_core::desktop::MenuItem]> {
-        self.ivars().props.borrow().selection_menu.clone()
+    /// The app's menu replacing the view's selection menu (`contextMenu`):
+    /// `None` keeps the system's own.
+    pub(crate) fn context_menu(&self) -> Option<std::sync::Arc<[nsh_core::desktop::MenuItem]>> {
+        self.ivars().props.borrow().context_menu.clone()
     }
 
     /// The view is a text that continues the one before it
     /// (`ViewProps::continues_text`: a wrapped line's later part).
     pub(crate) fn continues_text(&self) -> bool {
         self.ivars().props.borrow().continues_text
+    }
+
+    /// The line of its area's document the text shows
+    /// (`ViewProps::document_line`).
+    pub(crate) fn document_line(&self) -> Option<u32> {
+        self.ivars().props.borrow().document_line
+    }
+
+    /// Every line the selectable view shows, when it mounts only those in
+    /// view (`ViewProps::selection_document`).
+    pub(crate) fn selection_document(&self) -> Option<nsh_core::selection::SelectionDocument> {
+        self.ivars().props.borrow().selection_document.clone()
     }
 
     /// The area descendants cover outside the bounds, in the view's
@@ -1402,8 +1672,8 @@ impl NshView {
     }
 
     /// `clipPath`: where touches reach the view and its subviews.
-    pub(crate) fn set_clip_path(&self, clip: Option<ClipInset>) {
-        self.ivars().clip.set(clip);
+    pub(crate) fn set_clip_path(&self, clip: Option<ClipPath>) {
+        *self.ivars().clip.borrow_mut() = clip;
     }
 
     /// The view that holds the children inside interactive glass, while

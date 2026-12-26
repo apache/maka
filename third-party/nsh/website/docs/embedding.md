@@ -30,6 +30,10 @@ So:
 
 - **A Swift or Java/Kotlin host loads TSX.** Write the embedded part in TSX, build it with `nsh build` and load the
   bundle into `NshAppView` or `NshView`; a signed package (`nsh publish`) can update it without an app release.
+- **The prebuilt `NativeShell.xcframework` and `nsh.aar` hold no Rust code of yours.** In a mixed TSX + Rust project,
+  the crate's Rust code and the Rust nshm it adds are not in them, so TSX loaded there gets its components from
+  `nsh/base` only. Such an app ships whole: as the APK, `.ipa` or `.app` that `nsh package` builds, or, on iOS, from a
+  host that links Rust (below).
 - **A host with Rust code can mount a Rust root**, the root component of your crate, with no JavaScript VM, and can load
   TSX bundles into the same `AppView`.
 - The desktop `AppView`s are Rust APIs. A desktop app written in Swift, C# or C++ has no host view of its own yet.
@@ -145,8 +149,8 @@ function your crate exports. `AppView::load` runs a TSX bundle in the same view 
    ```
 
 The layout parameters decide the area. The complete sample is `examples/embed-android`; [Android](./android.md#nshview)
-lists the view's methods. The AAR runs TSX; a Rust app ships on Android as the APK `nsh package --target android`
-builds.
+lists the view's methods. The AAR runs TSX only: a Rust app, or a TSX app with Rust code or Rust nshm, ships on
+Android as the APK `nsh package --target android` builds.
 
 ## Desktop
 

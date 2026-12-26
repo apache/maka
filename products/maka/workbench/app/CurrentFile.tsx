@@ -25,11 +25,12 @@ import {
   cleanup,
   computed,
   effect,
+  Image,
   type InputRef,
   inputAction,
   keymap,
-  Overlay,
   platform,
+  resource,
   Scroll,
   signal,
   Text,
@@ -45,13 +46,13 @@ import {
   type EditorRef,
   type EditorSearchResult,
   type EditorSelection,
-  Input,
   MenuItem,
   Popover,
   TextView,
 } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
-import { MarkdownFileEditor } from 'maka/host';
+import { host as nativeHost, MarkdownFileEditor } from 'maka/host';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { settingsValue } from './settingsOperations';
 import type { AgentFileChange, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
@@ -77,6 +78,7 @@ import {
 } from './reviewState';
 import {
   createText,
+  errorMessage,
   errorText,
   isObservationCancelled,
   message,
@@ -85,6 +87,7 @@ import {
   type UiText,
 } from './text';
 import {
+  AnimatedOverlay,
   Button,
   bodyTextStyle,
   C,
@@ -97,6 +100,7 @@ import {
   dropdownMotionProps,
   controlStyle,
   floatingStyle,
+  ink,
   layered,
   menuRowHoverStyle,
   menuRowStyle,
@@ -156,10 +160,7 @@ import {
   type WorkspaceFileTarget,
 } from './workspaceFileState';
 
-// Rich Markdown mounts every paragraph. Larger documents open in the virtualized source editor.
-const AUTO_FORMAT_MARKDOWN_BYTES = 2 * 1024 * 1024;
-// Large CSV/TSV files open in the virtualized source editor by default; users can still switch to Table.
-const AUTO_TABLE_CSV_BYTES = 2 * 1024 * 1024;
+const AUTO_PREVIEW_BYTES = 2 * 1024 * 1024;
 
 type TextFile = Extract<FileView, { kind: 'text' }>;
 type SpreadsheetReadyFile = { kind: 'spreadsheet'; preview: SpreadsheetPreviewReady };
@@ -1442,6 +1443,48 @@ function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean })
   );
 }
 
+function SvgPreview(props: { source: () => string; title: string; onOpenSource: () => void }) {
+  const uri = resource(props.source, (svg) => nativeHost.diagramImage(svg, true));
+  const fail = (reason: string) => {
+    props.onOpenSource();
+    toast.show({
+      id: 'current-file.svg',
+      tone: 'warning',
+      message:
+        reason === 'svg_image_omitted'
+          ? tr('SVG preview cannot display embedded or linked images. Showing source.')
+          : tr('Diagram unavailable: {reason}', { reason }),
+    });
+  };
+  effect(() => {
+    if (uri.state() === 'errored') fail(errorMessage(uri.error()));
+  });
+  return (
+    <If
+      when={uri.state() === 'ready'}
+      else={<Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Rendering diagram…')}</Text>}
+    >
+      <View
+        style={{
+          flex: 1,
+          minHeight: 0,
+          padding: 16,
+          borderRadius: radius(8),
+          backgroundColor: ink(0.45),
+        }}
+      >
+        <Image
+          src={uri()!}
+          role="image"
+          accessibilityLabel={props.title}
+          onError={({ message }) => fail(message)}
+          style={[{ flex: 1, minHeight: 0, width: '100%' }, { objectFit: 'contain' }]}
+        />
+      </View>
+    </If>
+  );
+}
+
 function SourceEditorView(props: {
   tableAsk?: SelectionAsk;
   model: CurrentFileModel;
@@ -1455,24 +1498,22 @@ function SourceEditorView(props: {
   const model = props.model;
   const fileMenu = signal(false);
   const tabular = isCsvFileName(model.target.title);
+  const svg =
+    platform.idiom === 'desktop' && platform.os !== 'web' && /\.svg$/i.test(model.target.title);
+  const markdown = /\.(?:md|markdown|mdown|mkd)$/i.test(model.target.title);
   const csvAsk = signal<TableAskController | null>(null);
-  const tableView = signal(
-    tabular &&
-      (model.selectionQuestion?.editing() ||
-        (!model.target.rawSource && !model.anchor() && props.view().bytes <= AUTO_TABLE_CSV_BYTES)),
+  const preview = signal(
+    (tabular && model.selectionQuestion?.editing()) ||
+      ((tabular || svg || markdown) &&
+        !model.target.rawSource &&
+        !model.anchor() &&
+        props.view().bytes <= AUTO_PREVIEW_BYTES),
   );
   const leaveTable = (next: () => void) => {
     const ask = csvAsk();
     if (ask) ask.leave(next);
     else next();
   };
-  const markdown = /\.(?:md|markdown|mdown|mkd)$/i.test(model.target.title);
-  const formatted = signal(
-    markdown &&
-      !model.target.rawSource &&
-      !model.anchor() &&
-      props.view().bytes <= AUTO_FORMAT_MARKDOWN_BYTES,
-  );
   const softWrap = signal(false);
   const finding = signal(false);
   const findQuery = signal('');
@@ -1482,6 +1523,12 @@ function SourceEditorView(props: {
   const selections = signal<EditorSelection[]>([]);
   const flashRange = signal<EditorRange | null>(null);
   const hoverCard = signal<HoverCardState | null>(null);
+  const lastHover = signal<HoverCardState | null>(null);
+  effect(() => {
+    const current = hoverCard();
+    if (current !== null) lastHover.set(current);
+  });
+  const shownHover = () => hoverCard() ?? lastHover();
   const draftNote = signal<FileDraftNote | null>(null);
 
   let editorRef: EditorRef | undefined;
@@ -1509,7 +1556,7 @@ function SourceEditorView(props: {
   const originalText = computed(() => props.view().rows.originalText());
   const fullText = () => model.buffer()?.text ?? originalText();
   const activeSelection = computed(() => {
-    if (formatted() || tableView()) return null;
+    if (preview()) return null;
     return extractEditorSelection(fullText(), selections().at(-1));
   });
 
@@ -1583,7 +1630,7 @@ function SourceEditorView(props: {
   const consumePendingAnchor = () => {
     const anchor = pendingAnchor;
     if (!anchor || !editorRef) return;
-    if (formatted() || tableView()) return;
+    if (preview()) return;
     pendingAnchor = undefined;
     appliedAnchor = anchor;
     applyAnchor(anchor);
@@ -1600,8 +1647,7 @@ function SourceEditorView(props: {
     pendingAnchor = currentAnchor;
     untracked(() =>
       leaveTable(() => {
-        formatted.set(false);
-        tableView.set(false);
+        preview.set(false);
         setTimeout(() => consumePendingAnchor(), 0);
       }),
     );
@@ -1617,17 +1663,16 @@ function SourceEditorView(props: {
     draftNote.set({ startLine: span.startLine, endLine: span.endLine });
   };
 
-  const showTableView = (next: boolean) => {
-    if (!next) return leaveTable(() => tableView.set(false));
+  const showPreview = (next: boolean) => {
+    if (!next) return leaveTable(() => preview.set(false));
     finding.set(false);
     selections.set([]);
-    tableView.set(true);
+    preview.set(true);
   };
 
   const openFind = () =>
     leaveTable(async () => {
-      formatted.set(false);
-      tableView.set(false);
+      preview.set(false);
       const raw = editorRef ? await editorRef.selectedText() : '';
       const selected = raw.trim();
       if (selected && !selected.includes('\n')) findQuery.set(selected);
@@ -1742,24 +1787,24 @@ function SourceEditorView(props: {
       <View
         style={{
           flexDirection: 'row',
-          flexWrap: tabular ? 'wrap' : 'nowrap',
+          flexWrap: tabular || svg ? 'wrap' : 'nowrap',
           alignItems: 'center',
           justifyContent: 'flex-end',
           gap: 4,
         }}
       >
-        <If when={tabular}>
+        <If when={tabular || svg}>
           <View style={{ flexGrow: model.externalPath ? 0 : 1, flexDirection: 'row' }}>
             <ViewSegmentGroup>
               <ViewSegment
-                label={tr('Table')}
-                selected={tableView()}
-                onPress={() => showTableView(true)}
+                label={tabular ? tr('Table') : tr('Preview')}
+                selected={preview()}
+                onPress={() => showPreview(true)}
               />
               <ViewSegment
                 label={tr('fileViewer.source')}
-                selected={!tableView()}
-                onPress={() => showTableView(false)}
+                selected={!preview()}
+                onPress={() => showPreview(false)}
               />
             </ViewSegmentGroup>
           </View>
@@ -1779,9 +1824,9 @@ function SourceEditorView(props: {
         </If>
         <If when={markdown}>
           <FileAction
-            icon={formatted() ? 'code' : 'markdown'}
-            label={formatted() ? tr('Show Markdown source') : tr('Show formatted Markdown')}
-            onPress={() => formatted.set(!formatted())}
+            icon={preview() ? 'code' : 'markdown'}
+            label={preview() ? tr('Show Markdown source') : tr('Show formatted Markdown')}
+            onPress={() => preview.set(!preview())}
           />
         </If>
         <FileAction
@@ -1810,7 +1855,7 @@ function SourceEditorView(props: {
           }
         >
           <View style={{ gap: 2 }}>
-            <If when={!formatted() && !tableView()}>
+            <If when={!preview()}>
               <FileAction
                 iconInMenu={softWrap() ? 'check' : 'wrap'}
                 label={tr('Wrap lines')}
@@ -2048,7 +2093,7 @@ function SourceEditorView(props: {
         </Scroll>
       </If>
 
-      <Each of={formatted() ? [model.revision()] : []} key={(revision) => revision}>
+      <Each of={markdown && preview() ? [model.revision()] : []} key={(revision) => revision}>
         {() => (
           <If
             when={!model.readOnly}
@@ -2088,7 +2133,14 @@ function SourceEditorView(props: {
           </If>
         )}
       </Each>
-      <If when={tableView()}>
+      <If when={svg && preview()}>
+        <SvgPreview
+          source={fullText}
+          title={model.target.title}
+          onOpenSource={() => showPreview(false)}
+        />
+      </If>
+      <If when={tabular && preview()}>
         <CsvTableView
           model={model}
           view={props.view}
@@ -2099,10 +2151,10 @@ function SourceEditorView(props: {
               if (csvAsk() === ask) csvAsk.set(null);
             };
           }}
-          onOpenSource={() => showTableView(false)}
+          onOpenSource={() => showPreview(false)}
         />
       </If>
-      <If when={!formatted() && !tableView()}>
+      <If when={!preview()}>
         <ContextMenu
           offset={4}
           margin={8}
@@ -2257,16 +2309,20 @@ function SourceEditorView(props: {
         </ContextMenu>
       </If>
 
-      <If when={hoverCard() !== null && props.navigation !== undefined}>
-        <Overlay
-          anchor={hoverCard()!.anchor}
-          placement="top"
-          align="start"
-          offset={6}
-          margin={8}
-          onPressOutside={() => hoverCard.set(null)}
-          onCancel={() => hoverCard.set(null)}
-        >
+      <AnimatedOverlay
+        open={hoverCard() !== null && props.navigation !== undefined}
+        anchor={shownHover()?.anchor}
+        placement="top"
+        align="start"
+        offset={6}
+        margin={8}
+        onPressOutside={() => hoverCard.set(null)}
+        onCancel={() => hoverCard.set(null)}
+        onClosed={() => {
+          if (hoverCard() === null) lastHover.set(null);
+        }}
+      >
+        <If when={shownHover() !== null && props.navigation !== undefined}>
           <View
             onMouseEnter={() => {
               pointerInHover = true;
@@ -2286,7 +2342,7 @@ function SourceEditorView(props: {
           >
             <Scroll style={{ maxHeight: 180 }}>
               <TextView
-                markdown={hoverCard()!.markdown}
+                markdown={shownHover()!.markdown}
                 contextMenu={textViewLinkContextMenu({ canOpen: false })}
                 onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                 styles={{
@@ -2308,11 +2364,11 @@ function SourceEditorView(props: {
               }}
             >
               <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
-                {hoverCard()!.backendLabel}
+                {shownHover()!.backendLabel}
               </Text>
               <Button
                 onPress={() => {
-                  const pos = hoverCard()!.position;
+                  const pos = shownHover()!.position;
                   hoverCard.set(null);
                   void props.navigation!.goToDefinition(pos);
                 }}
@@ -2333,7 +2389,7 @@ function SourceEditorView(props: {
               </Button>
               <Button
                 onPress={() => {
-                  const pos = hoverCard()!.position;
+                  const pos = shownHover()!.position;
                   hoverCard.set(null);
                   void props.navigation!.findReferences(pos);
                 }}
@@ -2354,8 +2410,8 @@ function SourceEditorView(props: {
               </Button>
             </View>
           </View>
-        </Overlay>
-      </If>
+        </If>
+      </AnimatedOverlay>
     </View>
   );
 }

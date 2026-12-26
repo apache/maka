@@ -122,6 +122,9 @@ A popover is anchored to its trigger on every device: what it shows belongs next
   popovers do.
 
 For a list of actions use a [Menu](./menu.md), which becomes a sheet on phones; for a panel use a [Sheet](./sheet.md).
+For suggestions that stay open while the user types, moves the caret or selects text in a field, use an
+[Overlay](./overlay.md#dismissing) anchored to the field: to an overlay a press on its anchor is not a press outside,
+while a popover's `anchor` only places it.
 
 ## Entrance and exit
 
@@ -184,7 +187,7 @@ reports the new room.
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup's look in its first frame, over its own: its transitions run from it. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup's look once closed, over its own: it stays while its transitions run. |
 | `popupMacos`, `popupWindows` | `.popup_macos(..)`, `.popup_windows(..)` | `MacOSProps`, `WindowsProps` | none | The view props of that platform for the popup, as a view's `macos` / `windows` take: `backdrop` gives it the system's material, `{ material: "menu", blending: "behindWindow" }` on macOS, `{ material: "blur" }` on Windows 11. Give the popup a translucent background, or none, for it to show. |
-| `anchor` | `.anchor(..)` | `ViewRef` | none | An external element in the same root view to place the popup against instead of `trigger`. Placement only; existing focus restoration and outside-press rules for the trigger still apply. |
+| `anchor` | `.anchor(..)` | `ViewRef` | none | An external element in the same root view to place the popup against instead of `trigger`. Placement only: a press on it is a press outside, and the focus is still restored as for the trigger. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it; it is placed against it unless `anchor` is set. While the popover is open its `aria-expanded:` classes and `expandedStyle` apply. |
 | `children` | `.child(..)` | `JSX.Element` | none | The content. |
 

@@ -1904,7 +1904,7 @@ fn another_key_does_not_pair() {
 
 /// The focus inside a subtree taken out of the window while JS still holds
 /// it (a component ref keeps its node until the garbage collector frees
-/// it): the core blurs it, as no platform reports that, so its `onBlur`
+/// it): the core blurs it, as not every platform reports that, so its `onBlur`
 /// runs and its keys stop taking the app's (#4757). Put back, it is no
 /// focus until a view reports taking it again.
 #[test]

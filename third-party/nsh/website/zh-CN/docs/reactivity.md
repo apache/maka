@@ -348,6 +348,8 @@ effect(move || {
 });
 ```
 
+在 `fn` 里，组件或 effect 创建的 signal 仍然可以读写，computed 值仍然可以读取：它们在 `fn` 运行之后才释放。在 Rust 中，这时写入这些 signal，不会再更新 computed 值，也不会再更新其他读取它们的地方。
+
 在 Rust 中，任务、定时器和间隔（`spawn`、`set_timeout`、`set_interval`）本来就会随创建它们的所有者结束，所以视图自己的时钟不需要 cleanup：
 
 ```rust

@@ -15,9 +15,9 @@ pub(crate) struct Share;
 #[module]
 impl Share {
     /// Resolves with whether the share sheet shows here: on iOS, Android,
-    /// macOS and in browsers with `navigator.share`, when the `share`
-    /// capability is granted; `false` elsewhere, where `show` rejects with
-    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+    /// macOS, Windows and in browsers with `navigator.share`, when the
+    /// `share` capability is granted; `false` elsewhere, where `show`
+    /// rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
     pub(crate) async fn available() -> bool {
         super::available().await
     }
@@ -27,8 +27,8 @@ impl Share {
     /// title as a mail's subject where the target takes one. On an iPad and
     /// on macOS the sheet points at `anchor` (a `ref`), else at the middle
     /// of the window. Resolves with `{ action: "shared", target }` once the
-    /// user shared (the target finished, on iOS and macOS; the user chose
-    /// an app, on Android; `target` names it where the platform tells,
+    /// user shared (the target finished, on iOS, macOS and Windows; the user
+    /// chose an app, on Android; `target` names it where the platform tells,
     /// else `null`), or `{ action: "dismissed", target: null }` when they
     /// closed the sheet or a later `show` replaced it. Rejects with a
     /// `TypeError` for content with nothing to share (empty text is none)
@@ -143,7 +143,7 @@ pub(crate) struct ShareResult {
     /// `"shared"` or `"dismissed"`.
     action: ShareAction,
     /// Where it was shared, where the platform tells (iOS's activity type,
-    /// Android's package, macOS's service); `null` elsewhere and when
-    /// dismissed.
+    /// Android's package, macOS's service, Windows' app name or
+    /// `AppUserModelId`); `null` elsewhere and when dismissed.
     target: Option<String>,
 }

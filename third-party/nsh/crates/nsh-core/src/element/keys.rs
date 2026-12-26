@@ -23,9 +23,9 @@ pub(crate) const FIRST_ID: u32 = 1 << 31;
 /// (what the handler gets), the handler and the window it was bound in.
 pub(crate) struct ViewKey {
     pub(crate) binding: KeyBinding,
-    /// The dialog root of the window of the app's own whose tree bound
-    /// it; `None` outside one (the window is then where its owner's
-    /// component is: [`ViewKeys::bindings`]).
+    /// The dialog root of the Rust `window()` whose tree bound it; `None`
+    /// outside one, also in a window JS opened (the window is then where
+    /// its owner's component is: [`ViewKeys::bindings`]).
     pub(crate) window: Option<super::ElementRef>,
     /// It is the app's (`KeyScope::App`): every window's, wherever it is
     /// bound; `window` is not resolved.
@@ -54,6 +54,9 @@ pub(crate) struct ViewKeys {
     /// Distinct component hosts that own active view keys and their last
     /// resolved window (`None` when detached from the live tree).
     host_windows: Vec<(crate::NodeId, Option<crate::NodeId>)>,
+    /// How many [`super::suspend_shortcuts`] hold the app's shortcuts off:
+    /// while any does, the table keeps only the overlays' Escape.
+    pub(crate) suspended: u32,
 }
 
 impl ViewKeys {
@@ -105,12 +108,13 @@ impl ViewKeys {
     /// The bindings as the platform matches them, each in its window's
     /// root node; those of a window not mounted yet are left out (and
     /// [`Self::unplaced`] set). One bound outside a window's own context
-    /// is in the window `owner_host_window` gives for its owner: a component JS
-    /// placed in a window of its own sees no such context, yet its keys
-    /// are that window's. One whose owner resolves to [`crate::ROOT_ID`] is
-    /// app-wide, as a binding made in the app root in JS is; one whose owner
-    /// resolves to `None` belongs to a detached host and is omitted until
-    /// re-attached. Those of typed characters ([`ViewKey::typed`]) come second.
+    /// is in the window `owner_host_window` gives for its owner: the keys of a
+    /// component JS placed in a window are that window's, and follow it to
+    /// the next one JS shows it in. One whose owner resolves to
+    /// [`crate::ROOT_ID`] is app-wide, as a binding made in the app root in JS
+    /// is; one whose owner resolves to `None` belongs to a detached host and is
+    /// omitted until re-attached. Those of typed characters
+    /// ([`ViewKey::typed`]) come second.
     pub(crate) fn bindings(
         &mut self,
         mut owner_host_window: impl FnMut(

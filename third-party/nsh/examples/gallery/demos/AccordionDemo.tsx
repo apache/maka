@@ -42,8 +42,9 @@ function Heading(props: { title: string; detail?: string; leading?: JSX.Element;
  * the title, padded at the bottom. The padding is the content's, not the
  * panel's: a revealed panel is zero high while closed.
  */
-function Body(props: { start?: number; gap?: number; children: JSX.Element }) {
-  return <View style={disclosurePanel({ start: props.start, gap: props.gap })}>{props.children}</View>;
+function Body(props: { start?: number; gap?: number; rows?: boolean; children: JSX.Element }) {
+  // The panel clips to its edges: `rows` keep room for their hover fill on both sides.
+  return <View style={[disclosurePanel({ start: props.rows ? ROW_BLEED : props.start, gap: props.gap }), { paddingEnd: props.rows ? ROW_BLEED : 0 }]}>{props.children}</View>;
 }
 
 const FAQ: { value: string; icon: "spark" | "arrow-down" | "arrow-up" | "star" | "bell"; question: string; answer: string[]; disabled?: boolean }[] = [
@@ -103,12 +104,12 @@ export function AccordionDemo() {
                       borderRadius: 7,
                       alignItems: "center",
                       justifyContent: "center",
-                      backgroundColor: open().includes(q.value) ? colors.accentFill : colors.raised,
+                      backgroundColor: open().includes(q.value) ? colors.light : colors.raised,
                       boxShadow: open().includes(q.value) ? finish.light.boxShadow : finish.chip.boxShadow,
                     }}
                     class="transition-colors duration-200 motion-reduce:transition-none"
                   >
-                    <Icon name={q.icon} size={size.check} tint={open().includes(q.value) ? colors.onAccent : colors.muted} />
+                    <Icon name={q.icon} size={size.check} tint={open().includes(q.value) ? colors.onLight : colors.muted} />
                   </View>
                 }
               />
@@ -154,6 +155,7 @@ export function AccordionDemo() {
           {...listRow({ first: true, style: { flexDirection: "row-reverse" } })}
           trackClass={look.trackClass}
           trackStyle={look.trackStyle}
+          thumbClass={look.thumbClass}
           thumbStyle={look.thumbStyle}
         >
           <RowLabel label={props.label} detail={props.detail} />
@@ -170,7 +172,7 @@ export function AccordionDemo() {
             visibility.set(props.label);
             last.set(`Profile visible to: ${props.label}`);
           }}
-          // The row is the group the ring sinks with.
+          // The row is the group the ring lightens with.
           class="group"
           {...listRow({ first: true })}
         >
@@ -198,7 +200,7 @@ export function AccordionDemo() {
           <AccordionItem value="notifications">
             <Heading title="Notifications" detail={`${onCount()} of 3 on`} />
             <AccordionPanel reveal accessibilityLabel="Notifications">
-              <Body start={ROW_BLEED}>
+              <Body rows>
                 <Toggle label="Messages" detail="A banner for every new message" on={alerts().messages} set={(on) => alerts.set({ ...alerts(), messages: on })} />
                 <Toggle label="Mentions" detail="When someone writes your name" on={alerts().mentions} set={(on) => alerts.set({ ...alerts(), mentions: on })} />
                 <Toggle label="Weekly digest" detail="A summary every Monday morning" on={alerts().digest} set={(on) => alerts.set({ ...alerts(), digest: on })} />
@@ -209,7 +211,7 @@ export function AccordionDemo() {
           <AccordionItem value="privacy">
             <Heading title="Privacy" detail={`Profile visible to ${visibility().toLowerCase()}`} />
             <AccordionPanel reveal accessibilityLabel="Privacy">
-              <Body start={ROW_BLEED}>
+              <Body rows>
                 <RadioGroup accessibilityLabel="Profile visibility">
                   <Choice label="Everyone" detail="Anyone with the app can find you" />
                   <Choice label="Contacts" detail="Only people in your address book" />
@@ -259,7 +261,7 @@ export function AccordionDemo() {
                   <AccordionItem value="network">
                     <Heading level={4} title="Network" detail={cellular() ? "Cellular data on" : "Wi-Fi only"} />
                     <AccordionPanel reveal accessibilityLabel="Network">
-                      <Body start={ROW_BLEED}>
+                      <Body rows>
                         <Toggle label="Use cellular data" detail="Sync when Wi-Fi is not around" on={cellular()} set={(on) => cellular.set(on)} />
                       </Body>
                     </AccordionPanel>
@@ -268,7 +270,7 @@ export function AccordionDemo() {
                   <AccordionItem value="developer">
                     <Heading level={4} title="Developer" detail="Tools for building the app" />
                     <AccordionPanel reveal accessibilityLabel="Developer">
-                      <Body start={ROW_BLEED}>
+                      <Body rows>
                         <Toggle label="Show layout bounds" detail="Outline every view on screen" on={bounds()} set={(on) => bounds.set(on)} />
                       </Body>
                     </AccordionPanel>

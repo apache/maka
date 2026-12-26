@@ -96,6 +96,7 @@ mod selectable_view;
 mod shader;
 mod sight;
 mod split;
+mod spring;
 mod state_words;
 // Sound (`Sound`, `AudioPlayer`), system media controls and the notification
 // center, shared with macOS.
@@ -265,7 +266,7 @@ pub use nsh_core::FocusDirection;
 pub use nsh_core::element::Registry;
 
 pub use crate::{
-    app::{AppOptions, AppSource, in_app_bundle, run_app},
+    app::{AppOptions, AppSource, deliver_url, in_app_bundle, run_app},
     application::{
         ApplicationEvent, FetchCompletion, FetchResult, NativeDictionary, on_application_event,
     },

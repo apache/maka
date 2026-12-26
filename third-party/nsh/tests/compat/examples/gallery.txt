@@ -3,8 +3,8 @@
 # each shows when it opens and uses a few. Stocks, whose market ticks every
 # 50 ms, opens last; the DataTable's live quotes are turned off once seen.
 expect Gallery
-expect APPS
-expect ELEMENTS
+expect Apps
+expect Elements
 expect Stocks
 expect A live watchlist and a stock: candles, depth, the tape, a tick every 50 ms
 prop label:Stocks accessibilityLabel Stocks
@@ -252,7 +252,7 @@ prop label:"Draggable card" accessibilityLabel Draggable card
 back
 tap text:Collapsing header
 expect 160 entries, by week
-expect WEEK 1
+expect Week 1
 expect Recent
 # Platform.
 back
