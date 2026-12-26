@@ -61,6 +61,7 @@ import {
   InsetGroup,
   ScreenHeader,
 } from '../../ui';
+import { ListSkeleton } from '../../ui/Skeleton';
 import { chatDrag } from './chatDrag';
 import { fileStroke } from './fileStroke';
 
@@ -495,13 +496,11 @@ export function ProjectFilesScreen(props: {
               when={diffFiles().length > 0}
               else={
                 <If when={!diffError() && !diffTruncated()}>
-                  <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
-                    <EmptyState
-                      icon="diff"
-                      tint="muted"
-                      title={diffLoading() ? tr('Loading changes…') : tr('No uncommitted changes')}
-                    />
-                  </View>
+                  <If when={!diffLoading()} else={<ListSkeleton />}>
+                    <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+                      <EmptyState icon="diff" tint="muted" title={tr('No uncommitted changes')} />
+                    </View>
+                  </If>
                 </If>
               }
             >
@@ -633,18 +632,20 @@ export function ProjectFilesScreen(props: {
               when={dirEntries().length > 0}
               else={
                 <If when={!dirError()}>
-                  <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
-                    <EmptyState
-                      icon="folder"
-                      tint="muted"
-                      title={dirLoading() ? tr('Loading files…') : tr('Folder is empty')}
-                      subtitle={
-                        currentDir()
-                          ? currentDirName()
-                          : rootPath || tr('No workspace path configured for this chat.')
-                      }
-                    />
-                  </View>
+                  <If when={!dirLoading()} else={<ListSkeleton compact />}>
+                    <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+                      <EmptyState
+                        icon="folder"
+                        tint="muted"
+                        title={tr('Folder is empty')}
+                        subtitle={
+                          currentDir()
+                            ? currentDirName()
+                            : rootPath || tr('No workspace path configured for this chat.')
+                        }
+                      />
+                    </View>
+                  </If>
                 </If>
               }
             >

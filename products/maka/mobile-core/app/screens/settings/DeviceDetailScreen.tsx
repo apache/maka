@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import { platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { tr } from '../../locale';
@@ -54,6 +54,7 @@ import {
   ScreenHeader,
   StatusDot,
 } from '../../ui';
+import { confirmDiscard } from '../../ui/SheetHeader';
 
 export function DeviceDetailScreen(props: {
   rootId: string;
@@ -75,7 +76,17 @@ export function DeviceDetailScreen(props: {
   const computerName = () => editedName() ?? host()?.hostName ?? '';
   const hasNameEdit = () => {
     const draft = editedName();
-    return draft !== null && draft.trim() !== host()?.hostName.trim();
+    const current = host();
+    return (
+      current !== undefined &&
+      !current.ephemeral &&
+      draft !== null &&
+      draft.trim() !== current.hostName.trim()
+    );
+  };
+  const back = async () => {
+    if (savingName()) return;
+    if (!hasNameEdit() || (await confirmDiscard())) props.onBack();
   };
   const conn = () => activeHostInfo(props.rootId);
   const connState = () => hostConnectionState(props.rootId);
@@ -170,11 +181,27 @@ export function DeviceDetailScreen(props: {
       headerBackTitle={host()?.hostName}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
+      popOnBack={!hasNameEdit() && !savingName()}
+      onBackPress={() => {
+        if (hasNameEdit()) void back();
+      }}
+      ios={{
+        headerRightItems: hasNameEdit()
+          ? [
+              {
+                key: 'save',
+                label: tr('Save'),
+                disabled: savingName(),
+                onPress: () => void handleRename(),
+              },
+            ]
+          : [],
+      }}
       header={
         <ScreenHeader
           title={host()?.hostName ?? tr('Computer')}
           backLabel={tr('Settings')}
-          onBack={props.onBack}
+          onBack={() => void back()}
         />
       }
     >
@@ -227,7 +254,7 @@ export function DeviceDetailScreen(props: {
                       backgroundColor: 'transparent',
                     }}
                   />
-                  <If when={hasNameEdit()}>
+                  <If when={platform.os !== 'ios' && hasNameEdit()}>
                     <ActionButton
                       title={tr('Save')}
                       compact
@@ -340,48 +367,20 @@ export function DeviceDetailScreen(props: {
                   divider
                   onPress={() => void checkHostConnection(props.rootId)}
                 />
-                <If
-                  when={props.settings}
-                  else={
-                    <GroupRow
-                      title={tr('Disconnect')}
-                      disabled={busy()}
-                      onPress={() => void handleDisconnect()}
-                    />
-                  }
-                >
-                  <View style={{ flexDirection: 'row', gap: 8, padding: 12 }}>
-                    <If when={!host()?.ephemeral}>
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <ActionButton
-                          title={tr('Reconnect')}
-                          variant="secondary"
-                          compact
-                          disabled={busy()}
-                          onPress={() => void handleConnect()}
-                        />
-                      </View>
-                    </If>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <ActionButton
-                        title={tr('Disconnect')}
-                        variant="secondary"
-                        compact
-                        disabled={busy()}
-                        onPress={() => void handleDisconnect()}
-                      />
-                    </View>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <ActionButton
-                        title={tr('Remove')}
-                        variant="destructive"
-                        compact
-                        disabled={busy()}
-                        onPress={() => void handleRemove()}
-                      />
-                    </View>
-                  </View>
+                <If when={props.settings && !host()?.ephemeral}>
+                  <GroupRow
+                    title={tr('Reconnect')}
+                    tone="primary"
+                    disabled={busy()}
+                    divider
+                    onPress={() => void handleConnect()}
+                  />
                 </If>
+                <GroupRow
+                  title={tr('Disconnect')}
+                  disabled={busy()}
+                  onPress={() => void handleDisconnect()}
+                />
               </If>
             </InsetGroup>
 
@@ -462,16 +461,6 @@ export function DeviceDetailScreen(props: {
                 </Each>
               </If>
             </InsetGroup>
-            <If when={!props.settings || !isHostConnected(props.rootId)}>
-              <InsetGroup>
-                <GroupRow
-                  title={tr('Remove Computer')}
-                  tone="destructive"
-                  disabled={busy()}
-                  onPress={() => void handleRemove()}
-                />
-              </InsetGroup>
-            </If>
             <If when={savedHosts().length === 1}>
               <InsetGroup>
                 <GroupRow
@@ -481,6 +470,14 @@ export function DeviceDetailScreen(props: {
                 />
               </InsetGroup>
             </If>
+            <InsetGroup>
+              <GroupRow
+                title={tr('Remove Computer')}
+                tone="destructive"
+                disabled={busy() || savingName()}
+                onPress={() => void handleRemove()}
+              />
+            </InsetGroup>
           </If>
         </Scroll>
       </View>
