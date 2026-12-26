@@ -23,7 +23,8 @@ import type { LivePreviewSnapshot } from '../app/streaming';
 import type { HistoryRow } from '../app/state/chat';
 import {
   bakaHistorySteps,
-  bakaLiveStatus,
+  currentThinkingSummary,
+  currentWorkStatus,
   bakaLiveSteps,
 } from '../app/screens/chats/bakaActivity.ts';
 
@@ -44,33 +45,33 @@ const tool = (name: string, running = true) => ({
 
 test('Baka reports the current run, not a pending request or tool from another run', () => {
   const active = { ...preview, tools: [tool('exec'), tool('Shell'), tool('Read', false)] };
-  assert.equal(bakaLiveStatus(run, active, false), 'Running a command');
-  assert.equal(bakaLiveStatus(run, active, true), 'Waiting for your response');
+  assert.equal(currentWorkStatus(run, active, false), 'Running a command');
+  assert.equal(currentWorkStatus(run, active, true), 'Waiting for your response');
   assert.equal(
-    bakaLiveStatus({ ...run, state: 'waiting_for_user' }, active, false),
+    currentWorkStatus({ ...run, state: 'waiting_for_user' }, active, false),
     'Waiting for your response',
   );
   assert.equal(
-    bakaLiveStatus({ ...run, recovery: 'interrupted' }, active, false),
+    currentWorkStatus({ ...run, recovery: 'interrupted' }, active, false),
     'Waiting to retry',
   );
-  assert.equal(bakaLiveStatus({ ...run, runId: 'next' }, active, false), 'Working…');
+  assert.equal(currentWorkStatus({ ...run, runId: 'next' }, active, false), 'Working…');
   assert.equal(
-    bakaLiveStatus(run, { ...preview, tools: [tool('Read', false)] }, false),
+    currentWorkStatus(run, { ...preview, tools: [tool('Read', false)] }, false),
     'Preparing tool',
   );
 });
 
 test('a Baka status never interpolates tool arguments, arbitrary labels or thought content', () => {
   const thinking = { ...preview, thinking: 'private reasoning' };
-  assert.equal(bakaLiveStatus(run, preview, false), 'Working…');
-  assert.equal(bakaLiveStatus(run, thinking, false), 'Thinking…');
+  assert.equal(currentWorkStatus(run, preview, false), 'Working…');
+  assert.equal(currentWorkStatus(run, thinking, false), 'Thinking…');
   assert.equal(
-    bakaLiveStatus(run, { ...thinking, body: 'partial answer' }, false),
+    currentWorkStatus(run, { ...thinking, body: 'partial answer' }, false),
     'Generating answer…',
   );
   const active = { ...thinking, tools: [tool('SessionCreate'), tool('unknown private text')] };
-  assert.equal(bakaLiveStatus(run, active, false), 'Running tool');
+  assert.equal(currentWorkStatus(run, active, false), 'Running tool');
   assert.deepEqual(
     bakaLiveSteps(active, (key) => key).map((row) => row.label),
     ['Create conversation', 'Running tool'],
@@ -106,5 +107,18 @@ test('Baka history keeps worker receipts in order while merging tool results and
       { kind: 'body', key: 'body:receipt', row: receipt, projected: false },
       { kind: 'tool', key: 'tool:b', label: 'Tool call', isError: false },
     ],
+  );
+});
+
+test('ordinary conversations preview the last thought paragraph alongside the current action', () => {
+  const active = { ...preview, thinking: 'Old\n\n**Checking**\nchanges', tools: [tool('Shell')] };
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, active, false), active),
+    'Checking changes',
+  );
+  assert.equal(currentThinkingSummary(currentWorkStatus(run, active, true), active), '');
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus({ ...run, runId: 'new' }, active, false), active),
+    '',
   );
 });
