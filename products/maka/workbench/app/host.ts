@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import type { CommunityReleaseProbe } from './community';
 import { parseMarkdownLink } from './markdownLink';
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
@@ -237,6 +238,9 @@ export function createHost(application: UiHost) {
   const hasCloseMediaViewer =
     typeof (nativeHost as unknown as { closeMediaViewer?: unknown }).closeMediaViewer ===
     'function';
+  const nativeCommunityRelease = (
+    nativeHost as unknown as { communityRelease?: CommunityReleaseProbe }
+  ).communityRelease;
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -323,6 +327,9 @@ export function createHost(application: UiHost) {
             nativeHost.openWorkspaceFile(sessionId, path)
         : undefined,
     openBrowser: (target: string) => nativeHost.openBrowser(target),
+    communityRelease: nativeCommunityRelease
+      ? (repo: string) => nativeCommunityRelease.call(nativeHost, repo)
+      : undefined,
     pdfViewerUrl: hasPdfViewerUrl
       ? () => (nativeHost as unknown as { pdfViewerUrl(): Promise<string> }).pdfViewerUrl()
       : undefined,

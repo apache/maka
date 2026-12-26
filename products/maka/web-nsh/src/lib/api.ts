@@ -182,6 +182,11 @@ export interface SharedConfigSnapshot {
   };
 }
 
+export interface CommunityRelease {
+  installable: boolean;
+  tag: string | null;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly actualRevision?: number;
@@ -236,6 +241,12 @@ export class MakaServerApi {
 
   directory(): Promise<DirectorySnapshot> {
     return this.request<DirectorySnapshot>('/api/v1/directory');
+  }
+
+  communityRelease(repo: string): Promise<CommunityRelease> {
+    return this.request<CommunityRelease>(
+      '/api/v1/web/community-release?repo=' + encodeURIComponent(repo),
+    );
   }
 
   createInvite(input: {

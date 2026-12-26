@@ -710,7 +710,13 @@ export function RoomSpacesModal(props: {
     discoverBusy.set(true);
     discoverError.set('');
     try {
-      const page = await searchCommunity(term.trim(), 1, currentLocale(), 'room');
+      const page = await searchCommunity(
+        term.trim(),
+        1,
+        currentLocale(),
+        'room',
+        props.host.communityRelease,
+      );
       if (ticket !== discoverGeneration) return;
       discoverRows.set(page.repositories);
     } catch (reason) {

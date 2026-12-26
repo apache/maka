@@ -265,7 +265,7 @@ export function createPluginSettings(
       communityError.set('');
     });
     try {
-      const found = await searchCommunity(term, next, locale, scope);
+      const found = await searchCommunity(term, next, locale, scope, host.communityRelease);
       if (!alive || ticket !== communityGeneration) return;
       const combined = new Map((next === 1 ? [] : communityRows()).map((r) => [r.name, r]));
       for (const repo of found.repositories) combined.set(repo.name, repo);
@@ -807,7 +807,7 @@ export function createPluginSettings(
       checkingUpdate.set(group.id);
       if (updateFeedback()?.groupId === group.id) updateFeedback.set(null);
       try {
-        const found = await inspectCommunity(slug, locale);
+        const found = await inspectCommunity(slug, locale, '', true, host.communityRelease);
         if (!alive || generation !== updateCheckGeneration || updatingCommunity() !== null) return;
         const currentGroup = allGroups().find((candidate) => candidate.id === group.id);
         if (!currentGroup || !isRemovablePluginGroup(currentGroup)) return;

@@ -558,6 +558,12 @@ class WebHostRuntime {
     return this.api;
   }
 
+  async communityRelease(repo: string) {
+    const api = this.api;
+    if (!api) throw new HostOfflineError('disconnected', 'Sign in to connect.');
+    return api.communityRelease(repo);
+  }
+
   currentToken(): string {
     return this.token;
   }
@@ -1029,6 +1035,7 @@ class WebHostRuntime {
         return resolveHostImageUri(rpc, uri);
       },
       openBrowser: (url: string) => openBrowserUrl(url),
+      communityRelease: (repo: string) => runtime.communityRelease(repo),
       pdfViewerOrigin: () => getServerOrigin(),
       loadDiagramSvg: () => import('../../workbench/app/mermaid'),
       diagramImage: async (svg: string) => svgToDataUri(svg),

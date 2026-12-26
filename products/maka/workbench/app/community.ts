@@ -109,15 +109,39 @@ export function communityRepository(
   };
 }
 
+export type CommunityReleaseProbe = (
+  repo: string,
+) => Promise<{ installable: boolean; tag: string | null }>;
+
 class GitHubRateLimit extends Error {}
 
 function accessDenied(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ERR_ACCESS_DENIED';
 }
 
+function networkFailure(error: unknown) {
+  if (!error || typeof error !== 'object') return false;
+  if ('name' in error) {
+    const name = error.name;
+    if (
+      name === 'TypeError' ||
+      name === 'AbortError' ||
+      name === 'TimeoutError' ||
+      name === 'NetworkError' ||
+      name === 'HostOfflineError'
+    )
+      return true;
+  }
+  if ('status' in error && typeof error.status === 'number')
+    return [408, 425, 429, 500, 502, 503, 504].includes(error.status);
+  return false;
+}
+
 async function github(url: string, init?: RequestInit) {
   const response = await fetch(url, { signal: AbortSignal.timeout(15000), ...init });
   if (response.ok) return response;
+  if ((response.type as string) === 'opaqueredirect')
+    throw new TypeError('GitHub release redirect is not readable.');
   await response.body?.cancel();
   if (init?.redirect === 'manual' && response.status >= 300 && response.status < 400)
     return response;
@@ -129,12 +153,13 @@ async function github(url: string, init?: RequestInit) {
 
 export function communityProblem(reason: unknown, translate: typeof import('./locale').tr) {
   if (accessDenied(reason)) return 'GitHub · ' + translate('Access denied');
+  if (networkFailure(reason)) return 'GitHub · ' + translate('Could not connect.');
   return reason instanceof GitHubRateLimit
     ? translate('GitHub rate limit reached. Try again later.')
     : String(reason);
 }
 
-async function latestRelease(name: string) {
+async function releaseFromRedirect(name: string) {
   let url = new URL(`https://github.com/${name}/releases/latest/download/plugin.maka-plugin`);
   let tag = '';
   for (let hop = 0; hop <= 10; hop++) {
@@ -160,6 +185,34 @@ async function latestRelease(name: string) {
   throw new Error('Too many GitHub release redirects');
 }
 
+async function releaseFromApi(name: string) {
+  const repository = name.split('/').map(encodeURIComponent).join('/');
+  const url = `https://api.github.com/repos/${repository}/releases/latest`;
+  const response = await github(url);
+  if (!response) return null;
+  const release = record(await boundedJson(response, 1024 * 1024));
+  if (!release) throw new Error('Invalid GitHub release for ' + name);
+  const tag = text(release.tag_name);
+  if (!tag) throw new Error('Missing GitHub release tag for ' + name);
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  if (!assets.some((asset) => record(asset)?.name === 'plugin.maka-plugin')) return null;
+  return { tag };
+}
+
+async function latestRelease(name: string, probe?: CommunityReleaseProbe) {
+  if (probe) {
+    const release = await probe(name);
+    return release.installable ? { tag: text(release.tag) } : null;
+  }
+  try {
+    return await releaseFromRedirect(name);
+  } catch (error) {
+    if (!(error instanceof TypeError) && !(error instanceof Error && error.name === 'TimeoutError'))
+      throw error;
+  }
+  return releaseFromApi(name);
+}
+
 async function manifest(name: string, ref: string) {
   const parts = ref.split('/');
   if (parts.some((p) => !p || p === '.' || p === '..'))
@@ -182,6 +235,7 @@ export async function inspectCommunity(
   locale: string,
   description = '',
   strict = true,
+  releaseProbe?: CommunityReleaseProbe,
 ) {
   if (
     !/^[\w.-]+\/[\w.-]+$/.test(name) ||
@@ -189,10 +243,13 @@ export async function inspectCommunity(
   )
     throw new Error('Invalid GitHub repository name');
   function unavailable(error: unknown): null {
-    if (strict || accessDenied(error) || error instanceof GitHubRateLimit) throw error;
+    if (strict || accessDenied(error) || networkFailure(error) || error instanceof GitHubRateLimit)
+      throw error;
     return null;
   }
-  const probe = await latestRelease(name).catch(unavailable);
+  const probe = releaseProbe
+    ? await latestRelease(name, releaseProbe)
+    : await latestRelease(name).catch(unavailable);
   const release = probe
     ? {
         tag: probe.tag,
@@ -204,6 +261,33 @@ export async function inspectCommunity(
 }
 
 const pageSize = 25;
+const inspectConcurrency = 6;
+
+async function mapConcurrent<T, R>(
+  items: T[],
+  limit: number,
+  work: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      if (failed) return;
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        results[index] = await work(items[index]);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 export function communitySearchUrl(term: string, page: number, scope: CommunitySearchScope) {
   if (!Number.isInteger(page) || page < 1 || page > 1000 / pageSize)
     throw new Error('Invalid GitHub search page');
@@ -228,6 +312,7 @@ export async function searchCommunity(
   page: number,
   locale: string,
   scope: CommunitySearchScope,
+  releaseProbe?: CommunityReleaseProbe,
 ) {
   const { topic, url } = communitySearchUrl(term, page, scope);
   const response = await github(url);
@@ -237,11 +322,9 @@ export async function searchCommunity(
     throw new Error('Invalid GitHub search results');
   const more = items.length === pageSize && page * pageSize < Math.min(total_count, 1000);
   const matches = items.filter((item) => strings(item?.topics).includes(topic));
-  const repositories = await Promise.all(
-    matches.map(async (item) => {
-      if (typeof item.full_name !== 'string') throw new Error('Missing GitHub repository name');
-      return inspectCommunity(item.full_name, locale, text(item.description), false);
-    }),
-  );
+  const repositories = await mapConcurrent(matches, inspectConcurrency, async (item) => {
+    if (typeof item.full_name !== 'string') throw new Error('Missing GitHub repository name');
+    return inspectCommunity(item.full_name, locale, text(item.description), false, releaseProbe);
+  });
   return { repositories, more };
 }

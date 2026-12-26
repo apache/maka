@@ -61,6 +61,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
 use uuid::Uuid;
 
+mod community;
+
 const TICKET_TTL: Duration = Duration::from_secs(60);
 const OFFER_TTL: Duration = Duration::from_secs(5);
 const HOST_CONTROL_GRACE: Duration = Duration::from_millis(500);
@@ -359,7 +361,7 @@ impl Drop for OfferGuard<'_> {
     }
 }
 
-const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
+const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss: https://api.github.com https://raw.githubusercontent.com; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
 pub(super) fn router(
     router: Router<Api>,
@@ -373,6 +375,7 @@ pub(super) fn router(
                 .layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/v1/web/ws", get(websocket))
+        .merge(community::router())
         .route(WEB_HOST_CONTROL_PATH, get(host_control))
         .route(
             &format!("{WEB_HOST_STREAM_PATH}/{{offer}}"),
@@ -492,9 +495,9 @@ fn accepts_encoding(accept: &str, encoding: &str) -> bool {
     best.unwrap_or(0.0) > 0.0
 }
 
-async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
-    let path = request.uri().path();
-    let eligible = path == WEB_TICKET_PATH
+fn cors_eligible_path(path: &str) -> bool {
+    path == WEB_TICKET_PATH
+        || path == community::PATH
         || path == "/api/v1/server/update"
         || path == "/api/v1/whoami"
         || path == "/api/v1/directory"
@@ -504,8 +507,12 @@ async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next)
         || path == "/api/v1/devices/revoke"
         || path == "/api/v1/config/latest"
         || path == "/api/v1/config/publish"
-        || path.starts_with("/api/v1/mirror/");
-    if !eligible {
+        || path.starts_with("/api/v1/mirror/")
+}
+
+async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if !cors_eligible_path(path) {
         return next.run(request).await;
     }
     let origin = gateway.cors_origin(request.headers()).cloned();
@@ -906,6 +913,35 @@ mod tests {
             .await
             .unwrap();
         assert!(head_bytes.is_empty());
+    }
+
+    #[test]
+    fn web_csp_allows_only_required_workbench_network_sources() {
+        let connect = WEB_CSP
+            .split("connect-src ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap();
+        let sources: Vec<&str> = connect.split_whitespace().collect();
+        assert_eq!(
+            sources,
+            [
+                "'self'",
+                "ws:",
+                "wss:",
+                "https://api.github.com",
+                "https://raw.githubusercontent.com",
+            ]
+        );
+        assert!(!WEB_CSP.contains("*"));
+    }
+
+    #[test]
+    fn cors_eligible_path_includes_community_release() {
+        assert!(cors_eligible_path(community::PATH));
+        assert!(cors_eligible_path(WEB_TICKET_PATH));
+        assert!(cors_eligible_path("/api/v1/mirror/session"));
+        assert!(!cors_eligible_path("/api/v1/unlisted"));
     }
 
     #[test]
