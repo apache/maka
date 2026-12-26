@@ -3477,7 +3477,7 @@ export function ChatScreen(
       return count;
     });
     const latestControl = computed(() => {
-      if (compact() || !showLatest()) return 'absent';
+      if (compact() || !showLatest() || showPending()) return 'absent';
       return newMessages() ? 'unread' : 'arrow';
     });
     const showJumps = () =>
@@ -4243,7 +4243,6 @@ export function ChatScreen(
       !dictation.active() &&
       !suggestions.visible() &&
       !dropHint();
-    let pendingAnchor: ViewRef;
     const pendingCount = () => choices().length + inlineInteractions().length;
     const showPending = () => canShowBakaBar() && showLatest() && pendingCount() > 0;
     const showTasks = () => canShowBakaBar() && !showPending() && bakaTasks().length > 0;
@@ -4587,9 +4586,6 @@ export function ChatScreen(
                     />
                   </View>
                 )}
-              </If>
-              <If when={props.bakaHome && pendingCount()}>
-                <View ref={(view) => (pendingAnchor = view)} style={{ height: 1 }} />
               </If>
               <Each
                 of={choices()}
@@ -5012,9 +5008,7 @@ export function ChatScreen(
             <Button
               testID="baka-pending"
               accessibilityLabel={tr('Waiting for your response')}
-              onPress={() =>
-                pendingAnchor.reveal({ vertical: 'center', animated: !reduceMotion() })
-              }
+              onPress={jumpToLatest}
               style={{
                 ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
                 minHeight: spacing.rowMinHeight,
