@@ -19,7 +19,8 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cpSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, matchesGlob } from 'node:path';
 import test from 'node:test';
@@ -29,7 +30,9 @@ import {
   artifactNames,
   buildAndPackageNightly,
   compileDistributionBinaries,
+  createMacDmg,
   distributionBinaries,
+  macDmgSizeMiB,
   packageNightly,
   packagePrebuiltDistribution,
   v8FeaturesSuffix,
@@ -1077,4 +1080,55 @@ test('signMacReleaseArtifacts extracts, signs, rebuilds DMG, notarizes, and atom
   );
   assert.equal((await stat(join(verifyDir, 'Maka.app'))).mode & 0o777, 0o755);
   assert.equal((await stat(join(verifyDir, 'Maka.app/Contents/MacOS/maka'))).mode & 0o777, 0o755);
+});
+
+test('macDmgSizeMiB counts files without following symlink cycles and adds headroom', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-dmg-size-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'Maka.app/Contents/MacOS'), { recursive: true });
+  await writeFile(join(dir, 'Maka.app/Contents/MacOS/maka'), Buffer.alloc(3 * 1024 * 1024));
+  if (process.platform !== 'win32') {
+    // Symlink cycle must not cause infinite recursion or inflate content size.
+    await symlink(dir, join(dir, 'Maka.app/loop'));
+    await symlink('/Applications', join(dir, 'Applications'));
+  }
+
+  const sizeMiB = await macDmgSizeMiB(dir);
+  // ~3 MiB payload + directory/symlink blocks -> 4 MiB content + 128 MiB minimum headroom = 132 MiB.
+  assert.equal(sizeMiB, 132);
+});
+
+test('createMacDmg passes explicit -size <N>m to hdiutil create with -srcfolder and UDZO', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-create-dmg-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const appPath = join(dir, 'Maka.app');
+  const dmgPath = join(dir, 'Maka-nightly-macos-arm64.dmg');
+  await mkdir(join(appPath, 'Contents/MacOS'), { recursive: true });
+  await writeFile(join(appPath, 'Contents/MacOS/maka'), Buffer.alloc(2 * 1024 * 1024));
+
+  const calls = [];
+  await createMacDmg(appPath, dmgPath, 'Maka Nightly', {
+    exec: (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === '/usr/bin/ditto') {
+        const [, dest] = args;
+        cpSync(appPath, dest, { recursive: true });
+      }
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].cmd, '/usr/bin/ditto');
+  assert.equal(calls[1].cmd, '/usr/bin/hdiutil');
+  const hdiArgs = calls[1].args;
+  const sizeIdx = hdiArgs.indexOf('-size');
+  assert.ok(sizeIdx > 0, 'expected -size flag in hdiutil args');
+  assert.match(hdiArgs[sizeIdx + 1], /^\d+m$/u);
+  const sizeMiB = Number.parseInt(hdiArgs[sizeIdx + 1], 10);
+  assert.ok(sizeMiB >= 130, `expected at least 130m for 2 MiB app, got ${sizeMiB}m`);
+  assert.equal(hdiArgs[hdiArgs.indexOf('-format') + 1], 'UDZO');
+  assert.equal(hdiArgs[hdiArgs.indexOf('-volname') + 1], 'Maka Nightly');
+  assert.equal(hdiArgs.at(-1), dmgPath);
 });
