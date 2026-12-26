@@ -355,6 +355,7 @@
   "Select a commit": "選擇一項提交",
   "Selected microphone (disconnected)": "所選咪高風（未連接）",
   "Send a message to the user": "傳送訊息給用戶",
+  "Shared content store, event log & database indexes": "共享內容庫、事件日誌與資料庫索引",
   "Shortcut to open the quick launcher": "開啟快速面板的快捷鍵",
   "Show the permission application in Finder, then drag the selected app into the privacy list in System Settings. You do not need to enter a path.": "在 Finder 中顯示授權應用程式，再將選取的應用程式拖入系統設定的私隱列表，無需輸入路徑。",
   "Show {count} more tasks": "展開其餘 {count} 個任務",

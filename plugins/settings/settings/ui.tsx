@@ -1063,7 +1063,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               back: storage.back,
               returnToRoot: storage.returnToRoot,
               backLabel: storage.backLabel,
-              busy: storage.busy,
+              busy: operations.navigationBusy,
             },
             () => (
               <StorageSettings

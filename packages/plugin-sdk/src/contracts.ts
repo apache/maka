@@ -98522,6 +98522,11 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  databaseCoreBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   databaseWalBytes: {
                     type: 'integer',
                     format: 'uint64',
@@ -98614,6 +98619,7 @@ export const contracts: {
                   'memoryBytes',
                   'memoryEntryCount',
                   'databaseBytes',
+                  'databaseCoreBytes',
                   'databaseWalBytes',
                   'databaseFreelistBytes',
                   'pendingContentReleases',
