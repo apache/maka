@@ -182,10 +182,19 @@ pub async fn read(
     let mut preferred = BTreeMap::<(TurnKey, String), Preference>::new();
     let mut cwd = None;
     let mut meta = super::MetaTracker::new(expected.to_owned());
+    // Calls that have a real result somewhere in the file.
+    let mut resolved = BTreeSet::<String>::new();
     let mut rows = Rows::new_zstd(file);
     while let Some(raw) = rows.next().await {
         if let Some(row) = raw.value {
             let turn = plan.observe(&row, raw.number)?;
+            let payload = &row["payload"];
+            if payload["type"] == "custom_tool_call_output"
+                && !is_notification(payload)
+                && let Some(call) = payload["call_id"].as_str()
+            {
+                resolved.insert(call.to_owned());
+            }
             if row["type"] == "session_meta" {
                 let payload = row
                     .get("payload")
@@ -227,6 +236,9 @@ pub async fn read(
     let mut turn_ordinals = BTreeMap::new();
     let mut last_ordinal = None;
     let mut calls = BTreeMap::new();
+    let mut exec_calls = BTreeSet::<String>::new();
+    // Notifications written before their call's result, waiting to join it.
+    let mut pending = BTreeMap::<String, Vec<String>>::new();
     let mut rows = Rows::new_zstd(file);
     let mut title = None;
     let mut readable = false;
@@ -412,32 +424,58 @@ pub async fn read(
                         }
                         "tool" => match content::string(item, "type")? {
                             "function_call" | "custom_tool_call" => {
+                                if item["name"] == "exec"
+                                    && let Some(call) = item["call_id"].as_str()
+                                {
+                                    exec_calls.insert(call.to_owned());
+                                }
                                 if let Some(part) = content::assistant(item, &mut calls, "codex")? {
                                     parts.push((HistoricalRole::Assistant, part));
                                 }
                             }
                             "function_call_output" | "custom_tool_call_output" => {
                                 let call = content::string(item, "call_id")?;
-                                let name = calls.remove(call).ok_or_else(|| {
-                                    Error::Unsupported(format!(
-                                        "Codex tool result has no original call {call}"
-                                    ))
-                                })?;
-                                parts.push((
-                                    HistoricalRole::Tool,
-                                    content::tool_result(
-                                        views,
-                                        call,
-                                        name,
-                                        item.get("output")
-                                            .ok_or(Error::Invalid("Codex tool output is absent"))?,
-                                        item.get("is_error")
-                                            .and_then(Value::as_bool)
-                                            .unwrap_or(false),
-                                        cwd.as_deref(),
-                                    )
-                                    .await?,
-                                ));
+                                if is_notification(item) && exec_calls.contains(call) {
+                                    let text = content::string(item, "output")?.to_owned();
+                                    if calls.contains_key(call) && resolved.contains(call) {
+                                        pending.entry(call.to_owned()).or_default().push(text);
+                                    } else {
+                                        parts.push((
+                                            HistoricalRole::Context,
+                                            ExactPart::Input {
+                                                content: text.into(),
+                                                media: vec![],
+                                            },
+                                        ));
+                                    }
+                                } else {
+                                    let name = calls.remove(call).ok_or_else(|| {
+                                        Error::Unsupported(format!(
+                                            "Codex tool result has no original call {call}"
+                                        ))
+                                    })?;
+                                    let mut output = item
+                                        .get("output")
+                                        .ok_or(Error::Invalid("Codex tool output is absent"))?
+                                        .clone();
+                                    if let Some(notes) = pending.remove(call) {
+                                        output = with_notifications(output, notes)?;
+                                    }
+                                    parts.push((
+                                        HistoricalRole::Tool,
+                                        content::tool_result(
+                                            views,
+                                            call,
+                                            name,
+                                            &output,
+                                            item.get("is_error")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false),
+                                            cwd.as_deref(),
+                                        )
+                                        .await?,
+                                    ));
+                                }
                             }
                             _ => unreachable!(),
                         },
@@ -538,6 +576,25 @@ fn is_delegated_call_output(item: &Value) -> bool {
             .get("name")
             .and_then(Value::as_str)
             .is_some_and(|name| crate::transcript::identity(name).is_ok())
+}
+
+/// Codex code mode `notify()` writes an extra output that reuses the `exec`
+/// call id. Unlike the call's real result, it carries the tool name.
+fn is_notification(item: &Value) -> bool {
+    item["type"] == "custom_tool_call_output"
+        && item["name"] == "exec"
+        && item["output"].is_string()
+}
+
+fn with_notifications(output: Value, notes: Vec<String>) -> Result<Value, Error> {
+    let text = |text: String| json!({"type":"input_text","text":text});
+    let mut blocks = match output {
+        Value::Array(blocks) => blocks,
+        Value::String(value) => vec![text(value)],
+        value => vec![text(serde_json::to_string(&value)?)],
+    };
+    blocks.extend(notes.into_iter().map(text));
+    Ok(Value::Array(blocks))
 }
 
 async fn delegated_output_parts(

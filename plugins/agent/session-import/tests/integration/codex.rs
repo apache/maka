@@ -1062,3 +1062,63 @@ async fn codex_accepts_forked_from_id_ancestor_session_meta_and_rejects_unrelate
         Err(Error::Invalid(_))
     ));
 }
+
+#[tokio::test]
+async fn codex_keeps_exec_notifications_in_either_order() {
+    let call = |id: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":id,"name":"exec","input":"notify('x')"}});
+    let result = |id: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":id,"output":[{"type":"input_text","text":"Done"}]}});
+    let note = |id: &str, text: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":id,"name":"exec","output":text}});
+    let raw = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"go"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}),
+        call("a"),
+        result("a"),
+        note("a", "after one"),
+        note("a", "after two"),
+        call("b"),
+        note("b", "before"),
+        result("b"),
+        call("c"),
+        note("c", "never finished"),
+    ]);
+    let (_, sink) = read_exact(&raw, "source").await.unwrap();
+    let roles: Vec<_> = sink
+        .messages
+        .iter()
+        .map(|m| format!("{:?}", m.role))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            "User",
+            "Assistant",
+            "Tool",
+            "Context",
+            "Context",
+            "Assistant",
+            "Tool",
+            "Assistant",
+            "Context"
+        ]
+    );
+    let all: String = sink
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .map(|part| match part {
+            maka_session_import::exact::ExactPart::Input { content, .. } => content.text.clone(),
+            maka_session_import::exact::ExactPart::ToolReturn { output, .. } => {
+                serde_json::to_string(output).unwrap()
+            }
+            _ => String::new(),
+        })
+        .collect();
+    for text in ["after one", "after two", "before", "never finished"] {
+        assert_eq!(all.matches(text).count(), 1, "{text}");
+    }
+    read(&raw, "source").await.unwrap();
+
+    let orphan = lines(vec![meta(), note("missing", "orphan")]);
+    assert!(read_exact(&orphan, "source").await.is_err());
+}
