@@ -418,7 +418,6 @@ export function DiffScreen(props: {
             return (
               <QuoteNoteEditor
                 reference={existing?.reference ?? quote.reference}
-                required={!existing}
                 onCancel={() => commenting.set(null)}
                 onSave={(note) => {
                   if (!appendCommentedQuote(props.rootId, props.sessionId, quote, note)) return;

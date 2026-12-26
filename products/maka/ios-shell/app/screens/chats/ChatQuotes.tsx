@@ -444,7 +444,10 @@ export function MessageBody(props: {
                         symbol: 'text.bubble',
                         onSelect: () => {
                           const text = selectedExcerpt();
-                          if (text) props.onComment?.(props.row, text);
+                          if (!text) return;
+                          selection.set(null);
+                          area?.clearSelection();
+                          props.onComment?.(props.row, text);
                         },
                       },
                     ]
@@ -863,16 +866,25 @@ export function DraftQuoteStrip(props: {
         <Text
           style={{
             ...type.footnote,
-            color: token('glass-foreground'),
-            numberOfLines: props.sheet ? 3 : 1,
+            color: token(props.sheet && note() ? 'muted-foreground' : 'glass-foreground'),
+            numberOfLines: props.sheet ? 2 : 1,
             textOverflow: 'ellipsis',
           }}
         >
-          {text}
+          {props.sheet ? text : note() || text}
         </Text>
         <If when={props.sheet && note()}>
           {(note) => (
-            <Text style={{ ...type.footnote, color: token('glass-muted') }}>{note()}</Text>
+            <Text
+              style={{
+                ...type.body,
+                color: token('foreground'),
+                numberOfLines: 4,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {note()}
+            </Text>
           )}
         </If>
       </View>
@@ -966,40 +978,45 @@ export function DraftQuoteStrip(props: {
   if (props.sheet)
     return (
       <View style={{ gap: 8 }}>
-        <If when={count()}>
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-            }}
-          >
-            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-              {tr('{count, plural, one {# quote} other {# quotes}}', { count: count() })}
-            </Text>
-            <ActionButton
-              title={tr('Clear all quotes')}
-              variant="glassQuiet"
-              compact
-              minHeight={44}
-              disabled={props.disabled || props.requireQuote}
-              onPress={props.onClearQuotes}
-            />
-          </View>
-        </If>
-        <If when={props.onAskSide}>
-          <ActionButton
-            title={tr('Ask Side Question')}
-            variant="glassQuiet"
-            compact
-            minHeight={44}
-            onPress={() => props.onAskSide?.()}
-          />
-        </If>
         <Each of={props.items} key={(item) => item.id}>
           {(item) => row(item)}
         </Each>
+        <View
+          style={{
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <If when={props.onAskSide}>
+            <ActionButton
+              title={tr('Ask Side Question')}
+              variant="quiet"
+              compact
+              minHeight={44}
+              onPress={() => props.onAskSide?.()}
+            />
+          </If>
+          <If when={count() > 1 && !props.requireQuote}>
+            <MenuButton
+              accessibilityLabel={tr('More')}
+              items={[
+                {
+                  id: 'clear',
+                  label: tr('Clear all quotes'),
+                  icon: 'trash',
+                  destructive: true,
+                  disabled: props.disabled,
+                },
+              ]}
+              onSelect={props.onClearQuotes}
+              style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+            >
+              <Icon name="more" size={20} color={token('primary')} />
+            </MenuButton>
+          </If>
+        </View>
       </View>
     );
   const layout = () => JSON.stringify([width(), ...props.items.map((item) => item.id)]);

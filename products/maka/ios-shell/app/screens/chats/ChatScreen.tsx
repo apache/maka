@@ -5536,7 +5536,6 @@ export function ChatScreen(
           {(editing) => (
             <QuoteNoteEditor
               reference={editing().quote.reference}
-              required={editing().kind === 'new'}
               onCancel={() => quoteNote.set(null)}
               onSave={(note) => {
                 const current = editing();
@@ -5546,20 +5545,21 @@ export function ChatScreen(
                   );
                 } else if (!appendCommentedQuote(rootId, sessionId, current.quote, note)) return;
                 quoteNote.set(null);
-                composerSheet.set('quotes');
               }}
             />
           )}
         </If>
 
         <If when={composerSheet() === 'quotes'}>
-          <ChatSheet
-            title={tr('Quote')}
-            scrollId="chat-quote-sheet-scroll"
-            onClose={() => composerSheet.set(null)}
-          >
-            {quoteStrip(true)}
-          </ChatSheet>
+          <ConversationSheet title={tr('Quote')} onClose={() => composerSheet.set(null)}>
+            <Scroll
+              testID="chat-quote-sheet-scroll"
+              style={{ flex: 1 }}
+              contentStyle={{ paddingHorizontal: spacing.pageX, paddingBottom: 24 }}
+            >
+              {quoteStrip(true)}
+            </Scroll>
+          </ConversationSheet>
         </If>
 
         <If when={attachments && composerSheet() === 'attachments'}>
