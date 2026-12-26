@@ -33,6 +33,9 @@ import { mix, readable } from './look';
 import { MessageRow, type MessageViewState } from './MessageRow';
 import type { MessageSenders } from './messageSenders';
 import { formatCompactCount, formatCount, formatDecimal } from './numberFormat';
+import { RequestContextView } from './trajectory/RequestContextView';
+import type { RequestContextLocator, RequestContextTab } from './trajectory/requestContextCore';
+import type { RequestContextStore } from './trajectory/requestContextStore';
 import { turnOutcome, type ToolRowTiming, type TurnPresentation } from './processGroups';
 import type { ToolActivity } from './toolActivity';
 import {
@@ -1128,8 +1131,10 @@ export function TrajectoryRequest(props: {
   dimmed(): boolean;
   hasFoldColumn(): boolean;
   select(): void;
+  onDoubleSelect?(): void;
 }) {
   const desktop = platform.idiom !== 'terminal';
+  let lastPressAt = 0;
   const isError = () => props.request().finished?.outcome === 'error';
   const badgeWidth = () => badgeColumnWidth(desktop);
   const dimText = () => !desktop && props.dimmed() && !props.selected();
@@ -1198,9 +1203,19 @@ export function TrajectoryRequest(props: {
         />
       </If>
       <Button
+        pressScale="none"
         accessibilityLabel={tr('Inspect model request {model}', { model: props.request().modelId })}
         selected={props.selected()}
-        onPress={props.select}
+        onPress={() => {
+          const now = Date.now();
+          if (props.onDoubleSelect && now - lastPressAt < 340) {
+            lastPressAt = 0;
+            props.onDoubleSelect();
+            return;
+          }
+          lastPressAt = now;
+          props.select();
+        }}
         style={{
           height: desktop ? 24 : 16,
           width: '100%',
@@ -1324,15 +1339,27 @@ function Inspector(props: {
   title(): string;
   subtitle?(): string;
   subtitleColor?(): string;
+  headerExtra?: () => JSX.Element | undefined;
+  expanded?: () => boolean;
+  onToggleExpand?: () => void;
   tabs?: () => InspectorTab[];
   activeTab?: () => string;
   onSelectTab?: (id: string) => void;
+  unpaddedBody?: () => boolean;
   close(): void;
   children: JSX.Element;
 }) {
   const desktop = platform.idiom !== 'terminal';
   return (
-    <View style={{ flex: 1, minHeight: 0, minWidth: 0, backgroundColor: C.panel }}>
+    <View
+      style={{
+        flex: 1,
+        flexDirection: 'column',
+        minHeight: 0,
+        minWidth: 0,
+        backgroundColor: C.panel,
+      }}
+    >
       <View
         style={{
           flexDirection: 'row',
@@ -1343,6 +1370,7 @@ function Inspector(props: {
           paddingRight: 8,
           borderBottomWidth: lineWidth(),
           borderBottomColor: C.lineSoft,
+          flexShrink: 0,
         }}
       >
         <If when={props.kind !== undefined}>
@@ -1361,6 +1389,7 @@ function Inspector(props: {
         >
           {props.title()}
         </Text>
+        {props.headerExtra?.()}
         <If when={Boolean(props.subtitle?.())}>
           <Text
             style={{
@@ -1373,6 +1402,17 @@ function Inspector(props: {
           >
             {props.subtitle?.()}
           </Text>
+        </If>
+        <If when={Boolean(props.onToggleExpand && desktop)}>
+          <IconButton
+            icon={props.expanded?.() ? 'minimize' : 'expand'}
+            label={
+              props.expanded?.()
+                ? tr('Return to docked view (Esc)')
+                : tr('Expand context drawer (E)')
+            }
+            onPress={() => props.onToggleExpand?.()}
+          />
         </If>
         <IconButton icon="close" label={tr('Close record details')} onPress={props.close} />
       </View>
@@ -1432,9 +1472,18 @@ function Inspector(props: {
           </Each>
         </Tabs>
       </If>
-      <Scroll style={{ flex: 1, minHeight: 0 }}>
-        <View style={{ padding: 12, gap: 10 }}>{props.children}</View>
-      </Scroll>
+      <If
+        when={Boolean(props.unpaddedBody?.())}
+        else={
+          <Scroll style={{ flex: 1, minHeight: 0 }}>
+            <View style={{ padding: 12, gap: 10 }}>{props.children}</View>
+          </Scroll>
+        }
+      >
+        <View style={{ flex: 1, flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
+          {props.children}
+        </View>
+      </If>
     </View>
   );
 }
@@ -1513,10 +1562,27 @@ function InspectorSection(props: { title: string; children: JSX.Element }) {
 }
 
 export function TrajectoryRequestInspector(props: {
+  sessionId: string;
   request(): AgentHistoryRequest;
   requestIndex?(): number;
+  locator(): RequestContextLocator | null;
+  contextStore: RequestContextStore;
+  activeTab(): RequestContextTab;
+  onSelectTab(tab: RequestContextTab): void;
+  expanded(): boolean;
+  onToggleExpand(): void;
+  previewImage?: (image: ImagePreview) => void;
   close(): void;
 }) {
+  const tabs = () => [
+    { id: 'overview', label: tr('Overview') },
+    { id: 'context', label: tr('Context') },
+  ];
+  const cachedOverview = computed(() => props.contextStore.cachedOverviewFor(props.locator()));
+  const fidelity = () =>
+    props.activeTab() === 'context'
+      ? (props.contextStore.overview()?.fidelity ?? cachedOverview()?.fidelity ?? null)
+      : (cachedOverview()?.fidelity ?? null);
   const timingRows = computed(() => {
     const { startedAt, firstTokenAt, finished } = props.request();
     const totalMs =
@@ -1596,115 +1662,261 @@ export function TrajectoryRequestInspector(props: {
       title={() => requestLabel(props.request(), props.requestIndex?.())}
       subtitle={() => requestStatus(props.request())}
       subtitleColor={() => requestDotColor(props.request())}
+      headerExtra={() => (
+        <If when={fidelity() === 'reconstructed'}>
+          <View
+            tooltip={textTooltip(() =>
+              tr(
+                'Reconstructed from history events; media scaling, reasoning trimming, and ephemeral injections were reclaimed',
+              ),
+            )}
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: radius(4),
+              backgroundColor: surfaceTint(C.panel, C.warning, isDark() ? 0.18 : 0.12),
+              flexShrink: 0,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: fontSizes.micro,
+                lineHeight: 13,
+                fontWeight: fontWeights.medium,
+                color: badgeFg(C.warning, surfaceTint(C.panel, C.warning, isDark() ? 0.18 : 0.12)),
+              }}
+            >
+              {tr('Reconstructed')}
+            </Text>
+          </View>
+        </If>
+      )}
+      expanded={props.expanded}
+      onToggleExpand={props.onToggleExpand}
+      tabs={tabs}
+      activeTab={props.activeTab}
+      onSelectTab={(id) => props.onSelectTab(id as RequestContextTab)}
+      unpaddedBody={() => props.activeTab() === 'context'}
       close={props.close}
     >
-      <View style={{ gap: 10 }}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-            paddingHorizontal: 10,
-            paddingVertical: 7,
-            borderRadius: radius(6),
-            backgroundColor: C.surface,
-            borderWidth: lineWidth(),
-            borderColor: C.lineSoft,
-          }}
-        >
+      <If when={props.activeTab() === 'context'}>
+        <RequestContextView
+          sessionId={props.sessionId}
+          store={props.contextStore}
+          hasLocator={() => props.locator() !== null}
+          expanded={props.expanded}
+          previewImage={props.previewImage}
+        />
+      </If>
+      <If when={props.activeTab() === 'overview'}>
+        <View style={{ gap: 10 }}>
           <View
             style={{
-              width: 7,
-              height: 7,
-              borderRadius: 4,
-              backgroundColor: requestDotColor(props.request()),
-            }}
-          />
-          <Text
-            style={{
-              ...codeTextStyle,
-              fontSize: fontSizes.small,
-              lineHeight: 16,
-              color: C.text,
-              flex: 1,
-              minWidth: 0,
-              userSelect: 'text',
-              ...ellipsis,
-            }}
-          >
-            {props.request().modelId}
-          </Text>
-        </View>
-
-        <If when={Boolean(props.request().finished?.diagnostic)}>
-          <View
-            style={{
-              padding: 9,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
               borderRadius: radius(6),
-              backgroundColor: surfaceTint(
-                C.surface,
-                isError() ? C.danger : C.warning,
-                isDark() ? 0.16 : 0.1,
-              ),
+              backgroundColor: C.surface,
               borderWidth: lineWidth(),
-              borderColor: isError() ? C.danger : C.warning,
+              borderColor: C.lineSoft,
             }}
           >
+            <View
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: 4,
+                backgroundColor: requestDotColor(props.request()),
+              }}
+            />
             <Text
               style={{
                 ...codeTextStyle,
                 fontSize: fontSizes.small,
                 lineHeight: 16,
-                color: isError() ? C.danger : C.warning,
+                color: C.text,
+                flex: 1,
+                minWidth: 0,
                 userSelect: 'text',
+                ...ellipsis,
               }}
             >
-              {props.request().finished!.diagnostic!}
+              {props.request().modelId}
             </Text>
           </View>
-        </If>
 
-        <If when={timingRows().length > 0}>
-          <InspectorSection title={tr('Timing')}>
-            <Each of={timingRows()} key={(row) => row.label}>
-              {(row) => <MetricRow label={row().label} value={row().value} />}
-            </Each>
-          </InspectorSection>
-        </If>
-
-        <If when={usageRows().length > 0}>
-          <InspectorSection title={tr('Token usage')}>
-            <If when={tokenBarSegments().length > 0}>
-              <View
+          <If when={Boolean(props.request().finished?.diagnostic)}>
+            <View
+              style={{
+                padding: 9,
+                borderRadius: radius(6),
+                backgroundColor: surfaceTint(
+                  C.surface,
+                  isError() ? C.danger : C.warning,
+                  isDark() ? 0.16 : 0.1,
+                ),
+                borderWidth: lineWidth(),
+                borderColor: isError() ? C.danger : C.warning,
+              }}
+            >
+              <Text
                 style={{
-                  flexDirection: 'row',
-                  height: 6,
-                  borderRadius: 3,
-                  overflow: 'hidden',
-                  backgroundColor: C.raised,
-                  marginBottom: 6,
-                  gap: 1,
+                  ...codeTextStyle,
+                  fontSize: fontSizes.small,
+                  lineHeight: 16,
+                  color: isError() ? C.danger : C.warning,
+                  userSelect: 'text',
                 }}
               >
-                <Each of={tokenBarSegments()} key={(seg) => seg.key}>
-                  {(seg) => (
-                    <View
+                {props.request().finished!.diagnostic!}
+              </Text>
+            </View>
+          </If>
+
+          <If when={timingRows().length > 0}>
+            <InspectorSection title={tr('Timing')}>
+              <Each of={timingRows()} key={(row) => row.label}>
+                {(row) => <MetricRow label={row().label} value={row().value} />}
+              </Each>
+            </InspectorSection>
+          </If>
+
+          <If when={usageRows().length > 0}>
+            <InspectorSection title={tr('Token usage')}>
+              <If when={tokenBarSegments().length > 0}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    height: 6,
+                    borderRadius: 3,
+                    overflow: 'hidden',
+                    backgroundColor: C.raised,
+                    marginBottom: 6,
+                    gap: 1,
+                  }}
+                >
+                  <Each of={tokenBarSegments()} key={(seg) => seg.key}>
+                    {(seg) => (
+                      <View
+                        style={{
+                          flex: seg().share,
+                          backgroundColor: seg().color,
+                          minWidth: 2,
+                        }}
+                      />
+                    )}
+                  </Each>
+                </View>
+              </If>
+              <Each of={usageRows()} key={(row) => row.label}>
+                {(row) => <MetricRow label={row().label} value={row().value} />}
+              </Each>
+              <If when={props.locator() !== null}>
+                <View
+                  style={{
+                    marginTop: 6,
+                    paddingTop: 6,
+                    borderTopWidth: lineWidth(),
+                    borderTopColor: C.lineSoft,
+                  }}
+                >
+                  <Button
+                    surface="bare"
+                    pressScale="none"
+                    accessibilityLabel={tr('Open model context')}
+                    onPress={() => props.onSelectTab('context')}
+                    style={{
+                      width: '100%',
+                      paddingVertical: 4,
+                      paddingHorizontal: 4,
+                      borderRadius: radius(4),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                    }}
+                    hoverStyle={quietHoverStyle()}
+                    activeStyle={quietActiveStyle()}
+                    focusVisibleStyle={quietFocusStyle()}
+                  >
+                    <Text
                       style={{
-                        flex: seg().share,
-                        backgroundColor: seg().color,
-                        minWidth: 2,
+                        fontSize: fontSizes.caption,
+                        lineHeight: 16,
+                        color: C.accentText,
+                        flex: 1,
+                        minWidth: 0,
+                        ...ellipsis,
                       }}
-                    />
-                  )}
-                </Each>
-              </View>
-            </If>
-            <Each of={usageRows()} key={(row) => row.label}>
-              {(row) => <MetricRow label={row().label} value={row().value} />}
-            </Each>
-          </InspectorSection>
-        </If>
-      </View>
+                    >
+                      {(() => {
+                        const ov = cachedOverview();
+                        if (ov) {
+                          return tr(
+                            'Model context · System {system} · {tools} tools · {messages} messages',
+                            {
+                              system: formatCompactCount(ov.systemEstimatedTokens),
+                              tools: formatCount(ov.toolCount),
+                              messages: formatCount(ov.messageCount),
+                            },
+                          );
+                        }
+                        return tr('Model context · {tokens} est. input', {
+                          tokens: formatCompactCount(props.request().estimatedInputTokens),
+                        });
+                      })()}
+                    </Text>
+                    <Icon name="right" size={12} color={C.accentText} />
+                  </Button>
+                </View>
+              </If>
+            </InspectorSection>
+          </If>
+          <If when={usageRows().length === 0 && props.locator() !== null}>
+            <View
+              style={{
+                paddingTop: 6,
+                borderTopWidth: lineWidth(),
+                borderTopColor: C.lineSoft,
+              }}
+            >
+              <Button
+                surface="bare"
+                pressScale="none"
+                accessibilityLabel={tr('Open model context')}
+                onPress={() => props.onSelectTab('context')}
+                style={{
+                  width: '100%',
+                  paddingVertical: 4,
+                  paddingHorizontal: 4,
+                  borderRadius: radius(4),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusVisibleStyle={quietFocusStyle()}
+              >
+                <Text
+                  style={{
+                    fontSize: fontSizes.caption,
+                    lineHeight: 16,
+                    color: C.accentText,
+                    flex: 1,
+                    minWidth: 0,
+                    ...ellipsis,
+                  }}
+                >
+                  {tr('Inspect model context')}
+                </Text>
+                <Icon name="right" size={12} color={C.accentText} />
+              </Button>
+            </View>
+          </If>
+        </View>
+      </If>
     </Inspector>
   );
 }

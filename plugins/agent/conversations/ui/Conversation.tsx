@@ -48,6 +48,17 @@ import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
 import type { RecallAnchor } from '../../../../products/maka/workbench/app/RecallSearch';
 import { SessionInspector } from '../../../../products/maka/workbench/app/SessionInspector';
+import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import {
+  clampDockedWidth,
+  computeInspectorContainerLayout,
+  createAutoSidebarController,
+  DOCKED_DEFAULT_WIDTH,
+  type RequestContextLocator,
+  type RequestContextSurfaceMode,
+  type RequestContextTab,
+} from '../../../../products/maka/workbench/app/trajectory/requestContextCore';
+import { createRequestContextStore } from '../../../../products/maka/workbench/app/trajectory/requestContextStore';
 import {
   SessionFamilyBreadcrumb,
   SessionFamilyTrigger,
@@ -95,6 +106,7 @@ import {
   inputAction,
   lifecycle,
   List,
+  PanResponder,
   signal,
   Text,
   untracked,
@@ -170,6 +182,7 @@ import {
   toolbarControlStyle,
   type BrowserHeader,
   fontWeights,
+  lineWidth,
 } from '../../../../products/maka/workbench/app/ui';
 import {
   acceptedSend,
@@ -558,6 +571,7 @@ export type ConversationHandle = Omit<
 > & {
   inspectorInset(): number;
   inspectorSideBySide(): boolean;
+  trajectoryWideDrawerOpen?(): boolean;
   attachments: AttachmentDraft;
   sendExternalPrompt(
     input: string | { text?: string; quotes?: QuoteRef[] },
@@ -1017,6 +1031,11 @@ export function Conversation(props: ConversationProps) {
   const trajectoryCollapsedTools = signal<ReadonlySet<string>>(new Set());
   const trajectorySelection = signal<string | null>(null);
   const trajectorySideBySide = signal(false);
+  const trajectoryContainerWidth = signal(0);
+  const trajectoryRequestTab = signal<RequestContextTab>('overview');
+  const trajectorySurfaceMode = signal<RequestContextSurfaceMode>('docked');
+  const trajectoryDockedWidth = signal(DOCKED_DEFAULT_WIDTH);
+  const trajectoryResizing = signal(false);
   // In the Bot Session, Chat shows what the Bot told the user (SendUser); its own
   // replies and steps stay in Trajectory.
   const bot = createBotTranscript(host, sessionId, () => props.botSession?.());
@@ -2894,14 +2913,104 @@ export function Conversation(props: ConversationProps) {
     });
     return true;
   };
+  const selectedTrajectoryRequestLocator = computed<RequestContextLocator | null>(() => {
+    const entry = selectedTrajectory();
+    if (!entry || entry.kind !== 'trajectory-request') return null;
+    if (!entry.position || entry.through == null) return null;
+    return {
+      sessionId,
+      through: entry.through,
+      position: entry.position,
+      attemptId: entry.request.attemptId,
+    };
+  });
+
+  const requestContextStore = createRequestContextStore({
+    active: () =>
+      reading() === 'trajectory' &&
+      selectedTrajectory()?.kind === 'trajectory-request' &&
+      trajectoryRequestTab() === 'context',
+    locator: selectedTrajectoryRequestLocator,
+    read: (input) => host.query('agent', 'historyRequestContext', input),
+  });
+
+  const trajectoryContainerLayout = computed(() =>
+    computeInspectorContainerLayout({
+      containerWidth: trajectoryContainerWidth(),
+      terminal: platform.idiom === 'terminal',
+      surfaceMode: trajectorySurfaceMode(),
+      dockedWidth: trajectoryDockedWidth(),
+      activeTab: trajectoryRequestTab(),
+    }),
+  );
+
+  const autoSidebar = createAutoSidebarController({
+    isExpanded: () => sidebarPreferences.layout.expanded(),
+    setExpanded: (expanded) => {
+      void sidebarPreferences.layout
+        .set(expanded)
+        .catch((reason) => console.error('Updating sidebar preference', reason));
+    },
+  });
+  cleanup(() => autoSidebar.restoreIfAutoCollapsed());
+
+  effect(() => {
+    if (platform.idiom === 'terminal') return;
+    const layout = trajectoryContainerLayout();
+    const open = reading() === 'trajectory' && selectedTrajectory() !== null;
+    autoSidebar.sync({
+      inspectorOpen: open,
+      docked: layout.kind === 'docked',
+      containerWidth: trajectoryContainerWidth(),
+      inspectorWidth: layout.kind === 'docked' ? layout.width : 0,
+    });
+  });
+
+  let dragStartWidth = DOCKED_DEFAULT_WIDTH;
+  const trajectoryResizePan = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dx) >= 2,
+    onPanResponderGrant: () => {
+      dragStartWidth = untracked(trajectoryDockedWidth);
+      trajectoryResizing.set(true);
+    },
+    onPanResponderMove: (_, gesture) => {
+      trajectoryDockedWidth.set(clampDockedWidth(dragStartWidth - gesture.dx));
+    },
+    onPanResponderRelease: () => {
+      trajectoryResizing.set(false);
+    },
+    onPanResponderTerminate: () => {
+      trajectoryResizing.set(false);
+    },
+  });
+
   let pendingTrajectoryAnchor: string | null = null;
   const selectTrajectory = (key: string) => {
     if (selectedTrajectory() === null && !trajectorySideBySide()) pendingTrajectoryAnchor = key;
+    if (inspectorOpen()) inspectorOpen.set(false);
     trajectorySelection.set(key);
+  };
+  const openTrajectoryRequestExpanded = (key: string) => {
+    selectTrajectory(key);
+    trajectoryRequestTab.set('context');
+    trajectorySurfaceMode.set('expanded');
+  };
+  const toggleTrajectorySurfaceMode = () => {
+    if (trajectorySurfaceMode() === 'expanded') {
+      trajectorySurfaceMode.set('docked');
+    } else {
+      if (selectedTrajectory()?.kind === 'trajectory-request') {
+        trajectoryRequestTab.set('context');
+      }
+      trajectorySurfaceMode.set('expanded');
+    }
   };
   const closeTrajectoryInspector = () => {
     pendingTrajectoryAnchor = null;
     trajectorySelection.set(null);
+    trajectorySurfaceMode.set('docked');
+    autoSidebar.restoreIfAutoCollapsed();
     if (!historyFollowPaused() && atHistoryTail()) resumeHistoryFollowing();
   };
   const selectTrajectoryRange = (selection: TrajectorySelection | null) => {
@@ -8348,6 +8457,17 @@ export function Conversation(props: ConversationProps) {
       startSave();
     }
   };
+  // Keep SessionInspector mutually exclusive with the trajectory detail inspector.
+  effect(() => {
+    if (inspectorOpen() && untracked(selectedTrajectory) !== null) {
+      closeTrajectoryInspector();
+    }
+  });
+
+  const trajectoryExpandedEscape = () =>
+    reading() === 'trajectory' &&
+    selectedTrajectory() !== null &&
+    trajectorySurfaceMode() === 'expanded';
   const trajectoryRangeEscape = () =>
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
@@ -8361,6 +8481,31 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      trajectoryExpandedEscape()
+    ) {
+      return keymap.bind('escape', () => trajectorySurfaceMode.set('docked'), { when: 'always' });
+    }
+  });
+  effect(() => {
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      !exportSelectionActive() &&
+      reading() === 'trajectory' &&
+      selectedTrajectory()?.kind === 'trajectory-request'
+    ) {
+      return keymap.bind('e', toggleTrajectorySurfaceMode, { when: 'notEditing' });
+    }
+  });
+  effect(() => {
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      !trajectoryExpandedEscape() &&
       !exportSelectionActive() &&
       trajectoryRangeEscape()
     ) {
@@ -8374,6 +8519,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      !trajectoryExpandedEscape() &&
       !exportSelectionActive() &&
       !trajectoryRangeEscape() &&
       runId() !== null
@@ -8456,9 +8602,23 @@ export function Conversation(props: ConversationProps) {
     lastFocusedBotChoiceKey: lastFocusedChoiceKey,
     jumpToBotChoice,
     dismissAllBotChoices,
-    inspectorInset: () =>
-      inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
-    inspectorSideBySide: () => inspectorSideBySide(),
+    inspectorInset: () => {
+      if (ownHandle.empty()) return 0;
+      if (reading() === 'trajectory' && selectedTrajectory() !== null) {
+        const layout = trajectoryContainerLayout();
+        if (layout.kind === 'docked') return layout.width;
+      }
+      return inspectorOpen() && inspectorSideBySide() ? inspectorWidth : 0;
+    },
+    inspectorSideBySide: () =>
+      (reading() === 'trajectory' &&
+        selectedTrajectory() !== null &&
+        trajectoryContainerLayout().kind === 'docked') ||
+      inspectorSideBySide(),
+    trajectoryWideDrawerOpen: () =>
+      reading() === 'trajectory' &&
+      selectedTrajectory() !== null &&
+      trajectoryContainerLayout().kind === 'expanded',
     sessionId,
     prediction,
     title: () => (title() === null ? null : title() || tr('Untitled conversation')),
@@ -9422,6 +9582,7 @@ export function Conversation(props: ConversationProps) {
                 }
                 hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
                 select={inputAction(selectTrajectory, initial.key)}
+                onDoubleSelect={inputAction(openTrajectoryRequestExpanded, initial.key)}
               />
             );
           }
@@ -10693,14 +10854,18 @@ export function Conversation(props: ConversationProps) {
       </View>
       <View
         onLayout={({ bounds }) => {
+          trajectoryContainerWidth.set(bounds.size.width);
           trajectorySideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 760);
           inspectorSideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 860);
         }}
         style={{
+          position: 'relative',
           display: ownHandle.empty() ? 'none' : 'flex',
           flex: 1,
           flexDirection:
-            selectedTrajectory() !== null && !trajectorySideBySide() ? 'column' : 'row',
+            selectedTrajectory() !== null && trajectoryContainerLayout().kind === 'sheet'
+              ? 'column'
+              : 'row',
           minHeight: 0,
           width: '100%',
         }}
@@ -11034,25 +11199,33 @@ export function Conversation(props: ConversationProps) {
         </View>
         <Each
           of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}
-          key={(item) => item.key}
+          key={(item) => (item.kind === 'trajectory-request' ? 'trajectory-request' : item.key)}
         >
           {(item) => {
             const selected = item();
             const details =
               selected.kind === 'trajectory-request' ? (
                 <TrajectoryRequestInspector
+                  sessionId={sessionId}
                   request={() => {
-                    const current = item();
-                    return current.kind === 'trajectory-request'
+                    const current = selectedTrajectory();
+                    return current?.kind === 'trajectory-request'
                       ? current.request
                       : selected.request;
                   }}
                   requestIndex={() => {
-                    const current = item();
-                    return current.kind === 'trajectory-request'
+                    const current = selectedTrajectory();
+                    return current?.kind === 'trajectory-request'
                       ? current.requestIndex
                       : selected.requestIndex;
                   }}
+                  locator={selectedTrajectoryRequestLocator}
+                  contextStore={requestContextStore}
+                  activeTab={trajectoryRequestTab}
+                  onSelectTab={(tab) => trajectoryRequestTab.set(tab)}
+                  expanded={() => trajectoryContainerLayout().kind === 'expanded'}
+                  onToggleExpand={toggleTrajectorySurfaceMode}
+                  previewImage={props.previewImage}
                   close={closeTrajectoryInspector}
                 />
               ) : (
@@ -11072,20 +11245,102 @@ export function Conversation(props: ConversationProps) {
                 />
               );
             return (
-              <View
-                style={{
-                  width: trajectorySideBySide() ? 400 : '100%',
-                  height: trajectorySideBySide() ? '100%' : '44%',
-                  flexShrink: 0,
-                  minHeight: 0,
-                  borderLeftWidth: trajectorySideBySide() ? 1 : 0,
-                  borderLeftColor: C.lineSoft,
-                  borderTopWidth: trajectorySideBySide() ? 0 : 1,
-                  borderTopColor: C.lineSoft,
-                }}
+              <If
+                when={trajectoryContainerLayout().kind === 'expanded'}
+                else={
+                  <View
+                    style={{
+                      width:
+                        trajectoryContainerLayout().kind === 'docked'
+                          ? (trajectoryContainerLayout() as { kind: 'docked'; width: number }).width
+                          : '100%',
+                      height:
+                        trajectoryContainerLayout().kind === 'docked'
+                          ? '100%'
+                          : (
+                              trajectoryContainerLayout() as {
+                                kind: 'sheet';
+                                height: '48%' | '78%';
+                              }
+                            ).height,
+                      flexDirection:
+                        trajectoryContainerLayout().kind === 'docked' ? 'row' : 'column',
+                      flexShrink: 0,
+                      minHeight: 0,
+                      borderTopWidth:
+                        trajectoryContainerLayout().kind === 'sheet' ? lineWidth() : 0,
+                      borderTopColor: C.lineSoft,
+                    }}
+                  >
+                    <If when={trajectoryContainerLayout().kind === 'docked'}>
+                      <View
+                        {...trajectoryResizePan.panHandlers}
+                        style={{
+                          width: 6,
+                          height: '100%',
+                          flexShrink: 0,
+                          alignItems: 'flex-start',
+                          justifyContent: 'center',
+                          cursor: 'col-resize',
+                          backgroundColor: C.panel,
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: lineWidth(),
+                            height: '100%',
+                            backgroundColor: trajectoryResizing() ? C.accent : C.lineSoft,
+                          }}
+                        />
+                      </View>
+                    </If>
+                    <View style={{ flex: 1, flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
+                      {details}
+                    </View>
+                  </View>
+                }
               >
-                {details}
-              </View>
+                <View
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    left: 0,
+                    flexDirection: 'row',
+                    minHeight: 0,
+                  }}
+                >
+                  <View
+                    accessibilityLabel={tr('Return to docked view (Esc)')}
+                    onPress={() => trajectorySurfaceMode.set('docked')}
+                    style={{
+                      flex: 1,
+                      minWidth: 48,
+                      height: '100%',
+                      backgroundColor: 'rgba(0, 0, 0, 0.14)',
+                    }}
+                  />
+                  <View
+                    style={{
+                      width:
+                        trajectoryContainerLayout().kind === 'expanded'
+                          ? (trajectoryContainerLayout() as { kind: 'expanded'; width: number })
+                              .width
+                          : '100%',
+                      height: '100%',
+                      flexShrink: 0,
+                      flexDirection: 'column',
+                      minHeight: 0,
+                      backgroundColor: C.panel,
+                      borderLeftWidth: lineWidth(),
+                      borderLeftColor: C.lineSoft,
+                    }}
+                  >
+                    {details}
+                  </View>
+                </View>
+              </If>
             );
           }}
         </Each>

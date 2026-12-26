@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentHistoryRequestsInput_HistoryRowAddress as HistoryRowAddress,
   AgentHistoryRequestsOutput_AgentHistoryRequest as AgentHistoryRequest,
   AgentHistoryRequestsOutput_ModelUsage as ModelUsage,
 } from '../../../../packages/plugin-sdk/src/generated/methods.js';
@@ -32,7 +33,12 @@ import {
   type TurnPresentation,
 } from './processGroups.ts';
 
-export type ScopedTrajectoryRequest = { turnKey: string; request: AgentHistoryRequest };
+export type ScopedTrajectoryRequest = {
+  turnKey: string;
+  request: AgentHistoryRequest;
+  position?: HistoryRowAddress;
+  through?: number;
+};
 
 export type TrajectoryRecordKind =
   | 'user'
@@ -52,6 +58,8 @@ export type TrajectoryDetailEntry =
       turnKey: string;
       requestIndex: number;
       request: AgentHistoryRequest;
+      position?: HistoryRowAddress;
+      through?: number;
     }
   | {
       kind: 'trajectory-record';
@@ -169,7 +177,7 @@ export function projectTrajectory(
   };
 
   let nextRequest = 0;
-  const emitRequest = ({ turnKey, request }: ScopedTrajectoryRequest) => {
+  const emitRequest = ({ turnKey, request, position, through }: ScopedTrajectoryRequest) => {
     if (!firstRows.has(turnKey)) return;
     beginTurn(turnKey);
     requestCounter += 1;
@@ -181,6 +189,8 @@ export function projectTrajectory(
       turnKey,
       requestIndex: requestCounter,
       request,
+      position,
+      through,
     });
   };
 

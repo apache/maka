@@ -4079,7 +4079,11 @@ export function createConversationUi(
           container = node;
         }}
         style={{
-          display: presentedHandle()?.selectingMessages() ? 'none' : 'flex',
+          display:
+            presentedHandle()?.selectingMessages() ||
+            presentedHandle()?.trajectoryWideDrawerOpen?.()
+              ? 'none'
+              : 'flex',
           flexDirection: 'column',
           flex: composerEmpty() ? 1 : 'initial',
           flexShrink: 1,
