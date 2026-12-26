@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, Scroll, Text, token, View } from 'nsh';
+import { computed, effect, signal, Scroll, Text, token, View } from 'nsh';
 import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
 import { catalogPager } from './catalogPager';
@@ -36,6 +36,8 @@ import {
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import {
+  ActionButton,
+  SearchField,
   Button,
   glassContentPressStyle,
   glassSurfaceStyle,
@@ -96,10 +98,26 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
   const pager = catalogPager(props.pagingScope, canLoadMoreSessions, loadMoreSessions);
   const label = () => (projects.grouped() ? tr('Group by project') : projects.selected()?.name);
   const listStatus = computed(() => hostListStatus(scopedHosts()));
+  const query = signal('');
+  effect(() => {
+    if (!projects.open()) query.set('');
+  });
+  const groups = computed(() => {
+    const text = query().trim().toLowerCase();
+    const all = projects.groups();
+    if (!text) return all;
+    return all.filter(
+      (group) =>
+        projectName(group).toLowerCase().includes(text) ||
+        group.checkouts.some((checkout) => checkoutLabel(checkout).toLowerCase().includes(text)),
+    );
+  });
   const statusText = () => {
     if (listStatus() === 'connecting') return tr('Connecting…');
     if (listStatus() === 'offline') return tr('Computer is offline');
     if (loadingMoreSessions() || scopedSessionLoad().loading) return tr('Loading…');
+    if (query().trim() && !groups().length && !scopedSessionLoad().failed)
+      return scopedCatalogComplete() ? tr('No matches') : tr('No matches yet');
     if (scopedCatalogComplete() && projects.groups().length === 0) return tr('No projects');
   };
   const layout = sheetInsets();
@@ -183,7 +201,15 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
           onPress={close}
           onLoadMore={canLoadMoreSessions() ? loadMoreSessions : undefined}
         />
+        <SearchField
+          value={query()}
+          placeholder={tr('Search…')}
+          accessibilityLabel={tr('Projects')}
+          onChange={(value) => query.set(value)}
+        />
         <Scroll
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
           onScrollDragStart={pager.start}
           onScroll={pager.scroll}
           onScrollEnd={pager.end}
@@ -213,9 +239,9 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
                 ) : undefined
               }
               onPress={() => projects.choose('grouped')}
-              divider={projects.groups().length > 0}
+              divider={groups().length > 0}
             />
-            <Each of={projects.groups()} key={(group) => group.key}>
+            <Each of={groups()} key={(group) => group.key}>
               {(group, index) => (
                 <GroupRow
                   title={projectName(group())}
@@ -229,7 +255,7 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
                     ) : undefined
                   }
                   onPress={() => projects.choose(group())}
-                  divider={index() < projects.groups().length - 1}
+                  divider={index() < groups().length - 1}
                 />
               )}
             </Each>
@@ -251,6 +277,13 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
                 {text()}
               </Text>
             )}
+          </If>
+          <If when={canLoadMoreSessions() && !loadingMoreSessions()}>
+            <ActionButton
+              variant="quiet"
+              title={tr('Load more')}
+              onPress={() => void loadMoreSessions()}
+            />
           </If>
         </Scroll>
       </Sheet>

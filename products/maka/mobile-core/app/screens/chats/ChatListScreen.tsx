@@ -61,6 +61,7 @@ import {
   handleIncomingUrl,
   hasOfflineMirror,
   hostListStatus,
+  connectSavedHost,
   hostStatusKind,
   hostStatusText,
   joinedServer,
@@ -186,6 +187,7 @@ function ChatTabs(props: {
       animated,
     });
   };
+  effect(() => showTab(props.selected, !reduceMotion()));
   return (
     <View
       onLayout={({ bounds }) => origin.set(bounds.origin.y)}
@@ -256,10 +258,7 @@ function ChatTabs(props: {
                     frames.set(tab().id, bounds);
                     if (active()) showTab(tab().id, false);
                   }}
-                  onPress={() => {
-                    showTab(tab().id, !reduceMotion());
-                    props.onSelect(tab().id);
-                  }}
+                  onPress={() => props.onSelect(tab().id)}
                   activeStyle={{ backgroundColor: token('row-pressed') }}
                   style={{
                     flexDirection: 'row',
@@ -563,7 +562,9 @@ function SessionRow(props: {
   const disabled = () => unavailable() || selection.busy();
   const workerRunning = () => s().activity === 'idle' && s().hasActiveChildren;
   const workspaceName = () => s().workspace?.path?.split(/[\\/]/).filter(Boolean).pop() || '';
-  const showComputer = () => savedHosts().length > 1 && selectedScopeRootId() === null;
+  const showComputer = () =>
+    savedHosts().length > 1 &&
+    (selectedScopeRootId() === null || selection.editing() || showingArchivedSessions());
   const attribution = () =>
     [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
 
@@ -693,7 +694,7 @@ function SessionRow(props: {
         tr('Conversation: {title}', { title: s().title }),
         unread(props.item) && tr('Unread'),
         selection.editing() && s().kind === 'room' && tr('Room'),
-        selection.editing() && props.item.hostName,
+        (selection.editing() || showComputer()) && props.item.hostName,
         unavailable() &&
           (generation() === undefined ? tr('Computer is offline') : tr('Unavailable')),
       ]
@@ -1201,7 +1202,7 @@ export const canCompose = () =>
   );
 
 const CatalogSearch = nativeComponent<
-  { initialQuery: string; placeholder: string },
+  { initialQuery?: string; placeholder: string },
   { query: { value: string } }
 >('MakaCatalogSearch', {
   props: ['initialQuery', 'placeholder'],
@@ -1210,14 +1211,21 @@ const CatalogSearch = nativeComponent<
 
 function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefined) => void }) {
   cleanup(() => props.onRef(undefined));
-  const initialQuery = untracked(sessionSearchQuery);
+  // UIKit owns marked text. Only seed the field on mount or explicitly clear it.
+  const initialQuery = signal<string | undefined>(untracked(sessionSearchQuery));
+  effect(() => {
+    if (!sessionSearchQuery()) initialQuery.set('');
+  });
   return (
     <CatalogSearch
       ref={props.onRef}
       style={{ position: 'absolute', width: 0, height: 0 }}
-      initialQuery={initialQuery}
+      initialQuery={initialQuery()}
       placeholder={tr('Search chats or projects')}
-      onQuery={({ value }) => setSessionSearchQuery(value)}
+      onQuery={({ value }) => {
+        if (value) initialQuery.set(undefined);
+        setSessionSearchQuery(value);
+      }}
     />
   );
 }
@@ -1236,6 +1244,7 @@ export function ChatListScreen(props: {
 }) {
   const insets = safeAreaInsets();
   const confirmingDelete = signal(false);
+  const joiningRoom = signal(false);
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
   const renameValue = signal('');
@@ -1310,6 +1319,8 @@ export function ChatListScreen(props: {
     !selection.editingLayout() &&
     !props.covered &&
     !renamingItem() &&
+    !projects.open() &&
+    !joiningRoom() &&
     !confirmingDelete();
   const bottomPadding = () =>
     selection.editingLayout()
@@ -1405,6 +1416,8 @@ export function ChatListScreen(props: {
   const shortcutsEnabled = () =>
     props.active() &&
     lifecycle() === 'active' &&
+    !projects.open() &&
+    !joiningRoom() &&
     !confirmingDelete() &&
     !props.covered &&
     !renamingItem() &&
@@ -1485,6 +1498,11 @@ export function ChatListScreen(props: {
       : showingArchivedSessions()
         ? tr('Archived')
         : tr('Chats');
+  const scopedComputer = () => {
+    return platform.os === 'ios' && savedHosts().length > 1 && selectedScopeRootId()
+      ? scopedHosts()[0]?.hostName
+      : undefined;
+  };
   const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
   const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
@@ -1532,8 +1550,21 @@ export function ChatListScreen(props: {
     sections().recent.length > 0 ||
     sections().projects.length > 0;
 
-  const canCreateFromEmpty = () =>
-    category() === 'all' && !sessionSearchQuery().trim() && canCompose();
+  const hasFilters = () =>
+    !!(category() !== 'all' || sessionSearchQuery().trim() || projects.selected());
+  const clearFilters = () => {
+    selection.dismiss();
+    category.set('all');
+    if (projects.selected()) projects.choose(null);
+    setSessionSearchQuery('');
+  };
+  const compactEmpty = () => searchAvailable() && keyboardFrame().height > 0;
+  const emptyAction = () => {
+    if (hasFilters()) return { title: tr('Clear'), run: clearFilters };
+    if (showingArchivedSessions())
+      return { title: tr('Show active chats'), run: () => setShowingArchivedSessions(false) };
+    if (canCompose()) return { title: tr('New Chat'), run: openNewChat };
+  };
 
   const initialLoading = () => {
     const load = scopedSessionLoad();
@@ -1632,25 +1663,54 @@ export function ChatListScreen(props: {
             key: 'chat-projects',
             symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
             label: tr('Projects'),
-            title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
+            title:
+              savedHosts().length > 1 || windowSize().width < 320 * fontScale()
+                ? undefined
+                : tr('Projects'),
             menu: projectMenu(projects),
           },
+          ...(savedHosts().length > 1
+            ? [
+                {
+                  key: 'chat-computers',
+                  symbol: scopedComputer()
+                    ? 'line.3.horizontal.decrease.circle.fill'
+                    : 'laptopcomputer',
+                  label: scopedComputer()
+                    ? tr('Computer: {name}', { name: scopedComputer()! })
+                    : tr('Computer'),
+                  menu: scopeItems().map(({ id, label, statusLabel }) => ({
+                    label: statusLabel ? label + ' · ' + statusLabel : label,
+                    checked: (selectedScopeRootId() ?? '') === id,
+                    onSelect: () => {
+                      selection.dismiss();
+                      selectScope(id || null);
+                    },
+                  })),
+                },
+              ]
+            : []),
         ],
   );
   const openJoinRoom = async () => {
     catalogSearch?.command('detach');
-    const { action, value } = await AlertDialog.show({
-      title: tr('Join Room'),
-      input: { placeholder: tr('Paste invitation link') },
-      actions: [
-        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-        { id: 'preview', label: tr('Open link') },
-      ],
-    });
-    if (action !== 'preview' || !props.active()) return;
-    const uri = parseRoomInviteUri(value ?? '');
-    if (!uri) return showToast(tr('Enter a valid Room invitation link.'));
-    handleIncomingUrl(uri);
+    joiningRoom.set(true);
+    try {
+      const { action, value } = await AlertDialog.show({
+        title: tr('Join Room'),
+        input: { placeholder: tr('Paste invitation link') },
+        actions: [
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+          { id: 'preview', label: tr('Open link') },
+        ],
+      });
+      if (action !== 'preview' || !props.active()) return;
+      const uri = parseRoomInviteUri(value ?? '');
+      if (!uri) return showToast(tr('Enter a valid Room invitation link.'));
+      handleIncomingUrl(uri);
+    } finally {
+      joiningRoom.set(false);
+    }
   };
   const moreItems = () => [
     {
@@ -1663,12 +1723,23 @@ export function ChatListScreen(props: {
       id: 'archive',
       label: showingArchivedSessions() ? tr('Show active chats') : tr('Show archived chats'),
     },
+    ...(serverConfigured()
+      ? [
+          {
+            id: 'mirror',
+            label: tr('Search across computers'),
+            icon: 'magnifyingglass',
+            disabled: joinedServer()?.sync === 'accessDenied',
+          },
+        ]
+      : []),
     { id: 'add-computer', label: tr('Add Computer…') },
     { id: 'join-room', label: tr('Join Room…'), icon: 'person.2.badge.plus' },
   ];
   const selectMore = (id: string) => {
     if (id === 'select') beginSelection();
     else if (id === 'archive') setShowingArchivedSessions(!showingArchivedSessions());
+    else if (id === 'mirror') props.onOpenMirror();
     else if (id === 'add-computer') addComputer();
     else if (id === 'join-room') void openJoinRoom();
   };
@@ -1803,6 +1874,7 @@ export function ChatListScreen(props: {
           ref={(ref) => (catalog = ref)}
           testID="chat-catalog"
           keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
           scrollValue={catalogOffset}
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
@@ -1824,41 +1896,81 @@ export function ChatListScreen(props: {
             paddingBottom: bottomPadding(),
           }}
         >
-          <If when={platform.os !== 'ios'}>
-            <SearchField
-              value={sessionSearchQuery()}
-              placeholder={tr('Search chats or projects')}
-              onChange={setSessionSearchQuery}
-            />
-          </If>
+          <If when={!selection.editingLayout()}>
+            <If when={platform.os !== 'ios'}>
+              <SearchField
+                value={sessionSearchQuery()}
+                placeholder={tr('Search chats or projects')}
+                onChange={setSessionSearchQuery}
+              />
+            </If>
 
-          <ChatTabs
-            scroll={catalogOffset}
-            selected={category()}
-            counts={sections().counts}
-            onNextPage={nextPage}
-            onSelect={(next) => {
-              selection.dismiss();
-              hapticSelection(category(), next);
-              category.set(next);
-            }}
-          />
-          <ProjectFilter projects={projects} pagingScope={pagingScope} />
-
-          <If when={savedHosts().length > 1}>
-            <ScopePills
-              items={scopeItems()}
-              selectedId={selectedScopeRootId() ?? ''}
-              onSelect={(id) => {
+            <If when={scopedComputer()}>
+              {(name) => (
+                <Button
+                  accessibilityLabel={
+                    tr('Clear') + ' · ' + tr('Computer: {name}', { name: name() })
+                  }
+                  onPress={() => {
+                    selection.dismiss();
+                    selectScope(null);
+                  }}
+                  style={{
+                    alignSelf: 'flex-start',
+                    minHeight: spacing.rowMinHeight,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    marginHorizontal: spacing.pageX,
+                    paddingHorizontal: 12,
+                    borderRadius: spacing.pillRadius,
+                    backgroundColor: token('primary-tint'),
+                  }}
+                >
+                  <Icon name="laptop" color={token('primary')} size={16} />
+                  <Text
+                    style={{
+                      ...type.bodyMedium,
+                      color: token('primary'),
+                      flexShrink: 1,
+                      numberOfLines: 1,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {name()}
+                  </Text>
+                  <Icon name="close" color={token('primary')} size={14} />
+                </Button>
+              )}
+            </If>
+            <ChatTabs
+              scroll={catalogOffset}
+              selected={category()}
+              counts={sections().counts}
+              onNextPage={nextPage}
+              onSelect={(next) => {
                 selection.dismiss();
-                selectScope(id || null);
+                hapticSelection(category(), next);
+                category.set(next);
               }}
             />
-          </If>
+            <ProjectFilter projects={projects} pagingScope={pagingScope} />
 
+            <If when={platform.os !== 'ios' && savedHosts().length > 1}>
+              <ScopePills
+                items={scopeItems()}
+                selectedId={selectedScopeRootId() ?? ''}
+                onSelect={(id) => {
+                  selection.dismiss();
+                  selectScope(id || null);
+                }}
+              />
+            </If>
+          </If>
           <If
             when={
               !selection.editingLayout() &&
+              !sessionSearchQuery().trim() &&
               !projects.selected() &&
               !showingArchivedSessions() &&
               (props.onBaka
@@ -1994,7 +2106,15 @@ export function ChatListScreen(props: {
             </If>
           </If>
 
-          <If when={!selection.editingLayout() && serverConfigured()}>
+          <If
+            when={
+              !selection.editingLayout() &&
+              serverConfigured() &&
+              (sessionSearchQuery().trim() ||
+                offlineMirroredHosts().length > 0 ||
+                !hasAnySessions())
+            }
+          >
             <View
               style={{
                 marginHorizontal: spacing.pageX,
@@ -2164,31 +2284,25 @@ export function ChatListScreen(props: {
             )}
           </If>
           <If when={showEmpty() && !serverEmpty()}>
-            <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+            <View
+              style={compactEmpty() ? {} : { flex: 1, justifyContent: 'center', paddingBottom: 40 }}
+            >
               <EmptyState
+                compact={compactEmpty()}
                 icon="chat"
                 title={
-                  category() !== 'all' || sessionSearchQuery().trim() || projects.selected()
+                  hasFilters()
                     ? scopedCatalogComplete()
                       ? tr('No matching chats')
                       : tr('No matches yet')
                     : tr('No conversations yet')
                 }
-                actionTitle={
-                  projects.selected()
-                    ? tr('Clear project filter')
-                    : canCreateFromEmpty()
-                      ? tr('New Chat')
-                      : undefined
-                }
-                onAction={
-                  projects.selected()
-                    ? () => projects.choose(null)
-                    : canCreateFromEmpty()
-                      ? openNewChat
-                      : undefined
-                }
+                actionTitle={emptyAction()?.title}
+                onAction={emptyAction()?.run}
               />
+              <If when={hasFilters() && canLoadMoreSessions() && !loadingMoreSessions()}>
+                <ActionButton variant="quiet" title={tr('Load more')} onPress={nextPage} />
+              </If>
             </View>
           </If>
           <If
@@ -2210,7 +2324,23 @@ export function ChatListScreen(props: {
                     ? tr('{name} is offline', { name: scopedHosts()[0].hostName })
                     : tr('Computer is offline')
                 }
+                actionTitle={scopedHosts().length === 1 ? tr('Retry') : undefined}
+                onAction={() => void connectSavedHost(scopedHosts()[0].rootId)}
               />
+              <If when={scopedHosts().length > 1}>
+                <InsetGroup>
+                  <Each of={scopedHosts()} key={(host) => host.rootId}>
+                    {(host, index) => (
+                      <GroupRow
+                        title={host().hostName}
+                        value={tr('Connect')}
+                        divider={index() + 1 < scopedHosts().length}
+                        onPress={() => void connectSavedHost(host().rootId)}
+                      />
+                    )}
+                  </Each>
+                </InsetGroup>
+              </If>
             </View>
           </If>
           <Each of={[positionScope()]} key={(scope) => scope}>

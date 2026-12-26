@@ -23,6 +23,7 @@ import { ActionButton } from './ActionButton';
 import { Icon, type IconName } from './Icon';
 
 export function EmptyState(props: {
+  compact?: boolean;
   icon: IconName;
   title: string;
   subtitle?: string;
@@ -47,24 +48,26 @@ export function EmptyState(props: {
         alignItems: 'center',
         justifyContent: 'center',
         paddingHorizontal: 32,
-        paddingVertical: 48,
+        paddingVertical: props.compact ? 12 : 48,
         gap: 12,
       }}
     >
-      <View
-        style={{
-          width: 56,
-          height: 56,
-          borderRadius: 16,
-          borderCurve: 'continuous',
-          backgroundColor: badgeBg(),
-          alignItems: 'center',
-          justifyContent: 'center',
-          marginBottom: 4,
-        }}
-      >
-        <Icon name={props.icon} color={iconColor()} size={26} />
-      </View>
+      <If when={!props.compact}>
+        <View
+          style={{
+            width: 56,
+            height: 56,
+            borderRadius: 16,
+            borderCurve: 'continuous',
+            backgroundColor: badgeBg(),
+            alignItems: 'center',
+            justifyContent: 'center',
+            marginBottom: 4,
+          }}
+        >
+          <Icon name={props.icon} color={iconColor()} size={26} />
+        </View>
+      </If>
       <Text
         style={{
           ...type.headline,
@@ -88,7 +91,11 @@ export function EmptyState(props: {
       </If>
       <If when={props.actionTitle && props.onAction}>
         <View style={{ marginTop: 8, width: '100%', maxWidth: 260 }}>
-          <ActionButton title={props.actionTitle!} onPress={props.onAction!} />
+          <ActionButton
+            variant={props.compact ? 'quiet' : undefined}
+            title={props.actionTitle!}
+            onPress={props.onAction!}
+          />
         </View>
       </If>
     </View>
