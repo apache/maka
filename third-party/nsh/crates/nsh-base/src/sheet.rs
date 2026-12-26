@@ -463,9 +463,14 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 .close_on_swipe(false)
                 .auto_focus(props.auto_focus)
                 .when(os() == Os::Web, |modal| {
-                    modal.on_layout(move |frame: &Bounds<Points>| {
-                        presented_height.set(Some(frame.size.height));
-                    })
+                    modal
+                        .on_layout(move |frame: &Bounds<Points>| {
+                            presented_height.set(Some(frame.size.height));
+                        })
+                        // Mounted for its slide only, it is no page of the
+                        // browser's history any more: an address the app
+                        // pushes as it closes takes its entry over.
+                        .closing(move || !open.get())
                 })
                 .on_cancel(move || {
                     // Ignore Escape and back while the sheet is still mounted for its exit motion.

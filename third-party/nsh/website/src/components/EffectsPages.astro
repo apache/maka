@@ -1,0 +1,11 @@
+---
+// What the wall and every effect's page have in common: the style of both and
+// the script that goes from one to the other (`lib/effects-pages.ts`). All of
+// them have the same scripts, so that the one that is open runs the others.
+import '../styles/effect.css';
+---
+
+<script>
+  import { initPages } from '../lib/effects-pages';
+  initPages();
+</script>

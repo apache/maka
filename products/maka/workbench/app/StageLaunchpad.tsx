@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, platform, Scroll, signal, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   AgentFileEntry,
   StageRoute,
@@ -70,7 +70,8 @@ import type { WorkspaceFileTarget } from './workspaceFileState';
 
 export function StageLaunchpad(props: {
   sessionId: string | null;
-  hideWorkspaceTools?: boolean;
+  hideWorkspaceTools?: boolean | (() => boolean);
+  canOpenHumanQuickTerminal?: boolean | (() => boolean);
   reviewStore: ReviewStore;
   openTerminals(): void;
   openAgentTerminals(): void;
@@ -101,8 +102,16 @@ export function StageLaunchpad(props: {
     loadSeq += 1;
   });
 
+  const workspaceToolsHidden = () =>
+    typeof props.hideWorkspaceTools === 'function'
+      ? props.hideWorkspaceTools()
+      : Boolean(props.hideWorkspaceTools);
+  const quickTerminalAllowed = () =>
+    typeof props.canOpenHumanQuickTerminal === 'function'
+      ? props.canOpenHumanQuickTerminal()
+      : Boolean(props.canOpenHumanQuickTerminal);
   const workspaceAllowed = () =>
-    isLaunchpadWorkspaceAllowed(props.sessionId, props.hideWorkspaceTools);
+    isLaunchpadWorkspaceAllowed(props.sessionId, workspaceToolsHidden());
 
   effect(() => {
     const sid = props.sessionId;
@@ -315,34 +324,57 @@ export function StageLaunchpad(props: {
     }
   };
 
-  const newCards = () => {
+  type LaunchpadCard = {
+    id: string;
+    icon: Parameters<typeof Icon>[0]['name'];
+    label: string;
+    action: () => void;
+  };
+
+  const newCards = (): LaunchpadCard[] => {
     const allowWorkspace = workspaceAllowed();
-    const declared = filterLaunchpadStages(props.runtime?.stages() ?? [], allowWorkspace);
+    const quickTerminalCards: LaunchpadCard[] =
+      !allowWorkspace && quickTerminalAllowed() && platform.os !== 'web'
+        ? [
+            {
+              id: 'root-quick-terminal',
+              icon: 'terminal',
+              label: tr('Quick terminal'),
+              action: props.openTerminals,
+            },
+          ]
+        : [];
+    const declared = filterLaunchpadStages(props.runtime?.stages() ?? [], allowWorkspace, {
+      allowInteractiveTerminal: platform.os !== 'web',
+    });
     if (declared.length > 0) {
-      return declared.map((item) => {
-        const label =
-          item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID && item.id === 'terminals'
-            ? tr('Terminal')
-            : item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID &&
-                item.id === 'agent-terminals'
-              ? tr('Agent commands')
-              : item.declaration.kind === 'stage'
-                ? displayText(item.declaration.title)
-                : item.id;
-        return {
-          id: `stage:${item.key}`,
-          icon: resolveStageCardIcon(
-            item.declaration.kind === 'stage' ? item.declaration.icon : null,
-          ),
-          label,
-          action: () =>
-            props.openPluginStage?.(item, {
-              freshTab: item.declaration.kind === 'stage' && !item.declaration.singleton,
-            }),
-        };
-      });
+      return [
+        ...quickTerminalCards,
+        ...declared.map((item): LaunchpadCard => {
+          const label =
+            item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID && item.id === 'terminals'
+              ? tr('Terminal')
+              : item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID &&
+                  item.id === 'agent-terminals'
+                ? tr('Agent commands')
+                : item.declaration.kind === 'stage'
+                  ? displayText(item.declaration.title)
+                  : item.id;
+          return {
+            id: `stage:${item.key}`,
+            icon: resolveStageCardIcon(
+              item.declaration.kind === 'stage' ? item.declaration.icon : null,
+            ),
+            label,
+            action: () =>
+              props.openPluginStage?.(item, {
+                freshTab: item.declaration.kind === 'stage' && !item.declaration.singleton,
+              }),
+          };
+        }),
+      ];
     }
-    if (!allowWorkspace) return [];
+    if (!allowWorkspace) return quickTerminalCards;
     return [
       ...(platform.os === 'web'
         ? []

@@ -5,6 +5,11 @@
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 
 pub mod audio;
+// `backgroundClip: "text"` painting of the macOS and iOS text views, no API
+// of apps': hidden from the docs, so it stays out of what NSH keeps
+// compatible.
+#[doc(hidden)]
+pub mod background_clip;
 // Each side's part of a box whose border sides differ, for the backends'
 // rings, no API of apps': hidden from the docs, so it stays out of what NSH
 // keeps compatible.
@@ -41,6 +46,11 @@ pub mod headless;
 // apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod image_source;
+// Pictures of layer trees for the macOS and iOS shader views, shared elements
+// and page transitions, no API of apps': hidden from the docs, so it stays out
+// of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod layer_picture;
 // Where layer trees draw and which backdrop readers share one picture, for
 // the macOS and iOS shader views, no API of apps': hidden from the docs, so
 // it stays out of what NSH keeps compatible.

@@ -34,6 +34,7 @@
 use std::cell::Cell;
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use nsh_base::{ColumnVisibility, SplitColumnWidth};
 use nsh_core::{NodeId, geometry::Points};
 use objc2::{
@@ -82,8 +83,7 @@ define_class!(
         fn view_will_layout_subviews(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewWillLayoutSubviews] };
-            let id = self.ivars().id;
-            self.with_mounter(|m| m.split_settle(id));
+            self.settle();
         }
 
         #[unsafe(method(viewDidAppear:))]
@@ -155,14 +155,12 @@ define_class!(
 
         #[unsafe(method(splitViewControllerDidCollapse:))]
         fn did_collapse(&self, _split: &UISplitViewController) {
-            let id = self.ivars().id;
-            self.with_mounter(|m| m.split_settle(id));
+            self.settle();
         }
 
         #[unsafe(method(splitViewControllerDidExpand:))]
         fn did_expand(&self, _split: &UISplitViewController) {
-            let id = self.ivars().id;
-            self.with_mounter(|m| m.split_settle(id));
+            self.settle();
         }
     }
 );
@@ -193,10 +191,31 @@ impl SplitController {
         this
     }
 
+    /// The split collapsed or expanded, or lays out: its pages follow. One
+    /// that did while a batch is applied (its first display mode lays it
+    /// out, which collapses it in a compact window) settles on the main
+    /// queue's next turn: UIKit does not say so again.
+    fn settle(&self) {
+        let ivars = self.ivars();
+        let id = ivars.id;
+        if let Ok(mut m) = ivars.mounter.get(self.mtm()).try_borrow_mut() {
+            if let Some(m) = m.as_mut() {
+                m.split_settle(id);
+            }
+            return;
+        }
+        let shared = ivars.mounter.clone();
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
+                m.split_settle(id);
+            }
+        });
+    }
+
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
-        // Split callbacks can come while a batch is applied (setting the
-        // columns, the display mode): the mounter settles the split at its
-        // end.
+        // Split callbacks can come while a batch is applied: the display
+        // mode it sets is the app's own.
         if let Ok(mut m) = self.ivars().mounter.get(self.mtm()).try_borrow_mut()
             && let Some(m) = m.as_mut()
         {

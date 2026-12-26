@@ -191,7 +191,7 @@ export function PaginationDemo() {
     return (
       <Card title="Compact" subtitle="Previous, the page in words, Next: a reader on a phone">
         <View style={{ gap: 4, paddingVertical: 8 }}>
-          <Text style={{ fontSize: 12, color: colors.faint, letterSpacing: 0.4 }}>{`CHAPTER ${page()}`}</Text>
+          <Text style={{ fontSize: 12, color: colors.faint }}>{`Chapter ${page()}`}</Text>
           <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text }}>{chapters[page() - 1]}</Text>
         </View>
         <Pagination

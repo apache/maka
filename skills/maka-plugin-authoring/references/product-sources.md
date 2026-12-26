@@ -1,18 +1,17 @@
-# Product source examples
+# Product Source Examples
 
-The bundled skill includes selected TypeScript source from the same build as its SDK. Read `references/source-index.md` for exact resource paths and sizes, then request only needed files. In a checkout, read the original paths below.
+This skill bundles a small, curated set of TypeScript files from the same build as its SDK. Read `references/source-index.md` for exact resource paths and byte sizes, then load only the files you need. In a checkout, open the repo paths directly.
 
-| Task | Start here |
+| What you want to see | Source file |
 | --- | --- |
-| Declare a Host service and explicit imports | `plugins/application/gateway/package.ts`, `plugins/shared/package.ts` |
-| Inspect package and management contracts | `references/sdk/contracts/`, `references/sdk/generated/runtime.ts` |
-| Wire Agent instances and grants | `products/maka/bundle/src/composition.ts` |
-| Build a root application or UI contribution | `assets/starter/ui.tsx`, `references/sdk/workbench.ts` |
-| Replace the composer using the resident session controller | `assets/composer-ui/README.md`, `assets/composer-ui/index.tsx`, `references/sdk/composer-view.ts` |
-| Inspect the shared business UI input contracts | `references/sdk/workbench-views.ts`, `references/sdk/workspace-view.ts` |
+| Minimal package declaration helpers (`native`, `one`, `required`, `empty`) | `plugins/shared/package.ts` |
+| JS Host exporting `toolProvider` + custom contract + Stage/Command/ToolRenderer UI | `plugins/application/stage-browser/package.ts`, `plugins/application/stage-browser/contract.ts` |
+| Native Host + multi-tab Stage (`schemes`, `extensions`) + View + ToolRenderer UI | `plugins/application/notes/package.ts` |
+| Native Host declaring required and optional service imports | `plugins/application/gateway/package.ts` |
+| Full product deployment wiring, instance bindings, and external endpoint grants | `products/maka/bundle/src/composition.ts` |
+| Standalone starter Host and UI modules | `assets/starter/host.mjs`, `assets/starter/ui.tsx` |
+| Standalone replaceable composer view | `assets/composer-ui/README.md`, `assets/composer-ui/index.tsx` |
 
-In packaged resources, prepend `references/source/` to checkout paths. Relative imports retain their checkout spelling; imports into `packages/plugin-sdk/src/` are available under `references/sdk/`. This is reference source, not a standalone build tree. The starter and composer assets supply standalone examples.
+When reading through Maka's `Skill` tool, prepend `references/source/` to checkout paths (for example, `references/source/plugins/application/stage-browser/package.ts`). Relative imports into `packages/plugin-sdk/src/` correspond to `references/sdk/`.
 
-Read a package declaration before its implementation. Inspect the current Host through its deployment manager before editing it; installed sources may differ from bundled examples. UI contributions use the same package and deployment source as Host services, and both shells mount the selected root through NSH. The bundled Maka workbench is itself an ordinary UI package.
-
-The build uses an explicit source allowlist, excluding implementation directories, tests, local files and build output. Extend the allowlist when another complete example materially helps authoring.
+These files are reference examples, not a standalone build tree — use `assets/starter/` or `assets/composer-ui/` for copy-and-build templates. Always inspect the running Host's actual deployment before editing it, because installed deployments may differ from the default product composition.

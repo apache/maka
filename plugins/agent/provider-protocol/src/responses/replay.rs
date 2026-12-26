@@ -53,17 +53,19 @@ impl TextField {
         }
     }
 }
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum TextKey {
     Text,
     Refusal,
+    EncryptedContent,
 }
 impl TextKey {
     fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Refusal => "refusal",
+            Self::EncryptedContent => "encrypted_content",
         }
     }
 }
@@ -93,12 +95,25 @@ impl<'de> Deserialize<'de> for Replay {
         let kind = stored.fields.get("type").and_then(Value::as_str);
         let parts = stored.parts.as_deref().unwrap_or_default();
         let any_raw = parts.iter().any(|part| part.raw_text.is_some());
+        let invalid_encrypted = parts.iter().any(|part| {
+            part.key == TextKey::EncryptedContent
+                && (kind != Some("message")
+                    || part.bytes != 0
+                    || part.raw_text.is_some()
+                    || part
+                        .fields
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .is_none())
+        });
         let invalid_raw = any_raw
             && (kind != Some("message")
                 || parts.iter().any(|part| {
-                    part.raw_text
-                        .as_deref()
-                        .is_none_or(|raw| raw.len() != part.bytes)
+                    part.key != TextKey::EncryptedContent
+                        && part
+                            .raw_text
+                            .as_deref()
+                            .is_none_or(|raw| raw.len() != part.bytes)
                 }));
         if stored.version != 1
             || !matches!(
@@ -116,6 +131,7 @@ impl<'de> Deserialize<'de> for Replay {
             || stored.action && kind != Some("web_search_call")
             || matches!(stored.text_field, Some(TextField::Content)) && kind != Some("message")
             || matches!(stored.text_field, Some(TextField::Summary)) && kind != Some("reasoning")
+            || invalid_encrypted
             || invalid_raw
         {
             return Err(D::Error::custom("invalid accepted Responses item metadata"));
@@ -162,6 +178,9 @@ pub fn capture(item: &Value) -> Option<Replay> {
         let entries = values.as_array()?;
         let preserve_raw = kind == "message"
             && entries.iter().any(|value| {
+                if value["type"] == "encrypted_content" {
+                    return false;
+                }
                 let key = if value["type"] == "refusal" && value.get("refusal").is_some() {
                     "refusal"
                 } else {
@@ -174,6 +193,16 @@ pub fn capture(item: &Value) -> Option<Replay> {
         let mut captured = Vec::with_capacity(entries.len());
         for value in entries {
             let object = value.as_object()?;
+            if kind == "message" && value["type"] == "encrypted_content" {
+                let _ = object.get("encrypted_content").and_then(Value::as_str)?;
+                captured.push(TextPart {
+                    bytes: 0,
+                    key: TextKey::EncryptedContent,
+                    fields: object.clone(),
+                    raw_text: None,
+                });
+                continue;
+            }
             let key = if value["type"] == "refusal" && object.contains_key("refusal") {
                 TextKey::Refusal
             } else {
@@ -225,6 +254,10 @@ impl Replay {
             let mut content = Vec::with_capacity(parts.len());
             if parts.iter().any(|part| part.raw_text.is_some()) {
                 for part in parts {
+                    if part.key == TextKey::EncryptedContent {
+                        content.push(Value::Object(part.fields.clone()));
+                        continue;
+                    }
                     let raw = part.raw_text.as_deref().ok_or_else(|| {
                         Error::Invalid("accepted Responses raw text metadata is incomplete".into())
                     })?;
@@ -235,6 +268,10 @@ impl Replay {
             } else {
                 let mut offset = 0usize;
                 for part in parts {
+                    if part.key == TextKey::EncryptedContent {
+                        content.push(Value::Object(part.fields.clone()));
+                        continue;
+                    }
                     let end = offset.checked_add(part.bytes).ok_or_else(|| {
                         Error::Invalid("accepted Responses text length overflow".into())
                     })?;
@@ -292,5 +329,48 @@ impl Replay {
             item["action"] = action.clone();
         }
         Ok(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_and_replay_preserve_encrypted_content_blocks_in_assistant_messages() {
+        let item = json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "output_text", "text": "Hello "},
+                {"type": "encrypted_content", "encrypted_content": "opaque-cipher-1"},
+                {"type": "output_text", "text": "world"}
+            ]
+        });
+        let replay = capture(&item).expect("message with encrypted_content captures");
+        let encoded = serde_json::to_value(&replay).unwrap();
+        let decoded = Replay::from_value(encoded).unwrap();
+        let rebuilt = decoded.text("Hello world", "message", None).unwrap();
+        assert_eq!(rebuilt, item);
+
+        let malformed = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "encrypted_content", "encrypted_content": 123}
+            ]
+        });
+        assert!(capture(&malformed).is_none());
+
+        let missing = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "encrypted_content"}
+            ]
+        });
+        assert!(capture(&missing).is_none());
     }
 }

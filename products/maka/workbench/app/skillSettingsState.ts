@@ -54,6 +54,7 @@ export function createSkillSettings(
   const deleting = signal<SkillLibraryEntry | null>(null);
   let alive = true;
   let read = 0;
+  let sourceRevision = 0;
   cleanup(() => {
     alive = false;
     ++read;
@@ -148,6 +149,7 @@ export function createSkillSettings(
   };
   const discover = async (source: string) => {
     const request = ++read;
+    const revision = sourceRevision;
     loading.set(true);
     discovered.set(null);
     selected.set([]);
@@ -156,7 +158,7 @@ export function createSkillSettings(
         workspace: scope.workspace(),
         source,
       });
-      if (!alive || request !== read) return;
+      if (!alive || request !== read || revision !== sourceRevision) return;
       discovered.set(result);
       const preferred: ConfigurationLocation = scope.workspace() ? 'project:agents' : 'user:agents';
       location.set(
@@ -165,10 +167,19 @@ export function createSkillSettings(
           null,
       );
     } catch (error) {
-      if (alive && request === read) operations.report(error);
+      if (alive && request === read && revision === sourceRevision) operations.report(error);
     } finally {
-      if (alive && request === read) loading.set(false);
+      if (alive && request === read && revision === sourceRevision) loading.set(false);
     }
+  };
+  const changeSource = (value: string) => {
+    if (sourceText() === value) return;
+    sourceText.set(value);
+    discovered.set(null);
+    selected.set([]);
+    operations.error.set('');
+    sourceRevision += 1;
+    loading.set(false);
   };
   const installInput = (): SkillLibraryInstall | null => {
     const source = discovered();
@@ -226,6 +237,7 @@ export function createSkillSettings(
     entries,
     screen,
     sourceText,
+    changeSource,
     discovered,
     selected,
     location,

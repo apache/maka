@@ -8,7 +8,7 @@ import android.util.Log;
 /**
  * Lets go of what the process keeps only to draw faster when the system runs short of memory or the app goes to
  * the background ({@link MemoryTrim} says when): prefetched bytes ({@link Images}), baked shadows ({@link Decor}),
- * canvas shadow masks ({@link CanvasShadows}), menu icons ({@link SystemMenus}), and bitmaps and drawings in the
+ * canvas shadow masks ({@link CanvasShadows}), pictures of what is behind blurs ({@link Backdrop}), menu icons ({@link SystemMenus}), and bitmaps and drawings in the
  * shared Rust budget ({@link Native#trimCaches}). A view holds a lease while it shows a cached bitmap, and the caches
  * are filled again as views ask.
  *
@@ -55,6 +55,7 @@ final class Caches {
         Images.clearCaches();
         Decor.clearCaches();
         CanvasShadows.clearCaches();
+        Backdrop.clearCaches();
         SystemMenus.clearCaches();
         Native.trimCaches();
         Log.i(TAG, (level < 0 ? "low memory" : "memory trim (level " + level + ")")

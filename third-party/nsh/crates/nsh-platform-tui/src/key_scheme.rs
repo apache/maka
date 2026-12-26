@@ -159,24 +159,28 @@ pub(crate) fn editing(stroke: Keystroke, multiline: bool) -> Option<EditAction> 
     use EditAction::*;
     use nsh_core::text_edit::Unit::{Char, Word};
     let Keystroke { key, modifiers: m } = stroke;
+    if m.cmd && (m.ctrl || m.alt) {
+        return None;
+    }
     if m.cmd || (m.ctrl && m.shift && !m.alt && matches!(key, Key::Char(_))) {
         return Some(match key {
+            Key::Char('z') if m.shift => Redo,
+            _ if m.cmd && m.shift => return None,
             Key::Char('a') => SelectAll,
             Key::Char('c') => Copy,
             Key::Char('x') => Cut,
             Key::Char('v') => Paste,
-            Key::Char('z') => {
-                if m.shift {
-                    Redo
-                } else {
-                    Undo
-                }
-            }
+            Key::Char('z') => Undo,
             _ => return None,
         });
     }
-    if m.ctrl && !m.alt && !m.shift {
+    if m.ctrl && !m.alt {
         return Some(match key {
+            Key::Home => Document(false),
+            Key::End => Document(true),
+            Key::Left => Move(Word, false),
+            Key::Right => Move(Word, true),
+            _ if m.shift => return None,
             Key::Char('a') => Boundary(false),
             Key::Char('e') => Boundary(true),
             Key::Char('f') => Move(Char, true),
@@ -194,10 +198,6 @@ pub(crate) fn editing(stroke: Keystroke, multiline: bool) -> Option<EditAction> 
             Key::Char('v') => Paste,
             Key::Char('z') => Undo,
             Key::Insert => Copy,
-            Key::Home => Document(false),
-            Key::End => Document(true),
-            Key::Left => Move(Word, false),
-            Key::Right => Move(Word, true),
             Key::Backspace => Delete(Word, false),
             Key::Delete => Delete(Word, true),
             _ => return None,
@@ -217,9 +217,6 @@ pub(crate) fn editing(stroke: Keystroke, multiline: bool) -> Option<EditAction> 
             Key::Enter => Enter(true),
             _ => return None,
         });
-    }
-    if m.ctrl && m.shift && matches!(key, Key::Left | Key::Right) {
-        return Some(Move(Word, key == Key::Right));
     }
     if m.ctrl || m.alt {
         return None;

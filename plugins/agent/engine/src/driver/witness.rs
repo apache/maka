@@ -34,7 +34,57 @@ use maka_agent_state::{Change, ContentBlob, DriverClaim, Head, Store};
 use maka_event_log::{StoreError, root_store::DataWriter};
 use maka_plugin_core::operation::{OperationCleanup, OperationReply, RecoveryRef};
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct PublicationCustody {
+    pending: Mutex<Vec<Arc<PendingPublication>>>,
+    reconciling: tokio::sync::Mutex<()>,
+}
+type Custody = Arc<PublicationCustody>;
+
+fn lock_custody(custody: &Custody) -> std::sync::MutexGuard<'_, Vec<Arc<PendingPublication>>> {
+    custody
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn retain_uncertain(custody: &Custody, publication: Arc<PendingPublication>, error: &RunError) {
+    if matches!(error, RunError::PublicationUncertain { .. }) {
+        lock_custody(custody).push(publication);
+    }
+}
+
+async fn reconcile_custody(store: &Store, custody: &Custody) -> Result<(), RunError> {
+    let _reconciling = custody.reconciling.lock().await;
+    let pending = lock_custody(custody).clone();
+    let mut failure = None;
+    for publication in pending {
+        match settle_uncertain(store, &publication).await {
+            Ok(_) => {
+                lock_custody(custody).retain(|retained| !Arc::ptr_eq(retained, &publication));
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn has_custody(custody: &Custody) -> bool {
+    !lock_custody(custody).is_empty()
+}
+
+fn custody_holds(custody: &Custody, publication: &PendingPublication) -> bool {
+    lock_custody(custody).iter().any(|retained| {
+        retained.run() == publication.run() && retained.fact_ids().eq(publication.fact_ids())
+    })
+}
 
 /// One original source observation, frozen before its first publication attempt.
 #[derive(Clone)]
@@ -77,8 +127,7 @@ impl ModelCleanupPublication {
     }
 
     pub(super) async fn reconcile_claimed(&self) -> Result<FactId, RunError> {
-        let result = self.publication.reconcile(&self.store).await;
-        match settle_result(&self.store, &self.publication, result).await? {
+        match settle_reconcile(&self.store, &self.publication).await? {
             PublicationResolution::Committed(_) => Ok(self.fact_id()),
             PublicationResolution::NotCommitted => Err(RunError::Internal(
                 "original model cleanup publication fenced".into(),
@@ -87,18 +136,7 @@ impl ModelCleanupPublication {
     }
 
     pub async fn record(&self) -> Result<FactId, RunError> {
-        let result = match self.publication.submit(&self.store).await {
-            Ok(commit) => PublicationResolution::Committed(commit),
-            Err(source)
-                if matches!(
-                    source.underlying(),
-                    StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-                ) =>
-            {
-                self.publication.reconcile(&self.store).await?
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let result = settle(&self.store, &self.publication).await?;
         match result {
             PublicationResolution::Committed(commit)
                 if self.publication.original_recorded(&commit.facts)? =>
@@ -130,6 +168,7 @@ pub struct ModelWitness {
     store: Store,
     claim: DriverClaim,
     attempt: ModelAttemptId,
+    custody: Custody,
 }
 
 impl ModelWitness {
@@ -138,6 +177,7 @@ impl ModelWitness {
             store,
             claim,
             attempt,
+            custody: Custody::default(),
         }
     }
 
@@ -147,7 +187,20 @@ impl ModelWitness {
             store: self.store.with_data_writer(actual)?,
             claim: self.claim.clone(),
             attempt: self.attempt,
+            custody: self.custody.clone(),
         })
+    }
+
+    pub fn has_unsettled(&self) -> bool {
+        has_custody(&self.custody)
+    }
+
+    pub fn holds(&self, publication: &PendingPublication) -> bool {
+        custody_holds(&self.custody, publication)
+    }
+
+    pub async fn reconcile_unsettled(&self) -> Result<(), RunError> {
+        reconcile_custody(&self.store, &self.custody).await
     }
 
     pub async fn first_token(&self, at: UnixMillis) -> Result<FactId, RunError> {
@@ -472,17 +525,21 @@ impl ModelWitness {
             at,
         );
         let id = change.id;
-        let publication = PendingPublication {
+        let publication = Arc::new(PendingPublication {
             run: self.claim.run(),
             claim: Some(self.claim.clone()),
             head,
             changes: vec![change],
             contents: evidence.contents,
             steering: None,
-        };
-        match settle(&self.store, &publication).await? {
-            PublicationResolution::Committed(_) => Ok(Some(id)),
-            PublicationResolution::NotCommitted => Ok(None),
+        });
+        match settle(&self.store, &publication).await {
+            Ok(PublicationResolution::Committed(_)) => Ok(Some(id)),
+            Ok(PublicationResolution::NotCommitted) => Ok(None),
+            Err(error) => {
+                retain_uncertain(&self.custody, publication, &error);
+                Err(error)
+            }
         }
     }
 
@@ -492,7 +549,7 @@ impl ModelWitness {
         contents: Vec<ContentBlob>,
     ) -> Result<FactId, RunError> {
         let id = changes[0].id;
-        let publication = PendingPublication {
+        let publication = Arc::new(PendingPublication {
             run: self.claim.run(),
             claim: None,
             // Observation submission ignores Head: genuine source evidence is
@@ -504,12 +561,16 @@ impl ModelWitness {
             changes,
             contents,
             steering: None,
-        };
-        match settle(&self.store, &publication).await? {
-            PublicationResolution::Committed(_) => Ok(id),
-            PublicationResolution::NotCommitted => Err(RunError::Internal(
+        });
+        match settle(&self.store, &publication).await {
+            Ok(PublicationResolution::Committed(_)) => Ok(id),
+            Ok(PublicationResolution::NotCommitted) => Err(RunError::Internal(
                 "model source observation unexpectedly fenced".into(),
             )),
+            Err(error) => {
+                retain_uncertain(&self.custody, publication, &error);
+                Err(error)
+            }
         }
     }
 }
@@ -521,11 +582,17 @@ pub struct ExternalWitness {
     store: Store,
     run: RunId,
     task: ExternalTaskId,
+    custody: Custody,
 }
 
 impl ExternalWitness {
     pub(super) fn new(store: Store, run: RunId, task: ExternalTaskId) -> Self {
-        Self { store, run, task }
+        Self {
+            store,
+            run,
+            task,
+            custody: Custody::default(),
+        }
     }
 
     pub fn with_data_writer(&self, actual: DataWriter) -> Result<Self, StoreError> {
@@ -533,7 +600,20 @@ impl ExternalWitness {
             store: self.store.with_data_writer(actual)?,
             run: self.run,
             task: self.task,
+            custody: self.custody.clone(),
         })
+    }
+
+    pub fn has_unsettled(&self) -> bool {
+        has_custody(&self.custody)
+    }
+
+    pub fn holds(&self, publication: &PendingPublication) -> bool {
+        custody_holds(&self.custody, publication)
+    }
+
+    pub async fn reconcile_unsettled(&self) -> Result<(), RunError> {
+        reconcile_custody(&self.store, &self.custody).await
     }
 
     pub async fn record(
@@ -542,12 +622,16 @@ impl ExternalWitness {
         observation: ExternalObservation,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
-        let publication = self.prepare(index, observation, at);
-        match settle(&self.store, &publication).await? {
-            PublicationResolution::Committed(_) => Ok(publication.changes[0].id),
-            PublicationResolution::NotCommitted => Err(RunError::Internal(
+        let publication = Arc::new(self.prepare(index, observation, at));
+        match settle(&self.store, &publication).await {
+            Ok(PublicationResolution::Committed(_)) => Ok(publication.changes[0].id),
+            Ok(PublicationResolution::NotCommitted) => Err(RunError::Internal(
                 "external source observation unexpectedly fenced".into(),
             )),
+            Err(error) => {
+                retain_uncertain(&self.custody, publication, &error);
+                Err(error)
+            }
         }
     }
 
@@ -648,6 +732,11 @@ impl ExternalCleanupPublication {
         self.publication.changes[0].id
     }
 
+    pub fn holds(&self, publication: &PendingPublication) -> bool {
+        self.publication.run() == publication.run()
+            && self.publication.fact_ids().eq(publication.fact_ids())
+    }
+
     pub async fn record(&self) -> Result<FactId, RunError> {
         match settle(&self.store, &self.publication).await? {
             PublicationResolution::Committed(_) => Ok(self.fact_id()),
@@ -658,8 +747,7 @@ impl ExternalCleanupPublication {
     }
 
     pub async fn reconcile(&self) -> Result<FactId, RunError> {
-        let result = self.publication.reconcile(&self.store).await;
-        match settle_result(&self.store, &self.publication, result).await? {
+        match settle_reconcile(&self.store, &self.publication).await? {
             PublicationResolution::Committed(_) => Ok(self.fact_id()),
             PublicationResolution::NotCommitted => Err(RunError::Internal(
                 "external source cleanup observation unexpectedly fenced".into(),
@@ -673,17 +761,33 @@ pub struct PublicationWitness {
     store: Store,
     run: RunId,
     key: ExternalPublicationKey,
+    custody: Custody,
 }
 impl PublicationWitness {
     pub(super) fn new(store: Store, run: RunId, key: ExternalPublicationKey) -> Self {
-        Self { store, run, key }
+        Self {
+            store,
+            run,
+            key,
+            custody: Custody::default(),
+        }
     }
     pub fn with_data_writer(&self, actual: DataWriter) -> Result<Self, StoreError> {
         Ok(Self {
             store: self.store.with_data_writer(actual)?,
             run: self.run,
             key: self.key,
+            custody: self.custody.clone(),
         })
+    }
+    pub fn has_unsettled(&self) -> bool {
+        has_custody(&self.custody)
+    }
+    pub fn holds(&self, publication: &PendingPublication) -> bool {
+        custody_holds(&self.custody, publication)
+    }
+    pub async fn reconcile_unsettled(&self) -> Result<(), RunError> {
+        reconcile_custody(&self.store, &self.custody).await
     }
     pub async fn bound(&self, original: RecoveryRef, at: UnixMillis) -> Result<FactId, RunError> {
         self.record(
@@ -778,7 +882,7 @@ impl PublicationWitness {
             .map(|event| Change::new(Fact::ExternalPublication { event }, at))
             .collect();
         let id = changes[0].id;
-        let publication = PendingPublication {
+        let publication = Arc::new(PendingPublication {
             run: self.run,
             claim: None,
             head: Head {
@@ -788,13 +892,42 @@ impl PublicationWitness {
             changes,
             contents: vec![],
             steering: None,
-        };
-        match settle(&self.store, &publication).await? {
-            PublicationResolution::Committed(_) => Ok(id),
-            PublicationResolution::NotCommitted => unreachable!(
+        });
+        match settle(&self.store, &publication).await {
+            Ok(PublicationResolution::Committed(_)) => Ok(id),
+            Ok(PublicationResolution::NotCommitted) => unreachable!(
                 "original publication evidence is late, never a discarded policy decision"
             ),
+            Err(error) => {
+                retain_uncertain(&self.custody, publication, &error);
+                Err(error)
+            }
         }
+    }
+}
+
+fn unknown_commit(source: &StoreError) -> bool {
+    matches!(
+        source.underlying(),
+        StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+    )
+}
+
+async fn final_receipt(
+    store: &Store,
+    publication: &PendingPublication,
+    source: StoreError,
+) -> Result<PublicationResolution, RunError> {
+    match publication.receipt(store).await {
+        Ok(Some(resolution)) => Ok(resolution),
+        Ok(None) => Err(RunError::PublicationUncertain {
+            publication: Box::new(publication.clone()),
+            source,
+        }),
+        Err(error) => Err(RunError::PublicationUncertain {
+            publication: Box::new(publication.clone()),
+            source: error,
+        }),
     }
 }
 
@@ -802,7 +935,7 @@ async fn settle(
     store: &Store,
     publication: &PendingPublication,
 ) -> Result<PublicationResolution, RunError> {
-    let result = match publication.submit(store).await {
+    match publication.submit(store).await {
         Ok(commit) => Ok(PublicationResolution::Committed(commit)),
         Err(source)
             if publication.claim.is_some()
@@ -813,36 +946,438 @@ async fn settle(
         {
             // Only common reconciliation can prove that the original IDs
             // are absent and this claim/head is fenced. Do not infer that
-            // from an InvalidTransition diagnostic.
-            publication.reconcile(store).await
+            // from an InvalidTransition diagnostic. Reconciliation is this
+            // settlement's single bounded resubmission.
+            settle_reconcile(store, publication).await
         }
-        Err(source) => Err(source),
-    };
-    settle_result(store, publication, result).await
+        Err(source) if unknown_commit(&source) => {
+            settle_result(store, publication, Err(source)).await
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn definite_settlement_failure(error: &StoreError) -> bool {
+    matches!(
+        error.underlying(),
+        StoreError::EventConflict
+            | StoreError::RevisionConflict { .. }
+            | StoreError::InvalidTransition(_)
+    )
+}
+
+pub(super) async fn settle_reconcile(
+    store: &Store,
+    publication: &PendingPublication,
+) -> Result<PublicationResolution, RunError> {
+    settle_uncertain(store, publication).await
 }
 
 pub(super) async fn settle_result(
     store: &Store,
     publication: &PendingPublication,
-    mut result: Result<PublicationResolution, StoreError>,
+    result: Result<PublicationResolution, StoreError>,
 ) -> Result<PublicationResolution, RunError> {
-    let mut delay = Duration::from_millis(25);
-    loop {
-        match result {
-            Ok(resolution) => return Ok(resolution),
-            Err(source)
-                if matches!(
-                    source.underlying(),
-                    StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-                ) =>
-            {
-                // Settle this exact receipt while retaining its IDs and
-                // content. Never repeat source normalization or generation.
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(1));
-                result = publication.reconcile(store).await;
-            }
-            Err(error) => return Err(error.into()),
+    match result {
+        Ok(resolution) => Ok(resolution),
+        Err(error) if unknown_commit(&error) => settle_uncertain(store, publication).await,
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) async fn settle_uncertain(
+    store: &Store,
+    publication: &PendingPublication,
+) -> Result<PublicationResolution, RunError> {
+    match publication.reconcile(store).await {
+        Ok(resolution) => Ok(resolution),
+        Err(error) if unknown_commit(&error) => final_receipt(store, publication, error).await,
+        Err(error) if definite_settlement_failure(&error) => Err(error.into()),
+        Err(error) => Err(RunError::PublicationUncertain {
+            publication: Box::new(publication.clone()),
+            source: error,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PendingPublication, PublicationResolution};
+    use maka_agent_facts::{
+        durable::{
+            AuthorityStage, BlockerId, BlockerKind, Fact, RunId, RunOrigin, RunOwner, RunSpec,
+            SCHEMA_VERSION, Trigger,
+        },
+        input::RunInput,
+    };
+    use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Head, Store};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore, StoreError,
+        root::{ROOT_DATABASE, RootNamespaces, RootOwner},
+    };
+    use serde_json::json;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn at() -> UnixMillis {
+        UnixMillis(2_000)
+    }
+
+    async fn fixture() -> TestResult<(tempfile::TempDir, RootStore, Store, RunId)> {
+        let temp = tempfile::tempdir()?;
+        let owner = Arc::new(RootOwner::create(
+            &temp.path().join("root"),
+            &RootNamespaces {
+                ownership: temp.path().join("owners"),
+                control: temp.path().join("control"),
+            },
+        )?);
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root = RootStore::open(owner, &migrations).await?;
+        let data = root.data_writer()?;
+        let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
+        root.create_session(
+            "s_settle",
+            "fp-settle",
+            &json!({"title": "settle", "labels": [], "pinned": false}),
+            1_000,
+        )
+        .await?;
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )?;
+        let empty = ContentBlob::json(&json!({}))?;
+        let input = ContentBlob::json(&RunInput::Message {
+            content: "settlement fixture".to_owned().into(),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })?;
+        let spec: RunSpec = serde_json::from_value(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "sessionId": "s_settle",
+            "owner": owner,
+            "turnId": Uuid::new_v4().to_string(),
+            "origin": RunOrigin::Local,
+            "trigger": Trigger::Message { message_id: format!("m-{}", Uuid::new_v4()) },
+            "workspace": "/tmp",
+            "permissionBasis": {
+                "boundaryRevision": 1,
+                "binding": { "id": Uuid::new_v4(), "permissionEpoch": 1 }
+            },
+            "permissionCeiling": {
+                "sandbox": { "kind": "disabled" },
+                "approval": { "kind": "never" }
+            },
+            "backend": {
+                "kind": "executor",
+                "selection": {
+                    "executor": "external",
+                    "settings": { "runtime": "antigravity" }
+                },
+                "descriptor": empty.reference()
+            },
+            "collaboration": "agent",
+            "language": "en",
+            "toolDiscovery": false,
+            "memoryAdmission": "disabled",
+            "automaticMemoryEpoch": null,
+            "systemPrompt": empty.reference(),
+            "toolSelection": empty.reference(),
+            "input": input.reference(),
+            "budget": { "retries": 0 }
+        }))?;
+        let run = RunId::new();
+        store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(1_000),
+                vec![input, empty],
+            ))
+            .await?;
+        Ok((temp, root, store, run))
+    }
+
+    fn budget_publication(run: RunId, tokens: u64) -> PendingPublication {
+        PendingPublication {
+            run,
+            claim: None,
+            head: Head {
+                revision: 0,
+                control_version: 0,
+            },
+            changes: vec![Change::new(Fact::BudgetCharged { tokens }, at())],
+            contents: vec![],
+            steering: None,
         }
+    }
+
+    // The INSERT succeeds, but its deferred FK violation makes every SQLite
+    // COMMIT fail while reads stay healthy: a sustained CommitUnknown store.
+    fn inject_commit_failure(root: &std::path::Path) -> TestResult<rusqlite::Connection> {
+        let db = rusqlite::Connection::open(root.join("root").join(ROOT_DATABASE))?;
+        db.execute_batch(
+            "CREATE TABLE settle_fault_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE settle_fault_child(
+                 id INTEGER REFERENCES settle_fault_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER settle_fail_commit AFTER INSERT ON agent_facts BEGIN
+                 INSERT INTO settle_fault_child VALUES(1);
+             END;",
+        )?;
+        Ok(db)
+    }
+
+    #[tokio::test]
+    async fn absent_uncertain_receipt_resubmits_exactly_once() -> TestResult<()> {
+        let (_temp, root, store, run) = fixture().await?;
+        let publication = budget_publication(run, 9);
+        let ids: Vec<_> = publication.fact_ids().collect();
+        let committed = settle_result(
+            &store,
+            &publication,
+            Err(StoreError::CommitUnknown(
+                rusqlite::Error::QueryReturnedNoRows,
+            )),
+        )
+        .await?;
+        let PublicationResolution::Committed(commit) = committed else {
+            return Err("absence proof must resubmit the exact batch".into());
+        };
+        assert_eq!(commit.facts.len(), 1);
+        assert_eq!(commit.facts[0].id, ids[0]);
+        assert_eq!(commit.facts[0].fact, Fact::BudgetCharged { tokens: 9 });
+
+        let again = settle_result(
+            &store,
+            &publication,
+            Err(StoreError::CommitUnknown(
+                rusqlite::Error::QueryReturnedNoRows,
+            )),
+        )
+        .await?;
+        assert!(matches!(again, PublicationResolution::Committed(_)));
+        let history = store.history(run, 0, 32).await?;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|recorded| recorded.fact == Fact::BudgetCharged { tokens: 9 })
+                .count(),
+            1
+        );
+        root.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deterministic_settlement_error_is_not_uncertain() -> TestResult<()> {
+        let (_temp, root, store, run) = fixture().await?;
+        let publication = budget_publication(run, 11);
+        let error = settle_result(&store, &publication, Err(StoreError::EventConflict))
+            .await
+            .expect_err("an unresolved publication cannot report a resolution");
+        assert!(
+            matches!(error, RunError::Store(StoreError::EventConflict)),
+            "deterministic errors must remain distinguishable from uncertain commits"
+        );
+        root.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sustained_commit_unknown_returns_exact_receipt_instead_of_retrying() -> TestResult<()>
+    {
+        let (temp, root, store, run) = fixture().await?;
+        let db = inject_commit_failure(temp.path())?;
+        let publication = budget_publication(run, 7);
+        let ids: Vec<_> = publication.fact_ids().collect();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            settle_result(
+                &store,
+                &publication,
+                Err(StoreError::CommitUnknown(
+                    rusqlite::Error::QueryReturnedNoRows,
+                )),
+            ),
+        )
+        .await
+        .map_err(|_| "uncertain settlement must be bounded")?
+        .expect_err("sustained CommitUnknown cannot report a resolution");
+        let RunError::PublicationUncertain { publication, .. } = error else {
+            return Err(format!("expected PublicationUncertain, got {error:?}").into());
+        };
+        assert_eq!(publication.fact_ids().collect::<Vec<_>>(), ids);
+        assert!(
+            store
+                .publication(run, ids.clone(), None)
+                .await?
+                .facts
+                .is_empty(),
+            "failing COMMIT must leave the receipt absent"
+        );
+
+        db.execute_batch("DROP TRIGGER settle_fail_commit")?;
+        let settled = publication.reconcile(&store).await?;
+        let PublicationResolution::Committed(commit) = settled else {
+            return Err("retained receipt must commit once the store recovers".into());
+        };
+        assert_eq!(commit.facts.len(), 1);
+        assert_eq!(commit.facts[0].id, ids[0]);
+        assert_eq!(commit.facts[0].fact, Fact::BudgetCharged { tokens: 7 });
+        root.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_commit_unknown_recovers_on_next_settlement() -> TestResult<()> {
+        let (temp, root, store, run) = fixture().await?;
+        let db = inject_commit_failure(temp.path())?;
+        let publication = budget_publication(run, 8);
+        let ids: Vec<_> = publication.fact_ids().collect();
+        let error = tokio::time::timeout(Duration::from_secs(5), settle(&store, &publication))
+            .await
+            .map_err(|_| "uncertain settlement must be bounded")?
+            .expect_err("sustained CommitUnknown cannot report a resolution");
+        assert!(matches!(error, RunError::PublicationUncertain { .. }));
+
+        db.execute_batch("DROP TRIGGER settle_fail_commit")?;
+        let settled = tokio::time::timeout(
+            Duration::from_secs(5),
+            settle_uncertain(&store, &publication),
+        )
+        .await
+        .map_err(|_| "recovered settlement must be bounded")??;
+        let PublicationResolution::Committed(commit) = settled else {
+            return Err("a proven-absent publication must commit after recovery".into());
+        };
+        assert_eq!(commit.facts.len(), 1);
+        assert_eq!(commit.facts[0].id, ids[0]);
+        assert_eq!(commit.facts[0].fact, Fact::BudgetCharged { tokens: 8 });
+
+        let again = settle_uncertain(&store, &publication).await?;
+        assert!(matches!(again, PublicationResolution::Committed(_)));
+        assert_eq!(
+            store
+                .history(run, 0, 32)
+                .await?
+                .iter()
+                .filter(|recorded| recorded.fact == Fact::BudgetCharged { tokens: 8 })
+                .count(),
+            1
+        );
+        root.shutdown().await?;
+        Ok(())
+    }
+
+    fn claimed_publication(
+        run: RunId,
+        claim: DriverClaim,
+        head: Head,
+        fact: Fact,
+    ) -> PendingPublication {
+        PendingPublication {
+            run,
+            claim: Some(claim),
+            head,
+            changes: vec![Change::new(fact, at())],
+            contents: vec![],
+            steering: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fenced_publication_resolves_not_committed() -> TestResult<()> {
+        let (temp, root, store, run) = fixture().await?;
+        let head = Head::from(&store.frontier(run).await?);
+        let claim = store.claim(run).await?;
+        let publication = claimed_publication(
+            run,
+            claim,
+            head,
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::CurrentAuthorityUnavailable {
+                    stage: AuthorityStage::BackendScope,
+                    diagnostic: "fenced publication".into(),
+                },
+            },
+        );
+        let ids: Vec<_> = publication.fact_ids().collect();
+        let db = inject_commit_failure(temp.path())?;
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            settle_uncertain(&store, &publication),
+        )
+        .await
+        .map_err(|_| "uncertain settlement must be bounded")?
+        .expect_err("sustained CommitUnknown cannot report a resolution");
+        assert!(matches!(error, RunError::PublicationUncertain { .. }));
+        db.execute_batch("DROP TRIGGER settle_fail_commit")?;
+        let _replacement = store.claim(run).await?;
+        let resolution = tokio::time::timeout(
+            Duration::from_secs(5),
+            settle_reconcile(&store, &publication),
+        )
+        .await
+        .map_err(|_| "fenced settlement must be bounded")??;
+        assert!(matches!(resolution, PublicationResolution::NotCommitted));
+        assert!(
+            store.publication(run, ids, None).await?.facts.is_empty(),
+            "a fenced publication must not resubmit or observe"
+        );
+        root.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fenced_late_publication_recovers_after_transient_failure() -> TestResult<()> {
+        let (temp, root, store, run) = fixture().await?;
+        let head = Head::from(&store.frontier(run).await?);
+        let claim = store.claim(run).await?;
+        let publication = claimed_publication(run, claim, head, Fact::BudgetCharged { tokens: 13 });
+        let ids: Vec<_> = publication.fact_ids().collect();
+        let _replacement = store.claim(run).await?;
+        let db = inject_commit_failure(temp.path())?;
+        for _ in 0..2 {
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                settle_reconcile(&store, &publication),
+            )
+            .await
+            .map_err(|_| "fenced late settlement must be bounded")?
+            .expect_err("uncommitted late evidence cannot report a resolution");
+            let RunError::PublicationUncertain { source, .. } = error else {
+                return Err(format!("expected PublicationUncertain, got {error:?}").into());
+            };
+            assert!(matches!(source.underlying(), StoreError::CommitUnknown(_)));
+            assert!(
+                store
+                    .publication(run, ids.clone(), None)
+                    .await?
+                    .facts
+                    .is_empty(),
+                "a failed late observation must leave the receipt absent"
+            );
+        }
+        db.execute_batch("DROP TRIGGER settle_fail_commit")?;
+        let resolution = tokio::time::timeout(
+            Duration::from_secs(5),
+            settle_uncertain(&store, &publication),
+        )
+        .await
+        .map_err(|_| "recovered late settlement must be bounded")??;
+        let PublicationResolution::Committed(commit) = resolution else {
+            return Err("fenced late publication must observe after recovery".into());
+        };
+        assert_eq!(commit.facts.len(), 1);
+        assert_eq!(commit.facts[0].id, ids[0]);
+        assert_eq!(commit.facts[0].fact, Fact::BudgetCharged { tokens: 13 });
+        root.shutdown().await?;
+        Ok(())
     }
 }

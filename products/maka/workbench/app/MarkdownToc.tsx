@@ -33,14 +33,20 @@ import {
   type ViewRef,
 } from 'nsh';
 import { Popover, Tooltip } from 'nsh/base';
+import { Icon } from './Icon';
 import { tr } from './locale';
 import type { TocHeadingItem, TocLayoutMode } from './markdownTocModel';
 import {
   Button,
   C,
   captionTextStyle,
+  compact,
   dropdownMotionProps,
   floatingStyle,
+  isTouchIdiom,
+  quietActiveStyle,
+  quietHoverStyle,
+  textTooltip,
   tooltipMotionProps,
   quietFocusStyle,
   radius,
@@ -305,23 +311,87 @@ export function SectionList(props: {
   );
 }
 
-export function InlineSections(props: { turnKey(): string; sections: TurnSections }) {
+export function InlineSections(props: {
+  turnKey(): string;
+  sections: TurnSections;
+  align?: 'start' | 'end';
+  iconOnly?: boolean | (() => boolean);
+}) {
   const open = signal(false);
+  const terminal = platform.idiom === 'terminal';
+  const touch = isTouchIdiom();
+  const align = props.align ?? 'start';
+  const showIconOnly = () =>
+    !terminal &&
+    (compact() ||
+      (typeof props.iconOnly === 'function' ? props.iconOnly() : Boolean(props.iconOnly)));
+  const buttonHeight = touch ? 34 : 24;
   return (
-    <View style={{ alignItems: 'flex-start' }}>
+    <View
+      style={{
+        alignItems: align === 'end' ? 'flex-end' : 'flex-start',
+        flexShrink: showIconOnly() ? 0 : 1,
+        minWidth: 0,
+      }}
+    >
       <Popover
         open={open()}
         onOpenChange={({ open: next }) => open.set(next)}
         onCancel={() => open.set(false)}
         placement="bottom"
-        align="start"
-        {...dropdownMotionProps('bottom', 'start')}
+        align={align}
+        offset={6}
+        margin={8}
+        {...dropdownMotionProps('bottom', align)}
         popupStyle={{ ...floatingStyle(), padding: 6 }}
         trigger={
-          <Button accessibilityLabel={tr('Table of contents')} style={{ padding: 8 }}>
-            <Text style={{ ...captionTextStyle, color: C.accentText }}>
-              {tr('Table of contents')}
-            </Text>
+          <Button
+            accessibilityLabel={tr('Table of contents')}
+            tooltip={showIconOnly() ? textTooltip(() => tr('Table of contents')) : undefined}
+            selected={open()}
+            style={
+              terminal
+                ? { padding: 8 }
+                : showIconOnly()
+                  ? {
+                      width: buttonHeight,
+                      height: buttonHeight,
+                      borderRadius: radius(6),
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }
+                  : {
+                      height: buttonHeight,
+                      paddingHorizontal: touch ? 10 : 8,
+                      borderRadius: radius(6),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                      maxWidth: '100%',
+                    }
+            }
+            hoverStyle={terminal ? undefined : quietHoverStyle()}
+            activeStyle={terminal ? undefined : quietActiveStyle()}
+            focusVisibleStyle={terminal ? undefined : quietFocusStyle()}
+          >
+            <If when={!terminal}>
+              <Icon name="inspector" size={touch ? 14 : 12} color={open() ? C.text : C.muted} />
+            </If>
+            <If when={!showIconOnly()}>
+              <Text
+                style={[
+                  {
+                    ...captionTextStyle,
+                    color: terminal ? C.accentText : open() ? C.text : C.muted,
+                    flexShrink: 1,
+                    minWidth: 0,
+                  },
+                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                ]}
+              >
+                {tr('Table of contents')}
+              </Text>
+            </If>
           </Button>
         }
       >

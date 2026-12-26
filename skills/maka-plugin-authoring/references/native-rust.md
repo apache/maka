@@ -1,19 +1,64 @@
-# Native Rust plugins
+# Native Rust Plugins
 
-A native package entry selects an implementation compiled into the executable. Keep its `IMPLEMENTATION` identifier, contracts and configuration schema together in a `NativeDefinition`. Schema generation exposes that definition through `sdk.nativeImplementations`; `package.ts` consumes it rather than duplicating the contract.
+A native Host plugin is compiled directly into the Maka Host executable and selected by a package manifest via `implementation: { kind: "native", implementation: "<id>" }`.
 
-For a Host service, implement the factory in the owning plugin crate and register it through `provide(&mut NativeRegistry)`. The Maka product selects that provider in `products/maka/native`. The composition still has to create an instance and bind its imports. See `plugins/skills/native` and `plugins/workspace/workspace-web/native` for examples.
+## Anatomy of a Native Host Plugin
 
-A factory receives `NativeContext` and configuration. Return a `NativeActivation` with validated exports and a `NativeOwner` that can close acquired resources, including resources acquired before initialization fails. The context carries the actual activation, selected package, captured imports and optional persistence.
+Keep the implementation identifier, configuration schema, and service contracts together in a `NativeDefinition::new(...)` constructor. Register that definition in `tools/schema/src/lib.rs` so schema generation exports it to TypeScript as `sdk.nativeImplementations.<name>` (the generator does not auto-discover definitions). `package.ts` then reuses it without duplicating schemas.
 
-Durable data belongs to the Root, deployment and instance. An activation epoch or package revision does not create a new data owner. Services that require persistence must reject an ephemeral context.
+```rust
+// 1. Define the contract and config schema once (typically in `plugins/<name>/api`).
+pub const IMPLEMENTATION: &str = "example.service";
+pub const EXPORT: &str = "service";
 
-A handler returns `HandlerResult`, distinguishing a definite JSON/business failure from an unknown outcome after a lost worker or resource owner. It uses the original `Context.scope()` and actual attachments. Retain call resource tickets until native I/O and workers have finished. `NativeOwner.close` reports physical settlement; dropping an observer or requesting cancellation is insufficient. Cleanup failure must remain visible to the owner, independently of the business result.
+pub fn native() -> NativeDefinition {
+    NativeDefinition::new(IMPLEMENTATION, configuration_schema(), [(EXPORT, contract())])
+}
 
-For same-Root pure data updates, prepare a typed domain statement through the original `DataWriter`. Return `context.complete_change(value, change)` for an already prepared `DataChange`, or a `HandlerValue::Commit` using `context.prepare_statement`. These calls only seal data. The Host validates the output and commits the domain statement with the original provider receipt in the existing writer transaction. Do not execute SQL first and return JSON afterward, start another database or transaction, or include network, file or subprocess effects in a statement.
+// 2. Implement and register the factory (in `plugins/<name>/native`).
+pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
+    registry.insert(
+        IMPLEMENTATION.into(),
+        Arc::new(|context, configuration| Box::pin(activate(context, configuration))),
+    )
+}
 
-A native provider can obtain its actual `ProviderJournal` to reconcile an original operation. The journal binds the Root, deployment, instance and native implementation; a serialized reference cannot create it. Interpret the original job/receipt protocol and version explicitly, report unsupported evidence as blocked, and never call a new handler to reproduce an uncertain old effect. Native bundle upgrades may preserve that stable owner, but do not make an incompatible protocol readable.
+async fn activate(context: NativeContext, configuration: Value) -> NativeActivation {
+    // Acquire resources, validate persistence, and return NativeActivation directly.
+    // On failure, pass `Err(...)` in `exports` while still returning a `NativeOwner`
+    // that closes any partially acquired resources.
+    NativeActivation {
+        exports: Ok(build_exports(context, configuration)),
+        owner: build_owner(),
+    }
+}
+```
 
-`NativeServices` forwards through captured imports with private native-origin evidence. Public identity fields are observations, not grants. Declare an `execution_basis` only when immutable facts fully establish equivalent execution semantics; otherwise retain activation-specific identity.
+3. Register the `NativeDefinition` in `tools/schema/src/lib.rs` (and run `npm --workspace @maka-agent/plugin-sdk run schema:generate`), select the provider in `products/maka/native`, reference `sdk.nativeImplementations.<name>` in your plugin's `package.ts`, and wire an instance + its `bindings` in the deployment composition.
 
-NSH Rust components are registered through `nsh_core::element::Registry` and supplied in the workbench's `EngineConfig.ui_sets`. Keep native entities and resource lifetime with the actual backend owner. Shared NSH components work across supported backends; a platform-native leaf needs that backend's implementation. A dynamically installed UI module uses the already registered components; adding a new Rust implementation requires rebuilding the executable.
+For full working examples in this repository, inspect `plugins/skills/native` and `plugins/workspace/workspace-web/native`.
+
+## Activation, Persistence, and Cleanup
+
+- A factory receives `NativeContext` (activation identity, selected package, captured `NativeServices` imports, and optional persistence) plus validated configuration.
+- Return a `NativeActivation` with validated exports and a `NativeOwner` whose `close()` physically tears down all acquired resources — including partial resources acquired before a failed initialization.
+- Durable state is owned by `(Root, deployment, instance)`. Package upgrades or new activation epochs do not create a new state owner. If your service requires persistence, explicitly reject an ephemeral context.
+- Retain Call resource tickets until native I/O and background workers physically finish. `NativeOwner::close` must report physical settlement; dropping a receiver or signalling cancellation is not enough, and cleanup failures must remain visible to the owner independently of the business result.
+
+## Handlers, Atomic Commits, and `ProviderJournal`
+
+- Handlers return `HandlerResult`, keeping definite JSON/business failures distinct from unknown outcomes (e.g., lost worker or owner). Use the request's original `Context.scope()` and attachments.
+- **Same-Root pure data updates**: Prepare a typed domain statement through the original `DataWriter` and return `context.complete_change(value, change)` (for an existing `DataChange`) or `HandlerValue::Commit` via `context.prepare_statement`.
+  - These calls only seal the change — the Host validates your output and commits the SQL statement together with the original provider receipt in one writer transaction.
+  - Never execute SQL before returning JSON, open a sidecar database/transaction, or mix network/file/subprocess effects into a `DataWriter` statement.
+- **Reconciliation**: Obtain the real `ProviderJournal` bound to `(Root, deployment, instance, implementation)` (never construct one from a serialized reference). Parse the original job/receipt protocol version explicitly, report unsupported evidence as blocked, and never invoke a fresh handler to guess an uncertain past effect.
+
+## Calling Other Services via `NativeServices`
+
+`NativeServices` dispatches calls through the instance's captured composition `imports` — internal calls within the same deployment are authorized by committed composition `bindings`, while public identity fields are observations, not grants.
+
+Declare an `execution_basis` only when immutable facts fully guarantee equivalent execution semantics across restarts; otherwise keep activation-specific identity.
+
+## Native NSH UI Components
+
+Custom Rust NSH elements register through `nsh_core::element::Registry` and are supplied via the workbench's `EngineConfig.ui_sets`. Keep native handles and resource lifetimes with the owning backend. Shared NSH components work across terminal and desktop backends; platform-native leaves require matching backend implementations. Because dynamically installed JS UI modules can only use already-registered Rust components, adding a new Rust element requires rebuilding the Maka executable.

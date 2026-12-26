@@ -60,7 +60,7 @@ fn main() {
     watch_path(&repo_root.join("third-party/nsh/crates/nsh-base/Cargo.toml"));
     watch_path(&repo_root.join("third-party/nsh/crates/nsh-base/build.rs"));
     watch_tree(&repo_root.join("third-party/nsh/crates/nsh-base/src"));
-    watch_katex_fonts(&repo_root);
+    watch_katex_fonts(repo_root);
     watch_tree(&repo_root.join("third-party/nsh/crates/nsh-cli/src"));
 
     let dist_dir = out_dir.join("dist");

@@ -72,8 +72,9 @@ pub(crate) enum RegionElement {
     /// the list of them is made on every update.)
     Made { owner: Owner, element: Box<ElNode> },
     /// The element of this key stays as it is: of a row of an [`each`] that
-    /// was there before.
-    Kept(SharedString),
+    /// was there before, with the row's owner (its placeholder's, the
+    /// region's, while the row is not made yet).
+    Kept { owner: Owner, key: SharedString },
 }
 
 impl RegionElement {
@@ -87,11 +88,12 @@ impl RegionElement {
     /// Whether it can still be applied: the run that made it was not
     /// replaced, nor its row disposed, before the core applied it (a
     /// listener that flips a branch there and back queues both runs; what
-    /// the first made, its props too, went with it).
+    /// the first made, its props too, went with it). A row kept by a run
+    /// and gone in a later one before the core applied either is no longer
+    /// there to keep: the run that made it did not apply it either.
     pub(crate) fn applies(&self) -> bool {
         match self {
-            Self::Made { owner, .. } => owner.is_live(),
-            Self::Kept(_) => true,
+            Self::Made { owner, .. } | Self::Kept { owner, .. } => owner.is_live(),
         }
     }
 }
@@ -550,12 +552,15 @@ fn element_key(id: u64, i: usize) -> SharedString {
     format!("\u{1}{id}.{i}").into()
 }
 
-/// Keeps a row's elements, of the keys `elements`, where they are, in
-/// `out`. Out of line, as [`show_row`]: [`Rows::update`] is made for every
-/// item and key type.
+/// Keeps a row's elements, of the keys `elements` and its owner `owner`,
+/// where they are, in `out`. Out of line, as [`show_row`]: [`Rows::update`]
+/// is made for every item and key type.
 #[inline(never)]
-fn keep_row(out: &mut Vec<RegionElement>, elements: &[SharedString]) {
-    out.extend(elements.iter().cloned().map(RegionElement::Kept));
+fn keep_row(out: &mut Vec<RegionElement>, owner: Owner, elements: &[SharedString]) {
+    out.extend(elements.iter().map(|key| RegionElement::Kept {
+        owner,
+        key: key.clone(),
+    }));
 }
 
 /// Adds the elements a new row `id`, of `owner`, made to `out`; their keys.
@@ -816,7 +821,7 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                             let elements = placeholder_row(
                                 &mut out,
                                 id,
-                                self.owner.get().unwrap_or_else(Owner::current),
+                                self.placeholder_owner(),
                                 &self.asked,
                                 self.asks.get(),
                             );
@@ -862,6 +867,11 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
         out
     }
 
+    /// The owner of the placeholders: the region's.
+    fn placeholder_owner(&self) -> Owner {
+        self.owner.get().unwrap_or_else(Owner::current)
+    }
+
     /// Makes a row of `item` at `index`: its owner, signals and elements.
     fn make(&self, item: T, index: usize) -> (Live<T>, Vec<AnyElement>) {
         let (owner, (item, index, elements)) = create_root(|| {
@@ -889,8 +899,13 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                 row.live = live;
             }
             live => {
+                let owner = match &live {
+                    Live::Made { owner, .. } => *owner,
+                    // Its placeholder stands for it.
+                    Live::Pending(_) | Live::Making { .. } => self.placeholder_owner(),
+                };
                 row.live = live;
-                keep_row(out, &row.elements);
+                keep_row(out, owner, &row.elements);
             }
         }
         row

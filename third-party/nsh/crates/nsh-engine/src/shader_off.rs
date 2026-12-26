@@ -74,6 +74,10 @@ impl Renderer {
         drop(f);
         false
     }
+
+    /// No frame is rendered.
+    #[cfg(target_os = "android")]
+    pub fn present_frames(&self) {}
 }
 
 /// How a call to [`ShaderView::update_size`] changed the view's geometry.

@@ -47,6 +47,47 @@ const cut = (runId, attemptId, text) => ({
   tools: [],
 });
 
+test('Chat only streams turns visible in its history without discarding Room activity', () => {
+  const ov = new TranscriptOverlay();
+  ov.history(new Map(), 10);
+  ov.page(cut('r1', 'a1', 'Room result'));
+  ov.event(
+    ev(11, 'r1', {
+      kind: 'tool_input_ready',
+      stepId: 's1',
+      attemptId: 'a1',
+      toolUseId: 'tu1',
+      name: 'RoomSpaceObserve',
+    }),
+  );
+  const turns = new Map();
+  assert.deepEqual(ov.snapshot(turns).rows, []);
+  assert.deepEqual(ov.snapshot(turns).tools, []);
+  turns.set('t1', [{ role: 'compaction' }]);
+  assert.deepEqual(ov.snapshot(turns).rows, []);
+  assert.deepEqual(ov.snapshot(turns).tools, []);
+
+  const trajectory = ov.snapshot();
+  assert.equal(trajectory.rows[0].text, 'Room result');
+  assert.equal(trajectory.tools[0].name, 'RoomSpaceObserve');
+  turns.get('t1').push({ role: 'user' });
+  assert.deepEqual(ov.snapshot(turns), trajectory);
+
+  for (const kind of ['room', 'room_space']) {
+    const raw = [
+      { role: 'user', field: 'body', origin: { kind } },
+      { role: 'assistant', field: 'body' },
+    ];
+    turns.set('t1', raw);
+    assert.deepEqual(ov.snapshot(turns).rows, []);
+    assert.deepEqual(ov.snapshot(turns).tools, []);
+    assert.deepEqual(ov.snapshot(), trajectory);
+    assert.deepEqual(ov.snapshot(turns).tools, []);
+    raw.push({ role: 'user', field: 'body' });
+    assert.deepEqual(ov.snapshot(turns), trajectory);
+  }
+});
+
 test('WS fallback, HTTP re-interrupt, reconnect observe, and first-output clearing', () => {
   const ov = new TranscriptOverlay();
   ov.history(new Map(), 100);

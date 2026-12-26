@@ -15,28 +15,58 @@ const isZh = lang === 'zh-CN';
 const hrefs = await sectionHrefs(locale);
 
 const copy = isZh
-  ? { tagline: '一次构建，全平台 Native', license: '代码以 Apache-2.0 许可发布，由', by: '开发。', docs: '文档以', docsAfter: ' 许可发布。', nav: '页脚导航', issues: '报告问题', source: '源代码' }
-  : { tagline: 'Build once, native everywhere.', license: 'Code licensed under Apache-2.0. Developed by', by: '.', docs: 'Documentation licensed under', docsAfter: '.', nav: 'Footer', issues: 'Report an issue', source: 'Source code' };
+  ? { tagline: '一次构建，全平台 Native', license: '代码以 Apache-2.0 许可发布，由', by: ' 开发。', docs: '文档以', docsAfter: ' 许可发布。', nav: '页脚导航', learn: '学习', project: '项目', community: '社区', issues: '报告问题', source: '源代码' }
+  : { tagline: 'Build once, native everywhere.', license: 'Code licensed under Apache-2.0. Developed by', by: '.', docs: 'Documentation licensed under', docsAfter: '.', nav: 'Footer', learn: 'Learn', project: 'Project', community: 'Community', issues: 'Report an issue', source: 'Source code' };
+
+// Pages outside the documentation exist in English and Chinese, at the site's
+// root when this is an older version's build.
+const page = (path: string) => {
+  const local = isZh ? `zh-CN/${path}` : path;
+  return isLatestVersion ? url(local) : `/${local}`;
+};
+const groups: { title: string; links: [string, string][] }[] = [
+  { title: copy.learn, links: [...SECTIONS.map((section): [string, string] => [label(section.label, locale), hrefs[section.id]]), ['llms.txt', url('llms.txt')]] },
+  {
+    title: copy.project,
+    links: [
+      [isZh ? '版本发布' : 'Releases', page('releases')],
+      [isZh ? '性能基准' : 'Benchmarks', 'https://huacnlee.github.io/gui-bench/'],
+      [copy.source, REPO_URL],
+      [copy.issues, `${REPO_URL}/issues`],
+      [isZh ? '品牌' : 'Brand', url(isZh ? 'zh-CN/brand' : 'brand')],
+    ],
+  },
+  {
+    title: copy.community,
+    links: [
+      [isZh ? '应用案例' : 'App Stories', page('apps')],
+      [isZh ? '社区生态' : 'Directory', page('directory')],
+      ['Discord', DISCORD_URL],
+      ['X (Twitter)', X_URL],
+    ],
+  },
+];
 ---
 
 <footer class="site-footer">
   <div class="site-footer__brand">
     <a href={url(locale === 'en' ? '' : locale)} class="site-footer__name"><Logo class="site-footer__logo" /> Native Shell</a>
     <p>{copy.tagline}</p>
+  </div>
+  <nav aria-label={copy.nav}>
+    {groups.map((group) => (
+      <div class="site-footer__group">
+        <p>{group.title}</p>
+        <ul>
+          {group.links.map(([text, href]) => (
+            <li>{href.startsWith('http') ? <a href={href} target="_blank" rel={href === X_URL ? 'noopener noreferrer me' : 'noopener noreferrer'}>{text}</a> : <a href={href}>{text}</a>}</li>
+          ))}
+        </ul>
+      </div>
+    ))}
+  </nav>
+  <div class="site-footer__legal">
     <p>{copy.license} <a href="https://longbridge.com" target="_blank" rel="noopener noreferrer">Longbridge</a>{copy.by}</p>
     <p>{copy.docs} <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="license noopener noreferrer">CC BY 4.0</a>{copy.docsAfter}</p>
   </div>
-  <nav aria-label={copy.nav}>
-    {SECTIONS.map((section) => <a href={hrefs[section.id]}>{label(section.label, locale)}</a>)}
-    <a href={isLatestVersion ? url(isZh ? 'zh-CN/apps' : 'apps') : isZh ? '/zh-CN/apps' : '/apps'}>{isZh ? '应用案例' : 'App Stories'}</a>
-    <a href={isLatestVersion ? url(isZh ? 'zh-CN/directory' : 'directory') : isZh ? '/zh-CN/directory' : '/directory'}>{isZh ? '社区生态' : 'Directory'}</a>
-    <a href={isLatestVersion ? url(isZh ? 'zh-CN/releases' : 'releases') : isZh ? '/zh-CN/releases' : '/releases'}>{isZh ? '版本发布' : 'Releases'}</a>
-    <a href="https://huacnlee.github.io/gui-bench/" target="_blank" rel="noopener noreferrer">{isZh ? '性能基准' : 'Benchmarks'}</a>
-    <a href={REPO_URL} target="_blank" rel="noopener noreferrer">{copy.source}</a>
-    <a href={`${REPO_URL}/issues`} target="_blank" rel="noopener noreferrer">{copy.issues}</a>
-    <a href={X_URL} target="_blank" rel="noopener noreferrer me">X (Twitter)</a>
-    <a href={DISCORD_URL} target="_blank" rel="noopener noreferrer">Discord</a>
-    <a href={url(isZh ? 'zh-CN/brand' : 'brand')}>{isZh ? '品牌' : 'Brand'}</a>
-    <a href={url('llms.txt')}>llms.txt</a>
-  </nav>
 </footer>

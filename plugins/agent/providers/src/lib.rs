@@ -83,6 +83,9 @@ mod tests {
         assert_eq!(
             eligible,
             vec![
+                "alibaba",
+                "alibaba-cn",
+                "deepgram",
                 "deepinfra",
                 "deepseek",
                 "groq",
@@ -91,8 +94,50 @@ mod tests {
                 "openai",
                 "openai-compatible",
                 "siliconflow",
+                "stepfun",
                 "togetherai",
+                "volcengine-speech",
             ]
+        );
+        assert_eq!(
+            dictation_provider_info("deepgram"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::DeepgramListenV1,
+                default_model: Some("nova-3"),
+                api_key_required: true,
+            })
+        );
+        assert_eq!(
+            dictation_provider_info("alibaba-cn"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::DashscopeAsr,
+                default_model: Some("qwen3-asr-flash"),
+                api_key_required: true,
+            })
+        );
+        assert_eq!(
+            dictation_provider_info("alibaba"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::DashscopeAsr,
+                default_model: Some("qwen3-asr-flash"),
+                api_key_required: true,
+            })
+        );
+        assert_eq!(
+            dictation_provider_info("volcengine-speech"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::VolcengineAsrFlash,
+                default_model: Some("volc.bigasr.auc_turbo"),
+                api_key_required: true,
+            })
+        );
+        assert_eq!(
+            dictation_provider_info("stepfun"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::OpenaiAudioTranscriptions,
+                default_model: Some("step-asr"),
+                api_key_required: true,
+            })
         );
 
         assert_eq!(
@@ -149,6 +194,7 @@ mod tests {
             "claude-subscription",
             "github-copilot",
             "openai-codex",
+            "zhipu",
         ] {
             assert_eq!(
                 dictation_provider_info(non_asr),

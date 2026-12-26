@@ -482,6 +482,12 @@ export function formatRoomQuote(quote: QuoteRef): string {
   return quote.note ? `${quoted}\n\n${quote.note}` : quoted;
 }
 
+export function appendRoomPrompt(draft: string, block: string): string {
+  if (!draft.trim()) return block;
+  const separator = /\n\r?\n$/.test(draft) ? '' : draft.endsWith('\n') ? '\n' : '\n\n';
+  return draft + separator + block;
+}
+
 function stripBlockquoteLines(text: string): string {
   return text
     .split(/\r?\n/)

@@ -4,11 +4,11 @@ import { Button, Caption, Card, colors, DemoPage, density, linkColor, linkLook, 
 
 // `nsh/base`'s `Link` owns presses, Return and Space, the keyboard focus,
 // the disabled state and the link role; the look is the gallery's: the
-// citrus accent with a quiet underline that a bar grows over under the
-// pointer, violet once visited (the app remembers what it opened), the
+// citrus accent with a quiet underline that takes the text's color under
+// the pointer, violet once visited (the app remembers what it opened), the
 // gallery's focus ring, dimmed while disabled (`linkLook`, `LinkText`,
-// `linkColor`). Colors move with `transition-colors`, the bar and the
-// arrows with `transition-transform`; both stand still with reduced motion.
+// `linkColor`). The color and the underline fade in place, still
+// with reduced motion.
 
 const pointer = platform.desktop;
 
@@ -21,9 +21,8 @@ const remember = (href: string) => visited.set(new Set(visited()).add(href));
 /**
  * A link of the gallery's look: `tone` its color (the accent, the text for
  * a footer, violet once visited), a faint underline (none when `quiet`)
- * and a bar over it that grows from the left under the pointer (always
- * there while `current`), `icon` an arrow
- * that nudges out of its box on hover (a site outside the app).
+ * that takes the text's color under the pointer (always while `current`),
+ * `icon` an arrow (a site outside the app).
  */
 function TextLink(props: {
   href: string;
@@ -124,7 +123,7 @@ export function LinkDemo() {
           <TextLink href="https://example.com/" label="example.com" openWith="system" icon testID="external" />
           <TextLink href="https://example.com/status" label="Service status" openWith="system" icon />
         </View>
-        <Caption label={pointer ? "The arrow nudges out under the pointer" : "The browser opens; the app hears onOpen first"} />
+        <Caption label="The browser opens; the app hears onOpen first" />
       </Card>
     );
   }
@@ -146,7 +145,7 @@ export function LinkDemo() {
           <Each of={columns}>
             {(column) => (
               <View style={{ gap: 8, minWidth: 96 }}>
-                <Text style={{ fontSize: 12, fontWeight: "600", color: colors.faint, letterSpacing: 0.4 }}>{column().title.toUpperCase()}</Text>
+                <Text style={{ fontSize: 12, fontWeight: "600", color: colors.faint }}>{column().title}</Text>
                 <Each of={column().links}>
                   {(link) => (
                     <TextLink

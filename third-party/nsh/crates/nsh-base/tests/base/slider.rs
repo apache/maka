@@ -954,6 +954,14 @@ fn DynamicDisabledHarness(props: DynamicDisabledProps) -> impl IntoElement {
     let range = props.value.is_range();
     let control = component_ref::<Slider>();
     on_key("f8", move |_| disabled.update(|d| *d = !*d));
+    on_key("f9", move |_| {
+        value.update(|v| {
+            *v = match *v {
+                SliderValue::Range(_, end) => SliderValue::Single(end),
+                SliderValue::Single(end) => SliderValue::Range(20.0, end),
+            };
+        });
+    });
     for (key, thumb) in [
         ("f5", None),
         ("f6", Some(SliderThumb::Start)),
@@ -1372,4 +1380,163 @@ fn a_thumb_is_centered_on_a_track_styled_without_an_indicator() {
             "indicator {indicator}: thumb middle {thumb_mid}, track middle {root_mid}"
         );
     }
+}
+
+#[test]
+fn off_grid_value_in_a_short_last_step_decrements_to_the_last_grid_value() {
+    #[derive(Clone, PartialEq, Props)]
+    struct ShortLastStepProps {
+        initial: f64,
+    }
+    #[component]
+    fn ShortLastStep(props: ShortLastStepProps) -> impl IntoElement {
+        let value = signal(SliderValue::Single(props.initial));
+        let changes = signal(Vec::<String>::new());
+        let ends = signal(Vec::<String>::new());
+        view()
+            .child(
+                view().p(px(20.0)).child(
+                    slider()
+                        .min(0.0)
+                        .max(10.0)
+                        .step(3.0)
+                        .accessibility_label("Volume")
+                        .track_style(|s| s.w(px(200.0)).h(px(20.0)).justify_center())
+                        .indicator_style(|s| s.h(px(4.0)))
+                        .thumb_style(|s| s.size(px(10.0)))
+                        .value(move || value.get())
+                        .on_change(move |v: &SliderValue| {
+                            changes.update(|c| c.push(show(*v)));
+                            value.set(*v);
+                        })
+                        .on_change_end(move |v: &SliderValue| ends.update(|e| e.push(show(*v)))),
+                ),
+            )
+            .child(text(move || format!("Value {}", show(value.get()))))
+            .child(text(move || {
+                format!("Changes {}", changes.get().join(", "))
+            }))
+            .child(text(move || format!("Ends {}", ends.get().join(", "))))
+    }
+    let start_short = |initial: f64| {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<ShortLastStep>(
+                move || ShortLastStepProps { initial },
+            ))
+        };
+        config.environment.os = Os::Linux;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.wait_for("text:Ends").unwrap();
+        app
+    };
+
+    // Keyboard down from 9.8 lands on 9, not 6, then steps to 6.
+    let mut app = start_short(9.8);
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    app.press_key("down").unwrap();
+    app.wait_for("text:Value 6").unwrap();
+    assert!(app.shows("Changes 9, 6"));
+    assert!(app.shows("Ends 9, 6"));
+
+    // Screen reader decrement from 9.8 also lands on 9, then 6.
+    let mut app = start_short(9.8);
+    accessibility_action(&mut app, "label:Volume", "decrement");
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    accessibility_action(&mut app, "label:Volume", "decrement");
+    app.wait_for("text:Value 6").unwrap();
+    assert!(app.shows("Changes 9, 6"));
+    assert!(app.shows("Ends 9, 6"));
+
+    // Stepping up from 7.0 lands on 9, not 10, then reaches 10.
+    let mut app = start_short(7.0);
+    app.press_key("tab").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 10").unwrap();
+    assert!(app.shows("Changes 9, 10"));
+    assert!(app.shows("Ends 9, 10"));
+
+    // Screen reader increment from 7.0 also lands on 9, then 10.
+    let mut app = start_short(7.0);
+    accessibility_action(&mut app, "label:Volume", "increment");
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    accessibility_action(&mut app, "label:Volume", "increment");
+    app.wait_for("text:Value 10").unwrap();
+    assert!(app.shows("Changes 9, 10"));
+    assert!(app.shows("Ends 9, 10"));
+}
+
+#[test]
+fn switching_from_range_to_single_drops_start_thumb_focus_and_drag() {
+    let mut app = start_dynamic(DynamicDisabledProps {
+        value: SliderValue::Range(20.0, 60.0),
+        refusing: false,
+        disabled: false,
+    });
+
+    // 1. Focus the start thumb, then switch the controlled value to Single.
+    app.press_key("tab").unwrap();
+    assert_eq!(marked(&mut app), ["start-focus"]);
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 25-60").unwrap();
+    assert!(app.shows("OuterKeys []"));
+
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 60").unwrap();
+    assert!(marked(&mut app).is_empty());
+
+    // Slider keys must be unbound so outer handlers receive them and the
+    // single slider value is not mutated by the unmounted start thumb.
+    for key in ["right", "left", "home", "end"] {
+        app.press_key(key).unwrap();
+    }
+    app.wait_for("text:OuterKeys [right, left, home, end]")
+        .unwrap();
+    assert!(app.shows("Value 60"));
+    assert!(app.shows("Changes [25-60]"));
+    assert!(app.shows("Ends [25-60]"));
+
+    // Switching back to Range must not resurrect stale start-thumb focus.
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 20-60").unwrap();
+    assert!(marked(&mut app).is_empty());
+    app.press_key("right").unwrap();
+    app.wait_for("text:OuterKeys [right, left, home, end, right]")
+        .unwrap();
+    assert!(app.shows("Value 20-60"));
+
+    // 2. Pressing the start thumb (setting `drag`/`dragging` before any move)
+    //    and switching to Single must cancel that drag so no stale dragging
+    //    state survives when switching back to Range.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![TouchAction::Down {
+            target: "label:Low".into(),
+            position: Some(point(px(5.0), px(5.0))),
+        }],
+    )])
+    .unwrap();
+    app.idle(Duration::from_millis(20)).unwrap();
+    assert!(marked(&mut app).contains(&"start-dragging".to_owned()));
+
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 60").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 20-60").unwrap();
+    assert!(
+        !marked(&mut app).iter().any(|m| m.ends_with("-dragging")),
+        "unmounting the start thumb must clear its drag state"
+    );
 }

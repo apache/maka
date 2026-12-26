@@ -1310,3 +1310,279 @@ test('inbound photo/voice downloads via putMedia and outbound attachments delive
   assert.equal(acks[0].outcome, 'delivered');
   assert.equal(tracked.activeTimerCount(), 0);
 });
+
+test('ack reaction adds 👀 on Accepted, clears on Completed, and ignores missing permissions without blocking delivery', async () => {
+  const tracked = createTrackedTimers();
+  const reactionCalls = [];
+  const sentMessages = [];
+  const acks = [];
+  const statuses = [];
+  let seq = 0;
+  let deliverCompleted = false;
+  let blockSecondReaction = false;
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount({ config: { chatScope: 'private_and_mentions' } })];
+    },
+    async readCredential() {
+      return { kind: 'found', generation: 1, secret: JSON.stringify({ v: 1, token: VALID_TOKEN }) };
+    },
+    async reportStatus(_id, _gen, status, detail) {
+      statuses.push({ status, detail });
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      seq += 1;
+      return { outcome: 'accepted', sequence: seq, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      if (!deliverCompleted) {
+        return { kind: 'ready', items: [], feedback: [] };
+      }
+      deliverCompleted = false;
+      return {
+        kind: 'ready',
+        items: [
+          {
+            id: 901,
+            accountId: 'acc-1',
+            generation: 1,
+            inboxSequence: 2,
+            botOutboxSequence: 1,
+            chunkIndex: 0,
+            conversationId: '-100555',
+            senderId: '2002',
+            replyTarget: {
+              kind: 'telegram',
+              chatId: '-100555',
+              chatType: 'supergroup',
+              messageId: 12,
+              replyToMessageId: 12,
+            },
+            text: 'Delivered even without reaction rights',
+            attempts: 0,
+            updatedAt: 1,
+          },
+        ],
+        feedback: [
+          {
+            sequence: 1,
+            conversationId: '1001',
+            senderId: '1001',
+            replyTarget: { kind: 'telegram', chatId: '1001', chatType: 'private', messageId: 11 },
+            stage: 'completed',
+            updatedAt: 2,
+          },
+          {
+            sequence: 2,
+            conversationId: '-100555',
+            senderId: '2002',
+            replyTarget: {
+              kind: 'telegram',
+              chatId: '-100555',
+              chatType: 'supergroup',
+              messageId: 12,
+              replyToMessageId: 12,
+            },
+            stage: 'failed',
+            updatedAt: 3,
+          },
+        ],
+      };
+    },
+    async ackOutbox(input) {
+      acks.push(input);
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  let pollCount = 0;
+  let stopPoll = () => {};
+  const http = {
+    async fetch(req) {
+      const method = req.url.split('/').pop();
+      const body = req.body ? JSON.parse(req.body) : {};
+      if (method === 'getMe') return okJson({ id: 999, username: 'makabot' });
+      if (method === 'getUpdates') {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return okJson([
+            {
+              update_id: 500,
+              message: {
+                message_id: 11,
+                from: { id: 1001, is_bot: false },
+                chat: { id: 1001, type: 'private' },
+                text: 'hi',
+              },
+            },
+            {
+              update_id: 501,
+              message: {
+                message_id: 12,
+                from: { id: 2002, is_bot: false },
+                chat: { id: -100555, type: 'supergroup' },
+                text: '@makabot hi',
+                entities: [{ type: 'mention', offset: 0, length: 8 }],
+              },
+            },
+          ]);
+        }
+        return await new Promise((resolve) => {
+          stopPoll = () => resolve(okJson([]));
+        });
+      }
+      if (method === 'setMessageReaction') {
+        reactionCalls.push(body);
+        if (body.message_id === 12 && body.reaction.length > 0) {
+          blockSecondReaction = true;
+          return errJson(403, 'Forbidden: not enough rights to set message reaction');
+        }
+        return okJson(true);
+      }
+      if (method === 'sendMessage') {
+        sentMessages.push(body);
+        return okJson({ message_id: 700 });
+      }
+      throw new Error(`unexpected method: ${method}`);
+    },
+  };
+
+  const coordinator = new workerMod.TelegramRuntimeCoordinator(runtime, http, {
+    timers: tracked.timers,
+    reconcileIntervalMs: 50,
+    outboxIdlePollMs: 10,
+  });
+  coordinator.start();
+  await waitFor(() => reactionCalls.length >= 2 && blockSecondReaction);
+  deliverCompleted = true;
+  await waitFor(() => acks.length >= 1 && reactionCalls.length >= 3);
+  stopPoll();
+  await coordinator.cleanup();
+
+  assert.deepEqual(reactionCalls[0], {
+    chat_id: '1001',
+    message_id: 11,
+    reaction: [{ type: 'emoji', emoji: '👀' }],
+  });
+  assert.deepEqual(reactionCalls[1], {
+    chat_id: '-100555',
+    message_id: 12,
+    reaction: [{ type: 'emoji', emoji: '👀' }],
+  });
+  assert.deepEqual(reactionCalls[2], {
+    chat_id: '1001',
+    message_id: 11,
+    reaction: [],
+  });
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].text, 'Delivered even without reaction rights');
+  assert.equal(
+    statuses.some((s) => s.status === 'session_expired' || s.status === 'error'),
+    false,
+  );
+  assert.equal(tracked.activeTimerCount(), 0);
+});
+
+test('ack reaction skips adding 👀 when Completed feedback arrives before submitInbound resolves', async () => {
+  const tracked = createTrackedTimers();
+  const reactionCalls = [];
+  let resolveInbound;
+  let completedAcked = false;
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount()];
+    },
+    async readCredential() {
+      return { kind: 'found', generation: 1, secret: JSON.stringify({ v: 1, token: VALID_TOKEN }) };
+    },
+    async reportStatus() {
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      return await new Promise((resolve) => {
+        resolveInbound = () =>
+          resolve({ outcome: 'accepted', sequence: 77, feedbackStage: 'accepted' });
+      });
+    },
+    async pullOutbox() {
+      if (!completedAcked && resolveInbound) {
+        return {
+          kind: 'ready',
+          items: [],
+          feedback: [
+            {
+              sequence: 77,
+              conversationId: '1001',
+              senderId: '1001',
+              replyTarget: { kind: 'telegram', chatId: '1001', chatType: 'private', messageId: 77 },
+              stage: 'completed',
+              updatedAt: 2,
+            },
+          ],
+        };
+      }
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox() {
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback(_id, _gen, seq) {
+      if (seq >= 77) completedAcked = true;
+      return { kind: 'applied' };
+    },
+  };
+
+  let pollCount = 0;
+  let stopPoll = () => {};
+  const http = {
+    async fetch(req) {
+      const method = req.url.split('/').pop();
+      if (method === 'getMe') return okJson({ id: 999, username: 'makabot' });
+      if (method === 'getUpdates') {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return okJson([
+            {
+              update_id: 700,
+              message: {
+                message_id: 77,
+                from: { id: 1001, is_bot: false },
+                chat: { id: 1001, type: 'private' },
+                text: '/baka',
+              },
+            },
+          ]);
+        }
+        return await new Promise((resolve) => {
+          stopPoll = () => resolve(okJson([]));
+        });
+      }
+      if (method === 'setMessageReaction') {
+        reactionCalls.push(JSON.parse(req.body ?? '{}'));
+        return okJson(true);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    },
+  };
+
+  const coordinator = new workerMod.TelegramRuntimeCoordinator(runtime, http, {
+    timers: tracked.timers,
+    reconcileIntervalMs: 50,
+    outboxIdlePollMs: 10,
+  });
+  coordinator.start();
+  await waitFor(() => Boolean(resolveInbound) && completedAcked);
+  resolveInbound();
+  await new Promise((r) => setTimeout(r, 30));
+  stopPoll();
+  await coordinator.cleanup();
+
+  assert.equal(reactionCalls.length, 0);
+  assert.equal(tracked.activeTimerCount(), 0);
+});

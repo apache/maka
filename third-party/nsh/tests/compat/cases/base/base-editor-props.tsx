@@ -4,8 +4,9 @@
 // without line numbers or folds (`lineNumbers`, `folding`); one whose
 // line numbers report a press (`onLineNumberPress`); one that neither
 // closes brackets nor indents new lines (`autoClose`, `autoIndent`); one
-// indenting two columns (`tabSize`) and one with tabs (`hardTabs`); and
-// one keeping rows around the caret in view (`cursorSurroundingLines`).
+// indenting two columns (`tabSize`) and one with tabs (`hardTabs`); one
+// keeping rows around the caret in view (`cursorSurroundingLines`); and
+// one whose `lineNumbers` is a function, another one after its press.
 import { Text, View, signal } from "nsh";
 import { Editor, type EditorRef } from "nsh/base";
 
@@ -17,6 +18,8 @@ export default function BaseEditorProps() {
   const plain = signal("none");
   const indented = signal("none");
   const tabbed = signal("none");
+  const marked = signal(0);
+  const marks = (at: number) => (line: number) => (line === at ? `here ${line}` : `away ${Math.abs(line - at)}`);
   let looks!: EditorRef;
   let surround!: EditorRef;
   return (
@@ -60,6 +63,9 @@ export default function BaseEditorProps() {
           scrollBeyondLastLine={false}
           style={{ flex: 1 }}
         />
+      </View>
+      <View style={{ width: 390, height: 60 }}>
+        <Editor defaultValue={"a\nb\nc"} lineNumbers={marks(marked())} onLineNumberPress={({ line }) => marked.set(line)} style={{ flex: 1 }} />
       </View>
       <Text>{() => `Read: ${read()}`}</Text>
       <Text>{() => `Numbered: ${numbered()}`}</Text>

@@ -207,11 +207,11 @@ impl Running {
                 ..
             } => {
                 let t_ms = t * 1000.0 - delay_ms;
-                // A step of no duration (a keyframe's jump) ends on the
-                // frame it starts, so the next one starts with it.
-                if t_ms < 0.0 || (t_ms == 0.0 && duration_ms > 0.0) {
+                if t_ms < 0.0 {
                     return (self.from, 0.0, false);
                 }
+                // A step of no duration (a keyframe's jump) ends on the
+                // frame it starts, so the next one starts with it.
                 if t_ms >= duration_ms {
                     return (to, 0.0, true);
                 }
@@ -1157,5 +1157,89 @@ mod tests {
         let (v, _, done) = r.step(0.1);
         assert_eq!((v, done), (0.1, false));
         assert_eq!(r.step(1.0), (1.0, 0.0, true));
+    }
+
+    #[test]
+    fn step_easing_jumps_on_the_first_active_frame() {
+        let timing = |position, duration_ms, delay_ms| Driver::Timing {
+            to: 100.0,
+            duration_ms,
+            easing: Easing::Steps(4, position),
+            delay_ms,
+            frame_rate: None,
+        };
+
+        // `jump-start` without delay jumps on its very first step.
+        let mut jump_start = Running::new(1, timing(StepPosition::JumpStart, 400.0, 0.0), 0.0, 0.0);
+        assert_eq!(jump_start.step(1.0), (25.0, 0.0, false));
+        assert_eq!(jump_start.step(1.099), (25.0, 0.0, false));
+        assert_eq!(jump_start.step(1.1), (50.0, 0.0, false));
+        assert_eq!(jump_start.step(1.2), (75.0, 0.0, false));
+        assert_eq!(jump_start.step(1.3), (100.0, 0.0, false));
+        assert_eq!(jump_start.step(1.4), (100.0, 0.0, true));
+
+        // `jump-start` with a delay holds `from` during the delay, then jumps
+        // at the exact moment the delay ends (`t_ms == 0.0`).
+        let mut delayed_start =
+            Running::new(1, timing(StepPosition::JumpStart, 400.0, 100.0), 0.0, 0.0)
+                .starting_at(0.0);
+        assert_eq!(delayed_start.step(0.0), (0.0, 0.0, false));
+        assert_eq!(delayed_start.step(0.05), (0.0, 0.0, false));
+        assert_eq!(delayed_start.step(0.1), (25.0, 0.0, false));
+        assert_eq!(delayed_start.step(0.2), (50.0, 0.0, false));
+        assert_eq!(delayed_start.step(0.5), (100.0, 0.0, true));
+
+        // `jump-both` also jumps on the first active frame.
+        let mut jump_both = Running::new(1, timing(StepPosition::JumpBoth, 400.0, 0.0), 0.0, 0.0);
+        assert_eq!(jump_both.step(0.0), (20.0, 0.0, false));
+        let mut delayed_both =
+            Running::new(1, timing(StepPosition::JumpBoth, 400.0, 100.0), 0.0, 0.0)
+                .starting_at(0.0);
+        assert_eq!(delayed_both.step(0.0), (0.0, 0.0, false));
+        assert_eq!(delayed_both.step(0.1), (20.0, 0.0, false));
+
+        // Default `jump-end` holds `from` on the first active frame.
+        let mut jump_end = Running::new(1, timing(StepPosition::JumpEnd, 400.0, 0.0), 0.0, 0.0);
+        assert_eq!(jump_end.step(0.0), (0.0, 0.0, false));
+        assert_eq!(jump_end.step(0.099), (0.0, 0.0, false));
+        assert_eq!(jump_end.step(0.1), (25.0, 0.0, false));
+        assert_eq!(jump_end.step(0.4), (100.0, 0.0, true));
+
+        let mut delayed_end =
+            Running::new(1, timing(StepPosition::JumpEnd, 400.0, 100.0), 0.0, 0.0).starting_at(0.0);
+        assert_eq!(delayed_end.step(0.0), (0.0, 0.0, false));
+        assert_eq!(delayed_end.step(0.1), (0.0, 0.0, false));
+        assert_eq!(delayed_end.step(0.2), (25.0, 0.0, false));
+
+        // `jump-none` holds its first level on the first active frame.
+        let mut jump_none = Running::new(
+            1,
+            Driver::Timing {
+                to: 100.0,
+                duration_ms: 300.0,
+                easing: Easing::Steps(3, StepPosition::JumpNone),
+                delay_ms: 0.0,
+                frame_rate: None,
+            },
+            0.0,
+            0.0,
+        );
+        assert_eq!(jump_none.step(0.0), (0.0, 0.0, false));
+        assert_eq!(jump_none.step(0.1), (50.0, 0.0, false));
+        assert_eq!(jump_none.step(0.3), (100.0, 0.0, true));
+
+        // Zero-duration `jump-start` still completes immediately when active.
+        let mut instant = Running::new(1, timing(StepPosition::JumpStart, 0.0, 0.0), 0.0, 0.0);
+        assert_eq!(instant.step(0.0), (100.0, 0.0, true));
+        let mut delayed_instant =
+            Running::new(1, timing(StepPosition::JumpStart, 0.0, 100.0), 0.0, 0.0).starting_at(0.0);
+        assert_eq!(delayed_instant.step(0.0), (0.0, 0.0, false));
+        assert_eq!(delayed_instant.step(0.1), (100.0, 0.0, true));
+
+        // `sample_driver` matches `sample_easing` on the first sample.
+        assert_eq!(
+            sample_driver(timing(StepPosition::JumpStart, 400.0, 0.0), 0.0, 0.1, 10),
+            [25.0, 50.0, 75.0, 100.0, 100.0]
+        );
     }
 }

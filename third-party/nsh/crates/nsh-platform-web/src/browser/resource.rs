@@ -7,7 +7,7 @@ use nsh_core::{
     resource::{Run, Runs},
 };
 
-use super::values::Value;
+use super::values::{Args, Value};
 
 #[derive(Default)]
 pub(super) struct Resources {
@@ -15,7 +15,7 @@ pub(super) struct Resources {
     next: std::cell::Cell<u32>,
 }
 impl Resources {
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         if op == 800 {
             let initial = args.index(0)?.truthy();
             let id = self

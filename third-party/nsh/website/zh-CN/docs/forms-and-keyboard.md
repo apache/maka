@@ -122,6 +122,12 @@ pub fn App() -> impl IntoElement {
 
 既然值由你控制，就可以变换用户输入的内容：`.on_change(move |t: &str| tag.set(t.to_uppercase()))` 转为大写，`onChange={({ value }) => code.set(value.replace(/[^0-9]/g, ""))}` 只保留数字。
 
+写入 signal 后，输入框就会回到 signal 的值，写入的值和原来相同时也一样：在只保留数字的输入框里输入字母，字母会被去掉。没有写入 signal 时，输入框保留用户输入的内容，因此你可以晚一点（防抖或校验之后）再更新，也可以不处理这次编辑。
+
+`value` 读取的每个 signal 都是如此，而保存对象的 signal 算作一个整体：使用 `value={form().name}` 时，写入其他字段（`form.set({ ...form(), dirty: true })`）也会让输入框回到 `form().name`。如果要晚一点才处理某个输入框的编辑，请给它单独的 signal，或者在同一个处理函数里写入这次编辑。
+
+如果输入框的 props 由函数提供，例如 `<Input {...register("name")} />`，请让函数用 getter 提供 `value`：`{ get value() { return name(); }, ... }`。如果函数在调用时就读取了所有 signal（`{ value: name(), ... }`），NSH 无法判断一次写入对应哪个 prop，你拒绝的字母会留在输入框里。
+
 ### 输入法
 
 中文、日文、韩文输入法先组字再上屏：拼音在选字后变成“腾”。`onCompositionChange`（Rust 的 `.on_composition_change(..)`） 随组字报告其状态：用户输入时为 `{ composing: true, text: "teng" }`，结束时为 `{ composing: false, text: "" }`；上屏的文本先经 `onChange` 报告，然后才报告结束。在 iOS、Android、macOS 和 Web 上，系统把正在组的字放在输入框里，`onChange` 也会报告它；在 Windows、Linux 和 GPUI 上，`onChange` 报告上屏后的文本。受控输入框无论应用如何处理值，组字都会继续：用户组字时设置的 `value` 在组字结束后显示，因此转大写或过滤文本的输入框也能正常输入拼音。
@@ -557,6 +563,8 @@ view()
 输入框照常自己插入粘贴的文本：事件在该文本的 `onChange` 之前到达。图片和文件从不插入，因为输入框只容纳文本。`pasteBehavior` 为 `"report"` 时输入框什么都不插入，由应用决定粘贴的效果：把长文本作为附件发送，或插入整理后的版本。由于系统要求当场作答，输入框根据这个属性立即决定。
 
 这时事件在插入任何内容之前到达，应用可以放行、取消或改写这次粘贴。ref 的 `insertText`（Rust 的 `insert_text`）以用户编辑的方式用放行的文本替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，在 Linux、Windows 和 Web 上是输入框撤销历史中的一步，Ctrl+Z 一次即可撤回。设置新的 `value` 则是替换整段文本。
+
+在 macOS 上，失去焦点的输入框同样可以插入：文本替换它失焦前的选区，输入框保持失焦。菜单或按钮因此可以向用户刚才编辑的输入框插入内容。单行输入框只在有焦点时保留撤销历史，所以失焦时插入的内容无法在其中撤销。
 
 `insertText` 在 iOS、macOS、Linux、Windows、Android、Web 和无头测试（`nsh test`）中插入文本；在 GPUI 上目前不做任何事，只打印一条警告。请配合 `pasteBehavior="report"` 使用：`"insert"`（默认值）时输入框已经插入了这次粘贴，再调用 `insertText` 会插入第二遍。输入法正在组字时，`insertText` 不插入任何内容。Android 键盘大多数时候会把正在输入的词标成组字，所以在 Android 上会先按原样提交这个词，再插入文本。
 

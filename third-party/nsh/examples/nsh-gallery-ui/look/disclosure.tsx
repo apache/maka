@@ -60,7 +60,7 @@ export function DisclosureChevron(props: { open?: boolean; accordion?: boolean }
       <Icon name="chevron-down" size={icon} tint={colors.muted} />
     </View>
   ) : (
-    <View class="transition-transform duration-150 motion-reduce:transition-none" style={{ width: icon / 2, alignItems: "center", rotate: props.open ? "90deg" : "0deg" }}>
+    <View class={`transition-transform duration-150 motion-reduce:transition-none ${props.open ? "rotate-90 rtl:-rotate-90" : ""}`} style={{ width: icon / 2, alignItems: "center" }}>
       <Icon name="chevron" size={icon} tint={colors.muted} />
     </View>
   );

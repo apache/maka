@@ -137,7 +137,6 @@ impl ActiveCountdown {
 }
 
 pub(crate) struct State {
-    #[cfg(target_os = "macos")]
     desktop_restarting: bool,
     refresh_in_flight: bool,
     pending_background_check: bool,
@@ -151,14 +150,7 @@ pub(crate) struct State {
 
 impl State {
     fn desktop_restarting(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.desktop_restarting
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        self.desktop_restarting
     }
 
     pub(crate) fn scheduled_restart_allowed(&self) -> bool {
@@ -451,7 +443,6 @@ impl Controller {
                 active: None,
             }),
             state: Mutex::new(State {
-                #[cfg(target_os = "macos")]
                 desktop_restarting: false,
                 refresh_in_flight: false,
                 pending_background_check: false,
@@ -1830,7 +1821,6 @@ impl Controller {
         });
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn reserve_desktop_restart(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.desktop_restarting || state.snapshot.status == Status::Installing {
@@ -1840,7 +1830,6 @@ impl Controller {
         true
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn cancel_desktop_restart(&self) {
         self.state
             .lock()
@@ -1851,7 +1840,6 @@ impl Controller {
     pub(crate) async fn install_and_restart(&self) -> Result<(), String> {
         let (staged, had_countdown) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(target_os = "macos")]
             if guard.desktop_restarting {
                 return Err("The desktop is restarting.".into());
             }

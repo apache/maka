@@ -1,0 +1,5 @@
+{
+  "name": "Mini app",
+  "id": "com.longbridge.nsh.appviewchecks.mini",
+  "capabilities": { "host": ["greet", "greeted", "tick"] }
+}

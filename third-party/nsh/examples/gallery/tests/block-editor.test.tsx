@@ -323,11 +323,11 @@ test("the toolbar shows the selection's block as pressed, and the menu pictures 
   await app.type("label:Document", "/");
   await app.waitFor("id:slash-preview");
   // The groups' headings stand over their first blocks.
-  expect(app.shows("text:STYLE")).toBe(true);
-  expect(app.shows("text:LISTS")).toBe(true);
+  expect(app.shows("text:Style")).toBe(true);
+  expect(app.shows("text:Lists")).toBe(true);
   await app.type("label:Document", "table");
-  await app.waitFor("text:LISTS", { state: "gone" });
-  expect(app.shows("text:INSERT")).toBe(true);
+  await app.waitFor("text:Lists", { state: "gone" });
+  expect(app.shows("text:Insert")).toBe(true);
 });
 
 test("a callout sets blocks apart, and the toolbar links the selection", async () => {

@@ -100,14 +100,38 @@ pub(super) fn load(
     ))
 }
 
+/// How much of a test file was evaluated during a run, used to decide whether
+/// previously recorded failures absent from `results` were renamed or removed
+/// and can be pruned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RunScope {
+    /// Only a subset of tests was eligible (e.g. `--filter` or `--bail`
+    /// stopped execution early): only update tests present in `results`.
+    Partial,
+    /// Every test in the file ran without filters or bail: previously recorded
+    /// failures absent from `results` no longer exist.
+    WholeFile,
+    /// Only these exact test names were requested (`--only-failed`, without
+    /// filters or bail) and the file ran to completion: any requested name
+    /// absent from `results` no longer exists.
+    Selected(Vec<String>),
+}
+
+/// Outcome of one test file run, used to update `.nsh/test/last-failed.json`.
+#[derive(Debug, Clone)]
+pub(super) struct RanFile {
+    pub path: PathBuf,
+    pub results: Vec<TestResult>,
+    pub file_error: Option<String>,
+    pub scope: RunScope,
+}
+
 /// Merges the results of `ran_files` into `.nsh/test/last-failed.json`,
-/// removing tests that passed (or are now skipped/todo), recording tests or
-/// files that failed, and deleting the file when no failures remain.
-pub(super) fn update(
-    work_dir: &Path,
-    app_dir: &Path,
-    ran_files: &[(PathBuf, Vec<TestResult>, Option<String>)],
-) -> anyhow::Result<()> {
+/// removing tests that passed (or are now skipped/todo) and pruning stale
+/// failures that disappeared from fully evaluated files or selections,
+/// recording tests or files that failed, and deleting the file when no
+/// failures remain.
+pub(super) fn update(work_dir: &Path, app_dir: &Path, ran_files: &[RanFile]) -> anyhow::Result<()> {
     let path = state_path(work_dir);
     let mut set: BTreeSet<FailedTest> = match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str::<LastFailed>(&text)
@@ -124,9 +148,9 @@ pub(super) fn update(
         Err(_) => BTreeSet::new(),
     };
 
-    for (file, results, file_error) in ran_files {
-        let key = file_key(app_dir, file);
-        if file_error.is_some() {
+    for ran in ran_files {
+        let key = file_key(app_dir, &ran.path);
+        if ran.file_error.is_some() {
             set.retain(|entry| entry.file != key);
             set.insert(FailedTest {
                 file: key,
@@ -138,7 +162,21 @@ pub(super) fn update(
             file: key.clone(),
             test: None,
         });
-        for result in results {
+        match &ran.scope {
+            RunScope::Partial => {}
+            RunScope::WholeFile => {
+                set.retain(|entry| entry.file != key);
+            }
+            RunScope::Selected(names) => {
+                for name in names {
+                    set.remove(&FailedTest {
+                        file: key.clone(),
+                        test: Some(name.clone()),
+                    });
+                }
+            }
+        }
+        for result in &ran.results {
             let entry = FailedTest {
                 file: key.clone(),
                 test: Some(result.name.clone()),
@@ -199,6 +237,20 @@ mod tests {
         )
     }
 
+    fn ran(
+        path: PathBuf,
+        results: Vec<TestResult>,
+        file_error: Option<String>,
+        scope: RunScope,
+    ) -> RanFile {
+        RanFile {
+            path,
+            results,
+            file_error,
+            scope,
+        }
+    }
+
     #[test]
     fn save_rerun_partial_pass_and_clear_last_failed() {
         let root = std::env::temp_dir().join(format!("nsh-last-failed-{}", std::process::id()));
@@ -221,8 +273,13 @@ mod tests {
             &work_dir,
             &root,
             &[
-                (a.clone(), vec![passed("ok"), failed("cart › adds")], None),
-                (b.clone(), vec![failed("loads")], None),
+                ran(
+                    a.clone(),
+                    vec![passed("ok"), failed("cart › adds")],
+                    None,
+                    RunScope::WholeFile,
+                ),
+                ran(b.clone(), vec![failed("loads")], None, RunScope::WholeFile),
             ],
         )
         .unwrap();
@@ -235,7 +292,12 @@ mod tests {
         update(
             &work_dir,
             &root,
-            &[(a.clone(), vec![passed("cart › adds")], None)],
+            &[ran(
+                a.clone(),
+                vec![passed("cart › adds")],
+                None,
+                RunScope::Selected(vec!["cart › adds".into()]),
+            )],
         )
         .unwrap();
         let loaded = load(&work_dir, &root).unwrap().unwrap();
@@ -246,7 +308,12 @@ mod tests {
         update(
             &work_dir,
             &root,
-            &[(b.clone(), vec![passed("loads")], None)],
+            &[ran(
+                b.clone(),
+                vec![passed("loads")],
+                None,
+                RunScope::Selected(vec!["loads".into()]),
+            )],
         )
         .unwrap();
         assert!(!state_path(&work_dir).exists());
@@ -270,7 +337,12 @@ mod tests {
         update(
             &work_dir,
             &root,
-            &[(broken.clone(), Vec::new(), Some("syntax error".into()))],
+            &[ran(
+                broken.clone(),
+                Vec::new(),
+                Some("syntax error".into()),
+                RunScope::Partial,
+            )],
         )
         .unwrap();
         let loaded = load(&work_dir, &root).unwrap().unwrap();
@@ -280,7 +352,96 @@ mod tests {
         update(
             &work_dir,
             &root,
-            &[(broken.clone(), vec![passed("works")], None)],
+            &[ran(
+                broken.clone(),
+                vec![passed("works")],
+                None,
+                RunScope::WholeFile,
+            )],
+        )
+        .unwrap();
+        assert!(!state_path(&work_dir).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn whole_file_and_selected_scopes_prune_stale_entries_while_partial_preserves_them() {
+        let root =
+            std::env::temp_dir().join(format!("nsh-last-failed-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.test.ts");
+        std::fs::write(&a, "").unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
+        let a = dunce::canonicalize(&a).unwrap();
+        let work_dir = root.join(".nsh/test");
+
+        // Record two failures in A.
+        update(
+            &work_dir,
+            &root,
+            &[ran(
+                a.clone(),
+                vec![failed("first"), failed("second")],
+                None,
+                RunScope::WholeFile,
+            )],
+        )
+        .unwrap();
+
+        // Partial run that only saw `first` pass keeps `second`.
+        update(
+            &work_dir,
+            &root,
+            &[ran(
+                a.clone(),
+                vec![passed("first")],
+                None,
+                RunScope::Partial,
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            load(&work_dir, &root).unwrap().unwrap().get(&a),
+            Some(&vec!["second".to_owned()])
+        );
+
+        // Selected run for `second` where `second` disappeared (0 results) prunes it.
+        update(
+            &work_dir,
+            &root,
+            &[ran(
+                a.clone(),
+                Vec::new(),
+                None,
+                RunScope::Selected(vec!["second".into()]),
+            )],
+        )
+        .unwrap();
+        assert!(!state_path(&work_dir).exists());
+
+        // Whole-file run with renamed test replaces old failure with nothing.
+        update(
+            &work_dir,
+            &root,
+            &[ran(
+                a.clone(),
+                vec![failed("old")],
+                None,
+                RunScope::WholeFile,
+            )],
+        )
+        .unwrap();
+        update(
+            &work_dir,
+            &root,
+            &[ran(
+                a.clone(),
+                vec![passed("renamed")],
+                None,
+                RunScope::WholeFile,
+            )],
         )
         .unwrap();
         assert!(!state_path(&work_dir).exists());

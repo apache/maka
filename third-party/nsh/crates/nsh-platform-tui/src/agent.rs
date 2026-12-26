@@ -341,9 +341,9 @@ fn displayed(view: &AppView, id: NodeId) -> Option<(Point<Points>, Rect)> {
             view.area,
         );
         origin = bounds.origin(view.options.cells, view.area);
-        // As the renderer clips to a clip path's rectangle.
+        // As the renderer clips to the rectangle around a clip path.
         if let Some(c) = state.style.clip_path() {
-            let (r, _) = c.resolve(state.frame.size);
+            let r = c.bounds(state.frame.size);
             clip = CellBounds::new(
                 Bounds::new(at + r.origin, r.size),
                 view.options.cells,

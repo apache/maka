@@ -174,6 +174,9 @@ impl Engine {
                 ),
                 Err(error) => {
                     live.work.remove(&WorkKey::External);
+                    if matches!(error, RunError::PublicationUncertain { .. }) {
+                        return Err(error);
+                    }
                     if retiring {
                         return Ok(());
                     }
@@ -226,6 +229,9 @@ impl Engine {
                     Ok(fact) => fact,
                     Err(error) => {
                         live.work.remove(&WorkKey::External);
+                        if matches!(error, RunError::PublicationUncertain { .. }) {
+                            return Err(error);
+                        }
                         if retiring {
                             return Ok(());
                         }

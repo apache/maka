@@ -877,6 +877,8 @@ fn parse_approval_command(body: &str) -> Option<ApprovalCommand> {
         | "session"
         | "allow session"
         | "allow for session"
+        | "本次对话允许"
+        | "对话允许"
         | "本次会话允许"
         | "会话允许"
         | "本次工作階段允許" => Some(ApprovalCommand::AllowSession),
@@ -1466,16 +1468,18 @@ mod tests {
             other => panic!("unexpected allow decision: {other:?}"),
         }
 
-        match parse_inbound_reply("3", &active, &[], now) {
-            ReplyDecision::Respond {
-                answer:
-                    InteractionAnswer::Permissions {
-                        decision: PermissionDecision::Allow { scope, .. },
-                    },
-                confirmation: ConfirmationKind::Approved,
-                ..
-            } => assert_eq!(scope, PermissionScope::Session),
-            other => panic!("unexpected session allow decision: {other:?}"),
+        for session_cmd in ["3", "本次对话允许", "对话允许", "本次会话允许"] {
+            match parse_inbound_reply(session_cmd, &active, &[], now) {
+                ReplyDecision::Respond {
+                    answer:
+                        InteractionAnswer::Permissions {
+                            decision: PermissionDecision::Allow { scope, .. },
+                        },
+                    confirmation: ConfirmationKind::Approved,
+                    ..
+                } => assert_eq!(scope, PermissionScope::Session, "for {session_cmd:?}"),
+                other => panic!("unexpected session allow decision for {session_cmd:?}: {other:?}"),
+            }
         }
 
         match parse_inbound_reply("deny", &active, &[], now) {

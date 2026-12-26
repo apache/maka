@@ -166,13 +166,18 @@ fn add_column_command(after: bool) -> BoxCommand {
             } else {
                 rect.rect.left
             };
+            if !TableMap::fits(rect.map.width + 1, rect.map.height) {
+                return false;
+            }
             add_column(tr, &rect, col);
             true
         })
     })
 }
 
-/// Adds a column before the selected ones (`addColumnBefore`).
+/// Adds a column before the selected ones (`addColumnBefore`); does not
+/// apply to a table with no room for one in its map
+/// ([`TableMap::MAX_SLOTS`]), as adding a row does not.
 pub fn add_column_before() -> BoxCommand {
     add_column_command(false)
 }
@@ -357,6 +362,9 @@ fn add_row_command(after: bool) -> BoxCommand {
             } else {
                 rect.rect.top
             };
+            if !TableMap::fits(rect.map.width, rect.map.height + 1) {
+                return false;
+            }
             add_row(tr, &rect, row);
             true
         })
@@ -935,6 +943,9 @@ pub fn go_to_next_cell_or_add_row() -> BoxCommand {
             return false;
         };
         with_tr(state, dispatch, |tr| {
+            if !TableMap::fits(rect.map.width, rect.map.height + 1) {
+                return false;
+            }
             add_row(tr, &rect, rect.rect.bottom);
             let cell = tr.mapping.map(cell.pos, 1);
             let Ok(cell) = tr.doc().resolve(cell) else {
@@ -986,7 +997,8 @@ pub fn delete_table_when_all_cells_selected() -> BoxCommand {
 // --- Inserting tables and selecting cells -----------------------------------------------
 
 /// A table of `rows` × `cols` empty cells, the first row of header cells
-/// when `with_header_row` (Tiptap's `createTable`).
+/// when `with_header_row` (Tiptap's `createTable`); none for an empty table
+/// or one of more than [`TableMap::MAX_SLOTS`] cells.
 pub fn create_table(
     schema: &crate::rich_editor::model::Schema,
     rows: usize,
@@ -994,26 +1006,20 @@ pub fn create_table(
     with_header_row: bool,
 ) -> Option<Node> {
     let types = table_node_types(schema)?;
-    if rows == 0 || cols == 0 {
+    if rows == 0 || cols == 0 || !TableMap::fits(cols, rows) {
         return None;
     }
+    // The rows share one node, and so do a row's cells, or a table near the
+    // limit would take gigabytes.
     let row_of = |ty: &NodeType| -> Option<Node> {
-        let cells = (0..cols)
-            .map(|_| fill(ty, None))
-            .collect::<Option<Vec<_>>>()?;
         types
             .row
-            .create_checked(None, Fragment::from(cells), vec![])
+            .create_checked(None, Fragment::from(vec![fill(ty, None)?; cols]), vec![])
             .ok()
     };
-    let mut table_rows = Vec::with_capacity(rows);
-    for i in 0..rows {
-        let ty = if with_header_row && i == 0 {
-            &types.header_cell
-        } else {
-            &types.cell
-        };
-        table_rows.push(row_of(ty)?);
+    let mut table_rows = vec![row_of(&types.cell)?; rows];
+    if with_header_row {
+        table_rows[0] = row_of(&types.header_cell)?;
     }
     types
         .table
@@ -1627,6 +1633,37 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn tables_do_not_grow_past_the_slot_cap() {
+        let state = at(doc(vec![p("x")]), 1);
+        let max = TableMap::MAX_SLOTS;
+        for (rows, cols) in [
+            (usize::MAX / 4, 1),
+            (1, usize::MAX),
+            (1 << 32, 1 << 32),
+            (max + 1, 1),
+        ] {
+            assert!(create_table(&schema(), rows, cols, true).is_none());
+            assert!(run(&state, &insert_table(rows, cols, true)).is_none());
+        }
+        assert!(run_named(&state, "insertTable", json!({ "rows": 1e300 })).is_none());
+
+        // One row of cells spanning the whole cap: no column or row more.
+        let mut row: Vec<Node> = (0..max / 1000).map(|_| tds("", 1000, 1)).collect();
+        row.push(tds("last", max % 1000, 1));
+        let d = doc(vec![table(vec![tr(row)])]);
+        let state = at(d.clone(), in_cell(&d, "last"));
+        for name in [
+            "addColumnBefore",
+            "addColumnAfter",
+            "addRowBefore",
+            "addRowAfter",
+        ] {
+            assert!(run_named(&state, name, json!(null)).is_none(), "{name}");
+        }
+        assert!(run(&state, &go_to_next_cell_or_add_row()).is_none());
     }
 
     #[test]

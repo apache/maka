@@ -9,6 +9,8 @@ use objc2::rc::Retained;
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_quartz_core::CALayer;
 
+use crate::layer_picture::casts_unseen;
+
 /// The most layers [`reaches`] looks through before it takes a tree as
 /// reaching the area (a whole page that moved).
 pub const REACH_LAYERS: u32 = 256;
@@ -47,7 +49,8 @@ pub fn reaches(layer: &CALayer, area: CGRect, budget: &mut u32) -> bool {
 
 /// Where `layer` itself draws, in its space: its bounds (the contents and
 /// backing store NSH draws into), a shape layer's path with its stroke,
-/// and its shadow's reach. `None`: not known (a filter, such as a blur,
+/// and its shadow's reach, unless pictures leave the shadow out
+/// ([`casts_unseen`]). `None`: not known (a filter, such as a blur,
 /// draws beyond them; a shadow without a path is cast by the content of
 /// the whole tree).
 pub fn drawn(layer: &CALayer) -> Option<CGRect> {
@@ -65,7 +68,7 @@ pub fn drawn(layer: &CALayer) -> Option<CGRect> {
             Some(grow(CGPath::bounding_box(Some(&*path)), stroke))
         });
     let own = shape.map_or(bounds, |s| union(bounds, s));
-    if layer.shadowOpacity() <= 0.0 {
+    if layer.shadowOpacity() <= 0.0 || casts_unseen(layer) {
         return Some(own);
     }
     let path = layer.shadowPath()?;
@@ -358,5 +361,51 @@ mod tests {
         let hide = keep_shareable(&mut members, &root, |(area, over)| (*area, &over[..]));
         assert_eq!(members.len(), 2);
         assert!(!listed(&hide, &hidden_overlay));
+    }
+
+    #[test]
+    fn a_shadow_pictures_leave_out_reaches_no_further_than_its_box() {
+        let layer = CALayer::new();
+        let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(40.0, 20.0));
+        layer.setFrame(bounds);
+        // SAFETY: no transform.
+        let path = unsafe { objc2_core_graphics::CGPath::with_rect(bounds, std::ptr::null()) };
+        layer.setShadowPath(Some(&path));
+        layer.setShadowOpacity(1.0);
+        layer.setShadowRadius(12.0);
+        assert_eq!(drawn(&layer), Some(bounds));
+        // One that draws casts its shadow in pictures too.
+        layer.setBorderWidth(1.0);
+        assert!(drawn(&layer).unwrap().size.height > 100.0);
+    }
+
+    #[test]
+    fn readers_within_each_others_shadows_share_a_picture() {
+        let root = CALayer::new();
+        let area = |y| CGRect::new(CGPoint::new(0.0, y), CGSize::new(40.0, 20.0));
+        let reader = |y, border| {
+            let layer = CALayer::new();
+            layer.setFrame(area(y));
+            let shadow = CALayer::new();
+            shadow.setFrame(layer.bounds());
+            // SAFETY: no transform.
+            let path = unsafe {
+                objc2_core_graphics::CGPath::with_rect(shadow.bounds(), std::ptr::null())
+            };
+            shadow.setShadowPath(Some(&path));
+            shadow.setShadowOpacity(1.0);
+            shadow.setShadowRadius(12.0);
+            shadow.setBorderWidth(border);
+            layer.addSublayer(&shadow);
+            root.addSublayer(&layer);
+            (area(y), [layer])
+        };
+        let mut lone = vec![reader(0.0, 0.0), reader(30.0, 0.0)];
+        keep_shareable(&mut lone, &root, |(area, own)| (*area, &own[..]));
+        assert_eq!(lone.len(), 2);
+        // Shadows pictures do hold: each reader is on its own.
+        let mut drawn = vec![reader(0.0, 1.0), reader(30.0, 1.0)];
+        keep_shareable(&mut drawn, &root, |(area, own)| (*area, &own[..]));
+        assert!(drawn.len() < 2);
     }
 }

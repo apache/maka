@@ -94,6 +94,8 @@ image = { workspace = true, features = ["gif", "jpeg"] }
 pango.workspace = true
 pangocairo.workspace = true
 rustc-hash.workspace = true
+# `mmap`, for a canvas' large images.
+libc.workspace = true
 serde_json.workspace = true
 skrifa.workspace = true
 crossbeam-channel.workspace = true

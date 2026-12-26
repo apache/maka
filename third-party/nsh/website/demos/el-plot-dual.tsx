@@ -80,8 +80,8 @@ function App() {
             <Text style={{ fontSize: 20, fontWeight: "600", color: tone(day().dir), ...num }}>{`$${day().close.toFixed(2)}`}</Text>
           </View>
           <View class="flex-row justify-between">
-            <Text style={{ ...plotAxisText(), fontSize: 10, letterSpacing: 0.8 }}>SHARES</Text>
-            <Text style={{ ...plotAxisText(), fontSize: 10, letterSpacing: 0.8 }}>USD</Text>
+            <Text style={{ ...plotAxisText(), fontSize: 10 }}>Shares</Text>
+            <Text style={{ ...plotAxisText(), fontSize: 10 }}>USD</Text>
           </View>
           <Plot
             data={rows()}

@@ -7,7 +7,12 @@
 use std::time::{Duration, Instant};
 
 use nsh_base::rich_editor::{
-    extensions::{ExtensionManager, kit::details_kit, starter, suggestion::mention_node},
+    extensions::{
+        ExtensionManager,
+        kit::{details_kit, starter_kit},
+        starter,
+        suggestion::mention_node,
+    },
     model::Schema,
     state::{EditorState, EditorStateConfig},
     view::{EditorSession, NodeViews, rich_editor},
@@ -28,11 +33,10 @@ use serde_json::json;
 /// A paragraph with a mention and an inline image, two tasks, a bulleted
 /// item and an open `details` block.
 fn session() -> EditorSession {
-    let mut spec = starter::schema_spec();
+    let kit = starter_kit().configure(json!({ "image": { "inline": true } }));
+    let manager = ExtensionManager::with_core(vec![kit, details_kit()]).expect("the kits resolve");
+    let mut spec = ExtensionManager::schema_spec(manager.extensions());
     spec.nodes.push(mention_node("mention", "@"));
-    let details = ExtensionManager::resolve(vec![details_kit()]).expect("details resolve");
-    spec.nodes
-        .extend(ExtensionManager::schema_spec(&details).nodes);
     let schema = Schema::new(spec).unwrap();
     let paragraph =
         |text: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": text}]});

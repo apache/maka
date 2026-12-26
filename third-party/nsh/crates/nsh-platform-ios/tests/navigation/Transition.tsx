@@ -36,6 +36,12 @@ function App() {
   // When the last `onTransitionStart` came, and how long after it the
   // `onTransitionEnd` that followed came.
   let started = 0;
+  const endedAfter = signal(-1);
+  const clear = () => {
+    detail.set([]);
+    root.set([]);
+    endedAfter.set(-1);
+  };
   const hear = (log: typeof detail, event: string, closing: boolean) =>
     log.update((l) => [...l, `${event}:${closing}`]);
   return (
@@ -56,16 +62,29 @@ function App() {
                 <Each of={animations}>
                   {(animation) => (
                     <View role="button" style={{ height: 56, flexDirection: "row", alignItems: "center" }}
-                      onPress={() => open(animation())}>
+                      onPress={() => {
+                        clear();
+                        nav.push(animation());
+                      }}>
                       <View sharedElement={`photo-${animation()}`} sharedTransition={hero}
                         style={{ width: 48, height: 48, backgroundColor: "#4f7cff" }} />
                       <Text>{`Open ${animation()}`}</Text>
                     </View>
                   )}
                 </Each>
-                <View role="button" style={{ height: 56 }} onPress={() => open("fade", true)}>
-                  <Text>Interrupt fade</Text>
-                </View>
+                <Each of={["default", "fade"] as Animation[]}>
+                  {(animation) => (
+                    <View role="button" style={{ height: 56 }}
+                      onPress={() => {
+                        clear();
+                        nav.push(animation());
+                        // A test's own press may come after the motion.
+                        setTimeout(() => nav.pop(), 100);
+                      }}>
+                      <Text>{`Glance ${animation()}`}</Text>
+                    </View>
+                  )}
+                </Each>
               </View>
             </NavPage>
           ) : (
@@ -91,8 +110,18 @@ function App() {
                 <View sharedElement={`photo-${route}`} sharedTransition={hero}
                   style={{ width: "100%", height: 320, backgroundColor: "#4f7cff" }} />
                 <View role="button" style={{ height: 56 }}
-                  onPress={() => nav.pop()}>
+                  onPress={() => {
+                    clear();
+                    nav.pop();
+                  }}>
                   <Text>Pop</Text>
+                </View>
+                <View role="button" style={{ height: 56 }}
+                  onPress={() => {
+                    clear();
+                    nav.replace(route === "fade" ? "default" : "fade");
+                  }}>
+                  <Text>Replace</Text>
                 </View>
               </View>
               <View testID="edge" style={{ position: "absolute", left: 0, top: 360, width: 4, height: 100 }} />

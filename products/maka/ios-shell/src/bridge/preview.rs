@@ -17,15 +17,16 @@
  * under the License.
  */
 
-use super::{
-    Bridge, HostBridge, RemoteCallHandle, RemoteSubscription, RootId,
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, MainThreadBound};
+use maka_mobile_core::bridge::{
+    Bridge, HostBridge,
     preview_stream::{
         Target,
         frames::{Result, Update, refresh},
     },
 };
-use block2::RcBlock;
-use dispatch2::{DispatchQueue, MainThreadBound};
+use maka_remote_client::{RemoteCallHandle, RemoteSubscription, RootId};
 use nsh_core::image::Natural;
 use nsh_platform_ios::{ComponentContext, Components, NativeComponent};
 use objc2::{
@@ -57,7 +58,7 @@ use tokio_util::sync::CancellationToken;
 static HOST: OnceLock<Weak<Bridge>> = OnceLock::new();
 
 pub(crate) fn install(host: &HostBridge) {
-    HOST.set(Arc::downgrade(&host.bridge))
+    HOST.set(Arc::downgrade(host.bridge()))
         .expect("single iOS app");
 }
 
@@ -265,7 +266,7 @@ impl NativeComponent for Viewer {
         }
         let stop = self.stop.clone();
         let cx = self.context.clone();
-        host.runtime.clone().spawn(async move {
+        host.runtime().clone().spawn(async move {
             let watch = source.watch(&host, &view, &cx, &stop);
             if let Some(Err(_)) = stop.run_until_cancelled(watch).await {
                 // Transport diagnostics can contain Host content. Send only the terminal state.
@@ -287,14 +288,6 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 type ImageView = Arc<MainThreadBound<Rc<FrameViews>>>;
 
-impl Target {
-    fn owns(&self, value: &Value) -> bool {
-        value["sessionId"] == self.session_id
-            && value["bindingId"] == self.binding_id
-            && value["targetId"] == self.target_id
-    }
-}
-
 impl Source {
     async fn watch(
         &self,
@@ -303,19 +296,9 @@ impl Source {
         cx: &ComponentContext,
         stop: &CancellationToken,
     ) -> Result<()> {
-        let (calls, grant) = {
-            let state = host.state.lock().await;
-            let active = state
-                .current(self.root_id.as_str(), self.generation)
-                .ok_or("Host retired")?;
-            let grant = active
-                .subscriptions
-                .get(&self.stage_id)
-                .and_then(|sub| sub.stage.as_ref())
-                .and_then(|stage| stage.lock().unwrap().grant(&self.target))
-                .ok_or("Preview target retired")?;
-            (host.fleet.remote_calls(&self.root_id)?, grant)
-        };
+        let (calls, grant) = host
+            .open_preview_target(&self.root_id, self.generation, &self.stage_id, &self.target)
+            .await?;
         let stream = async {
             let input = json!({
                 "sessionId": self.target.session_id, "bindingId": self.target.binding_id,

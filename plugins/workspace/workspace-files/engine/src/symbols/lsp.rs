@@ -1230,10 +1230,8 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = &uri[scheme_end + 3..];
     // Split authority and path before percent-decoding so `%2F` in path segments
     // cannot shift the authority boundary.
-    let (authority, raw_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => return None,
-    };
+    let idx = rest.find('/')?;
+    let (authority, raw_path) = (&rest[..idx], &rest[idx..]);
     let decoded_path = String::from_utf8(percent_decode(raw_path)).ok()?;
     #[cfg(windows)]
     {

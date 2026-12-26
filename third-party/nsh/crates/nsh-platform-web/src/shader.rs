@@ -5,22 +5,31 @@
 //! [`MountItem::Shader`]: nsh_core::MountItem::Shader
 //! [`Shader::glsl_es`]: nsh_core::shader::Shader::glsl_es
 
-use nsh_core::shader::{ShaderLayer, ShaderRole, SlotKind};
+use nsh_core::shader::ShaderLayer;
+#[cfg(feature = "shader")]
+use nsh_core::shader::{ShaderRole, SlotKind};
+#[cfg(feature = "shader")]
 use serde_json::{Value, json};
 
 /// What encodes a shader view's layer ([`encode`]).
+#[cfg(feature = "shader")]
 type Encode = fn(Option<&ShaderLayer>) -> String;
 
+#[cfg(feature = "shader")]
 thread_local! {
     /// [`encode`], once the page asked for shaders (`nsh_feature_shader`):
     /// the GLSL ES translation is naga's, which a runtime linked for an app
     /// without shaders leaves out.
     static ENCODE: std::cell::Cell<Option<Encode>> = const { std::cell::Cell::new(None) };
+    /// Whether [`encode_layer`] warned of a layer without [`ENCODE`].
+    #[cfg(not(feature = "rust-parts"))]
+    static WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Links shaders: the core's compiler of their sources and their
 /// translation to GLSL ES. The page calls it, as every gate the module
 /// exports.
+#[cfg(feature = "shader")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_feature_shader() {
     // `black_box`: each slot only ever holds these functions, so without it
@@ -31,6 +40,7 @@ pub(crate) extern "C" fn nsh_feature_shader() {
 }
 
 /// Reports a fill's WebGL program refusal for the source that was mounted.
+#[cfg(feature = "shader")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_shader_pipeline_refused(id: u32, source_revision: u64) -> f64 {
     super::send(|app| app.control.shader_pipeline_refused(id, source_revision))
@@ -38,6 +48,7 @@ pub(crate) extern "C" fn nsh_shader_pipeline_refused(id: u32, source_revision: u
 
 /// Reports a fill's or an effect's first frame drawn for the source that
 /// was mounted (`onReady`).
+#[cfg(feature = "shader")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_shader_first_frame(id: u32, source_revision: u64) -> f64 {
     super::send(|app| app.control.shader_first_frame(id, source_revision))
@@ -45,19 +56,52 @@ pub(crate) extern "C" fn nsh_shader_first_frame(id: u32, source_revision: u64) -
 
 /// Whether a shader layer can be sent to the page yet.
 pub(crate) fn available() -> bool {
-    ENCODE.with(|e| e.get().is_some())
-}
-
-/// [`encode`] when the runtime has shaders; `null` (no layer) otherwise,
-/// which is all a runtime without a compiler can have.
-pub(crate) fn encode_layer(layer: Option<&ShaderLayer>) -> String {
-    match ENCODE.with(|e| e.get()) {
-        Some(encode) => encode(layer),
-        None => "null".into(),
+    #[cfg(feature = "shader")]
+    {
+        ENCODE.with(|e| e.get().is_some())
+    }
+    #[cfg(not(feature = "shader"))]
+    {
+        false
     }
 }
 
-#[cfg(feature = "rust-parts")]
+/// [`encode`] when the runtime has shaders; `null` (no layer) otherwise,
+/// with a warning, once, for a layer the page then does not draw.
+pub(crate) fn encode_layer(layer: Option<&ShaderLayer>) -> String {
+    #[cfg(feature = "shader")]
+    {
+        match ENCODE.with(|e| e.get()) {
+            Some(encode) => encode(layer),
+            None => {
+                // A Rust app's page loads the gate once it has a layer
+                // ([`note`]); any other has it before the code that needs it.
+                #[cfg(not(feature = "rust-parts"))]
+                if layer.is_some() && !WARNED.with(|w| w.replace(true)) {
+                    log::warn!(
+                        "shaders draw nothing: this web runtime was linked without them, or its \
+                         page did not load them (`nsh_feature_shader`)"
+                    );
+                }
+                "null".into()
+            }
+        }
+    }
+    #[cfg(not(feature = "shader"))]
+    {
+        if layer.is_some() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!(
+                    "shaders draw nothing: nsh-platform-web was built without the feature `shader`"
+                );
+            });
+        }
+        "null".into()
+    }
+}
+
+#[cfg(all(feature = "rust-parts", feature = "shader"))]
 thread_local! {
     /// A Rust app's shader layers that came before the page loaded the
     /// shader gate, by view: the latest item of each, encoded again once
@@ -75,7 +119,7 @@ thread_local! {
 /// (`nsh_feature_shader`), which the page loads the first time the app
 /// shows a shader. The item shows nothing until then ([`gate_ran`]
 /// encodes it again); an item without a layer drops what waited.
-#[cfg(feature = "rust-parts")]
+#[cfg(all(feature = "rust-parts", feature = "shader"))]
 pub(crate) fn note(item: &nsh_core::MountItem) {
     use nsh_core::MountItem;
     if available() {
@@ -99,10 +143,13 @@ pub(crate) fn note(item: &nsh_core::MountItem) {
     }
 }
 
+#[cfg(all(feature = "rust-parts", not(feature = "shader")))]
+pub(crate) fn note(_item: &nsh_core::MountItem) {}
+
 /// The page answered the request for the shader gate ([`note`]): the
 /// items that waited for it, if it ran (none if it did not load, and the
 /// next shader asks again).
-#[cfg(feature = "rust-parts")]
+#[cfg(all(feature = "rust-parts", feature = "shader"))]
 pub(crate) fn gate_ran() -> Vec<nsh_core::MountItem> {
     REQUESTED.with(|r| r.set(false));
     if !available() {
@@ -120,6 +167,7 @@ pub(crate) fn gate_ran() -> Vec<nsh_core::MountItem> {
 /// and whether it is paused, its role (0 a fill, 1 an effect, 2 a
 /// transition, 3 a screen effect, 4 a screen transition), its overflow in
 /// points and its progress.
+#[cfg(feature = "shader")]
 fn encode(layer: Option<&ShaderLayer>) -> String {
     let Some(layer) = layer else {
         return "null".into();
@@ -183,4 +231,95 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
         encoded["frameRate"] = hz.into();
     }
     encoded.to_string()
+}
+
+#[cfg(all(test, feature = "shader"))]
+mod tests {
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, Op, Prop, ROOT_ID, Size, Tag,
+        shader::{Shader, ShaderError, TransitionShader},
+    };
+
+    /// This thread as before the shader gate ran: no compiler, however many
+    /// tests ran it before.
+    fn without_the_gate() {
+        nsh_core::shader::set_compile(|_| Err(ShaderError::default()));
+    }
+
+    /// A Rust app's page asks for the shader gate only once it has a layer
+    /// ([`super::note`]), so its layers cannot wait for the gate's compiler.
+    #[test]
+    fn a_dialog_s_transition_shader_has_a_layer_before_the_gate_ran() {
+        without_the_gate();
+        let source = "fn shade(uv: vec2f) -> vec4f { return sample_from(uv); }";
+        let wipe = TransitionShader::new(Shader::compile(source).unwrap());
+        let mut core = Core::new(ApproxTextEngine, Size::default());
+        for op in [
+            Op::Create {
+                id: 2,
+                tag: Tag::Modal,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::TransitionShader(Some(wipe.into())),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ] {
+            core.apply(op).unwrap();
+        }
+        let batch = core.commit().expect("a batch");
+        assert!(
+            batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::NavShader {
+                    id: 2,
+                    shader: Some(_)
+                }
+            )),
+            "{:?}",
+            batch.items
+        );
+    }
+
+    #[test]
+    fn the_default_cross_fade_compiles_before_the_gate_ran() {
+        without_the_gate();
+        let _ = nsh_core::element::shader_transition();
+        assert!(nsh_core::shader::crossfade().is_some());
+    }
+
+    #[cfg(not(feature = "rust-parts"))]
+    #[test]
+    fn a_layer_without_the_shader_gate_warns_once() {
+        use super::{ENCODE, WARNED, encode_layer};
+        use crate::test_log::warnings_of;
+
+        let shader =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").unwrap();
+        let layer = nsh_core::shader::ShaderLayer::new(shader, &[], &mut Vec::new());
+        // Another test may have run the gate on this thread.
+        let gate = ENCODE.with(|e| e.replace(None));
+        WARNED.with(|w| w.set(false));
+
+        assert_eq!(
+            warnings_of(|| assert_eq!(encode_layer(None), "null")),
+            [""; 0]
+        );
+        let warnings = warnings_of(|| {
+            assert_eq!(encode_layer(Some(&layer)), "null");
+            assert_eq!(encode_layer(Some(&layer)), "null");
+        });
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("nsh_feature_shader"), "{warnings:?}");
+
+        WARNED.with(|w| w.set(false));
+        super::nsh_feature_shader();
+        let warnings = warnings_of(|| assert_ne!(encode_layer(Some(&layer)), "null"));
+        assert_eq!(warnings, [""; 0]);
+        ENCODE.with(|e| e.set(gate));
+    }
 }

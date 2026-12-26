@@ -457,6 +457,9 @@ pub(crate) struct Diagnostic {
     /// The file, relative to the app's directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) file: Option<String>,
+    /// The field the `nsh.json` parser ignored, such as `web.connect[1]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     /// 1-based line and column in [`Self::file`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) line: Option<usize>,
@@ -472,6 +475,7 @@ impl Diagnostic {
             severity,
             source,
             file: None,
+            path: None,
             line: None,
             column: None,
             message: String::new(),
@@ -511,8 +515,7 @@ struct Report {
 static REPORT: Mutex<Option<Report>> = Mutex::new(None);
 
 /// Collects the check's findings from now on instead of printing them,
-/// the warnings any step gives through `ui::warn` too (the manifest's),
-/// for [`finish`].
+/// including warnings any step gives through `ui::warn`, for [`finish`].
 pub(crate) fn collect() {
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report {
         root: None,
@@ -538,6 +541,18 @@ fn set_root(dir: &Path) {
             .root
             .get_or_insert_with(|| dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()));
     }
+}
+
+/// What `nsh.json` left out, with the field when the parser supplied it.
+pub(crate) fn warn_manifest(text: String, field: Option<(String, &'static str)>) {
+    let diagnostic = match field {
+        Some((path, code)) => Diagnostic {
+            path: Some(path),
+            ..Diagnostic::warning(code, "nsh").at("nsh.json", None)
+        },
+        None => Diagnostic::warning("nsh-warning", "nsh"),
+    };
+    warning(diagnostic, text);
 }
 
 /// A warning: `diagnostic` (saying `text` unless it has a message of its

@@ -10,7 +10,12 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{TableRole, map::TableProblem, table_node_types, table_role, util::remove_col_span};
+use super::{
+    TableRole,
+    map::{TableMap, TableProblem},
+    table_node_types, table_role,
+    util::remove_col_span,
+};
 use crate::rich_editor::{
     model::{Fragment, Node},
     state::{EditorState, Plugin, PluginKey, PluginSpec, Transaction},
@@ -74,6 +79,32 @@ pub fn fix_tables(state: &EditorState, old: Option<&EditorState>) -> Option<Tran
     tr
 }
 
+// The cells to add to each row: the slots it misses, and those the cells
+// overlapping others give up. None when they are more than a map holds: a
+// few large spans on top of each other ask for billions.
+fn cells_to_add(map: &TableMap, table: &Node) -> Option<Vec<usize>> {
+    let mut must_add = vec![0usize; map.height];
+    let mut total = 0;
+    let mut add = |row: usize, n: usize| {
+        must_add[row] += n;
+        total += n;
+        (total <= TableMap::MAX_SLOTS).then_some(())
+    };
+    for problem in &map.problems {
+        match problem {
+            TableProblem::Collision { row, pos, n } => {
+                let rowspan = table.node_at(*pos).map_or(0, |cell| super::rowspan(&cell));
+                for row in *row..(row + rowspan).min(map.height) {
+                    add(row, *n)?;
+                }
+            }
+            TableProblem::Missing { row, n } => add(*row, *n)?,
+            _ => {}
+        }
+    }
+    Some(must_add)
+}
+
 /// Repairs `table` (at `table_pos` in `state`'s document) in `tr` (a new
 /// transaction when none), as prosemirror-tables' `fixTable`; `tr`
 /// unchanged when the table is sound.
@@ -87,20 +118,17 @@ pub fn fix_table(
     if map.problems.is_empty() || map.problems == [TableProblem::TooLarge] {
         return tr;
     }
+    let Some(must_add) = cells_to_add(&map, table) else {
+        return tr;
+    };
     let mut tr = tr.unwrap_or_else(|| state.tr());
-    let mut must_add = vec![0usize; map.height];
     for problem in &map.problems {
         match problem {
-            TableProblem::Collision { row, pos, n } => {
+            TableProblem::Collision { pos, n, .. } => {
                 let Some(cell) = table.node_at(*pos) else {
                     continue;
                 };
                 let attrs = cell.attrs();
-                for j in 0..super::rowspan(&cell) {
-                    if let Some(add) = must_add.get_mut(row + j) {
-                        *add += n;
-                    }
-                }
                 let span = super::colspan(&cell);
                 let at = tr.mapping.map(table_pos + 1 + pos, 1);
                 let _ = tr.set_node_markup(
@@ -110,7 +138,8 @@ pub fn fix_table(
                     None,
                 );
             }
-            TableProblem::Missing { row, n } => must_add[*row] += n,
+            // Added below, with the cells the collisions leave out.
+            TableProblem::Missing { .. } => {}
             TableProblem::OverlongRowspan { pos, n } => {
                 let Some(cell) = table.node_at(*pos) else {
                     continue;
@@ -160,9 +189,9 @@ pub fn fix_table(
                 .and_then(|cell| table_role(cell.ty()))
                 .unwrap_or(TableRole::Cell);
             let ty = types.of(role);
-            let nodes: Vec<Node> = (0..add)
-                .filter_map(|_| ty.create_and_fill(None, Fragment::empty(), vec![]))
-                .collect();
+            let nodes = ty
+                .create_and_fill(None, Fragment::empty(), vec![])
+                .map_or_else(Vec::new, |cell| vec![cell; add]);
             let bite = (i == 0 || first == Some(i - 1)) && last == Some(i);
             let side = if bite { pos + 1 } else { end - 1 };
             let at = tr.mapping.map(side, 1);
@@ -269,6 +298,26 @@ mod tests {
         // start in a second pass.
         assert_eq!(shape(&table), "|a|b(1,2)|/||c");
         assert!(TableMap::get(&table).problems.is_empty());
+    }
+
+    #[test]
+    fn huge_overlapping_spans_are_left_as_they_are() {
+        // Each of the second cell's 99 rows overlaps the first in 999
+        // columns: 4.9 billion cells to add.
+        let mut rows = vec![
+            tr(vec![td("a"), tds("b", 1000, 100)]),
+            tr(vec![tds("c", 1000, 99)]),
+        ];
+        rows.extend((2..100).map(|_| tr(vec![])));
+        let table = table(rows);
+        assert!(
+            TableMap::compute(&table)
+                .problems
+                .iter()
+                .any(|p| matches!(p, TableProblem::Collision { .. }))
+        );
+        let state = at(doc(vec![table]), 4);
+        assert!(fix_tables(&state, None).is_none());
     }
 
     #[test]

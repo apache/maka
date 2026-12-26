@@ -202,7 +202,9 @@ fn save(saving: Signal<bool>) -> impl IntoElement {
 
 `selected` shows a button as the current one of its kind or as the trigger of what is open: the folder a sidebar
 shows, the active filter, a menu button while its menu is open (Design Guides, "Interaction states"). The app holds
-the value and styles the selected state; screen readers announce the button as selected.
+the value and styles the selected state; screen readers announce the button as selected. On the web they announce it as
+pressed, and a button that opens something (`hasPopup`, `expanded`) by its `expanded` state (see
+[Accessibility](../docs/accessibility.md)).
 
 ```tsx tabs
 <Button
@@ -284,9 +286,9 @@ element with its text as the label, and on the web the role makes its children p
 is not reached on its own. Prefer one of these:
 
 - A link in a paragraph beside the button, not inside it: a `<Text onPress role="link">` span in a `Text` is a link
-  inside its paragraph. VoiceOver lists it with the Links rotor, and in a terminal and in a browser it is a stop of
-  the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the disclosure) and leave
-  the title text outside it.
+  inside its paragraph. VoiceOver lists it with the Links rotor, and on Android, in a terminal and in a browser it is
+  a stop of the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the disclosure) and
+  leave the title text outside it.
 - Siblings: put the link and the button side by side in a `View`, so each is its own element and its own Tab stop.
 
 ```tsx tabs

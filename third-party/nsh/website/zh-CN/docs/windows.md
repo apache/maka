@@ -31,7 +31,7 @@ nsh run                        # 在 Windows 上默认就是 --target windows
 
 `nsh` 用你的 crate 构建一个 debug runner 并打开应用，在终端显示它的日志（`log::info!` 等）；修改 crate 的 Rust 代码会重新构建
 runner 并重启应用。`cargo run` 从 crate 的 `src/main.rs`（由 `nsh init --template rust` 生成）启动同一个根组件：用
-`AppSource::Rust` 调用 [`run_app`](#嵌入-win32-应用)。
+`AppSource::Rust` 调用 [`run_app`](#嵌入-win32-应用)。如果不通过 `nsh package`，而是自行构建并分发该可执行文件，见[使用自己的 Rust 可执行文件](#使用自己的-rust-可执行文件)。
 
 TSX 应用需写明入口，默认在 1200×800 的窗口中打开，和其他目标一样支持热重载、在终端显示日志并提供错误浮层：
 
@@ -94,6 +94,51 @@ JRSoftware.InnoSetup`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装�
 TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 x86_64 上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
 （`runtime\windows\nsh-windows-app.link\`）重新链接，去掉其余部件。这一步不需要 Rust，也不需要 Visual Studio：链接器是
 `windows-linker` [组件](./installation.md#组件)，第一次打包时下载。链接失败时，应用使用预编译的运行器，包含所有部件。
+
+## 使用自己的 Rust 可执行文件
+
+需要自定义命令行参数、窗口打开前的初始化，或使用自己的安装器时，Rust 应用可以直接构建并分发自己的 Windows 可执行文件。程序从
+`src/main.rs` 启动并调用 `nsh_platform_windows::run_app`，而不走 `nsh package`。`nsh init --template rust`
+生成的模板已包含 `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]`，运行时不会弹出控制台窗口。
+
+`nsh-platform-windows` 本身是库 crate，不会往你的可执行文件里写入 Windows 资源。自行分发可执行文件时，需要留意三件事：
+
+- **应用清单与资源。** 在 Windows 上打包时，`nsh package` 会往可执行文件中嵌入版本信息（`RT_VERSION`，id `1`）、
+  图标组（`RT_GROUP_ICON`，id `1`）和应用清单（`RT_MANIFEST`，id `1`）。`nsh-platform-windows` 的窗口类会加载 id `1`
+  作为窗口图标。未嵌入图标资源时，可在 `AppOptions::icon` 中传入 `.ico` 文件路径用于窗口和通知图标，但文件资源管理器仍会显示默认可执行文件图标。
+  应用清单用于启用 Common Controls 6.0（让系统对话框使用视觉样式）并声明 `PerMonitorV2` DPI 感知。即使没有清单，`run_app`
+  在创建窗口前仍会调用 `SetProcessDpiAwarenessContext` 并传入 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 兜底，
+  但系统对话框会回退到旧样式，且 `run_app` 之前的代码不具备每显示器 DPI 感知。在 `build.rs` 中将编译好的 `.res` 文件通过
+  `cargo:rustc-link-arg-bins` 链接进可执行文件，即可嵌入清单、图标和版本信息。`link.exe` 和 `lld-link` 都直接支持 `.res`
+  文件，无需 `mt.exe`。`nsh package` 嵌入的清单内容如下：
+
+  ```xml
+  <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+  <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+    <dependency>
+      <dependentAssembly>
+        <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+      </dependentAssembly>
+    </dependency>
+    <application xmlns="urn:schemas-microsoft-com:asm.v3">
+      <windowsSettings>
+        <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      </windowsSettings>
+    </application>
+  </assembly>
+  ```
+
+- **进程退出与清理。** UI 线程启动后，`nsh_platform_windows::run_app` 会在保持该线程驻留的同时直接调用
+  `std::process::exit` 结束进程。这样做是为了避免显卡驱动在线程退出时于 Windows loader lock 下释放线程局部图形资源而死锁。
+  因此，程序运行起来后，`run_app` 在 Windows 上不会返回，`main` 中位于其后的代码和栈上的 `Drop` 守卫都不会执行。在 macOS
+  和 Linux 上，`run_app` 通常会返回，方便 `main` 完成收尾。请把退出时的清理逻辑放进
+  `nsh_core::element::desktop::on_app_quit`，引擎在停止前会统一等待所有 `on_app_quit` future，最多等待
+  `QUIT_TIMEOUT`（200 毫秒）。如果退出前需要弹窗确认或执行耗时更长的工作，请监听 `on_quit_request`，完成后再调用 `quit()`
+  （见[退出](../modules/nsh-desktop.md#退出)）。
+- **通知与 `--nsh-unregister`。** `run_app` 总会把 `AppOptions::notifications` 设为 `true`。请把
+  `AppOptions::app_id` 设为自己的应用 id，不要沿用默认的 `"com.longbridge.nsh.host"`。应用使用通知时，Windows 会在
+  `HKEY_CURRENT_USER` 下注册该 id。如果 `main` 自己解析命令行参数，请让 `--nsh-unregister` 带着相同的 `app_id` 传入
+  `run_app`。使用自定义安装器时，在卸载步骤里带 `--nsh-unregister` 调用可执行文件，即可在不打开窗口的情况下清理上述注册，详情见[打包](#打包)。
 
 ## 嵌入 Win32 应用
 
@@ -163,6 +208,9 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 `AppView::set_theme_overrides(Some(json))` 把你的应用的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件，其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变；`bg-primary` 等类名立即更新样式，之后加载的应用一开始就使用它（`None` 恢复应用自己的主题；无法解析的文件返回错误，不做任何改动）。
 
 原生组件通过 `AppView::register_component` 注册，见[原生组件](./native-components.md#在-windows-上注册rust)。
+
+在 `NativeComponent::window` 中返回嵌入 `AppView` 的 `hwnd()` 的组件，会按视图顺序叠放在你的窗口合成树中：之后绘制的内容（对话框、菜单、后面的兄弟节点）覆盖它，位于圆角裁剪父节点中的组件也会被裁成相同的圆角。嵌入视图内部的 web view 和组合组件同样叠放在它里面。它的窗口保留焦点、IME、UI Automation 和输入处理，并在你的内容盖住组件时将指针交还给你的窗口。用 `MoveWindow` 放置 `AppView::new(Some(parent), ..)` 的纯 Win32 宿主保持原有的 HWND swap chain 与不透明背景不变。
+
 `set_ui_sets(sets)` 设置每个引擎提供的 UI 集合：NSH 的（`nsh_base::registry()`）和你的 crate 的（`my_app::registry()`，
 由 `#[native_module]` 生成），这样视图加载的 TSX 也能导入你的 Rust 组件和模块。
 
@@ -213,14 +261,14 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 不同之处或不支持的功能：
 
 - **`WebView`**：位于 3D 变换（透视）视图内的网页不显示；网页上方的 `backdropFilter` 不会模糊网页。`baseUrl`
-  只接受 `http(s)` 地址。自带窗口的原生组件始终位于 NSH 绘制的所有内容之上。
+  只接受 `http(s)` 地址和网页视图所提供 scheme 的地址。自带窗口的原生组件始终位于 NSH 绘制的所有内容之上。
 - **视频**：只能播放已安装解码器支持的格式；开启 `controls` 时控制栏始终显示。
 - **`mixBlendMode` 和 `backdropFilter`** 会绘制，但在带 `filter` 或 3D 变换的视图内部不生效。
 - **`borderCurve: "continuous"`** 让视图的背景、边框、阴影和裁剪都使用平滑圆角。WebView2 等独立原生表面仍使用圆弧。
-- **文本**：头部和中间省略号只用于单行（多行时改为尾部省略号）；彩色 emoji 只支持 COLR 字体；小型大写字母只在字体提供时可用。
-- **文本输入**：键盘类型和自动填充不适用（没有软键盘）；Tab 在文本框之间切换。右键打开编辑菜单（撤销、剪切、复制、粘贴、删除、
-  全选），可选中的文本右键也有菜单（复制、全选）。
-- **无障碍**（UI Automation）：提示对话框和 toast 不会暴露出来。
+- **文本**：彩色 emoji 只支持 COLR 字体；小型大写字母只在字体提供时可用。
+- **文本输入**：手指点按 `Input` 或 `Editor` 会打开 Windows 的触摸键盘，是否打开由“设置 > 时间和语言 > 输入 > 触摸键盘”
+  决定（默认是没有连接键盘时）；`focus()` 不会打开它。键盘类型和自动填充不适用；Tab 在文本框之间切换。右键打开编辑菜单
+  （撤销、剪切、复制、粘贴、删除、全选），可选中的文本右键也有菜单（复制、全选）。
 - **输入辅助视图**和**状态栏**（桌面上没有对应物）。
 
 ## 另见

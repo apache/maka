@@ -1,7 +1,8 @@
 //! Regression check for scroll views holding inputs (T-H0198): at rest the
 //! inputs ride the container layer's transform while the offset moves, as
 //! any other view does, and one scrolled into view mid-gesture is drawn;
-//! once an input is being edited the offset moves the bounds on every step
+//! on release the bounds catch up even while an unrelated animation runs.
+//! Once an input is being edited the offset moves the bounds on every step
 //! instead, so typing and an input method's composition during a scroll
 //! keep the text, the caret and the candidate window where the field shows.
 //! A keyboard sink (a caretless multiline input, as RichEditor and Editor
@@ -34,11 +35,17 @@ const SIZE: (f64, f64) = (400.0, 300.0);
 
 #[component]
 fn Page() -> impl IntoElement {
-    scroll()
+    let x = animated_value(0.0);
+    x.keyframes(
+        [Keyframe::new(0.0), Keyframe::new(40.0)],
+        KeyframeTiming::new(800.0).infinite(),
+    );
+    let fields = scroll()
         .flex_1()
         .child(
             input()
                 .test_id("top")
+                .placeholder("Top field")
                 .text_size(px(28.0))
                 .h(px(60.0))
                 .mx(px(20.0)),
@@ -74,7 +81,18 @@ fn Page() -> impl IntoElement {
                 .h(px(60.0))
                 .mx(px(20.0)),
         )
-        .child(view().h(px(2000.0)))
+        .child(view().h(px(2000.0)));
+    view().flex_1().child(fields).child(
+        view()
+            .test_id("motion")
+            .absolute()
+            .left(px(4.0))
+            .top(px(110.0))
+            .w(px(16.0))
+            .h(px(16.0))
+            .bind_translate_x(&x)
+            .child(text("●")),
+    )
 }
 
 /// Runs the app's events for `ms`.
@@ -354,13 +372,27 @@ pub(super) fn run() {
         ));
     }
 
-    // Back to the top, committed.
+    // Reverse exactly the four steps above, without bouncing past the top.
+    // Observe only the layers: asking the test agent for the field's bounds
+    // would itself commit the offset.
+    let motion = view_with_id(&root, "motion").unwrap().layer().unwrap();
     send(0, 1);
-    for _ in 0..12 {
+    for _ in 0..4 {
         send(-40, 2);
     }
+    pump(60);
+    let shift = layer_shift(&root);
+    assert!(shift > 100.0, "no pending scroll back to the top: {shift}");
+    let x = motion.transform().m41;
+    let released = Instant::now();
     send(0, 4);
     until("the commit at the top", || layer_shift(&root) < 0.5);
+    let elapsed = released.elapsed();
+    assert_ne!(motion.transform().m41, x, "the animation did not advance");
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "the field's bounds waited {elapsed:?} for an unrelated animation"
+    );
     pump(200);
 
     // 2. Focus the top input and scroll while typing and composing: the

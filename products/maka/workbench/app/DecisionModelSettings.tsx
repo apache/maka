@@ -43,7 +43,9 @@ export function DecisionModelSection({ owner }: { owner: DecisionModelSettingsOw
   const saved = () => owner.snapshot();
   const description = () => {
     const snap = saved();
-    if (!snap || !snap.settings.enabled) return undefined;
+    if (!snap || !snap.settings.enabled) {
+      return tr('Used for permission checks and quick automatic decisions.');
+    }
     const preset = decisionProtocolPreset(snap.settings.protocol);
     return snap.settings.model ? `${preset.label} · ${snap.settings.model}` : preset.label;
   };
@@ -177,7 +179,7 @@ function DecisionModelForm({ owner }: { owner: DecisionModelSettingsOwner }) {
         />
       }
     >
-      <SettingsSection>
+      <SettingsSection note={tr('Used for permission checks and quick automatic decisions.')}>
         <SettingsSwitch
           label={tr('Enable decision model')}
           checked={value().enabled}

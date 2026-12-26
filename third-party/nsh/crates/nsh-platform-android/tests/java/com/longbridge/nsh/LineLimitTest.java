@@ -55,8 +55,8 @@ public final class LineLimitTest extends android.app.Instrumentation {
 
     /** {@link #TEXT} in one 16dp run with a 24dp line height, `maxLines` lines cut by {@code ellipsize}. */
     private static Object prepare(int maxLines, int ellipsize, float[] attachments) {
-        int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
-        float[] floats = {16, 24, 0, 0, 0, 0, 0, 0};
+        int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0, -1};
+        float[] floats = {16, 24, 0, 0, 0, 0, 0, 0, 0};
         return TextLayouts.prepare(TEXT, ints, floats, new String[0], TextLayouts.ALIGN_LEFT, maxLines, ellipsize,
                 DENSITY, 0, 0, 0, 0, 0, attachments, null, 400, false, 16, 24);
     }
@@ -79,9 +79,9 @@ public final class LineLimitTest extends android.app.Instrumentation {
     }
 
     private static String clippedAttachment() {
-        // A 10dp square on "far", on a line the limit hides.
+        // A 10dp square on "far", on a line the limit hides, without a baseline of its own or a baseline shift.
         int at = TEXT.indexOf("far");
-        float[] attachment = {at, 10, 10, 0, -1};
+        float[] attachment = {at, 10, 10, TextLayouts.Attachment.BASELINE, -1, 0};
         float[] points = TextLayouts.attachments(layout(prepare(1, CLIP, attachment)), DENSITY);
         if (points.length != 2) return points.length / 2 + " attachments";
         if (!Float.isNaN(points[0]) || !Float.isNaN(points[1])) {

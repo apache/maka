@@ -745,15 +745,12 @@ async fn state_countdown_eligibility_is_single_source_of_truth() {
         });
         assert!(guard.is_active_countdown_valid(start_wall, start_mono));
 
-        #[cfg(target_os = "macos")]
-        {
-            guard.desktop_restarting = true;
-            assert!(!guard.scheduled_restart_allowed());
-            assert!(!guard.can_run_scheduled_countdown("0.4.0", &window));
-            assert!(!guard.is_active_countdown_valid(start_wall, start_mono));
-            guard.desktop_restarting = false;
-            assert!(guard.is_active_countdown_valid(start_wall, start_mono));
-        }
+        guard.desktop_restarting = true;
+        assert!(!guard.scheduled_restart_allowed());
+        assert!(!guard.can_run_scheduled_countdown("0.4.0", &window));
+        assert!(!guard.is_active_countdown_valid(start_wall, start_mono));
+        guard.desktop_restarting = false;
+        assert!(guard.is_active_countdown_valid(start_wall, start_mono));
 
         // Sleep drift invalidates active countdown through the same single check.
         assert!(!guard.is_active_countdown_valid(

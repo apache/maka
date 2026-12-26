@@ -266,6 +266,7 @@ export function createWechatSettingsStore(
     countdownTimer = setInterval(tick, 1000);
   };
 
+  let loadedOnce = false;
   const load = async (silent = false): Promise<void> => {
     if (disposed) return;
     if (!settings) {
@@ -291,6 +292,7 @@ export function createWechatSettingsStore(
       );
       accounts.set(own);
       installations.set(snapshot.installations ?? []);
+      loadedOnce = true;
       const validIds = new Set(own.map((ch) => ch.id));
       const nextBotIds: Record<string, string> = {};
       for (const [id, botId] of Object.entries(botIds())) {
@@ -310,7 +312,7 @@ export function createWechatSettingsStore(
         }
       }
       botIds.set(nextBotIds);
-      if (!silent) clearError();
+      if (!silent || errorKey() === 'error.loadFailed') clearError();
     } catch {
       if (!disposed && !silent) errorKey.set('error.loadFailed');
     } finally {
@@ -798,7 +800,8 @@ export function createWechatSettingsStore(
       }, REFRESH_INTERVAL_MS);
     }
     void (async () => {
-      await load(false);
+      if (loadedOnce) clearError();
+      await load(loadedOnce);
       if (disposed || !mounted || currentMount !== mountRun) return;
       const cur = qrFlow();
       if (cur.status === 'confirmed') {

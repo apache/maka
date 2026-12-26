@@ -68,8 +68,13 @@ fn caller(context: &Context) -> Result<&Caller, ToolError> {
         .caller()
         .ok_or_else(|| failed("Terminal control requires an authenticated caller"))
 }
+fn same_terminal_target(left: &Target, right: &Target) -> bool {
+    left.session_id == right.session_id && left.reference == right.reference
+}
 fn matches(lease: &Lease, controller: &Controller, caller: &Caller) -> bool {
-    lease.controller == *controller && lease.caller == *caller
+    same_terminal_target(&lease.controller.target, &controller.target)
+        && lease.controller.controller_id == controller.controller_id
+        && lease.caller == *caller
 }
 impl Processes {
     async fn terminal_authorize(
@@ -85,6 +90,13 @@ impl Processes {
             .latest()
             .ok_or_else(|| failed("Terminal is not ready"))?
             .map_err(worker_error)?;
+        let is_agent = context.native_context::<NativeCallContext>().is_some();
+        if is_agent && record.visibility != ShellVisibility::Model {
+            return Err(failed("Active PTY is not available"));
+        }
+        if !matches_human_only(record.visibility, target.human_only) {
+            return Err(failed("Active PTY is not available"));
+        }
         if !record.state.active() || !record.output.is_pty() {
             return Err(failed("Only an active PTY can be controlled"));
         }
@@ -138,7 +150,7 @@ impl Processes {
             state.retain(|lease| !lease.cancellation.is_cancelled());
             if state
                 .iter()
-                .any(|lease| lease.controller.target == controller.target)
+                .any(|lease| same_terminal_target(&lease.controller.target, &controller.target))
             {
                 return Err(failed("Terminal already has a connected controller"));
             }
@@ -344,9 +356,7 @@ impl Processes {
         context: &Context,
     ) -> Result<Released, ToolError> {
         let caller = caller(context)?;
-        self.terminal_session(&controller.target.session_id, false, context)
-            .await?;
-        self.terminal_id(&controller.target)?;
+        self.terminal_record(&controller.target, context).await?;
         if controller.controller_id.is_nil() {
             return Err(failed("Invalid terminal controller"));
         }
@@ -354,7 +364,7 @@ impl Processes {
             let state = self.controllers.lock().unwrap();
             match state
                 .iter()
-                .find(|lease| lease.controller.target == controller.target)
+                .find(|lease| same_terminal_target(&lease.controller.target, &controller.target))
             {
                 Some(lease) if matches(lease, &controller, caller) => {
                     lease.cancellation.cancel();

@@ -311,7 +311,7 @@ into background work if needed.
 | `Vec<u8>` | `Uint8Array`, copied. A `Buffer` is accepted |
 | `SystemTime` | `Date` |
 | `JsonValue` | Any JSON value |
-| `#[derive(JsObject)] struct` | `interface`: fields in camelCase, doc comments kept, an `Option` field optional |
+| `#[derive(JsObject)] struct` / `enum` | `interface` (struct) or discriminated union (`enum` with `#[prop(tag = "…")]`, or `#[prop(tag = "…", content = "…")]` for adjacently tagged unit/newtype/tuple/named variants). Fields are camelCase with doc comments kept; `Option` fields are optional (`#[prop(rename = "…")]` sets the TS type name; `#[prop(ts = "…")]` overrides a field's TS type; `#[prop(nullable)]` on an `Option` field emits `field: T \| null` without `?`) |
 | `#[derive(PropEnum)] enum` of unit variants | String union: `SellShort` is `"sellShort"` |
 | `Callback<f64>` | `(value: number) => void` |
 | `#[args(value, index)] Callback<(f64, u32), bool>` | `(value: number, index: number) => boolean` |

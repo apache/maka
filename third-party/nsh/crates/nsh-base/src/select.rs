@@ -404,6 +404,11 @@ pub struct SelectProps {
     /// `disabled`, and the states the app gives the element itself stay
     /// (`invalid` for a select the app's checks reject, `busy`).
     pub trigger: Prop<Option<Slot>>,
+    /// What the popup (the sheet on touch screens) shows above the search
+    /// field and the rows: a title. It stays in place while the rows scroll,
+    /// and its element is the app's, styled by its own classes. The keyboard
+    /// stays with the list (Tab closes it), so it holds no controls.
+    pub header: Prop<Option<Slot>>,
     /// What the list shows while no item does (a search that matches
     /// nothing, no items).
     pub empty: Prop<Option<Slot>>,
@@ -512,7 +517,8 @@ enum Opening {
 /// Page Up and Down; letters and digits by typeahead), Return, Space or a
 /// press choose, Escape, back and a press outside close it; with
 /// `searchable` a field above the items filters them, with `cleanable` a
-/// button after the trigger clears the value. The value is `value` and
+/// button after the trigger clears the value; `header` shows above the
+/// search field and the items. The value is `value` and
 /// `onChange` (or the select's own, from `defaultValue`), the open state
 /// `open` and `onOpenChange` (or its own), the search's query `query` and
 /// `onQueryChange` (or the field's own, from `defaultQuery`). It looks like
@@ -782,6 +788,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         item_style: props.item_style,
         group_class: props.group_class,
         group_style: props.group_style,
+        header: props.header,
         search: Some(listbox::SearchField {
             class: props.search_class,
             style: props.search_style,

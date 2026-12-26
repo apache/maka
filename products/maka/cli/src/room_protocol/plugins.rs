@@ -198,11 +198,14 @@ async fn serve_hub_space(
                                         &peer,
                                         &open,
                                         &instance,
-                                        session_id,
-                                        action,
-                                        params,
-                                        turn,
-                                    ).await;
+                                        GuestAgentAct {
+                                            session_id,
+                                            action,
+                                            params,
+                                            turn,
+                                        },
+                                    )
+                                    .await;
                                     send.write_frame(&serde_json::to_vec(&resp)?).await?;
                                 }
                                 _ => {
@@ -358,16 +361,26 @@ async fn handle_guest_agent_observe(
     })
 }
 
+struct GuestAgentAct<'a> {
+    session_id: &'a str,
+    action: String,
+    params: Value,
+    turn: Option<String>,
+}
+
 async fn handle_guest_agent_act(
     rooms: &RoomStore,
     peer: &str,
     open: &OpenLane,
     instance: &Arc<maka_agent_native::room_space::SpaceInstance>,
-    session_id: &str,
-    action: String,
-    params: Value,
-    turn: Option<String>,
+    act: GuestAgentAct<'_>,
 ) -> Value {
+    let GuestAgentAct {
+        session_id,
+        action,
+        params,
+        turn,
+    } = act;
     let seat = match join_guest_agent_seat(instance, rooms, peer, open, session_id).await {
         Ok(seat) => seat,
         Err(err) => return json!({ "type": "agent_act_result", "ok": false, "error": err }),

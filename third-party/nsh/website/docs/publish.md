@@ -488,6 +488,7 @@ Once per app:
 | `android.targetSdk` | `targetSdkVersion` | Default 35. Google Play requires a recent level for new apps and updates ([Target API level](./packaging.md#target-api-level)). |
 | `android.minSdk` | `minSdkVersion` | Default 26. Google Play does not offer the app to devices below it ([Minimum API level](./packaging.md#minimum-api-level)). |
 | `android.permissions` | `<uses-permission>` | Declared permissions; Play Console asks for a declaration for some of them ([Permissions](./packaging.md#permissions)). |
+| `android.features` | `<uses-feature>` | Hardware the app uses. Google Play offers the app only to devices with the features it requires ([Hardware features](./packaging.md#hardware-features)). |
 
 ### Build the bundle
 

@@ -273,15 +273,47 @@ pub(crate) fn area_reports(area: &UIView) -> bool {
         .is_some_and(|view| view.keyboard_target().is_some())
 }
 
+/// Hardware key presses arriving on a focused custom view's hidden
+/// [`crate::input::CustomImeField`] while not composing: runs keymap with
+/// `editing = true`, lets typing keys fall through to `UITextField` (so they
+/// arrive as `onTextInput`), and delivers non-typing keys to `owner`.
+pub(crate) fn custom_ime_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    let Some(target) = view.keyboard_target() else {
+        return false;
+    };
+    if crate::keymap::began(&target, presses, true, false) {
+        return true;
+    }
+    let mtm = view.mtm();
+    let typing = presses.iter().any(|press| {
+        press.key(mtm).is_some_and(|key| {
+            let mods = key.modifierFlags();
+            if mods.intersects(UIKeyModifierFlags::Command | UIKeyModifierFlags::Control) {
+                return false;
+            }
+            let chars = key.characters().to_string();
+            !chars.is_empty() && !chars.chars().all(char::is_control)
+        })
+    });
+    if typing {
+        return false;
+    }
+    reported_began_inner(view, presses, true)
+}
+
 /// [`began`] on `view`, which holds the keyboard (as the first responder,
 /// or through its selectable view's responder).
 fn reported_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    reported_began_inner(view, presses, false)
+}
+
+fn reported_began_inner(view: &NshView, presses: &NSSet<UIPress>, editing: bool) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
     // The app's shortcuts keep their precedence: a press they consume is no
     // raw notification, and a pass-through one is reported and goes on.
-    if crate::keymap::began(&target, presses, false, view.takes_presses()) {
+    if !editing && crate::keymap::began(&target, presses, false, view.takes_presses()) {
         return true;
     }
     let mtm = view.mtm();
@@ -347,7 +379,7 @@ pub(crate) fn ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     view.isFirstResponder() && reported_ended(view, presses)
 }
 
-fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+pub(crate) fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
@@ -388,7 +420,7 @@ pub(crate) fn cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     view.isFirstResponder() && reported_cancelled(view, presses)
 }
 
-fn reported_cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+pub(crate) fn reported_cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
@@ -947,6 +979,20 @@ pub(crate) fn root_focus_if_none(root: &UIView, window: &UIWindow) {
 /// responder as no focus.
 pub(crate) fn is_root_focus(responder: &UIView) -> bool {
     responder.tag() == nsh_core::ROOT_ID as isize
+}
+
+/// What a responder that takes hardware keys but edits no text answers
+/// `inputView` with: an empty view, so no software keyboard comes up for
+/// it. Without it one does while a system menu is open on iOS 27: the
+/// menu's selecting by typing takes text for the first responder, and
+/// UIKit then gives that responder the keyboard (#7850).
+///
+/// A responder with no input view of its own answers with the next
+/// responder's, a hosted view that takes text included, so `view` answers only
+/// while it is the first responder itself.
+pub(crate) fn no_software_keyboard(view: &UIView) -> Option<Retained<UIView>> {
+    view.isFirstResponder()
+        .then(|| UIView::new(MainThreadMarker::from(view)))
 }
 
 /// Whether `view` or any view below it is the first responder. A native

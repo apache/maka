@@ -547,13 +547,15 @@ fn review(old: SharedString, new: SharedString) -> impl IntoElement {
 
 代码是可选择的文本：在代码上拖动可以跨行选中，双击选中一个单词，三击选中一行，按住 Shift 扩展选区，用平台的复制操作（Cmd+C 或 Ctrl+C；终端里是 Ctrl+Shift+C）复制。并排视图的两侧各自选择，选区停留在开始的那一侧；统一视图的一列是一段文本。行号、`+` / `−` 标记和竖条、分隔行、文件标题以及应用的控件和批注都不进入选区，复制得到的只有代码。开启 `softWrap` 时，换行的一行复制时完整给出，换行处没有换行符，三击会选中它的所有行。在行号上选中行的方式如下文所述，与选择代码互不影响。
 
+虽然只有视野内的行会挂载，全选仍会选中这一侧（或合并视图）的所有行，滚出视野的行也会留在选区里。折叠在分隔行后面的行和已折叠文件里的行不包含在内。在 Web 上，以及放在应用自己的 `selectable` 视图里的 `DiffView` 中，选区只覆盖已挂载的行。
+
 <a id="review-comments"></a>
 
 ## 评审评论
 
 行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line, number, file }`，补丁中 `file` 是它所在文件在 `files()` 里的序号：回传给 `DiffAnnotation`、`DiffLineRange` 或 `setSelectedLines` 时使用 0 基 `line`；用于展示或对应源文件/补丁行号时使用包含补丁偏移的 1 基 `number`）。开启 `selectLineOnPress` 后，点击代码也会同样选中该行并触发 `onLineNumberPress`，长按仍归文本选择。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
 
-`annotations` 把应用的内容放在行的下方：每个 `{ id, side, line }` 由 `renderAnnotation` 绘制，横跨所在行的一侧（合并显示时横跨整个视图），高度就是它布局后的高度，所在的行显示时它也显示。`renderAddAnnotation` 是应用用来添加批注的控件，显示在指针所在行和最后一个选中行的行号栏右侧；所在行被选中时它拿到选中的各行，否则拿到这一行。
+`annotations` 把应用的内容放在行的下方：每个 `{ id, side, line }` 由 `renderAnnotation` 绘制，横跨所在行的一侧（合并显示时横跨整个视图），高度就是它布局后的高度。它在所在行第一次进入视野或靠近视野时创建，所在行显示期间一直保留，所以其中保存的内容（例如正在写的评论）不会因为视图滚远而丢失；所在行被折叠或被应用移除的批注，会在它的行再次靠近视野时重新创建；`layout` 在分栏和合并之间切换时，每个批注的外层容器与之前一样会重新创建，`renderAnnotation` 返回的内容会在同一个键下重新渲染或移到新的容器，不要依赖批注自身的状态在切换后保留。`renderAddAnnotation` 是应用用来添加批注的控件，显示在指针所在行和最后一个选中行的行号栏右侧；所在行被选中时它拿到选中的各行，否则拿到这一行。
 
 ```tsx
 type Comment = { id: string; side: "old" | "new"; line: number; text: string };

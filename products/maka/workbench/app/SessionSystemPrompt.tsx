@@ -30,18 +30,7 @@ import {
   type SessionActionTarget,
 } from './sessionLifecycle';
 import { createText, errorText } from './text';
-import {
-  Button,
-  C,
-  bodyTextStyle,
-  isTouchIdiom,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlHoverStyle,
-  controlStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-} from './ui';
+import { C, bodyTextStyle, captionTextStyle, isTouchIdiom } from './ui';
 
 type Form = {
   revision: number;
@@ -183,18 +172,13 @@ export function SessionSystemPrompt(props: {
       <DialogFooter>
         <Each of={forms()} key={() => target.id}>
           {(value) => (
-            <Button
+            <SettingsButton
+              label={tr('Clear')}
+              tone="quiet"
               disabled={pending() || value().draft.length === 0}
               accessibilityLabel={tr('Clear session prompt')}
               onPress={inputAction(clear, null)}
-              style={controlStyle()}
-              hoverStyle={controlHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Clear')}</Text>
-            </Button>
+            />
           )}
         </Each>
         <View style={{ flex: 1 }} />

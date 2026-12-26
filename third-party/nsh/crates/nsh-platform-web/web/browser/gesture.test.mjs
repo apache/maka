@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createGestures } from "./gesture.js";
 
 function browserGestures() {
-  let nextId = 1, current, boundary;
+  let nextId = 1, boundary;
   const caught = [];
   const invoke = (op) => {
     if (op === 700) return nextId++;
@@ -15,15 +15,10 @@ function browserGestures() {
   const reactive = {
     batch: fn => fn(),
     untracked: fn => fn(),
-    runWithOwner(owner, fn) {
-      const previous = current;
-      current = owner;
-      try { return fn(); } finally { current = previous; }
-    },
-    protect(fn) {
+    listen(owner, fn) {
       try { return fn(); }
       catch (error) {
-        if (boundary !== undefined && current === boundary) { caught.push(error); return; }
+        if (boundary !== undefined && owner === boundary) { caught.push(error); return; }
         throw error;
       }
     },

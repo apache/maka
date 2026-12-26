@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { parseMarkdownLink } from './markdownLink';
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
 import { parseSafeRemoteImageUrl } from './remoteImageUrl';
@@ -190,7 +191,7 @@ export function createHost(application: UiHost) {
   }
 
   async function markdownSource(sessionId: string, target: string) {
-    const link = nativeHost.markdownLink(target);
+    const link = parseMarkdownLink(target);
     if (link.kind === 'attachment') {
       const read = { sessionId, source: { kind: 'artifact' as const, id: link.id }, offset: 0 };
       return {
@@ -314,7 +315,6 @@ export function createHost(application: UiHost) {
           ).exportMessageImage(mode, suggestedTitle, html)
       : undefined,
     markdownSource,
-    markdownLink: (target: string) => nativeHost.markdownLink(target),
     revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
       nativeHost.revealWorkspaceFile(sessionId, path),
     openWorkspaceFile:
@@ -346,7 +346,7 @@ export function createHost(application: UiHost) {
           ).closeMediaViewer(token)
       : undefined,
     async openLink(target: string, sessionId: string) {
-      const link = nativeHost.markdownLink(target);
+      const link = parseMarkdownLink(target);
       if (link.kind === 'attachment') {
         const descriptor = await query('agent', 'attachmentDescriptor', {
           sessionId,
@@ -447,6 +447,10 @@ export function createHost(application: UiHost) {
     systemPermissionAction: (sessionId: string, requestId: string, action: string) =>
       nativeHost.systemPermissionAction(sessionId, requestId, action),
     stageIntake: (input: ComposerIntake) => nativeHost.stageIntake(input),
+    pickStagedAttachments: () =>
+      typeof nativeHost.pickStagedAttachments === 'function'
+        ? nativeHost.pickStagedAttachments()
+        : Promise.resolve({ kind: 'unsupported' as const }),
     recentWorkspaces: () => nativeHost.recentWorkspaces(),
     setRecentWorkspace: (path: string) => nativeHost.setRecentWorkspace(path),
     recentModel: () => nativeHost.recentModel() as Promise<RecentModel | null>,

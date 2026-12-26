@@ -178,14 +178,23 @@ fn arcs(values: &[f64], start: f32, end: f32) -> Vec<Slice> {
             .enumerate()
             .filter(|(_, v)| **v > 0.0 && v.is_finite())
     };
-    let sum: f64 = kept().map(|(_, v)| v).sum();
+    let mut sum: f64 = kept().map(|(_, v)| v).sum();
+    let mut unit = 1.0;
+    if sum.is_infinite() {
+        unit = kept().map(|(_, &v)| v).fold(0.0, f64::max);
+        sum = kept().map(|(_, v)| v / unit).sum();
+    }
     let mut k = start;
+    let mut cumulative = 0.0;
     kept()
         .map(|(index, &v)| {
             let from = k;
-            k += match sum > 0.0 {
-                true => (v / sum) as f32 * (end - start),
-                false => 0.0,
+            // Rounding each slice to f32 before adding it lets the seam drift.
+            cumulative += v / unit;
+            k = if cumulative == sum {
+                end
+            } else {
+                start + (cumulative / sum) as f32 * (end - start)
             };
             Slice {
                 index: index as u32,
@@ -1796,6 +1805,17 @@ pub(in crate::plot) mod tests {
         assert_eq!((o.outer.radius, o.inner.radius), (8.0, 0.0));
         // Narrower than its pad: nothing.
         assert!(Outline::new(shape(0.0, 100.0, 0.05), pad, 8.0).is_none());
+    }
+
+    #[test]
+    fn many_slices_meet_at_the_seam() {
+        let huge = arcs(&[f64::MAX, f64::MAX], 0.0, TAU);
+        assert_eq!(huge[0].end, PI);
+        for (start, end) in [(0.0, TAU), (2.0, -1.0)] {
+            let slices = arcs(&[1.0; 1000], start, end);
+            assert_eq!(slices.last().unwrap().end, end);
+            assert!(slices.windows(2).all(|pair| pair[0].end == pair[1].start));
+        }
     }
 
     /// `gpui-base`'s `test_pie` and `test_pie_zero_values`

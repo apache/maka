@@ -2,8 +2,9 @@ package com.longbridge.nsh;
 
 /**
  * Coverage for {@link SafeInsets}: display cutout safe insets stay included
- * across SDK levels and when system bars are hidden. Plain JDK, no Android
- * runtime classes loaded:
+ * across SDK levels and when system bars are hidden, and the keyboard is told
+ * from the navigation bar before API 30. Plain JDK, no Android runtime
+ * classes loaded:
  *
  * <pre>
  * javac -d target/java-tests \
@@ -63,26 +64,67 @@ public final class SafeInsetsTest {
 
         // API 28-29: hidden status bar with top notch.
         same("API 28-29 hidden status bar with top notch",
-                SafeInsets.legacy(0, 0, 48, 0, 84, 0, 0, 0, Integer.MAX_VALUE),
+                SafeInsets.legacy(0, 0, 48, 0, 84, 0, 0, 0, 48),
                 84, 0, 48, 0);
 
         // API 28-29: landscape left cutout with right 3-button navigation bar.
         same("API 28-29 landscape left cutout and right nav bar",
-                SafeInsets.legacy(0, 126, 0, 0, 0, 0, 0, 96, Integer.MAX_VALUE),
+                SafeInsets.legacy(0, 126, 0, 0, 0, 0, 0, 96, 0),
                 0, 126, 0, 96);
 
         // API 28-29: device without cutout (null DisplayCutout -> zeros).
         same("API 28-29 without cutout",
-                SafeInsets.legacy(72, 0, 48, 0, 0, 0, 0, 0, Integer.MAX_VALUE),
+                SafeInsets.legacy(72, 0, 48, 0, 0, 0, 0, 0, 48),
                 72, 0, 48, 0);
 
         // API 28-29: distinct values per edge with mixed winners.
         same("API 28-29 edge-wise max preserves top, right, bottom, left order",
-                SafeInsets.legacy(10, 200, 30, 400, 100, 20, 300, 40, Integer.MAX_VALUE),
+                SafeInsets.legacy(10, 200, 30, 400, 100, 20, 300, 40, 30),
                 100, 200, 300, 400);
 
-        // An Android dialog reports the keyboard separately. Limit only
-        // the system inset, even if the cutout is taller than the bar.
+        // API 26-29: the bottom system inset holds the navigation bar and the
+        // keyboard, and the stable inset the bar alone. The sizes are those
+        // of a 1080 x 2280 phone at 440 dpi: a bar of 132 px, a keyboard
+        // that reaches 913 px up from the window's bottom edge.
+        check("legacy navigation bar alone is no keyboard",
+                SafeInsets.keyboard(132, 132, 0) == 0);
+        same("legacy navigation bar alone is the bottom safe area",
+                SafeInsets.legacy(72, 0, 132, 0, 0, 0, 0, 0, 132),
+                72, 0, 132, 0);
+        check("legacy keyboard counts the navigation bar behind it, as API 30's ime inset",
+                SafeInsets.keyboard(913, 132, 0) == 913);
+        same("legacy keyboard leaves the safe area as high as the navigation bar",
+                SafeInsets.legacy(72, 0, 913, 0, 0, 0, 0, 0, 132),
+                72, 0, 132, 0);
+
+        // The stable inset keeps the height of a navigation bar that is hidden.
+        check("legacy hidden navigation bar is no keyboard",
+                SafeInsets.keyboard(0, 132, 0) == 0);
+        same("legacy hidden navigation bar leaves no bottom safe area",
+                SafeInsets.legacy(0, 0, 0, 0, 0, 0, 0, 0, 132),
+                0, 0, 0, 0);
+
+        // Landscape with the navigation bar at the side: none at the bottom.
+        check("legacy landscape without a keyboard",
+                SafeInsets.keyboard(0, 0, 0) == 0);
+        check("legacy landscape keyboard beside a side navigation bar",
+                SafeInsets.keyboard(700, 0, 0) == 700);
+        same("legacy landscape keyboard adds no bottom safe area",
+                SafeInsets.legacy(66, 132, 700, 0, 0, 0, 0, 96, 0),
+                66, 132, 0, 96);
+
+        // A cutout at the bottom, in a window that draws into it and has no
+        // navigation bar there: the system inset holds the cutout.
+        check("legacy bottom cutout is no keyboard",
+                SafeInsets.keyboard(86, 0, 86) == 0);
+        check("legacy keyboard over a bottom cutout",
+                SafeInsets.keyboard(913, 0, 86) == 913);
+        same("legacy keyboard over a bottom cutout leaves the cutout",
+                SafeInsets.legacy(0, 0, 913, 0, 0, 0, 86, 0, 0),
+                0, 0, 86, 0);
+
+        // Only the system inset holds the keyboard: the cutout stays whole,
+        // even if it is taller than the bar.
         same("legacy dialog with keyboard and right cutout",
                 SafeInsets.legacy(0, 0, 840, 0, 0, 92, 0, 0, 48),
                 0, 92, 48, 0);

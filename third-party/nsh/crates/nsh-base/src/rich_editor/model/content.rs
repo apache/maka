@@ -3,7 +3,7 @@
 //! into an NFA, then into a DFA whose states are [`ContentMatch`]es. A
 //! schema keeps the states of all its expressions in one table.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, rc::Rc};
 
 use super::{Fragment, NodeType, Schema, schema::NodeTypeData};
 
@@ -139,40 +139,73 @@ impl ContentMatch {
     /// so that they match (and, with `to_end`, end the content validly);
     /// none when no generatable nodes do it.
     pub fn fill_before(&self, after: &Fragment, to_end: bool, start: usize) -> Option<Fragment> {
-        let mut seen = vec![self.state];
-        self.search_fill(after, to_end, start, &mut seen, &mut Vec::new())
+        self.fill_before_in(after, to_end, start, &mut Vec::new())
     }
 
-    fn search_fill(
+    /// [`Self::fill_before`] inside the empty nodes of the types `filling`:
+    /// one of those again would need itself without end.
+    pub(crate) fn fill_before_in(
         &self,
         after: &Fragment,
         to_end: bool,
         start: usize,
-        seen: &mut Vec<usize>,
-        types: &mut Vec<usize>,
+        filling: &mut Vec<usize>,
+    ) -> Option<Fragment> {
+        let mut seen = vec![self.state];
+        let mut types = Vec::new();
+        if let Some(filled) = self.filled(after, to_end, start, &types, filling) {
+            return Some(filled);
+        }
+        // Depth first over the states, each with its next edge: on a stack
+        // of its own, as `paragraph{1000}` is a thousand states deep.
+        let mut path = vec![(self.state, 0)];
+        while let Some((state, edge)) = path.last_mut() {
+            let Some(&(t, next)) = self.schema.0.matches[*state].next.get(*edge) else {
+                path.pop();
+                types.pop();
+                continue;
+            };
+            *edge += 1;
+            let d = &self.schema.0.nodes[t];
+            if d.is_text || d.has_required_attrs || seen.contains(&next) {
+                continue;
+            }
+            seen.push(next);
+            types.push(t);
+            if let Some(filled) = self.at(next).filled(after, to_end, start, &types, filling) {
+                return Some(filled);
+            }
+            path.push((next, 0));
+        }
+        None
+    }
+
+    /// Nodes of `types`, which lead here, when `after` matches from here.
+    fn filled(
+        &self,
+        after: &Fragment,
+        to_end: bool,
+        start: usize,
+        types: &[usize],
+        filling: &mut Vec<usize>,
     ) -> Option<Fragment> {
         if let Some(finished) = self.match_fragment(after, start, after.child_count())
             && (!to_end || finished.valid_end())
         {
             let nodes: Option<Vec<_>> = types
                 .iter()
-                .map(|&t| self.ty(t).create_and_fill(None, Fragment::empty(), vec![]))
+                .map(|&t| {
+                    if filling.contains(&t) {
+                        return None;
+                    }
+                    filling.push(t);
+                    let empty = Fragment::empty();
+                    let node = self.ty(t).create_and_fill_in(None, empty, vec![], filling);
+                    filling.pop();
+                    node
+                })
                 .collect();
-            if let Some(nodes) = nodes {
-                return Some(Fragment::from(nodes));
-            }
-        }
-        for &(t, next) in &self.data().next {
-            let d = &self.schema.0.nodes[t];
-            if !(d.is_text || d.has_required_attrs) && !seen.contains(&next) {
-                seen.push(next);
-                types.push(t);
-                let found = self.at(next).search_fill(after, to_end, start, seen, types);
-                types.pop();
-                if found.is_some() {
-                    return found;
-                }
-            }
+            return nodes.map(Fragment::from);
         }
         None
     }
@@ -230,6 +263,24 @@ impl ContentMatch {
     }
 }
 
+/// How deep an expression nests, by parentheses and quantifiers (`(a+)?`):
+/// it is read and compiled recursively.
+const MAX_NESTING: usize = 64;
+
+/// The largest number in a `{min,max}`: each repeat is compiled on its own.
+const MAX_REPEAT: usize = 1000;
+
+/// The most states of an expression's NFA: a `+` compiles what it repeats
+/// twice, so each one nested or repeated (`a++`) doubles it.
+const MAX_NFA_STATES: usize = 4096;
+
+/// The most edges of an expression's NFA (a group is an edge per type).
+const MAX_NFA_EDGES: usize = 1 << 17;
+
+/// The most states of an expression's DFA, which can have one for every set
+/// of the NFA's.
+const MAX_DFA_STATES: usize = 4096;
+
 #[derive(Debug)]
 enum Expr {
     Choice(Vec<Expr>),
@@ -244,6 +295,10 @@ enum Expr {
 struct Stream<'a> {
     tokens: Vec<String>,
     pos: usize,
+    /// The parentheses open here.
+    open: usize,
+    /// How deep the expression read last nests.
+    height: usize,
     inline: Option<bool>,
     types: &'a [NodeTypeData],
     names: &'a HashMap<String, usize>,
@@ -294,9 +349,12 @@ impl Stream<'_> {
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
         let mut exprs = vec![self.parse_seq()?];
+        let mut height = self.height;
         while self.eat("|") {
             exprs.push(self.parse_seq()?);
+            height = height.max(self.height);
         }
+        self.height = height;
         Ok(if exprs.len() == 1 {
             exprs.pop().unwrap()
         } else {
@@ -306,13 +364,16 @@ impl Stream<'_> {
 
     fn parse_seq(&mut self) -> Result<Expr, String> {
         let mut exprs = Vec::new();
+        let mut height = 0;
         loop {
             exprs.push(self.parse_subscript()?);
+            height = height.max(self.height);
             match self.next() {
                 Some(t) if t != ")" && t != "|" => {}
                 _ => break,
             }
         }
+        self.height = height;
         Ok(if exprs.len() == 1 {
             exprs.pop().unwrap()
         } else {
@@ -334,6 +395,7 @@ impl Stream<'_> {
             } else {
                 return Ok(expr);
             }
+            self.height = nest(self.height)?;
         }
     }
 
@@ -342,6 +404,9 @@ impl Stream<'_> {
         let n = tok
             .parse::<usize>()
             .map_err(|_| format!("Expected number, got '{tok}'"))?;
+        if n > MAX_REPEAT {
+            return Err(format!("Range bound {n} above {MAX_REPEAT}"));
+        }
         self.pos += 1;
         Ok(n)
     }
@@ -384,10 +449,13 @@ impl Stream<'_> {
 
     fn parse_atom(&mut self) -> Result<Expr, String> {
         if self.eat("(") {
+            self.open = nest(self.open)?;
             let expr = self.parse_expr()?;
             if !self.eat(")") {
                 return Err("Missing closing paren".into());
             }
+            self.open -= 1;
+            self.height = nest(self.height)?;
             return Ok(expr);
         }
         let Some(tok) = self.next().filter(|t| is_word(t)).map(str::to_owned) else {
@@ -404,12 +472,21 @@ impl Stream<'_> {
             exprs.push(Expr::Name(ty));
         }
         self.pos += 1;
+        self.height = 0;
         Ok(if exprs.len() == 1 {
             exprs.pop().unwrap()
         } else {
             Expr::Choice(exprs)
         })
     }
+}
+
+/// A level deeper than `depth`, up to [`MAX_NESTING`].
+fn nest(depth: usize) -> Result<usize, String> {
+    if depth == MAX_NESTING {
+        return Err(format!("Nested deeper than {MAX_NESTING} levels"));
+    }
+    Ok(depth + 1)
 }
 
 #[derive(Clone, Copy)]
@@ -423,6 +500,7 @@ type EdgeRef = (usize, usize);
 
 struct Nfa {
     states: Vec<Vec<Edge>>,
+    edges: usize,
 }
 
 impl Nfa {
@@ -432,6 +510,7 @@ impl Nfa {
     }
 
     fn edge(&mut self, from: usize, to: Option<usize>, term: Option<usize>) -> EdgeRef {
+        self.edges += 1;
         self.states[from].push(Edge { term, to });
         (from, self.states[from].len() - 1)
     }
@@ -442,15 +521,24 @@ impl Nfa {
         }
     }
 
-    fn compile(&mut self, expr: &Expr, from: usize) -> Vec<EdgeRef> {
-        match expr {
-            Expr::Choice(exprs) => exprs.iter().flat_map(|e| self.compile(e, from)).collect(),
+    fn compile(&mut self, expr: &Expr, from: usize) -> Result<Vec<EdgeRef>, String> {
+        if self.states.len() > MAX_NFA_STATES || self.edges > MAX_NFA_EDGES {
+            return Err("Content expression too large".into());
+        }
+        Ok(match expr {
+            Expr::Choice(exprs) => {
+                let mut out = Vec::new();
+                for e in exprs {
+                    out.extend(self.compile(e, from)?);
+                }
+                out
+            }
             Expr::Seq(exprs) => {
                 let mut from = from;
                 for (i, e) in exprs.iter().enumerate() {
-                    let next = self.compile(e, from);
+                    let next = self.compile(e, from)?;
                     if i == exprs.len() - 1 {
-                        return next;
+                        return Ok(next);
                     }
                     from = self.node();
                     self.connect(&next, from);
@@ -460,41 +548,41 @@ impl Nfa {
             Expr::Star(e) => {
                 let lp = self.node();
                 self.edge(from, Some(lp), None);
-                let inner = self.compile(e, lp);
+                let inner = self.compile(e, lp)?;
                 self.connect(&inner, lp);
                 vec![self.edge(lp, None, None)]
             }
             Expr::Plus(e) => {
                 let lp = self.node();
-                let first = self.compile(e, from);
+                let first = self.compile(e, from)?;
                 self.connect(&first, lp);
-                let inner = self.compile(e, lp);
+                let inner = self.compile(e, lp)?;
                 self.connect(&inner, lp);
                 vec![self.edge(lp, None, None)]
             }
             Expr::Opt(e) => {
                 let mut out = vec![self.edge(from, None, None)];
-                out.extend(self.compile(e, from));
+                out.extend(self.compile(e, from)?);
                 out
             }
             Expr::Range(e, min, max) => {
                 let mut cur = from;
                 for _ in 0..*min {
                     let next = self.node();
-                    let edges = self.compile(e, cur);
+                    let edges = self.compile(e, cur)?;
                     self.connect(&edges, next);
                     cur = next;
                 }
                 match max {
                     None => {
-                        let edges = self.compile(e, cur);
+                        let edges = self.compile(e, cur)?;
                         self.connect(&edges, cur);
                     }
                     Some(max) => {
                         for _ in *min..*max {
                             let next = self.node();
                             self.edge(cur, Some(next), None);
-                            let edges = self.compile(e, cur);
+                            let edges = self.compile(e, cur)?;
                             self.connect(&edges, next);
                             cur = next;
                         }
@@ -503,79 +591,121 @@ impl Nfa {
                 vec![self.edge(cur, None, None)]
             }
             Expr::Name(t) => vec![self.edge(from, None, Some(*t))],
-        }
+        })
     }
 
-    /// The states reachable from `node` over null edges, sorted.
-    fn null_from(&self, node: usize) -> Vec<usize> {
+    /// The states reachable from `nodes` over null edges, sorted, and
+    /// whether ProseMirror's `nullFrom` lists one twice: it does not look
+    /// before following a state that only leads on, which is not listed.
+    fn null_from(&self, nodes: Vec<usize>) -> (Vec<usize>, bool) {
+        let mut seen = vec![false; self.states.len()];
         let mut result = Vec::new();
-        self.scan(node, &mut result);
-        result.sort_unstable();
-        result
-    }
-
-    fn scan(&self, node: usize, result: &mut Vec<usize>) {
-        let edges = &self.states[node];
-        if edges.len() == 1
-            && edges[0].term.is_none()
-            && let Some(to) = edges[0].to
-        {
-            return self.scan(to, result);
-        }
-        result.push(node);
-        for e in edges {
-            if e.term.is_none()
-                && let Some(to) = e.to
-                && !result.contains(&to)
+        let mut twice = false;
+        // Taken from the end, so in the order a recursion visits them.
+        let mut open = nodes;
+        while let Some(mut node) = open.pop() {
+            let mut led = false;
+            while let [
+                Edge {
+                    term: None,
+                    to: Some(to),
+                },
+            ] = self.states[node][..]
             {
-                self.scan(to, result);
+                node = to;
+                led = true;
             }
-        }
-    }
-}
-
-fn explore(
-    nfa: &Nfa,
-    states: Vec<usize>,
-    labeled: &mut HashMap<Vec<usize>, usize>,
-    out_states: &mut Vec<MatchState>,
-) -> usize {
-    let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
-    for &node in &states {
-        for e in &nfa.states[node] {
-            let (Some(term), Some(to)) = (e.term, e.to) else {
+            if std::mem::replace(&mut seen[node], true) {
+                twice |= led;
                 continue;
-            };
-            for n in nfa.null_from(to) {
-                let p = match out.iter().position(|(t, _)| *t == term) {
-                    Some(p) => p,
-                    None => {
-                        out.push((term, Vec::new()));
-                        out.len() - 1
-                    }
+            }
+            result.push(node);
+            let null = self.states[node].iter().rev().filter(|e| e.term.is_none());
+            open.extend(null.filter_map(|e| e.to));
+        }
+        result.sort_unstable();
+        (result, twice)
+    }
+
+    /// The types that may come next in the set `states`, in order, and the
+    /// set each leads to.
+    fn next_sets(&self, states: &[usize]) -> Vec<(usize, Vec<usize>)> {
+        let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &node in states {
+            for e in &self.states[node] {
+                let (Some(term), Some(to)) = (e.term, e.to) else {
+                    continue;
                 };
-                if !out[p].1.contains(&n) {
-                    out[p].1.push(n);
+                match out.iter_mut().find(|(t, _)| *t == term) {
+                    Some((_, targets)) if targets.last() == Some(&to) => {}
+                    Some((_, targets)) => targets.push(to),
+                    None => out.push((term, vec![to])),
                 }
             }
         }
+        for (_, set) in &mut out {
+            *set = self.null_from(std::mem::take(set)).0;
+        }
+        out
     }
+}
+
+/// Adds the DFA of `nfa` to `out_states`, returning its start state.
+fn explore(nfa: &Nfa, out_states: &mut Vec<MatchState>) -> Result<usize, String> {
+    let (start, twice) = nfa.null_from(vec![0]);
+    let mut sets: Vec<Rc<[usize]>> = vec![start.into()];
+    let mut labeled: HashMap<Rc<[usize]>, usize> = HashMap::new();
+    // A start set listing a state twice is no other set's equal, so its
+    // state is not come back to: what `a*{1,2} b` is filled with depends on
+    // it.
+    if !twice {
+        labeled.insert(sets[0].clone(), 0);
+    }
+    // Every set's own edges first, by the order the sets are found in.
+    let mut edges: Vec<Vec<(usize, usize)>> = Vec::new();
+    while let Some(states) = sets.get(edges.len()).cloned() {
+        let mut next = Vec::new();
+        for (term, set) in nfa.next_sets(&states) {
+            let index = match labeled.get(&set[..]) {
+                Some(&index) => index,
+                None if sets.len() == MAX_DFA_STATES => {
+                    return Err("Content expression too large".into());
+                }
+                None => {
+                    let set: Rc<[usize]> = set.into();
+                    sets.push(set.clone());
+                    labeled.insert(set, sets.len() - 1);
+                    sets.len() - 1
+                }
+            };
+            next.push((term, index));
+        }
+        edges.push(next);
+    }
+
+    // Then the states in depth-first order, as ProseMirror makes them.
     let accept = nfa.states.len() - 1;
-    let index = out_states.len();
-    out_states.push(MatchState {
-        valid_end: states.contains(&accept),
-        next: Vec::new(),
-    });
-    labeled.insert(states, index);
-    for (term, mut set) in out {
-        set.sort_unstable();
-        let next = match labeled.get(&set) {
-            Some(&s) => s,
-            None => explore(nfa, set, labeled, out_states),
-        };
-        out_states[index].next.push((term, next));
+    let first = out_states.len();
+    let mut placed: Vec<Option<usize>> = vec![None; sets.len()];
+    let mut order = Vec::with_capacity(sets.len());
+    let mut open = vec![0];
+    while let Some(set) = open.pop() {
+        if placed[set].is_none() {
+            placed[set] = Some(first + order.len());
+            order.push(set);
+            open.extend(edges[set].iter().rev().map(|&(_, to)| to));
+        }
     }
-    index
+    out_states.extend(order.into_iter().map(|set| {
+        MatchState {
+            valid_end: sets[set].contains(&accept),
+            next: edges[set]
+                .iter()
+                .filter_map(|&(term, to)| Some((term, placed[to]?)))
+                .collect(),
+        }
+    }));
+    Ok(first)
 }
 
 /// Compiles `expr` into `matches`, returning its start state (0, the shared
@@ -589,6 +719,8 @@ pub(crate) fn compile(
     let mut stream = Stream {
         tokens: tokenize(expr),
         pos: 0,
+        open: 0,
+        height: 0,
         inline: None,
         types,
         names,
@@ -602,13 +734,14 @@ pub(crate) fn compile(
     }
     let mut nfa = Nfa {
         states: vec![Vec::new()],
+        edges: 0,
     };
-    let edges = nfa.compile(&parsed, 0);
+    let edges = nfa.compile(&parsed, 0)?;
     let accept = nfa.node();
     nfa.connect(&edges, accept);
 
     let first = matches.len();
-    let start = explore(&nfa, nfa.null_from(0), &mut HashMap::new(), matches);
+    let start = explore(&nfa, matches)?;
 
     // Dead ends: states that cannot end and lead on only through nodes that
     // cannot be generated, which no fill could ever complete.
@@ -728,6 +861,87 @@ mod tests {
         ] {
             assert!(expr_schema(bad).is_err(), "{bad}");
         }
+    }
+
+    /// What an expression is filled with depends on which sets of the NFA
+    /// are states of their own, not only on what it matches.
+    #[test]
+    fn fills_follow_prosemirrors_states() {
+        let filled = |content: &str| {
+            let schema = expr_schema(content).unwrap();
+            let doc = schema
+                .top_node_type()
+                .create_and_fill(None, Fragment::empty(), vec![])
+                .unwrap();
+            doc.content().to_string()
+        };
+        // The start lists a state twice, so the first `paragraph` leads on.
+        assert_eq!(filled("paragraph*{1,2} hr"), "<paragraph, hr>");
+        assert_eq!(filled("paragraph++ hr"), "<paragraph, paragraph, hr>");
+        assert_eq!(filled("paragraph* hr"), "<hr>");
+        assert_eq!(filled("paragraph+ hr"), "<paragraph, hr>");
+    }
+
+    #[test]
+    fn a_type_that_needs_itself_is_not_filled() {
+        let schema = SchemaSpec::from_json(&json!({
+            "nodes": [
+                ["doc", {"content": "a"}],
+                ["a", {"content": "a"}],
+                ["text", {}]
+            ]
+        }))
+        .unwrap();
+        let doc = schema.top_node_type();
+        assert!(
+            doc.create_and_fill(None, Fragment::empty(), vec![])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn oversized_expressions_are_errors() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let error = |content: &str| match expr_schema(content) {
+                    Err(crate::rich_editor::model::SchemaError::ContentExpr {
+                        message, ..
+                    }) => message,
+                    other => panic!("{:?}", other.map(|_| "a schema")),
+                };
+                let nested =
+                    |depth: usize| format!("{}paragraph{}", "(".repeat(depth), ")".repeat(depth));
+                assert!(error(&nested(100_000)).contains("Nested"));
+                assert!(expr_schema(&nested(MAX_NESTING)).is_ok());
+                assert!(error(&format!("paragraph{}", "+*".repeat(50_000))).contains("Nested"));
+                assert!(error("paragraph{100000000}").contains("Range bound"));
+                assert!(error("paragraph{1,100000000}").contains("Range bound"));
+                assert!(error("paragraph{1000}{1000}").contains("too large"));
+                // Each `+` around a sequence doubles it.
+                let doubled = format!("{}hr{}", "(".repeat(30), " hr)+".repeat(30));
+                assert!(error(&doubled).contains("too large"));
+                // Its DFA remembers the last 21 blocks.
+                let ambiguous = "(paragraph | hr)* hr (paragraph | hr){20}";
+                assert!(error(ambiguous).contains("too large"));
+
+                assert!(error(&format!("paragraph{}", "+".repeat(18))).contains("too large"));
+                assert!(matches("paragraph+++", "paragraph paragraph"));
+                // Nesting is how deep, not how many.
+                assert!(expr_schema(&"(paragraph*)? ".repeat(100)).is_ok());
+
+                // What the limits allow is no deeper than the stack.
+                let long = expr_schema("paragraph{1000}").unwrap();
+                let doc = long
+                    .top_node_type()
+                    .create_and_fill(None, Fragment::empty(), vec![])
+                    .unwrap();
+                assert_eq!(doc.child_count(), MAX_REPEAT);
+                assert!(expr_schema("paragraph{0,1000}").is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

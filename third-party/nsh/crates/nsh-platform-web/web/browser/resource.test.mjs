@@ -1,7 +1,9 @@
 // The browser host's resource facade without a browser or nsh.wasm:
-// `node --test crates/nsh-platform-web/web/browser/resource.test.mjs`.
+// `node --expose-gc --test crates/nsh-platform-web/web/browser/resource.test.mjs`.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInThisContext } from "node:vm";
 import { createResource } from "./resource.js";
 
 function load(fetcher) {
@@ -153,4 +155,56 @@ test("a function source returning the same value does not abort or reload", () =
   // Derived source changes back to `true`: reloads once.
   route.set("settings/account");
   assert.deepEqual(seen, [true, true, true]);
+});
+
+// The factories as apps run them. Bundling drops statements without an effect,
+// such as a `void read` meant to keep an object alive, so what a collection
+// takes is checked in the generated file.
+function shipped() {
+  let scope;
+  globalThis.__nsh_browser_bootstrap = value => { scope = value; };
+  try { runInThisContext(readFileSync(new URL("./bootstrap.js", import.meta.url), "utf8")); }
+  finally { delete globalThis.__nsh_browser_bootstrap; }
+  return scope;
+}
+const collect = async () => { for (let i = 0; i < 20; i++) { await new Promise(resolve => setTimeout(resolve, 5)); global.gc(); } };
+
+test("a resource lives as long as its effect or a load, then goes", { skip: !global.gc }, async () => {
+  const released = [], settled = [];
+  const invoke = (op, [id]) => {
+    if (op === 800) return 7;
+    if (op === 801) return [1, "pending"];
+    if (op === 804) { settled.push([...released]); return "ready"; }
+    if (op === 807) released.push(id);
+  };
+  const signal = value => Object.assign(() => value, { set: next => { value = next; }, update: f => { value = f(value); } });
+  // What the core holds of the resource: its effect, and the cleanup of its last run.
+  // Only these functions touch it, so no reference stays in this test's own frame.
+  const core = {};
+  const reactive = {
+    signal,
+    batch: fn => fn(),
+    untracked: fn => fn(),
+    renderEffect: fn => { core.effect = fn; fn(); },
+    cleanup: fn => { core.cleanup = fn; },
+  };
+  // Kept for the whole test, as an app keeps it: its registry goes with it.
+  const resource = shipped().createResource(invoke, reactive, () => true, () => {});
+  let finish;
+  const make = () => { resource(() => new Promise(resolve => { finish = resolve; })); };
+  const rerun = () => { core.cleanup(); core.effect(); };
+  const dispose = () => { core.effect = undefined; core.cleanup(); core.cleanup = undefined; };
+  make();
+  await collect();
+  assert.deepEqual(released, [], "its accessor is gone, its effect is not");
+  rerun();
+  dispose();
+  await collect();
+  assert.deepEqual(released, [], "its load still runs");
+  finish("done");
+  finish = undefined;
+  await collect();
+  assert.deepEqual(settled, [[]], "the load settled before the release");
+  assert.deepEqual(released, [7]);
+  assert.equal(typeof resource, "function");
 });

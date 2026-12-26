@@ -215,6 +215,11 @@ impl Handler for Service {
                 "evaluate" => {
                     let input: Evaluation = serde_json::from_value(input).map_err(message)?;
                     let snapshot = owner.repository.snapshot().await.map_err(message)?;
+                    if !snapshot.settings.enabled || !snapshot.configured {
+                        return encode(ResultValue::Failed {
+                            message: message(maka_decisions_api::decision::Error::Unavailable),
+                        });
+                    }
                     let authority =
                         network::Access::new(owner.clone(), context.scope().clone(), &snapshot)?;
                     let engine = maka_decisions_api::decision::DecisionsApi {

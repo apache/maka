@@ -23,14 +23,13 @@ use std::{
     io::{BufWriter, Write},
     mem::{size_of, zeroed},
     path::Path,
-    ptr::{null, null_mut},
+    ptr::null_mut,
     sync::{Arc, Mutex},
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Controls::Dialogs::*, HiDpi::*, WindowsAndMessaging::*},
 };
 
 static FROZEN: Mutex<Option<Arc<Desktop>>> = Mutex::new(None);
@@ -47,9 +46,6 @@ mod annotate;
 mod area;
 #[path = "screenshot/shapes.rs"]
 mod shapes;
-const COPY: usize = 101;
-const SAVE: usize = 102;
-const CANCEL: usize = 103;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -171,7 +167,7 @@ impl Picture {
         writer.finish().map_err(|error| error.to_string())
     }
 
-    fn copy(&self, _: HWND) -> Result<(), String> {
+    fn copy(&self) -> Result<(), String> {
         use clipboard_win::{Clipboard, formats, raw};
         let mut png = Vec::new();
         self.write_png(&mut png)?;
@@ -266,18 +262,6 @@ fn snapshot() -> Result<(Picture, i32, i32), String> {
     }
 }
 
-fn show_error(window: HWND, message: &str) {
-    // SAFETY: the UTF-16 buffers outlive the synchronous dialog.
-    unsafe {
-        MessageBoxW(
-            window,
-            wide(message).as_ptr(),
-            wide("Maka screenshot").as_ptr(),
-            MB_OK | MB_ICONERROR,
-        );
-    }
-}
-
 fn save_picture(window: HWND, picture: &Picture, folder: Option<&Path>) -> Result<bool, String> {
     if let Some(folder) = folder {
         write_picture(
@@ -341,7 +325,6 @@ fn write_picture(path: &Path, picture: &Picture) -> Result<(), String> {
     result
 }
 
-mod pin;
 mod snapping;
 pub(crate) mod stage;
 mod surface;

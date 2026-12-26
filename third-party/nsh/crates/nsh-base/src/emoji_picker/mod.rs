@@ -1222,6 +1222,7 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
                                 .unwrap_or_default()
                         })
                         .auto_focus(props.auto_focus)
+                        .auto_correct(false)
                         // A touch keyboard's return key chooses and keeps
                         // the field.
                         .submit_behavior(SubmitBehavior::Submit)

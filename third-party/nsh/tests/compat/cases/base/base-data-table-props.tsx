@@ -24,13 +24,17 @@ export default function BaseDataTableProps() {
   const selected = signal("none");
   const read = signal("none");
   const more = signal(0);
+  const reversed = signal(false);
+  const dump = signal("none");
+  const moves = signal(0);
   let table!: DataTableRef;
   return (
     <View style={{ paddingTop: 20 }}>
       <View style={{ width: 390, height: 200 }}>
         <DataTable
           ref={r => (table = r)}
-          columns={columns}
+          columns={reversed() ? [columns[1], columns[0]] : columns}
+          onColumnMove={() => moves.set(moves() + 1)}
           data={data}
           groups={[[{ label: "Fruit", span: 2 }]]}
           renderHeaderCell={h => <Text>{`H:${h.key}:${h.title}`}</Text>}
@@ -74,6 +78,16 @@ export default function BaseDataTableProps() {
       <Text>{() => `Selected: ${selected()}`}</Text>
       <Text>{() => `Read: ${read()}`}</Text>
       <Text>{() => `More: ${more()}`}</Text>
+      <Text>{() => `Order: ${dump()} moves: ${moves()}`}</Text>
+      <View testID="reverse" style={{ height: 20 }} onPress={() => reversed.set(!reversed())} />
+      <View
+        testID="dump"
+        style={{ height: 20 }}
+        onPress={async () => {
+          const { headers, rows } = await table.dump(0, 1);
+          dump.set(`${headers.join(",")} / ${rows[0].join(",")}`);
+        }}
+      />
       <View
         testID="read"
         style={{ height: 20 }}

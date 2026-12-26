@@ -66,6 +66,10 @@ pub struct LinkOptions {
     pub open_on_click: bool,
     /// A press on a link selects the whole link (false).
     pub enable_click_selection: bool,
+    /// Shows a link's destination while the pointer rests on it (true).
+    /// Turn it off when the app shows its own link card; the app then shows
+    /// where the link goes.
+    pub hint: bool,
     /// Protocols allowed beyond [`DEFAULT_PROTOCOLS`] and found in text
     /// (`"ftp"`, `"web+app"`).
     pub protocols: Vec<String>,
@@ -90,6 +94,7 @@ impl Default for LinkOptions {
             link_on_paste: true,
             open_on_click: true,
             enable_click_selection: false,
+            hint: true,
             protocols: Vec::new(),
             default_protocol: "http".into(),
             is_allowed_uri: None,
@@ -107,6 +112,7 @@ impl std::fmt::Debug for LinkOptions {
             .field("link_on_paste", &self.link_on_paste)
             .field("open_on_click", &self.open_on_click)
             .field("enable_click_selection", &self.enable_click_selection)
+            .field("hint", &self.hint)
             .field("protocols", &self.protocols)
             .field("default_protocol", &self.default_protocol)
             .finish_non_exhaustive()
@@ -1178,6 +1184,7 @@ pub fn options_json(options: &LinkOptions) -> Value {
         "linkOnPaste": options.link_on_paste,
         "openOnClick": options.open_on_click,
         "enableClickSelection": options.enable_click_selection,
+        "hint": options.hint,
         "protocols": options.protocols,
         "defaultProtocol": options.default_protocol,
     })
@@ -1521,6 +1528,21 @@ mod tests {
         let plain = state_with("text", LinkOptions::default());
         assert!(!toggle_link(ty, attrs, vec![])(&plain, None));
         assert_eq!(link_options(&state).unwrap().protocols, ["web+app"]);
+    }
+
+    #[test]
+    fn the_hint_is_on_unless_the_options_turn_it_off() {
+        let on = state_with("text", LinkOptions::default());
+        assert!(link_options(&on).unwrap().hint);
+        let off = state_with(
+            "text",
+            LinkOptions {
+                hint: false,
+                ..LinkOptions::default()
+            },
+        );
+        assert!(!link_options(&off).unwrap().hint);
+        assert_eq!(options_json(&link_options(&off).unwrap())["hint"], false);
     }
 
     #[test]

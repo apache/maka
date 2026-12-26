@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
+  appendRoomPrompt,
   buildRoomMentionChoices,
   extractInlineMentionIds,
   extractInlineRoleMentions,
@@ -69,6 +70,19 @@ test('Room renders one quote heading and keeps recipient links inert only inside
     formatRoomQuote({ label: '[@A](maka://session/s1)', text: 'line' }),
     '> **\\u005b@A](maka://session/s1)**\n> line',
   );
+});
+
+test('adding a Room quote preserves the draft and supplies only missing line breaks', () => {
+  const block = formatRoomQuote({ label: 'Terms.docx', text: 'Notice within 30 days.' });
+  const code = '    print(42)\n    print(24)  ';
+  assert.equal(appendRoomPrompt('', block), block);
+  assert.equal(appendRoomPrompt(' \t ', block), block);
+  for (const ending of ['', '\n', '\n\n']) {
+    assert.equal(appendRoomPrompt(code + ending, block), code + '\n\n' + block);
+  }
+  for (const ending of ['\n\n\n', '\r\n\r\n']) {
+    assert.equal(appendRoomPrompt(code + ending, block), code + ending + block);
+  }
 });
 
 test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {

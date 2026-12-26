@@ -21,6 +21,7 @@ mod discovery;
 
 use std::{sync::Arc, time::Duration};
 
+use maka_agent_facts::model::ModelFinishReason;
 use maka_agent_facts::model::ModelPart;
 use maka_agent_facts::model::ModelStep;
 use maka_agent_facts::model::TextKind;
@@ -220,6 +221,39 @@ async fn ordered_raw_reasoning_preserves_empty_fields_and_reopened_parts() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_tool_call_that_ends_with_stop_still_waits_for_its_result() {
+    let cases = [
+        // Google's OpenAI-compatible endpoint sends no index and finishes with "stop".
+        (
+            json!({"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"weather","arguments":"{}"}}]}),
+            ModelFinishReason::ToolCalls,
+        ),
+        (
+            json!({"content":"Sunny.","executed_tools":[{"id":"call","type":"search","arguments":"{}","output":"sunny"}]}),
+            ModelFinishReason::Stop,
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    for (delta, expected) in cases {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            body(&mut socket).await;
+            response(&mut socket, 200, &completion(&[delta])).await;
+        };
+        let (step, ()) = tokio::join!(collect(&executor, &url), serve);
+        let step = step.unwrap();
+        assert!(
+            step.parts
+                .iter()
+                .any(|part| matches!(part, ModelPart::ToolCall { .. }))
+        );
+        assert_eq!(step.finish_reason, expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -306,3 +306,159 @@ fn toast_defaults_to_alert_and_respects_role_prop() {
     assert_eq!(app.screen().count("role:alert[Syncing]"), Ok(1));
     assert_eq!(app.screen().count("role:status[Syncing]"), Ok(0));
 }
+
+#[component]
+fn AutoDismissAfterHoveredClose() -> impl IntoElement {
+    use std::time::Duration;
+
+    use nsh_base::{ToastManager, ToastMotion, ToastOptions, ToastStackState};
+    use nsh_core::time::now;
+
+    let manager = stored(ToastManager::<u32, &'static str>::new(ToastMotion {
+        duration: Duration::from_millis(50),
+        exit_duration: Duration::from_millis(50),
+        ..ToastMotion::sonner()
+    }));
+    let shown = signal(Vec::<(u32, &'static str, ToastTransitionStatus)>::new());
+    let state = ToastStackState::new();
+    let sync = move || {
+        shown.set(manager.with(|m| {
+            m.visible(3)
+                .map(|(id, label, status)| (*id, *label, status))
+                .collect::<Vec<_>>()
+        }))
+    };
+    set_interval(Duration::from_millis(50), move || {
+        if manager.with(|m| m.advance(now(), state.is_expanded()).changed) {
+            sync();
+        }
+    });
+    let push_toast = move |id: u32, label: &'static str| {
+        manager.with(|m| {
+            m.push(
+                id,
+                label,
+                ToastOptions::timeout(Some(Duration::from_millis(500))),
+                now(),
+            )
+        });
+        sync();
+    };
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            view()
+                .on_press(move || {
+                    push_toast(1, "First");
+                    spawn(async move {
+                        timer(Duration::from_millis(1400)).await;
+                        push_toast(2, "Second");
+                    });
+                })
+                .child(text("Trigger")),
+        )
+        .child(text(move || format!("expanded:{}", state.is_expanded())))
+        .child(toast_stack().w(px(300.0)).state(state).child(each(
+            shown,
+            |(id, _, _)| *id,
+            move |item, _| {
+                let id = item.get_untracked().0;
+                toast()
+                    .transition_status(move || item.get().2)
+                    .h(px(40.0))
+                    .flex_row()
+                    .items_center()
+                    .child(text(move || item.get().1))
+                    .child(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label("Dismiss")
+                            .on_press(move || {
+                                manager.with(|m| m.dismiss(&id, now()));
+                                sync();
+                            })
+                            .child(text("X")),
+                    )
+            },
+        )))
+}
+
+#[test]
+fn dismissing_the_last_hovered_toast_clears_expanded_so_later_toasts_auto_dismiss() {
+    use std::time::{Duration, SystemTime};
+
+    let mut config = EngineConfig {
+        clock: nsh_engine::Clock::manual(SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<AutoDismissAfterHoveredClose>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+
+    app.press("Trigger").unwrap();
+    app.wait_for("text:First").unwrap();
+
+    app.hover("text:First").unwrap();
+    app.wait_for("text:expanded:true").unwrap();
+    assert!(
+        app.wait_for_gone("text:First", Duration::from_secs(1))
+            .is_err(),
+        "hovered toast must stay paused while hovered"
+    );
+
+    // Dismissing the hovered toast without moving the pointer must emit ExpandedChange(false).
+    app.press("role:button[Dismiss]").unwrap();
+    app.wait_for_gone("text:First", Duration::from_millis(500))
+        .unwrap();
+    app.wait_for("text:expanded:false").unwrap();
+
+    app.wait_for("text:Second").unwrap();
+    app.wait_for_gone("text:Second", Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn hovering_a_later_toast_after_dismissing_the_last_hovered_toast_pauses_it() {
+    use std::time::{Duration, SystemTime};
+
+    let mut config = EngineConfig {
+        clock: nsh_engine::Clock::manual(SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<AutoDismissAfterHoveredClose>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+
+    app.press("Trigger").unwrap();
+    app.wait_for("text:First").unwrap();
+
+    app.hover("text:First").unwrap();
+    app.wait_for("text:expanded:true").unwrap();
+    assert!(
+        app.wait_for_gone("text:First", Duration::from_secs(1))
+            .is_err(),
+        "hovered toast must stay paused while hovered"
+    );
+
+    app.press("role:button[Dismiss]").unwrap();
+    app.wait_for_gone("text:First", Duration::from_millis(500))
+        .unwrap();
+    app.wait_for("text:expanded:false").unwrap();
+
+    app.wait_for("text:Second").unwrap();
+    // Moving onto "Second" after the stack emptied under the pointer must re-enter hover.
+    app.hover("text:Second").unwrap();
+    app.wait_for("text:expanded:true").unwrap();
+    assert!(
+        app.wait_for_gone("text:Second", Duration::from_secs(1))
+            .is_err(),
+        "later toast must stay paused while hovered"
+    );
+
+    app.hover("text:Trigger").unwrap();
+    app.wait_for("text:expanded:false").unwrap();
+    app.wait_for_gone("text:Second", Duration::from_secs(2))
+        .unwrap();
+}

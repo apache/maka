@@ -160,10 +160,24 @@ impl Policy {
         // Keep only authority transitions, not redundant mount/guard boundaries.
         // In particular a missing read-only path under a read-only parent needs
         // no synthetic mount and must not prevent a Linux command from starting.
+        let mut ancestors: Vec<usize> = Vec::new();
+        let retained = &mut compiled.policy.rules;
         for rule in rules {
-            if compiled.path_access(&rule.path, rule.scope == Scope::Exact) != rule.access {
-                compiled.policy.rules.push(rule);
+            while let Some(&index) = ancestors.last()
+                && !crate::path::within(&rule.path, &retained[index].path)
+            {
+                ancestors.pop();
             }
+            let inherited = ancestors
+                .last()
+                .map_or(compiled.policy.default, |&index| retained[index].access);
+            if rule.access == inherited {
+                continue;
+            }
+            if rule.scope == Scope::Subtree {
+                ancestors.push(retained.len());
+            }
+            retained.push(rule);
         }
         Ok(compiled)
     }
@@ -252,4 +266,115 @@ pub(crate) fn compile_glob(pattern: &str) -> Result<globset::Glob, Error> {
         .backslash_escape(false)
         .build()
         .map_err(|error| Error::Invalid(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn root() -> PathBuf {
+        PathBuf::from(if cfg!(windows) { "C:/" } else { "/" })
+    }
+
+    #[test]
+    fn exact_rules_do_not_extend_to_children_or_other_prefixes() {
+        use Access::*;
+        let work = root().join("work");
+        let mut policy = Policy::uniform(Deny);
+        policy.rules = vec![
+            Rule::subtree(&work, Read),
+            Rule::exact(&work, Write),
+            Rule::subtree(work.join("a"), Deny),
+            Rule::exact(work.join("b"), Write),
+            Rule::subtree(root().join("work2"), Write),
+        ];
+        let compiled = policy.compile().unwrap();
+        assert_eq!(compiled.access(&work), Write);
+        assert_eq!(compiled.access(&work.join("b/child")), Read);
+        assert_eq!(compiled.access(&work.join("z")), Read);
+        assert_eq!(compiled.access(&root().join("work3")), Deny);
+        assert!(!compiled.permits_subtree(&work, Read));
+        assert!(compiled.permits_subtree(&work.join("z"), Read));
+        assert!(!compiled.permits_subtree(&work.join("b"), Write));
+    }
+
+    proptest! {
+        #[test]
+        fn lookup_matches_longest_matching_rule(
+            default in 0..3usize,
+            rules in prop::collection::vec((0..10usize, any::<bool>(), 0..3usize), 0..48),
+        ) {
+            let paths = ["", "a", "a/b", "a//b/", "a/b/c", "a/d", "ab", "A", "é", "e\u{301}"];
+            let modes = [Access::Read, Access::Write, Access::Deny];
+            let mut policy = Policy::uniform(modes[default]);
+            for (i, exact, mode) in rules {
+                let path = root().join(paths[i]);
+                policy.rules.push(if exact {
+                    Rule::exact(path, modes[mode])
+                } else {
+                    Rule::subtree(path, modes[mode])
+                });
+            }
+            let compiled = policy.compile().unwrap();
+            for name in paths {
+                let path = root().join(name);
+                for probe in [&path, &path.join("child")] {
+                    let expected = |scope: Option<Scope>| {
+                        policy.rules.iter().filter(|rule| {
+                            let same = crate::path::compare(probe, &rule.path).is_eq();
+                            match rule.scope {
+                                Scope::Exact => scope.is_none() && same,
+                                Scope::Subtree => crate::path::within(probe, &rule.path)
+                                    && (scope != Some(Scope::Subtree) || !same),
+                            }
+                        }).max_by_key(|r| (r.path.components().count(), r.scope, r.access))
+                            .map_or(policy.default, |r| r.access)
+                    };
+                    prop_assert_eq!(compiled.access(probe), expected(None));
+                    for mode in [Access::Read, Access::Write] {
+                        let allowed = [expected(None), expected(Some(Scope::Exact))]
+                            .into_iter()
+                            .chain(compiled.policy().rules.iter()
+                                .filter(|r| crate::path::within(&r.path, probe))
+                                .map(|r| r.access))
+                            .all(|access| access.intersect(mode) == mode);
+                        prop_assert_eq!(compiled.permits_subtree(probe, mode), allowed);
+                    }
+                    for scope in [Scope::Exact, Scope::Subtree] {
+                        let rule = Rule { path: probe.clone(), scope, access: Access::Read };
+                        prop_assert_eq!(compiled.inherited_access(&rule), expected(Some(scope)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compilation_keeps_only_changes_to_inherited_access() {
+        use Access::*;
+        let work = root().join("work");
+        let private = work.join("private");
+        let mut policy = Policy::uniform(Deny);
+        policy.rules = vec![
+            Rule::subtree(root().join("work2"), Deny),
+            Rule::subtree(work.join("src"), Write),
+            Rule::subtree(private.join("cache"), Read),
+            Rule::exact(&private, Read),
+            Rule::subtree(&private, Deny),
+            Rule::subtree(&private, Write),
+            Rule::exact(&work, Deny),
+            Rule::subtree(&work, Write),
+        ];
+        assert_eq!(
+            policy.compile().unwrap().policy().rules,
+            vec![
+                Rule::subtree(&work, Write),
+                Rule::exact(&work, Deny),
+                Rule::subtree(&private, Deny),
+                Rule::exact(&private, Read),
+                Rule::subtree(private.join("cache"), Read),
+            ]
+        );
+    }
 }

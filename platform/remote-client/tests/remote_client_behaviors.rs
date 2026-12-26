@@ -17,7 +17,7 @@
  * under the License.
  */
 
-#![cfg(not(target_os = "ios"))]
+#![cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 
 #[path = "remote_client_behaviors/fleet.rs"]
 mod fleet;

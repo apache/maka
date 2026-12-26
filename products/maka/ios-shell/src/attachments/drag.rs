@@ -42,7 +42,7 @@ unsafe extern "C" {
     );
 }
 
-pub(super) async fn reference(
+pub(crate) async fn reference(
     node: NodeRef,
     scope: String,
     key: String,
@@ -83,7 +83,7 @@ pub(super) async fn reference(
     Ok(())
 }
 
-pub(super) async fn image(node: NodeRef, image: ImageData) -> Result<(), JsError> {
+pub(crate) async fn image(node: NodeRef, image: ImageData) -> Result<(), JsError> {
     // Materialize any lazily encoded bytes before hopping to UIKit.
     let len = image.bytes().len();
     if len == 0 {

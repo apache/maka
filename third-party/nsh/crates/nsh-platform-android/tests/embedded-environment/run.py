@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the embedded environment regression (what an app reads as it starts) against the local dev runtime."""
+"""Build and run the embedded environment regression (what an app reads as it starts, the errors its host hears) against the local dev runtime."""
 import os
 from pathlib import Path
 import subprocess

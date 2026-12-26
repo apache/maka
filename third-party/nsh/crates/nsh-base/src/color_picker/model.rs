@@ -405,7 +405,7 @@ pub(crate) fn parse(text: &str) -> Option<ParsedColor> {
     };
     let finite = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite());
     let mut parts = channels
-        .split([' ', ','])
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
         .filter(|p| !p.is_empty())
         .map(|p| finite(p.trim_end_matches('%')));
     let triple = [parts.next()??, parts.next()??, parts.next()??];
@@ -689,6 +689,14 @@ mod tests {
         let half = blue.with_channel(ColorSpace::Rgb, ColorChannel::Alpha, 50.0);
         assert_eq!(half.format(ColorFormat::Hex), "#2563eb80");
         assert_eq!(half.format(ColorFormat::Rgb), "rgb(37 99 235 / 0.5)");
+    }
+
+    #[test]
+    fn pasted_hsb_accepts_whitespace_between_channels() {
+        let color = parse("hsb(210 50% 60% / 25%)").unwrap();
+        for text in ["hsb(210\t50%\n60% / 25%)", "hsb(\n210,\r\n50%,\t60% / 25%)"] {
+            assert_eq!(parse(text), Some(color));
+        }
     }
 
     #[test]

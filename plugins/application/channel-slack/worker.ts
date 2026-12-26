@@ -34,6 +34,8 @@ import {
   callAppsConnectionsOpen,
   callAuthTest,
   callChatPostMessage,
+  callReactionsAdd,
+  callReactionsRemove,
   decodeSocketModeEnvelope,
   isChannelMessageNeedingBotUserId,
   normalizeSlackApiBaseUrl,
@@ -173,7 +175,7 @@ export interface RuntimeTimers {
 }
 
 export interface SlackDiagnosticEvent {
-  scope: 'pairing_guidance' | 'bot_identity' | 'socket_mode';
+  scope: 'pairing_guidance' | 'bot_identity' | 'socket_mode' | 'ack_reaction';
   accountId: string;
   message: string;
 }
@@ -330,6 +332,11 @@ export class SlackAccountWorker {
   private readonly dedup = new BoundedDedupCache(SLACK_MAX_SEEN_EVENT_IDS);
   private readonly sentChunkProgress = new Map<number, number>();
   private readonly pairingNoticeAt = new Map<string, number>();
+  private readonly ackReactions = new Map<
+    number,
+    { channel: string; timestamp: string; inFlight: Promise<boolean> }
+  >();
+  private readonly settledAckSequences = new Map<number, true>();
   private readonly inboundQueue: unknown[] = [];
 
   private stopped = false;
@@ -385,6 +392,8 @@ export class SlackAccountWorker {
     this.inboundQueue.length = 0;
     this.sentChunkProgress.clear();
     this.pairingNoticeAt.clear();
+    this.ackReactions.clear();
+    this.settledAckSequences.clear();
     this.dedup.clear();
     this.inboundSleeps.close();
     this.outboxPollSleeps.close();
@@ -803,6 +812,13 @@ export class SlackAccountWorker {
     this.dedup.add(msgKey);
 
     if (admission.outcome === 'accepted') {
+      if (admission.feedbackStage === 'accepted') {
+        this.scheduleAckReaction(
+          admission.sequence,
+          inbound.replyTarget.channel,
+          inbound.replyTarget.messageTs ?? inbound.ts,
+        );
+      }
       this.nudgeOutbox();
       return;
     }
@@ -810,6 +826,73 @@ export class SlackAccountWorker {
     if (admission.outcome === 'pairing_required') {
       this.schedulePairingGuidance(inbound);
     }
+  }
+
+  private scheduleAckReaction(sequence: number, channel: string, timestamp: string): void {
+    if (this.stopped || !this.config || !this.credentials) return;
+    if (
+      !channel ||
+      !timestamp ||
+      this.settledAckSequences.has(sequence) ||
+      this.ackReactions.has(sequence)
+    ) {
+      return;
+    }
+    const apiBaseUrl = this.config.apiBaseUrl;
+    const botToken = this.credentials.botToken;
+    const timeoutMs = this.options.httpTimeoutMs;
+    const inFlight = (async (): Promise<boolean> => {
+      try {
+        await callReactionsAdd(
+          this.http,
+          apiBaseUrl,
+          botToken,
+          { channel, timestamp },
+          { timeoutMs },
+        );
+        return true;
+      } catch (error) {
+        if (!this.stopped) {
+          this.emitDiagnostic(
+            'ack_reaction',
+            error instanceof Error ? error.message : 'ack_reaction_add_failed',
+          );
+        }
+        return false;
+      }
+    })();
+    setBounded(this.ackReactions, sequence, { channel, timestamp, inFlight });
+  }
+
+  private clearAckReaction(sequence: number): void {
+    setBounded(this.settledAckSequences, sequence, true);
+    const entry = this.ackReactions.get(sequence);
+    if (!entry) return;
+    this.ackReactions.delete(sequence);
+    if (this.stopped || !this.config || !this.credentials) return;
+    const apiBaseUrl = this.config.apiBaseUrl;
+    const botToken = this.credentials.botToken;
+    const timeoutMs = this.options.httpTimeoutMs;
+    void (async () => {
+      const added = await entry.inFlight;
+      if (!added || this.stopped) return;
+      try {
+        await callReactionsRemove(
+          this.http,
+          apiBaseUrl,
+          botToken,
+          { channel: entry.channel, timestamp: entry.timestamp },
+          { timeoutMs },
+        );
+      } catch (error) {
+        if (!this.stopped) {
+          this.emitDiagnostic(
+            'ack_reaction',
+            error instanceof Error ? error.message : 'ack_reaction_remove_failed',
+          );
+        }
+      }
+    })();
   }
 
   private schedulePairingGuidance(inbound: ParsedSlackInboundMessage): void {
@@ -872,8 +955,16 @@ export class SlackAccountWorker {
 
         let maxTerminalSeq = 0;
         for (const fb of pulled.feedback) {
-          if ((fb.stage === 'completed' || fb.stage === 'failed') && fb.sequence > maxTerminalSeq) {
-            maxTerminalSeq = fb.sequence;
+          if (fb.stage === 'accepted') {
+            const target = parseReplyTarget(fb.replyTarget);
+            if (target?.messageTs) {
+              this.scheduleAckReaction(fb.sequence, target.channel, target.messageTs);
+            }
+          } else if (fb.stage === 'completed' || fb.stage === 'failed') {
+            this.clearAckReaction(fb.sequence);
+            if (fb.sequence > maxTerminalSeq) {
+              maxTerminalSeq = fb.sequence;
+            }
           }
         }
         if (maxTerminalSeq > 0) {

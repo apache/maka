@@ -19,6 +19,7 @@
 
 import { Buffer } from 'buffer';
 import type { TextViewDocument } from 'nsh/base';
+import { parseMarkdownLink } from './markdownLink.ts';
 import { visitDocumentLinks } from './documentLinks.ts';
 import { isMacOsAppBundlePath, localDesktop, type FileActions } from './fileActions.ts';
 import type { Host } from './host';
@@ -40,16 +41,15 @@ export function isCopyableLinkUrl(url: string | null | undefined): url is string
   return typeof url === 'string' && url.trim().length > 0;
 }
 
-function diskLink(host: Host, url: string | null | undefined, os?: string) {
+function diskLink(url: string | null | undefined, os?: string) {
   if (!isCopyableLinkUrl(url)) return;
   try {
-    const link = host.markdownLink(url);
+    const link = parseMarkdownLink(url);
     if (link.kind !== 'disk') return;
     const path = Buffer.from(link.pathBytes, 'base64').toString('utf8');
     const directory = /(?:^|[\\/])\.{1,2}$|[\\/]$/.test(path) || isMacOsAppBundlePath(path, os);
     return { pathBytes: link.pathBytes, directory };
   } catch {
-    // The native parser rejects unsupported schemes and non-local file authorities.
     return;
   }
 }
@@ -62,7 +62,7 @@ export function linkFileActions(
   os?: string,
 ): FileActions {
   if (!host || !sessionId || !localDesktop(host, idiom)) return {};
-  const link = diskLink(host, url, os);
+  const link = diskLink(url, os);
   if (!link) return {};
   const { pathBytes, directory } = link;
   const resolve = () => host.query('agent', 'resolveFileLink', { sessionId, pathBytes });
@@ -86,7 +86,7 @@ export function markdownFileMenu(
   let canOpen = Boolean(host.openWorkspaceFile);
   visitDocumentLinks(parse(markdown), (node) => {
     if (hasOther || node.type !== 'link' || !isCopyableLinkUrl(node.url)) return;
-    const link = diskLink(host, node.url, os);
+    const link = diskLink(node.url, os);
     if (!link) {
       hasOther = true;
       return;

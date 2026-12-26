@@ -8,20 +8,23 @@
 //! by absolute path; a JS call also checks each file as
 //! `fs/promises` reads it, `System::readable_file`), and the platform shows
 //! its share sheet: iOS's `UIActivityViewController`, macOS'
-//! `NSSharingServicePicker`, Android's chooser over `Intent.ACTION_SEND`,
-//! the browser's `navigator.share`. The share ends once: shared (with the
-//! target the user chose, where the platform names it), dismissed, or why
-//! it could not share ([`ShareError`]). One share is open per engine: a
-//! new one answers the one still open as dismissed at once. iOS and macOS
-//! show the new sheet in the earlier one's place, while on Android and the
-//! web the earlier sheet stays until the user closes it (a browser refuses
-//! the new share meanwhile).
+//! `NSSharingServicePicker`, Windows' `DataTransferManager`, Android's
+//! chooser over `Intent.ACTION_SEND`, the browser's `navigator.share`. The
+//! share ends once: shared (with the target the user chose, where the
+//! platform names it), dismissed, or why it could not share
+//! ([`ShareError`]). One share is open per engine: a new one answers the
+//! one still open as dismissed at once. iOS, macOS and Windows show the new
+//! sheet in the earlier one's place, while on Android and the web the
+//! earlier sheet stays until the user closes it (a browser refuses the new
+//! share meanwhile).
 //!
 //! What `shared` means is as much as the platform knows: on iOS the target
 //! finished sharing; on macOS the service reported it finished, or it
 //! reported nothing and the user came back to the window from it (with a
-//! mail draft still open, too); Android tells only which app the user
-//! chose; the web, that `navigator.share` resolved.
+//! mail draft still open, too); on Windows the system reported
+//! `ShareCompleted`, or the user chose a target and returned to the window
+//! (or the window closed); Android tells only which app the user chose; the
+//! web, that `navigator.share` resolved.
 //!
 //! The `share` capability guards it when the app declares capabilities:
 //! `Share.show` throws `ERR_ACCESS_DENIED` without it (checked against the
@@ -30,18 +33,22 @@
 //! [`nsh_core::element::access`]). Rust code that runs on no engine's
 //! thread is trusted and not checked.
 //!
+//! A host can supply its own sheet with [`set_backend`]. The module still
+//! checks the request and replaces an open share in the same engine.
+//!
 //! # Platforms
 //!
 //! Each platform is one file of this directory, on the platform crates'
 //! extension points: `ios.rs` (UIKit, presented over the surface's top
 //! controller, a popover at the anchor's view on an iPad), `macos.rs`
-//! (AppKit's share menu below the anchor's view), `android.rs` (the
-//! chooser started for a result, the chosen app heard through a broadcast,
-//! files served as `content:` URIs of the app's own storage), `web.rs`
-//! (`navigator.share`, through wasm-bindgen). Elsewhere there is no share
-//! sheet: [`available`] is false and a share fails with
-//! `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. That is Windows, Linux, GPUI,
-//! the terminal host on every OS, and headless runs without the fake.
+//! (AppKit's share menu below the anchor's view), `winrt.rs` (Windows'
+//! `DataTransferManager` bound to the surface's visible top-level `HWND`),
+//! `android.rs` (the chooser started for a result, the chosen app heard
+//! through a broadcast, files served as `content:` URIs of the app's own
+//! storage), `web.rs` (`navigator.share`, through wasm-bindgen). Elsewhere
+//! there is no share sheet: [`available`] is false and a share fails with
+//! `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. That is Linux, GPUI, the terminal
+//! host on every OS, and headless runs without the fake.
 //!
 //! Headless runs (`nsh test`) use the module's fake share sheet, which the
 //! test answers through `nsh/test`'s `app.fake("nsh-extra/share", method,
@@ -64,14 +71,19 @@ mod macos;
 // Its answers are tested on every target.
 #[cfg(any(target_arch = "wasm32", test))]
 mod web;
+// Its pure helpers and watchdog state machine are tested on every target.
+#[cfg(any(target_os = "windows", test))]
+mod winrt;
 
 use std::{
     collections::HashMap,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
 };
 
 use nsh_core::{
@@ -91,11 +103,14 @@ use self::macos as platform;
     target_os = "ios",
     target_os = "macos",
     target_os = "android",
+    target_os = "windows",
     target_arch = "wasm32"
 )))]
 use self::none as platform;
 #[cfg(target_arch = "wasm32")]
 use self::web as platform;
+#[cfg(target_os = "windows")]
+use self::winrt as platform;
 pub(crate) use self::{fake::FakeShare, js::Share};
 
 /// The most bytes of text (and of a title) one share carries.
@@ -183,6 +198,13 @@ impl ShareRequest {
         self
     }
 
+    /// Hosts and built-in sheets both treat empty text and titles as absent.
+    fn normalized(mut self) -> Self {
+        self.text = self.text.filter(|text| !text.is_empty());
+        self.title = self.title.filter(|title| !title.is_empty());
+        self
+    }
+
     /// Checks the request: something to share, text and title of at most
     /// [`MAX_TEXT_BYTES`], an absolute URL of a scheme that is shared (not
     /// `javascript:`, `data:`, `file:`, ...) of at most [`MAX_URL_BYTES`],
@@ -265,10 +287,10 @@ pub(crate) struct ShareSheet {
 impl ShareSheet {
     /// What `request` shows.
     fn new(request: ShareRequest) -> Self {
-        let present = |value: Option<String>| value.filter(|value| !value.is_empty());
+        let request = request.normalized();
         Self {
-            title: present(request.title),
-            text: present(request.text),
+            title: request.title,
+            text: request.text,
             url: request.url,
             files: request
                 .files
@@ -281,7 +303,10 @@ impl ShareSheet {
 
     /// The text a platform that shares one string shares: the text and
     /// the URL, on lines of their own (Android's `EXTRA_TEXT`).
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows", test)),
+        allow(dead_code)
+    )]
     pub(crate) fn combined_text(&self) -> Option<String> {
         match (&self.text, &self.url) {
             (Some(text), Some(url)) if !text.is_empty() => Some(format!("{text}\n{url}")),
@@ -314,8 +339,9 @@ fn common_type(a: &str, b: &str) -> String {
 pub enum ShareAction {
     /// The user shared: the target finished (iOS), the service reported
     /// it finished or the user came back from one that reported nothing
-    /// (macOS), the user chose an app (Android), `navigator.share`
-    /// resolved (the web).
+    /// (macOS), the system reported `ShareCompleted` or the user returned
+    /// after choosing a target (Windows), the user chose an app (Android),
+    /// `navigator.share` resolved (the web).
     Shared,
     /// The user closed the share sheet without sharing (or another share
     /// replaced it).
@@ -341,13 +367,14 @@ pub struct ShareOutcome {
     pub action: ShareAction,
     /// The target the user chose, where the platform names it (iOS's
     /// activity type, `com.apple.UIKit.activity.Mail`; Android's package;
-    /// macOS's service title); `None` elsewhere and when dismissed.
+    /// macOS's service title; Windows' application name or
+    /// `AppUserModelId`); `None` elsewhere and when dismissed.
     pub target: Option<String>,
 }
 
 impl ShareOutcome {
     /// Shared, to `target` where the platform names it.
-    pub(crate) fn shared(target: Option<String>) -> Self {
+    pub fn shared(target: Option<String>) -> Self {
         Self {
             action: ShareAction::Shared,
             target,
@@ -355,7 +382,7 @@ impl ShareOutcome {
     }
 
     /// Dismissed without sharing.
-    pub(crate) fn dismissed() -> Self {
+    pub fn dismissed() -> Self {
         Self {
             action: ShareAction::Dismissed,
             target: None,
@@ -377,7 +404,7 @@ pub struct ShareError {
 
 impl ShareError {
     /// A failure with `message` and no code.
-    pub(crate) fn failed(message: impl Into<String>) -> Self {
+    pub fn failed(message: impl Into<String>) -> Self {
         Self {
             code: None,
             message: message.into(),
@@ -386,7 +413,7 @@ impl ShareError {
 
     /// The platform has no share sheet, or none for this content (a
     /// browser that shares no files).
-    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
+    pub fn unavailable(message: impl Into<String>) -> Self {
         Self {
             code: Some(codes::UNAVAILABLE.into()),
             message: message.into(),
@@ -465,18 +492,24 @@ impl Reply {
         let Some(sender) = sender else {
             return false;
         };
-        let mut open = open();
-        if open.get(&self.0.owner).is_some_and(|r| r.0.id == self.0.id) {
-            open.remove(&self.0.owner);
-        }
-        drop(open);
+        self.remove();
         // The app may have stopped waiting; nothing else to do then.
         let _ = sender.send(result);
         true
     }
 
+    fn remove(&self) {
+        let mut open = open();
+        if open.get(&self.0.owner).is_some_and(|r| r.0.id == self.0.id) {
+            open.remove(&self.0.owner);
+        }
+    }
+
     /// Whether the share was answered (or replaced).
-    #[cfg_attr(not(any(target_os = "ios", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "ios", target_os = "macos", target_os = "windows")),
+        allow(dead_code)
+    )]
     pub(crate) fn is_answered(&self) -> bool {
         self.0
             .sender
@@ -494,16 +527,46 @@ fn open() -> MutexGuard<'static, HashMap<Option<EngineId>, Reply>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What shows the share sheets in place of the platform: the fake of
-/// headless runs ([`FakeShare`], installed by the test driver).
-static BACKEND: RwLock<Option<FakeShare>> = RwLock::new(None);
+// Unlike the platform callbacks, a host future lives inside the caller's
+// task. Remove its entry on completion and when that task is cancelled.
+struct HostShare(Reply);
 
-fn backend() -> Option<FakeShare> {
+impl Drop for HostShare {
+    fn drop(&mut self) {
+        self.0.remove();
+    }
+}
+
+/// The host's result when the user shares, dismisses the sheet or cannot share.
+pub type ShareFuture = Pin<Box<dyn Future<Output = Result<ShareOutcome, ShareError>> + Send>>;
+
+/// Shows a host's share sheet in place of the platform's.
+pub trait ShareBackend: Send + Sync {
+    /// Whether this host can present a sheet. If false, [`show`] fails with
+    /// [`ShareError::unavailable`] without asking the host to present one.
+    fn available(&self) -> bool;
+
+    /// Presents a checked request without blocking the engine. Resolve with
+    /// [`ShareOutcome::dismissed`] when the user cancels. A later share in
+    /// the same engine dismisses this one and drops its pending future.
+    fn show(&self, request: ShareRequest) -> ShareFuture;
+}
+
+static BACKEND: RwLock<Option<Arc<dyn ShareBackend>>> = RwLock::new(None);
+
+fn backend() -> Option<Arc<dyn ShareBackend>> {
     BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-fn set_backend(backend: Option<FakeShare>) {
-    *BACKEND.write().unwrap_or_else(|e| e.into_inner()) = backend;
+/// Sets the share sheet for subsequent requests across the process.
+/// Pass `None` to restore the platform's sheet. Open shares stay with the original host.
+pub fn set_backend(backend: Option<Arc<dyn ShareBackend>>) {
+    // A host may call back into the module from its destructor.
+    let old = std::mem::replace(
+        &mut *BACKEND.write().unwrap_or_else(|e| e.into_inner()),
+        backend,
+    );
+    drop(old);
 }
 
 /// Whether the calling engine draws in a terminal (the TUI host, on any
@@ -515,14 +578,15 @@ fn in_terminal() -> bool {
 }
 
 /// Whether the system's share sheet shows here (TS: `Share.available()`):
-/// the platform has one (iOS, Android, macOS with AppKit, browsers with
+/// a [`ShareBackend`] or the platform provides one (iOS, Android, macOS with
+/// AppKit, Windows with `DataTransferManager`, browsers with
 /// `navigator.share`) and the app's capabilities grant `share`. In a task.
 pub async fn available() -> bool {
     if nsh_core::element::access().is_some_and(|access| !access.allows_share()) {
         return false;
     }
     match backend() {
-        Some(fake) => fake.available(),
+        Some(backend) => backend.available(),
         None if in_terminal() => false,
         None => platform::available().await,
     }
@@ -548,49 +612,71 @@ pub async fn show(request: ShareRequest) -> Result<ShareOutcome, ShareError> {
     }
     request.check().map_err(ShareError::failed)?;
     let owner = nsh_core::element::engine_id();
-    let (reply, answer) = Reply::new(owner);
+    let (reply, mut answer) = Reply::new(owner);
     // One sheet at a time: the one still open ends as dismissed, so a
     // sheet the platform never answers cannot hold every later share back.
     let earlier = open().insert(owner, reply.clone());
     if let Some(earlier) = earlier {
         earlier.send(Ok(ShareOutcome::dismissed()));
     }
-    let sheet = ShareSheet::new(request);
+    // Keep the host alive until it answers, even if a new one takes over.
+    let host = backend();
+    match &host {
+        Some(host) if host.available() => {
+            let _open = HostShare(reply);
+            let mut result = host.show(request.normalized());
+            // A replacement wakes us even if the host never answers. Prefer
+            // that dismissal over a late answer ready on the same poll.
+            return std::future::poll_fn(|cx| {
+                if let Poll::Ready(replaced) = Pin::new(&mut answer).poll(cx) {
+                    return Poll::Ready(replaced.unwrap_or_else(|_| Err(sheet_gone())));
+                }
+                result.as_mut().poll(cx)
+            })
+            .await;
+        }
+        Some(_) => none::show(ShareSheet::new(request), reply),
+        None => show_platform(ShareSheet::new(request), reply),
+    }
+    answer.await.unwrap_or_else(|_| Err(sheet_gone()))
+}
+
+fn sheet_gone() -> ShareError {
+    ShareError::failed("share: the share sheet went away")
+}
+
+fn show_platform(sheet: ShareSheet, reply: Reply) {
+    if in_terminal() {
+        return none::show(sheet, reply);
+    }
     // The sheet's part runs on its own, and the share ends with the first
     // answer: a sheet may stay up past it (Android waits for the chooser to
     // close, a browser for `navigator.share` to settle), and the next share
     // answers this one at once while it is still up. The part ends with the
     // owner the share was started under, as the share itself does.
-    match backend() {
-        Some(fake) => drop(nsh_core::element::spawn(async move {
-            fake.show(sheet, reply).await;
-        })),
-        None if in_terminal() => none::show(sheet, reply),
-        // Where no platform sheet exists, `platform` is `none`, which
-        // answers at once and has nothing to spawn.
-        #[cfg(not(any(
-            target_os = "ios",
-            target_os = "macos",
-            target_os = "android",
-            target_arch = "wasm32"
-        )))]
-        None => platform::show(sheet, reply),
-        #[cfg(any(
-            target_os = "ios",
-            target_os = "macos",
-            target_os = "android",
-            target_arch = "wasm32"
-        ))]
-        None => drop(nsh_core::element::spawn(platform::show(sheet, reply))),
-    }
-    answer
-        .await
-        .unwrap_or_else(|_| Err(ShareError::failed("share: the share sheet went away")))
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        target_arch = "wasm32"
+    ))]
+    drop(nsh_core::element::spawn(platform::show(sheet, reply)));
+
+    // Where no platform sheet exists, `none` answers without an engine.
+    #[cfg(not(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        target_arch = "wasm32"
+    )))]
+    platform::show(sheet, reply);
 }
 
-/// Where NSH shows no share sheet: Windows, Linux, the terminal host on
-/// every OS ([`in_terminal`]) and headless runs (whose shares the fake
-/// answers when the test installs it, [`FakeShare`]).
+/// Where NSH shows no share sheet: Linux, the terminal host on every OS
+/// ([`in_terminal`]) and headless runs (whose shares the fake answers when
+/// the test installs it, [`FakeShare`]).
 mod none {
     use super::{Reply, ShareError, ShareSheet};
 
@@ -599,6 +685,7 @@ mod none {
             target_os = "ios",
             target_os = "macos",
             target_os = "android",
+            target_os = "windows",
             target_arch = "wasm32"
         ),
         allow(dead_code)

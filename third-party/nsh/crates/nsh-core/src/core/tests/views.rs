@@ -503,6 +503,186 @@ fn if_makes_the_branch_it_flips_to_in_place_and_drops_the_other() {
     assert_eq!(CLEANED.with(Cell::get), 1, "the branch's cleanup ran");
 }
 
+/// What the first row of a page has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum First {
+    Plain,
+    Ref,
+    Alert,
+    Focus,
+    /// A plain row; the page after animates the layout once it rendered.
+    Animated,
+}
+
+thread_local! {
+    static PAGE_ROWS: Cell<usize> = const { Cell::new(0) };
+    static PAGE_FIRST: Cell<First> = const { Cell::new(First::Plain) };
+}
+
+/// Two pages, the first of `PAGE_ROWS` rows.
+#[component]
+fn Pages() -> impl IntoElement {
+    let second = signal(false);
+    view()
+        .on_press(move |_: &()| second.update(|v| *v = !*v))
+        .child(
+            when(second, || {
+                if PAGE_FIRST.get() == First::Animated {
+                    crate::element::after_render(|| {
+                        crate::element::animate_layout(crate::LayoutAnimation {
+                            create: None,
+                            update: None,
+                            delete: Some(crate::LayoutTransition::new(
+                                crate::LayoutCurve::EaseOut,
+                                150.0,
+                            )),
+                        });
+                    });
+                }
+                view().child(text("second"))
+            })
+            .otherwise(|| {
+                let row = element_ref();
+                view().child(each(
+                    || (0..PAGE_ROWS.get()).collect::<Vec<_>>(),
+                    |i: &usize| *i,
+                    move |i, _| {
+                        let el = view().child(text(move || format!("row {}", i.get())));
+                        match PAGE_FIRST.get() {
+                            _ if i.get_untracked() > 0 => el,
+                            First::Plain | First::Animated => el,
+                            First::Ref => el.element_ref(&row),
+                            First::Alert => el.role(crate::AccessibilityRole::Alert),
+                            First::Focus => el.focusable(true).on_blur(|_: &_| {}),
+                        }
+                    },
+                ))
+            }),
+        )
+}
+
+/// Flips the pages and returns the counts of `Remove` and `Delete` items of
+/// the commit, and whether it left a page to release.
+fn flip_page(c: &mut Core<FakeEngine>, host: NodeId) -> (usize, usize, bool) {
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let (removed, deleted) = gone(&batch);
+    (removed, deleted, c.has_parted_pages())
+}
+
+fn gone(batch: &MountBatch) -> (usize, usize) {
+    let count = |f: fn(&MountItem) -> bool| batch.items.iter().filter(|i| f(i)).count();
+    (
+        count(|i| matches!(i, MountItem::Remove { .. })),
+        count(|i| matches!(i, MountItem::Delete { .. })),
+    )
+}
+
+fn mount_pages(rows: usize, first: First, parting: bool) -> (Core<FakeEngine>, NodeId) {
+    PAGE_ROWS.set(rows);
+    PAGE_FIRST.set(first);
+    let mut c = core();
+    c.set_page_parting(parting);
+    c.mount_root(&Root::of::<Pages>());
+    let host = root_host(&c.commit().unwrap());
+    (c, host)
+}
+
+#[test]
+fn a_large_page_replaced_is_released_by_the_commit_after() {
+    let (mut c, host) = mount_pages(100, First::Plain, true);
+    let nodes = c.nodes.len();
+    // The page's view becomes the next page's; its 100 rows of a view and
+    // a text leave it.
+    assert_eq!(flip_page(&mut c, host), (100, 0, true));
+    let batch = c.commit().expect("the release");
+    assert_eq!(gone(&batch), (0, 200));
+    assert_eq!(batch.items.len(), 200, "nothing else changes");
+    assert!(!c.has_parted_pages());
+    assert!(c.commit().is_none(), "nothing is left to do");
+    assert!(c.components.regions.len() <= 2, "its regions went");
+    let second = c.nodes.len();
+    // There and back again: nothing is kept of either page.
+    for _ in 0..3 {
+        flip_page(&mut c, host);
+        c.commit();
+        assert_eq!(c.nodes.len(), nodes);
+        flip_page(&mut c, host);
+        c.commit();
+    }
+    // Flipped back by the commit that releases it: a new page all the same.
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert!(c.has_parted_pages());
+    c.commit();
+    assert_eq!(c.nodes.len(), second);
+}
+
+#[test]
+fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
+    // Small, not asked for, or one something may still look at.
+    for (rows, first, parting) in [
+        (10, First::Plain, true),
+        (100, First::Plain, false),
+        (100, First::Ref, true),
+        (100, First::Alert, true),
+        (100, First::Focus, true),
+        (100, First::Animated, true),
+    ] {
+        let (mut c, host) = mount_pages(rows, first, parting);
+        if first == First::Focus {
+            let row = c
+                .nodes
+                .iter()
+                .find(|n| n.1.events.contains(EventKind::Blur));
+            let row = row.expect("the row that hears a blur").1.id;
+            c.set_states(row, crate::tailwind::state::FOCUSED);
+            c.commit();
+        }
+        let (removed, deleted, left) = flip_page(&mut c, host);
+        assert_eq!((deleted, left), (2 * rows, false), "{rows} {first:?}");
+        // The animation comes once the page was parted with.
+        let parted = if first == First::Animated { rows } else { 0 };
+        assert_eq!(removed, parted, "{rows} {first:?}");
+    }
+}
+
+/// A focusable view and a large page beside it, which leave together.
+#[component]
+fn FocusBesidePage() -> impl IntoElement {
+    let on = signal(true);
+    view()
+        .on_press(move |_: &()| on.set(false))
+        .child(when(on, || view().focusable(true).on_blur(|_: &_| {})))
+        .child(when(on, || {
+            view().children((0..100).map(|i| view().child(text(format!("row {i}")))))
+        }))
+}
+
+#[test]
+fn a_large_page_leaves_after_the_view_with_the_focus() {
+    let mut c = core();
+    c.set_page_parting(true);
+    c.mount_root(&Root::of::<FocusBesidePage>());
+    let host = root_host(&c.commit().unwrap());
+    let focused = c
+        .nodes
+        .iter()
+        .find(|n| n.1.events.contains(EventKind::Blur));
+    let focused = focused.expect("the view that hears a blur").1.id;
+    c.set_states(focused, crate::tailwind::state::FOCUSED);
+    c.commit();
+    // The focused view is freed first: the page is asked about a focus
+    // whose node is gone.
+    let (_, deleted, left) = flip_page(&mut c, host);
+    assert_eq!((deleted, left), (1, true));
+    let batch = c.commit().expect("the release");
+    assert_eq!(gone(&batch), (0, 201));
+    assert!(c.focus.is_none());
+}
+
 /// Flips its branch there and back in one listener: each branch is a
 /// component with a prop.
 #[derive(Default)]
@@ -1043,6 +1223,204 @@ fn an_order_watch_looks_again_only_at_moves_among_its_elements() {
     c.commit().unwrap();
     assert_eq!(LOOKS.with(Cell::get), looks + 1, "a move inside the group");
     assert_eq!(HEARD.with(|h| h.borrow().clone()), [vec![2, 0, 1]]);
+}
+
+thread_local! {
+    static OPEN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    static AWAY: std::cell::RefCell<Vec<Vec<bool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FlapProps {
+    open: crate::element::Prop<bool>,
+    children: Children,
+}
+
+/// Places its children, made whether or not it does, in a view of its own
+/// while open.
+#[component]
+fn Flap(props: FlapProps) -> impl IntoElement {
+    view().child(when(props.open, move || view().child(props.children)))
+}
+
+/// Two watched elements beside one a flap shows.
+#[component]
+fn FlappedRows() -> impl IntoElement {
+    let refs: Vec<crate::element::ElementRef> = (0..3).map(|_| element_ref()).collect();
+    let open = signal(true);
+    OPEN.with(|o| o.set(Some(open)));
+    let (listed, seen) = (refs.clone(), std::cell::RefCell::new(vec![false; 3]));
+    let _ = crate::element::watch_placement(
+        move || listed.clone(),
+        move |_, away| {
+            if *seen.borrow() == away {
+                return false;
+            }
+            *seen.borrow_mut() = away.to_vec();
+            AWAY.with(|a| a.borrow_mut().push(away.to_vec()));
+            true
+        },
+    );
+    view()
+        .child(view().element_ref(&refs[0]))
+        .child(flap().open(open).child(view().element_ref(&refs[1])))
+        .child(view().element_ref(&refs[2]))
+}
+
+#[test]
+fn a_placement_watch_hears_an_element_leave_with_a_released_wrapper_and_come_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedRows>(|| ()));
+    c.commit().unwrap();
+    assert!(AWAY.with(|a| a.borrow().is_empty()), "all in the tree");
+    for shown in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+    }
+    assert_eq!(
+        AWAY.with(|a| a.borrow().clone()),
+        [vec![false, true, false], vec![false; 3]]
+    );
+}
+
+thread_local! {
+    static STOPS: Cell<Option<[crate::element::ElementRef; 2]>> = const { Cell::new(None) };
+}
+
+/// A flapped element and one that takes the focus only while the first is
+/// out of the tree, as a group's stop moves on.
+#[component]
+fn FlappedStop() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let (open, away) = (signal(true), signal(false));
+    OPEN.with(|o| o.set(Some(open)));
+    STOPS.with(|s| s.set(Some(refs)));
+    let _ = crate::element::watch_placement(
+        move || refs.to_vec(),
+        move |_, out| {
+            let changed = away.get_untracked() != out[0];
+            away.set(out[0]);
+            changed
+        },
+    );
+    view()
+        .child(flap().open(open).child(view().element_ref(&refs[0])))
+        .child(view().element_ref(&refs[1]).focusable(away))
+}
+
+/// An element, and an input that is enabled only once the first is laid out
+/// wide.
+#[component]
+fn MeasuredStop() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let (open, wide) = (signal(true), signal(false));
+    OPEN.with(|o| o.set(Some(open)));
+    STOPS.with(|s| s.set(Some(refs)));
+    crate::element::watch_measure(
+        move || refs[0].node(),
+        move |m, _| {
+            let now = m.frame.size.width > px(50.0);
+            if wide.get_untracked() != now {
+                wide.set(now);
+            }
+        },
+    );
+    view()
+        .child(
+            view()
+                .element_ref(&refs[0])
+                .focusable(true)
+                .h(px(10.0))
+                .w(move || if open.get() { px(10.0) } else { px(100.0) }),
+        )
+        .child(input().element_ref(&refs[1]).disabled(move || !wide.get()))
+}
+
+/// Mounts `C`, closes it and runs `ask` in the same commit: the ids of its
+/// two stops and the batch.
+fn close_and<C: crate::element::Component<Props = ()>>(
+    ask: impl FnOnce([crate::element::ElementRef; 2]),
+) -> ([NodeId; 2], Vec<MountItem>) {
+    let mut c = core();
+    c.mount_root(&Root::new::<C>(|| ()));
+    c.commit().unwrap();
+    let stops = STOPS.with(Cell::get).unwrap();
+    let ids = {
+        let _entered = c.components.runtime.enter();
+        let ids = stops.map(|s| s.node().unwrap());
+        OPEN.with(Cell::get).unwrap().set(false);
+        ask(stops);
+        ids
+    };
+    (ids, c.commit().unwrap().items)
+}
+
+/// The commands of `items`, in order.
+fn commands(items: &[MountItem]) -> Vec<(NodeId, crate::Command)> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Command { id, command } => Some((*id, command.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether view `id` takes the focus as its focus comes, by the items before.
+fn takes_focus_in_time(items: &[MountItem], id: NodeId) -> bool {
+    let focus = items
+        .iter()
+        .position(|i| {
+            matches!(i, MountItem::Command { id: to, command: crate::Command::Focus } if *to == id)
+        })
+        .expect("the focus goes out");
+    items[..focus]
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::ViewProps { id: to, props } if *to == id => Some(props.focus_stop(true)),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// The platforms take a batch's items in order, and refuse a focus to a view
+/// that does not take it yet: what a later round of the commit makes of the
+/// view goes out before its focus.
+#[test]
+fn a_focused_view_is_told_first_that_it_takes_the_focus() {
+    // What an order watch changes, at the end of the round.
+    let ([_, next], items) = close_and::<FlappedStop>(|[_, next]| next.focus());
+    assert!(takes_focus_in_time(&items, next), "{items:?}");
+    // What the layout changes.
+    let ([_, field], items) = close_and::<MeasuredStop>(|[_, field]| field.focus());
+    assert!(takes_focus_in_time(&items, field), "{items:?}");
+}
+
+/// The commands go out as the app gave them, the last word on the focus last.
+#[test]
+fn a_focus_waiting_for_its_view_keeps_its_place_among_the_commands() {
+    use crate::Command;
+    let ([first, field], items) = close_and::<MeasuredStop>(|[first, field]| {
+        field.focus();
+        field.set_selection(1, 2);
+        first.focus();
+        field.blur();
+    });
+    assert!(takes_focus_in_time(&items, field), "{items:?}");
+    assert_eq!(
+        commands(&items),
+        [
+            (field, Command::Focus),
+            (field, Command::SetSelection { start: 1, end: 2 }),
+            (first, Command::Focus),
+            (field, Command::Blur),
+        ]
+    );
 }
 
 thread_local! {
@@ -1605,7 +1983,7 @@ fn a_delay_wakes_the_last_waker_it_was_polled_with() {
     let _entered = c.components.runtime.enter();
     let first = Arc::new(Probe::default());
     let second = Arc::new(Probe::default());
-    let mut delay = Box::pin(timer(std::time::Duration::from_secs(60)));
+    let mut delay = std::pin::pin!(timer(std::time::Duration::from_secs(60)));
     for probe in [&first, &second] {
         let waker = std::task::Waker::from(probe.clone());
         assert!(
@@ -4037,12 +4415,12 @@ fn trailing_header_item_handlers_run_on_menu_and_drop_when_replaced() {
     assert_eq!(SELECTS.with(|c| c.get()), 2);
 }
 
-/// A selectable view's `selection_menu` reaches its view props as plain
-/// items and separators (roles, submenus and shortcuts left out), and a
-/// chosen item's `on_select` runs when the platform reports its id as
-/// the root's `Menu` event.
+/// A selectable view's `context_menu` reaches its view props as plain items,
+/// separators and the selection roles (other roles, submenus and shortcuts
+/// left out), and a chosen item's `on_select` runs when the platform reports
+/// its id as the root's `Menu` event.
 #[test]
-fn selection_menu_items_reach_the_view_and_run_when_chosen() {
+fn context_menu_items_reach_the_view_and_run_when_chosen() {
     use std::cell::Cell;
 
     use crate::{
@@ -4066,9 +4444,11 @@ fn selection_menu_items_reach_the_view_and_run_when_chosen() {
         fn view(_: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
             view()
                 .selectable(true)
-                .selection_menu(vec![
+                .context_menu(vec![
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Copy),
+                    MenuItem::role(MenuRole::SelectAll),
+                    MenuItem::role(MenuRole::Quit),
                     MenuItem::new("Highlight")
                         .shortcut("mod+h")
                         .on_select(|| CHOSEN.with(|c| c.set(c.get() + 1))),
@@ -4090,19 +4470,26 @@ fn selection_menu_items_reach_the_view_and_run_when_chosen() {
         .iter()
         .find_map(|i| match i {
             MountItem::ViewProps { props, .. } if props.selectable_view => {
-                Some(props.selection_menu.clone())
+                Some(props.context_menu.clone())
             }
             _ => None,
         })
-        .expect("the selectable view's props");
+        .expect("the selectable view's props")
+        .expect("its context menu");
     let [
+        PlatformItem::Action(copy),
+        PlatformItem::Action(select_all),
         PlatformItem::Action(highlight),
         PlatformItem::Separator,
         PlatformItem::Action(define),
     ] = &menu[..]
     else {
-        panic!("plain items and one separator between them: {menu:?}");
+        panic!("selection roles, plain items and one separator: {menu:?}");
     };
+    assert_eq!(copy.role, Some(MenuRole::Copy));
+    assert!(copy.label.is_empty());
+    assert_eq!(select_all.role, Some(MenuRole::SelectAll));
+    assert!(select_all.label.is_empty());
     assert_eq!(highlight.label, "Highlight");
     assert_eq!(highlight.shortcut, None);
     assert_ne!(highlight.id, 0);
@@ -4154,6 +4541,151 @@ fn a_native_component_from_rust_is_named() {
             if props.iter().any(|(k, _)| &**k == "items"))
     });
     assert!(props, "its props reach it");
+}
+
+/// A Rust component whose root is [`NativeHost`]: it makes that one on its
+/// own host, under a second id of that node.
+#[derive(Default)]
+struct NativeHostWrapper;
+
+impl Component for NativeHostWrapper {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        NativeHost::element(NativeHostProps {})
+    }
+}
+
+/// A Rust component whose root is a GPU view naming a registered renderer.
+#[derive(Default)]
+struct GpuViewHost;
+
+impl Component for GpuViewHost {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        crate::element::gpu_view()
+            .renderer_named("test/scene")
+            .prop("exposure", serde_json::json!(1.5))
+            .flex_1()
+    }
+}
+
+/// A Rust component whose root is [`GpuViewHost`].
+#[derive(Default)]
+struct GpuViewHostWrapper;
+
+impl Component for GpuViewHostWrapper {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        GpuViewHost::element(NativeHostProps {})
+    }
+}
+
+/// A view holding [`NativeHostWrapper`].
+#[derive(Default)]
+struct NativeHostParent;
+
+impl Component for NativeHostParent {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(NativeHostWrapper::element(NativeHostProps {}))
+    }
+}
+
+/// A view holding [`GpuViewHostWrapper`].
+#[derive(Default)]
+struct GpuViewHostParent;
+
+impl Component for GpuViewHostParent {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(GpuViewHostWrapper::element(NativeHostProps {}))
+    }
+}
+
+/// The id of the view `pred` picks out of `items`, once.
+fn the_view(items: &[MountItem], what: &str, pred: impl Fn(&MountItem) -> bool) -> NodeId {
+    let ids: Vec<NodeId> = items
+        .iter()
+        .filter(|i| pred(i))
+        .filter_map(MountItem::view)
+        .collect();
+    let [id] = ids[..] else {
+        panic!("one {what}: {items:#?}");
+    };
+    id
+}
+
+/// A native component made by a component whose root is another component
+/// is named to the platform under the id its view was made with, not the
+/// nested component's other id for that node.
+#[test]
+fn a_native_component_under_a_component_root_is_named_by_its_view_id() {
+    let mut c = core();
+    c.mount_root(&Root::new::<NativeHostParent>(|| NativeHostProps {}));
+    let items = c.commit().unwrap().items;
+    let made = the_view(&items, "native view", |i| {
+        matches!(
+            i,
+            MountItem::Create {
+                kind: ViewKind::Native,
+                ..
+            }
+        )
+    });
+    let named = the_view(
+        &items,
+        "component name",
+        |i| matches!(i, MountItem::Component { name, .. } if &**name == "test.native"),
+    );
+    let props = the_view(&items, "component props", |i| {
+        matches!(i, MountItem::ComponentProps { props, .. }
+            if props.iter().any(|(k, _)| &**k == "items"))
+    });
+    assert_eq!(named, made, "{items:#?}");
+    assert_eq!(props, made, "{items:#?}");
+}
+
+/// A GPU view made by a component whose root is another component gets
+/// its renderer under the id its view was made with.
+#[test]
+fn a_gpu_view_under_a_component_root_gets_its_renderer_by_its_view_id() {
+    let mut c = core();
+    let source = crate::gpu::GpuSource::new(1_u8);
+    let mut registry = crate::element::Registry::new();
+    registry.gpu_renderer_source("test/scene", source.clone());
+    c.set_components(registry);
+    c.mount_root(&Root::new::<GpuViewHostParent>(|| NativeHostProps {}));
+    let items = c.commit().unwrap().items;
+    let gpu = the_view(
+        &items,
+        "renderer",
+        |i| matches!(i, MountItem::GpuView { source: Some(s), .. } if *s == source),
+    );
+    let props = the_view(&items, "GPU view props", |i| {
+        matches!(i, MountItem::ComponentProps { props, .. }
+            if props.iter().any(|(k, _)| &**k == "exposure"))
+    });
+    assert_eq!(gpu, props, "{items:#?}");
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, MountItem::Create { id, .. } if *id == gpu)),
+        "the renderer names a view that was made: {items:#?}"
+    );
 }
 
 /// A Rust component that binds a native component's prop.
@@ -6407,6 +6939,324 @@ fn jss_shortcuts_bound_before_any_view_stay_beside_the_views() {
     assert!(listening(&c));
 }
 
+/// Escape bound three times; the newest only passes it on.
+#[component]
+fn PassesOn() -> impl IntoElement {
+    use crate::keymap::When;
+    let ran = signal(String::new());
+    let always = || KeyOptions {
+        when: When::Always,
+        ..Default::default()
+    };
+    on_key_with("escape", always(), move |_| ran.update(|r| r.push('a')));
+    on_key("escape", move |_| ran.update(|r| r.push('b')));
+    let own = Rc::new(std::cell::RefCell::new(
+        None::<crate::element::KeyBindingHandle>,
+    ));
+    let handle = crate::element::on_key_with_handle("escape", always(), {
+        let own = own.clone();
+        move |_| {
+            if let Some(handle) = own.borrow().as_ref() {
+                handle.pass_on();
+            }
+        }
+    });
+    *own.borrow_mut() = Some(handle);
+    view()
+        .child(text(move || format!("ran {}", ran.get())))
+        .child(input())
+}
+
+/// `key` bound only to pass it on, around an input in a dialog or not, in
+/// a window of the app's own or the main one.
+#[component]
+fn PassesOnAround(props: PassesOnAroundProps) -> impl IntoElement {
+    let PassesOnAroundProps { key, dialog, own } = props;
+    let content = move || {
+        let handle = Rc::new(std::cell::RefCell::new(
+            None::<crate::element::KeyBindingHandle>,
+        ));
+        let always = KeyOptions {
+            when: crate::keymap::When::Always,
+            ..Default::default()
+        };
+        let bound = crate::element::on_key_with_handle(&key, always, {
+            let handle = handle.clone();
+            move |_| {
+                if let Some(handle) = handle.borrow().as_ref() {
+                    handle.pass_on();
+                }
+            }
+        });
+        *handle.borrow_mut() = Some(bound);
+        if dialog {
+            view().child(crate::element::modal().child(view().child(input())))
+        } else {
+            view().child(input())
+        }
+    };
+    if own {
+        view().child(crate::element::desktop::window().id("own").content(content))
+    } else {
+        content()
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PassesOnAroundProps {
+    key: String,
+    dialog: bool,
+    own: bool,
+}
+
+#[test]
+fn a_passed_on_escape_nothing_takes_goes_back_only_in_a_dialog() {
+    for (key, dialog, focused, backs) in [
+        ("escape", true, true, 1),
+        ("escape", true, false, 1),
+        ("escape", false, true, 0),
+        ("shift+escape", true, true, 0),
+        ("ctrl+s", true, true, 0),
+    ] {
+        for own in [false, true] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            c.mount_root(&Root::new::<PassesOnAround>(move || PassesOnAroundProps {
+                key: key.into(),
+                dialog,
+                own,
+            }));
+            let (passing, input) = passing_binding_and_input(&c.commit().unwrap());
+            let window = c.key_window(c.key(input).unwrap());
+            assert_eq!(window != ROOT_ID, own);
+            if focused {
+                c.set_states(input, crate::tailwind::state::FOCUSED);
+                c.commit();
+            }
+            assert!(fire_binding(&mut c, passing));
+            let went: Vec<NodeId> = c
+                .commit()
+                .iter()
+                .flat_map(|batch| &batch.items)
+                .filter_map(|i| match i {
+                    MountItem::Command {
+                        id,
+                        command: crate::Command::Back,
+                    } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                went,
+                vec![window; backs],
+                "{key}, dialog {dialog}, focused {focused}, own window {own}"
+            );
+        }
+    }
+}
+
+/// GTK reports no focus when a window that kept its own is active again: the
+/// last one reported may be in another window than the key.
+#[test]
+fn a_passed_on_escape_goes_back_in_the_window_of_its_binding() {
+    for own in [true, false] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        });
+        // The binding in one window, a dialog with an input in the other.
+        c.mount_root(&Root::new::<PassesOnBeside>(move || PassesOnBesideProps {
+            own,
+        }));
+        let batch = c.commit().unwrap();
+        let (passing, _) = passing_binding_and_input(&batch);
+        let (here, there): (Vec<NodeId>, Vec<NodeId>) = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Create {
+                    id,
+                    kind: crate::ViewKind::Input,
+                } => Some(*id),
+                _ => None,
+            })
+            .partition(|&id| (c.key_window(c.key(id).unwrap()) != ROOT_ID) == own);
+        let (here, there) = (here[0], there[0]);
+        let window = c.key_window(c.key(here).unwrap());
+        assert_eq!(window != ROOT_ID, own);
+        // The focus last reported is in the other window.
+        c.set_states(there, crate::tailwind::state::FOCUSED);
+        c.commit();
+        assert!(fire_binding(&mut c, passing));
+        let went: Vec<NodeId> = c
+            .commit()
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id,
+                    command: crate::Command::Back,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(went, [window], "own window {own}");
+    }
+}
+
+/// The app's Escape, bound to run while no input is edited, does with the last
+/// reported focus in another window's input.
+#[test]
+fn a_passed_on_key_ignores_an_input_edited_in_another_window() {
+    use crate::keymap::{KeyBinding, Keymap, Keystroke, When};
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        ..Default::default()
+    });
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::Keymap(std::sync::Arc::new(Keymap::new(vec![KeyBinding::new(
+                1,
+                escape,
+                When::NotEditing,
+                false,
+            )]))),
+        }],
+    );
+    c.mount_root(&Root::new::<PassesOnBeside>(|| PassesOnBesideProps {
+        own: true,
+    }));
+    let batch = c.commit().unwrap();
+    let (passing, _) = passing_binding_and_input(&batch);
+    let mut inputs = batch.items.iter().filter_map(|i| match i {
+        MountItem::Create {
+            id,
+            kind: crate::ViewKind::Input,
+        } => Some(*id),
+        _ => None,
+    });
+    let there = inputs
+        .find(|&id| c.key_window(c.key(id).unwrap()) == ROOT_ID)
+        .unwrap();
+    c.set_states(there, crate::tailwind::state::FOCUSED);
+    c.commit();
+    assert!(fire_binding(&mut c, passing));
+    c.commit();
+    assert_eq!(key_commands(&mut c), [1.0]);
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PassesOnBesideProps {
+    own: bool,
+}
+
+#[component]
+fn PassesOnBeside(props: PassesOnBesideProps) -> impl IntoElement {
+    let own = props.own;
+    let passes = PassesOnAroundProps {
+        key: "escape".into(),
+        dialog: true,
+        own,
+    };
+    let other = || crate::element::modal().child(view().child(input()));
+    let beside = if own {
+        view().child(other())
+    } else {
+        view().child(
+            crate::element::desktop::window()
+                .id("beside")
+                .content(move || view().child(other())),
+        )
+    };
+    view().child(beside).child(PassesOnAround::element(passes))
+}
+
+/// The newest binding of the table, and the input.
+fn passing_binding_and_input(batch: &MountBatch) -> (u32, NodeId) {
+    let binding = batch.items.iter().rev().find_map(|i| match i {
+        MountItem::Keymap(k) => k.bindings().last().map(|b| b.id),
+        _ => None,
+    });
+    let input = batch.items.iter().find_map(|i| match i {
+        MountItem::Create {
+            id,
+            kind: crate::ViewKind::Input,
+        } => Some(*id),
+        _ => None,
+    });
+    (binding.expect("a table"), input.expect("an input"))
+}
+
+fn key_commands(c: &mut Core<FakeEngine>) -> Vec<f64> {
+    let mut events = Vec::new();
+    c.take_events(&mut events);
+    events
+        .iter()
+        .filter_map(|e| match e {
+            crate::element::JsEvent::Event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(crate::PayloadValue::Number(id)),
+            ) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_passed_on_key_runs_the_binding_below() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PassesOn>(|| ()));
+    let (passing, input) = passing_binding_and_input(&c.commit().unwrap());
+    assert!(fire_binding(&mut c, passing));
+    assert_eq!(texts(&c.commit().unwrap()), ["ran b"]);
+    // A focused input skips the binding that is not `When::Always`.
+    c.set_states(input, crate::tailwind::state::FOCUSED);
+    c.commit();
+    assert!(fire_binding(&mut c, passing));
+    assert_eq!(texts(&c.commit().unwrap()), ["ran ba"]);
+    assert!(key_commands(&mut c).is_empty());
+}
+
+#[component]
+fn PassesOnOnly() -> impl IntoElement {
+    let own = Rc::new(std::cell::RefCell::new(
+        None::<crate::element::KeyBindingHandle>,
+    ));
+    let handle = crate::element::on_key_with_handle("escape", KeyOptions::default(), {
+        let own = own.clone();
+        move |_| {
+            if let Some(handle) = own.borrow().as_ref() {
+                handle.pass_on();
+            }
+        }
+    });
+    *own.borrow_mut() = Some(handle);
+    view().child(input())
+}
+
+#[test]
+fn a_passed_on_key_reaches_js_or_nothing() {
+    for bound in [true, false] {
+        let mut c = core();
+        apply(&mut c, vec![app_escape(bound)]);
+        c.mount_root(&Root::new::<PassesOnOnly>(|| ()));
+        let (passing, _) = passing_binding_and_input(&c.commit().unwrap());
+        assert!(fire_binding(&mut c, passing));
+        c.commit();
+        let expected: &[f64] = if bound { &[1.0] } else { &[] };
+        assert_eq!(key_commands(&mut c), expected);
+    }
+}
+
 /// A pressable box with the pointing hand.
 #[component]
 fn Pointing() -> impl IntoElement {
@@ -6626,4 +7476,53 @@ fn an_elements_accessibility_value_follows_its_signals() {
     assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
     let batch = c.commit().unwrap();
     assert_eq!(value(&batch).map(|(_, v)| v), Some(Some(range(Some(0.0)))));
+}
+
+/// A selectable view's `context_menu` is unset by default (None keeps the
+/// platform's own menu), and set to `Some` replaces it, including an empty
+/// list (a menu with no items).
+#[test]
+fn context_menu_unset_keeps_the_system_menu_and_set_replaces_it() {
+    use crate::element::desktop::MenuItem;
+
+    #[derive(Default)]
+    struct Area;
+    #[derive(Clone, PartialEq, Props)]
+    struct AreaProps {
+        /// 0: never set, 1: None, 2: empty list, 3: one item.
+        mode: u32,
+    }
+    impl Component for Area {
+        type Props = AreaProps;
+        type Event = NoEvent;
+        fn view(props: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let view = view().selectable(true);
+            match props.mode {
+                1 => view.context_menu(None).child(text("Some words")),
+                2 => view.context_menu(Vec::new()).child(text("Some words")),
+                3 => view
+                    .context_menu(vec![MenuItem::new("Highlight")])
+                    .child(text("Some words")),
+                _ => view.child(text("Some words")),
+            }
+        }
+    }
+    let menus = |batch: &MountBatch| -> Vec<Option<usize>> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.selectable_view => {
+                    Some(props.context_menu.as_ref().map(|menu| menu.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    for (mode, expected) in [(0, None), (1, None), (2, Some(0)), (3, Some(1))] {
+        let mut c = core();
+        c.mount_root(&Root::new::<Area>(move || AreaProps { mode }));
+        assert_eq!(menus(&c.commit().unwrap()), vec![expected]);
+    }
 }

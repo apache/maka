@@ -52,7 +52,7 @@ fn Chips(props: ChipsProps) -> impl IntoElement {
         move || {
             let s = session.state().selection().clone();
             let at = session
-                .coords_at_pos(3)
+                .coords_at_pos(3, 1)
                 .map(|b| format!("{} {}", b.origin.x.0, (b.origin.y + b.size.height / 2.0).0));
             (format!("{} {}-{}", s.json_id(), s.from(), s.to()), at)
         }

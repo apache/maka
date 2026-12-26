@@ -3332,7 +3332,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
               AgentBotOpenChoice: {
                 description:
@@ -14208,7 +14208,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
             },
           },
@@ -15309,6 +15309,64 @@ export const contracts: {
             },
             additionalProperties: false,
             required: ['executors', 'setup'],
+          },
+          resources: {},
+        },
+        externalAcpCandidates: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpCandidatesRead',
+            type: 'object',
+            properties: {
+              probe: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpCandidates',
+            type: 'object',
+            properties: {
+              candidates: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentExternalAcpCandidate',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['candidates'],
+            $defs: {
+              AgentExternalAcpCandidate: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  executable: {
+                    type: 'string',
+                  },
+                  args: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  configured: {
+                    type: 'boolean',
+                  },
+                  configuredId: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'executable', 'args', 'configured'],
+              },
+            },
           },
           resources: {},
         },
@@ -19578,6 +19636,12 @@ export const contracts: {
                   merged: {
                     type: 'boolean',
                   },
+                  mergedAt: {
+                    type: ['string', 'null'],
+                  },
+                  mergedBy: {
+                    type: ['string', 'null'],
+                  },
                   author: {
                     type: 'string',
                   },
@@ -19656,6 +19720,8 @@ export const contracts: {
                   'state',
                   'draft',
                   'merged',
+                  'mergedAt',
+                  'mergedBy',
                   'author',
                   'headRef',
                   'headSha',
@@ -22647,7 +22713,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -22656,6 +22723,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -22676,6 +22753,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -25009,7 +25103,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -25018,6 +25113,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -25038,6 +25143,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -26087,6 +26209,21 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'path'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
                 ],
               },
               QuickTurn: {
@@ -26471,6 +26608,21 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'antigravity',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
                       },
                       path: {
                         type: 'string',
@@ -27499,6 +27651,9 @@ export const contracts: {
                   source: {
                     $ref: '#/$defs/AgentImportSourceRef',
                   },
+                  archiveStatusUnknown: {
+                    type: 'boolean',
+                  },
                   entries: {
                     type: 'array',
                     items: {
@@ -27566,9 +27721,12 @@ export const contracts: {
                     type: 'string',
                     const: 'unavailable',
                   },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
                 },
-                required: ['kind'],
                 additionalProperties: false,
+                required: ['kind'],
               },
               {
                 type: 'object',
@@ -27577,9 +27735,12 @@ export const contracts: {
                     type: 'string',
                     const: 'invalid',
                   },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
                 },
-                required: ['kind'],
                 additionalProperties: false,
+                required: ['kind'],
               },
             ],
             $defs: {
@@ -27671,6 +27832,21 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'path'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
                 ],
               },
               AgentImportSourceRef: {
@@ -27751,6 +27927,9 @@ export const contracts: {
                     minimum: 0,
                   },
                   incompleteTail: {
+                    type: 'boolean',
+                  },
+                  attachmentsUnavailable: {
                     type: 'boolean',
                   },
                   items: {
@@ -34031,7 +34210,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -34040,6 +34220,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -34060,6 +34250,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -35392,7 +35599,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -35401,6 +35609,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -35421,6 +35639,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -36759,7 +36994,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
               AgentBotOpenChoice: {
                 description:
@@ -43929,7 +44164,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -43938,6 +44174,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -43958,6 +44204,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -50930,7 +51193,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
               AgentSendRejection: {
                 type: 'string',
@@ -73268,7 +73531,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -73277,6 +73541,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -73297,6 +73571,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -75733,7 +76024,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -75742,6 +76034,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -75762,6 +76064,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -76201,7 +76520,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
               AgentBotOpenChoice: {
                 description:
@@ -86724,6 +87043,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -87149,6 +87473,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -87373,6 +87702,11 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
                 default: 0,
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),\n`false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.',
               },
             },
             required: ['sessionId'],
@@ -87749,6 +88083,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -88097,6 +88436,11 @@ export const contracts: {
               },
               ref: {
                 type: 'string',
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
               },
             },
             required: ['sessionId', 'ref'],
@@ -88516,6 +88860,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -88728,6 +89077,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -88811,6 +89165,10 @@ export const contracts: {
               },
               cwd: {
                 type: ['string', 'null'],
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description: 'Launch as a human-only terminal invisible to the model.',
               },
             },
             required: ['sessionId'],
@@ -89184,6 +89542,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -89546,6 +89909,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -89898,6 +90266,11 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
                 default: 0,
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),\n`false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.',
               },
             },
             required: ['sessionId'],
@@ -90295,6 +90668,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -90557,6 +90935,12 @@ export const contracts: {
               shell: {
                 $ref: '#/$defs/ShellPolicy',
               },
+              gitBashCandidates: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
               },
@@ -90594,6 +90978,10 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
+              botChoiceAutoExpire: {
+                $ref: '#/$defs/BotChoiceAutoExpire',
+                default: 'off',
+              },
             },
             additionalProperties: false,
             required: [
@@ -90610,6 +90998,7 @@ export const contracts: {
               'memory',
               'defaultSandboxMode',
               'shell',
+              'gitBashCandidates',
               'decisions',
               'promptTemplates',
               'imageGeneration',
@@ -90618,6 +91007,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
+              'botChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -90962,7 +91352,17 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
+              },
+              BotChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },
@@ -94217,7 +94617,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               SettingsDictationChoice: {
                 type: 'object',
@@ -98182,6 +98588,11 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  databaseCoreBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   databaseWalBytes: {
                     type: 'integer',
                     format: 'uint64',
@@ -98274,6 +98685,7 @@ export const contracts: {
                   'memoryBytes',
                   'memoryEntryCount',
                   'databaseBytes',
+                  'databaseCoreBytes',
                   'databaseWalBytes',
                   'databaseFreelistBytes',
                   'pendingContentReleases',
@@ -98668,7 +99080,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
             },
           },
@@ -99372,6 +99790,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'bot_choice_auto_expire',
+                      },
+                      value: {
+                        $ref: '#/$defs/BotChoiceAutoExpire',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -99683,7 +100115,17 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
+              },
+              BotChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },
@@ -102742,6 +103184,12 @@ export const contracts: {
               shell: {
                 $ref: '#/$defs/ShellPolicy',
               },
+              gitBashCandidates: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
               },
@@ -102779,6 +103227,10 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
+              botChoiceAutoExpire: {
+                $ref: '#/$defs/BotChoiceAutoExpire',
+                default: 'off',
+              },
             },
             additionalProperties: false,
             required: [
@@ -102795,6 +103247,7 @@ export const contracts: {
               'memory',
               'defaultSandboxMode',
               'shell',
+              'gitBashCandidates',
               'decisions',
               'promptTemplates',
               'imageGeneration',
@@ -102803,6 +103256,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
+              'botChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -103147,7 +103601,17 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
+              },
+              BotChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },

@@ -119,6 +119,7 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetDictation { value } => dictation(value),
         RuntimePolicyMutation::SetStorageLifecycle { value } => value.validate(),
         RuntimePolicyMutation::SetRemoteModelSharing { .. }
+        | RuntimePolicyMutation::SetBotChoiceAutoExpire { .. }
         | RuntimePolicyMutation::SetPersonalization { .. }
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }

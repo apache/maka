@@ -19,6 +19,7 @@ use crate::{
         AudioFailure, CallCx, Callback, Cleanup, JsError, JsHost, JsIn, JsObject, JsOwned, JsValue,
         Later, PropEnum, PropError, Ret, SoundSource, Stop, System, TsTypes, class, codes,
     },
+    image::ImageData,
 };
 
 /// The error a failure rejects or reports with: its `code` the
@@ -95,6 +96,14 @@ impl JsValue for SoundSource {
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
         if let Some(src) = value.as_string() {
+            // Its bytes now: revoked later, it still loads. The browser
+            // fetches its own.
+            #[cfg(not(target_arch = "wasm32"))]
+            if src.starts_with("blob:")
+                && let Some((_, data)) = value.host().image_blob(&src)
+            {
+                return Ok(Self::Bytes(data));
+            }
             return Ok(Self::Url(src));
         }
         value
@@ -108,6 +117,41 @@ impl JsValue for SoundSource {
             Self::Url(src) => src.to_js(host),
             Self::Bytes(bytes) => bytes.to_vec().to_js(host),
         }
+    }
+}
+
+/// An `AudioPlayer`'s `src` from JS: a string, with the bytes of a `blob:`
+/// URL, taken now so that revoking it later changes nothing.
+pub(crate) struct PlayerSource {
+    src: String,
+    /// The blob's media type and bytes.
+    blob: Option<(String, ImageData)>,
+}
+
+impl JsValue for PlayerSource {
+    fn ts_type(types: &mut TsTypes) -> String {
+        <String as JsValue>::ts_type(types)
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        let src = <String as JsValue>::from_js(value)?;
+        // The browser fetches its own URLs.
+        let blob = if cfg!(not(target_arch = "wasm32")) && src.starts_with("blob:") {
+            value.host().image_blob(&src).map(|(key, data)| {
+                let mime = key
+                    .strip_prefix("data:")
+                    .and_then(|rest| rest.split_once(';'))
+                    .map_or("", |(mime, _)| mime);
+                (mime.to_owned(), data)
+            })
+        } else {
+            None
+        };
+        Ok(Self { src, blob })
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.src.to_js(host)
     }
 }
 
@@ -132,7 +176,7 @@ impl Sound {
     }
 
     /// Loads a sound and decodes it into memory: from `src`, a bundled
-    /// asset's path, `file:`, `data:`, or an `http(s)` URL `network`
+    /// asset's path, `file:`, `data:`, `blob:`, or an `http(s)` URL `network`
     /// grants, or the encoded bytes of a sound file (a `Uint8Array`: one the
     /// app made or downloaded), whose format is read from them. Loading a
     /// source (or bytes) loaded already shares it. Rejects with
@@ -376,6 +420,8 @@ type PlayWait = Rc<RefCell<(Option<Result<(), JsError>>, Option<Waker>)>>;
 #[derive(Default)]
 struct State {
     src: String,
+    /// Kept for the task that opens the player.
+    blob: RefCell<Option<(String, ImageData)>>,
     listeners: RefCell<Listeners>,
     next_listener: Cell<u32>,
     /// The core's player, once the task opened it; `None` again when it
@@ -468,7 +514,8 @@ impl State {
 /// Opens the core's player and follows its events until it closes.
 async fn run(state: Rc<State>, cleanup: Cleanup) {
     if !state.closed.get() {
-        let player = crate::element::audio_player(&state.src, state.settings.get());
+        let player =
+            crate::element::audio_player_with(&state.src, state.settings.get(), state.blob.take());
         *state.player.borrow_mut() = Some(player);
         for queued in state.queued.take() {
             state.act(queued);
@@ -581,12 +628,12 @@ impl Drop for AudioPlayer {
 
 #[class]
 impl AudioPlayer {
-    /// A player of `src` (a bundled asset's path, `file:`, or an `http(s)`
-    /// URL `network` grants). Throws `ERR_ACCESS_DENIED` when the `audio`
-    /// capability (or `network`, for a remote source) is not granted, a
-    /// `RangeError` for a volume or rate out of range.
+    /// A player of `src` (a bundled asset's path, `file:`, `data:`, `blob:`,
+    /// or an `http(s)` URL `network` grants). Throws `ERR_ACCESS_DENIED`
+    /// when the `audio` capability (or `network`, for a remote source) is
+    /// not granted, a `RangeError` for a volume or rate out of range.
     pub(crate) fn new(
-        src: String,
+        src: PlayerSource,
         options: Option<AudioPlayerOptions>,
         sys: System,
         cx: CallCx<'_>,
@@ -597,9 +644,11 @@ impl AudioPlayer {
             rate: rate(options.rate)?,
             looped: options.r#loop.unwrap_or(false),
         };
+        let PlayerSource { src, blob } = src;
         granted(&sys, &src)?;
         let state = Rc::new(State {
             src,
+            blob: RefCell::new(blob),
             settings: Cell::new(settings),
             given: Cell::new((options.volume.unwrap_or(1.0), options.rate.unwrap_or(1.0))),
             ..State::default()

@@ -35,7 +35,7 @@ use gtk4::{graphene, gsk, prelude::*};
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Points, SharedResize, Size, ViewKind, ViewStyle,
-    transition::{self, Extra},
+    transition::{self, CarriedFrame, Extra},
 };
 
 use crate::{
@@ -191,6 +191,19 @@ pub(crate) fn frame_changed(
     // The old frame shows until the first tick.
     let to = std::mem::replace(&mut view.state_mut().frame, old);
     animate(surface, view, |live| live.move_frame(old, to, t));
+}
+
+/// `view` goes on with the move `carried` of the view whose place it takes at
+/// `start` (`MountItem::FrameFrom`), which its frame already shows.
+pub(crate) fn resume_frame(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    carried: CarriedFrame,
+    start: Bounds<Points>,
+) {
+    if !reduce_motion(surface) && !navigated(view) {
+        animate(surface, view, |live| live.resume_frame(carried, start));
+    }
 }
 
 /// The frame move [`frame_changed`] just started is a shared element's

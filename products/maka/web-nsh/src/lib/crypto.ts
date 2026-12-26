@@ -20,7 +20,7 @@
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha2.js';
 
-ed.etc.sha512Sync = (...messages: Uint8Array[]) => sha512(ed.etc.concatBytes(...messages));
+ed.hashes.sha512 = sha512;
 
 const ENROLLMENT_DOMAIN = 'maka.server.enrollment.v1\0';
 
@@ -42,7 +42,7 @@ export function createDeviceEnrollmentProofPureJs(inviteToken: string): {
   peerId: string;
   proof: string;
 } {
-  const privateKey = ed.utils.randomPrivateKey();
+  const privateKey = ed.utils.randomSecretKey();
   const publicKey = ed.getPublicKey(privateKey);
   const signature = ed.sign(enrollmentSigningPayload(inviteToken), privateKey);
   return {

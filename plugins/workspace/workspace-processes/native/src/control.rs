@@ -266,3 +266,182 @@ pub(super) fn prefer_live(
         durable.into()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::durable::{ExecutionIdentity, RunId};
+    use maka_agent_facts::tool_call::ToolCallIdentity;
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_plugin_core::shell_run::{ShellOutput, ShellPermissions};
+    use maka_plugin_core::terminal::{TerminalSize, display::Display};
+    use maka_sandbox::{
+        Network, Sandbox,
+        filesystem::{Access, Policy},
+        workspace::{BindingStamp, PermissionBasis},
+    };
+    use std::path::PathBuf;
+    use tokio_util::sync::CancellationToken;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pty_run(
+        session_id: &str,
+        id: &str,
+        visibility: ShellVisibility,
+        basis: PermissionBasis,
+        cwd: &str,
+    ) -> ShellRun {
+        let size = TerminalSize::new(80, 24).expect("terminal size");
+        ShellRun {
+            id: id.to_owned(),
+            session_id: session_id.to_owned(),
+            source_work_id: None,
+            correlation: serde_json::json!({ "operationId": "op-test" }),
+            visibility,
+            permissions: ShellPermissions {
+                basis,
+                sandbox: Sandbox::Disabled,
+            },
+            cwd: cwd.to_owned(),
+            command: "/bin/zsh".to_owned(),
+            started_at: 1,
+            updated_at: 1,
+            timeout_ms: None,
+            revision: 1,
+            state: ShellState::Starting,
+            output: ShellOutput::Pty {
+                screen: Arc::new(Display::new(size)),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn read_model_hides_user_visibility_ptys_and_exposes_model_visibility_ptys() {
+        let root_dir = TempDir(
+            std::env::temp_dir().join(format!("maka-proc-visibility-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&root_dir.0).expect("temp root dir");
+
+        let namespaces = RootNamespaces::for_current_account().expect("root namespaces");
+        let owner = Arc::new(RootOwner::create(&root_dir.0, &namespaces).expect("open test root"));
+        let store = Arc::new(
+            RootStore::open(owner.clone(), ROOT_MIGRATIONS)
+                .await
+                .expect("open test root store"),
+        );
+        let configuration = Arc::new(
+            ConfigurationStore::for_root(owner)
+                .await
+                .expect("open configuration store"),
+        );
+
+        let cwd = root_dir.0.to_string_lossy().into_owned();
+        let binding = store
+            .attach_workspace("test-scope", &serde_json::json!({ "path": cwd }))
+            .await
+            .expect("attach workspace");
+        let basis = PermissionBasis {
+            boundary_revision: 0,
+            binding: BindingStamp {
+                id: binding.id,
+                permission_epoch: binding.permission_epoch_at_attach,
+            },
+        };
+
+        let session_id = "sess-human-terminal-isolation";
+        let session_store = store
+            .create_session(
+                session_id,
+                "fp-test",
+                &serde_json::json!({ "workspace": binding, "boundary_revision": 0 }),
+                1,
+            )
+            .await
+            .expect("create session");
+        let prefix = "proc_";
+        let user_id = format!("{prefix}user-only-pty");
+        let model_id = format!("{prefix}model-visible-pty");
+
+        session_store
+            .create_shell_run(pty_run(
+                session_id,
+                &user_id,
+                ShellVisibility::User,
+                basis,
+                &cwd,
+            ))
+            .await
+            .expect("persist user-only pty");
+        session_store
+            .create_shell_run(pty_run(
+                session_id,
+                &model_id,
+                ShellVisibility::Model,
+                basis,
+                &cwd,
+            ))
+            .await
+            .expect("persist model-visible pty");
+
+        let drain = CancellationToken::new();
+        let processes = Processes {
+            store: store.clone(),
+            configuration,
+            settings: Configuration {
+                isolated_workspaces: false,
+                filesystem: Policy::uniform(Access::Read),
+                network: Network::Denied,
+                helper: None,
+                setup_directory: None,
+                session_owner: None,
+            },
+            state_root: root_dir.0.clone(),
+            prefix: prefix.to_owned(),
+            session_prefix: None,
+            controllers: Arc::default(),
+            resources: ShellResources::new(store, drain.clone()),
+            drain,
+            protocol: Default::default(),
+            setup: None,
+        };
+
+        let (work_lease, _effects) = session_store
+            .work_scope(Some(basis))
+            .await
+            .expect("work scope")
+            .accept(CancellationToken::new());
+        let tool = ToolCallContext {
+            execution: ExecutionIdentity {
+                session_id: session_id.to_owned(),
+                turn_id: "turn-1".to_owned(),
+                run_id: RunId::new(),
+            },
+            operation_id: "op-read-model".to_owned(),
+            call: ToolCallIdentity::standalone("call-1".to_owned()),
+            custody: Some(work_lease.store().work_custody().expect("work custody")),
+        };
+
+        let hidden = processes.read_model(&tool, &user_id).await;
+        assert!(
+            matches!(hidden, Err(ToolError::Failed(ref msg)) if msg == "Process resource not found in this Session and provider"),
+            "ShellVisibility::User PTY must be invisible to read_model, got: {hidden:?}"
+        );
+
+        let visible = processes
+            .read_model(&tool, &model_id)
+            .await
+            .expect("ShellVisibility::Model PTY must remain readable");
+        assert_eq!(visible.record.id, model_id);
+        assert_eq!(visible.record.visibility, ShellVisibility::Model);
+        work_lease.finish();
+    }
+}

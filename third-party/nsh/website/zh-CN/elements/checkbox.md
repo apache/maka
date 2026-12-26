@@ -182,6 +182,10 @@ const some = () => selected().length > 0 && !all();
 - `disabled` 按平台的方式报告（VoiceOver、TalkBack、UI Automation、浏览器的无障碍树）。
 - 在 macOS 和 Web 上，复选框是键盘焦点的一站：Tab 可以到达它，Space 和 Return 切换它，`focus-visible:` 样式显示焦点所在。
 
+`Checkbox` 继承组件 host 的 `focusable` 属性。组合控件负责键盘交互时，可以设置 `focusable={false}`（Rust：`.focusable(false)`），让复选框不再单独停靠 Tab。
+这不会禁用鼠标按压，也不会移除角色、名称或勾选状态。不设置该属性时，复选框保留正常焦点行为。
+组合控件必须提供勾选项目的键盘操作，见 [DataTable 内复选框的键盘操作](./data-table.md#checkboxes-and-the-keyboard)。
+
 标签、角色和播报的一般用法见[无障碍](../docs/accessibility.md)。
 
 <a id="platform-notes"></a>

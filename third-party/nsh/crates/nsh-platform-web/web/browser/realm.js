@@ -13,9 +13,9 @@ if (host.sandbox) {
     value: Object.freeze({ modules: host.modules, watch: host.watch }),
   });
 } else {
-  Object.defineProperty(globalThis, "__nsh_import", { value: createChunkLoader(host.base, host.live, url => import(host.resolve(url)), host.prepareChunk) });
+  Object.defineProperty(globalThis, "__nsh_import", { value: createChunkLoader(host.base, host.live, host.import ? url => host.import(host.resolve(url)) : url => import(host.resolve(url)), host.prepareChunk) });
   // Hot updates of development bundles are modules too, imported here.
-  host.setImporter(url => import(url));
+  host.setImporter(host.import ?? (url => import(url)));
 }
 if (host.spaceBridge) Object.defineProperty(globalThis, "SpaceBridge", { value: host.spaceBridge, writable: false, enumerable: true, configurable: false });
 if (!host.sandbox && host.modules.get("process")) Object.defineProperty(globalThis, "process", { value: host.modules.get("process").default, writable: true, configurable: true });

@@ -30,7 +30,6 @@ pub type SettlementFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 /// The original required request remainder, including a failure to settle it.
 pub type CheckedSettlementFuture =
     Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send + 'static>>;
-/// Notification that an admitted Host effect no longer has confirmed custody.
 
 /// Per-call custody supplied by the original Host invocation. A rejection must
 /// return the future intact so the caller can drain it before returning.

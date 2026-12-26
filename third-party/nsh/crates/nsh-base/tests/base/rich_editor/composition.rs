@@ -348,3 +348,73 @@ fn shortcuts_are_released_while_composing_and_rebound_after() {
     .unwrap();
     see(&mut app, "OuterEnter 1");
 }
+
+/// A press elsewhere ends the composition where it was typed, as in a
+/// native text field, then puts the caret at the press.
+#[test]
+fn a_press_elsewhere_commits_the_composition_where_it_was_typed() {
+    let mut app = start(paragraphs(&["hello world", "other"]));
+    app.type_text("id:editor", "").unwrap();
+    app.press_at("text:other", Point::new(px(500.0), px(5.0)))
+        .unwrap();
+    see(&mut app, "Sel 19-19");
+    app.compose("id:editor", "ni").unwrap();
+    see(&mut app, "otherni");
+    let at = char_point(&app, "hello world", 0);
+    app.press_at("text:hello world", Point::new(px(0.0), at.y))
+        .unwrap();
+    see(&mut app, &doc("hello world|otherni"));
+    see(&mut app, "Sel 1-1");
+    assert!(commit_sent(&app));
+    // What is composed next goes in at the press, and the commit before it
+    // is one step to undo.
+    app.compose("id:editor", "h").unwrap();
+    see(&mut app, "hhello world");
+    app.compose("id:editor", "").unwrap();
+    keys(&mut app, &["mod+z"]);
+    see(&mut app, &doc("hello world|other"));
+}
+
+/// A press in the line composed in lands in the text the commit leaves.
+#[test]
+fn a_press_after_the_composition_in_its_line_counts_the_committed_text() {
+    let mut app = start(paragraphs(&["hello world"]));
+    app.type_text("id:editor", "").unwrap();
+    app.press_at("text:hello world", Point::new(px(0.0), px(5.0)))
+        .unwrap();
+    see(&mut app, "Sel 1-1");
+    app.compose("id:editor", "ni").unwrap();
+    see(&mut app, "nihello world");
+    app.press_at("text:nihello world", Point::new(px(500.0), px(5.0)))
+        .unwrap();
+    see(&mut app, &doc("nihello world"));
+    see(&mut app, "Sel 14-14");
+}
+
+/// A finger's tap and long press end it too, and the long press selects
+/// the word under it once it has.
+#[test]
+fn a_tap_and_a_long_press_commit_the_composition_where_it_was_typed() {
+    let line = "alpha beta";
+    let mut app = start_with(paragraphs(&[line]), Os::Android, false, Idiom::Phone);
+    app.press_at(&format!("text:{line}"), Point::new(px(300.0), px(5.0)))
+        .unwrap();
+    see(&mut app, "Sel 11-11");
+    app.compose("id:editor", "x").unwrap();
+    see(&mut app, "alpha betax");
+    app.wait(Duration::from_secs(1)).unwrap();
+    app.press_at("text:alpha betax", Point::new(px(0.0), px(5.0)))
+        .unwrap();
+    see(&mut app, &doc("alpha betax"));
+    see(&mut app, "Sel 1-1");
+    app.compose("id:editor", "y").unwrap();
+    see(&mut app, "yalpha betax");
+    app.wait(Duration::from_secs(1)).unwrap();
+    let at = char_point(&app, "yalpha betax", 9);
+    app.long_press_at("text:yalpha betax", at).unwrap();
+    see(&mut app, &doc("yalpha betax"));
+    see(&mut app, "Sel 8-13");
+    // The finger lifted before the word was selected: its menu opens.
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.menu().is_some());
+}

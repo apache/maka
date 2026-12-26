@@ -1,0 +1,5 @@
+{
+  "name": "noisy-audio",
+  "id": "com.longbridge.nsh.noisyaudio",
+  "capabilities": { "audio": true }
+}

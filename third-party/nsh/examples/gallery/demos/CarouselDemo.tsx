@@ -309,9 +309,9 @@ export function CarouselDemo() {
                     opacity: 0.6,
                     ...fade(),
                   }}
-                  selectedStyle={{ borderColor: colors.accent, opacity: 1 }}
+                  selectedStyle={{ borderColor: colors.text, opacity: 1 }}
                   hoverStyle={{ opacity: 0.85 }}
-                  activeStyle={{ transform: [{ scale: 0.94 }] }}
+                  activeStyle={{ opacity: 0.7 }}
                   focusVisibleStyle={focusRing(1)}
                 >
                   <Image src={photoUrl(p().name, "360x360")} style={{ flex: 1, borderRadius: 5, backgroundColor: colors.raised }} />
@@ -387,7 +387,6 @@ export function CarouselDemo() {
                 playing.set(!playing());
                 last.set(`Banners: ${playing() ? "playing" : "paused"}`);
               }}
-              scale={0.92}
               style={raised.style}
               hoverStyle={raised.hoverStyle}
             >
@@ -397,7 +396,7 @@ export function CarouselDemo() {
               accessibilityLabel="Choose a promotion"
               style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 4 }}
               // A bar 4 high on the item of the banner shown, gliding to the next.
-              indicatorStyle={{ top: (size.hit - 4) / 2, bottom: (size.hit - 4) / 2, borderRadius: 2, backgroundColor: colors.accentFill }}
+              indicatorStyle={{ top: (size.hit - 4) / 2, bottom: (size.hit - 4) / 2, borderRadius: 2, backgroundColor: colors.light }}
             >
               <Each of={BANNERS}>
                 {(b, i) => (
