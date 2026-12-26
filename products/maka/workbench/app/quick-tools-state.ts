@@ -24,6 +24,7 @@ import type {
   ManagedInstance,
   ManagementResultForDeploymentRef,
   UiContribution,
+  UiText,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   groupEnabledState,
@@ -98,6 +99,33 @@ export function resolveQuickToolPage<
   if (matched) return matched;
   const siblingTools = allTools.filter((item) => sameStringArray(instanceIdentity(item), target));
   return siblingTools.length === 1 ? siblingSettings[0] : undefined;
+}
+
+/** Tools that each bring a titled settings page stand alone in the list instead of under their plugin. */
+export function toolsStandAlone(toolIds: readonly string[], settingsIds: readonly string[]) {
+  return toolIds.length > 1 && toolIds.every((id) => settingsIds.includes(`${id}Settings`));
+}
+
+export interface StandaloneQuickTool {
+  readonly id: string;
+  readonly title: UiText;
+}
+
+/** Read from the declaration, so the tools keep their titles while their plugin is off. */
+export function standaloneQuickTools(
+  instance: Pick<ManagedInstance, 'contributions'>,
+): StandaloneQuickTool[] {
+  const declared = instance.contributions ?? {};
+  const toolIds = Object.keys(declared).filter((id) => {
+    const item = declared[id];
+    return item?.kind === 'view' && item.contract === QUICK_TOOL_VIEW_CONTRACT;
+  });
+  const settingsIds = Object.keys(declared).filter((id) => declared[id]?.kind === 'settings');
+  if (!toolsStandAlone(toolIds, settingsIds)) return [];
+  return toolIds.flatMap((id) => {
+    const page = declared[`${id}Settings`];
+    return page?.kind === 'settings' ? [{ id, title: page.title }] : [];
+  });
 }
 
 export interface QuickToolGroup<T> {

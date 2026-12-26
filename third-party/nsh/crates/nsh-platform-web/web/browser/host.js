@@ -13,7 +13,7 @@ export function createHost(invoke, reactive, dom, environment, live, platform = 
     let failure;
     for (const entry of [...entries]) {
       if (!entries.has(entry)) continue;
-      try { reactive.runWithOwner(entry.owner, () => reactive.untracked(() => reactive.protect(() => entry.fn(data)))); }
+      try { reactive.listen(entry.owner, () => entry.fn(data)); }
       catch (error) { failure ??= { error }; }
     }
     if (failure) throw failure.error;

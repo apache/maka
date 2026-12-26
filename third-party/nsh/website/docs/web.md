@@ -76,7 +76,8 @@ HTTP requests through the same network stack as JS's `fetch` (the browser's here
 
 The build needs the Rust target and a clang that compiles to WebAssembly, as the runtime's own build does:
 `rustup target add wasm32-unknown-unknown`, plus `clang` and `llvm-ar` (on macOS, an LLVM toolchain such as
-Homebrew's `llvm`, through `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`).
+Homebrew's `llvm`, through `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`). On Windows, LLVM installed in
+`C:\Program Files\LLVM\` is found without adding it to `PATH`.
 
 ### Browser APIs from Rust
 
@@ -318,7 +319,7 @@ nsh run App.tsx --target web       # a TSX app
 
 starts the dev server and prints its page's address, `http://127.0.0.1:8790/`: open it in any browser. The page is a development host
 like the others: it runs each build of the app, shows build errors and runtime errors over the app, and sends the app's
-logs to the terminal. A change to a Rust app's crate builds its runtime again and the open page loads it by itself;
+logs to the terminal. Its tab shows the app's `icon` from `nsh.json`. A change to a Rust app's crate builds its runtime again and the open page loads it by itself;
 TSX edits are applied in place (hot updates). Phones on the same network open the
 address `nsh run` prints under it (`on this network: http://192.168.…:8790/`). `nsh dev` serves the same page once the
 web runtime is there (in the distribution, always).

@@ -235,6 +235,9 @@ vertical bar), in the theme's `ring` color, and the content is not tinted. It mo
 
 A locked area, a zoomed one, and the center's last panel when nothing sits beside its group drag nothing. A dock's last panel can be dragged out: the dock keeps its `open` state and size but takes no room (and is no drop target) until a panel is added to it again with `addPanel`.
 
+Hold a dragged tab near either end of an overflowing tab strip to scroll it. The insertion line follows the
+tabs, even with the pointer still. This also works on the compact strip. The prefix and toolbar stay put.
+
 ### Tearing a tab off
 
 On the desktops (macOS, Windows, Linux), a tab dragged out of the area's window and released there changes nothing in

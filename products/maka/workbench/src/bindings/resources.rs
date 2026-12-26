@@ -30,6 +30,7 @@ pub(super) fn settings(
 ) -> Result<Attachments, String> {
     let (slot, required, error) = match (endpoint, method) {
         ("web", "saveKey") => ("secret", true, "web.saveKey requires a secret"),
+        ("agent", "saveGitHubToken") => ("secret", true, "agent.saveGitHubToken requires a secret"),
         ("decisions_api", "credential") => (
             "secret",
             match input.get("change").and_then(Value::as_str) {
@@ -135,6 +136,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn github_token_requires_a_secret_only_on_save() {
+        let input = json!({ "host": "github.com" });
+        let secret = "test-token";
+        let saved = settings("agent", "saveGitHubToken", &input, Some(secret.into())).unwrap();
+        assert_eq!(saved.len(), 1);
+        let resource = saved.get("secret").unwrap();
+        assert_eq!(resource.resource_type(), text_resource_type());
+        assert_eq!(resource.encoding(), ResourceEncoding::Utf8);
+        assert_eq!(
+            resource.read(0..resource.bytes()).unwrap(),
+            secret.as_bytes()
+        );
+
+        assert!(settings("agent", "saveGitHubToken", &input, None).is_err());
+        assert!(settings("agent", "deleteGitHubToken", &input, Some(secret.into())).is_err());
+        let deleted = settings("agent", "deleteGitHubToken", &input, None).unwrap();
+        assert!(deleted.is_empty());
+    }
+
+    #[test]
     fn channel_save_requires_secret_only_on_replace() {
         let replaced = settings(
             "settings",
@@ -209,7 +230,7 @@ mod tests {
             Some("maka://model/test-ticket".into()),
         )
         .expect("connectModelShare with ticket should succeed");
-        assert!(attached.get("secret").is_none());
+        assert!(!attached.contains_key("secret"));
         let resource = attached.get("ticket").expect("ticket attachment present");
         assert_eq!(
             resource.read(0..resource.bytes()).unwrap(),

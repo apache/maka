@@ -463,6 +463,25 @@ fn shell_execute_result(code: isize) -> windows::core::Result<()> {
     Err(windows::core::Error::from_hresult(hr))
 }
 
+/// Maps a failed `ILCreateFromPathW` call when `GetLastError()` may still be 0.
+fn il_create_error(err: windows::core::Error, path: &Path) -> windows::core::Error {
+    if err.code().is_err() {
+        return err;
+    }
+    match path.try_exists() {
+        Ok(false) => {
+            windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0))
+        }
+        Err(io_err) => io_err
+            .raw_os_error()
+            .map(|code| windows::core::Error::from_hresult(HRESULT::from_win32(code as u32)))
+            .unwrap_or_else(|| {
+                windows::core::Error::new(E_FAIL, "cannot resolve path for File Explorer")
+            }),
+        Ok(true) => windows::core::Error::new(E_FAIL, "cannot resolve path for File Explorer"),
+    }
+}
+
 /// Shows `path` selected in File Explorer.
 fn reveal(path: &Path) -> windows::core::Result<()> {
     let target = shell_path(path)?;
@@ -478,15 +497,7 @@ fn reveal(path: &Path) -> windows::core::Result<()> {
         SetLastError(ERROR_SUCCESS);
         let list = ILCreateFromPathW(&target);
         if list.is_null() {
-            let err = windows::core::Error::from_thread();
-            if err.code().is_err() {
-                return Err(err);
-            }
-            return Err(if !path.exists() {
-                windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0))
-            } else {
-                windows::core::Error::new(E_FAIL, "cannot resolve path for File Explorer")
-            });
+            return Err(il_create_error(windows::core::Error::from_thread(), path));
         }
         let shown = SHOpenFolderAndSelectItems(list, None, 0);
         ILFree(Some(list));
@@ -518,8 +529,7 @@ fn trash(path: &Path) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::{
-        E_FAIL, E_OUTOFMEMORY, ERROR_ACCESS_DENIED, ERROR_DLL_NOT_FOUND, ERROR_FILE_NOT_FOUND,
-        ERROR_NO_ASSOCIATION,
+        E_OUTOFMEMORY, ERROR_ACCESS_DENIED, ERROR_DLL_NOT_FOUND, ERROR_NO_ASSOCIATION,
     };
 
     use super::*;
@@ -624,14 +634,58 @@ mod tests {
             }
         })
         .unwrap();
+    }
 
-        let missing = std::env::temp_dir().join("nsh-reveal-missing-file-192837465.txt");
-        let _ = std::fs::remove_file(&missing);
+    #[test]
+    fn reveal_missing_path_and_zero_last_error_mapping_return_failing_hresults() {
+        use windows::Win32::Foundation::S_OK;
+
+        struct UniqueDir(PathBuf);
+        impl UniqueDir {
+            fn create(prefix: &str) -> Self {
+                let base = std::env::temp_dir();
+                let pid = std::process::id();
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                for attempt in 0..1000u32 {
+                    let path = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => return Self(path),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => panic!("failed to create unique temp dir {path:?}: {err}"),
+                    }
+                }
+                panic!("exhausted unique temp dir attempts under {base:?}");
+            }
+        }
+        impl Drop for UniqueDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+
+        let dir = UniqueDir::create("nsh-reveal-test");
+        let missing = dir.0.join("missing.txt");
+
         let missing_err = with_com(|| reveal(&missing)).unwrap().unwrap_err();
+        assert!(
+            missing_err.code().is_err(),
+            "revealing a missing path must return a failing HRESULT, got {missing_err:?}"
+        );
+
         assert_eq!(
-            missing_err.code(),
-            HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0),
-            "missing reveal must fail with ERROR_FILE_NOT_FOUND, got {missing_err:?}"
+            il_create_error(windows::core::Error::from_hresult(S_OK), &missing).code(),
+            HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+        );
+        assert_eq!(
+            il_create_error(windows::core::Error::from_hresult(S_OK), &dir.0).code(),
+            E_FAIL
+        );
+        let denied = HRESULT::from_win32(ERROR_ACCESS_DENIED.0);
+        assert_eq!(
+            il_create_error(windows::core::Error::from_hresult(denied), &missing).code(),
+            denied
         );
     }
 }

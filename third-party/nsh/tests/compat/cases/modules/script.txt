@@ -63,9 +63,11 @@ expect Write: written
 covers [nsh] Clipboard
 # mod-extensions
 tap id:case-mod-extensions
-# no extension packages: none listed, and activating resolves with no results, once.
+# no extension packages: none listed, activating resolves with no results once,
+# and runtime install/uninstall validate input and report unavailable without a host config.
 expect Extensions: 0
 expect Activated: 0 results, once true
+expect Runtime: type-error, ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
 covers [nsh/extensions] Extensions
 # mod-i18n
 tap id:case-mod-i18n
@@ -159,8 +161,8 @@ expect Permission: unknown
 tap id:notify
 expect Permission: unavailable unavailable
 expect Closed: undefined
-expect Refused: RangeError RangeError
-expect Shown: false false
+expect Refused: RangeError RangeError RangeError
+expect Shown: false false false false
 covers [nsh] Notifications
 # mod-media-session
 tap id:case-mod-media-session

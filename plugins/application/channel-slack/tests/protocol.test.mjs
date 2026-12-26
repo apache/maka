@@ -330,3 +330,49 @@ test('BoundedDedupCache evicts oldest entries past capacity', () => {
   assert.equal(cache.has('b'), true);
   assert.equal(cache.has('c'), true);
 });
+
+test('callReactionsAdd and callReactionsRemove use eyes emoji and treat already_reacted/no_reaction as idempotent', async () => {
+  const calls = [];
+  const http = {
+    async fetch(req) {
+      const body = JSON.parse(req.body ?? '{}');
+      calls.push({ url: req.url, body });
+      if (req.url.endsWith('/reactions.add') && body.timestamp === '1700.0002') {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: false, error: 'already_reacted' }),
+        };
+      }
+      if (req.url.endsWith('/reactions.remove') && body.timestamp === '1700.0002') {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: false, error: 'no_reaction' }),
+        };
+      }
+      return { status: 200, ok: true, headers: {}, body: JSON.stringify({ ok: true }) };
+    },
+  };
+  await proto.callReactionsAdd(http, 'https://slack.com/api', 'xoxb-1', {
+    channel: 'D100',
+    timestamp: '1700.0001',
+  });
+  await proto.callReactionsAdd(http, 'https://slack.com/api', 'xoxb-1', {
+    channel: 'D100',
+    timestamp: '1700.0002',
+  });
+  await proto.callReactionsRemove(http, 'https://slack.com/api', 'xoxb-1', {
+    channel: 'D100',
+    timestamp: '1700.0001',
+  });
+  await proto.callReactionsRemove(http, 'https://slack.com/api', 'xoxb-1', {
+    channel: 'D100',
+    timestamp: '1700.0002',
+  });
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[0].body, { channel: 'D100', timestamp: '1700.0001', name: 'eyes' });
+  assert.deepEqual(calls[2].body, { channel: 'D100', timestamp: '1700.0001', name: 'eyes' });
+});

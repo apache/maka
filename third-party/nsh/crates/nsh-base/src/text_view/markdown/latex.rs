@@ -58,7 +58,7 @@ pub(super) fn rewrite_blanks(
 }
 
 fn rewrite_lines(source: &Source, blank: &mut dyn FnMut(usize, usize)) -> Source {
-    let lines = lines(&source);
+    let lines = lines(source);
     let mut out = source.writer();
     // The lines of text (not code, not blank) not written out yet: a
     // formula in text may run over lines of a paragraph.

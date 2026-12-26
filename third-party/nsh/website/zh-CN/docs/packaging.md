@@ -265,6 +265,8 @@ platform（`sdkmanager "platforms;android-36"`）。不通过 Google Play 分发
 目标 API 36 对 NSH 应用的影响：在宽度至少 600 dp 的屏幕上（平板、展开的折叠屏），Android 会忽略 `screenOrientation`，让应用以任意方向
 铺满窗口（见[屏幕方向](#屏幕方向)）。返回手势和返回键本来就以 Android 13 的返回回调交给应用，应用也已经按 API 35 的要求 edge-to-edge 绘制。
 
+目标低于 API 33 的应用以返回键的形式收到返回手势，没有预测性返回动画。
+
 ### 最低 API 级别
 
 Android 包运行在 API 26（Android 8）及以上，这是 NSH 运行时支持的级别。应用的 [Java 库](#java-代码)需要更新的 Android 时，用
@@ -350,12 +352,38 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 
 ```json
 {
-  "android": { "permissions": ["ACCESS_WIFI_STATE", "com.example.permission.READ_ORDERS"] }
+  "android": {
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "com.example.permission.READ_ORDERS",
+      { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+      { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+    ]
+  }
 }
 ```
 
-`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
+每一项可以是权限名称字符串，也可以是带 `name` 和可选 `<uses-permission>` 属性的对象：`maxSdkVersion`（`android:maxSdkVersion`，正整数 API 级别）与 `usesPermissionFlags`（`android:usesPermissionFlags`，例如 `"neverForLocation"`；NSH 校验标志位语法，打包时由 `aapt2` 对照目标 Android SDK 校验具体标志名）。`nsh.json` 里显式声明的权限优先于 crate 和 AAR 库（并可裁决它们之间的 `usesPermissionFlags` 冲突）；NSH 自身内置功能所需的权限（`INTERNET`、`ACCESS_NETWORK_STATE`，以及启用时的 `POST_NOTIFICATIONS`、`RECORD_AUDIO` 和 `CAMERA`）始终保持无条件声明。`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
 申请。`nsh run --target android` 也会声明这些额外权限。
+
+### 硬件特性
+
+Google Play 会把一些权限视为对相应硬件的要求：声明了 `CAMERA` 的应用只提供给有相机且支持自动对焦的设备，除非 manifest 说明这两项都是可选的。`android.features` 用完整名称声明应用用到的特性（`<uses-feature>`）：
+
+```json
+{
+  "android": {
+    "permissions": ["CAMERA"],
+    "features": [
+      { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
+      "android.hardware.nfc"
+    ]
+  }
+}
+```
+
+字符串，或没有写 `required` 的对象，表示应用必需的特性：Google Play 只把应用提供给具备它的设备。写了 `"required": false` 时，没有该特性的设备也能获得应用，由应用的代码判断特性是否存在。各权限对应哪些特性见 Android 文档的[列表](https://developer.android.com/guide/topics/manifest/uses-feature-element#permissions)。应用的 crate 和 Java 库也会声明自己的特性：其中任何一个要求某个特性，它就是必需的；应用在 `nsh.json` 里写的条目则有最终决定权，必需或可选都由它定。
 
 ### Java 代码
 
@@ -744,7 +772,11 @@ nsh package --target linux --format rpm
 在目录和归档之外写出 `.nsh/out/<name>_<version>_<arch>.deb`（Debian、Ubuntu）或 `.nsh/out/<name>-<version>-1.<arch>.rpm`
 （Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
 `1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
-`/usr/share` 下。包依赖 GTK 4 和 WebKitGTK 6.0（`libgtk-4-1`、`libwebkitgtk-6.0-4`；`gtk4`、`webkitgtk6.0`），包管理器会一并安装：
+`/usr/share` 下。包依赖 GTK 4.14 或更高版本（`libgtk-4-1`；`gtk4`）和运行器所需的 glibc（`libc6`；`glibc`）；应用可能创建 Web 视图，或它的 `nsh.json` 授予了
+[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0：`.deb` 依赖 `libwebkitgtk-6.0-4`，
+`.rpm` 依赖库文件 `libwebkitgtk-6.0.so.4`，因为它的包在 Fedora 和 openSUSE 上名称不同。包管理器会一并安装它们。
+如果 TSX 应用没有声明 capabilities，而第一个 Web 视图可能随 [OTA 更新](./ota-updates.md)到来，请在
+[`nsh.json` 的 `features`](./project-structure.md#nshjson) 中写上 `"webview"`：
 
 ```sh
 sudo apt install ./counter_1.0.0_amd64.deb
@@ -791,12 +823,13 @@ nsh package --target linux
 
 #### 分发
 
-把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4、Pango 和 WebKitGTK 6.0：
+把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4 和 Pango，显示 Web 视图还需要 WebKitGTK 6.0：
 
 | 发行版 | 安装 |
 |---|---|
 | Debian、Ubuntu | `sudo apt install libgtk-4-1 libwebkitgtk-6.0-4` |
 | Fedora | `sudo dnf install gtk4 webkitgtk6.0` |
+| openSUSE | `sudo zypper install gtk4 libwebkitgtk-6_0-4` |
 | Arch | `sudo pacman -S gtk4 webkitgtk-6.0` |
 
 为单个用户安装分四步，可以由安装脚本完成：把目录解压到一个固定的位置，把可执行文件链接到 `PATH` 上，再把桌面条目和图标复制到桌面环境查找它们的位置。
@@ -822,7 +855,7 @@ nsh update-manifest *.tar.gz *.zip --notes CHANGES.md --key keys/update.secret
 | 问题 | 处理方法 |
 |---|---|
 | `error while loading shared libraries: libgtk-4.so.1`（或 `libwebkitgtk-6.0.so.4`） | 安装上文列出的运行时库。 |
-| `version 'GLIBC_2.39' not found` | 应用在比用户更新的发行版上打包：换一个较旧的发行版打包。 |
+| `version 'GLIBC_2.41' not found` | 应用在比用户更新的发行版上打包：换一个较旧的发行版打包。 |
 | 应用没有出现在启动器中 | 桌面条目不在 `~/.local/share/applications` 中，或它的 `Exec` 找不到可执行文件：把可执行文件链接到 `PATH` 上。 |
 | 启动器显示通用图标，或应用运行时出现第二个图标 | 图标不在图标主题目录中，或桌面条目被改了名：保持文件名为 `<id>.desktop`，`StartupWMClass` 与它对应。 |
 | `exec format error` | 归档是为另一种处理器构建的：在 `x86_64` 和 `aarch64` 上分别打包。 |
@@ -1067,7 +1100,7 @@ NSH 根据 `nsh.json` 其他键设置的键、以及打包后的应用所依赖�
 | `CFBundleShortVersionString`、`CFBundleVersion` | `version`、`build` |
 | `CFBundleURLTypes` | `schemes` |
 | `CFBundleDocumentTypes` | `fileTypes`（见[打开文件](../modules/nsh-desktop.md#打开文件)） |
-| iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon` |
+| iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon`；iOS 上还有 `ios/Assets.xcassets`（[备用图标](#ios-资源与备用图标)） |
 | iOS：`UIUserInterfaceStyle` | `appearance` |
 | iOS：`UIStatusBarStyle`、`UIStatusBarHidden` | `statusBar` |
 | iOS：`UILaunchScreen`（设置了 `ios.launchScreen` 时） | `ios.launchScreen`（[启动画面](#启动画面)） |
@@ -1216,6 +1249,36 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 { "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }
 ```
 
+### iOS 资源与备用图标
+
+应用自己的 iOS 资源目录放在 `nsh.json` 旁的 `ios/Assets.xcassets` 文件夹里。打包和 iOS 开发宿主会把它和应用的图标、启动画面一起编译进 `Assets.car`。
+
+其中每个图标集（`.appiconset`）都是一个备用图标，名字就是图标集的名字，供允许用户更换图标的应用使用：
+
+```text
+nsh.json
+icon.png
+ios/Assets.xcassets/
+  Sunset.appiconset/
+    Contents.json
+    sunset.png
+```
+
+`Contents.json` 指定一张 1024×1024 的 PNG，Xcode 由它生成各种尺寸：
+
+```json
+{
+  "images": [
+    { "filename": "sunset.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+```
+
+Rust 代码（[nshm](./nshm.md) 或应用自己的代码）调用 `UIApplication` 的 `setAlternateIconName` 更换图标，这里传 `"Sunset"`；传 `nil` 恢复应用自己的图标。应用自己的图标仍由 `icon` 指定，有备用图标时必须设置它。`AppIcon`（或 `.icon` 文档的名字）、`LaunchBackground` 和 `LaunchImage` 这几个名字留给 NSH 根据 `icon` 和 `ios.launchScreen` 写入的资源。
+
+### Android 自适应图标
+
 `icon.android` 也可以是自适应图标，启动器会把它的各层裁成自己的形状（圆形、圆角方形等）。每层 108×108dp，中间 72×72dp 显示在遮罩内，四周各 18dp 留给启动器做视觉效果。图案放在中心直径 66dp 的圆内：约为宽度的 61%，432 像素的图层上是 264 像素。
 
 ```json
@@ -1240,6 +1303,43 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 
 没有图标时，系统显示默认图标。
 
+## 附带程序和其他文件
+
+桌面应用如果带有附带程序（例如语言服务器或本地服务），在 `nsh.json` 的 `assets` 中列出：即应用在导入的文件之外还要发布的
+文件和目录，路径相对于 `nsh.json`。只有某个平台的包需要的文件，写在 `macos`、`windows` 或 `linux` 中：
+
+```json
+{
+  "assets": ["worker/locales"],
+  "macos": { "assets": ["worker/macos"] },
+  "windows": { "assets": ["worker/windows"] },
+  "linux": { "assets": ["worker/linux"] }
+}
+```
+
+启动程序由应用的代码完成，用 `asset:/` URL 指定它：
+
+```tsx
+import process from "process";
+
+const program = process.platform === "windows" ? "worker.exe" : "worker";
+const worker = process.spawn(`asset:/worker/${process.platform}/${program}`);
+```
+
+应用可以直接运行自己发布的程序，不需要声明[能力](./sandbox-and-capabilities.md)。
+
+请在 `nsh package` 之前构建好这些文件。它会把它们和应用的其他资源一起复制，并保持目录结构，因此程序可以按相对位置找到
+自己的动态库和数据；压缩包、安装包和[更新](./app-updates.md)包里都有这些文件。路径指向应用目录之外或不存在时，打包会停止；空目录不会放进包里。
+[OTA 更新](./ota-updates.md)沿用已安装应用中的这些文件，修改它们需要新的应用构建。
+
+`asset:/` URL 指定文件时不必关心它在包里的位置，参数中也可以使用（[进程](../modules/standard-modules.md#进程)）。Rust crate 用
+[`registry.assets(assets!())`](./images-and-assets.md) 发布自己 `assets/` 目录中的文件，地址以 `asset:/@<package>/` 开头。
+
+在 macOS 上，这些文件位于 `Contents/Resources/nsh/assets/`。使用 `--sign` 时，`nsh package` 会在签名应用之前，先为其中的
+每个程序、动态库、framework 和附带应用签名（包括 crate 发布的），并按公证的要求启用 Hardened Runtime。每个文件保留它原有
+签名中的 entitlements，因此需要 entitlements 的程序（例如 JavaScript 运行时）请先带着它们签名。对于[未签名的包](#未签名的包)，
+请自行在签名应用之前为它们签名。
+
 ## 启动画面
 
 从点下图标到应用画出第一帧，iOS 显示应用的启动画面：`nsh.json` 没给时，是系统在应用外观下的背景色。`ios.launchScreen` 设置它的颜色和屏幕中央的一张图，浅色、深色外观可以共用一个，也可以各给一个：
@@ -1257,6 +1357,8 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 
 - `background` 是 `#rrggbb` 或 `#rrggbbaa`，或带 `light` 和 `dark` 的对象。
 - `image` 是相对 `nsh.json` 的 PNG，或带 `light` 和 `dark` 的对象。它按 3 倍屏绘制：系统按像素尺寸的三分之一显示，所以 288×288 的 PNG 是 96×96 点，居中。
+
+iOS 和 Android 都要求对象同时提供 `light` 和 `dark`。如果有多余的键，NSH 会发出警告，只忽略多余的键。若任一值缺失或无效，NSH 会在警告中指出具体字段，并跳过这一对值。
 
 两者和图标一起编译进应用的资源目录，并写进 `UILaunchScreen`，应用就不再在 `ios.infoPlist` 里设置它。启动画面与应用第一帧一致（同样的背景、同一张图在同一位置）时，启动看起来没有跳变。系统显示哪一套由 `appearance` 决定。
 
@@ -1314,6 +1416,9 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 打包后的应用把它的警告、错误以及 `console.log` 和 `console.info` 日志写入平台日志：macOS 和 iOS 上是统一日志，以应用的 id 为子系统（“控制台”
 应用，或 `log stream --predicate 'subsystem == "com.example.notes"'`），Android 上是 logcat，Windows 上是调试器输出，Linux
 上是标准错误，Web 上是浏览器控制台。参见[打包应用的日志](./dev-server-and-debugging.md#a-packaged-apps-logs)。
+
+除 Web 外，TSX 应用代码的报错以 bundle 中的位置写入日志。`nsh package` 会在包旁边写出 `<Name>-<target>.map`，用它可以换成源码位置；
+请随每个发布版本保存一份（[打包应用的报错](./dev-server-and-debugging.md#errors-from-a-packaged-app)）。
 
 ## 查找运行时
 

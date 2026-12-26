@@ -1,7 +1,7 @@
 # Cargo features of the runtimes
 
 The large optional parts of a native runtime are Cargo features of the platform crates (`nsh-platform-linux`,
-`-macos`, `-windows`, `-ios`, `-android`, `-gpui`) and the app runners (`nsh-*-app`). `websocket` and `updater` are also features of `nsh-core`, `nsh-engine` and `nsh-platform-tui`. All are on by default, and `dev` turns all on. `nsh-platform-gpui`'s `dev` is the exception: it connects to a dev server and leaves the parts as they are, so an embedding app's development build has its release's parts.
+`-macos`, `-windows`, `-ios`, `-android`, `-gpui`, `-web`) and the app runners (`nsh-*-app`). `websocket` and `updater` are also features of `nsh-core`, `nsh-engine` and `nsh-platform-tui`. All are on by default, and `dev` turns all on. `nsh-platform-gpui`'s `dev` is the exception: it connects to a dev server and leaves the parts as they are, so an embedding app's development build has its release's parts. On `nsh-platform-web`, `browser` (the default) and `base-full` turn the optional `nsh-base` parts and `shader` on for TSX runtimes, while `rust-parts` leaves them off so a Rust web app compiles only what its crates, its code (`rust_web_features`), or `nsh.json` `"features"` ask for.
 
 | Feature | What it links | Off |
 | --- | --- | --- |
@@ -39,7 +39,10 @@ reach): the build is tried before packaging, and a failure only warns.
 What is kept:
 
 - `shader`, `editor`, `rich-editor`, `plot`, `term`, `emoji-picker`: kept when a reachable import links their part;
-  `highlight` and `math` also by `TextView` (Markdown shows code and formulas);
+  `highlight` and `math` also by `TextView` (Markdown shows code and formulas); `shader` also when the app's Rust
+  code (its own UI sets' components included) spells a shader or GPU view (`Shader`, `shader`, `gpu_view`,
+  `screen_transition`), since the bundle never names one a set's component mounts. Importing one of the app's UI sets
+  alone does not keep it, as it does on the web, where that code is not read;
 - `zlib`, `crypto`, `websocket`, `updater`: kept when the bundle imports their module;
 - `webview`: kept when the app may make a `WebView` (the bundle spells its tag, `webview`, or the app's Rust code
   spells `WebView` or `web_view`);
@@ -85,6 +88,10 @@ that writes `nsh-platform-android = { version = "…", default-features = false,
 `nsh-base = { version = "…", default-features = false }` leaves out the editors, charts, terminal, highlighting, math,
 shaders, WebSocket and updater (#3961). A platform crate or `nsh-base` the app's crates do not name keeps the
 `RUST_APP_PLATFORM` list or `nsh-base`'s defaults with `highlight`, as before (`rust_app.rs` `rust_platform_keys`).
+For the web, `rust-web` always depends on `nsh-base` with `default-features = false` and `nsh-platform-web` with
+`default-features = false, features = ["rust-parts"]`, and forwards only the optional `nsh-platform-web` features
+(`shader`, `editor`, `emoji-picker`, `highlight`, `math`, `plot`, `rich-editor`, `term`) that `rust_code_features` or
+`nsh.json` `"features"` keep (`rust_web_features`), in both `nsh run --target web` and `nsh package --target web`.
 
 The `nsh init` template's crate names the platform crate with only `svg` (and `net` on Linux and Windows,
 `rust_template_platform`). On top of what the app's crates name, `nsh run` builds the runner with every
@@ -98,6 +105,9 @@ its local path dependencies are read), goes in `"features"` or the app's own dep
 app's manifest builds only what that manifest names (`svg`): add features there to try shaders, formulas or the emoji
 picker without `nsh run`. `nsh-base`'s defaults stay on in the template, so its
 Rust API compiles as before; an app that writes `nsh-base = { …, default-features = false }` drops those parts too.
+
+A Windows package ships `dxcompiler.dll` when its runner has `shader`. A Rust app has no bundle to tell, so `nsh package`
+asks Cargo what its runner was built with (`windows_runner_links_shaders`), whichever of the above kept the feature.
 
 A Rust app's runners register `nsh/base`'s core part alone (`rust_app.rs` `rust_sets`), since the app makes each
 component by type, in development as in a package. The Linux, macOS and Windows runners add `text_view` when the app's

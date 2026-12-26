@@ -26,7 +26,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
 import localeManifest from '../../locales.manifest.json' with { type: 'json' };
-import canvas from '../../products/maka/ios-shell/app/theme/canvas.json' with { type: 'json' };
+import canvas from '../../products/maka/mobile-core/app/theme/canvas.json' with { type: 'json' };
 import { cargoBuild } from './cargo.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -38,7 +38,25 @@ const legalResources = [
 ];
 const ipaName = 'Maka-ios-arm64.ipa';
 const minimumOS = '15.0';
+const shortcutPhrases = {
+  NewChatIntent: {
+    en: 'Start a new chat in ${applicationName}',
+    'zh-CN': '在 ${applicationName} 新建对话',
+    'zh-TW': '在 ${applicationName} 建立新對話',
+  },
+  OpenChatsIntent: {
+    en: 'Show my chats in ${applicationName}',
+    'zh-CN': '查看 ${applicationName} 的对话列表',
+    'zh-TW': '顯示 ${applicationName} 的對話列表',
+  },
+};
 const launchScreen = { UIColorName: 'LaunchBackground', UIImageName: 'LaunchMark' };
+const quickActions = [
+  { url: 'maka://new-chat', title: 'New Chat', icon: 'square.and.pencil' },
+  { url: 'maka://scan', title: 'Scan QR Code', icon: 'qrcode.viewfinder' },
+  { url: 'maka://pending', title: 'Pending', icon: 'tray' },
+];
+
 const localizedUsageDescriptions = {
   NSLocalNetworkUsageDescription: 'Connect to your Maka Host and discover a direct connection.',
   NSMicrophoneUsageDescription:
@@ -184,6 +202,11 @@ export function appInfo({ platform, bundleId, appVersion, buildNumber }) {
     'CFBundleIcons~ipad': icon('AppIcon76', 'AppIcon83.5'),
     UIDeviceFamily: [1, 2],
     MinimumOSVersion: minimumOS,
+    UIApplicationShortcutItems: quickActions.map(({ url, title, icon }) => ({
+      UIApplicationShortcutItemType: url,
+      UIApplicationShortcutItemTitle: title,
+      UIApplicationShortcutItemIconSymbolName: icon,
+    })),
     UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false },
     UIBackgroundModes: ['fetch'],
     BGTaskSchedulerPermittedIdentifiers: [`${bundleId}.sessions`],
@@ -460,22 +483,73 @@ export function appIcons(source) {
 
 export async function stageLocalizations(app) {
   const catalogs = new Map();
-  const directory = join(root, 'products/maka/ios-shell/locales');
+  const directory = join(root, 'products/maka/mobile-core/locales');
   for (const { tag } of localeManifest.locales) {
     catalogs.set(tag, JSON.parse(await readFile(join(directory, tag + '.json'), 'utf8')));
   }
-  for (const { tag, appleLocalization, fallbacks } of localeManifest.locales) {
-    const descriptions = {};
-    for (const [field, message] of Object.entries(localizedUsageDescriptions)) {
+  for (const { tag, appleLocalization, fallbacks, overlay } of localeManifest.locales) {
+    const translate = (message) => {
       const name = [tag, ...fallbacks].find((locale) =>
         Object.hasOwn(catalogs.get(locale), message),
       );
-      if (!name) throw new Error(`Missing ${field} for ${tag}`);
-      descriptions[field] = catalogs.get(name)[message];
-    }
+      if (!name) throw new Error(`Missing ${message} for ${tag}`);
+      return catalogs.get(name)[message];
+    };
+    const descriptions = {};
+    for (const [field, message] of Object.entries(localizedUsageDescriptions))
+      descriptions[field] = translate(message);
+    for (const { title } of quickActions) descriptions[title] = translate(title);
     const directory = join(app, `${appleLocalization}.lproj`);
     await mkdir(directory);
     await writeFile(join(directory, 'InfoPlist.strings'), plist(descriptions));
+    await writeFile(
+      join(directory, 'Localizable.strings'),
+      plist({ 'New Chat': translate('New Chat'), Chats: translate('Chats') }),
+    );
+    const phrases = {};
+    for (const phrase of Object.values(shortcutPhrases)) {
+      const translation = phrase[overlay ?? tag];
+      if (translation) phrases[phrase.en] = translation;
+    }
+    if (Object.keys(phrases).length)
+      await writeFile(join(directory, 'AppShortcuts.strings'), plist(phrases));
+  }
+}
+
+export async function extractShortcuts(app, outDir, { platform, simulator }) {
+  const sdk = platform.toLowerCase();
+  const toolchain = resolve(command('xcrun', ['--find', 'swiftc']).trim(), '../../..');
+  const version = command('xcodebuild', ['-version']).trim().split(/\s+/).at(-1);
+  command('xcrun', [
+    'appintentsmetadataprocessor',
+    '--output',
+    app,
+    '--toolchain-dir',
+    toolchain,
+    '--module-name',
+    'Maka',
+    '--sdk-root',
+    command('xcrun', ['--sdk', sdk, '--show-sdk-path']).trim(),
+    '--xcode-version',
+    version,
+    '--platform-family',
+    'iOS',
+    '--deployment-target',
+    minimumOS,
+    '--target-triple',
+    `arm64-apple-ios${minimumOS}${simulator ? '-simulator' : ''}`,
+    '--source-file-list',
+    join(outDir, 'shortcuts.sources'),
+    '--swift-const-vals-list',
+    join(outDir, 'shortcuts.values'),
+    '--force',
+  ]);
+  const metadata = join(app, 'Metadata.appintents', 'extract.actionsdata');
+  const { actions, autoShortcuts } = JSON.parse(await readFile(metadata, 'utf8'));
+  for (const [id, phrase] of Object.entries(shortcutPhrases)) {
+    const shortcut = autoShortcuts.find((s) => s.actionIdentifier === id);
+    if (!actions[id]?.isDiscoverable || !shortcut?.phraseTemplates.some((p) => p.key === phrase.en))
+      throw new Error(`Missing discoverable App Shortcut: ${id}`);
   }
 }
 
@@ -622,7 +696,7 @@ async function main(args) {
       },
     );
     if (built.code !== 0) throw new Error(`iOS Rust build failed: ${built.signal ?? built.code}`);
-    binary = built.executables.get(executable)?.path;
+    binary = built.executables.get(executable);
     if (!binary) throw new Error('Cargo did not report the iOS executable');
   }
 
@@ -650,7 +724,8 @@ async function main(args) {
       ]).trim();
       if (bundleId !== settings.bundleId) throw new Error('--sign-app bundle identifier mismatch');
     } else {
-      await stageApp(app, binary, settings);
+      await stageApp(app, binary.path, settings);
+      await extractShortcuts(app, binary.outDir, settings);
     }
     if (settings.simulator) {
       signSimulatorApp(app);

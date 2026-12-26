@@ -60,7 +60,12 @@ impl SecretKey {
     /// Signs `message` in `context` (each kind of signed data has its own,
     /// so a signature over one is never valid as another).
     pub(crate) fn sign(&self, context: &str, message: &[u8]) -> [u8; 64] {
-        self.0.sign(&framed(context, message)).to_bytes()
+        self.sign_digest(context, &Sha256::digest(message).into())
+    }
+
+    /// [`SecretKey::sign`] of a message whose SHA-256 is `digest`.
+    pub(crate) fn sign_digest(&self, context: &str, digest: &[u8; 32]) -> [u8; 64] {
+        self.0.sign(&framed(context, digest)).to_bytes()
     }
 }
 
@@ -84,19 +89,26 @@ impl PublicKey {
     }
 
     pub(crate) fn verify(&self, context: &str, message: &[u8], signature: &[u8]) -> bool {
+        self.verify_digest(context, &Sha256::digest(message).into(), signature)
+    }
+
+    /// [`PublicKey::verify`] of a message whose SHA-256 is `digest`: a
+    /// message hashed in parts, which is never in memory as one slice.
+    pub(crate) fn verify_digest(&self, context: &str, digest: &[u8; 32], signature: &[u8]) -> bool {
         let Ok(signature) = Signature::from_slice(signature) else {
             return false;
         };
-        self.0.verify(&framed(context, message), &signature).is_ok()
+        self.0.verify(&framed(context, digest), &signature).is_ok()
     }
 }
 
-/// `context \0 SHA-256(message)`: what is actually signed.
-fn framed(context: &str, message: &[u8]) -> Vec<u8> {
+/// `context \0 SHA-256(message)`, from the message's SHA-256: what is
+/// actually signed.
+fn framed(context: &str, digest: &[u8; 32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(context.len() + 33);
     out.extend_from_slice(context.as_bytes());
     out.push(0);
-    out.extend_from_slice(&Sha256::digest(message));
+    out.extend_from_slice(digest);
     out
 }
 

@@ -1,6 +1,6 @@
 import { mount, signal, Text, View } from "nsh";
 import { AlertDialog, Button } from "nsh/base";
-import { button, buttonText, desktop, focusRing, hoverFill, Inspector, Panel, pressSink, sectionSurface, size, Stage, ui, wide } from "./palette";
+import { button, buttonText, desktop, focusRing, hoverFill, Inspector, Panel, pressFade, pressTransition, sectionSurface, size, Stage, ui, wide } from "./palette";
 
 type Options = Parameters<typeof AlertDialog.show>[0];
 
@@ -57,9 +57,8 @@ function App() {
     const { action } = await AlertDialog.show(options);
     answer.set(action === null ? "{ action: null } (closed without an action)" : `{ action: ${JSON.stringify(action)} }`);
   };
-  // A row sinks while pressed, natively, as every button does.
-  const press = pressSink();
-  const row = () => ({ ...ui().row, borderRadius: 12, padding: 14, gap: 2, ...press.transition });
+  // A row lightens while pressed, natively, as every button does.
+  const row = () => ({ ...ui().row, borderRadius: 12, padding: 14, gap: 2, ...pressTransition() });
   const hint = desktop ? "Escape or a click outside the action sheet closes it with { action: null }." : "A tap outside the action sheet closes it with { action: null }.";
   return (
     <View style={{ flex: 1, backgroundColor: ui().page, padding: 20, paddingTop: 24, gap: 12 }}>
@@ -98,7 +97,7 @@ function App() {
           <View style={{ gap: 10 }}>
             <Each of={alerts}>
               {(a) => (
-                <Button onPress={() => show(a().options)} style={row()} activeStyle={press.activeStyle} hoverStyle={hoverFill()} focusVisibleStyle={focusRing()}>
+                <Button onPress={() => show(a().options)} style={row()} activeStyle={pressFade} hoverStyle={hoverFill()} focusVisibleStyle={focusRing()}>
                   <Text style={{ color: a().danger ? ui().danger : ui().text, fontSize: 16, fontWeight: "600" }}>{a().label}</Text>
                   <Text style={{ color: ui().muted, fontSize: 13 }}>{a().detail}</Text>
                 </Button>

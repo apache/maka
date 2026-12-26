@@ -18,10 +18,11 @@
  */
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import './settingsTestHost.mjs';
+import { errorText, message } from '../app/text-value.ts';
 
-const { errorText, message, renderText } = await import('../app/text.ts');
+const enCatalog = JSON.parse(readFileSync(new URL('../locales/en.json', import.meta.url), 'utf8'));
 
 test('errorText maps open_path_directory and open_path_unsupported to localized copy without leaking raw codes', () => {
   const cases = [
@@ -37,7 +38,7 @@ test('errorText maps open_path_directory and open_path_unsupported to localized 
     for (const reason of [code, new Error(code)]) {
       const result = errorText(reason, 'Could not open this item.');
       assert.deepEqual(result, message(expected), code);
-      const rendered = renderText(result);
+      const rendered = enCatalog[result.key];
       assert.equal(rendered, expected, code);
       assert.equal(rendered.includes(code), false, code);
     }

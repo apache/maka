@@ -776,7 +776,7 @@ extension_classes! {
     CodeBlockHighlight => "codeBlockHighlight", "Colors code blocks by their `language`, as `TextView` colors fenced code: the same syntaxes and palette, highlighted off the engine thread (on the web from the page's syntaxes, fetched once). Its option `defaultLanguage` (Tiptap's; none by default) colors the blocks that name no language, without writing it into the document; without it they stay plain. Part of `StarterKit`; `StarterKit.configure({ codeBlockHighlight: false })` leaves code plain. Needs the platform's feature `highlight`.";
     HardBreak => "hardBreak", "Line breaks (`hardBreak`): `Mod-Enter`, `Shift-Enter`; `setHardBreak`.";
     HorizontalRule => "horizontalRule", "Horizontal rules (`horizontalRule`): `---`; `setHorizontalRule`.";
-    RichImage => "image", "Images (`image`, Tiptap's `Image`): `![alt](src)`; `setImage`.";
+    RichImage => "image", "Images (`image`, Tiptap's `Image`): `![alt](src)`; `setImage`. An image is a block; its option `inline` (false) set to `true` makes it part of the text.";
     Bold => "bold", "Bold (`bold`): `Mod-b`, `**text**`; `setBold`, `toggleBold`, `unsetBold`.";
     Italic => "italic", "Italic (`italic`): `Mod-i`, `*text*`; `setItalic`, `toggleItalic`, `unsetItalic`.";
     Strike => "strike", "Strikethrough (`strike`): `Mod-Shift-s`, `~~text~~`; `setStrike`, `toggleStrike`, `unsetStrike`.";

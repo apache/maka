@@ -17,6 +17,15 @@ URLs there, and the drop copies each item into the app's temporary directory
 and reports those copies' `file:` URLs. Neither platform delivers web links yet
 (`links` is empty).
 
+Both also deliver a drag of text (`EventKind::TextDrop`, Rust components only:
+`RichEditor` inserts it where it was let go). A text input keeps the text drags
+that reach it. Elsewhere the closest view around the drop that listens and is
+enabled gets the text, and its HTML when the drag has some. On Android the
+surface's drag listener (`FileDrops.java`) takes a text drag that no input took:
+the drag of another app in split screen or a freeform window, or the app's own
+selected text, which `TextView` drags when held. It reads only the text the drag
+carries (an item's text, or its HTML as text), never a content URI.
+
 The web backend hands over contents instead of paths, and also delivers web
 links from `text/uri-list` when a drop carries no `Files`. A browser gives a
 page only each item's kind and MIME type while a drag hovers (names, contents
@@ -71,9 +80,10 @@ the read files in `files` or classified web links in `links` at the drop, and
   `page_position` on drop (`None` on entry). When one dragged item offers
   several representations, it arrives as a file only: local file URL >
   promised file > inline image data > web link; across separate items, each
-  item arrives in its own field in the drag's order. (GTK takes no picture
-  data or file promises and Win32 does not read `FILEDESCRIPTOR`/`FILECONTENTS`,
-  so a browser image without a local file arrives as its link there; on Web
+  item arrives in its own field in the drag's order. (GTK takes no picture data
+  or file promises and Win32 takes inline image data and local `file:` URLs from
+  `UniformResourceLocatorW`/`A` but not `FILEDESCRIPTOR`/`FILECONTENTS`, so a
+  browser image offered only as file contents arrives as its link there; on Web
   and Win32, the URL flavour carries no per-item association with files, so a
   drag carrying files delivers files only.) A drag offering only web links is
   accepted by a destination listening to `on_file_drop` (Copy operation), and

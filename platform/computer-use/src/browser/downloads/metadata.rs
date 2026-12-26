@@ -81,7 +81,7 @@ pub(super) struct MetadataOwner {
 
 enum MatchOutcome {
     Pending,
-    Resolved(ExtensionDownloadInfo),
+    Resolved(Box<ExtensionDownloadInfo>),
     Failed(String),
 }
 
@@ -105,7 +105,7 @@ fn match_new_download(
         return MatchOutcome::Pending;
     };
     match found.state.as_deref() {
-        Some("complete") => MatchOutcome::Resolved(found.clone()),
+        Some("complete") => MatchOutcome::Resolved(Box::new(found.clone())),
         Some("interrupted") => MatchOutcome::Failed(format!(
             "Download interrupted: {}",
             found.error.as_deref().unwrap_or("unknown")
@@ -172,7 +172,7 @@ impl Metadata {
                     return Err(failed(reason));
                 }
                 match match_new_download(&state.downloads, baseline_ids, url) {
-                    MatchOutcome::Resolved(info) => return Ok(info),
+                    MatchOutcome::Resolved(info) => return Ok(*info),
                     MatchOutcome::Failed(msg) => return Err(failed(msg)),
                     MatchOutcome::Pending => {}
                 }

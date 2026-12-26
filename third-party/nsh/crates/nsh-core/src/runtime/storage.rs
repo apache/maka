@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     element::{
-        CallCx, Callback, JsError, JsObject, Local, PropEnum, Stop, System, codes, module,
+        CallCx, Callback, JsError, JsObject, Local, PropEnum, Stop, System, codes, io_code, module,
         with_storage,
     },
     storage::StorageChange,
@@ -17,7 +17,8 @@ use crate::{
 
 /// The app's key-value storage: strings by string key, kept on the device
 /// across launches (up to 5 MB). Calls run in order, so a read after a
-/// write sees it.
+/// write sees it, awaited or not. The promise of a change settles once the
+/// change is on the device.
 ///
 /// # Rust
 ///
@@ -36,15 +37,20 @@ impl Storage {
     /// Sets `key` to `value`; rejects with `ERR_NSH_QUOTA_EXCEEDED` when
     /// the storage would be full or the device refuses the value (the
     /// browser's own quota, storage the user blocked): the value is not set.
+    /// Rejects with the I/O error's code (`ENOSPC`, `EACCES`) when the disk
+    /// could not be written: `getItem` reads the value while the app runs,
+    /// and the next change writes it too, if the disk takes it.
     pub(crate) async fn set_item(key: String, value: String) -> Result<(), JsError> {
         with_storage(|s| s.set(key, value))
-            .map_err(|full| JsError::Error(full.to_string()).with_code(codes::QUOTA_EXCEEDED))
+            .map_err(|full| JsError::Error(full.to_string()).with_code(codes::QUOTA_EXCEEDED))?;
+        on_device().await
     }
 
-    /// Removes `key`.
-    pub(crate) async fn remove_item(key: String) -> Result<(), String> {
+    /// Removes `key`; rejects when the disk could not be written, as
+    /// `setItem` does.
+    pub(crate) async fn remove_item(key: String) -> Result<(), JsError> {
         with_storage(|s| s.remove(&key));
-        Ok(())
+        on_device().await
     }
 
     /// Every key, in order.
@@ -52,10 +58,11 @@ impl Storage {
         with_storage(|s| s.keys())
     }
 
-    /// Removes every key.
-    pub(crate) async fn clear() -> Result<(), String> {
+    /// Removes every key; rejects when the disk could not be written, as
+    /// `setItem` does.
+    pub(crate) async fn clear() -> Result<(), JsError> {
         with_storage(|s| s.clear());
-        Ok(())
+        on_device().await
     }
 
     /// Listens to `event`. `change`: the entries were changed elsewhere,
@@ -85,6 +92,17 @@ impl Storage {
             }
         }))
     }
+}
+
+/// Waits until the changes made so far are on the device.
+async fn on_device() -> Result<(), JsError> {
+    with_storage(|s| s.flush()).await.map_err(|e| {
+        let error = JsError::Error(format!("the app's storage could not be written: {e}"));
+        match io_code(&e) {
+            Some(code) => error.with_code(code),
+            None => error,
+        }
+    })
 }
 
 /// `Storage.on`'s events.

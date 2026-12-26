@@ -1,25 +1,81 @@
-# State, authority and settlement
+# State, Authority, and Settlement
 
-A package revision identifies immutable bytes; an instance UUID identifies a state owner. Configuration revision, activation epoch and individual invocation identify different changes. Preserve instance identity when updating a package or its configuration.
+## Identity and Ownership
 
-UI modules, including the selected root application, are trusted code in the shared NSH client VM. Their NSH activation owners govern views, reactive state and subscriptions; they are not separate permission domains. The UI can use the client's existing capabilities. The deployment's `ui` selector owns the application choice; activation failures do not authorize choosing a different root. `UiEntry.imports` and composition bindings select services exposed through `context.application` and `context.services`; calls capture the actual UI consumer session and providers. `context.services` selects individual providers for imports with cardinality `many`. The native application client shares the original Client, journal and mutation receipts. Trusted code retains the full `context.host` client. Durable business state belongs to the owning Host service rather than a second UI cache.
+- **Package revision** (`{ id, revision }`): identifies immutable bytes.
+- **Instance UUID** (`key`): identifies the durable state owner within a Root and deployment.
+- **Configuration revision**, **activation epoch**, and **invocation**: identify runtime changes without changing state ownership.
 
-An instance's `UiActivation` owns its controllers and `prepareReload()` handoff. Embedded views receive typed presentation inputs, including the owning controller's actions where needed. Unmounting a view preserves activation-owned state. Before a shared VM reload, every active instance can save drafts and return JSON; the matching instance and package receive that JSON through `context.restored`. Keep mutation receipts with their original operation instead of recreating work during restoration.
+Always preserve an instance's UUID when upgrading its package or editing its configuration. Durable business state belongs in the owning Host service, not in a duplicate UI cache.
 
-Host services use their captured imports and the resources supplied by the actual request. Host grants identify caller/origin, consumer, provider, export and methods. Recovery retains its own grant and exact persisted owner. A package declaration or service directory describes an interface; it does not replace the current Host publication and configured grants.
+## Authorization Model
 
-Keep an original mutation's `OperationReply.reference`. Only `receipt.kind === "recorded"` describes a journal outcome. Inspect `outcome` and `cleanup` independently: a `returned` outcome contains `result.kind === "success"` with `value`, or `result.kind === "failure"` with `diagnostic`. A returned failure is a known handler result, not proof that no effects occurred. A known result does not confirm physical cleanup, and confirmed cleanup does not make an unknown result known.
+**Within the same deployment, service-to-service calls are authorized by committed composition `bindings`; external Client and Peer entrypoints are authorized by each endpoint's `grant` (`{ methods, recovery }`).**
 
-An unknown result is not permission to issue another mutation. Recover the exact reference after reconnecting; never rebuild it from current import bindings. `not_recorded` means no provider receipt was found, **not** that execution was prevented. Only the original provider's fenced `not_executed` proof establishes that. An unknown result can later resolve through original authoritative evidence; a definite result cannot be rewritten by a retry or a human risk decision.
+- Recovery keeps its own grant and exact persisted owner.
+- A package manifest or service catalog describes an interface; it never overrides the live deployment's committed bindings or endpoint `grant` declarations.
+- UI modules run as trusted code in the shared NSH client VM. Their `application.ui.imports` and instance bindings route business calls cleanly through `context.application` and `context.services` while retaining the real client session and original receipts.
 
-Host callers supply an opaque `recovery` object with each `mutate` request. Freeze the exact final input and safe resource sources before admission; large inputs should use readable immutable content references rather than digests alone. Incoming attachment slot names and metadata are not durable resource grants. If a resource cannot be safely reacquired, record that limitation and block recovery rather than guessing. JSON integers must be exactly representable in JavaScript, and the complete recorded caller intent must fit the 1 MiB intent-page budget.
+## JavaScript Host I/O and Persisted State
 
-If the original mutation reply was lost before its reference reached the caller, `lookupIntent` takes the original `operationId` in the actual consumer's namespace. It returns the recorded intent and original reference, or `null` only after an authorized successful lookup. Errors, unavailable storage and collected evidence are not absence proofs. After an intent is found, observe its exact original operation; do not invoke a replacement handler. Neither the opaque recovery data nor the reference restores an execution grant.
+JavaScript Host entries have no ambient Node globals (`fs`, `http`, `child_process`). Instead, they perform I/O in two sanctioned ways:
 
-For pure local state, a JavaScript Host callback can read its own captured instance with `stateRead` / `stateScan`, then return `await context.invoke({ operation: 'completeState', mutations, value })`. This seals a write description, not a committed write. Return that same JSON value and make no later Host requests. The Host validates the output and commits the state changes and original provider result in one Root transaction. A thrown exception, VM loss or mismatched callback return does not publish the draft. Compare the actual key revision when preparing a mutation; deleted keys retain revisions.
+1. **Built-in Host-managed `invoke` primitives**: `stateRead`, `stateScan`, `stateWrite`, `completeState`, `fetch`, `webSocketConnect`/`Send`/`Recv`/`Close`, and `processSpawn`/`Write`/`Read`/`Kill`.
+2. **Declared composition `imports`**: calling other Host services via `call`, `mutate`, `beginMutation`, and `subscribe`.
 
-Use `nsh.cleanup` for the subscriptions and timers created by a UI activation or component. Closing a view releases its component resources; disabling or replacing the instance releases its activation. In-flight Host operations retain their original caller and receipt rather than being replayed by a newly mounted component. `context.operations.pending()` and `recover(id)` expose this UI instance's unresolved operations and their original outcomes after reconnecting; `abandon(id)` only fences an attempt that never prepared.
+### When to use `stateWrite` vs. `completeState`
 
-Cancellation requests work to stop. Observer loss or a logically closed panel does not prove native I/O or processes have settled. Native work retains the actual Call resource ticket through physical completion, and cleanup failure remains visible to its original owner. See [Native Rust](native-rust.md).
+- **Use `host.invoke({ operation: 'stateWrite', ... })`** for straightforward instance key-value updates (background sync loops, caches, or non-transactional writes outside a receipt-tracked mutation).
+- **Use `context.invoke({ operation: 'completeState', mutations, value })`** inside a mutation handler when your state changes and the mutation's provider receipt must commit **atomically in one Root transaction**:
 
-JavaScript Host services have no ambient Node filesystem, network, credential or process APIs; effects go through their actual service imports. NSH UI modules use the NSH runtime and client capabilities available to the workbench.
+```ts
+const current = await context.invoke({ operation: 'stateRead', key: 'counter' });
+const prev =
+  current?.data.kind === 'present' && typeof current.data.value === 'number'
+    ? current.data.value
+    : 0;
+const next = prev + 1;
+
+return await context.invoke({
+  operation: 'completeState',
+  mutations: [
+    {
+      key: 'counter',
+      expectedRevision: current?.revision ?? null,
+      data: { kind: 'present', value: next },
+    },
+  ],
+  value: { count: next },
+});
+```
+
+Rules for `completeState`:
+
+- `completeState` seals a write plan; it does not commit until your handler returns that exact same `value` with **no further Host requests**.
+- If the handler throws, returns a different value, or loses its VM, nothing is committed.
+- Compare key revisions (`expectedRevision`) for optimistic concurrency; deleted keys retain revisions.
+
+## Mutation Receipts and Recovery
+
+`mutate` returns an `OperationReply` directly, while `beginMutation` returns `{ mutationId }` and delivers `OperationReply` in `mutationNext`'s `{ kind: 'finished', reply }` event. Each `OperationReply` carries a `reference` and `receipt`:
+
+- Only `receipt.kind === "recorded"` represents a durable journal outcome.
+- Inspect `outcome` and `cleanup` **independently**:
+  - `outcome.kind === "returned"` has `result.kind === "success"` (`value`) or `result.kind === "failure"` (`diagnostic`). A returned failure is a known handler result, not proof that zero side effects happened.
+  - Known business outcome does not prove physical cleanup finished, and confirmed cleanup does not make an unknown outcome known.
+- **Never replay a mutation after an unknown result.** Reconnect and recover using the exact original `reference` (never synthesize a new one from current import bindings).
+  - `not_recorded` means no provider receipt was found — it does **not** prove execution was prevented. Only the original provider's fenced `not_executed` proof establishes non-execution.
+  - A definite result cannot be overwritten by a retry or a manual risk decision.
+
+### Caller `recovery` payload and `lookupIntent`
+
+- Host `mutate` / `beginMutation` calls accept an optional opaque caller-owned `recovery` object. Freeze the exact final input and readable immutable content references before admission (incoming attachment slot names are not durable resource grants; if a resource cannot be safely reacquired, record that and block recovery instead of guessing).
+- JSON integers in recorded intents must be exactly representable in JavaScript, and the entire recorded caller intent must fit within the 1 MiB intent-page budget.
+- If the reply was lost before you received `OperationReply.reference`, call `lookupIntent` with the original `operationId`. It returns the recorded intent and original reference, or `null` only after an authorized successful lookup (errors or missing storage are not proofs of absence).
+
+## UI State, Reloads, and Cancellation
+
+- Each UI instance's `UiActivation` owns its controllers and `prepareReload()` handoff; unmounting a view keeps activation state alive. Before reloading the shared VM, Maka calls `prepareReload()` and passes the returned JSON to the matching instance/package via `context.restored`.
+- Register UI timers and subscriptions with `nsh.cleanup`.
+- Track unresolved UI mutations via `context.operations.pending()` and `context.operations.recover(id)`; `abandon(id)` only fences an attempt that never prepared.
+- Cancellation asks work to stop — a dropped observer or closed stage/view does not prove native I/O or child processes have physically exited. Native providers must hold their Call resource ticket until physical completion and surface cleanup errors to the owner.

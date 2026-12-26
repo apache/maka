@@ -148,6 +148,8 @@ pub(crate) fn decode_command<'js>(name: &str, arg: Value<'js>) -> compat::Result
         "clearSelection" => Command::ClearSelection,
         "selectAll" => Command::SelectAll,
         "reload" => Command::Reload,
+        // The root's: going back as without the app's listeners.
+        "back" => Command::Back,
         "goBack" => Command::GoBack,
         "goForward" => Command::GoForward,
         "stopLoading" => Command::StopLoading,

@@ -1,9 +1,10 @@
-import { describe, expect, test } from 'bun:test';
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { mkdtemp, mkdir, readFile, readdir, rm, symlink, utimes, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { paginateAll, paginateFeatured, selectShowcases, type BrowsedApp } from '../src/lib/showcase-browser';
-import { loadShowcases } from '../src/lib/showcases';
+import { fitsWebp } from '../src/lib/showcase-webp';
+import { getShowcaseReadme, loadShowcases, readShowcaseMedia, servedName, useWebp } from '../src/lib/showcases';
 
 // App Stories: reading the catalog of `nsh-showcases`, and browsing it.
 
@@ -61,6 +62,103 @@ describe('loadShowcases', () => {
     } finally {
       await rm(missing, { recursive: true });
       await rm(outside, { recursive: true });
+    }
+  });
+});
+
+describe('screenshots as WebP', () => {
+  /** A PNG of `size`×`size` with chunks added after its header (their CRC is not read). */
+  async function png(size: number, ...chunks: [string, Buffer?][]) {
+    const plain = Buffer.from(await new Bun.Image(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')).resize(size, size).png().bytes());
+    const added = chunks.map(([type, data = Buffer.alloc(0)]) => {
+      const chunk = Buffer.alloc(12 + data.length);
+      chunk.writeUInt32BE(data.length, 0);
+      chunk.write(type, 4, 'latin1');
+      data.copy(chunk, 8);
+      return chunk;
+    });
+    return Buffer.concat([plain.subarray(0, 33), ...added, plain.subarray(33)]);
+  }
+
+  test('keeps the PNGs WebP cannot show exactly', async () => {
+    expect(fitsWebp(await png(4))).toBe(true);
+    expect(fitsWebp(await png(4, ['gAMA'], ['sRGB']))).toBe(true);
+    expect(fitsWebp(await png(4, ['cICP'], ['iCCP']))).toBe(true);
+    expect(fitsWebp(await png(4, ['cICP']))).toBe(false);
+    expect(fitsWebp(await png(4, ['gAMA']))).toBe(false);
+    expect(fitsWebp(await png(4, ['cICP'], ['sRGB']))).toBe(false);
+    expect(fitsWebp(await png(4, ['acTL']))).toBe(false);
+    const wide = await png(4);
+    wide.writeUInt32BE(16384, 16);
+    expect(fitsWebp(wide)).toBe(false);
+    const deep = await png(4);
+    deep[24] = 16;
+    expect(fitsWebp(deep)).toBe(false);
+    expect(fitsWebp(PNG)).toBe(false);
+  });
+
+  test('keeps a PNG that cannot be decoded, and names it', async () => {
+    const root = await catalog({ alpha: {} }, []);
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const file = join(root, 'apps', 'alpha', 'preview0.png');
+      await writeFile(file, (await png(64)).subarray(0, 60));
+      const [app] = await loadShowcases(root);
+      await useWebp(root, [app], join(root, 'cache'));
+      expect(servedName(app, 'preview0.png')).toBe('preview0.png');
+      expect(warn.mock.calls.flat().join()).toContain(file);
+    } finally {
+      warn.mockRestore();
+      await rm(root, { recursive: true });
+    }
+  });
+
+  test('serves a smaller WebP in place of the PNG, on the README too, and keeps it cached', async () => {
+    // Padding makes the PNG the larger file; `cICP` alone keeps the other one.
+    const large = await png(64, ['tEXt', Buffer.alloc(4096)]);
+    const root = await catalog({ alpha: { previews: ['preview0.png', 'preview1.png'] } }, [], async (root) => {
+      const dir = join(root, 'apps', 'alpha');
+      await writeFile(join(dir, 'preview0.png'), large);
+      await writeFile(join(dir, 'preview1.png'), await png(4, ['cICP']));
+      await writeFile(join(dir, 'demo.mp4'), 'video');
+      await writeFile(join(dir, 'README.md'), '');
+      await mkdir(join(root, 'scripts'));
+      await writeFile(join(root, 'scripts', 'readme.ts'), 'export const renderReadme = (_: string, __: object, base: string) => `<img src="${base}/preview0.png"><img src="${base}/preview1.png"><video poster="${base}/preview0.png" src="${base}/demo.mp4">`;');
+    });
+    const cache = join(root, 'cache');
+    const before = process.env.SHOWCASES_DIR;
+    process.env.SHOWCASES_DIR = root;
+    try {
+      const [app] = await loadShowcases(root);
+      expect(servedName(app, 'preview0.png')).toBe('preview0.png');
+      await mkdir(cache);
+      await writeFile(join(cache, 'stale.webp'), '');
+      await useWebp(root, [app], cache);
+      expect(app.media.map((name) => servedName(app, name))).toEqual(['demo.mp4', 'preview0.webp', 'preview1.png']);
+      const webp = await readShowcaseMedia(app, 'preview0.png');
+      expect(webp.toString('latin1', 8, 16)).toBe('WEBPVP8L');
+      expect(webp.length).toBeLessThan(large.length);
+      expect(await getShowcaseReadme(app, '/apps/alpha')).toBe('<img src="/apps/alpha/preview0.webp"><img src="/apps/alpha/preview1.png"><video poster="/apps/alpha/preview0.webp" src="/apps/alpha/demo.mp4">');
+
+      const files = await readdir(cache);
+      expect(files).toHaveLength(1);
+      const cached = join(cache, files[0]);
+      await utimes(cached, 1000, 1000);
+      const [again] = await loadShowcases(root);
+      await useWebp(root, [again], cache);
+      expect((await stat(cached)).mtimeMs).toBe(1_000_000);
+      expect(await readShowcaseMedia(again, 'preview0.png')).toEqual(webp);
+
+      // An empty file in the cache: the PNG was the smaller one.
+      await writeFile(cached, '');
+      const [smaller] = await loadShowcases(root);
+      await useWebp(root, [smaller], cache);
+      expect(servedName(smaller, 'preview0.png')).toBe('preview0.png');
+      expect(await readShowcaseMedia(smaller, 'preview0.png')).toEqual(await readFile(join(root, 'apps', 'alpha', 'preview0.png')));
+    } finally {
+      if (before === undefined) delete process.env.SHOWCASES_DIR;
+      else process.env.SHOWCASES_DIR = before;
+      await rm(root, { recursive: true });
     }
   });
 });

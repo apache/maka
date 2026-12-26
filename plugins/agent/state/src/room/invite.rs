@@ -625,10 +625,10 @@ impl Statement for SetGuestAvatarStatement {
         if self.agent && (member.chat_only || member.agent.is_none()) {
             return Err(invalid("Guest membership has no bound agent"));
         }
-        if let Some(id) = &self.avatar_id {
-            if !maka_agent_facts::room::is_valid_room_avatar_id(id) {
-                return Err(invalid("Invalid Room avatar identifier"));
-            }
+        if let Some(id) = &self.avatar_id
+            && !maka_agent_facts::room::is_valid_room_avatar_id(id)
+        {
+            return Err(invalid("Invalid Room avatar identifier"));
         }
         if self.avatar_id.is_some() != self.upload.is_some() {
             return Err(invalid(

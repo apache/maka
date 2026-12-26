@@ -77,6 +77,7 @@ function Fixture() {
           defaultCompactionPrompt: 'Default compaction',
           defaultSandboxMode: 'workspace-write',
           shell: { preference: 'auto', executable: '', titles: true },
+          gitBashCandidates: [],
           decisions: { recommendTools: true, recommendSkills: true, computerRisk: false },
           promptTemplates: [],
           imageGeneration: { mode: 'auto' },

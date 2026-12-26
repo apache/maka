@@ -20,11 +20,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  INITIAL_UNREAD_PLACING,
+  cancelPlacingVisit,
+  clearReadVisitState,
+  compactScrollEndState,
+  compactScrollIntentCancelsPlacing,
   dayMarks,
+  endReadVisitState,
   resolveRoomVisit,
   roomOpenTarget,
+  rowsLaidOut,
+  rowsPastViewport,
+  stepUnreadPlacing,
+  stopPlacingVisit,
   turnHeads,
   unreadAfter,
+  unreadPlacement,
   unreadReplyTurn,
 } from '../app/timelineMarksCore.ts';
 
@@ -140,6 +151,78 @@ test('unreadReplyTurn anchors the earliest unread reply Turn below the user prom
   assert.equal(unreadReplyTurn([sections[0]], access, reply), undefined);
 });
 
+const placement = (index, viewport, heights = []) =>
+  unreadPlacement({
+    index,
+    viewport: { index: viewport[0], offset: viewport[1] },
+    height: (row) => heights[row],
+    inset: 12,
+    tolerance: 24,
+  });
+
+test('unreadPlacement: a reply showing only its last lines starts above', () => {
+  assert.equal(placement(3, [3, 900]), 'above');
+  assert.equal(placement(3, [3, 25]), 'above');
+});
+
+test('unreadPlacement: the earliest of several unread replies scrolled out starts above', () => {
+  assert.equal(placement(1, [3, 0]), 'above');
+  assert.equal(placement(1, [2, 40], [100, 100, 100]), 'above');
+});
+
+test('unreadPlacement: a start on screen never counts as above', () => {
+  assert.equal(placement(3, [1, 60], [0, 100, 300]), 'below');
+  assert.equal(placement(0, [0, -154]), 'below');
+  // Only spacing within the at-end tolerance is cut off.
+  assert.equal(placement(3, [3, 24]), 'top');
+  // The row before it is not laid out, so how far down it starts is unknown.
+  assert.equal(placement(3, [2, 900]), 'top');
+});
+
+test('unreadPlacement tells a landed jump from one the end of the content stopped', () => {
+  // The jump leaves the inset, which belongs to the row before.
+  assert.equal(placement(3, [2, 88], [0, 0, 100]), 'top');
+  assert.equal(placement(3, [2, 50], [0, 0, 100]), 'below');
+});
+
+test('unreadPlacement: an entry that left the list does not move the view', () => {
+  assert.equal(placement(-1, [0, 100]), 'below');
+});
+
+const past = (viewport, heights) =>
+  rowsPastViewport({
+    count: heights.length,
+    viewport,
+    height: (index) => heights[index],
+    padding: 16,
+    tolerance: 1,
+  });
+
+test('a first reply that grew to fit is at the top with nothing left to scroll', () => {
+  const viewport = { index: 0, offset: -16, height: 332 };
+  // Its place alone reads as a landed jump; only the end of the rows tells it all fits.
+  assert.equal(placement(0, [0, -16], [300]), 'top');
+  assert.equal(past(viewport, [300]), false);
+  assert.equal(past(viewport, [900]), true);
+});
+
+test('rowsPastViewport: rows beyond the viewport need no layout, rows inside it do', () => {
+  assert.equal(past({ index: 0, offset: -16, height: 300 }, [900, undefined, undefined]), true);
+  assert.equal(past({ index: 0, offset: -16, height: 300 }, [100, undefined]), undefined);
+  // Scrolled to the end, and one row short of it.
+  assert.equal(past({ index: 1, offset: 616, height: 300 }, [80, 900]), false);
+  assert.equal(past({ index: 1, offset: 616, height: 300 }, [80, 900, 40]), true);
+});
+
+test('rowsLaidOut waits for the rows between the viewport and the unread entry', () => {
+  const heights = [100, undefined, 300];
+  const height = (index) => heights[index];
+  assert.equal(rowsLaidOut(0, 2, height), false);
+  heights[1] = 40;
+  assert.equal(rowsLaidOut(0, 2, height), true);
+  assert.equal(rowsLaidOut(2, 2, height), true);
+});
+
 test('resolveRoomVisit never moves a reader who was not at the end', () => {
   const messages = [
     { id: 'a', sequence: 1, own: false },
@@ -190,4 +273,267 @@ test('dayMarks respects explicit timeZone across UTC midnight', () => {
   ];
   assert.deepEqual([...dayMarks(sections, true, 'UTC').keys()], ['a', 'b']);
   assert.deepEqual([...dayMarks(sections, true, 'America/New_York').keys()], ['a']);
+});
+
+const stepPlacing = (state, overrides) => {
+  const heights = overrides.heights ?? [];
+  return stepUnreadPlacing(state, {
+    index: overrides.index,
+    canOpen: overrides.canOpen ?? true,
+    viewport: overrides.viewport,
+    count: overrides.count ?? heights.length,
+    height: (row) => heights[row],
+    inset: 12,
+    tolerance: 24,
+    padding: 16,
+    endTolerance: 1,
+  });
+};
+
+test('stepUnreadPlacing never leaks pre-jump tail fits into post-jump resume', () => {
+  // At the tail before jumping, rowsPastViewport is false, yet the unread reply starts above.
+  const jump = stepPlacing(INITIAL_UNREAD_PLACING, {
+    index: 3,
+    viewport: { index: 3, offset: 616, height: 300 },
+    heights: [100, 100, 100, 900],
+  });
+  assert.equal(jump.kind, 'jump');
+  assert.equal(jump.state.jumped, true);
+  assert.equal(jump.state.fits, false);
+
+  // If the anchor disappears or the viewport goes unmeasured after jumping, never resume to bottom.
+  const unmeasured = stepPlacing(jump.state, {
+    index: 3,
+    canOpen: false,
+    viewport: null,
+    heights: [100, 100, 100, 900],
+  });
+  assert.equal(unmeasured.kind, 'wait');
+  assert.equal(unmeasured.state.fits, false);
+
+  const vanished = stepPlacing(jump.state, {
+    index: -1,
+    canOpen: false,
+    viewport: { index: 3, offset: 0, height: 300 },
+    heights: [100, 100, 100, 900],
+  });
+  assert.deepEqual(vanished, { kind: 'done', resumeFollowing: false });
+});
+
+test('stepUnreadPlacing ignores post-jump placement below when unread rows still extend past viewport', () => {
+  const jumped = { jumped: true, fits: false, previous: null };
+  // Row 2 (visible in the 12pt inset) grew taller and pushed row 3 past inset + tolerance,
+  // while row 3 still extends far beyond the 300pt viewport.
+  const first = stepPlacing(jumped, {
+    index: 3,
+    canOpen: false,
+    viewport: { index: 2, offset: 50, height: 300 },
+    heights: [100, 100, 150, 900],
+  });
+  assert.equal(first.kind, 'wait');
+  assert.equal(first.state.fits, false);
+
+  const settled = stepPlacing(first.state, {
+    index: 3,
+    canOpen: false,
+    viewport: { index: 2, offset: 50, height: 300 },
+    heights: [100, 100, 150, 900],
+  });
+  assert.deepEqual(settled, { kind: 'done', resumeFollowing: false });
+});
+
+test('stepUnreadPlacing resumes following only when post-jump content genuinely fits', () => {
+  const jumped = { jumped: true, fits: false, previous: null };
+  const first = stepPlacing(jumped, {
+    index: 0,
+    canOpen: false,
+    viewport: { index: 0, offset: -16, height: 332 },
+    heights: [300],
+  });
+  assert.equal(first.kind, 'wait');
+  assert.equal(first.state.fits, true);
+
+  // An early anchor loss or null measurement after a transient fits=true must not resume.
+  const vanished = stepPlacing(first.state, {
+    index: -1,
+    canOpen: false,
+    viewport: { index: 0, offset: -16, height: 332 },
+    heights: [300],
+  });
+  assert.deepEqual(vanished, { kind: 'done', resumeFollowing: false });
+
+  const unmeasured = stepPlacing(first.state, {
+    index: 0,
+    canOpen: false,
+    viewport: null,
+    heights: [300],
+  });
+  assert.equal(unmeasured.kind, 'wait');
+  assert.equal(unmeasured.state.fits, false);
+
+  // Two agreeing post-jump measurements with past === false resume following.
+  const settled = stepPlacing(first.state, {
+    index: 0,
+    canOpen: false,
+    viewport: { index: 0, offset: -16, height: 332 },
+    heights: [300],
+  });
+  assert.deepEqual(settled, { kind: 'done', resumeFollowing: true });
+});
+
+test('stepUnreadPlacing exits immediately when anchor is missing or opening is disallowed', () => {
+  const missingPreJump = stepPlacing(INITIAL_UNREAD_PLACING, {
+    index: -1,
+    viewport: { index: 0, offset: 0, height: 300 },
+    heights: [100, 100],
+  });
+  assert.deepEqual(missingPreJump, { kind: 'done', resumeFollowing: false });
+
+  const blockedPreJump = stepPlacing(INITIAL_UNREAD_PLACING, {
+    index: 1,
+    canOpen: false,
+    viewport: { index: 1, offset: 500, height: 300 },
+    heights: [100, 900],
+  });
+  assert.deepEqual(blockedPreJump, { kind: 'done', resumeFollowing: false });
+});
+
+test('cancelPlacingVisit and clearReadVisitState exit placing without setting scroll interruption', () => {
+  const boundary = { kind: 'after', rowId: 'r-1' };
+  const placing = {
+    visit: { phase: 'placing', boundary },
+    ticket: 3,
+    interrupted: false,
+    pausedAtUnread: true,
+  };
+
+  // Explicit navigation (jumpLatest, navigateTurn, ToC, Recall, chooseReading) cancels placing
+  // cleanly, preserves the New line boundary, and clears pausedAtUnread with interrupted false.
+  const cancelled = cancelPlacingVisit(placing);
+  assert.deepEqual(cancelled, {
+    visit: { phase: 'reading', boundary },
+    ticket: 3,
+    interrupted: false,
+    pausedAtUnread: false,
+  });
+  assert.notEqual(cancelled.visit, placing.visit);
+
+  // Sending (including sendExternalPrompt) clears the visit, bumps the ticket, and preserves
+  // pausedAtUnread so the send handler can still resume following when the user never navigated.
+  const cleared = clearReadVisitState(placing);
+  assert.deepEqual(cleared, {
+    visit: { phase: 'reading', boundary: null },
+    ticket: 4,
+    interrupted: false,
+    pausedAtUnread: true,
+  });
+
+  // Clearing while capturing invalidates the in-flight capture ticket; away stays away.
+  const clearedCapture = clearReadVisitState({
+    visit: { phase: 'capturing' },
+    ticket: 5,
+    interrupted: true,
+    pausedAtUnread: false,
+  });
+  assert.deepEqual(clearedCapture, {
+    visit: { phase: 'reading', boundary: null },
+    ticket: 6,
+    interrupted: false,
+    pausedAtUnread: false,
+  });
+  const clearedAway = clearReadVisitState({
+    visit: { phase: 'away' },
+    ticket: 6,
+    interrupted: true,
+    pausedAtUnread: false,
+  });
+  assert.deepEqual(clearedAway, {
+    visit: { phase: 'away' },
+    ticket: 6,
+    interrupted: false,
+    pausedAtUnread: false,
+  });
+
+  // User scroll gesture stops placing and marks interrupted=true; blur/hide clears interrupted
+  // while preserving pausedAtUnread for the still-mounted conversation.
+  const stopped = stopPlacingVisit(placing);
+  assert.deepEqual(stopped, {
+    visit: { phase: 'reading', boundary },
+    ticket: 3,
+    interrupted: true,
+    pausedAtUnread: true,
+  });
+  assert.deepEqual(endReadVisitState(stopped), {
+    visit: { phase: 'away' },
+    ticket: 4,
+    interrupted: false,
+    pausedAtUnread: true,
+  });
+});
+
+test('compact scroll helpers clear sticky placingInterrupted on 0-delta end and downward wheel', () => {
+  // 0-delta drag or bottom-edge scroll returning to idle clears interrupted.
+  assert.deepEqual(compactScrollEndState('dragging', 400, 400, true), {
+    scrollInput: 'idle',
+    interrupted: false,
+  });
+  // Pending movement still arriving preserves interrupted until onScroll runs.
+  assert.deepEqual(compactScrollEndState('dragging', 350, 400, true), {
+    scrollInput: 'pending',
+    interrupted: true,
+  });
+  // Already idle stays idle and cleared.
+  assert.deepEqual(compactScrollEndState('idle', 400, 400, true), {
+    scrollInput: 'idle',
+    interrupted: false,
+  });
+
+  // End intent and non-drag downward wheel cancel placing without sticking interrupted.
+  assert.equal(compactScrollIntentCancelsPlacing('end', undefined, 'idle'), true);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', 16, 'idle'), true);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', 16, 'dragging'), false);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', -16, 'idle'), false);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', 0, 'idle'), false);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', undefined, 'idle'), false);
+  assert.equal(compactScrollIntentCancelsPlacing('start', undefined, 'idle'), false);
+});
+
+test('explicit navigation clears pausedAtUnread so a later send keeps the chosen reading position', () => {
+  const boundary = { kind: 'after', rowId: 'r-1' };
+  const settledAtUnread = {
+    visit: { phase: 'reading', boundary },
+    ticket: 3,
+    interrupted: false,
+    pausedAtUnread: true,
+  };
+  // Jumping to an earlier turn in the loaded tail window clears pausedAtUnread.
+  const afterJump = cancelPlacingVisit(settledAtUnread);
+  assert.equal(afterJump.pausedAtUnread, false);
+  // A subsequent send clears the visit without re-enabling pausedAtUnread.
+  const afterSend = clearReadVisitState(afterJump);
+  assert.equal(afterSend.pausedAtUnread, false);
+  assert.deepEqual(afterSend.visit, { phase: 'reading', boundary: null });
+});
+
+test('endReadVisitState preserves pausedAtUnread across blur and refocus so a later send resumes following', () => {
+  const boundary = { kind: 'after', rowId: 'r-1' };
+  const settledAtUnread = {
+    visit: { phase: 'reading', boundary },
+    ticket: 3,
+    interrupted: true,
+    pausedAtUnread: true,
+  };
+  // Window blur / hide triggers endReadVisit while the conversation stays mounted and paused.
+  const blurred = endReadVisitState(settledAtUnread);
+  assert.deepEqual(blurred, {
+    visit: { phase: 'away' },
+    ticket: 4,
+    interrupted: false,
+    pausedAtUnread: true,
+  });
+  // Returning to the window and sending without scrolling or jumping still sees pausedAtUnread.
+  const refocused = { ...blurred, visit: { phase: 'reading', boundary } };
+  const afterSend = clearReadVisitState(refocused);
+  assert.equal(afterSend.pausedAtUnread, true);
+  assert.deepEqual(afterSend.visit, { phase: 'reading', boundary: null });
 });

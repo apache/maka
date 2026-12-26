@@ -48,9 +48,9 @@ export interface SectionSurfaceOptions {
 }
 
 /**
- * The flat surface a section's content sits on (the gallery's `Card`): the
- * card color, one hairline edge, no shadow, corners of `density.surface`
- * (10 with a pointer, 16 on a touch screen). In the terminal a border whose
+ * The surface a section's content sits on (the gallery's `Card`): the
+ * card color in one crisp hairline edge (`finish.card`), corners of
+ * `density.surface` (10 with a pointer, 16 on a touch screen). In the terminal a border whose
  * row and column on each side the padding fills out, so the content starts
  * one Cell inside it. Spread it into a view's `style`, then add the layout
  * (`overflow: "hidden"` for content that reaches its edges).
@@ -65,6 +65,7 @@ export function sectionSurface(o?: SectionSurfaceOptions): ViewStyle {
     borderCurve: "continuous",
     borderWidth: 1,
     borderColor: colors.border,
+    ...finish.card,
     ...(o?.padded ? { padding: density.pad } : {}),
   };
 }

@@ -36,8 +36,8 @@ bytes = "1.12.2"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4.4"
 tokio-util = { workspace = true, features = ["rt", "codec"] }
-hyper = { version = "1.13.0", features = ["server", "http1"] }
-hyper-util = { version = "0.1.21", features = ["tokio", "client-proxy"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "client-proxy"] }
 http-body-util = "0.1.5"
 futures-util.workspace = true
 base64 = "0.23.1"

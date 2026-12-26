@@ -96,15 +96,6 @@ const host = createHost({
   state: () => 'connected',
   pdfViewerUrl: async () => 'http://127.0.0.1:1/v/test-token/index.html',
   assetUri: (uri: string) => uri,
-  markdownLink: (target: string) => {
-    if (target.startsWith('attachment:')) {
-      return { kind: 'attachment' as const, id: target.slice('attachment:'.length) };
-    }
-    if (target.startsWith('https://')) {
-      return { kind: 'remote' as const, uri: target };
-    }
-    return { kind: 'invalid' as const };
-  },
   pathLabel: (p: unknown) => (typeof p === 'string' ? p : 'file'),
   async query(_endpoint: string, method: string, input: Record<string, unknown>) {
     if (method === 'readFileRange') {

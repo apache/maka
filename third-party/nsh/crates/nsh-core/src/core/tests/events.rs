@@ -865,11 +865,11 @@ fn presses_outside_a_clip_path_pass_through() {
     // Inside the clip (the top right quarter): the view in the clipped one.
     assert_eq!(
         c.press_target(2, point(px(75.0), px(25.0))),
-        Some((6, point(px(75.0), px(25.0))))
+        Some(PressTarget::Press(6, point(px(75.0), px(25.0))))
     );
     // Clipped out, and in its rounded corner: the view behind.
     for at in [point(px(25.0), px(75.0)), point(px(51.0), px(1.0))] {
-        assert_eq!(c.press_target(2, at), Some((2, at)));
+        assert_eq!(c.press_target(2, at), Some(PressTarget::Press(2, at)));
     }
 }
 
@@ -960,12 +960,12 @@ fn presses_passed_on_reach_the_innermost_pressable_view() {
     // On 6 (at 50..70 in 4, which is at 40 in the root).
     assert_eq!(
         c.press_target(2, point(px(55.0), px(45.0))),
-        Some((6, point(px(5.0), px(5.0))))
+        Some(PressTarget::Press(6, point(px(5.0), px(5.0))))
     );
     // On 8, which takes no pointer: 4 under it.
     assert_eq!(
         c.press_target(2, point(px(75.0), px(45.0))),
-        Some((4, point(px(75.0), px(5.0))))
+        Some(PressTarget::Press(4, point(px(75.0), px(5.0))))
     );
     // Past every view that hears presses.
     assert_eq!(c.press_target(2, point(px(10.0), px(120.0))), None);
@@ -988,6 +988,120 @@ fn presses_passed_on_reach_the_innermost_pressable_view() {
         &pressed[..],
         [(6, _, EventPayload::Press(p))] if p.position == point(px(5.0), px(5.0)) && p.clicks == 2
     ));
+}
+
+/// A press passed on onto an input (a table cell's editor, #6965) gives
+/// it the focus and the caret at the press, as a pointer's press on it
+/// would, rather than `onPress` to a pressable view around it.
+#[test]
+fn presses_passed_on_focus_an_input_at_the_press() {
+    use crate::props::PointerEvents;
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::Input,
+            },
+            style_op(
+                2,
+                &[
+                    ("marginTop", StyleValue::Number(40.0)),
+                    ("height", StyleValue::Number(100.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::PointerEvents(PointerEvents::None),
+            },
+            style_op(
+                4,
+                &[
+                    ("width", StyleValue::Number(200.0)),
+                    ("height", StyleValue::Number(50.0)),
+                    ("padding", StyleValue::Number(10.0)),
+                ],
+            ),
+            style_op(
+                6,
+                &[
+                    ("width", StyleValue::Number(100.0)),
+                    ("height", StyleValue::Number(30.0)),
+                ],
+            ),
+            Op::Listen {
+                id: 4,
+                event: EventKind::Press,
+                enabled: true,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    // On the input (at 10, 10 in 4, which is at 40 in the root).
+    assert_eq!(
+        c.press_target(2, point(px(30.0), px(55.0))),
+        Some(PressTarget::Input(6, point(px(20.0), px(5.0))))
+    );
+    // Beside it: the pressable view around it.
+    assert_eq!(
+        c.press_target(2, point(px(150.0), px(55.0))),
+        Some(PressTarget::Press(4, point(px(150.0), px(15.0))))
+    );
+    let (answer, slot) = crate::element::Answer::<bool>::new();
+    c.components.presses.push((
+        2,
+        crate::PressEvent {
+            page_position: point(px(30.0), px(55.0)),
+            ..Default::default()
+        },
+        slot,
+    ));
+    let batch = c.commit().unwrap();
+    let commands: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Command { id, command } => Some((*id, command.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            (6, Command::FocusInPlace),
+            (6, Command::SetSelectionAt(point(px(20.0), px(5.0)))),
+        ]
+    );
+    assert!(
+        js_events(&mut c)
+            .iter()
+            .all(|(_, kind, _)| *kind != EventKind::Press)
+    );
+    drop(answer);
 }
 
 #[test]

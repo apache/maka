@@ -198,6 +198,21 @@ impl AndroidNative {
         })
     }
 
+    /// Whether choosing the open system menu's row labelled `label` leaves
+    /// the menu open.
+    fn menu_keeps_open(&self, label: &str) -> bool {
+        self.call(|env, class, _| {
+            let label = env.new_string(label)?;
+            env.call_static_method(
+                class,
+                "menuKeepsOpen",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&label)],
+            )?
+            .z()
+        })
+    }
+
     /// The labels of the open system menu's rows.
     fn menu_labels(&self) -> Vec<String> {
         self.call(|env, class, _| {
@@ -342,6 +357,59 @@ impl Native for AndroidNative {
 
     fn long_press(&self, at: Point<Points>, hold: Duration) {
         self.tap(at.x.0, at.y.0, hold);
+    }
+
+    fn plugs_mouse(&self) -> bool {
+        true
+    }
+
+    fn right_click(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "rightClick",
+                "(Lcom/longbridge/nsh/NshView;FF)V",
+                &[JValue::Object(view), JValue::Float(x), JValue::Float(y)],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
+    fn hover(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "hover",
+                "(Lcom/longbridge/nsh/NshView;FF)V",
+                &[JValue::Object(view), JValue::Float(x), JValue::Float(y)],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        let (dx, dy) = (self.px(delta.x.0), self.px(delta.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "wheel",
+                "(Lcom/longbridge/nsh/NshView;FFFF)V",
+                &[
+                    JValue::Object(view),
+                    JValue::Float(x),
+                    JValue::Float(y),
+                    JValue::Float(dx),
+                    JValue::Float(dy),
+                ],
+            )
+            .map(drop)
+        });
+        Ok(())
     }
 
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
@@ -577,6 +645,7 @@ impl Native for AndroidNative {
     }
 
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
+        let mut keeps_open = false;
         for label in path {
             // A submenu's items show in place of its menu's once it opens;
             // a menu that opens slides in: tapped once its row stays put.
@@ -606,9 +675,14 @@ impl Native for AndroidNative {
                 }
                 std::thread::sleep(FRAME * 4);
             };
+            keeps_open = self.menu_keeps_open(label);
             self.menu_touch(DOWN, x, y)?;
             std::thread::sleep(TAP);
             self.menu_touch(UP, x, y)?;
+        }
+        // An item with `closeOnSelect` false: the menu is there for more.
+        if keeps_open {
+            return Ok(());
         }
         self.menu_closed("chosen")
     }

@@ -1,6 +1,6 @@
 import { Canvas, cleanup, computed, createAnimatedValue, Easing, effect, Image, type JSX, LayoutAnimation, keymap, Path2D, platform, reduceMotion, signal, Text, View, type TextStyle, type ViewStyle } from "nsh";
 import { Button as BaseButton, Link, Menu, MenuItem, MenuSeparator, Popover, Slider, Toggle, ToggleGroup, Toolbar, ToolbarGroup, ToolbarSeparator } from "nsh/base";
-import { alpha, Badge, Caption, Card, chart, colors, DemoPage, finish, focusRing, hovered, menuIndicator, menuItemGlyph, menuItemLabel, menuItemLook, menuItemSize, MenuMark, menuSeparator, motion, photoUrl, PopIn, popoverLook, sliderFill, sliderLook, terminal, TERMINAL_GAP, Tip, toggleGlyph, toggleLabel, toggleLook, type ToggleLookOptions, toggleSizes, toolbarRule, toolbarTrack, LastEvent, LabeledToggle, menuPopup } from "../ui";
+import { alpha, Badge, Caption, Card, chart, Chevron, colors, DemoPage, finish, focusRing, hovered, menuIndicator, menuItemGlyph, menuItemLabel, menuItemLook, menuItemSize, MenuMark, menuSeparator, motion, photoUrl, PopIn, popoverLook, sliderFill, sliderLook, terminal, TERMINAL_GAP, Tip, toggleGlyph, toggleLabel, toggleLook, type ToggleLookOptions, toggleSizes, toolbarRule, toolbarTrack, LastEvent, LabeledToggle, menuPopup } from "../ui";
 import { Field } from "./OverlayUi";
 import { LucideIcon, type LucideIconName } from "./RichEditorUi";
 
@@ -10,7 +10,7 @@ import { LucideIcon, type LucideIconName } from "./RichEditorUi";
 // `ToggleGroup`s included; screen readers hear a toolbar, its groups by
 // name. What each control does and how it all looks are the gallery's:
 // the toggles' shared look (`toggleLook`: ghost tools that take the on fill
-// when pressed, a press that sinks), a thumb that springs to the tool
+// when pressed, a press that lightens), a thumb that springs to the tool
 // chosen; none of the motion with reduced motion.
 
 const pointer = platform.idiom === "desktop";
@@ -200,7 +200,7 @@ function Item(props: { label: string; icon?: LucideIconName; onSelect: () => voi
       checked={props.checked}
       role={props.checked === undefined ? undefined : props.check ? "menuitemcheckbox" : "menuitemradio"}
       indicatorClass={menuIndicator}
-      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.check ? "check" : "dot"} size={menuItemSize.icon} tint={colors.accent} />}
+      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.check ? "check" : "dot"} size={menuItemSize.icon} tint={colors.text} />}
       {...menuItemLook()}
     >
       <If when={props.icon}>
@@ -224,13 +224,17 @@ function compactWidth(folded: number): number {
   const history = ["undo", "redo"].filter((h) => !out.has(h)).length;
   const marks = MARKS.filter((m) => !out.has(m.value)).length;
   const [gap, rule, side] = [2, 9, TOOL.side];
-  // The block menu's trigger: its border, padding, icon, gap and caret.
+  // The block menu's trigger: its border, padding, icon, gap and chevron.
   const block = 2 + 2 * TOOL.pad + TOOL.icon + 6 + 7;
   const run = (n: number) => n * side + (n - 1) * gap;
   const parts = [...(history ? [run(history), rule] : []), block, rule, run(marks), rule, side, 0, side];
   return parts.reduce((a, b) => a + b, 0) + (parts.length - 1) * gap + 8 + 8;
 }
 
+/** The width the bar takes with the alignment and its rule, the block menu still its icon. */
+const ALIGN_WIDTH = compactWidth(0) + 9 + ALIGNS.length * TOOL.side + (ALIGNS.length + 1) * 2;
+/** The width it takes with the block's name too: the longest one and its gap. */
+const FULL_WIDTH = ALIGN_WIDTH + 6 + Math.ceil("Paragraph".length * TOOL.text * 0.56);
 
 /**
  * Toolbar, ToolbarGroup and ToolbarSeparator: a text editor's formatting
@@ -271,12 +275,14 @@ export function ToolbarDemo() {
     const has = (m: string) => state().marks.includes(m);
     const toggleMark = (m: { value: string; label: string }, on: boolean) =>
       commit({ marks: on ? [...state().marks, m.value] : state().marks.filter((v) => v !== m.value) }, `${m.label}: ${on ? "on" : "off"}`);
-    // A narrow pane folds the alignment into the overflow menu; a narrower one (a phone) folds more, a tool at a
+    // A narrow pane hides the block's name, then folds the alignment into the overflow menu; a narrower one (a phone) folds more, a tool at a
     // time, until the bar fits: "⋯" stays in reach at any width.
     const width = signal(0);
     // A terminal's bar, whose tools are words, folds the alignment at any width and keeps the rest in its one row
     // (the widths here are the icons').
-    const compact = () => terminal || (width() > 0 && width() < (pointer ? 470 : 520));
+    const compact = () => terminal || (width() > 0 && width() < ALIGN_WIDTH);
+    /** Whether the block menu shows its icon alone: the first thing to go. */
+    const nameless = () => !terminal && width() > 0 && width() < FULL_WIDTH;
     const folds = computed(() => {
       if (terminal || !compact()) return 0;
       let n = 0;
@@ -287,6 +293,7 @@ export function ToolbarDemo() {
     const folded = (tool: string) => (FOLDS.slice(0, folds()) as readonly string[]).includes(tool);
     effect(() => {
       compact();
+      nameless();
       folds();
       if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     });
@@ -322,12 +329,12 @@ export function ToolbarDemo() {
                 <If when={!terminal}>
                   <LucideIcon name={BLOCKS.find((b) => b.value === block())!.icon} size={TOOL.icon} tint={colors.text} />
                 </If>
-                <If when={!compact() || terminal}>
+                <If when={!nameless()}>
                   <Text style={{ fontSize: TOOL.text, color: colors.text }}>{block()}</Text>
                 </If>
-                <View style={{ transform: [{ rotate: blockOpen() ? "180deg" : "0deg" }], ...transition() }}>
-                  <Text style={{ fontSize: 9, color: colors.faint }}>▾</Text>
-                </View>
+                <If when={terminal} else={<Chevron open={blockOpen()} />}>
+                  <Text style={{ color: colors.faint }}>▾</Text>
+                </If>
               </Trigger>
             }
           >
@@ -563,7 +570,7 @@ export function ToolbarDemo() {
               // The volume's fill (`sliderFill`, `finish.fill`), so the bar's play button, progress and volume are one green.
               style={{ width: terminal ? undefined : big, height: terminal ? undefined : big, borderRadius: big / 2, alignItems: "center", justifyContent: "center", backgroundColor: colors.light, ...(terminal ? {} : { backgroundImage: finish.fill.backgroundImage, borderWidth: 1, borderColor: finish.fill.borderColor }), ...transition() }}
               hoverStyle={{ opacity: 0.9 }}
-              activeStyle={{ transform: [{ scale: 0.9 }] }}
+              activeStyle={{ opacity: 0.7 }}
               focusVisibleStyle={focusRing(2)}
             >
               <View style={{ transform: [{ scale: pop }] }}>

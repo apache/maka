@@ -18,7 +18,7 @@
  */
 
 import { cleanup, effect, reduceMotion, signal, Text, View, windowSize, type JSX } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import type {

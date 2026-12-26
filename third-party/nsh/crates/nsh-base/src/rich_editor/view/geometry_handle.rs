@@ -161,8 +161,13 @@ impl ViewGeometry for GeometryHandle {
         })
     }
 
-    fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>> {
-        self.with(|local| local.geo.borrow().caret_rect(pos, Affinity::Downstream))
+    fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>> {
+        let affinity = if side < 0 {
+            Affinity::Upstream
+        } else {
+            Affinity::Downstream
+        };
+        self.with(|local| local.geo.borrow().caret_rect(pos, affinity))
     }
 
     fn pos_at_coords(&self, point: Point<Points>) -> Option<usize> {
@@ -274,11 +279,55 @@ mod tests {
         Bounds::new(Point::new(px(x), px(y)), Size::new(px(0.0), px(12.0)))
     }
 
+    /// At a soft wrap one position is two places on screen: `side` picks the
+    /// end of the line before (below zero) or the start of the line after.
+    #[test]
+    fn coords_at_a_soft_wrap_follow_the_side() {
+        use super::super::geometry::{InlineMap, Run};
+        let local = fixture(0.0, vec![]);
+        let line = |text: &str, start: u32, y: f32| nsh_core::TextLine {
+            text: text.into(),
+            start,
+            end: start + text.len() as u32,
+            y: px(y),
+            width: px(10.0 * text.len() as f32),
+            height: px(12.0),
+            ..Default::default()
+        };
+        local.geo.borrow_mut().texts.insert(
+            1,
+            TextGeo {
+                start: 1,
+                lines: vec![line("ab ", 0, 0.0), line("cd", 3, 12.0)],
+                map: InlineMap {
+                    runs: vec![Run {
+                        doc: 0,
+                        doc_len: 5,
+                        text: 0,
+                        text_len: 5,
+                        side: 0,
+                    }],
+                    size: 5,
+                    len: 5,
+                },
+                frame: Bounds::new(Point::default(), Size::new(px(100.0), px(24.0))),
+                ..TextGeo::default()
+            },
+        );
+        let (proxy, _lease) = register_geometry(local);
+        let before = proxy.coords_at_pos(4, -1).unwrap();
+        let after = proxy.coords_at_pos(4, 1).unwrap();
+        assert_eq!(before.origin.y, px(0.0), "{before:?}");
+        assert!(before.origin.x > px(0.0), "{before:?}");
+        assert_eq!(after.origin, Point::new(px(0.0), px(12.0)), "{after:?}");
+        assert_eq!(proxy.coords_at_pos(4, 0), Some(after));
+    }
+
     #[test]
     fn geometry_queries_read_live_owner_values_only() {
         let local = fixture(10.0, vec![]);
         let (proxy, _lease) = register_geometry(local.clone());
-        assert_eq!(proxy.coords_at_pos(1), Some(caret(10.0, 0.0)));
+        assert_eq!(proxy.coords_at_pos(1, 1), Some(caret(10.0, 0.0)));
         assert_eq!(proxy.pos_at_coords(Point::new(px(10.0), px(1.0))), Some(1));
         assert_eq!(proxy.selection_rect(), Some(caret(10.0, 0.0)));
         assert_eq!(
@@ -312,7 +361,7 @@ mod tests {
         assert_eq!(proxy.page_shift(), Some(Point::new(px(7.0), px(13.0))));
         let foreign = proxy.clone();
         thread::spawn(move || {
-            assert_eq!(foreign.coords_at_pos(1), None);
+            assert_eq!(foreign.coords_at_pos(1, 1), None);
             assert_eq!(foreign.page_shift(), None);
             assert_eq!(foreign.table_viewport(0), None);
             assert_eq!(foreign.node_rect(0), None);
@@ -335,7 +384,7 @@ mod tests {
         let mut tr = before.tr();
         tr.set_selection(TextSelection::create(before.doc(), 3, None));
         *local.state.borrow_mut() = before.apply(tr).unwrap();
-        assert_eq!(proxy.coords_at_pos(3), Some(caret(50.0, 30.0)));
+        assert_eq!(proxy.coords_at_pos(3, 1), Some(caret(50.0, 30.0)));
         assert_eq!(proxy.pos_at_coords(Point::new(px(50.0), px(31.0))), Some(3));
         assert_eq!(proxy.selection_rect(), Some(caret(50.0, 30.0)));
         assert_eq!(
@@ -383,7 +432,7 @@ mod tests {
         let (proxy, lease) = register_geometry(local);
         let id = session.attach_geometry(proxy);
         thread::spawn(move || {
-            assert_eq!(session.coords_at_pos(1), None);
+            assert_eq!(session.coords_at_pos(1, 1), None);
             session.unsubscribe(id);
             assert_eq!(session.selection_rect(), None);
             drop(session);
@@ -410,27 +459,27 @@ mod tests {
         let second = fixture(20.0, vec![]);
         let (second_proxy, second_lease) = register_geometry(second);
         let second_id = session.attach_geometry(second_proxy);
-        assert_eq!(session.coords_at_pos(1), Some(caret(20.0, 0.0)));
+        assert_eq!(session.coords_at_pos(1, 1), Some(caret(20.0, 0.0)));
         let foreign = session.clone();
         thread::spawn(move || foreign.unsubscribe(second_id))
             .join()
             .unwrap();
-        assert_eq!(session.coords_at_pos(1), Some(caret(10.0, 0.0)));
+        assert_eq!(session.coords_at_pos(1, 1), Some(caret(10.0, 0.0)));
 
         drop(first_lease);
-        assert_eq!(first_proxy.coords_at_pos(1), None);
+        assert_eq!(first_proxy.coords_at_pos(1, 1), None);
         assert_eq!(first_proxy.pos_at_coords(Point::default()), None);
         assert_eq!(first_proxy.selection_rect(), None);
         assert_eq!(first_proxy.table_viewport(0), None);
-        assert_eq!(session.coords_at_pos(1), None);
+        assert_eq!(session.coords_at_pos(1, 1), None);
 
         let replacement = fixture(30.0, vec![]);
         let (replacement_proxy, replacement_lease) = register_geometry(replacement);
         session.attach_geometry(replacement_proxy);
-        assert_eq!(session.coords_at_pos(1), Some(caret(30.0, 0.0)));
-        assert_eq!(first_proxy.coords_at_pos(1), None);
+        assert_eq!(session.coords_at_pos(1, 1), Some(caret(30.0, 0.0)));
+        assert_eq!(first_proxy.coords_at_pos(1, 1), None);
         drop(replacement_lease);
-        assert_eq!(session.coords_at_pos(1), None);
+        assert_eq!(session.coords_at_pos(1, 1), None);
         drop(second_lease);
         thread::spawn(move || drop((first_proxy, session)))
             .join()
@@ -517,7 +566,7 @@ mod tests {
         assert!(result.is_err());
         assert!(weak_geo.upgrade().is_none());
         assert!(weak_state.upgrade().is_none());
-        assert_eq!(held.unwrap().coords_at_pos(1), None);
+        assert_eq!(held.unwrap().coords_at_pos(1, 1), None);
     }
 
     thread_local! {

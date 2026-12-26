@@ -531,6 +531,11 @@ fn push_second_hero(c: &mut Core<FakeEngine>) {
 /// Pushes hero page `page` onto stack `stack`, holding the photo `photo`
 /// (`side` square), keyed `photo`.
 fn push_hero_page(c: &mut Core<FakeEngine>, stack: NodeId, page: NodeId, photo: NodeId, side: f32) {
+    commit(c, hero_page_ops(stack, page, photo, side));
+}
+
+/// The ops [`push_hero_page`] commits.
+fn hero_page_ops(stack: NodeId, page: NodeId, photo: NodeId, side: f32) -> Vec<Op> {
     use StyleValue::Number;
     let mut ops = vec![
         Op::Create {
@@ -555,7 +560,7 @@ fn push_hero_page(c: &mut Core<FakeEngine>, stack: NodeId, page: NodeId, photo: 
             before: None,
         },
     ]);
-    commit(c, ops);
+    ops
 }
 
 /// Pops pages 9 and 5 together, keeping the source: the top one first, or
@@ -598,15 +603,15 @@ fn two_hero_pages_the_platform_popped_move_nothing_back() {
 }
 
 #[test]
-fn a_source_goes_back_into_the_unmarked_hero_it_left_not_a_marked_one() {
+fn a_source_comes_back_from_the_page_the_platform_popped_down_to() {
     for top_first in [true, false] {
         let mut c = core();
         hero_scene(&mut c);
         push_hero(&mut c, ScreenAnimation::Shared);
         push_second_hero(&mut c);
-        // Only the top page is marked: the page under it moves its source
-        // back from its own photo, never from the top page's, whichever
-        // the app takes out first.
+        // Only the top page is marked: the platform popped it and showed
+        // the page under it, whose photo the thumbnail comes back from,
+        // never from the top page's, whichever the app takes out first.
         c.heroes_returned(9);
         let batch = pop_both(&mut c, top_first);
         assert_eq!(
@@ -725,35 +730,33 @@ fn pages_popped_together_after_an_earlier_pop_compare_where_they_are_now() {
 }
 
 #[test]
-fn heroes_popped_from_two_stacks_do_not_compare_their_places() {
+fn heroes_popped_from_two_stacks_return_the_source_from_its_own_stack() {
     use StyleValue::Number;
-    let mut c = core();
-    hero_scene(&mut c);
-    push_hero(&mut c, ScreenAnimation::Shared);
-    // A second stack beside the first, with a hero page of the same key.
-    commit(
-        &mut c,
-        vec![
-            Op::Create {
-                id: 30,
-                tag: Tag::Stack,
-            },
-            style_op(30, &[("flex", Number(1.0))]),
-            Op::Insert {
-                parent: 1,
-                child: 30,
-                before: None,
-            },
-        ],
-    );
-    push_hero_page(&mut c, 30, 31, 32, 100.0);
-    // Both pages go in one commit, the second stack's first: both heroes
-    // go back into the thumbnail. Page 5 is higher in its stack than page
-    // 31 in its own, but places in two stacks do not compare: the hero
-    // taken out first pairs.
-    let batch = commit(
-        &mut c,
-        vec![
+    for stack_30_first in [true, false] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        // A second stack beside the first, with a hero page of the same key.
+        commit(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 30,
+                    tag: Tag::Stack,
+                },
+                style_op(30, &[("flex", Number(1.0))]),
+                Op::Insert {
+                    parent: 1,
+                    child: 30,
+                    before: None,
+                },
+            ],
+        );
+        push_hero_page(&mut c, 30, 31, 32, 100.0);
+        // Both pages go in one commit: both heroes go back into the
+        // thumbnail, which comes back from the photo of its own stack's
+        // page, whichever stack the app takes a page out of first.
+        let mut removals = vec![
             Op::Remove {
                 parent: 30,
                 child: 31,
@@ -762,18 +765,24 @@ fn heroes_popped_from_two_stacks_do_not_compare_their_places() {
                 parent: 2,
                 child: 5,
             },
+        ];
+        if !stack_30_first {
+            removals.reverse();
+        }
+        removals.extend([
             Op::Release { id: 32 },
             Op::Release { id: 31 },
             Op::Release { id: 6 },
             Op::Release { id: 5 },
-        ],
-    );
-    let frames = frames_of(&batch, 4);
-    assert_eq!(
-        frames.first().map(|f| (f.size.width.0, f.size.height.0)),
-        Some((100.0, 100.0)),
-        "{frames:?}"
-    );
+        ]);
+        let batch = commit(&mut c, removals);
+        let frames = frames_of(&batch, 4);
+        assert_eq!(
+            frames.first().map(|f| (f.size.width.0, f.size.height.0)),
+            Some((200.0, 200.0)),
+            "{stack_30_first} {frames:?}"
+        );
+    }
 }
 
 #[test]
@@ -1044,6 +1053,37 @@ fn a_nested_hero_s_source_ending_as_large_still_lifts_above_the_outer_one() {
     assert!(z(20) > z(4), "{} {}", z(20), z(4));
 }
 
+/// Every forest of `n` moves, each one's parent (if any) before it.
+fn forests(n: usize) -> Vec<Vec<Option<usize>>> {
+    fn grow(n: usize, parents: &mut Vec<Option<usize>>, out: &mut Vec<Vec<Option<usize>>>) {
+        let at = parents.len();
+        if at == n {
+            out.push(parents.clone());
+            return;
+        }
+        for p in std::iter::once(None).chain((0..at).map(Some)) {
+            parents.push(p);
+            grow(n, parents, out);
+            parents.pop();
+        }
+    }
+    let mut out = Vec::new();
+    grow(n, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Whether move `i` is inside move `j` in the forest `parents`.
+fn holds(parents: &[Option<usize>], i: usize, j: usize) -> bool {
+    let mut a = parents[i];
+    while let Some(p) = a {
+        if p == j {
+            return true;
+        }
+        a = parents[p];
+    }
+    false
+}
+
 /// Every forest of up to five moves (each one's parent before it), with
 /// sizes of two values: each one stacks above all it shows inside, and
 /// those inside one view (or inside none) stack by size, equal ones in
@@ -1051,40 +1091,13 @@ fn a_nested_hero_s_source_ending_as_large_still_lifts_above_the_outer_one() {
 #[test]
 fn stacking_puts_each_one_above_what_holds_it_and_peers_by_size() {
     use super::super::shared::stacking;
-    fn forests(
-        n: usize,
-        at: usize,
-        parents: &mut Vec<Option<usize>>,
-        out: &mut Vec<Vec<Option<usize>>>,
-    ) {
-        if at == n {
-            out.push(parents.clone());
-            return;
-        }
-        for p in std::iter::once(None).chain((0..at).map(Some)) {
-            parents.push(p);
-            forests(n, at + 1, parents, out);
-            parents.pop();
-        }
-    }
     let mut cases = 0;
     for n in 1..=5 {
-        let mut all = Vec::new();
-        forests(n, 0, &mut Vec::new(), &mut all);
-        for parents in all {
-            let holds = |i: usize, j: usize| {
-                let mut a = parents[i];
-                while let Some(p) = a {
-                    if p == j {
-                        return true;
-                    }
-                    a = parents[p];
-                }
-                false
-            };
+        for parents in forests(n) {
+            let holds = |i: usize, j: usize| holds(&parents, i, j);
             for sizes in 0..1u32 << n {
                 let areas: Vec<f32> = (0..n).map(|i| 1.0 + ((sizes >> i) & 1) as f32).collect();
-                let order = stacking(&areas, holds);
+                let order = stacking(&areas, |a, b| a.cmp(&b), holds);
                 let mut at = vec![usize::MAX; n];
                 for (place, &i) in order.iter().enumerate() {
                     at[i] = place;
@@ -1110,6 +1123,28 @@ fn stacking_puts_each_one_above_what_holds_it_and_peers_by_size() {
         }
     }
     assert_eq!(cases, 2 + 2 * 4 + 6 * 8 + 24 * 16 + 120 * 32);
+}
+
+/// Every forest of up to five moves with sizes of two values, equal ones
+/// in their given order (the tree's): the values the core lifts them to,
+/// views of one value going in that order natively, stack them as
+/// [`stacking`] orders them, as the hero links list them.
+#[test]
+fn lift_ranks_draw_moves_in_the_order_they_stack() {
+    use super::super::shared::{lift_ranks, stacking};
+    for n in 1..=5 {
+        for parents in forests(n) {
+            let holds = |i: usize, j: usize| holds(&parents, i, j);
+            for sizes in 0..1u32 << n {
+                let areas: Vec<f32> = (0..n).map(|i| 1.0 + ((sizes >> i) & 1) as f32).collect();
+                let order = stacking(&areas, |a, b| a.cmp(&b), holds);
+                let ranks = lift_ranks(&order, &areas, holds);
+                let mut drawn: Vec<usize> = (0..n).collect();
+                drawn.sort_by_key(|&i| (ranks[i], i));
+                assert_eq!(drawn, order, "{parents:?} {areas:?} {ranks:?}");
+            }
+        }
+    }
 }
 
 /// [`hero_scene`] with sources x (80) and y (81) on the first page, sides
@@ -1143,8 +1178,9 @@ fn two_inside_the_photo(c: &mut Core<FakeEngine>, x: f32, y: f32) -> MountBatch 
 
 #[test]
 fn heroes_inside_one_hero_stack_above_it_by_their_sources_sizes() {
-    // x's source the smaller, then the two the same size (x's key older),
-    // then y's the smaller: the smaller lower, equal ones in key order.
+    // x's source the smaller, then the two the same size (x's first in the
+    // tree), then y's the smaller: the smaller lower, equal ones in tree
+    // order.
     for (x, y, last) in [(10.0, 20.0, 83), (15.0, 15.0, 83), (20.0, 10.0, 82)] {
         let mut c = core();
         let batch = two_inside_the_photo(&mut c, x, y);
@@ -1171,7 +1207,7 @@ fn the_app_popping_heroes_inside_one_lifts_their_sources_by_size() {
         let z = |v: NodeId| c.nodes[c.key(v).unwrap() as usize].z_index;
         // Both over the thumbnail they started in; the one ending larger
         // over the other, equal ones in one value (the tree's order, as
-        // their links' key order).
+        // their links).
         assert!(z(80) > z(4) && z(81) > z(4), "{x} {y} {:?}", batch.items);
         match x.total_cmp(&y) {
             std::cmp::Ordering::Less => assert!(z(81) > z(80), "{x} {y}"),
@@ -1255,7 +1291,7 @@ fn a_view_carried_by_one_stays_out_of_the_nesting_of_the_others() {
     for sizes in 0..27 {
         let areas: Vec<f32> = (0..3).map(|i| (sizes / 3usize.pow(i) % 3) as f32).collect();
         let inside = starting_inside(3, showed_in, ends_in);
-        let order = stacking(&areas, &inside);
+        let order = stacking(&areas, |a, b| a.cmp(&b), &inside);
         let at = |v: usize| order.iter().position(|&o| o == v).unwrap();
         for i in 0..3 {
             for j in 0..3 {
@@ -1307,7 +1343,7 @@ fn heroes_nested_in_heroes_stack_above_them_and_others_keep_their_order() {
     }
     let batch = commit(&mut c, ops);
     // By their sources' sizes: c, d, the thumbnail and b (40×40 both, the
-    // older key first), a. Each one inside another goes above it, the rest
+    // first in the tree first), a. Each one inside another goes above it, the rest
     // keep their order: d, the photo, then a, b and c in it (a is in the
     // photo, its source not in the thumbnail).
     assert_eq!(
@@ -1351,4 +1387,688 @@ fn a_hero_page_put_back_with_its_stack_looks_for_its_links_again() {
         }],
     );
     assert_eq!(links_sent(&batch, 5), vec![vec![]]);
+}
+
+/// Whether `a` draws over `b` natively: in the view holding both, by
+/// `zIndex`, then in tree order.
+fn draws_over(c: &Core<FakeEngine>, a: NodeId, b: NodeId) -> bool {
+    let chain = |v: NodeId| {
+        let mut k = c.key(v).unwrap();
+        let mut out = vec![k];
+        while c.nodes[k as usize].parent != NO_KEY {
+            k = c.nodes[k as usize].parent;
+            out.push(k);
+        }
+        out.reverse();
+        out
+    };
+    let (ca, cb) = (chain(a), chain(b));
+    let at = ca.iter().zip(&cb).take_while(|(x, y)| x == y).count();
+    let siblings = &c.nodes[ca[at - 1] as usize].children;
+    let rank = |k: Key| {
+        (
+            c.nodes[k as usize].z_index,
+            siblings.iter().position(|&s| s == k),
+        )
+    };
+    rank(ca[at]) > rank(cb[at])
+}
+
+/// Sources of one size whose keys run against the tree (b, made after a,
+/// is put before it): their heroes are linked in tree order, the order the
+/// core's own pop draws them in.
+#[test]
+fn heroes_of_sources_the_same_size_stack_in_tree_order_not_key_order() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    let mut ops = view(90, 3, &[("width", Number(20.0)), ("height", Number(20.0))]);
+    ops.push(set(90, Prop::SharedElement(Some("a".into()))));
+    ops.extend([
+        Op::Create {
+            id: 91,
+            tag: Tag::View,
+        },
+        style_op(91, &[("width", Number(20.0)), ("height", Number(20.0))]),
+        set(91, Prop::SharedElement(Some("b".into()))),
+        Op::Insert {
+            parent: 3,
+            child: 91,
+            before: Some(90),
+        },
+    ]);
+    commit(&mut c, ops);
+    assert!(c.key(90).unwrap() < c.key(91).unwrap());
+    push_hero(&mut c, ScreenAnimation::Shared);
+    let mut ops = Vec::new();
+    for (id, key) in [(92, "a"), (93, "b")] {
+        ops.extend(view(
+            id,
+            5,
+            &[("width", Number(30.0)), ("height", Number(30.0))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
+    let batch = commit(&mut c, ops);
+    assert_eq!(
+        links_sent(&batch, 5),
+        vec![vec![
+            HeroLink::new(93, 91),
+            HeroLink::new(92, 90),
+            HeroLink::new(6, 4),
+        ]]
+    );
+    let batch = pop_hero(&mut c);
+    assert!(draws_over(&c, 90, 91), "{:?}", batch.items);
+    assert!(draws_over(&c, 4, 90), "{:?}", batch.items);
+}
+
+/// Sources u and j of one size, i smaller, on the first page, u first in
+/// the tree and one of u and j deeper (in a view of its own, 99); page 5
+/// pushed with heroes j (95, holding i, 96) and u (97). The batch that keys
+/// the heroes.
+fn equal_sizes_and_one_inside(c: &mut Core<FakeEngine>, u_deeper: bool) -> MountBatch {
+    use StyleValue::Number;
+    hero_scene(c);
+    let mut ops = Vec::new();
+    let (u_in, j_in) = if u_deeper { (99, 3) } else { (3, 99) };
+    for (id, parent, key) in [(98, u_in, "u"), (94, j_in, "j")] {
+        if parent == 99 {
+            ops.extend(view(99, 3, &[]));
+        }
+        ops.extend(view(
+            id,
+            parent,
+            &[("width", Number(30.0)), ("height", Number(30.0))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
+    ops.extend(view(
+        89,
+        3,
+        &[("width", Number(10.0)), ("height", Number(10.0))],
+    ));
+    ops.push(set(89, Prop::SharedElement(Some("i".into()))));
+    commit(c, ops);
+    push_hero(c, ScreenAnimation::Shared);
+    let mut ops = Vec::new();
+    for (id, parent, side, key) in [(95, 5, 50.0, "j"), (96, 95, 20.0, "i"), (97, 5, 50.0, "u")] {
+        ops.extend(view(
+            id,
+            parent,
+            &[("width", Number(side)), ("height", Number(side))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
+    commit(c, ops)
+}
+
+/// With i starting inside j and moving on its own, j and u, of one size,
+/// still stack in tree order (u first), in the links and in the core's own
+/// pop, whichever of them is deeper.
+#[test]
+fn heroes_the_same_size_keep_tree_order_with_one_inside_another() {
+    for u_deeper in [true, false] {
+        let mut c = core();
+        let batch = equal_sizes_and_one_inside(&mut c, u_deeper);
+        assert_eq!(
+            links_sent(&batch, 5),
+            vec![vec![
+                HeroLink::new(97, 98),
+                HeroLink::new(95, 94),
+                HeroLink::new(96, 89),
+                HeroLink::new(6, 4),
+            ]],
+            "{u_deeper}"
+        );
+        let batch = pop_hero(&mut c);
+        assert!(draws_over(&c, 94, 98), "{u_deeper} {:?}", batch.items);
+        assert!(draws_over(&c, 89, 94), "{u_deeper} {:?}", batch.items);
+    }
+}
+
+#[test]
+fn a_mark_is_spent_by_taking_the_page_out_while_no_view_has_a_key() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    c.heroes_returned(5);
+    // Every key goes, then the page is taken out (kept): the pop the mark
+    // was for.
+    commit(
+        &mut c,
+        vec![
+            set(4, Prop::SharedElement(None)),
+            set(6, Prop::SharedElement(None)),
+        ],
+    );
+    commit(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 5,
+        }],
+    );
+    assert!(c.shared.returned.is_empty());
+    // Pushed again with its keys back, then popped by the app: the
+    // thumbnail comes back from the photo.
+    commit(
+        &mut c,
+        vec![
+            set(4, Prop::SharedElement(Some("photo".into()))),
+            set(6, Prop::SharedElement(Some("photo".into()))),
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    let batch = pop_hero(&mut c);
+    assert!(flies_back(&batch), "{:?}", batch.items);
+}
+
+/// Pushes page 9 over page 5 with a view 10 (100×100): on a hero page
+/// keyed `key`, or on a plain page without a key.
+fn push_page_over_the_hero(c: &mut Core<FakeEngine>, key: Option<&str>) {
+    use StyleValue::Number;
+    let mut ops = vec![Op::Create {
+        id: 9,
+        tag: Tag::Screen,
+    }];
+    ops.extend(view(
+        10,
+        9,
+        &[("width", Number(100.0)), ("height", Number(100.0))],
+    ));
+    if let Some(key) = key {
+        ops.extend([
+            set(
+                9,
+                Prop::Screen(ScreenProp::Animation(ScreenAnimation::Shared)),
+            ),
+            set(10, Prop::SharedElement(Some(key.into()))),
+        ]);
+    }
+    ops.push(Op::Insert {
+        parent: 2,
+        child: 9,
+        before: None,
+    });
+    commit(c, ops);
+}
+
+/// The photo of page 5 never showed under the page on top, which has no
+/// hero of its key: the thumbnail comes back from nowhere when the app
+/// pops both (whichever first), or page 5 alone, as when the platform
+/// pops them.
+#[test]
+fn a_source_comes_back_from_no_hero_of_a_page_that_did_not_show() {
+    for top in [None, Some("other"), Some("photo")] {
+        for first in [Some(9), Some(5), None] {
+            if top == Some("photo") && first.is_some() {
+                continue;
+            }
+            let mut c = core();
+            hero_scene(&mut c);
+            push_hero(&mut c, ScreenAnimation::Shared);
+            push_page_over_the_hero(&mut c, top);
+            let batch = match first {
+                Some(first) => pop_both(&mut c, first == 9),
+                None => commit(
+                    &mut c,
+                    vec![
+                        Op::Remove {
+                            parent: 2,
+                            child: 5,
+                        },
+                        Op::Release { id: 6 },
+                        Op::Release { id: 5 },
+                    ],
+                ),
+            };
+            assert!(!flies_back(&batch), "{top:?} {first:?} {:?}", batch.items);
+        }
+    }
+}
+
+/// Pushes plain page 20 onto stack 2, holding stack 21 with hero page 22
+/// and its photo 23 (200×200), keyed `photo`; with `covered`, plain page 24
+/// goes on top of page 20.
+fn hero_page_in_a_page(c: &mut Core<FakeEngine>, covered: bool) {
+    use StyleValue::Number;
+    let mut ops = vec![
+        Op::Create {
+            id: 20,
+            tag: Tag::Screen,
+        },
+        Op::Create {
+            id: 21,
+            tag: Tag::Stack,
+        },
+        style_op(21, &[("flex", Number(1.0))]),
+        Op::Insert {
+            parent: 20,
+            child: 21,
+            before: None,
+        },
+        Op::Insert {
+            parent: 2,
+            child: 20,
+            before: None,
+        },
+    ];
+    if covered {
+        ops.extend([
+            Op::Create {
+                id: 24,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 24,
+                before: None,
+            },
+        ]);
+    }
+    commit(c, ops);
+    push_hero_page(c, 21, 22, 23, 200.0);
+}
+
+/// A hero page on top of its own stack shows only while the page that
+/// stack is on shows too: the app taking out the outer page, or the hero
+/// page alone, moves the thumbnail back only when nothing covers the outer
+/// page.
+#[test]
+fn a_hero_page_in_a_covered_page_moves_no_source_back() {
+    for covered in [true, false] {
+        for outer in [true, false] {
+            let mut c = core();
+            hero_scene(&mut c);
+            hero_page_in_a_page(&mut c, covered);
+            let (parent, child) = if outer { (2, 20) } else { (21, 22) };
+            let mut ops = vec![Op::Remove { parent, child }];
+            ops.extend([Op::Release { id: 23 }, Op::Release { id: 22 }]);
+            if outer {
+                ops.extend([Op::Release { id: 21 }, Op::Release { id: 20 }]);
+            }
+            let batch = commit(&mut c, ops);
+            assert_eq!(
+                flies_back(&batch),
+                !covered,
+                "{covered} {outer}: {:?}",
+                batch.items
+            );
+        }
+    }
+}
+
+/// Every page of stack 30 came in with the update that pops the hero page:
+/// none showed, and the thumbnail stays.
+#[test]
+fn a_hero_page_put_back_and_popped_in_one_update_moves_no_source_back() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    commit(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::Stack,
+            },
+            style_op(30, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 30,
+                before: None,
+            },
+        ],
+    );
+    push_hero_page(&mut c, 30, 31, 32, 100.0);
+    // Taken out and kept, then put back and popped in one update.
+    commit(
+        &mut c,
+        vec![Op::Remove {
+            parent: 30,
+            child: 31,
+        }],
+    );
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Insert {
+                parent: 30,
+                child: 31,
+                before: None,
+            },
+            Op::Remove {
+                parent: 30,
+                child: 31,
+            },
+            Op::Release { id: 32 },
+            Op::Release { id: 31 },
+        ],
+    );
+    assert!(!flies_back(&batch), "{:?}", batch.items);
+}
+
+/// The thumbnail is made again in the update that takes out a hero page
+/// that moves nothing back (covered, or popped by the platform): the new
+/// one pairs with the old thumbnail, never with that page's photo.
+#[test]
+fn a_source_made_again_pairs_with_no_hero_that_moves_nothing_back() {
+    use StyleValue::Number;
+    for marked in [false, true] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        if marked {
+            c.heroes_returned(5);
+        } else {
+            push_page_over_the_hero(&mut c, None);
+        }
+        let mut ops = vec![
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+            Op::Remove {
+                parent: 3,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+        ];
+        ops.extend(view(
+            7,
+            3,
+            &[
+                ("width", Number(40.0)),
+                ("height", Number(40.0)),
+                ("marginLeft", Number(10.0)),
+                ("marginTop", Number(20.0)),
+            ],
+        ));
+        ops.push(set(7, Prop::SharedElement(Some("photo".into()))));
+        let batch = commit(&mut c, ops);
+        assert!(
+            !frames_of(&batch, 7).contains(&rect(0.0, 44.0, 200.0, 200.0)),
+            "{marked}: {:?}",
+            batch.items
+        );
+    }
+}
+
+/// The update that takes out a hero page that moves nothing back (covered
+/// by page 9, or popped by the platform) pushes hero page 30 too: its photo
+/// 31 grows out of the source the user sees under it (view 10 on page 9,
+/// or the thumbnail), never stays put for the hero taken out. With
+/// `dialog`, a view of the key also leaves a dialog on page 9, another
+/// root, which pairs with nothing on the page either.
+#[test]
+fn a_pushed_hero_grows_from_its_source_past_a_hero_that_moves_nothing_back() {
+    use StyleValue::Number;
+    for (marked, dialog) in [(false, false), (true, false), (false, true)] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        let from = if marked {
+            c.heroes_returned(5);
+            rect(10.0, 64.0, 40.0, 40.0)
+        } else {
+            push_page_over_the_hero(&mut c, Some("photo"));
+            rect(0.0, 44.0, 100.0, 100.0)
+        };
+        let mut ops = Vec::new();
+        if dialog {
+            let mut made = vec![Op::Create {
+                id: 50,
+                tag: Tag::Modal,
+            }];
+            made.extend(view(
+                51,
+                50,
+                &[("width", Number(30.0)), ("height", Number(30.0))],
+            ));
+            made.extend([
+                set(51, Prop::SharedElement(Some("photo".into()))),
+                Op::Insert {
+                    parent: 9,
+                    child: 50,
+                    before: None,
+                },
+            ]);
+            commit(&mut c, made);
+            ops.extend([
+                Op::Remove {
+                    parent: 50,
+                    child: 51,
+                },
+                Op::Release { id: 51 },
+            ]);
+        }
+        ops.extend([
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ]);
+        ops.extend(hero_page_ops(2, 30, 31, 50.0));
+        let batch = commit(&mut c, ops);
+        assert_eq!(
+            frames_of(&batch, 31).first(),
+            Some(&from),
+            "{marked} {dialog}: {:?}",
+            batch.items
+        );
+    }
+}
+
+/// Three pages deep: page 20 on stack 2 holds stack 21, whose page 22
+/// holds stack 25 with hero page 26 and its photo 27 (200×200). `cover`
+/// puts a plain page over page 20 (on stack 2) or over page 22 (on stack
+/// 21).
+fn hero_page_two_pages_in(c: &mut Core<FakeEngine>, cover: Option<NodeId>) {
+    use StyleValue::Number;
+    let mut ops = Vec::new();
+    for (stack, page, inner) in [(2, 20, 21), (21, 22, 25)] {
+        ops.extend([
+            Op::Create {
+                id: page,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: inner,
+                tag: Tag::Stack,
+            },
+            style_op(inner, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: page,
+                child: inner,
+                before: None,
+            },
+            Op::Insert {
+                parent: stack,
+                child: page,
+                before: None,
+            },
+        ]);
+    }
+    if let Some(stack) = cover {
+        ops.extend([
+            Op::Create {
+                id: 24,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: stack,
+                child: 24,
+                before: None,
+            },
+        ]);
+    }
+    commit(c, ops);
+    push_hero_page(c, 25, 26, 27, 200.0);
+}
+
+/// A hero page shows only while every page holding its stack does, however
+/// deep: covering the outermost page alone, or the middle one, keeps the
+/// thumbnail where it is when the app pops the hero page.
+#[test]
+fn a_hero_page_two_pages_in_shows_only_while_both_do() {
+    for cover in [None, Some(2), Some(21)] {
+        let mut c = core();
+        hero_scene(&mut c);
+        hero_page_two_pages_in(&mut c, cover);
+        let batch = commit(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: 25,
+                    child: 26,
+                },
+                Op::Release { id: 27 },
+                Op::Release { id: 26 },
+            ],
+        );
+        assert_eq!(
+            flies_back(&batch),
+            cover.is_none(),
+            "{cover:?}: {:?}",
+            batch.items
+        );
+    }
+}
+
+/// Outer page 20, a hero page itself, is popped by the platform; the app
+/// then takes it out with the hero page in it: that one never showed
+/// after the pop, and the thumbnail stays.
+#[test]
+fn a_hero_page_in_a_page_the_platform_popped_moves_no_source_back() {
+    for marked in [false, true] {
+        let mut c = core();
+        hero_scene(&mut c);
+        hero_page_in_a_page(&mut c, false);
+        commit(
+            &mut c,
+            vec![set(
+                20,
+                Prop::Screen(ScreenProp::Animation(ScreenAnimation::Shared)),
+            )],
+        );
+        if marked {
+            c.heroes_returned(20);
+            assert_eq!(c.shared.returned, vec![20]);
+        }
+        let batch = commit(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: 2,
+                    child: 20,
+                },
+                Op::Release { id: 23 },
+                Op::Release { id: 22 },
+                Op::Release { id: 21 },
+                Op::Release { id: 20 },
+            ],
+        );
+        assert_eq!(flies_back(&batch), !marked, "{marked}: {:?}", batch.items);
+    }
+}
+
+/// A dialog, or a `position: fixed` panel, on page 3 holds stack 41, with
+/// page 42 and its thumbnail 43 (40×40), and hero page 44 pushed over it:
+/// popping the hero page moves the thumbnail back even with page 3
+/// covered, as either shows over every page.
+#[test]
+fn a_hero_page_in_a_dialog_or_a_fixed_panel_shows_with_the_page_under_it_covered() {
+    use StyleValue::{Number, Str};
+    for (fixed, covered) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut c = core();
+        hero_scene(&mut c);
+        let mut ops = if fixed {
+            vec![
+                Op::Create {
+                    id: 40,
+                    tag: Tag::View,
+                },
+                style_op(
+                    40,
+                    &[
+                        ("position", Str("fixed")),
+                        ("top", Number(0.0)),
+                        ("left", Number(0.0)),
+                        ("width", Number(320.0)),
+                        ("height", Number(480.0)),
+                    ],
+                ),
+            ]
+        } else {
+            vec![Op::Create {
+                id: 40,
+                tag: Tag::Modal,
+            }]
+        };
+        ops.extend([
+            Op::Create {
+                id: 41,
+                tag: Tag::Stack,
+            },
+            style_op(41, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: 40,
+                child: 41,
+                before: None,
+            },
+            Op::Create {
+                id: 42,
+                tag: Tag::Screen,
+            },
+        ]);
+        ops.extend(view(
+            43,
+            42,
+            &[("width", Number(40.0)), ("height", Number(40.0))],
+        ));
+        ops.extend([
+            set(43, Prop::SharedElement(Some("photo".into()))),
+            Op::Insert {
+                parent: 41,
+                child: 42,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 40,
+                before: None,
+            },
+        ]);
+        commit(&mut c, ops);
+        push_hero_page(&mut c, 41, 44, 45, 200.0);
+        if covered {
+            push_page_over_the_hero(&mut c, None);
+        }
+        let batch = commit(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: 41,
+                    child: 44,
+                },
+                Op::Release { id: 45 },
+                Op::Release { id: 44 },
+            ],
+        );
+        assert_eq!(
+            frames_of(&batch, 43),
+            vec![rect(0.0, 44.0, 200.0, 200.0), rect(0.0, 44.0, 40.0, 40.0)],
+            "{fixed} {covered}: {:?}",
+            batch.items
+        );
+    }
 }

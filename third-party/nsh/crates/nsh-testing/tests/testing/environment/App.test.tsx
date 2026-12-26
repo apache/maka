@@ -232,3 +232,46 @@ test("a route's function that throws fails the step", async () => {
   });
   await expect(() => app.press("Broken")).rejects.toThrow("no such item");
 });
+
+test("a route's function may hold its answer over steps", async () => {
+  const answers: ((body: string) => void)[] = [];
+  const held = () => new Promise<{ body: string }>((resolve) => answers.push((body) => resolve({ body })));
+  const app = await open("./App.tsx", {
+    network: { "POST https://api.test/items/7": held, "POST https://api.test/echo": () => ({ body: "echoed" }) },
+  });
+  await app.press("Item");
+  expect(app.shows("Result: none")).toBe(true);
+  // Steps go on, waits keep their own time and other routes answer.
+  await expect(() => app.waitFor("Result: 200 seven", { timeout: 100 })).rejects.toMatchObject({
+    code: "ETIMEDOUT",
+  });
+  await app.press("Echo");
+  await app.waitFor("Result: 200 echoed");
+  answers[0]("seven");
+  await app.waitFor("Result: 200 seven");
+});
+
+test("a held answer reaches a step taken along with another", async () => {
+  let answer = () => {};
+  const app = await open("./App.tsx", {
+    network: {
+      "POST https://api.test/items/7": () => new Promise((resolve) => (answer = () => resolve({ body: "seven" }))),
+    },
+  });
+  await app.press("Item");
+  setTimeout(answer, 500);
+  // The short one ends before the answer comes: the other still hears of it.
+  await Promise.all([app.wait(50), app.waitFor("Result: 200 seven")]);
+});
+
+test("a route's function that throws after a while fails the step", async () => {
+  const app = await open("./App.tsx", {
+    network: {
+      "POST https://api.test/broken": async () => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        throw new Error("no such item");
+      },
+    },
+  });
+  await expect(() => app.press("Broken")).rejects.toThrow("no such item");
+});

@@ -35,6 +35,8 @@ mod box_none;
 mod canvas;
 mod chrome;
 mod compose;
+mod cursor;
+mod cxx_guard;
 mod decor;
 #[cfg(feature = "dev")]
 pub mod dev;
@@ -56,6 +58,7 @@ mod media_session;
 mod mount;
 mod native;
 mod navigation;
+mod network;
 mod notifications;
 mod picker;
 mod plugin_surface;

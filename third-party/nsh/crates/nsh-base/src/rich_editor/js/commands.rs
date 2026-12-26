@@ -11,7 +11,10 @@ use super::json::{AttrsJson, Content};
 use crate::rich_editor::{
     commands::{self as cmd, BoxCommand, CommandRegistry, Dispatch, command},
     extensions::{history, input_rules},
-    formats::{DocFormat, DomParser, MarkdownFormat, MarkdownNames, ParseOptions, slice_from_text},
+    formats::{
+        DocFormat, DomParser, MarkdownFormat, MarkdownNames, ParseOptions, slice_from_text,
+        split_fragment,
+    },
     model::{Attrs, Fragment, Node, Schema, Slice},
     state::{EditorState, NodeSelection, TextSelection},
     transform::MarkMatch,
@@ -210,15 +213,17 @@ pub(crate) fn fragment_of(
 ) -> Result<Fragment, String> {
     match content {
         Content::Json(json @ JsonValue::Array(_)) => {
-            Fragment::from_json(schema, json).map_err(|e| e.to_string())
+            let content = Fragment::from_json(schema, json).map_err(|e| e.to_string())?;
+            Ok(split_fragment(&content).unwrap_or(content))
         }
         Content::Json(json) => {
             let node = Node::from_json(schema, json).map_err(|e| e.to_string())?;
-            Ok(if node.ty() == &schema.top_node_type() {
+            let content = if node.ty() == &schema.top_node_type() {
                 node.content().clone()
             } else {
                 Fragment::from(vec![node])
-            })
+            };
+            Ok(split_fragment(&content).unwrap_or(content))
         }
         Content::Text(text) => match format.unwrap_or_default() {
             RichFormat::Json => {
@@ -256,12 +261,13 @@ pub(crate) fn doc_of(
     // `createDocument` does; other content fills a new one.
     let (attrs, content) = match content {
         Content::Json(json @ JsonValue::Object(_)) => {
-            let node = Node::from_json(schema, json).map_err(|e| e.to_string())?;
-            if node.ty() == &schema.top_node_type() {
+            let node = schema.node_from_json(json).map_err(|e| e.to_string())?;
+            let (attrs, content) = if node.ty() == &schema.top_node_type() {
                 (Some(node.attrs().clone()), node.content().clone())
             } else {
                 (None, Fragment::from(vec![node]))
-            }
+            };
+            (attrs, split_fragment(&content).unwrap_or(content))
         }
         _ => (None, fragment_of(schema, content, format)?),
     };

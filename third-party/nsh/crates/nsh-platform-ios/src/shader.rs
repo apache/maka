@@ -1301,7 +1301,7 @@ impl Canvas {
         CGContext::scale_ctm(Some(context), scale, -scale);
         CGContext::translate_ctm(Some(context), -origin.0, -origin.1);
         // The layer is rendered on the main thread, which owns it.
-        layer.renderInContext(context);
+        nsh_platform_apple::layer_picture::render(layer, context);
         CGContext::restore_g_state(Some(context));
         let stride = CGBitmapContextGetBytesPerRow(Some(context));
         let data = CGBitmapContextGetData(Some(context)).cast::<u8>();
@@ -1351,7 +1351,7 @@ fn render(
         CGContext::translate_ctm(Some(&context), 0.0, ph as CGFloat);
         CGContext::scale_ctm(Some(&context), scale, -scale);
         CGContext::translate_ctm(Some(&context), -origin.0, -origin.1);
-        layer.renderInContext(&context);
+        nsh_platform_apple::layer_picture::render(layer, &context);
     }
     out
 }
@@ -1686,6 +1686,27 @@ mod tests {
         // What it drew before is cleared.
         let (pixels, ..) = canvas.render(&CALayer::new(), (0.0, 0.0));
         assert!(pixels.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_layer_that_cuts_its_group_does_not_erase_the_picture() {
+        let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(4.0, 4.0));
+        let red = CALayer::new();
+        red.setFrame(bounds);
+        let color = objc2_core_graphics::CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
+        red.setBackgroundColor(Some(&color));
+        // As the shape UIKit cuts the tint of Liquid Glass to.
+        let cut = CALayer::new();
+        cut.setFrame(bounds);
+        // SAFETY: Core Animation takes filter names (strings) here.
+        unsafe { cut.setCompositingFilter(Some(objc2_foundation::ns_string!("destIn"))) };
+        red.addSublayer(&cut);
+        let mut slot = None;
+        let canvas = Canvas::of(&mut slot, (4, 4, 1.0)).unwrap();
+        let (kept, ..) = canvas.render(&red, (0.0, 0.0));
+        assert_eq!(kept[..4], [255, 0, 0, 255], "a shader's picture");
+        let page = render(&red, (0.0, 0.0), 4, 4, 1.0);
+        assert_eq!(page[..4], [255, 0, 0, 255], "a page's picture");
     }
 
     #[test]

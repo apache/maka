@@ -513,6 +513,9 @@ fn toolbar_height(frame_height: f64, layout: NSRect, natural: f32) -> f32 {
 /// has returned and before AppKit displays the resized frame, so it places
 /// synchronously to keep every live-resize frame aligned without flicker.
 /// Explicit offsets use the saved AppKit spacing through the same path.
+/// Each placement that moves a button, and giving them back, has the
+/// title bar view compute where the pointer shows their marks again
+/// ([`track_hover`]).
 /// A host toolbar owns its container height. Dropping this gives the
 /// container and the buttons back their frames, the container its height
 /// only while no toolbar has been attached since.
@@ -708,6 +711,7 @@ impl TrafficLights {
         if !center {
             return;
         }
+        let mut moved = None;
         for (button, _) in &self.buttons {
             let Some(bar) = crate::view::superview(button) else {
                 continue;
@@ -724,7 +728,11 @@ impl TrafficLights {
             if origin.y != y {
                 origin.y = y;
                 button.setFrameOrigin(origin);
+                moved = Some(bar);
             }
+        }
+        if let Some(bar) = moved {
+            track_hover(&bar);
         }
     }
 
@@ -1032,6 +1040,18 @@ impl StandIns {
     }
 }
 
+/// Has `bar`, the title bar view the window's buttons are in, compute the
+/// area where it tracks the pointer over them again, after this moved
+/// them. It shows their × – + marks while the pointer is in that area,
+/// which AppKit computes from the buttons' frames only when the view's own
+/// geometry changes (a resize, a new container height): buttons moved
+/// alone show no marks where they are until the window resizes. The theme
+/// frame's own group area stays at AppKit's place, where the pointer still
+/// shows them: only a private method moves it (`pitfalls.md`).
+fn track_hover(bar: &NSView) {
+    bar.updateTrackingAreas();
+}
+
 /// Moves `view` to the top of its superview (the window's theme frame)
 /// with `height`, if it is not there.
 fn set_top(view: &NSView, window: &NSWindow, height: f64) {
@@ -1094,6 +1114,9 @@ impl Drop for TrafficLights {
         }
         for (button, origin) in &self.buttons {
             button.setFrameOrigin(*origin);
+        }
+        if let Some(bar) = self.bar() {
+            track_hover(&bar);
         }
         self.container.setNeedsLayout(true);
     }
@@ -1443,6 +1466,7 @@ fn place_at_offset(bar: &TitleBar, window: &NSWindow) {
         return;
     };
     let height = holder.frame().size.height;
+    let mut moved = false;
     for (button, original) in &placed.buttons {
         let f = button.frame();
         let origin = controls_origin(
@@ -1455,7 +1479,11 @@ fn place_at_offset(bar: &TitleBar, window: &NSWindow) {
         );
         if f.origin != origin {
             button.setFrameOrigin(origin);
+            moved = true;
         }
+    }
+    if moved {
+        track_hover(&holder);
     }
 }
 

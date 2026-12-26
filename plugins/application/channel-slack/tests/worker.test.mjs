@@ -1552,3 +1552,309 @@ test('successful saved-account testConnection recovers a terminalStopped worker 
 
   await coord.cleanup();
 });
+
+test('ack reaction adds eyes on Accepted, removes on Completed, and degrades missing_scope to diagnostic without stopping worker', async () => {
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const diagnostics = [];
+  const reactionCalls = [];
+  const posted = [];
+  let seq = 0;
+  let deliverFeedback = false;
+
+  const secret = proto.serializeSlackCredentials({
+    botToken: syntheticBotToken('rx'),
+    appToken: syntheticAppToken('rx'),
+  });
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+  runtime.client.submitInbound = async (input) => {
+    runtime.inbounds.push(input);
+    seq += 1;
+    return { outcome: 'accepted', sequence: seq, feedbackStage: 'accepted' };
+  };
+  runtime.client.pullOutbox = async () => {
+    if (!deliverFeedback) return { kind: 'ready', items: [], feedback: [] };
+    deliverFeedback = false;
+    return {
+      kind: 'ready',
+      items: [
+        {
+          id: 801,
+          accountId: 'acc-1',
+          generation: 1,
+          inboxSequence: 2,
+          botOutboxSequence: 1,
+          chunkIndex: 0,
+          conversationId: 'D200',
+          senderId: 'U200',
+          replyTarget: {
+            kind: 'slack',
+            channel: 'D200',
+            channelType: 'im',
+            messageTs: '1700.0002',
+          },
+          text: 'Still delivered without reactions:write',
+          attempts: 0,
+          updatedAt: 2,
+        },
+      ],
+      feedback: [
+        {
+          sequence: 1,
+          conversationId: 'D100',
+          senderId: 'U100',
+          replyTarget: {
+            kind: 'slack',
+            channel: 'D100',
+            channelType: 'im',
+            messageTs: '1700.0001',
+          },
+          stage: 'completed',
+          updatedAt: 2,
+        },
+        {
+          sequence: 2,
+          conversationId: 'D200',
+          senderId: 'U200',
+          replyTarget: {
+            kind: 'slack',
+            channel: 'D200',
+            channelType: 'im',
+            messageTs: '1700.0002',
+          },
+          stage: 'completed',
+          updatedAt: 3,
+        },
+      ],
+    };
+  };
+
+  const http = {
+    async fetch(req) {
+      const body = req.body ? JSON.parse(req.body) : {};
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, user_id: 'U_BOT', user: 'maka' }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link?ticket=1' }),
+        };
+      }
+      if (req.url.endsWith('/reactions.add')) {
+        reactionCalls.push({ method: 'add', body });
+        if (body.timestamp === '1700.0002') {
+          return {
+            status: 200,
+            ok: true,
+            headers: {},
+            body: JSON.stringify({ ok: false, error: 'missing_scope' }),
+          };
+        }
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ ok: true }) };
+      }
+      if (req.url.endsWith('/reactions.remove')) {
+        reactionCalls.push({ method: 'remove', body });
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ ok: true }) };
+      }
+      if (req.url.endsWith('/chat.postMessage')) {
+        posted.push(body);
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, ts: '1700.9999' }),
+        };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { onDiagnostic: (e) => diagnostics.push(e) },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'ws connected');
+  ws.pushText(1, { type: 'hello' });
+  await waitFor(() => runtime.statuses.some((s) => s.status === 'connected'), 'connected');
+
+  ws.pushText(1, {
+    envelope_id: 'env-1',
+    type: 'events_api',
+    payload: {
+      type: 'event_callback',
+      event_id: 'Ev1',
+      event: {
+        type: 'message',
+        channel: 'D100',
+        channel_type: 'im',
+        user: 'U100',
+        text: 'hi',
+        ts: '1700.0001',
+      },
+    },
+  });
+  ws.pushText(1, {
+    envelope_id: 'env-2',
+    type: 'events_api',
+    payload: {
+      type: 'event_callback',
+      event_id: 'Ev2',
+      event: {
+        type: 'message',
+        channel: 'D200',
+        channel_type: 'im',
+        user: 'U200',
+        text: 'hi 2',
+        ts: '1700.0002',
+      },
+    },
+  });
+  await waitFor(() => reactionCalls.length >= 2 && diagnostics.length >= 1, 'reactions attempted');
+
+  deliverFeedback = true;
+  await fake.advanceBy(2_000);
+  await waitFor(() => posted.length >= 1 && reactionCalls.length >= 3, 'completed and removed');
+
+  assert.equal(reactionCalls[0].method, 'add');
+  assert.deepEqual(reactionCalls[0].body, {
+    channel: 'D100',
+    timestamp: '1700.0001',
+    name: 'eyes',
+  });
+  assert.equal(reactionCalls[1].method, 'add');
+  assert.equal(reactionCalls[2].method, 'remove');
+  assert.deepEqual(reactionCalls[2].body, {
+    channel: 'D100',
+    timestamp: '1700.0001',
+    name: 'eyes',
+  });
+  assert.equal(diagnostics[0].scope, 'ack_reaction');
+  assert.equal(posted[0].text, 'Still delivered without reactions:write');
+  assert.equal(
+    runtime.statuses.some((s) => s.status === 'error'),
+    false,
+  );
+
+  await coord.cleanup();
+});
+
+test('ack reaction skips reactions.add when Completed feedback arrives before submitInbound resolves', async () => {
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const reactionCalls = [];
+  let resolveInbound;
+  let deliverCompleted = false;
+
+  const secret = proto.serializeSlackCredentials({
+    botToken: syntheticBotToken('race'),
+    appToken: syntheticAppToken('race'),
+  });
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+  runtime.client.submitInbound = (input) => {
+    runtime.inbounds.push(input);
+    return new Promise((resolve) => {
+      resolveInbound = () =>
+        resolve({ outcome: 'accepted', sequence: 66, feedbackStage: 'accepted' });
+    });
+  };
+  runtime.client.pullOutbox = async () => {
+    if (!deliverCompleted) return { kind: 'ready', items: [], feedback: [] };
+    deliverCompleted = false;
+    return {
+      kind: 'ready',
+      items: [],
+      feedback: [
+        {
+          sequence: 66,
+          conversationId: 'D100',
+          senderId: 'U100',
+          replyTarget: {
+            kind: 'slack',
+            channel: 'D100',
+            channelType: 'im',
+            messageTs: '1700.0066',
+          },
+          stage: 'completed',
+          updatedAt: 2,
+        },
+      ],
+    };
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, user_id: 'U_BOT', user: 'maka' }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link?ticket=race' }),
+        };
+      }
+      if (req.url.endsWith('/reactions.add') || req.url.endsWith('/reactions.remove')) {
+        reactionCalls.push(req.url);
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ ok: true }) };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    {},
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'ws connected');
+  ws.pushText(1, { type: 'hello' });
+  await waitFor(() => runtime.statuses.some((s) => s.status === 'connected'), 'connected');
+
+  ws.pushText(1, {
+    envelope_id: 'env-race',
+    type: 'events_api',
+    payload: {
+      type: 'event_callback',
+      event_id: 'EvRace',
+      event: {
+        type: 'message',
+        channel: 'D100',
+        channel_type: 'im',
+        user: 'U100',
+        text: '/baka',
+        ts: '1700.0066',
+      },
+    },
+  });
+  await waitFor(() => Boolean(resolveInbound), 'submitInbound in flight');
+
+  deliverCompleted = true;
+  await fake.advanceBy(2_000);
+  await waitFor(() => runtime.feedbackAcks.some((a) => a.throughSequence >= 66), 'completed acked');
+
+  resolveInbound();
+  await flushMicrotasks();
+  assert.equal(reactionCalls.length, 0);
+  await coord.cleanup();
+});

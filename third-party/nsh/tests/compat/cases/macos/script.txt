@@ -2,6 +2,47 @@
 platform macos
 # A desktop window wide enough for a regular (not compact) size class.
 viewport 1200 800
+# base-data-table-keyboard
+tap id:case-base-data-table-keyboard
+prop label:"Check row 0" focusable false
+prop label:"Check row 1" focusable false
+prop label:"Check row 0" role checkbox
+prop label:"Check row 0" accessibilityState checked=false
+# A pointer press selects the cursor. The app binds Space only for rows.
+tap text:Pear
+key space
+expect Checks: true,false
+tap text:Apple
+key space
+expect Checks: true,true
+# Tab skips the cell checkboxes and reaches the default checkbox.
+key tab
+expect Within: false
+key space
+expect Next: true
+expect Checks: true,true
+key shift+tab
+expect Within: true
+key space
+expect Checks: true,false
+# Removing the Tab stop preserves pointer activation and checked state.
+tap label:Check row 1
+prop label:"Check row 1" accessibilityState checked=true
+expect Checks: true,true
+# Text input outside the table keeps its keys and drops the row binding.
+type id:outside-input x
+key space
+expect Within: false
+expect Checks: true,true
+# The row binding does not consume Space on a column.
+tap text:Name
+expect Within: true
+key space
+expect Checks: true,true
+covers [props] focusable
+covers [events] onFocusIn
+covers [events] onFocusOut
+
 # desktop-props
 tap id:case-desktop-props
 expect Title bar

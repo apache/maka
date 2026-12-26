@@ -53,7 +53,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context as _, bail};
@@ -877,23 +876,34 @@ fn pin_own_crates_to(app: &App, built: &str) -> anyhow::Result<Vec<String>> {
             continue;
         }
         done.push(lock.clone());
-        let Some((locked, rev)) = locked_git_nsh_core(&fs::read_to_string(&lock)?) else {
+        let Some(locked) = locked_git_nsh_core(&fs::read_to_string(&lock)?) else {
             continue;
         };
         if locked == built {
             continue;
         }
-        // A `rev` this left (a form it does not rewrite) Cargo will not move;
-        // nor a lock it cannot update (offline, a revision not pushed): the
-        // rest of the update goes on, and `nsh run` names the pin.
-        let shown = shown_manifest(app, &lock);
-        if rev.is_some_and(|rev| !built.starts_with(&rev)) {
+        // Check the rewritten manifests (not the stale Cargo.lock) for any
+        // remaining `rev` pin that `with_nsh_rev` does not rewrite (such as a
+        // `[dependencies.nsh-core]` subtable) so Cargo is not asked to override
+        // an unrewritten pin.
+        let lock_dir = lock.parent().unwrap_or(dir);
+        let stale = manifests
+            .iter()
+            .filter(|m| m.starts_with(lock_dir))
+            .find_map(|m| {
+                let text = fs::read_to_string(m).ok()?;
+                cargo_toml::stale_nsh_rev(&text, rust_app::NSH_CRATES, built)
+                    .map(|crate_name| (m.clone(), crate_name))
+            });
+        if let Some((stale_manifest, crate_name)) = stale {
+            let shown = shown_manifest(app, &stale_manifest);
             crate::ui::warn(format!(
-                "{shown} pins nsh-core by `rev`; set it to `rev = \"{built}\"`"
+                "{shown} pins {crate_name} by `rev`; set it to `rev = \"{built}\"`"
             ));
             continue;
         }
-        let output = Command::new(rust_app::cargo())
+        let shown = shown_manifest(app, &lock);
+        let output = rust_app::cargo_command()
             .args(["update", "-p", "nsh-core", "--precise", built])
             .current_dir(dir)
             .output()
@@ -914,8 +924,8 @@ fn pin_own_crates_to(app: &App, built: &str) -> anyhow::Result<Vec<String>> {
 }
 
 /// The commit `Cargo.lock` (its text `lock`) locks nsh-core at when it
-/// takes it from Git, and the `rev` the dependency pins, if any.
-fn locked_git_nsh_core(lock: &str) -> Option<(String, Option<String>)> {
+/// takes it from Git.
+fn locked_git_nsh_core(lock: &str) -> Option<String> {
     lock.split("[[package]]").find_map(|package| {
         let field = |key: &str| {
             package.lines().find_map(|l| {
@@ -929,11 +939,8 @@ fn locked_git_nsh_core(lock: &str) -> Option<(String, Option<String>)> {
             return None;
         }
         let source = field("source")?;
-        let (url, commit) = source.strip_prefix("git+")?.rsplit_once('#')?;
-        let rev = url
-            .split_once("?rev=")
-            .map(|(_, rev)| rev.split('&').next().unwrap_or(rev).to_owned());
-        Some((commit.to_owned(), rev))
+        let (_, commit) = source.strip_prefix("git+")?.rsplit_once('#')?;
+        Some(commit.to_owned())
     })
 }
 
@@ -1137,7 +1144,7 @@ pub(crate) fn platform_program(cwd: &Path, name: &str) -> anyhow::Result<Option<
         "Building",
         format!("platform {name} ({} v{})", r.locked.name, r.locked.version),
     );
-    let ok = Command::new(rust_app::cargo())
+    let ok = rust_app::cargo_command()
         .args([
             "build",
             "--release",
@@ -1266,7 +1273,7 @@ mod tests {
         fs::write(build.join("Cargo.toml"), platform).unwrap();
         fs::write(build.join("src/main.rs"), "fn main() {}").unwrap();
         let metadata = || {
-            Command::new(rust_app::cargo())
+            rust_app::cargo_command()
                 .args([
                     "metadata",
                     "--no-deps",
@@ -1548,5 +1555,145 @@ mod tests {
 
     fn repo_rel(url: &str) -> String {
         fetch::repo_dir(url)
+    }
+
+    #[test]
+    fn pin_own_crates_updates_cargo_lock_after_rewriting_rev() {
+        if fetch::git(None, &["--version"]).is_err() {
+            return;
+        }
+        let base =
+            std::env::temp_dir().join(format!("nsh-pin-own-crates-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Keep %20 literal in the repository name. On Unix a backslash is also
+        // part of the name.
+        let repo = base.join(if cfg!(unix) {
+            r"nsh%20re\po"
+        } else {
+            "nsh%20repo"
+        });
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"nsh-core\"\nversion = \"0.10.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        let git = |args: &[&str]| fetch::git(Some(&repo), args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "c1",
+        ]);
+        let c1 = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "c2",
+        ]);
+        let c2 = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let url = url::Url::from_file_path(&repo).unwrap();
+
+        // Case 1: inline `rev` rewritten by `with_nsh_rev` must also update Cargo.lock.
+        let app_dir = base.join("app-inline");
+        let native = app_dir.join("native");
+        fs::create_dir_all(native.join("src")).unwrap();
+        fs::write(
+            app_dir.join("nsh.json"),
+            r#"{ "name": "Demo", "rust": "native" }"#,
+        )
+        .unwrap();
+        fs::write(
+            native.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"demo-native\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nnsh-core = {{ git = \"{url}\", rev = \"{c1}\" }}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            native.join("src/lib.rs"),
+            "pub fn f() -> u32 { nsh_core::v() }\n",
+        )
+        .unwrap();
+        let status = rust_app::cargo_command()
+            .args(["generate-lockfile"])
+            .current_dir(&native)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let app = App::open(&app_dir).unwrap();
+        let changed = pin_own_crates_to(&app, &c2).unwrap();
+        let manifest = fs::read_to_string(native.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains(&format!("rev = \"{c2}\"")), "{manifest}");
+        let lock = fs::read_to_string(native.join("Cargo.lock")).unwrap();
+        assert!(
+            lock.contains(&format!("?rev={c2}#{c2}")),
+            "expected Cargo.lock to move to {c2}, got:\n{lock}"
+        );
+        assert!(
+            changed.iter().any(|c| c.contains("Cargo.lock")),
+            "expected Cargo.lock change entry, got {changed:?}"
+        );
+
+        // Case 2: an unrewritten subtable `[dependencies.nsh-core]` rev pin
+        // must not run `cargo update --precise` and corrupt Cargo.lock.
+        let app_sub = base.join("app-subtable");
+        let native_sub = app_sub.join("native");
+        fs::create_dir_all(native_sub.join("src")).unwrap();
+        fs::write(
+            app_sub.join("nsh.json"),
+            r#"{ "name": "Demo", "rust": "native" }"#,
+        )
+        .unwrap();
+        fs::write(
+            native_sub.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"demo-sub\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies.nsh-core]\ngit = \"{url}\"\nrev = \"{c1}\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            native_sub.join("src/lib.rs"),
+            "pub fn f() -> u32 { nsh_core::v() }\n",
+        )
+        .unwrap();
+        let status = rust_app::cargo_command()
+            .args(["generate-lockfile"])
+            .current_dir(&native_sub)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let app_sub_open = App::open(&app_sub).unwrap();
+        let changed_sub = pin_own_crates_to(&app_sub_open, &c2).unwrap();
+        assert!(changed_sub.is_empty(), "{changed_sub:?}");
+        let lock_sub = fs::read_to_string(native_sub.join("Cargo.lock")).unwrap();
+        assert!(
+            lock_sub.contains(&format!("?rev={c1}#{c1}")),
+            "expected Cargo.lock to stay untouched at {c1}, got:\n{lock_sub}"
+        );
+
+        fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -130,7 +130,7 @@ export default function BaseEditor() {
           gutterDecorationsWidth={4}
           scrollbarInset={{ top: 6, right: 2, bottom: 6 }}
           classes={{ overviewRuler: "w-[12px]" }}
-          onFoldChange={({ folds }) => folded.set(show(folds))}
+          onFoldChange={e => folded.set(show(e.folds))}
           style={{ flex: 1 }}
         />
       </View>
@@ -254,10 +254,19 @@ export default function BaseEditor() {
             completer.presentCompletions(e.id, [
               { label: "print", kind: "function", detail: "(value)" },
               { label: "println" },
-              { label: "private" },
+              {
+                label: "private",
+                additionalTextEdits: e.trigger === "character" ? [{
+                  range: { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } },
+                  text: "use io; ",
+                }] : [],
+              },
             ]);
           }}
-          onCompletionAccept={e => accepted.set(e.item.label)}
+          onCompletionAccept={({ item }) => {
+            const edit = item.additionalTextEdits?.[0];
+            accepted.set(edit ? `${item.label} with ${edit.text.trim()}` : item.label);
+          }}
           onInlineCompletionRequest={e => {
             inlined.set(`${e.id}`);
             completer.presentInlineCompletion(e.id, "value");

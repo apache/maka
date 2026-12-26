@@ -191,11 +191,18 @@ impl DataTableRows {
     /// `key` that is at `position` among the columns.
     pub(crate) fn cell(&self, row: usize, key: &str, position: usize) -> &Cell {
         static EMPTY: Cell = Cell::Empty;
-        let column = match self.names.get(key) {
-            Some(&c) => self.named.get(c),
-            None => self.indexed.get(position),
-        };
-        column.and_then(|c| c.get(row)).unwrap_or(&EMPTY)
+        // A named column can come from another row in a mix of objects and arrays.
+        if !self.named.is_empty()
+            && let Some(&c) = self.names.get(key)
+            && let Some(cell) = self.named[c].get(row)
+            && !matches!(cell, Cell::Empty)
+        {
+            return cell;
+        }
+        self.indexed
+            .get(position)
+            .and_then(|column| column.get(row))
+            .unwrap_or(&EMPTY)
     }
 
     /// A hash of every field of `row` (0-based among the rows given): the
@@ -561,5 +568,34 @@ mod tests {
         assert_eq!(arrays.cell(1, "anything", 0), &Cell::Number(2.0));
         assert_eq!(arrays.cell(0, "anything", 1).text(), "x");
         assert_eq!(arrays.cell(1, "anything", 1), &Cell::Empty);
+    }
+
+    #[test]
+    fn mixed_object_and_array_rows_keep_each_rows_cells() {
+        let mut mixed = DataTableRows {
+            len: 3,
+            ..Default::default()
+        };
+        mixed.put(0, &RowCells::Array(vec![(0, Cell::Text("Fig".into()))]));
+        mixed.put(
+            1,
+            &RowCells::Object(vec![
+                ("name".into(), Cell::Text("Apple".into())),
+                ("price".into(), Cell::Number(1.0)),
+            ]),
+        );
+        mixed.put(
+            2,
+            &RowCells::Object(vec![("price".into(), Cell::Number(2.0))]),
+        );
+
+        assert_eq!(mixed.cell(0, "name", 0).text(), "Fig");
+        assert_eq!(mixed.cell(0, "price", 1), &Cell::Empty);
+        assert_eq!(mixed.cell(0, "missing", 0).text(), "Fig");
+        assert_eq!(mixed.cell(1, "name", 0).text(), "Apple");
+        assert_eq!(mixed.cell(1, "price", 1), &Cell::Number(1.0));
+        assert_eq!(mixed.cell(2, "name", 0), &Cell::Empty);
+        assert_eq!(mixed.cell(2, "price", 1), &Cell::Number(2.0));
+        assert_eq!(mixed.cell(2, "missing", 0), &Cell::Empty);
     }
 }

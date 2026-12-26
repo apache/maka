@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the screen reader reach regression (plain texts are stops of their own, in the app and in a modal) against the local dev runtime."""
+"""Build and run the screen reader reach regression (plain texts are stops of their own, in the app and in a modal; unstyled menu buttons hide nothing beside them) against the local dev runtime."""
 import os
 from pathlib import Path
 import subprocess
@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parents[4]
 SDK = Path(os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"])
 TOOLS = sorted((SDK / "build-tools").iterdir())[-1]
 OUT = ROOT / ".nsh" / "android-text-reach"
-RUNTIME = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "android" / "debug-dev"
+TARGET = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
+RUNTIME = TARGET / "android" / "debug-dev"
 JAVA = Path(os.environ["JAVA_HOME"]) / "bin" if "JAVA_HOME" in os.environ else None
 
 
@@ -25,6 +26,8 @@ OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "classes").mkdir(exist_ok=True)
 (OUT / "dex").mkdir(exist_ok=True)
 android_jar = SDK / "platforms" / "android-35" / "android.jar"
+run("cargo", "build", "--locked", "-p", "nsh-cli", cwd=ROOT)
+run(TARGET / "debug" / "nsh", "build", Path(__file__).with_name("App.tsx"), "--out", OUT / "app")
 source = Path(__file__).resolve().parent.parent / "java" / "com" / "longbridge" / "nsh" / "TextReachRegression.java"
 run(jdk("javac"), "--release", "17", "-encoding", "UTF-8", "-cp", os.pathsep.join(map(str, [android_jar, RUNTIME / "classes.jar"])), "-d", OUT / "classes", source)
 run(jdk("jar"), "cf", OUT / "tests.jar", "-C", OUT / "classes", ".")
@@ -32,6 +35,7 @@ run(TOOLS / "d8", "--min-api", "31", "--lib", android_jar, "--output", OUT / "de
 run(TOOLS / "aapt2", "link", "-I", android_jar, "--manifest", Path(__file__).with_name("AndroidManifest.xml"), "-o", OUT / "unsigned.apk")
 with zipfile.ZipFile(OUT / "unsigned.apk", "a", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as apk:
     apk.write(OUT / "dex" / "classes.dex", "classes.dex")
+    apk.write(OUT / "app" / "bundle.js", "assets/bundle.js")
     for library in (RUNTIME / "lib").glob("*/libnsh.so"):
         apk.write(library, "lib/" + library.relative_to(RUNTIME / "lib").as_posix())
 key = OUT / "debug.jks"

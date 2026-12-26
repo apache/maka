@@ -18,9 +18,10 @@
 //! their own (CI's, which test apps trust). Only the certificate, the
 //! signing time and the signature change; the files and every other header
 //! field are kept as written, those this runtime does not know included,
-//! and so is the minimum runtime. The package must be intact (its own
-//! signature, file table and hashes); its first certificate is not checked
-//! against any root, as the new signer vouches for it from then on.
+//! and so are the minimum runtime and how the payload is stored. The
+//! package must be intact (its own signature, file table and hashes); its
+//! first certificate is not checked against any root, as the new signer
+//! vouches for it from then on.
 //!
 //! # Revocation and rollback
 //!
@@ -51,25 +52,36 @@
 //! ```text
 //! offset  size  field
 //! 0       4     magic "NSHP"
-//! 4       2     format version (1)
-//! 6       2     flags (0)
+//! 4       2     format version (1 or 2)
+//! 6       2     flags (format 2: bit 0, the payload is compressed)
 //! 8       4     H: header length
 //! 12      H     header (UTF-8 JSON, see [`Header`])
-//! 12+H    B     the files' bytes, concatenated in header order
-//! 12+H+B  64    Ed25519 signature by the release key over everything before it
+//! 12+H    B     payload: the files' bytes, concatenated in header order
+//! 12+H+B  64    Ed25519 signature by the release key
 //! ```
 //!
-//! The signature covers every byte before it, so nothing in a package can
-//! change without invalidating it; its identity (for revocation) is the
-//! SHA-256 of the whole file. Each file's bytes may be compressed with
-//! `zstd` (`files[].compression = "zstd"`, with `size` and `sha256` over the
-//! stored bytes); when any file is compressed, the header sets
-//! `compression: "zstd"` and lists `compression` in `critical` so older
-//! runtimes refuse the package cleanly. A package always carries the
-//! bundle's source; bytecode is an extra that only loads when the runtime's
-//! `BYTECODE_VERSION` matches (QuickJS bytecode is trusted input: loading
-//! crafted bytecode is memory corruption, so it is only ever loaded from a
-//! verified package or the app's own signed resources).
+//! A package's signature and identity cover its content, not how it is
+//! stored. A package has a **raw encoding**, its files' bytes as they
+//! are, and format 2 may store the payload compressed (zstd) instead,
+//! with the header, file table and signature of the raw encoding. The
+//! signature is over the raw encoding before it, so nothing in a package
+//! can change without invalidating it, and its identity (for revocation
+//! and receipts, [`identity`]) is the SHA-256 of the raw encoding: the
+//! same for both encodings, and the file's SHA-256 when it is not
+//! compressed. Compression is a transport encoding: [`compress`] and
+//! [`decompress`] convert a package either way without signing it again,
+//! and a device decompresses a compressed package with bounded memory and
+//! checks the signature over what it decompresses to.
+//!
+//! [`build`] writes format 2, compressed when that makes it smaller, unless
+//! the package's minimum runtime predates format 2: then it writes format 1
+//! (never compressed), which every runtime reads. Runtimes read both.
+//!
+//! A package always carries the bundle's source; bytecode is an extra that
+//! only loads when the runtime's `BYTECODE_VERSION` matches (QuickJS
+//! bytecode is trusted input: loading crafted bytecode is memory
+//! corruption, so it is only ever loaded from a verified package or the
+//! app's own signed resources).
 //!
 //! # Format evolution
 //!
@@ -97,10 +109,16 @@
 //!
 //! Signers write `critical` only when it is not empty, and nothing else
 //! older runtimes do not read. What was ignored is in
-//! [`VerifiedPackage::ignored`]. An incompatible change bumps the format
-//! version, which runtimes require to match. All of this applies to
-//! runtimes the package's minimum runtime admits: older ones refuse it
+//! [`VerifiedPackage::ignored`]. All of this applies to runtimes the
+//! package's minimum runtime admits: older ones refuse it
 //! ([`Error::RuntimeTooOld`]).
+//!
+//! Below the header, the container evolves by format version and flags.
+//! An incompatible change bumps the format version, and a new way of
+//! storing the payload is a new flag: runtimes refuse a format version or
+//! a flag they do not know, cleanly, before reading anything else. Every
+//! runtime reads format 1 for good, and [`build`] writes a newer format
+//! only for packages whose minimum runtime reads it.
 
 mod host;
 mod keys;
@@ -112,7 +130,8 @@ pub use crate::{
     keys::{PublicKey, SecretKey},
     package::{
         ApiVersion, App, Contents, Extension, FileKind, Header, PackageReceipt, VerifiedPackage,
-        build, resign, source_map, verify_signature,
+        build, build_format_2, compress, decompress, identity, raw_size, resign, source_map,
+        verify_signature,
     },
     trust::{Certificate, Revocations, TrustStore, certify, revoke},
 };

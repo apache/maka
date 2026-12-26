@@ -1,6 +1,8 @@
-//! `nsh-extra`'s modules in a Rust app, run headless (`nsh_testing`):
-//! what their fakes answer for a device.
+//! `nsh-extra`'s modules in a Rust app, with host backends and
+//! headless fakes (`nsh_testing`).
 
+#[cfg(feature = "location")]
+mod location;
 #[cfg(feature = "share")]
 mod share;
 #[cfg(feature = "speech")]

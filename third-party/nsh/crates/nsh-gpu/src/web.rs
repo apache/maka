@@ -83,6 +83,12 @@ struct View {
     made: Instant,
 }
 
+impl View {
+    fn animating(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|r| r.animating())
+    }
+}
+
 thread_local! {
     static RUNTIME: &'static Runtime = Box::leak(Box::new(Runtime {
         views: RefCell::default(),
@@ -156,7 +162,10 @@ impl Runtime {
         {
             let generation = view.generation;
             let waker = GpuWaker::new(move || wake(id, generation));
-            renderer.prepare(&GpuContext::new(&gpu.device, &gpu.queue).with_waker(waker));
+            let cx = GpuContext::new(&gpu.device, &gpu.queue)
+                .with_origin(&gpu.adapter, &gpu.instance)
+                .with_waker(waker);
+            renderer.prepare(&cx);
             view.prepared = true;
             view.dirty = true;
         }
@@ -272,11 +281,10 @@ impl Runtime {
                 }
             }
             for (&id, view) in views.iter_mut() {
-                let animating = view.renderer.as_ref().is_some_and(|r| r.animating());
                 if view.hidden || !view.configured || !view.prepared {
                     continue;
                 }
-                if !(view.dirty || animating) {
+                if !(view.dirty || view.animating()) {
                     continue;
                 }
                 let mut out = Vec::new();
@@ -287,7 +295,9 @@ impl Runtime {
                     view.configured = false;
                     again = true;
                 }
-                again |= animating;
+                // Asked again: a renderer may start or stop animating as it
+                // renders.
+                again |= view.animating();
                 events.extend(out.into_iter().map(|e| (id, e)));
             }
         }
@@ -315,7 +325,7 @@ impl Runtime {
 }
 
 /// Opens the device: a high-performance adapter with all of its features
-/// and limits, as on the native platforms.
+/// and limits.
 async fn open() -> Result<Gpu, String> {
     if !wgpu::util::is_browser_webgpu_supported().await {
         return Err("this browser has no WebGPU (navigator.gpu)".into());

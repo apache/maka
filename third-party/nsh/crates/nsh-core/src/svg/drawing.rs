@@ -496,6 +496,7 @@ fn composite(mode: usvg::BlendMode) -> Option<Composite> {
         B::Saturation => Composite::Saturation,
         B::Color => Composite::Color,
         B::Luminosity => Composite::Luminosity,
+        B::PlusLighter => Composite::Lighter,
     })
 }
 

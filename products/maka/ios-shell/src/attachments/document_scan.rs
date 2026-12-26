@@ -17,14 +17,18 @@
  * under the License.
  */
 
+#[cfg(target_os = "ios")]
 use nsh_core::{
     ImageData,
     element::{JsError, JsHost, JsOwned, PropError, Ret, TsTypes},
 };
+#[cfg(target_os = "ios")]
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct Scan(Option<ImageData>);
+#[cfg(target_os = "ios")]
+pub(crate) struct Scan(pub(crate) Option<ImageData>);
 
+#[cfg(target_os = "ios")]
 impl Ret for Scan {
     fn ts_type(_: &mut TsTypes) -> String {
         "File | null".into()
@@ -39,25 +43,15 @@ impl Ret for Scan {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
-pub(super) async fn available() -> Result<bool, JsError> {
-    Ok(false)
-}
-
-#[cfg(not(target_os = "ios"))]
-pub(super) async fn scan(_: CancellationToken) -> Result<Scan, JsError> {
-    Err(JsError::Error("Document scanning requires iOS".into()))
-}
-
 #[cfg(target_os = "ios")]
-pub(super) use ios::{available, scan};
+pub(crate) use ios::{available, scan};
 
 #[cfg(target_os = "ios")]
 mod ios {
     use super::{CancellationToken, ImageData, JsError, Scan};
-    use crate::attachments::MAX_BYTES;
     use block2::{DynBlock, RcBlock};
     use dispatch2::{DispatchQueue, MainThreadBound};
+    use maka_mobile_core::attachments::MAX_BYTES;
     use nsh_core::element::run_on_main_thread;
     use objc2::MainThreadMarker;
     use objc2_ui_kit::UIViewController;
@@ -107,10 +101,11 @@ mod ios {
             let reply = RcBlock::new(move |status: i32, bytes: *const u8, len: usize| {
                 let result = match status {
                     0 if !bytes.is_null() && (1..=MAX_BYTES).contains(&len) => {
-                        // SAFETY: The reply borrows the finished PDF for this background call only.
+                        // SAFETY: The reply borrows the finished PDF for this background call only;
+                        // copy into an owned Vec after budget reservation so ImageData does not outlive NSData.
                         let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
                         nsh_platform_ios::file_budget::reserve(len)
-                            .map(|charge| Scan(Some(ImageData::new(charge.hold(bytes.to_vec())))))
+                            .map(|charge| Scan(Some(ImageData::new(charge.hold(Vec::from(bytes))))))
                             .ok_or_else(|| {
                                 JsError::Error("Not enough attachment memory".into())
                                     .with_code("memory")

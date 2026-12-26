@@ -241,20 +241,29 @@ incremental = false
                 self.app_components(android, "nsh", "android"),
             ),
         )?;
-        self.follow_nsh_patches(ws);
+        self.share_nsh(ws);
         self.unify_features(ws);
         Ok(())
     }
 
     /// Has the lock of the generated workspace `ws` take nsh's crates from
-    /// the patches its manifest has for them ([`crate::nsh_lock`]), when it
-    /// has any: built against a checkout, or a nightly with nshm.
-    pub(super) fn follow_nsh_patches(&self, ws: &Path) {
-        let patched = self.nsh.source().is_some() || self.nightly_patched();
-        if patched {
-            let names: Vec<&str> = NSH_CRATES.iter().chain(OWN_NSHM).copied().collect();
-            crate::nsh_lock::follow_patches(ws, &names, VERSION);
+    /// the nsh that builds the app ([`crate::nsh_lock`]), so all its crates
+    /// share one core: from the patches its manifest has for them, when it
+    /// has any (built against a checkout, or a nightly with nshm), or at the
+    /// release its generated crates ask crates.io for.
+    pub(super) fn share_nsh(&self, ws: &Path) {
+        let names = || -> Vec<&str> { NSH_CRATES.iter().chain(OWN_NSHM).copied().collect() };
+        if self.nsh.source().is_some() || self.nightly_patched() {
+            crate::nsh_lock::follow_patches(ws, &names(), VERSION);
+        } else if self.nsh == Nsh::Registry && self.links_others() {
+            crate::nsh_lock::share_release(ws, &names(), VERSION);
         }
+    }
+
+    /// Whether crates other than nsh's own, which may ask for nsh from
+    /// crates.io, are linked: the app's own crates or its nshm.
+    fn links_others(&self) -> bool {
+        !self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh())
     }
 
     /// Whether the workspace sends crates.io's nsh to a nightly's commit:
@@ -262,8 +271,7 @@ incremental = false
     /// ask for nsh from crates.io (the app's own crates, [`Nsh::for_app`],
     /// or its nshm).
     pub(super) fn nightly_patched(&self) -> bool {
-        matches!(self.nsh, Nsh::Nightly(_))
-            && (!self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh()))
+        matches!(self.nsh, Nsh::Nightly(_)) && self.links_others()
     }
 
     /// Whether one of the app's crates ships an SVG file under its
@@ -447,7 +455,12 @@ incremental = false
                 self.bin("rust-web"),
                 self.rust_web_lib(),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
+                // `rust-web/lib.rs` calls only `nsh_base::registry_of([])` for
+                // theme tokens, so it enables no optional `nsh-base` features
+                // of its own: whatever the app's crates turn on, plus what
+                // `rust_web_features` forwards from code use and `nsh.json`,
+                // stays on.
+                self.nsh.dep("nsh-base", ", default-features = false"),
                 self.nsh.dep(
                     "nsh-platform-web",
                     ", default-features = false, features = [\"rust-parts\"]"
@@ -955,25 +968,21 @@ opt-level = \"s\"
             self.write_web_lib(&self.workspace, &crate::web::described_app_sets())?;
             false
         };
-        let mut cmd = Command::new(cargo());
-        // The C code of the dependencies (zstd) needs an `ar` that knows
-        // WebAssembly objects.
-        let ar = format!("AR_{}", WASM.replace('-', "_"));
-        if env::var_os(&ar).is_none() && env::var_os("AR").is_none() {
-            cmd.env(&ar, "llvm-ar");
-        }
         // A Rust app's runtime is one: it has no JS, so no hot updates.
         // The published one is linkable, as nsh's own (`runtime::WebKind`):
         // `nsh package` drops the parts and sets the app does not use.
-        let mut features: Vec<&str> = match kind {
-            crate::runtime::WebKind::Browser if rust => vec!["linkable"],
-            _ if rust => vec![],
-            crate::runtime::WebKind::Browser => vec!["browser", "linkable"],
-            crate::runtime::WebKind::Dev => vec!["dev"],
+        let mut features: Vec<String> = match kind {
+            crate::runtime::WebKind::Browser if rust => vec!["linkable".into()],
+            _ if rust => Vec::new(),
+            crate::runtime::WebKind::Browser => vec!["browser".into(), "linkable".into()],
+            crate::runtime::WebKind::Dev => vec!["dev".into()],
         };
+        if rust {
+            features.extend(rust_web_features(|| rust_code_features(self)));
+        }
         // A Rust app with parts of its own sets to load on demand.
         if app_parts {
-            features.push("app-parts");
+            features.push("app-parts".into());
         }
         let features = features.join(",");
         let features: &[&str] = if features.is_empty() {
@@ -999,7 +1008,7 @@ opt-level = \"s\"
             artifact: &artifact,
             what: &format!("the web runtime of {}", self.packages()),
         };
-        let built = self.build_with(cmd, &build)?;
+        let built = self.build_with(cargo_command(), &build)?;
         fs::create_dir_all(&out)?;
         // Each kind has its own file (`web_runtime_file`). The development
         // one goes through wasm-bindgen when the app's crates call JS
@@ -1057,7 +1066,7 @@ opt-level = \"s\"
             true,
         )?;
         self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host", true)?;
-        self.follow_nsh_patches(&ws);
+        self.share_nsh(&ws);
         Ok(ws)
     }
 
@@ -1075,7 +1084,7 @@ opt-level = \"s\"
             false,
         )?;
         self.write_tui_host(&ws)?;
-        self.follow_nsh_patches(&ws);
+        self.share_nsh(&ws);
         Ok(ws)
     }
 

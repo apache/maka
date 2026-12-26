@@ -19,12 +19,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import './settingsTestHost.mjs';
 
-const wbText = await import('../app/text.ts');
-const pluginText = await import('../app/text.ts?bundle=plugin');
-const wbLifecycle = await import('../app/sessionLifecycle.ts');
-const pluginLifecycle = await import('../app/sessionLifecycle.ts?bundle=plugin');
+const wbText = await import('../app/text-value.ts');
+const pluginText = await import('../app/text-value.ts?bundle=plugin');
+const wbLifecycle = await import('../app/sessionLifecycleErrors.ts');
+const pluginLifecycle = await import('../app/sessionLifecycleErrors.ts?bundle=plugin');
 
 test('forkRejectionError translates reachable fork rejections and falls back on unknown reasons', () => {
   const cases = [
@@ -195,4 +194,37 @@ test('real cross-bundle UiError, ActionPending, and SessionRevisionConflict surv
       detail: 'network timeout',
     },
   });
+});
+
+test('UiError interpolates placeholders in pure Node and delegates to the active localized renderer across bundles', () => {
+  const plain = new wbText.UiError('Conversation creation rejected: {reason}', { reason: 'busy' });
+  assert.equal(plain.message, 'Conversation creation rejected: busy');
+  assert.equal(wbText.errorMessage(plain), 'Conversation creation rejected: busy');
+
+  const nested = new wbText.UiError('{message} {detail}', {
+    message: wbText.message('Could not ask the side question.'),
+    detail: 'disk_full',
+  });
+  assert.equal(nested.message, 'Could not ask the side question. disk_full');
+
+  wbText.setUiTextRenderer((value) => {
+    if (typeof value === 'string') return value;
+    if (value.key === 'Conversation creation rejected: {reason}') {
+      return '会话创建被拒绝：' + String(value.values?.reason ?? '');
+    }
+    return wbText.formatFallbackText(value);
+  });
+  try {
+    const localized = new wbText.UiError('Conversation creation rejected: {reason}', {
+      reason: 'busy',
+    });
+    const crossBundle = new pluginText.UiError('Conversation creation rejected: {reason}', {
+      reason: 'closed',
+    });
+    assert.equal(localized.message, '会话创建被拒绝：busy');
+    assert.equal(wbText.errorMessage(localized), '会话创建被拒绝：busy');
+    assert.equal(crossBundle.message, '会话创建被拒绝：closed');
+  } finally {
+    wbText.setUiTextRenderer(null);
+  }
 });

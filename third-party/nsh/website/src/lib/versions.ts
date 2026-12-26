@@ -31,6 +31,9 @@ export const latestVersion: string = import.meta.env.PUBLIC_SITE_LATEST_VERSION 
 /** Only the version at the root is indexed; the others point search engines at it. */
 export const isLatestVersion = currentVersion === latestVersion;
 
+/** The version at the root has the Effects pages, which the earlier releases have not and lead to. */
+export const rootHasEffects = import.meta.env.PUBLIC_SITE_ROOT_EFFECTS === '1';
+
 /** The path inside a version, without the base: `/versions/main/docs/x` → `/docs/x`. */
 export function versionPath(pathname: string, base: string): string {
   const prefix = base.replace(/\/+$/, '');

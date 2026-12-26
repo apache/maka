@@ -560,3 +560,93 @@ fn rust_hears_what_another_window_changed() {
         "rust heard theme=dark own=- theme=light"
     );
 }
+
+const DURABLE: &str = r#"import { mount, signal, Text } from "nsh";
+import { Storage } from "nsh";
+
+const shown = signal("waiting");
+setTimeout(async () => {
+  await Storage.setItem("big", "x".repeat(200 * 1024));
+  await Storage.setItem("sound", "off");
+  shown.set("done");
+}, 0);
+
+mount(() => <Text>{shown()}</Text>);
+"#;
+
+#[test]
+fn a_promise_settles_once_the_change_is_on_disk() {
+    let data = scratch("durable-data");
+    let (_engine, rx) = start("durable", DURABLE, None, &data);
+    assert_eq!(shown(&rx, "done"), "done");
+    // Read as a crash now would leave it: the engine still runs.
+    let file = std::fs::read_to_string(data.join("storage.json")).unwrap();
+    assert!(file.len() > 200 * 1024, "{}", file.len());
+    let log = std::fs::read_to_string(data.join("storage.log")).unwrap();
+    assert_eq!(log, "[\"set\",\"sound\",\"off\"]\n");
+}
+
+/// Changes the storage while its directory is read-only, then again until
+/// the test made it writable.
+#[cfg(unix)]
+const REFUSED: &str = r#"import { mount, signal, Text } from "nsh";
+import { Storage } from "nsh";
+
+const shown = signal("waiting");
+async function attempt(f: () => Promise<unknown>) {
+  try {
+    await f();
+    return "ok";
+  } catch (e) {
+    return `${e instanceof Error} ${(e as { code?: string }).code}`;
+  }
+}
+setTimeout(async () => {
+  const set = await attempt(() => Storage.setItem("sound", "off"));
+  const remove = await attempt(() => Storage.removeItem("gone"));
+  const clear = await attempt(() => Storage.clear());
+  await attempt(() => Storage.setItem("sound", "off"));
+  shown.set(`refused ${set}, ${remove}, ${clear}, reads ${await Storage.getItem("sound")}`);
+  // Set to what it holds in memory already: still not on disk.
+  while ((await attempt(() => Storage.setItem("sound", "off"))) !== "ok") {
+    await new Promise((next) => setTimeout(next, 20));
+  }
+  shown.set("kept");
+}, 0);
+
+mount(() => <Text>{shown()}</Text>);
+"#;
+
+#[test]
+#[cfg(unix)]
+fn a_write_the_disk_refuses_rejects_and_is_kept_once_it_can_be() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = scratch("refused-data");
+    let file = data.join("storage.json");
+    std::fs::write(&file, r#"{"gone":"1","sound":"on"}"#).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    if std::fs::write(data.join("probe"), "").is_ok() {
+        // Root writes there anyway: nothing to check.
+        return;
+    }
+    let (engine, rx) = start("refused", REFUSED, None, &data);
+    assert_eq!(
+        shown(&rx, "refused"),
+        "refused true EACCES, true EACCES, true EACCES, reads off"
+    );
+    // What was refused is not on disk, as the app was told.
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        r#"{"gone":"1","sound":"on"}"#
+    );
+    mode(0o755);
+    assert_eq!(shown(&rx, "kept"), "kept");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        r#"{"sound":"off"}"#
+    );
+    drop(engine);
+}

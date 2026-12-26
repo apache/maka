@@ -33,6 +33,8 @@ ICONS = [
     "send", "share-2", "sunrise", "upload", "user-plus",
     # The settings menu's appearance: the system's, light, dark.
     "monitor",
+    # The Stocks demo's changes, orders and hidden amounts.
+    "arrow-down-left", "arrow-down-right", "arrow-up-right", "eye", "eye-off", "hourglass",
 ]
 
 # Icons Lucide lacks, drawn here on its grid and stroke: a table's row or

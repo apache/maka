@@ -316,7 +316,56 @@ impl ReadDirectory {
 pub struct Reader<'a> {
     view: &'a ReadDirectory,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileRevision {
+    device: u64,
+    file: u64,
+    changed: i128,
+}
+
+#[cfg(unix)]
+fn change_time(_: &cap_std::fs::File, metadata: &cap_std::fs::Metadata) -> Option<i128> {
+    use cap_std::fs::MetadataExt;
+    // A filesystem with only second-resolution ctime cannot distinguish rapid rewrites.
+    let nanos = metadata.ctime_nsec();
+    (nanos != 0).then(|| i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(nanos))
+}
+
+#[cfg(windows)]
+fn change_time(file: &cap_std::fs::File, _: &cap_std::fs::Metadata) -> Option<i128> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the borrowed handle is live and the output buffer matches FileBasicInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    (ok != 0 && info.ChangeTime != 0).then_some(i128::from(info.ChangeTime))
+}
+
 impl Reader<'_> {
+    pub fn file_info_with_revision(
+        &self,
+        input: OpenFile,
+    ) -> Result<(FileInfo, Option<FileRevision>), ReadError> {
+        use cap_fs_ext::MetadataExt;
+        let (file, metadata) = self.open(&input.path, input.symlinks)?;
+        let revision = change_time(&file, &metadata).map(|changed| FileRevision {
+            device: metadata.dev(),
+            file: metadata.ino(),
+            changed,
+        });
+        Ok((FileInfo::capture(&metadata)?, revision))
+    }
+
     pub fn file_info(&self, input: OpenFile) -> Result<FileInfo, ReadError> {
         let (_, metadata) = self.open(&input.path, input.symlinks)?;
         FileInfo::capture(&metadata)

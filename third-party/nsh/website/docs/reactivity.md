@@ -349,6 +349,8 @@ effect(move || {
 });
 ```
 
+The function still reads and writes the signals the component or effect made, and reads its computed values: they go after it. In Rust, writing one of those signals there no longer updates a computed value or anything else that reads it.
+
 In Rust, tasks, timers and intervals (`spawn`, `set_timeout`, `set_interval`) already end with the owner they were made under, so a view's own clock needs no cleanup:
 
 ```rust

@@ -451,8 +451,21 @@ export class Values {
           case 1: return typeof this.get(a) === "boolean" ? Number(this.get(a)) : NaN;
           case 2: return typeof this.get(a) === "number" ? this.get(a) : NaN;
           case 3: { const v = this.get(a); return typeof v === "string" ? v.length : NaN; }
-          // Encodes straight into Rust's buffer; -1 when it is too small.
-          case 4: { const v = this.get(a), { read, written } = encoder.encodeInto(v, bytes(b, c)); return read === v.length ? written : -1; }
+          // Encodes straight into Rust's buffer: NaN for what is no string,
+          // its length negated when the buffer is too small. Prop names and
+          // short values are ASCII: copied by hand they skip the encoder.
+          case 4: {
+            const v = this.get(a);
+            if (typeof v !== "string") return NaN;
+            const to = bytes(b, c), n = v.length;
+            if (n <= 32 && n <= c) {
+              let i = 0;
+              for (let code; i < n && (code = v.charCodeAt(i)) < 0x80; i++) to[i] = code;
+              if (i === n) return n;
+            }
+            const { read, written } = encoder.encodeInto(v, to);
+            return read === n ? written : -n;
+          }
           case 5: return ArrayBuffer.isView(this.get(a)) && Object.prototype.toString.call(this.get(a)) === "[object Uint8Array]" ? this.get(a).byteLength : NaN;
           case 6: bytes(b, c).set(this.get(a)); return 0;
           case 7: return Array.isArray(this.get(a)) ? this.get(a).length : NaN;
@@ -474,12 +487,23 @@ export class Values {
           case 18: return this.put(number);
           case 19: return this.put(text(b, c));
           case 20: return this.put(bytes(b, c).slice());
-          case 21: return this.put([]);
-          case 22: this.get(a)[b] = this.get(c); return 0;
+          // An array of the items whose handles Rust hands over.
+          case 21: {
+            const ids = new Uint32Array(memory().buffer, b, c).slice();
+            try { return this.put(Array.from(ids, id => this.get(id))); }
+            finally { for (const id of ids) if (id !== EXCEPTION) this.release(id); }
+          }
           case 23: return this.put({});
           case 24: Object.defineProperty(this.get(a), this.get(b), { value: this.get(c), writable: true, enumerable: true, configurable: true }); return 0;
           case 25: return this.put(new Date(number));
           case 26: return this.put(Reflect.apply(this.get(a), this.get(b), this.get(c)));
+          // A call without `this`, of `number` arguments.
+          case 56: {
+            const f = this.get(a);
+            return this.put(number === 0 ? f() : number === 1 ? f(this.get(b)) : f(this.get(b), this.get(c)));
+          }
+          case 57: return this.put([a, b]);
+          case 58: { const n = this.get(a)?.[b]; return typeof n === "number" ? n : NaN; }
           case 27: { const error = this.error; this.error = null; this.hasError = false; return this.put(error); }
           case 28: return this.put(this.wrap(a, b));
           case 29: {

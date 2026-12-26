@@ -3,7 +3,8 @@
 //!
 //! [`typeset`] parses and lays out the TeX into RaTeX's display list
 //! (glyphs of KaTeX's fonts, rules and paths, placed in ems from the
-//! formula's top left); [`render`] draws it on a canvas, each glyph as its
+//! formula's top left), caching laid-out lists and rejected TeX fragments
+//! by `(tex, display)`; [`render`] draws it on a canvas, each glyph as its
 //! outline from the KaTeX fonts (`fonts/katex.pack.zst`, OFL; embedded in the
 //! native runtimes, the page's on the web: `formula.rs`), so a formula looks
 //! the same on every platform and needs no font installed.
@@ -11,7 +12,10 @@
 //! TeX sets one (`\color`). TeX RaTeX cannot read fails, and the view shows
 //! the TeX itself.
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+};
 
 use nsh_core::{SvgPaint, element::Painter, prelude::*};
 use ratex_font::FontId;
@@ -31,9 +35,144 @@ struct Formula {
     list: DisplayList,
 }
 
-/// Parses and lays out `tex`; `display` for a block of its own (limits
-/// over operators, full-size fractions). `None` for TeX RaTeX cannot read.
-fn typeset(tex: &str, display: bool) -> Option<Formula> {
+/// Maximum number of `(tex, display)` entries retained by [`CACHE`],
+/// including negative (`None`) results for rejected TeX fragments.
+const CACHE_SIZE: usize = 512;
+
+/// Maximum number of `(tex, display) -> bool` validity entries retained by
+/// [`CACHE`] so large documents with more than [`CACHE_SIZE`] formulas do not
+/// repeat typesetting during selection matching.
+const VALID_CACHE_SIZE: usize = 16384;
+
+/// Maximum TeX source length eligible for caching so oversized or malformed
+/// inputs cannot pin large strings in cache slots.
+const MAX_CACHED_TEX_LEN: usize = 4096;
+
+static CACHE: Mutex<FormulaCache> = Mutex::new(FormulaCache::new());
+
+struct CachedFormula {
+    used: u64,
+    formula: Option<Arc<Formula>>,
+}
+
+struct FormulaCache {
+    /// Separate maps for inline (`0`) and display (`1`) formulas.
+    entries: [Option<HashMap<Box<str>, CachedFormula>>; 2],
+    /// Bounded validity cache for inline (`0`) and display (`1`) formulas.
+    valid: [Option<HashMap<Box<str>, bool>>; 2],
+    tick: u64,
+}
+
+impl FormulaCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None, None],
+            valid: [None, None],
+            tick: 0,
+        }
+    }
+
+    fn valid_len(&self) -> usize {
+        self.valid
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(HashMap::len)
+            .sum()
+    }
+
+    fn get_valid(&self, tex: &str, display: bool) -> Option<bool> {
+        let bucket = usize::from(display);
+        if let Some(&ok) = self.valid[bucket].as_ref()?.get(tex) {
+            return Some(ok);
+        }
+        self.entries[bucket]
+            .as_ref()?
+            .get(tex)
+            .map(|entry| entry.formula.is_some())
+    }
+
+    fn record_valid(&mut self, tex: &str, display: bool, ok: bool) {
+        if tex.len() > MAX_CACHED_TEX_LEN {
+            return;
+        }
+        let bucket = usize::from(display);
+        if self.valid[bucket]
+            .as_ref()
+            .is_some_and(|m| m.contains_key(tex))
+        {
+            return;
+        }
+        if self.valid_len() >= VALID_CACHE_SIZE
+            && let Some(map) = self.valid[bucket].as_mut()
+        {
+            map.clear();
+        }
+        self.valid[bucket]
+            .get_or_insert_with(HashMap::new)
+            .insert(Box::from(tex), ok);
+    }
+
+    fn len(&self) -> usize {
+        self.entries
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(HashMap::len)
+            .sum()
+    }
+
+    fn get(&mut self, tex: &str, display: bool) -> Option<Option<Arc<Formula>>> {
+        let entry = self.entries[usize::from(display)].as_mut()?.get_mut(tex)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.used = self.tick;
+        Some(entry.formula.clone())
+    }
+
+    fn insert(&mut self, tex: &str, display: bool, formula: Option<Arc<Formula>>) {
+        self.tick = self.tick.wrapping_add(1);
+        let used = self.tick;
+        let bucket = usize::from(display);
+        if let Some(entry) = self.entries[bucket].as_mut().and_then(|m| m.get_mut(tex)) {
+            entry.used = used;
+            entry.formula = formula;
+            return;
+        }
+        if self.len() >= CACHE_SIZE {
+            self.evict_lru();
+        }
+        self.entries[bucket]
+            .get_or_insert_with(HashMap::new)
+            .insert(Box::from(tex), CachedFormula { used, formula });
+    }
+
+    fn evict_lru(&mut self) {
+        let victim = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(bucket, map)| {
+                map.as_ref()?
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.used)
+                    .map(|(key, entry)| (bucket, key, entry.used))
+            })
+            .min_by_key(|(_, _, used)| *used)
+            .map(|(bucket, key, _)| (bucket, key.clone()));
+        if let Some((bucket, key)) = victim
+            && let Some(map) = self.entries[bucket].as_mut()
+        {
+            map.remove(&key);
+        }
+    }
+}
+
+fn lock_cache() -> MutexGuard<'static, FormulaCache> {
+    CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Parses and lays out `tex` without touching [`CACHE`].
+fn typeset_uncached(tex: &str, display: bool) -> Option<Formula> {
     let nodes = ratex_parser::parse(tex).ok()?;
     let options = LayoutOptions {
         style: if display {
@@ -49,6 +188,24 @@ fn typeset(tex: &str, display: bool) -> Option<Formula> {
     let list = to_display_list(&root);
     (list.width.is_finite() && list.height.is_finite() && list.depth.is_finite())
         .then_some(Formula { list })
+}
+
+/// Parses and lays out `tex`, reusing cached results by `(tex, display)`;
+/// `display` for a block of its own (limits over operators, full-size
+/// fractions). `None` for TeX RaTeX cannot read.
+fn typeset(tex: &str, display: bool) -> Option<Arc<Formula>> {
+    if tex.len() > MAX_CACHED_TEX_LEN {
+        return typeset_uncached(tex, display).map(Arc::new);
+    }
+    if let Some(cached) = lock_cache().get(tex, display) {
+        return cached;
+    }
+    // Release the cache lock while RaTeX parses and lays out the TeX.
+    let formula = typeset_uncached(tex, display).map(Arc::new);
+    let mut cache = lock_cache();
+    cache.record_valid(tex, display, formula.is_some());
+    cache.insert(tex, display, formula.clone());
+    formula
 }
 
 /// The color an item is drawn in: the text's for the default (black),
@@ -218,10 +375,10 @@ impl OutlinePen for Outline {
     }
 }
 
-/// Draws `list` at `size` points per em, its top `top` points below the
-/// canvas's.
-fn draw(list: &DisplayList, size: f32, top: f32) -> Painter {
-    let mut p = Painter::new();
+/// Draws `list` at `size` points per em inside `view_box`, its top `top`
+/// points below the view box's.
+fn draw(list: &DisplayList, size: f32, top: f32, view_box: Bounds<Points>) -> Painter {
+    let mut p = Painter::new().fit_view_box(view_box);
     let pt = |v: f64| v as f32 * size;
     for item in &list.items {
         p = match item {
@@ -317,6 +474,9 @@ fn draw(list: &DisplayList, size: f32, top: f32) -> Painter {
     p
 }
 
+/// Reference points per em a formula's view box is drawn in.
+const REFERENCE_SIZE: f32 = 15.0;
+
 /// How far the math axis is above the baseline, in ems (TeX's
 /// `axis_height`, KaTeX's 0.25): where an inline formula's middle goes.
 const AXIS: f64 = 0.25;
@@ -326,10 +486,11 @@ const AXIS: f64 = 0.25;
 /// the baseline and cap height, and the canvas clips what leaves it.
 const OVERSHOOT: f64 = 0.05;
 
-/// `formula` drawn at `size` points per em. Inline (not `display`), the box
-/// is padded so its middle is the formula's math axis, which
+/// `formula` drawn in a view box at [`REFERENCE_SIZE`] points per em, scaled
+/// by the surrounding text's resolved font size. Inline (not `display`), the
+/// box is padded so its middle is the formula's math axis, which
 /// `align-middle` puts at the middle of the text's x height.
-fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
+fn render(formula: &Formula, display: bool) -> AnyElement {
     let list = &formula.list;
     let (above, below) = if display {
         (list.height + OVERSHOOT, list.depth + OVERSHOOT)
@@ -337,20 +498,21 @@ fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
         let half = (list.height - AXIS).max(list.depth + AXIS) + OVERSHOOT;
         (half + AXIS, half - AXIS)
     };
-    let top = ((above - list.height) as f32) * size;
-    let width = list.width as f32 * size;
-    let height = (above + below) as f32 * size;
-    let painter = draw(list, size, top);
+    let top = ((above - list.height) as f32) * REFERENCE_SIZE;
+    let width = (list.width.max(0.0) as f32) * REFERENCE_SIZE;
+    let height = ((above + below).max(0.0) as f32) * REFERENCE_SIZE;
+    let view_box = Bounds::new(Point::default(), size(px(width), px(height)));
+    let painter = draw(list, REFERENCE_SIZE, top, view_box);
     canvas(painter)
-        .w(px(width))
-        .h(px(height))
+        .scale_by_font_size(px(REFERENCE_SIZE))
+        .self_center()
         .flex_none()
         .into_element()
 }
 
-/// `tex` typeset and drawn at `size` points per em.
-pub(super) fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement> {
-    Some(render(&typeset(tex, display)?, size, display))
+/// `tex` typeset and drawn at the surrounding text's font size.
+pub(super) fn formula(tex: &str, display: bool) -> Option<AnyElement> {
+    Some(render(typeset(tex, display)?.as_ref(), display))
 }
 
 struct SvgOutline {
@@ -577,6 +739,20 @@ pub(super) fn render_svg(tex: &str, display: bool, size: f32) -> Option<String> 
     ))
 }
 
+/// Cached result of [`can_typeset`] without invoking RaTeX on a miss.
+pub(super) fn cached_can_typeset(tex: &str, display: bool) -> Option<bool> {
+    lock_cache().get_valid(tex, display)
+}
+
+/// Whether `tex` can be typeset (cached in [`CACHE`]'s validity and
+/// display-list caches).
+pub(super) fn can_typeset(tex: &str, display: bool) -> bool {
+    if let Some(ok) = lock_cache().get_valid(tex, display) {
+        return ok;
+    }
+    typeset(tex, display).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,7 +784,7 @@ mod tests {
             "\\sum_{n=1}^{\\infty} \\frac{1}{n^2} = \\frac{\\pi^2}{6}",
             "\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}",
         ] {
-            let list = typeset(tex, true).unwrap_or_else(|| panic!("{tex}")).list;
+            let list = &typeset(tex, true).unwrap_or_else(|| panic!("{tex}")).list;
             for item in &list.items {
                 let DisplayItem::GlyphPath {
                     y,
@@ -667,5 +843,111 @@ mod tests {
         for (_, name) in FONTS {
             assert!(face(name).is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn typeset_reuses_cached_display_lists_and_separates_styles() {
+        let tex = "\\sum_{n=1}^{\\infty} \\frac{1}{n^2}";
+        let inline_first = typeset(tex, false).unwrap();
+        let inline_second = typeset(tex, false).unwrap();
+        assert!(Arc::ptr_eq(&inline_first, &inline_second));
+
+        let display_first = typeset(tex, true).unwrap();
+        let display_second = typeset(tex, true).unwrap();
+        assert!(Arc::ptr_eq(&display_first, &display_second));
+        assert!(!Arc::ptr_eq(&inline_first, &display_first));
+    }
+
+    #[test]
+    fn formula_cache_negatively_caches_evicts_lru_and_skips_oversized_tex() {
+        let mut cache = FormulaCache::new();
+        let dummy = Arc::new(typeset_uncached("x", false).unwrap());
+        cache.insert("k0", false, Some(dummy.clone()));
+        cache.insert("bad0", true, None);
+        for i in 1..(CACHE_SIZE - 1) {
+            cache.insert(&format!("k{i}"), i % 2 == 1, Some(dummy.clone()));
+        }
+        assert_eq!(cache.len(), CACHE_SIZE);
+        // Touch `k0` and `bad0` so `k1` becomes the least recently used entry.
+        assert!(cache.get("k0", false).unwrap().is_some());
+        assert!(cache.get("bad0", true).unwrap().is_none());
+
+        cache.insert("overflow", false, Some(dummy));
+        assert_eq!(cache.len(), CACHE_SIZE);
+        assert!(cache.get("k0", false).is_some());
+        assert!(cache.get("bad0", true).is_some());
+        assert!(cache.get("k1", true).is_none());
+        assert!(cache.get("overflow", false).is_some());
+
+        let huge = "{".repeat(MAX_CACHED_TEX_LEN + 1);
+        let len_before = lock_cache().len();
+        assert!(typeset(&huge, false).is_none());
+        assert_eq!(lock_cache().len(), len_before);
+        assert!(lock_cache().get(&huge, false).is_none());
+    }
+
+    /// `cargo test --release -p nsh-base --features math --lib
+    /// bench_formula_typeset_cache -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_formula_typeset_cache() {
+        let samples = [
+            ("E = mc^2", false),
+            ("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", false),
+            (
+                "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+                true,
+            ),
+            (
+                "\\lim_{n \\to \\infty} \\left(1 + \\frac{1}{n}\\right)^n = e",
+                false,
+            ),
+            (
+                "\\sum_{n=1}^{\\infty} \\frac{1}{n^2} = \\frac{\\pi^2}{6}",
+                false,
+            ),
+            ("\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}", true),
+            (
+                "f(x) = \\begin{cases} x^2 & x \\geq 0 \\\\ -x & \\text{otherwise} \\end{cases}",
+                false,
+            ),
+            ("\\mathbb{R}^n \\to \\mathcal{L}", false),
+            ("\\frac{a", false),
+            ("\\sqrt{x", false),
+        ];
+        const ITERS: usize = 500;
+        let t0 = std::time::Instant::now();
+        let mut uncached_ok = 0usize;
+        for _ in 0..ITERS {
+            for &(tex, display) in &samples {
+                if typeset_uncached(tex, display).is_some() {
+                    uncached_ok += 1;
+                }
+            }
+        }
+        let uncached = t0.elapsed();
+
+        for &(tex, display) in &samples {
+            let _ = typeset(tex, display);
+        }
+        let t1 = std::time::Instant::now();
+        let mut cached_ok = 0usize;
+        for _ in 0..ITERS {
+            for &(tex, display) in &samples {
+                if typeset(tex, display).is_some() {
+                    cached_ok += 1;
+                }
+            }
+        }
+        let cached = t1.elapsed();
+        assert_eq!(uncached_ok, cached_ok);
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        println!(
+            "typeset_cache ({ITERS}x{} formulas): uncached {:.2} ms | cached {:.2} ms | {:.1}x speedup",
+            samples.len(),
+            ms(uncached),
+            ms(cached),
+            uncached.as_secs_f64() / cached.as_secs_f64().max(1e-9),
+        );
     }
 }

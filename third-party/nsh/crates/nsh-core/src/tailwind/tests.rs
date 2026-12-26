@@ -96,6 +96,26 @@ fn arbitrary_font_feature_settings() {
     }
 }
 
+#[test]
+fn arbitrary_font_variation_settings() {
+    let settings = |classes| styled(classes).text.font_variation_settings;
+    assert_eq!(
+        settings("[font-variation-settings:'GRAD'_150,'wdth'_75]"),
+        crate::FontVariationSettings::parse("'GRAD' 150, 'wdth' 75")
+    );
+    assert_eq!(
+        settings("[font-variation-settings:'GRAD'_150] [font-variation-settings:normal]"),
+        Some(Default::default())
+    );
+    for invalid in [
+        "[font-variation-settings:GRAD]",
+        "[font-variation-settings:'GRAD']",
+        "-[font-variation-settings:'GRAD'_150]",
+    ] {
+        assert!(!parse(&themed(), invalid).unknown().is_empty(), "{invalid}");
+    }
+}
+
 fn styled(classes: &str) -> Style {
     let (env, states) = cx(0);
     styled_with(classes, env, (390.0, 844.0), states).0
@@ -732,6 +752,21 @@ fn shadows_and_rings() {
 }
 
 #[test]
+fn bg_clip_text() {
+    let s = styled("bg-clip-text text-transparent bg-linear-to-r from-blue-500 to-pink-500");
+    let e = s.view.effects.as_ref().unwrap();
+    assert!(e.background_clip_text);
+    assert_eq!(e.background_images.len(), 1);
+    let s = styled("bg-clip-text bg-clip-border");
+    assert!(
+        s.view
+            .effects
+            .as_ref()
+            .is_none_or(|e| !e.background_clip_text)
+    );
+}
+
+#[test]
 fn gradients() {
     let s = styled("bg-linear-to-r from-blue-500 via-purple-500 via-40% to-pink-500");
     let g = &s.view.effects.as_ref().unwrap().background_images[0];
@@ -1024,7 +1059,7 @@ fn effects_and_interaction() {
 }
 
 #[test]
-fn resize_cursors_keep_their_shapes() {
+fn cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
@@ -1043,6 +1078,8 @@ fn resize_cursors_keep_their_shapes() {
         ("s-resize", Cursor::SResize),
         ("w-resize", Cursor::WResize),
         ("move", Cursor::Move),
+        ("text", Cursor::Text),
+        ("vertical-text", Cursor::VerticalText),
     ] {
         let mut inline = Style::default();
         inline.set("cursor", StyleValue::Str(name)).unwrap();
@@ -2420,6 +2457,60 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
     assert_eq!(
         styled_in(&theme, "font-['serif']").text.font_family,
         Some(FontFamily::new("'serif'"))
+    );
+}
+
+#[test]
+fn font_number_and_generic_name_hints_disambiguate_weight_and_family() {
+    let mut theme = Theme::default();
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("heading-weight", 650.0);
+    theme.set_tokens(&tokens);
+
+    for class in [
+        "font-[number:650]",
+        "font-(number:--heading-weight)",
+        "font-[number:var(--heading-weight)]",
+    ] {
+        let parsed = parse(&theme, class);
+        assert!(
+            parsed.unknown().is_empty(),
+            "{class}: {:?}",
+            parsed.unknown()
+        );
+        let style = styled_in(&theme, class);
+        assert_eq!(style.text.font_weight, Some(650), "{class}");
+        assert_eq!(style.text.font_family, None, "{class}");
+    }
+
+    let style = styled_in(&theme, "font-[number:700]");
+    assert_eq!(style.text.font_weight, Some(700));
+    assert_eq!(style.text.font_family, None);
+
+    // Invalid `number:` hints and empty family hints are rejected rather than
+    // silently applied as a literal `fontFamily`.
+    for bad in [
+        "font-[number:bold]",
+        "font-[number:-100]",
+        "font-[number:]",
+        "font-[family-name:]",
+        "font-[generic-name:]",
+    ] {
+        let parsed = parse(&theme, bad);
+        assert_eq!(parsed.unknown(), &[Box::from(bad)], "{bad}");
+        assert!(parsed.is_empty(), "{bad}");
+    }
+
+    // `generic-name:` sets `fontFamily` without leaking the hint prefix.
+    let style = styled_in(&theme, "font-[generic-name:monospace]");
+    assert_eq!(style.text.font_family, Some(FontFamily::new("monospace")));
+    assert_eq!(style.text.font_weight, None);
+
+    // Bare arbitrary numbers and family names continue to work.
+    assert_eq!(styled_in(&theme, "font-[700]").text.font_weight, Some(700));
+    assert_eq!(
+        styled_in(&theme, "font-['Inter']").text.font_family,
+        Some(FontFamily::new("Inter"))
     );
 }
 
@@ -3863,4 +3954,46 @@ fn non_positive_aspect_ratios_are_rejected() {
         |_| {},
     );
     assert_eq!(style.layout.aspect_ratio, Some(16.0 / 9.0));
+}
+
+#[test]
+fn arbitrary_aspect_accepts_decimal_ratios_and_rejects_invalid_ones() {
+    let theme = Theme::default();
+    for (class, expected) in [
+        ("aspect-[2.39/1]", 2.39_f32),
+        ("aspect-[1.85/1]", 1.85_f32),
+        ("aspect-[2.39_/_1]", 2.39_f32),
+        ("aspect-[16/9.5]", 16.0_f32 / 9.5_f32),
+        ("aspect-[4.5/3]", 1.5_f32),
+        ("aspect-[.5/.25]", 2.0_f32),
+        ("aspect-[4/3]", 4.0_f32 / 3.0_f32),
+    ] {
+        let got = styled_in(&theme, class)
+            .layout
+            .aspect_ratio
+            .unwrap_or_else(|| panic!("{class} should set aspect_ratio"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{class}: expected {expected}, got {got}"
+        );
+    }
+
+    for invalid in [
+        "aspect-[0/1]",
+        "aspect-[1/0]",
+        "aspect-[-2.39/1]",
+        "aspect-[2.39/-1]",
+        "aspect-[0.0/1]",
+        "aspect-[1/0.0]",
+        "aspect-[1e38/1e-38]",
+        "aspect-[1e-38/1e38]",
+        "aspect-[2.39/1/2]",
+        "aspect-[2_3/1]",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            &[Box::from(invalid)],
+            "{invalid} should be rejected as unknown"
+        );
+    }
 }

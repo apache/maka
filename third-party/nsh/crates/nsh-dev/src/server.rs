@@ -1,5 +1,3 @@
-use crate::range::no_delay;
-use axum::serve::ListenerExt;
 use std::{
     io,
     net::SocketAddr,
@@ -19,13 +17,17 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
+    serve::ListenerExt,
 };
 use tokio::sync::broadcast;
 
-use crate::protocol::{
-    ATTACH_PATH, AttachHost, AttachReply, AttachRequest, BundleFormat, ClientMessage, FetchReply,
-    HostPlatform, LogLevel, MAX_MESSAGE_SIZE, PROTOCOL_VERSION, RunningBuild, ServerMessage,
-    StepOutcome, TestNetwork, TestStep, WS_PATH,
+use crate::{
+    protocol::{
+        ATTACH_PATH, AttachHost, AttachReply, AttachRequest, BundleFormat, ClientMessage,
+        FetchReply, HostPlatform, LogLevel, MAX_MESSAGE_SIZE, PROTOCOL_VERSION, RunningBuild,
+        ServerMessage, StepOutcome, TestNetwork, TestStep, WS_PATH,
+    },
+    range::no_delay,
 };
 
 /// What a dev host did, for the server's owner to show ([`DevServer::start`]).

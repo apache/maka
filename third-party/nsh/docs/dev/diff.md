@@ -69,8 +69,9 @@ set (`language` is every file's). A patch's texts are excerpts, so reverting and
 
 Files (`files.rs`): each file's texts are diffed on their own, then joined into the view's two texts, so the rows,
 cells and ref work as for one file. A patch is compared block by block (`FilePatch::blocks`: a run of changed lines
-between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares the whole
-texts, and applies to each file's diff the same way: a hunk that changes
+between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares each
+contiguous run of hunks between header gaps (`FilePatch::runs`, context lines included), so lines that only changed
+indentation can match across context lines while skipped lines between hunks keep them apart, and a hunk that changes
 only whitespace shows its header and lines with no change counted. Indexes stay coherent this way:
 
 - **Lines.** File `i`'s lines start at its `old_at` / `new_at` in the joined texts; each file's text ends with a line
@@ -118,9 +119,27 @@ width (the new side's horizontal scroll view, reported by its layout) less the r
 Latin text, between CJK characters as Unicode's line breaking allows, never inside a grapheme) at the last
 opportunity that fits, else at the edge, whitespace hanging past it (`geometry::wrap_starts`); the view draws each
 wrapped line as a `Text` of its spans, so rows' heights and what they
-show agree. Annotations (`annotations`, drawn by `renderAnnotation`) all render, not only those in view (they are few
-and their heights move the rows below them); each reports its height from its layout, and a split row's annotations
-stack on their side, the row taking the taller stack.
+show agree. Annotations (`annotations`, drawn by `renderAnnotation`) are made the first time their row is among the rows made (the
+ones in view and a reach around them, as the rows are: `view.rs` `annotations`), as a thread-heavy review has far more of
+them than a screen shows, and stay made while their line is in the diff (`State::shown`: a card's own state, a comment
+being written, is not lost when the view scrolls away; a collapsed line or a card the app drops makes it start again: the card is made again, as it always was; a switch of `layout` between split and unified makes every card's wrapper again, as it did, and what the app renders in it, under the render key `annotation:{id}` that does not change, moves to the new wrapper in the same batch).
+Each reports its height from its layout; the rows of the annotations that reported are placed once for all the heights of a layout
+pass (`State::annotation_height`, then `State::place_reported` after the render, each row in O(log N)), not all the rows for each. An annotation
+that has not shown yet takes the mean height of those that did at the view's width (`State::annotation_estimate`;
+a new width and the annotations that are gone start it again), so the rows below it are about where they will be, and a
+split row's annotations stack on their side, the row taking the taller stack. A height of 0 is left out of the mean
+(an app that renders a card's content after the commit that places it lays out empty first); that card still places
+its own row. An app that renders a card's content after the commit that places it lays out the wrapper empty first: while the view aims at a target (below), an empty wrapper does not replace a height above 0 kept for its card (`State::annotation_height`'s `hold_empty`; the card that never had one takes it as it is), and the aim's end takes the empty wrappers held as the heights of their cards (`State::empties_released`), so a card that stays empty leaves no blank room. The view does not ask the core whether a card's content arrived: no signal of delivery, only the time below. The estimate is wrong by the difference to the real height, and the rows move when the annotation shows
+or the app's `annotations` change: `Dv::rows_moved` keeps the row at the top of the view where it was with a relative
+`ElementRef::scroll_by` (the core's `ScrollBy`, which keeps a drag, a glide and an animation going on, where a `ScrollTo`
+ends them), and when the view aims at a target (the change, file, line or end it scrolled to) and the target is not where
+the view goes now, it scrolls to the target again after it, animated while it is on its way. The aim holds only while the target
+settles: it ends when the view has been on the target for 500 ms of the app's clock with no annotation changing the rows (`Dv::aim_waits_for_quiet`; the time starts when the view reaches the target and again with each change that moves the rows at or above the target line or the top row of the view, or the annotations list: the cards near the target show, and their content comes after; a card fully below them restarts nothing, and a split row only when its height, the taller side's, changes). With no annotations the aim ends as the view reaches the target. It ends too when the user drags or turns the wheel (`Dv::user_scrolled` ends the aim only: the navigation ends when the view reports another offset, so a wheel that moves nothing keeps the selected change). Every end of a navigation (`Dv::end_nav`) takes the empty wrappers held. After that the rows moving never scrolls the view
+back, wherever a key, a scroll bar or the platform took it: the view has no listener for those, and the aim is bounded in time instead. Placing the cards of a layout pass is
+O(A + k log N): `place_reported` walks every annotation A for the ones that did not show (their estimate moved), and each
+row it places costs log N, for k rows. Aiming costs more: a pass that moves the rows of a view with a target looks the
+target up (`Dv::target_offset`: the change, file or line is found by a walk over the N rows), and the scroll after it
+looks it up once more, so O(N) twice at most per pass.
 
 Revisions: `rev` (texts, rows, font, layout options, wrapping), `hl_rev` (highlighting progressed) and `geo` (rows
 moved: an annotation's height).
@@ -143,12 +162,16 @@ The gutter (numbers, signs, bars), the separators, file headers, hunk actions an
 so a copy holds only code, its lines joined by line breaks; a tab copies as the spaces the line shows it as (`expand_tabs`).
 With `softWrap`, a wrapped line's later rows continue its first (`Element::continues_text`): a copy gives the line
 whole, with no break where the wrap cut it, and a triple click selects all of its rows. A split view has two areas, one per side, so a selection
-stays on the side it began on; a unified view has one. Line selection on the gutter is independent of it. Rows leaving
-the row window take their texts with them, as for any selectable view whose texts go: a selection whose end leaves
-is cleared.
+stays on the side it began on; a unified view has one. Line selection on the gutter is independent of it. Only the rows in view are mounted, so each area carries every line its side shows (`State::document`, a
+`SelectionDocument` made once per layout of the rows, sharing the sides' texts) and each mounted line names its row
+(`Element::__selection_document`, `__document_line`): the selection is kept in that document, so Select All, a copy
+and an end that scrolled away cover the lines no row shows. Lines hidden behind a separator or in a collapsed file are
+not in it. A `DiffView` inside an app's `selectable` view is part of that one area and selects only its mounted rows,
+and so does the web, whose selection is the browser's.
 
-**Navigation.** `nextHunk` / `previousHunk` go on from the change navigated to last while the view stays there (it
-reached that place and has not scrolled from it, or is still scrolling to it), else from the top of the view, so a
+**Navigation.** `nextHunk` / `previousHunk` go on from the change navigated to last until the user drags the view or turns the
+wheel and the view moves (`Dv::user_scrolled` ends the aim, `Dv::scrolled_to` the navigation) or the view leaves the place it reached, the aim alive or not (a key, a bar, the platform:
+`Dv::scrolled_to` clears the navigation, as the base did), or, after a wheel or a drag start, reports another offset than it had (`Nav.seen`; the distance to the target does not decide there); while the view has not reached the target and the aim runs, an offset the scroll view reports ends the navigation only when it is farther than the view is tall from the target and the navigation is not an animation (its own animation starts from where the view was, however far the target is). A new target (`Dv::scroll_to_target`, `setScrollOffset` to the end) ends the navigation before it (`end_nav`, which takes the empty wrappers held); the rows moving aim at the same target again (`aim_at`) and keep them. Otherwise they go on from the top of the view, so a
 change near the end that cannot reach the top still counts; they wrap around. `currentHunk` is that change, else the
 one at the top of the view, else the first starting in view.
 
@@ -159,7 +182,8 @@ expanded from the nearer end with `Expansions::show` (never less than was expand
 `contextLines` lines past it show, the first gap only up and the last only down, as their separators expand; a
 line of a collapsed file expands the file. The row's box is `Geometry`'s (`top`, `text_height`: wrapped lines and
 the annotations above count, the line's own annotations are below the box), and `reveal_y` places it as
-`ScrollAlignment` says (`nearest` as CSSOM View's), clamped by `scroll_to_y`; without an animation it sets `scroll_y` at once, as `setScrollOffset` does, so the
+`ScrollAlignment` says (`nearest` as CSSOM View's); the scroll goes to a `Target::Line` (the line's top and where the reveal put it), so the
+view aims at it again while the annotations above it show, as it does at a change; without an animation it sets `scroll_y` at once, as `setScrollOffset` does, so the
 rows in view and a reveal right after it follow. Before the first layout it waits as the other jumps do
 (`Jump::Line`).
 

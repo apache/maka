@@ -95,13 +95,60 @@ pub(crate) fn take_activation_token(now: Instant) -> Option<String> {
     (now.saturating_duration_since(given) <= ACTIVATION_TOKEN_LIFETIME).then_some(token)
 }
 
-/// Shows `window` activated, with the kept activation token if there is one
-/// (without one, on X11 or when the system gave none, GTK asks as before).
+/// Drops the kept activation token: the user did something newer (a press in
+/// the app, a second launch), so a compositor may refuse it (KWin does). A
+/// window shown now answers that, with a token GTK has or gets for it.
+pub(crate) fn drop_activation_token() {
+    ACTIVATION_TOKEN.take();
+}
+
+/// Drops the kept activation token when the user presses a key, a button or
+/// the screen anywhere in `widget`: a window (its views, menu bar and header,
+/// a host's widgets around them), or a popover, whose grab keeps its events
+/// from the window.
+pub(crate) fn drop_token_on_press(widget: &impl IsA<gtk::Widget>) {
+    let presses = gtk::EventControllerLegacy::new();
+    presses.set_propagation_phase(gtk::PropagationPhase::Capture);
+    presses.connect_event(|_, event| {
+        use gdk::EventType as T;
+        if matches!(
+            event.event_type(),
+            T::KeyPress | T::ButtonPress | T::TouchBegin
+        ) {
+            drop_activation_token();
+        }
+        glib::Propagation::Proceed
+    });
+    widget.add_controller(presses);
+}
+
+/// Shows `window` activated, with the kept activation token if there is one.
 fn present(window: &gtk::Window) {
-    if let Some(token) = take_activation_token(Instant::now()) {
+    present_with(window, take_activation_token(Instant::now()));
+}
+
+/// Shows `window` activated with `token`, an XDG activation token of the
+/// user's action (without one, on X11 or when the system gave none, GTK
+/// asks as before).
+///
+/// On Wayland not with GTK's `present`: it does not look at the window's
+/// startup id before it asks for a token of its own, for the last press the
+/// app saw, and activates the window with that one first. The compositor
+/// may refuse it, as the press that brought `token` was another app's
+/// (#8015).
+pub(crate) fn present_with(window: &gtk::Window, token: Option<String>) {
+    let Some(token) = token else {
+        return window.present();
+    };
+    if WidgetExt::display(window).type_().name() != "GdkWaylandDisplay" {
         window.set_startup_id(&token);
+        return window.present();
     }
-    window.present();
+    window.set_visible(true);
+    let surface = window.surface();
+    if let Some(toplevel) = surface.and_downcast_ref::<gdk::Toplevel>() {
+        toplevel.set_startup_id(&token);
+    }
 }
 
 // --- Running in the background ----------------------------------------------------------
@@ -637,7 +684,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     view.set_vexpand(true);
     overlay.set_child(Some(view));
     window.set_child(Some(&overlay));
-    connect(surface, id, &window, view);
+    connect(surface, id, &window, view, open);
     crate::input::install_on(surface, view, Some(view));
     surface.windows.borrow_mut().insert(
         id,
@@ -711,7 +758,13 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
 }
 
 /// Follows window `id`'s size, state, focus and close presses.
-fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshView) {
+fn connect(
+    surface: &Rc<Surface>,
+    id: NodeId,
+    window: &gtk::Window,
+    view: &NshView,
+    open: &OpenWindow,
+) {
     // Its own focus chain: Tab stops, focus events, a stop's keys.
     crate::key_focus::watch(surface, window);
     // The app's shortcuts, with the focus in its content first.
@@ -720,6 +773,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     crate::file_drop::attach(surface, view);
     // The keyboard scrolls its scroll views.
     crate::scroll::watch_keys(surface, window, view);
+    // Its overlays' popups show and hide with it.
+    crate::popup::watch(surface, view);
     // The mouse's back button goes back in it, as Escape does.
     let back = gtk::GestureClick::new();
     back.set_button(8);
@@ -780,6 +835,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         }
     });
     let weak = Rc::downgrade(surface);
+    let restore = open.options.restore_bounds
+        && open.options.attributes.frame == Some(WindowFrameStyle::None);
     window.connect_realize(move |window| {
         if window.renderer().is_some() {
             crate::app::release_prepared_renderer();
@@ -794,6 +851,10 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
                 }
             }
         };
+        if restore && gdk_surface.is::<gdk4_x11::X11Surface>() {
+            let moved = follow(weak.clone());
+            gdk_surface.connect_layout(move |_, _, _| moved());
+        }
         let f = follow(weak.clone());
         gdk_surface.connect_scale_notify(move |_| f());
         let f = follow(weak.clone());
@@ -808,7 +869,26 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         }
     });
     let weak = Rc::downgrade(surface);
-    window.connect_map(move |_| {
+    let origin = Cell::new(open.placement.filter(|_| restore).map(|p| p.bounds.origin));
+    window.connect_map(move |window| {
+        if let Some(at) = origin.take() {
+            with_x11_window(window, |connection, xid, scale| {
+                use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
+                let position = ConfigureWindowAux::new()
+                    .x((f64::from(at.x.0) * scale).round() as i32)
+                    .y((f64::from(at.y.0) * scale).round() as i32);
+                // GTK and x11rb use different connections. Map must reach X before ConfigureWindow.
+                WidgetExt::display(window).sync();
+                if let Err(error) = connection
+                    .configure_window(xid, &position)
+                    .map_err(x11rb::errors::ReplyError::from)
+                    .and_then(|request| request.check())
+                {
+                    log::warn!("window: restoring X11 position: {error}");
+                }
+                Some(())
+            });
+        }
         // The host's window never shows: the app's own windows tell whether
         // it is in the background (`lifecycle()`).
         crate::system::lifecycle_changed();
@@ -826,7 +906,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         });
     });
     let weak = Rc::downgrade(surface);
-    window.connect_unmap(move |_| {
+    window.connect_unmap(move |window| {
+        crate::popup::close_menus(window.upcast_ref());
         crate::system::lifecycle_changed();
         // Its clock stops: frames move to a window that still shows.
         if let Some(surface) = weak.upgrade() {
@@ -1173,7 +1254,7 @@ pub(crate) fn controls_scheme(controls: &gtk::WindowControls, dark: bool) {
 
 /// Whether the app's content is dark (its appearance).
 pub(crate) fn main_dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == nsh_core::platform::ColorScheme::Dark
+    crate::system::dark(surface)
 }
 
 /// The app's appearance changed: every window of its own follows.
@@ -2067,11 +2148,10 @@ fn moved_only(last: &WindowState, next: &WindowState) -> bool {
         && last.scale_factor == next.scale_factor
 }
 
-fn native_content_bounds(
+fn with_x11_window<T>(
     window: &gtk::Window,
-    content: &gtk::Widget,
-) -> Option<nsh_core::desktop::NativeDesktopBounds> {
-    use x11rb::protocol::xproto::ConnectionExt;
+    f: impl FnOnce(&x11rb::rust_connection::RustConnection, u32, f64) -> Option<T>,
+) -> Option<T> {
     thread_local! {
         static CONNECTION: std::cell::OnceCell<Result<x11rb::rust_connection::RustConnection, x11rb::errors::ConnectError>> = const { std::cell::OnceCell::new() };
     }
@@ -2086,6 +2166,16 @@ fn native_content_bounds(
             })
             .as_ref()
             .ok()?;
+        f(connection, xid, surface.scale())
+    })
+}
+
+fn native_content_bounds(
+    window: &gtk::Window,
+    content: &gtk::Widget,
+) -> Option<nsh_core::desktop::NativeDesktopBounds> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    with_x11_window(window, |connection, xid, scale| {
         let geometry = connection.get_geometry(xid).ok()?.reply().ok()?;
         let origin = connection
             .translate_coordinates(xid, geometry.root, 0, 0)
@@ -2093,7 +2183,6 @@ fn native_content_bounds(
             .reply()
             .ok()?;
         let local = content.compute_bounds(window)?;
-        let scale = surface.scale() as f64;
         let mut native = nsh_core::desktop::NativeDesktopBounds::default();
         native.x = nsh_core::geometry::ScaledPixels(
             (origin.dst_x as f64 + local.x() as f64 * scale) as f32,
@@ -2129,9 +2218,7 @@ fn state_of(
         )
     });
     let gdk_surface = window.surface();
-    let scale = gdk_surface
-        .as_ref()
-        .map_or(1.0, |surface| surface.scale() as f64);
+    let scale = gdk_surface.as_ref().map_or(1.0, |surface| surface.scale());
     let native = native_content_bounds(window, content);
     if let Some(native) = native {
         let x = (f64::from(native.x.0) / scale) as f32;
@@ -3107,6 +3194,151 @@ mod tests {
         assert_eq!(take_activation_token(Instant::now()), None);
     }
 
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_newer_press_drops_the_activation_token() {
+        use crate::{
+            gtk_test::{run, show, surface, wait_until},
+            xtest::{Xtest, char_keysym},
+        };
+        fn given() {
+            give_activation_token("token".into());
+        }
+        fn dropped() -> bool {
+            wait_until(|| ACTIVATION_TOKEN.with_borrow(Option::is_none))
+        }
+        run(|| {
+            Xtest::with(|x| {
+                let surface = surface();
+                let window = show(&surface);
+                assert!(wait_until(|| window.is_mapped()));
+                x.focus(&window);
+                assert!(wait_until(|| window.is_active()));
+                given();
+                assert!(x.stroke(&[], char_keysym('a')));
+                assert!(dropped(), "a key in the window");
+                given();
+                x.click(&window, 20, 20);
+                assert!(dropped(), "a click in the window");
+                let menu = gtk::gio::Menu::new();
+                menu.append(Some("Item"), None);
+                let popover = gtk::PopoverMenu::from_model(Some(&menu));
+                popover.set_parent(&surface.root);
+                // Not below the window, where a small screen has no room for
+                // it and GTK closes it.
+                popover.set_pointing_to(Some(&gdk::Rectangle::new(20, 20, 1, 1)));
+                crate::key_focus::observe_popovers(&surface, popover.upcast_ref());
+                popover.popup();
+                assert!(wait_until(|| popover.is_mapped() && popover.width() > 0));
+                given();
+                x.click(&popover, popover.width() / 2, popover.height() / 2);
+                assert!(dropped(), "a click in a menu");
+                popover.unparent();
+                window.destroy();
+            })
+            .expect("X11 tests require the XTest extension and libXtst");
+        });
+    }
+
+    #[test]
+    fn a_token_shows_a_hidden_window_on_x11() {
+        crate::gtk_test::run(|| {
+            let window = gtk::Window::new();
+            window.present();
+            window.set_visible(false);
+            present_with(&window, Some("token".into()));
+            assert!(window.is_visible() && window.is_mapped());
+            window.destroy();
+        });
+    }
+
+    /// Runs itself again as a client of a headless sway of its own, and
+    /// reads the requests the client sent (`WAYLAND_DEBUG`).
+    #[test]
+    #[ignore = "requires sway"]
+    fn a_token_is_the_only_activation_on_wayland() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const LOG: &str = "NSH_TEST_ACTIVATION_LOG";
+        const NAME: &str = "window::tests::a_token_is_the_only_activation_on_wayland";
+        if std::env::var_os(LOG).is_some() {
+            return activate_hidden_and_shown();
+        }
+        let dir = std::env::temp_dir().join(format!("nsh-activation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The sockets' folder too, which must be the user's alone.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (config, log) = (dir.join("config"), dir.join("log"));
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "exec '\"{}\" --exact {NAME} --ignored --nocapture 2> \"${LOG}\"; swaymsg exit'\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        let sway = std::process::Command::new("timeout")
+            .args(["60", "sway", "-c"])
+            .arg(&config)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .envs([
+                ("WLR_BACKENDS", "headless"),
+                ("WLR_RENDERER", "pixman"),
+                ("WLR_LIBINPUT_NO_DEVICES", "1"),
+                ("GDK_BACKEND", "wayland"),
+                ("GSK_RENDERER", "cairo"),
+                ("WAYLAND_DEBUG", "client"),
+            ])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env(LOG, &log)
+            .output()
+            .expect("sway runs");
+        let requests = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        for step in ["hidden", "shown"] {
+            let sent: Vec<&str> = requests
+                .split_once(&format!("[{step}]\n"))
+                .and_then(|(_, rest)| rest.split_once("[end]\n"))
+                .unwrap_or_else(|| panic!("no step {step}: {sway:?}\n{requests}"))
+                .0
+                .lines()
+                .filter(|l| l.contains("get_activation_token(") || l.contains(".activate("))
+                .collect();
+            assert!(
+                sent.len() == 1 && sent[0].contains(&format!(".activate(\"{step}-token\"")),
+                "a {step} window: {sent:#?}"
+            );
+        }
+    }
+
+    /// The client of the test above: a window activated with a token while
+    /// it is hidden, then while it shows.
+    fn activate_hidden_and_shown() {
+        fn settle() {
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        gtk::init().expect("a Wayland display");
+        let window = gtk::Window::new();
+        window.present();
+        settle();
+        window.set_visible(false);
+        settle();
+        for step in ["hidden", "shown"] {
+            eprintln!("[{step}]");
+            give_activation_token(format!("{step}-token"));
+            present(&window);
+            settle();
+            eprintln!("[end]");
+            assert!(window.is_mapped());
+        }
+    }
+
     #[test]
     fn a_hidden_main_window_reads_where_it_was_left() {
         crate::gtk_test::run(|| {
@@ -3254,6 +3486,32 @@ mod tests {
                 seen.iter().all(|layout| WINDOWS.contains(layout)),
                 "a window was laid out at another window's size: {seen:?}"
             );
+        });
+    }
+
+    #[test]
+    fn restored_x11_popup_opens_at_the_saved_origin() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            let mut popup = OpenWindow::default();
+            popup.options.kind = WindowKind::Popup;
+            popup.options.attributes = WindowAttributes::for_kind(WindowKind::Popup);
+            popup.options.restore_bounds = true;
+            let origin = point(Points(120.0), Points(90.0));
+            popup.placement = Some(WindowPlacement::new(
+                WindowMode::Normal,
+                Bounds::new(origin, size(Points(360.0), Points(240.0))),
+            ));
+            open(&surface, &view, &popup);
+            show_first(&surface, 42);
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible && s.placement.bounds.origin == origin)
+            }));
+            assert!(removed(&surface, &view));
         });
     }
 

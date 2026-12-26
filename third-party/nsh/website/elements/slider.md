@@ -294,6 +294,9 @@ See [Accessibility](../docs/accessibility.md) for labels, roles and actions in g
 
 - Every platform draws what the app styles. Presses and drags are followed in the core, for a mouse, a pen or a
   finger, and a scroll view around the slider does not take a drag that started on it.
+- **Android**: under gesture navigation, a drag of a horizontal slider's thumb at the left or right edge of the screen
+  moves the thumb, and does not go back (Android 10 and later). The edge beside the thumb, the track included, and a
+  disabled thumb leave the swipe to the system.
 - Tab moves the keyboard focus between thumbs on macOS and the web, where the focused thumb takes the slider keys.
 - Screen readers: VoiceOver (iOS, macOS) and TalkBack adjust each thumb; UI Automation (Windows), GTK's accessibility
   (Linux) and the browser (`role="slider"`, `aria-valuenow`, `aria-valuetext`) get its range and value.

@@ -416,6 +416,47 @@ where
         }
     }
 
+    /// Drops unleased entries matching `predicate` now, and marks leased ones
+    /// transient so they go as soon as their last lease ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn retire_where(&self, mut predicate: impl FnMut(&K) -> bool) {
+        let mut dropped = Vec::new();
+        {
+            let mut state = self.inner.state();
+            let State { entries, unused } = &mut *state;
+            let stale: Vec<K> = entries
+                .iter_mut()
+                .filter_map(|(k, entry)| {
+                    if !predicate(k) {
+                        return None;
+                    }
+                    if entry.leases == 0 {
+                        unused.remove(&entry.stamp);
+                        Some(k.clone())
+                    } else {
+                        entry.transient = true;
+                        None
+                    }
+                })
+                .collect();
+            for key in stale {
+                if let Some(entry) = entries.remove(&key) {
+                    dropped.push((key, entry));
+                }
+            }
+        }
+        let mut freed = 0;
+        for (key, entry) in dropped {
+            freed += entry.cost;
+            self.inner
+                .budget
+                .used
+                .fetch_sub(entry.cost, Ordering::Relaxed);
+            self.inner.evicted(&key, &entry.value);
+        }
+        self.inner.budget.reclaim(freed);
+    }
+
     /// Drops every entry not in use.
     pub fn clear(&self) {
         Evict::clear(&*self.inner);

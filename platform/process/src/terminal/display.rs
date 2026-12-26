@@ -38,6 +38,8 @@ use maka_plugin_core::terminal::{
 
 pub use alacritty_terminal::term::cell::Flags as CellFlags;
 
+pub type HyperlinkSpan = (String, Vec<(usize, u16, u16)>);
+
 #[derive(Clone, Copy)]
 pub enum View<'a> {
     Live(&'a Screen),
@@ -217,7 +219,7 @@ impl View<'_> {
         start_line: usize,
         end_line: usize,
         allow_uri: impl FnOnce(&str) -> bool,
-    ) -> Option<(String, Vec<(usize, u16, u16)>)> {
+    ) -> Option<HyperlinkSpan> {
         let line_count = self.line_count();
         if index >= line_count {
             return None;

@@ -203,6 +203,13 @@ struct Node<H: Host> {
     /// once the owner is freed its slot may name another node, which the
     /// root must not take for its owner in `runTop` ([`Graph::owner_of`]).
     owner_generation: u32,
+    /// For a signal, the effect that keeps writing it what the effect reads
+    /// ([`Graph::set_copied_by`]), or [`NONE`]. Made under the signal's own
+    /// owner, so it names no other node while the signal lives.
+    copied_by: u32,
+    /// Structural work to settle before this owner's computations start:
+    /// a list moves or removes its cells before a row reads its data.
+    prerequisite: Option<SlotRef>,
     owned: Vec<SlotRef>,
     cleanups: Vec<H::Cleanup>,
     context: Option<Rc<Frame<H>>>,
@@ -221,6 +228,10 @@ struct Node<H: Host> {
     /// meaningful only for a dirty node; it is cleared when the node runs or
     /// is queued again.
     orphaned: bool,
+    /// Some of what it reads is read for other props too ([`shared_reads`]).
+    shares_reads: bool,
+    /// Stopped until it is read ([`park`]).
+    parked: bool,
 }
 
 impl<H: Host> Node<H> {
@@ -238,6 +249,8 @@ impl<H: Host> Node<H> {
             observers: Vec::new(),
             owner: NONE,
             owner_generation: 0,
+            copied_by: NONE,
+            prerequisite: None,
             owned: Vec::new(),
             cleanups: Vec::new(),
             context: None,
@@ -246,6 +259,8 @@ impl<H: Host> Node<H> {
             failed: false,
             last_run: 0,
             orphaned: false,
+            shares_reads: false,
+            parked: false,
         }
     }
 
@@ -320,6 +335,31 @@ impl<H: Host> Held<H> {
     }
 }
 
+/// A computation that gives an input its text, for [`Graph::edited`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextBinding {
+    /// The computation.
+    pub id: u32,
+    /// Its generation.
+    pub generation: u32,
+}
+
+impl TextBinding {
+    #[inline]
+    fn slot(&self) -> SlotRef {
+        SlotRef::new(self.id, self.generation)
+    }
+}
+
+/// A binding whose text the user typed over ([`Graph::edited`]).
+struct Edit {
+    /// The input, by the host's name.
+    input: u32,
+    binding: TextBinding,
+    /// What it reads was written since the edit.
+    written: bool,
+}
+
 /// The owner or listener that was current before a run
 /// ([`Graph::enter_owner`]), with its generation and run token.
 #[derive(Clone, Copy, Debug)]
@@ -346,6 +386,9 @@ pub struct Graph<H: Host> {
     /// Emptied `updates`/`effects` queues kept for the next round, so a
     /// round allocates no queue of its own ([`Graph::queue`]).
     spare: Vec<Vec<u32>>,
+    /// The values kept for the cleanups running now, the innermost owner's
+    /// last ([`clean_node`]): one stack, so an owner allocates no list.
+    kept: Vec<SlotRef>,
     exec: u64,
     runs: u64,
     /// Monotonic per-run counter used to ignore superseded failure rollbacks.
@@ -357,6 +400,12 @@ pub struct Graph<H: Host> {
     /// Roots disposed with an owner other than the one they were made
     /// under, by that owner, each with its generation ([`dispose_with`]).
     companions: rustc_hash::FxHashMap<u32, Vec<SlotRef>>,
+    /// The bindings of inputs that show what the user typed rather than what
+    /// the binding gave ([`Graph::edited`]). An edit the app accepts leaves
+    /// it, so it is nearly always empty, and holds a few at most: a write
+    /// that changes nothing and a computation's run look at it only when it
+    /// is not.
+    edits: Vec<Edit>,
     /// Debug builds: the owners of the component bodies running (innermost
     /// last), for [`warn_write`].
     #[cfg(debug_assertions)]
@@ -399,11 +448,13 @@ impl<H: Host> Graph<H> {
             effect_sites: Default::default(),
             flushable: false,
             spare: Vec::new(),
+            kept: Vec::new(),
             exec: 0,
             runs: 0,
             run_seq: 0,
             floor: 1,
             companions: rustc_hash::FxHashMap::default(),
+            edits: Vec::new(),
             data,
         }
     }
@@ -518,10 +569,13 @@ impl<H: Host> Graph<H> {
     /// Makes a computation running `func` under the current owner, with
     /// first value `value`; it has not run yet ([`update_computation`]).
     pub fn computation(&mut self, kind: Kind, func: H::Func, value: H::Value) -> u32 {
-        let owner = self
-            .slot(self.owner)
-            .filter(|n| n.is_live())
-            .map(|n| (SlotRef::new(self.owner, n.generation), n.context.clone()));
+        let owner = self.slot(self.owner).filter(|n| n.is_live()).map(|n| {
+            (
+                SlotRef::new(self.owner, n.generation),
+                n.context.clone(),
+                n.prerequisite,
+            )
+        });
         let id = self.alloc(kind);
         let n = &mut self.nodes[id as usize];
         let child = SlotRef::new(id, n.generation);
@@ -529,10 +583,11 @@ impl<H: Host> Graph<H> {
         let old = std::mem::replace(&mut n.value, value);
         drop(old);
         n.state = DirtyState::Stale;
-        if let Some((owner, context)) = owner {
+        if let Some((owner, context, prerequisite)) = owner {
             n.owner = owner.id;
             n.owner_generation = owner.generation;
             n.context = context;
+            n.prerequisite = prerequisite;
             self.nodes[owner.id as usize].owned.push(child);
         }
         id
@@ -542,20 +597,38 @@ impl<H: Host> Graph<H> {
     /// it; the current owner does not own it).
     pub fn root(&mut self) -> u32 {
         let current = self.owner;
-        let live_parent = self
-            .slot(current)
-            .filter(|n| n.is_live())
-            .map(|n| (SlotRef::new(current, n.generation), n.context.clone()));
+        let live_parent = self.slot(current).filter(|n| n.is_live()).map(|n| {
+            (
+                SlotRef::new(current, n.generation),
+                n.context.clone(),
+                n.prerequisite,
+            )
+        });
         let id = self.alloc(Kind::Root);
         let n = &mut self.nodes[id as usize];
-        if let Some((parent, context)) = live_parent {
+        if let Some((parent, context, prerequisite)) = live_parent {
             n.owner = parent.id;
             n.owner_generation = parent.generation;
             n.context = context;
+            n.prerequisite = prerequisite;
         } else if current == UNOWNED {
             n.owner = UNOWNED;
         }
         id
+    }
+
+    /// Queued computations made under the current owner settle `memo` first.
+    /// The list's memo lives outside its cells; nested lists inherit the
+    /// outer cell's prerequisite before installing their own.
+    pub(crate) fn prerequisite(&mut self, memo: u32) {
+        let Some(node) = self.slot(memo).filter(|n| n.is_live()) else {
+            return;
+        };
+        let prerequisite = SlotRef::new(memo, node.generation);
+        let owner = self.owner;
+        if let Some(node) = self.slot_mut(owner).filter(|n| n.is_live()) {
+            node.prerequisite = Some(prerequisite);
+        }
     }
 
     /// The context frames owner `owner` sees, innermost first (none for
@@ -674,6 +747,12 @@ impl<H: Host> Graph<H> {
         }
     }
 
+    /// Node `id`'s function, if it has one.
+    #[doc(hidden)]
+    pub fn func(&self, id: u32) -> Option<&H::Func> {
+        self.slot(id)?.func.as_ref()
+    }
+
     /// Node `id`'s custom comparison, if it has one.
     pub fn custom_equals(&self, id: u32) -> Option<&H::Equals> {
         match &self.slot(id)?.equals {
@@ -700,22 +779,23 @@ impl<H: Host> Graph<H> {
     }
 
     /// Whether node `id`'s handle owns what the node holds: it is freed with
-    /// the handle ([`Self::drop_handle`]), as a signal or a disposed
-    /// computation is. A live computation belongs to its owner and outlives
-    /// its handle, so what it holds is not the handle's (a garbage collector
-    /// must not count it among the handle's children); so does one being
-    /// disposed, until that ends ([`dispose`] frees it then).
+    /// the handle ([`Self::drop_handle`]), as a signal, a parked memo
+    /// ([`park`]) or a disposed computation is. Any other live computation
+    /// belongs to its owner and outlives its handle, so what it holds is not
+    /// the handle's (a garbage collector must not count it among the
+    /// handle's children); so does one being disposed, until that ends
+    /// ([`dispose`] frees it then).
     pub fn held_by_handle(&self, id: u32) -> bool {
         self.slot(id).is_some_and(|n| match n.lifecycle {
-            Lifecycle::Live => n.kind == Kind::Signal,
+            Lifecycle::Live => n.kind == Kind::Signal || n.parked,
             Lifecycle::Disposed => true,
             Lifecycle::Disposing | Lifecycle::Free => false,
         })
     }
 
-    /// The handle of node `id` went: a signal, or a disposed computation,
-    /// is freed now (what it held comes back, to free once the graph is no
-    /// longer borrowed).
+    /// The handle of node `id` went: what it owns ([`Self::held_by_handle`])
+    /// is freed now (what the node held comes back, to free once the graph is
+    /// no longer borrowed).
     pub fn drop_handle(&mut self, id: u32) -> Option<Held<H>> {
         let n = self.slot_mut(id)?;
         if n.is_free() || !n.handle {
@@ -1009,6 +1089,7 @@ impl<H: Host> Graph<H> {
         }
     }
 
+    #[inline]
     fn unlink_observers(&mut self, id: u32) {
         while let Some((o, slot)) = self.nodes[id as usize].observers.pop() {
             let srcs = &mut self.nodes[o as usize].sources;
@@ -1039,6 +1120,14 @@ impl<H: Host> Graph<H> {
             cleanups,
             context: n.context.take(),
         };
+        self.free_slot(id);
+        held
+    }
+
+    /// Gives slot `id`, which holds nothing any more, back to the arena.
+    #[inline]
+    fn free_slot(&mut self, id: u32) {
+        let n = &mut self.nodes[id as usize];
         n.kind = Kind::Free;
         n.handle = false;
         n.lifecycle = Lifecycle::Free;
@@ -1048,7 +1137,6 @@ impl<H: Host> Graph<H> {
             self.companions.remove(&id);
         }
         self.free.push(id);
-        held
     }
 
     /// Solid's `markDownstream`.
@@ -1112,6 +1200,7 @@ impl<H: Host> Graph<H> {
             n.orphaned = false;
         }
         self.companions.clear();
+        self.edits.clear();
     }
 
     /// Makes live root `root` go with live owner `owner` ([`dispose_with`]).
@@ -1131,6 +1220,153 @@ impl<H: Host> Graph<H> {
             });
         }
         list.push(entry);
+    }
+
+    /// The user typed into `input`, over the text its `bindings` give. A
+    /// write that leaves a value as it was runs nothing again, so the graph
+    /// alone would never tell the input to go back to that text. From now on
+    /// it does ([`Self::take_rewritten`]) once something a binding reads is
+    /// written, whatever is written, or the binding runs again and gives the
+    /// same text. A run that gives another one ends the watch: that text
+    /// goes to the input as any change does.
+    ///
+    /// An input nothing is written for keeps what the user typed: the app may
+    /// take the edit later, or never.
+    pub fn edited(&mut self, input: u32, bindings: &[TextBinding]) {
+        // What was written before this edit was written without it: the
+        // watch of the edit before starts over. Those of bindings that went
+        // go too.
+        let mut edits = std::mem::take(&mut self.edits);
+        edits.retain(|e| e.input != input && self.is_live_slot(e.binding.slot()));
+        let answered = bindings.iter().filter(|b| self.is_answered(b));
+        edits.extend(answered.map(|&binding| Edit {
+            input,
+            binding,
+            written: false,
+        }));
+        self.edits = edits;
+    }
+
+    /// Whether a write can be told to be for the text of `binding`: not when
+    /// it reads nothing, nor when it reads for other props too
+    /// ([`shared_reads`]). What the user typed is then left as it is.
+    fn is_answered(&self, binding: &TextBinding) -> bool {
+        self.is_live_slot(binding.slot())
+            && self
+                .slot(binding.id)
+                .is_some_and(|n| !n.sources.is_empty() && !n.shares_reads)
+    }
+
+    /// `binding` gives `input` its text in place of one that went, as a
+    /// spread makes the binding again on each of its runs. An edit over the
+    /// old one's text is over the new one's when that is the `same`; another
+    /// text has replaced what the user typed.
+    pub fn rebound(&mut self, input: u32, binding: TextBinding, same: bool) {
+        if self.edits.is_empty() {
+            return;
+        }
+        let answered = self.is_answered(&binding);
+        let mut edits = std::mem::take(&mut self.edits);
+        edits.retain_mut(|e| {
+            if e.input != input || self.is_live_slot(e.binding.slot()) {
+                return true;
+            }
+            e.binding = binding;
+            same && (e.written || answered)
+        });
+        self.edits = edits;
+    }
+
+    /// Whether `binding` still gives a text.
+    pub fn is_bound(&self, binding: TextBinding) -> bool {
+        self.is_live_slot(binding.slot())
+    }
+
+    /// Computation `slot`, which was to run again, goes before it did (the
+    /// spread that owns it runs again first): what it reads was written all
+    /// the same.
+    #[cold]
+    fn gone_unrun(&mut self, slot: SlotRef) {
+        let Some(i) = self.edits.iter().position(|e| e.binding.slot() == slot) else {
+            return;
+        };
+        if self.reads(slot.id, |_, n| n.state == DirtyState::Stale) {
+            self.edits[i].written = true;
+        }
+    }
+
+    /// Whether some input is watched ([`Self::edited`]).
+    pub fn has_edits(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
+    /// Whether [`Self::take_rewritten`] has inputs to give.
+    pub fn has_rewritten(&self) -> bool {
+        self.edits.iter().any(|e| e.written)
+    }
+
+    /// The inputs that go back from what the user typed to what their
+    /// bindings give ([`Self::edited`]), each with its binding. Each is given
+    /// once.
+    pub fn take_rewritten(&mut self) -> Vec<(u32, TextBinding)> {
+        if !self.has_rewritten() {
+            return Vec::new();
+        }
+        let (written, waiting): (Vec<_>, _) = std::mem::take(&mut self.edits)
+            .into_iter()
+            .partition(|e| e.written);
+        self.edits = waiting;
+        written
+            .into_iter()
+            .filter(|e| self.is_live_slot(e.binding.slot()))
+            .map(|e| (e.input, e.binding))
+            .collect()
+    }
+
+    /// Effect `effect` writes signal `id` what it reads, whenever that
+    /// changes: a component's own signal of a prop its parent bound. What
+    /// reads the signal reads, through it, what the effect reads.
+    pub(crate) fn set_copied_by(&mut self, id: u32, effect: u32) {
+        if let Some(n) = self.slot_mut(id)
+            && !n.is_free()
+        {
+            n.copied_by = effect;
+        }
+    }
+
+    /// Whether `is` holds for computation `from` or for a node it reads,
+    /// directly or through what it reads. A computation that reads for other
+    /// props too ([`shared_reads`]) is not looked at, nor what it reads.
+    fn reads(&self, from: u32, is: impl Fn(u32, &Node<H>) -> bool) -> bool {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut stack = vec![from];
+        while let Some(at) = stack.pop() {
+            let Some(n) = self.slot(at) else {
+                continue;
+            };
+            if n.shares_reads {
+                continue;
+            }
+            if is(at, n) {
+                return true;
+            }
+            for &(source, _) in &n.sources {
+                let Some(s) = self.slot(source) else {
+                    continue;
+                };
+                let through = if s.is_computation() {
+                    source
+                } else if is(source, s) {
+                    return true;
+                } else {
+                    s.copied_by
+                };
+                if is_node(through) && seen.insert(through) {
+                    stack.push(through);
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1243,7 +1479,7 @@ fn run_queued_updates<H: Host>(h: H) {
         if !count_run(h) {
             break;
         }
-        run_top(h, next);
+        run_queued(h, next);
     }
     let graph = g(h);
     let q = graph.updates.take();
@@ -1276,10 +1512,34 @@ fn run_effects<H: Host>(h: H, effects: &[u32]) {
         for &e in effects {
             let kind = g(h).kind(e);
             if (kind == Kind::UserEffect) == user && count_run(h) {
-                run_top(h, e);
+                run_queued(h, e);
             }
         }
     }
+}
+
+/// Settles list structure before queued work, not on direct memo updates.
+/// A running handler or effect may remove its own row and still read its
+/// memos before the queued structural update retires it.
+fn run_queued<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    let Some(node) = graph.slot(id) else {
+        return;
+    };
+    if node.state == DirtyState::Clean || !node.is_live() || !node.is_computation() {
+        return;
+    }
+    if let Some(before) = node.prerequisite {
+        let slot = SlotRef::new(id, node.generation);
+        let last_run = node.last_run;
+        settle_prerequisite(h, before);
+        let graph = g(h);
+        // Settling structure may retire/reuse this slot or run it already.
+        if !graph.is_live_slot(slot) || graph.nodes[id as usize].last_run != last_run {
+            return;
+        }
+    }
+    run_top(h, id);
 }
 
 /// Solid's `runTop`: updates the node, its stale owners first.
@@ -1315,7 +1575,8 @@ fn run_top<H: Host>(h: H, id: u32) {
         let Some(n) = g(h).slot(node) else {
             continue;
         };
-        if !n.is_live() {
+        // A parked one waits for a read, also when it was queued before.
+        if !n.is_live() || n.parked {
             continue;
         }
         if n.state == DirtyState::Stale {
@@ -1378,6 +1639,7 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
         let slot = SlotRef::new(id, n.generation);
         n.failed = false;
         n.orphaned = false;
+        n.parked = false;
         slot
     };
     clean_node(h, id);
@@ -1388,6 +1650,24 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
     }
     let exec = graph.exec;
     run_computation(h, id, exec);
+}
+
+/// Outer lists first, even when the inner list's own rows are unchanged:
+/// its cell may be about to disappear with an outer row. Each prerequisite
+/// was made outside the cells it precedes, so this chain is acyclic.
+fn settle_prerequisite<H: Host>(h: H, before: SlotRef) {
+    let graph = g(h);
+    if !graph.is_live_slot(before) {
+        return;
+    }
+    if let Some(outer) = graph.nodes[before.id as usize].prerequisite {
+        settle_prerequisite(h, outer);
+    }
+    let graph = g(h);
+    if graph.is_live_slot(before) && graph.outdated(before.id) {
+        let value = untracked(h, || read(h, before.id));
+        h.free(value);
+    }
 }
 
 /// Solid's `runComputation`.
@@ -1465,17 +1745,82 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
         return;
     }
     if n.updated_at.is_none_or(|t| t <= time) {
-        let notify = n.updated_at.is_some() && n.kind == Kind::Memo;
+        let first = n.updated_at.is_none();
+        let notify = !first && n.kind == Kind::Memo;
         n.failed = false;
         n.updated_at = Some(time);
         if notify {
+            if !graph.edits.is_empty() {
+                note_run(h, id, &next);
+            }
             write(h, id, next);
-        } else {
+        } else if first || graph.edits.is_empty() {
+            // Every effect's run ends here: the node in hand is not looked
+            // up again (`bench_reactive_updates`).
             let old = std::mem::replace(&mut n.value, next);
+            h.free(old);
+        } else {
+            note_run(h, id, &next);
+            let old = std::mem::replace(&mut g(h).nodes[id as usize].value, next);
             h.free(old);
         }
     } else {
         h.free(next);
+    }
+}
+
+/// Computation `id` ran and gives `next`. When it is the binding of an input
+/// the user typed into ([`Graph::edited`]): the same text again puts the
+/// input back to it, another one has replaced what was typed.
+#[cold]
+#[inline(never)]
+fn note_run<H: Host>(h: H, id: u32, next: &H::Value) {
+    let at = |graph: &Graph<H>| {
+        graph
+            .edits
+            .iter()
+            .position(|e| e.binding.id == id && graph.is_live_slot(e.binding.slot()))
+    };
+    if at(g(h)).is_none() {
+        return;
+    }
+    let same = !changed(h, id, next);
+    // Looked up again: the comparison is the host's.
+    let graph = g(h);
+    let Some(i) = at(graph) else {
+        return;
+    };
+    if same {
+        graph.edits[i].written = true;
+    } else {
+        graph.edits.remove(i);
+    }
+}
+
+/// Node `id` was written what it held already, which runs nothing again.
+#[inline]
+pub(crate) fn equal_write<H: Host>(h: H, id: u32) {
+    if !g(h).edits.is_empty() {
+        note_equal_write(h, id);
+    }
+}
+
+/// [`equal_write`] while the user has typed over some binding's text: the
+/// inputs whose bindings follow node `id` go back to it.
+#[cold]
+#[inline(never)]
+fn note_equal_write<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    for i in 0..graph.edits.len() {
+        let Edit {
+            binding, written, ..
+        } = graph.edits[i];
+        if !written
+            && graph.is_live_slot(binding.slot())
+            && graph.reads(binding.id, |at, _| at == id)
+        {
+            graph.edits[i].written = true;
+        }
     }
 }
 
@@ -1508,6 +1853,7 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     warn_write(h, id, None);
     if !changed(h, id, &next) {
         h.free(next);
+        equal_write(h, id);
         return;
     }
     let (old, observed) = {
@@ -1615,53 +1961,76 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
 }
 
 /// Solid's `cleanNode`: unlinks the node's sources, disposes what it owns
-/// and runs its cleanups.
+/// and runs its cleanups. Those still read the values it owns: signals (a
+/// host's that are owned, [`Graph::owned_signal`]) go after them, and a
+/// memo, disposed before them, keeps its last value until then, as one a
+/// handle names does.
+#[inline]
 fn clean_node<H: Host>(h: H, id: u32) {
-    let (slot, companions) = {
-        let graph = g(h);
-        let Some(n) = graph.slot(id).filter(|n| !n.is_free()) else {
-            return;
-        };
-        let slot = SlotRef::new(id, n.generation);
-        graph.unlink_sources(id);
-        let companions = (!graph.companions.is_empty())
-            .then(|| graph.companions.remove(&id))
-            .flatten();
-        let n = &mut graph.nodes[id as usize];
-        if companions.is_none() && n.owned.is_empty() && n.cleanups.is_empty() {
-            n.state = DirtyState::Clean;
-            return;
-        }
-        (slot, companions)
-    };
-    // The roots that go with it first, the last added first: what they
-    // run as they go (their cleanups) still finds what this one made.
-    if let Some(companions) = companions {
-        for companion in companions.into_iter().rev() {
-            if g(h).is_live_slot(companion) {
-                dispose(h, companion.id);
-            }
-        }
+    let graph = g(h);
+    if graph.slot(id).is_none_or(Node::is_free) {
+        return;
+    }
+    graph.unlink_sources(id);
+    let n = &mut graph.nodes[id as usize];
+    if n.owned.is_empty() && n.cleanups.is_empty() && graph.companions.is_empty() {
+        n.state = DirtyState::Clean;
+        return;
+    }
+    clean_owner(h, id);
+}
+
+/// The rest of [`clean_node`], for a node that may own something or have
+/// cleanups. Apart, so the many that do not pay nothing for it.
+#[inline(never)]
+fn clean_owner<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    let n = &graph.nodes[id as usize];
+    let slot = SlotRef::new(id, n.generation);
+    let cleans = !n.cleanups.is_empty();
+    let kept = graph.kept.len();
+    if !graph.companions.is_empty() {
+        dispose_companions(h, id);
     }
     // What runs here may let the node go (a cleanup disposing its owner),
     // and its slot may hold another node by the next step: that node's
     // children and cleanups are not this one's.
-    while let Some(c) = {
+    while let Some(child) = {
         let graph = g(h);
-        if !graph.has_slot(slot) {
-            None
-        } else {
-            let mut next = None;
-            while let Some(child) = graph.nodes[id as usize].owned.pop() {
-                if graph.is_live_slot(child) {
-                    next = Some(child.id);
-                    break;
-                }
-            }
-            next
-        }
+        graph
+            .has_slot(slot)
+            .then(|| graph.nodes[id as usize].owned.pop())
+            .flatten()
     } {
-        dispose(h, c);
+        let graph = g(h);
+        let Some(n) = graph.slot_mut(child.id) else {
+            continue;
+        };
+        if !n.is_live() || n.generation != child.generation {
+            continue;
+        }
+        match n.kind {
+            // Nothing to clean: a signal has no sources, children or
+            // cleanups.
+            Kind::Signal if !n.handle => {
+                if cleans {
+                    // Unlinked now, as a disposed memo is: what reads it
+                    // outside would run after the round, when it is gone.
+                    graph.unlink_observers(child.id);
+                    graph.kept.push(child);
+                } else {
+                    free_value(h, child.id);
+                }
+                continue;
+            }
+            // One whose last run failed may hold no value to keep.
+            Kind::Memo if cleans && !n.handle && !n.failed => {
+                n.handle = true;
+                graph.kept.push(child);
+            }
+            _ => {}
+        }
+        dispose(h, child.id);
     }
     while let Some(f) = {
         let graph = g(h);
@@ -1672,9 +2041,48 @@ fn clean_node<H: Host>(h: H, id: u32) {
     } {
         h.run_cleanup(f);
     }
-    let graph = g(h);
+    let mut graph = g(h);
+    if graph.kept.len() > kept {
+        for at in kept..graph.kept.len() {
+            let graph = g(h);
+            let value = graph.kept[at];
+            if graph.has_slot(value) {
+                free_value(h, value.id);
+            }
+        }
+        graph = g(h);
+        graph.kept.truncate(kept);
+    }
     if graph.has_slot(slot) {
         graph.nodes[id as usize].state = DirtyState::Clean;
+    }
+}
+
+/// Disposes the roots that go with owner `id`, the last added first. They go
+/// before what it made, which their cleanups still find.
+#[cold]
+fn dispose_companions<H: Host>(h: H, id: u32) {
+    let companions = g(h).companions.remove(&id).unwrap_or_default();
+    for companion in companions.into_iter().rev() {
+        if g(h).is_live_slot(companion) {
+            dispose(h, companion.id);
+        }
+    }
+}
+
+/// Frees node `id`, which holds only its value: a signal, or a memo that is
+/// disposed already. [`dispose`] without what neither needs.
+fn free_value<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    graph.unlink_observers(id);
+    let n = &mut graph.nodes[id as usize];
+    debug_assert!(n.func.is_none() && n.context.is_none() && n.cleanups.is_empty());
+    let value = std::mem::replace(&mut n.value, H::empty());
+    let equals = std::mem::replace(&mut n.equals, Equals::Default);
+    graph.free_slot(id);
+    h.free(value);
+    if let Equals::Custom(equals) = equals {
+        h.free_equals(equals);
     }
 }
 
@@ -1693,7 +2101,11 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     // it again nor disposes it again. Each would leave links to its slot
     // once the slot is freed, or free the slot twice.
     let slot = SlotRef::new(id, n.generation);
+    let to_run = n.state != DirtyState::Clean;
     n.lifecycle = Lifecycle::Disposing;
+    if to_run && !graph.edits.is_empty() {
+        graph.gone_unrun(slot);
+    }
     // Code running under it goes on under no owner it could reuse the slot
     // of: what it makes from now on goes at once (its cleanups' too).
     if graph.owner == id {
@@ -1730,6 +2142,46 @@ pub fn dispose<H: Host>(h: H, id: u32) {
         }
         drop(context);
     }
+}
+
+/// Stops memo `id` if nothing follows it, and returns whether it did: for a
+/// memo that was replaced, but that some code may still read.
+///
+/// A parked memo reacts to nothing. Reading it runs it again, so its reader
+/// gets the current value, and it goes on from there. Until then its handle
+/// owns it, as it owns a signal; one without a handle cannot be read any
+/// more, and is disposed.
+///
+/// A memo that made a computation or a cleanup of its own goes on: they
+/// would end with it, and may be in use although nothing follows the memo.
+///
+/// Nothing is parked while a computation runs: the memo may be the one
+/// running, and what it reads next would link it to its sources again.
+#[doc(hidden)]
+pub fn park<H: Host>(h: H, id: u32) -> bool {
+    let graph = g(h);
+    let Some(n) = graph.slot(id) else {
+        return false;
+    };
+    let idle = graph.running == NONE
+        && n.kind == Kind::Memo
+        && n.is_live()
+        && !n.parked
+        && n.observers.is_empty()
+        && n.owned.is_empty()
+        && n.cleanups.is_empty();
+    if !idle {
+        return false;
+    }
+    if n.handle {
+        graph.unlink_sources(id);
+        let n = &mut graph.nodes[id as usize];
+        n.state = DirtyState::Stale;
+        n.parked = true;
+    } else {
+        dispose(h, id);
+    }
+    true
 }
 
 /// Makes a memo of `func` under the current owner and runs it at once
@@ -1794,6 +2246,27 @@ pub(crate) fn effect_at<H: Host>(
         update_computation(h, id);
     }
     id
+}
+
+/// Runs `f`, a function that gives several props, for one of them (props
+/// merged from such a function call it for each one that is read). What `f`
+/// itself reads, not the getters of the props it gives, it reads for all of
+/// them: a write of it cannot be told to be for the one ([`Graph::edited`]).
+pub fn shared_reads<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+    let graph = g(h);
+    let reader = graph.slot(graph.listener).map(|n| {
+        let slot = SlotRef::new(graph.listener, n.generation);
+        (slot, n.sources.len())
+    });
+    let r = f();
+    if let Some((slot, before)) = reader {
+        let graph = g(h);
+        if graph.has_slot(slot) {
+            let n = &mut graph.nodes[slot.id as usize];
+            n.shares_reads |= n.sources.len() > before;
+        }
+    }
+    r
 }
 
 /// Runs `f` with no listener (untracked).

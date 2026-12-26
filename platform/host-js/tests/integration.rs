@@ -1371,12 +1371,22 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                 .unwrap();
             call.start().await.unwrap();
             match call.receive().await.unwrap() {
-                Reply::Finished { result, cleanup } => {
+                Reply::Finished {
+                    result: Ok(val),
+                    cleanup,
+                } => {
                     cleanup.unwrap();
-                    let val = result.unwrap();
                     if val["listed"]["tools"].as_array().is_some_and(|t| !t.is_empty()) {
                         break val;
                     }
+                }
+                Reply::Finished {
+                    result: Err(err),
+                    cleanup,
+                } if err == "unknown request import provider"
+                    || err == "Host request was revoked" =>
+                {
+                    cleanup.unwrap();
                 }
                 Reply::BindingRetired { cleanup, .. } => {
                     cleanup.unwrap();
@@ -1467,12 +1477,22 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                 .unwrap();
             call.start().await.unwrap();
             match call.receive().await.unwrap() {
-                Reply::Finished { result, cleanup } => {
+                Reply::Finished {
+                    result: Ok(val),
+                    cleanup,
+                } => {
                     cleanup.unwrap();
-                    let val = result.unwrap();
                     if val["listed"]["tools"].as_array().is_some_and(|t| !t.is_empty()) {
                         break val;
                     }
+                }
+                Reply::Finished {
+                    result: Err(err),
+                    cleanup,
+                } if err == "unknown request import provider"
+                    || err == "Host request was revoked" =>
+                {
+                    cleanup.unwrap();
                 }
                 Reply::BindingRetired { cleanup, .. } => {
                     cleanup.unwrap();

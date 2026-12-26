@@ -6,13 +6,16 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, NodeId, Op, Tag, element::PropError, id_table::IdTable, js::host::HostInput,
+    EventKind, NodeId, Op, Prop, Tag, element::PropError, id_table::IdTable, js::host::HostInput,
+    reactive::TextBinding,
 };
 
 use super::{
     bindings::Bindings,
-    compat, protocol,
-    values::{Value, invoke},
+    compat,
+    modules::Modules,
+    protocol,
+    values::{Args, Value, invoke},
 };
 
 struct Node {
@@ -32,6 +35,19 @@ struct Node {
     disposed: bool,
     /// This node was explicitly removed from a parent via `remove_child`.
     removed: bool,
+    /// What effects gave it that the user can type over ([`Dom::edited`]).
+    texts: Option<Box<Texts>>,
+}
+/// What effects give a node that the user can type over, and the effects.
+enum Texts {
+    /// An input's `value`.
+    Input { text: String, binding: TextBinding },
+    /// The props of a Rust component that an input in it may show: each one's
+    /// name, and an effect that returns it (`components.js`'s `typed`).
+    Component {
+        spec: usize,
+        props: Vec<(String, TextBinding)>,
+    },
 }
 pub(super) struct Dom {
     bindings: Rc<Bindings>,
@@ -71,6 +87,7 @@ impl Dom {
                 content: None,
                 disposed: false,
                 removed: false,
+                texts: None,
             },
         );
         Self {
@@ -107,6 +124,7 @@ impl Dom {
                     content: None,
                     disposed: false,
                     removed: false,
+                    texts: None,
                 },
             );
         }
@@ -375,7 +393,7 @@ impl Dom {
                 }
             }
             6 => {
-                let value = value.call(&Value(0), &Value::array([])?)?;
+                let value = value.call0()?;
                 self.flatten(value, previous, out, depth + 1)?;
             }
             _ => {
@@ -586,6 +604,117 @@ impl Dom {
         }
         drop(detached);
     }
+    /// The running effect gives input `id` (at `slot`) its `text`, or, with
+    /// none, what gave it one no longer does. Whether the input is to be sent
+    /// it: one that has that text already keeps what the user typed over it,
+    /// unless this run answers that ([`Self::rewrite_texts`]). In a spread the
+    /// effect is a new one on each run.
+    fn keep_text(&self, slot: usize, id: NodeId, text: Option<&String>) -> bool {
+        let Some(reactive) = self.bindings.reactive.borrow().upgrade() else {
+            return true;
+        };
+        let mut nodes = self.nodes.borrow_mut();
+        let Some(node) = nodes.get_mut(slot) else {
+            return true;
+        };
+        if let Some(Texts::Input {
+            text: last,
+            binding,
+        }) = node.texts.as_deref_mut()
+            && text.is_some_and(|text| *text == *last)
+        {
+            *binding = reactive.text_binding();
+            reactive.rebound(id, *binding);
+            return false;
+        }
+        // The text goes to the input whatever was typed: nothing is left to
+        // watch for.
+        reactive.edited(id, &[]);
+        node.texts = text.map(|text| {
+            Box::new(Texts::Input {
+                text: text.clone(),
+                binding: reactive.text_binding(),
+            })
+        });
+        true
+    }
+    /// The running effect returns prop `name` of the Rust component on `id`
+    /// (of spec `spec`).
+    fn keep_prop(&self, spec: usize, id: NodeId, name: String) {
+        let Some(reactive) = self.bindings.reactive.borrow().upgrade() else {
+            return;
+        };
+        let binding = reactive.text_binding();
+        let mut nodes = self.nodes.borrow_mut();
+        let Some(node) = Self::slot(id).and_then(|slot| nodes.get_mut(slot)) else {
+            return;
+        };
+        let texts = node.texts.get_or_insert_with(|| {
+            Box::new(Texts::Component {
+                spec,
+                props: Vec::new(),
+            })
+        });
+        if let Texts::Component { props, .. } = &mut **texts
+            && !props.iter().any(|prop| prop.0 == name)
+        {
+            props.push((name, binding));
+        }
+    }
+    /// The user typed into input `id`, or one in the Rust component on `id`:
+    /// from here on, its own handler first, a write of what an effect of
+    /// [`Texts`] reads gives the node that text again, one that changes
+    /// nothing too ([`nsh_core::reactive::Graph::edited`]).
+    pub(super) fn edited(&self, id: NodeId) {
+        let Some(reactive) = self.bindings.reactive.borrow().upgrade() else {
+            return;
+        };
+        let nodes = self.nodes.borrow();
+        let node = Self::slot(id).and_then(|slot| nodes.get(slot));
+        match node.and_then(|node| node.texts.as_deref()) {
+            Some(Texts::Input { binding, .. }) => reactive.edited(id, &[*binding]),
+            Some(Texts::Component { props, .. }) => {
+                let bindings: Vec<_> = props.iter().map(|prop| prop.1).collect();
+                reactive.edited(id, &bindings);
+            }
+            None => {}
+        }
+    }
+    /// Queues the texts of the nodes [`Self::edited`] watches where what they
+    /// read was written since and left them as they were, once for all the
+    /// app wrote: no effect ran to send them. The core compares an input's
+    /// with what was typed.
+    pub(super) fn rewrite_texts(&self, modules: &Modules) -> Result<(), PropError> {
+        let Some(reactive) = self.bindings.reactive.borrow().upgrade() else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for (id, binding) in reactive.take_rewritten() {
+            let nodes = self.nodes.borrow();
+            let node = Self::slot(id).and_then(|slot| nodes.get(slot));
+            match node.and_then(|node| node.texts.as_deref()) {
+                Some(Texts::Input { text, .. }) => {
+                    let prop = Prop::Value(text.clone());
+                    self.bindings
+                        .ops
+                        .borrow_mut()
+                        .push(Op::SetProp { id, prop });
+                }
+                Some(Texts::Component { spec, props }) => {
+                    let Some((name, _)) = props.iter().find(|prop| prop.1.id == binding.id) else {
+                        continue;
+                    };
+                    let (spec, name) = (*spec, name.clone());
+                    // Converting the value can run the page's code.
+                    drop(nodes);
+                    let sent = modules.prop(spec, id, &name, reactive.value(binding));
+                    result = result.and(sent.map(drop));
+                }
+                None => {}
+            }
+        }
+        result
+    }
     fn is_in_place(&self, parent: NodeId, id: NodeId, before: Option<NodeId>) -> bool {
         let Some(slot) = Self::slot(id) else {
             return false;
@@ -608,10 +737,10 @@ impl Dom {
             }
         }
     }
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         match op {
             315 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let call = args.index(2)?.as_number().unwrap_or(0.0) as u32;
                 // `ref.measureScrollPosition()` names what it measures.
                 let command = match args.index(1)?.index(0)?.as_string().as_deref() {
@@ -625,11 +754,17 @@ impl Dom {
                 Ok(Value(0))
             }
             317 => {
-                self.mark_disposed(&args.index(0)?)?;
+                self.mark_disposed(args.index(0)?)?;
+                Ok(Value(0))
+            }
+            318 => {
+                let spec = args.index(0)?.as_number().unwrap_or(f64::NAN) as usize;
+                let name = args.index(2)?.as_string().unwrap_or_default();
+                self.keep_prop(spec, Self::id(args.index(1)?)?, name);
                 Ok(Value(0))
             }
             316 => {
-                let host = Self::id(&args.index(0)?)?;
+                let host = Self::id(args.index(0)?)?;
                 self.bindings.ops.borrow_mut().push(Op::SetListened {
                     host,
                     listened: args.index(1)?.truthy(),
@@ -663,7 +798,7 @@ impl Dom {
                     .index(1)?
                     .as_string()
                     .ok_or_else(|| PropError("invalid command".into()))?;
-                let arg = args.index(2)?;
+                let arg = args.index(2)?.clone();
                 let tag = Self::slot(id)
                     .and_then(|slot| self.nodes.borrow().get(slot).and_then(|n| n.tag));
                 let command = if name == "postMessage" && tag == Some(Tag::PluginSurface) {
@@ -712,14 +847,14 @@ impl Dom {
                 self.new_node(None, Some(text))
             }
             302 => {
-                let parent = Self::id(&args.index(0)?)?;
+                let parent = Self::id(args.index(0)?)?;
                 let child = args.index(1)?;
                 let before = args.index(2)?.node();
-                self.insert(parent, child, before)?;
+                self.insert(parent, child.clone(), before)?;
                 Ok(Value(0))
             }
             303 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let name = args
                     .index(1)?
                     .as_string()
@@ -746,16 +881,33 @@ impl Dom {
                     other => (id, tag, other),
                 };
                 let mut warnings = protocol::Warnings::deferred();
-                let decoded =
-                    protocol::decode_prop(id, tag, name, compat::Value::new(value), &mut warnings)?;
+                let decoded = protocol::decode_prop(
+                    id,
+                    tag,
+                    name,
+                    compat::Value::new(value.clone()),
+                    &mut warnings,
+                )?;
                 self.warnings.borrow_mut().merge(warnings);
                 if let Some(op) = decoded {
-                    self.bindings.ops.borrow_mut().push(op);
+                    let sent = if tag == Some(Tag::Input)
+                        && let Op::SetProp {
+                            prop: Prop::Value(text),
+                            ..
+                        } = &op
+                    {
+                        self.keep_text(slot, id, args.index(3)?.truthy().then_some(text))
+                    } else {
+                        true
+                    };
+                    if sent {
+                        self.bindings.ops.borrow_mut().push(op);
+                    }
                 }
                 Ok(Value(0))
             }
             304 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let text = args
                     .index(1)?
                     .as_string()
@@ -764,7 +916,7 @@ impl Dom {
                 Ok(Value(0))
             }
             305 | 309 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let name = args
                     .index(1)?
                     .as_string()
@@ -791,7 +943,7 @@ impl Dom {
                 Ok(Value(0))
             }
             308 => {
-                let parent = Self::id(&args.index(0)?)?;
+                let parent = Self::id(args.index(0)?)?;
                 let value = args.index(1)?;
                 let old = args.index(2)?;
                 let before = args.index(3)?.node();
@@ -799,7 +951,7 @@ impl Dom {
                     .map(|index| old.index(index))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut next = Vec::new();
-                self.flatten(value, &previous, &mut next, 0)?;
+                self.flatten(value.clone(), &previous, &mut next, 0)?;
                 let next_ids = next.iter().map(Self::id).collect::<Result<Vec<_>, _>>()?;
                 let prev_ids = previous
                     .iter()
@@ -866,8 +1018,8 @@ impl Dom {
                 Value::array(next)
             }
             306 => {
-                let parent = Self::id(&args.index(0)?)?;
-                let child = Self::id(&args.index(1)?)?;
+                let parent = Self::id(args.index(0)?)?;
+                let child = Self::id(args.index(1)?)?;
                 self.remove_child(parent, child)?;
                 Ok(Value(0))
             }

@@ -539,3 +539,130 @@ mod hit_slop {
         assert_eq!(hit_slop(&seen, widen), EdgeInsets::default());
     }
 }
+
+fn local_direction_toggles(axis: Option<Axis>, local_rtl: bool) -> impl IntoElement {
+    let marks = signal([false, true, false, false]);
+    let mark = move |i: usize| {
+        toggle()
+            .pressed(move || marks.get()[i])
+            .disabled(i == 2)
+            .accessibility_label(MARKS[i])
+            .on_change(move |next: &bool| marks.update(|m| m[i] = *next))
+            .child(text(&MARKS[i][..1]))
+    };
+    view()
+        .w(px(390.0))
+        .child(
+            view()
+                .direction(if local_rtl {
+                    LayoutDirection::Rtl
+                } else {
+                    LayoutDirection::Ltr
+                })
+                .child(
+                    toggle_group()
+                        .when_some(axis, |group, axis| group.axis(axis))
+                        .when(axis != Some(Axis::Vertical), |group| group.flex_row())
+                        .child(mark(0))
+                        .child(mark(1))
+                        .child(mark(2))
+                        .child(mark(3)),
+                ),
+        )
+        .child(text(move || {
+            let on: Vec<_> = (0..4)
+                .filter(|&i| marks.get()[i])
+                .map(|i| MARKS[i])
+                .collect();
+            format!(
+                "local-marks:{}",
+                if on.is_empty() {
+                    "none".into()
+                } else {
+                    on.join(",")
+                }
+            )
+        }))
+}
+
+#[test]
+fn local_rtl_horizontal_toggle_group_trades_left_and_right() {
+    #[component]
+    fn LocalRtlHorizontalToggles() -> impl IntoElement {
+        local_direction_toggles(Some(Axis::Horizontal), true)
+    }
+    let mut app = start_in::<LocalRtlHorizontalToggles>(false);
+    let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert!(bounds("role:button[Underline]").left() < bounds("role:button[Italic]").left());
+    app.press_key("tab").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Italic,Underline").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Underline").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Italic,Underline").unwrap();
+}
+
+#[test]
+fn local_rtl_unspecified_toggle_group_trades_left_and_right_and_keeps_up_and_down() {
+    #[component]
+    fn LocalRtlAutoToggles() -> impl IntoElement {
+        local_direction_toggles(None, true)
+    }
+    let mut app = start_in::<LocalRtlAutoToggles>(false);
+    app.press_key("tab").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Italic,Underline").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Underline").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:none").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Italic").unwrap();
+}
+
+#[test]
+fn root_rtl_with_local_ltr_horizontal_toggle_group_keeps_right_as_next() {
+    #[component]
+    fn LocalLtrInRtlToggles() -> impl IntoElement {
+        local_direction_toggles(Some(Axis::Horizontal), false)
+    }
+    let mut app = start_in::<LocalLtrInRtlToggles>(true);
+    let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert!(bounds("role:button[Underline]").left() > bounds("role:button[Italic]").left());
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Italic,Underline").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Underline").unwrap();
+}
+
+#[test]
+fn local_rtl_vertical_toggle_group_keeps_up_and_down_and_ignores_left_and_right() {
+    #[component]
+    fn LocalRtlVerticalToggles() -> impl IntoElement {
+        local_direction_toggles(Some(Axis::Vertical), true)
+    }
+    let mut app = start_in::<LocalRtlVerticalToggles>(false);
+    app.press_key("tab").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:none").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Underline").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:local-marks:Italic,Underline").unwrap();
+}

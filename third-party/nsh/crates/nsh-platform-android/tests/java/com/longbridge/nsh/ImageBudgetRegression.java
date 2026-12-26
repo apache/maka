@@ -318,7 +318,9 @@ public final class ImageBudgetRegression extends Instrumentation {
 
     /** IMAGE {@code id}: the pixel buffer at objects[0], cover, no placeholder, blur 0, the default fade and smooth rendering. */
     private static byte[] pixelImage(int id) {
-        return words(8, id, 0, 0, -1, 0, Float.floatToIntBits(-1), 0, 0, 0, 0, 1, 0);
+        int one = Float.floatToIntBits(1);
+        // The last six: the declared size and the density of the source, then of the placeholder.
+        return words(8, id, 0, 0, -1, 0, Float.floatToIntBits(-1), 0, 0, 0, 0, 1, 0, 0, 0, one, 0, 0, one);
     }
 
     /** The colour {@code image} draws at its centre, laid out at 8 × 8. */

@@ -100,6 +100,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_pluginStart<'local>(
     let props = PluginSurfaceProps {
         source,
         content_hash,
+        media: None,
         limits: PluginSurfaceLimits {
             heap_mb: (heap_mb >= 0).then_some(heap_mb as u32),
             stack_kb: (stack_kb >= 0).then_some(stack_kb as u32),

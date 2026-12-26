@@ -259,12 +259,12 @@ pub(crate) async fn generate_remote_image(
     .await
     .map_err(|e| e.to_string())?;
     for img in &reference_images {
-        write_blob_cancellable(&mut writer, &img.bytes, &cancellation)
+        write_blob_cancellable(&mut writer, &img.bytes, cancellation)
             .await
             .map_err(|e| e.to_string())?;
     }
     if let Some(mask) = &mask {
-        write_blob_cancellable(&mut writer, &mask.bytes, &cancellation)
+        write_blob_cancellable(&mut writer, &mask.bytes, cancellation)
             .await
             .map_err(|e| e.to_string())?;
     }
