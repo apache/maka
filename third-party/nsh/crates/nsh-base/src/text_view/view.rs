@@ -958,6 +958,18 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             .context_menu
             .with(|items| items.iter().any(|item| item.visible_for(None)))
     });
+    let has_content_style = computed(move || props.content_style.with(Option::is_some));
+    // Virtualize in parent-viewport mode only when requested, or by default
+    // when source-addressed reading or explicit list content styling is active;
+    // non-virtualized TextViews keep regular flex-column layout so they size
+    // naturally inside shrink-to-fit containers while retaining `source_id`
+    // text anchors.
+    let virtualized = computed(move || {
+        props
+            .virtualized
+            .get()
+            .unwrap_or_else(|| props.source_id.with(Option::is_some) || has_content_style.get())
+    });
     view()
         .flex_col()
         .text_size(px(BODY_SIZE))
@@ -985,12 +997,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         .collect::<Vec<_>>()
                 })
             });
-            // Virtualize in parent-viewport mode only when requested, or by
-            // default when source-addressed reading or explicit list content
-            // styling is active; non-virtualized TextViews keep regular
-            // flex-column layout so they size naturally inside shrink-to-fit
-            // containers while still attaching `source_id` text anchors.
-            let virtualized = text_view_virtualized(&props);
+            let virtualized = virtualized.get();
             let block_offsets = computed(move || {
                 document.with(|d| {
                     let mut out = Vec::with_capacity(d.blocks.len() + 1);
@@ -1043,6 +1050,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     math_loaded,
                     found,
                     row_stream.clone(),
+                    virtualized,
                 );
                 match item.get_untracked() {
                     DocumentRow::Block(_, index, initial) => {
@@ -1299,7 +1307,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                             .collect::<Vec<_>>()
                     })
                 });
-                let has_content_style = props.content_style.with(Option::is_some);
+                let has_content_style = has_content_style.get();
                 view()
                     .when_some(text_menu.clone(), |v, menu| v.on_context_menu(menu))
                     .flex_col()
@@ -1681,6 +1689,7 @@ impl InheritedDone {
 #[derive(Clone)]
 struct Cx {
     selectable: bool,
+    virtualized: bool,
     props: TextViewProps,
     source: DocumentState,
     choices: BlockChoices,
@@ -1736,9 +1745,11 @@ impl Cx {
         math_loaded: Signal<bool>,
         found: Found,
         stream: super::stream::StreamController,
+        virtualized: bool,
     ) -> Self {
         Self {
             selectable: props.selectable.get(),
+            virtualized,
             props: *props,
             source,
             choices,
@@ -1782,6 +1793,7 @@ impl Cx {
             self.math_loaded,
             self.found.clone(),
             self.stream.clone(),
+            self.virtualized,
         );
         next.stream_active = self.stream_active;
         next.stream_block_start = self.stream_block_start;
@@ -4537,46 +4549,16 @@ impl Cx {
     /// Images that stand alone (a paragraph or a cell with no text), one
     /// under another.
     fn image_column(&self, images: &[ImageOnly<'_>], key: &str) -> View {
-        let width = signal(px(0.0));
-        if is_terminal() {
-            return view()
-                .flex_col()
-                .items_start()
-                .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
-                .children(images.iter().enumerate().map(|(i, (image, link, _))| {
-                    let link = link.map(|(url, title)| {
-                        (
-                            SharedString::from(url.to_owned()),
-                            title.map(|t| SharedString::from(t.to_owned())),
-                        )
-                    });
-                    self.image(
-                        image,
-                        link,
-                        ImageFlow::Block(Some(width)),
-                        &format!("{key}.{i}"),
-                    )
-                }));
-        }
-        let virtualized = text_view_virtualized(&self.props);
-        if !virtualized {
-            return view().flex_col().w_full().items_start().children(
-                images.iter().enumerate().map(|(i, (image, link, _))| {
-                    let link = link.map(|(url, title)| {
-                        (
-                            SharedString::from(url.to_owned()),
-                            title.map(|t| SharedString::from(t.to_owned())),
-                        )
-                    });
-                    self.image(image, link, ImageFlow::Block(None), &format!("{key}.{i}"))
-                }),
-            );
-        }
+        let terminal = is_terminal();
+        let width = self.virtualized.then(|| signal(px(0.0)));
+        let flow = ImageFlow::Block(width);
         view()
             .flex_col()
-            .w_full()
+            .when(!terminal, |v| v.w_full())
             .items_start()
-            .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+            .when_some(width, |v, width| {
+                v.on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+            })
             .children(images.iter().enumerate().map(|(i, (image, link, source))| {
                 let link = link.map(|(url, title)| {
                     (
@@ -4584,16 +4566,15 @@ impl Cx {
                         title.map(|t| SharedString::from(t.to_owned())),
                     )
                 });
-                let image = self.image(
-                    image,
-                    link,
-                    ImageFlow::Block(Some(width)),
-                    &format!("{key}.{i}"),
-                );
+                let image = self.image(image, link, flow, &format!("{key}.{i}"));
+                if terminal {
+                    return image;
+                }
                 match source {
                     Some(segments) => self
                         .source(
                             text("")
+                                .when(!self.virtualized, |t| t.w_full().max_w(relative(1.0)))
                                 .when(self.selectable, |t| t.select_text())
                                 .child(image),
                             segments.to_vec(),
@@ -4941,18 +4922,11 @@ impl IntoTooltip for LinkImageHint {
     }
 }
 
-/// Whether a `TextView` uses parent-viewport list virtualization.
-fn text_view_virtualized(props: &TextViewProps) -> bool {
-    props.virtualized.get().unwrap_or_else(|| {
-        props.source_id.with(Option::is_some) || props.content_style.with(Option::is_some)
-    })
-}
-
 /// Where an image is laid out.
 #[derive(Debug, Clone, Copy)]
 enum ImageFlow {
     /// On its own: a block, with an explicit measured column width in
-    /// virtualized/terminal mode, or `None` in non-virtualized flex layout.
+    /// virtualized mode, or `None` in non-virtualized flex layout.
     Block(Option<Signal<Points>>),
     /// In text whose lines are this tall.
     Inline(f32),

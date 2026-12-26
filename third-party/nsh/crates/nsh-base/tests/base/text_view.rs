@@ -6348,3 +6348,284 @@ fn non_virtualized_text_view_sizes_to_content_inside_shrink_to_fit_bubbles() {
         bounds_of(&app, "img:b-image-wide")
     );
 }
+
+#[component]
+fn NonVirtualizedTerminalImageBubbles() -> impl IntoElement {
+    let bubble_image = |id: &'static str, img_id: &'static str, img_w: f32, md: &'static str| {
+        view()
+            .test_id(id)
+            .self_end()
+            .max_w(relative(0.78))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(
+                text_view()
+                    .source_id(id)
+                    .virtualized(false)
+                    .content_style(nsh_core::ListContentStyle {
+                        row_gap: px(16.0),
+                        ..Default::default()
+                    })
+                    .render_image(
+                        move |InContext(img, _ctx): &InContext<
+                            nsh_base::text_view::Image,
+                            nsh_base::TextViewImageContext,
+                        >| {
+                            view()
+                                .test_id(img_id)
+                                .w(px(img_w))
+                                .max_w(relative(1.0))
+                                .h(px(120.0))
+                                .label(img.alt.clone())
+                        },
+                    )
+                    .markdown(md),
+            )
+    };
+    view()
+        .flex_col()
+        .w(px(800.0))
+        .gap(px(8.0))
+        .child(bubble_image(
+            "t-image-only",
+            "img:t-image-only",
+            240.0,
+            "![Photo](https://example.com/a.png)",
+        ))
+        .child(bubble_image(
+            "t-image-wide",
+            "img:t-image-wide",
+            900.0,
+            "![Wide](https://example.com/w.png)",
+        ))
+}
+
+#[test]
+fn non_virtualized_terminal_block_images_do_not_collapse_inside_shrink_to_fit_bubbles() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(800.0)),
+        environment: nsh_engine::Environment {
+            idiom: Idiom::Terminal,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<
+            NonVirtualizedTerminalImageBubbles,
+        >())
+    })
+    .unwrap();
+    app.wait_for("id:img:t-image-only").unwrap();
+    let max_bubble = px(800.0 * 0.78);
+    assert_eq!(bounds_of(&app, "img:t-image-only").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "t-image-only").size.width, px(272.0));
+    assert!(
+        bounds_of(&app, "img:t-image-wide").size.width <= max_bubble - px(31.0),
+        "wide terminal image should clamp inside bubble padding: {:?}",
+        bounds_of(&app, "img:t-image-wide")
+    );
+    let wide = bounds_of(&app, "t-image-wide");
+    assert!(
+        wide.size.width <= max_bubble + px(1.0) && wide.size.width > px(500.0),
+        "wide terminal bubble should cap near {max_bubble:?}, got {wide:?}"
+    );
+}
+
+#[component]
+fn NonVirtualizedBlockImageAnchor() -> impl IntoElement {
+    let list_ref = element_ref();
+    let spacer = signal(px(200.0));
+    let scrolled = signal(0.0f32);
+    view()
+        .flex_col()
+        .size_full()
+        .child(
+            view()
+                .flex_row()
+                .h(px(20.0))
+                .child(
+                    view()
+                        .test_id("jump")
+                        .w(px(60.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            list_ref.scroll_to(nsh_core::geometry::point(px(0.0), px(220.0)), false)
+                        })
+                        .child(text("Jump")),
+                )
+                .child(
+                    view()
+                        .test_id("grow")
+                        .w(px(60.0))
+                        .h(px(20.0))
+                        .on_press(move || spacer.set(px(260.0)))
+                        .child(text("Grow")),
+                )
+                .child(text(move || format!("scrolled {:.1}", scrolled.get()))),
+        )
+        .child(
+            list(
+                move || 3usize,
+                move |row| {
+                    let row = row.index();
+                    match row {
+                        0 => view().w_full().h(move || spacer.get()).into_element(),
+                        1 => view()
+                            .w_full()
+                            .child(
+                                text_view()
+                                    .source_id("img-anchor")
+                                    .virtualized(false)
+                                    .render_image(
+                                        |InContext(img, _ctx): &InContext<
+                                            nsh_base::text_view::Image,
+                                            nsh_base::TextViewImageContext,
+                                        >| {
+                                            view()
+                                                .test_id("anchored-img")
+                                                .w(px(240.0))
+                                                .max_w(relative(1.0))
+                                                .h(px(400.0))
+                                                .label(img.alt.clone())
+                                        },
+                                    )
+                                    .markdown("![Anchored](https://example.com/a.png)"),
+                            )
+                            .into_element(),
+                        _ => view().w_full().h(px(400.0)).into_element(),
+                    }
+                },
+            )
+            .element_ref(&list_ref)
+            .flex_grow(1.0)
+            .min_h(px(0.0))
+            .w_full()
+            .on_scroll(move |e: &nsh_core::element::ScrollEvent| scrolled.set(e.offset.y.0)),
+        )
+}
+
+#[test]
+fn non_virtualized_block_image_retains_reading_source_anchor() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(500.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NonVirtualizedBlockImageAnchor>())
+    })
+    .unwrap();
+    app.wait_for("id:anchored-img").unwrap();
+    let scrolled = |screen: &nsh_testing::Screen| {
+        screen.texts().into_iter().find_map(|text| {
+            text.strip_prefix("scrolled ")
+                .and_then(|value| value.parse::<f32>().ok())
+        })
+    };
+    app.press("id:jump").unwrap();
+    app.wait_until(
+        "scroll offset reaches 220",
+        std::time::Duration::from_secs(5),
+        |screen| scrolled(screen).is_some_and(|y| (y - 220.0).abs() <= 1.0),
+    )
+    .unwrap();
+    let img_y_before = bounds_of(&app, "anchored-img").origin.y;
+    app.press("id:grow").unwrap();
+    app.wait_until(
+        "reading anchor shifts scroll by +60pt when header grows",
+        std::time::Duration::from_secs(5),
+        |screen| scrolled(screen).is_some_and(|y| (y - 280.0).abs() <= 1.0),
+    )
+    .unwrap();
+    let img_y_after = bounds_of(&app, "anchored-img").origin.y;
+    assert!(
+        (img_y_after - img_y_before).abs() <= px(1.0),
+        "block image should stay anchored at {img_y_before:?}, moved to {img_y_after:?}"
+    );
+}
+
+#[component]
+fn NonVirtualizedContentStyleUpdate() -> impl IntoElement {
+    let mounts =
+        (*engine_context::<Arc<std::sync::atomic::AtomicUsize>>().expect("mount counter")).clone();
+    let style = signal(Some(nsh_core::ListContentStyle {
+        row_gap: px(8.0),
+        padding: nsh_core::Edges::all(px(0.0)),
+        ..Default::default()
+    }));
+    let height = signal(0.0f32);
+    view()
+        .flex_col()
+        .w(px(500.0))
+        .child(
+            view()
+                .test_id("update-style")
+                .h(px(20.0))
+                .on_press(move || {
+                    style.set(Some(nsh_core::ListContentStyle {
+                        row_gap: px(24.0),
+                        padding: nsh_core::Edges::all(px(12.0)),
+                        ..Default::default()
+                    }));
+                }),
+        )
+        .child(text(move || format!("doc-height {:.1}", height.get())))
+        .child(
+            view()
+                .test_id("doc-box")
+                .on_layout(move |frame: &Bounds<Points>| height.set(frame.size.height.0))
+                .child(
+                    text_view()
+                        .source_id("style-update")
+                        .virtualized(false)
+                        .content_style(move || style.get())
+                        .render_image(
+                            move |InContext(img, _ctx): &InContext<
+                                nsh_base::text_view::Image,
+                                nsh_base::TextViewImageContext,
+                            >| {
+                                mounts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                view()
+                                    .test_id("counted-img")
+                                    .w(px(120.0))
+                                    .max_w(relative(1.0))
+                                    .h(px(40.0))
+                                    .label(img.alt.clone())
+                            },
+                        )
+                        .markdown(
+                            "first
+
+![Photo](https://example.com/a.png)
+
+last",
+                        ),
+                ),
+        )
+}
+
+#[test]
+fn updating_non_virtualized_content_style_does_not_remount_blocks() {
+    let mounts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(500.0), px(600.0)),
+        context: nsh_engine::EngineContext::default().with(mounts.clone()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NonVirtualizedContentStyleUpdate>())
+    })
+    .unwrap();
+    app.wait_for("id:counted-img").unwrap();
+    assert_eq!(mounts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let height_of = |screen: &nsh_testing::Screen| {
+        screen.texts().into_iter().find_map(|text| {
+            text.strip_prefix("doc-height ")
+                .and_then(|value| value.parse::<f32>().ok())
+        })
+    };
+    let height_before = height_of(app.screen()).expect("initial doc-height");
+    app.press("id:update-style").unwrap();
+    app.wait_until(
+        "content_style update increases doc-box height",
+        std::time::Duration::from_secs(5),
+        |screen| height_of(screen).is_some_and(|h| h >= height_before + 40.0),
+    )
+    .unwrap();
+    assert_eq!(
+        mounts.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "updating content_style must not tear down and remount TextView blocks"
+    );
+}

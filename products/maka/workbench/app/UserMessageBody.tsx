@@ -33,6 +33,13 @@ import {
   userMessagePreviewLines,
 } from '../../../../plugins/shared/userMessagePreview';
 
+export function userMessagePreviewText(text: string): string | null {
+  return userMessagePreview(
+    text.replace(roomInvitation, () => tr('Room invitation')),
+    windowSize().width < 600,
+  );
+}
+
 export function UserMessageBody(props: {
   text(): string;
   expanded: Signal<boolean>;
@@ -40,12 +47,7 @@ export function UserMessageBody(props: {
   menu?(body: JSX.Element): JSX.Element;
   onCollapse?(): void;
 }) {
-  const preview = computed(() =>
-    userMessagePreview(
-      props.text().replace(roomInvitation, () => tr('Room invitation')),
-      windowSize().width < 600,
-    ),
-  );
+  const preview = computed(() => userMessagePreviewText(props.text()));
   const expanded = () => props.expanded();
   const label = () => (expanded() ? tr('Collapse message') : tr('Expand message'));
   const previewBody = () => (

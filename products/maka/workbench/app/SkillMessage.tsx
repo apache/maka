@@ -37,6 +37,7 @@ export function SkillMessage(props: {
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
   openSession?(sessionId: string): void;
+  virtualized?: boolean;
   menu?(body: JSX.Element): JSX.Element;
   selection?: MessageSelection;
 }) {
@@ -116,7 +117,7 @@ export function SkillMessage(props: {
         sourceId={props.sourceId}
         sessionId={props.sessionId}
         interactiveBlocks={false}
-        virtualized={false}
+        virtualized={props.virtualized}
         openLink={props.openLink}
         userScroll={props.userScroll}
         menu={props.menu}

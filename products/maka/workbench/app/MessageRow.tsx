@@ -50,7 +50,7 @@ import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import { isInvitationOnly } from './RoomInviteCard';
 import { formatGuestAgentName } from './roomMessage';
-import { UserMessageBody } from './UserMessageBody';
+import { UserMessageBody, userMessagePreviewText } from './UserMessageBody';
 import { useLiveMessageStyle } from './roomMotion';
 import {
   animateDisclosure,
@@ -390,6 +390,14 @@ export function MessageRow({
         const actionRow = () => iconActions() || quickDetails();
         const sourceId = () => `${sessionId}/${rowKey(row())}`;
         const userPresentation = computed(() => userMessagePresentation(row()));
+        const userMarkdownVirtualized = computed(
+          () =>
+            row().role === 'user' &&
+            userPresentation().kind === 'markdown' &&
+            !isInvitationOnly(row().text) &&
+            expanded() &&
+            userMessagePreviewText(row().text) !== null,
+        );
         const sender = () => {
           const value = row();
           if (value.role !== 'user' || (value.origin?.kind === 'room' && value.origin.rootId))
@@ -1168,6 +1176,7 @@ export function MessageRow({
                       style={{
                         alignSelf: compactChat ? 'center' : 'flex-end',
                         maxWidth: '78%',
+                        width: userMarkdownVirtualized() ? '78%' : undefined,
                         alignItems: 'flex-end',
                         gap: 6,
                       }}
@@ -1221,7 +1230,9 @@ export function MessageRow({
                             width:
                               userPresentation().kind === 'markdown' && isInvitationOnly(row().text)
                                 ? 352
-                                : undefined,
+                                : userMarkdownVirtualized()
+                                  ? '100%'
+                                  : undefined,
                             paddingHorizontal: 14,
                             paddingVertical: compactChat ? 7 : 8,
                             gap: 6,
@@ -1256,6 +1267,7 @@ export function MessageRow({
                               presentation={userPresentation}
                               sourceId={sourceId()}
                               sessionId={sessionId}
+                              virtualized={userMarkdownVirtualized() ? undefined : false}
                               openSession={openSession}
                               openLink={openLink}
                               userScroll={userScroll}

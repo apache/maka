@@ -158,6 +158,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   byte offsets and reading anchors through Markdown rendering and repair.
   `TextView.headingOffset` reports the laid-out top of a heading by block
   index without switching the document to a virtual list.
+  `TextView.virtualized` allows opting out of parent-viewport list
+  virtualization while keeping `sourceId` text anchors, `contentStyle` spacing
+  and padding, and non-circular flex layout for block images inside
+  shrink-to-fit containers (desktop and terminal).
   Custom Markdown image renderers expose their own accessible
   controls instead of a labelled wrapper that hides them from screen readers.
   List `viewabilityConfig.viewportInset` excludes floating chrome from the
