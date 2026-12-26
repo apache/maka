@@ -21,7 +21,8 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { computed, inputAction, View } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
-import { filterAcpCandidates, type ExternalAgentSettingsOwner } from './externalAgentSettingsState';
+import { filterAcpCandidates, resolveConfiguredAcpCandidateId } from './externalAgentCore';
+import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { InlineCallout } from './Feedback';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
@@ -357,36 +358,53 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
             of={filteredCandidates()}
             key={(candidate) => `${candidate.executable}\0${candidate.args.join('\0')}`}
           >
-            {(candidate) => (
-              <SettingsRow
-                label={candidate().name}
-                description={[candidate().executable, ...candidate().args].join(' ')}
-                trailing={
-                  candidate().configured ? (
-                    <SettingsButton
-                      label={tr('Configured')}
-                      tone="quiet"
-                      disabled
-                      onPress={inputAction(owner.useAcpCandidate, {
-                        ...owner.action(),
-                        candidate: candidate(),
-                      })}
-                    />
-                  ) : (
-                    <SettingsButton
-                      label={tr('Use')}
-                      accessibilityLabel={tr('Use {name}', { name: candidate().name })}
-                      tone="quiet"
-                      disabled={owner.disabled()}
-                      onPress={inputAction(owner.useAcpCandidate, {
-                        ...owner.action(),
-                        candidate: candidate(),
-                      })}
-                    />
-                  )
-                }
-              />
-            )}
+            {(candidate) => {
+              const configuredId = () =>
+                resolveConfiguredAcpCandidateId(candidate(), owner.runtimes());
+              return (
+                <SettingsRow
+                  label={candidate().name}
+                  description={[candidate().executable, ...candidate().args].join(' ')}
+                  status={configuredId() ? tr('Configured') : undefined}
+                  tone={configuredId() || candidate().configured ? 'muted' : undefined}
+                  trailing={
+                    configuredId() ? (
+                      <SettingsButton
+                        label={tr('Edit')}
+                        accessibilityLabel={tr('Edit {name}', { name: candidate().name })}
+                        tone="quiet"
+                        disabled={owner.disabled()}
+                        onPress={inputAction(owner.openEditAcp, {
+                          ...owner.action(),
+                          runtime: configuredId()!,
+                        })}
+                      />
+                    ) : candidate().configured ? (
+                      <SettingsButton
+                        label={tr('Configured')}
+                        tone="quiet"
+                        disabled
+                        onPress={inputAction(owner.useAcpCandidate, {
+                          ...owner.action(),
+                          candidate: candidate(),
+                        })}
+                      />
+                    ) : (
+                      <SettingsButton
+                        label={tr('Use')}
+                        accessibilityLabel={tr('Use {name}', { name: candidate().name })}
+                        tone="quiet"
+                        disabled={owner.disabled()}
+                        onPress={inputAction(owner.useAcpCandidate, {
+                          ...owner.action(),
+                          candidate: candidate(),
+                        })}
+                      />
+                    )
+                  }
+                />
+              );
+            }}
           </Each>
         </SettingsSection>
       </If>

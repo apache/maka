@@ -7008,6 +7008,7 @@ export interface AgentExternalAcpCandidate {
   executable: string;
   args: string[];
   configured: boolean;
+  configuredId?: string | null;
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.

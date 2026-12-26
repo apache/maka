@@ -1162,6 +1162,7 @@
   "Earlier messages": "Более ранние сообщения",
   "Earlier settings actions must be resolved before another change.": "Перед новым изменением необходимо завершить предыдущие действия с настройками.",
   "Edit": "Редактировать",
+  "Edit {name}": "Изменить {name}",
   "Edit /{name}": "Редактировать /{name}",
   "Edit ACP agent": "Edit ACP agent",
   "Edit Goal": "Изменить цель",

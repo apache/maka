@@ -15359,6 +15359,9 @@ export const contracts: {
                   configured: {
                     type: 'boolean',
                   },
+                  configuredId: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['name', 'executable', 'args', 'configured'],

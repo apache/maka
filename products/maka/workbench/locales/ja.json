@@ -1162,6 +1162,7 @@
   "Earlier messages": "以前のメッセージ",
   "Earlier settings actions must be resolved before another change.": "別の変更を行う前に、以前の設定操作を解決する必要があります。",
   "Edit": "編集",
+  "Edit {name}": "{name} を編集",
   "Edit /{name}": "/{name} を編集",
   "Edit ACP agent": "Edit ACP agent",
   "Edit Goal": "目標を編集",
