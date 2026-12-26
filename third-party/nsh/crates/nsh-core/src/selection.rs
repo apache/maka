@@ -1390,10 +1390,15 @@ pub fn reading_order(runs: &[(Bounds<Points>, Range<usize>)]) -> Option<Vec<usiz
     Some(out)
 }
 
-/// Puts `items[start..]` in `order` ([`reading_order`]'s indices).
+/// Puts the items from `start` that `order` lists ([`reading_order`]'s
+/// indices) in that order. The items after them stay where they are: Android
+/// lists every text before it orders the first group.
 pub fn reorder<T>(items: &mut Vec<T>, start: usize, order: &[usize]) {
-    let mut taken: Vec<Option<T>> = items.drain(start..).map(Some).collect();
-    items.extend(order.iter().filter_map(|&i| taken[i - start].take()));
+    let mut taken: Vec<Option<T>> = items.drain(start..start + order.len()).map(Some).collect();
+    items.splice(
+        start..start,
+        order.iter().filter_map(|&i| taken[i - start].take()),
+    );
 }
 
 /// The virtual list rows a selection keeps rendered: the nodes of the
@@ -3646,6 +3651,10 @@ mod tests {
         let shifted: Vec<usize> = order.iter().map(|i| i + 1).collect();
         reorder(&mut items, 1, &shifted);
         assert_eq!(items, ["x", "a", "b", "c1", "c2"]);
+        // Texts listed after the group stay behind it.
+        let mut items = vec!["x", "c1", "c2", "a", "b", "y", "z"];
+        reorder(&mut items, 1, &shifted);
+        assert_eq!(items, ["x", "a", "b", "c1", "c2", "y", "z"]);
         // Already in order, a row, an overlay: mount order.
         let in_order = [
             (frame(0.0, 0.0, 10.0), 0..1),

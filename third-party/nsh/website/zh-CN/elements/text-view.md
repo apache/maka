@@ -504,10 +504,10 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 `Highlighted` 和 `MathView`（Rust 中是 `highlighted` 和 `math_view`）代表应用自己的组件（高亮器、公式渲染器，或应用 Rust crate 中的组件）。没有 `renderMath` 时，`TextView` 自己排版公式（`math` 和 `mathBlock` 部件）：支持 KaTeX 的 TeX 语法并使用 KaTeX 字体，字号与颜色跟随文本，在各平台上效果一致；无法解析的 TeX 以等宽字体显示其源码。
 
-复制选中的段落时，文字中的公式（`$…$`）给出它的源码 `$x^2$`。公式块（`$$…$$`）不在文字中，复制时仍不包含。`renderMath` 返回的视图把源码设为它的
-[`copyText`](./text.md#行内视图和图片)，复制时也会保留公式：
+复制选区时，排版的行内公式（`$…$`）输出为 `$x^2$`，排版的公式块（`$$…$$`）输出为 `"$$\nx^2\n$$"`。无法排版的 TeX 按原始源码复制，不加 `$` 分隔符。使用 `renderMath` 时，在返回的行内视图上设置
+[`copyText`](./text.md#行内视图和图片) 即可在复制时保留源码：
 `` renderMath={(math) => <MathView tex={math.tex} copyText={`$${math.tex}$`} />} ``（Rust 中为
-`.copy_text(format!("${}$", math.tex))`）。
+`.copy_text(format!("${}$", math.tex))`）。由 `renderMath` 渲染的公式块是独立视图，不包含在复制结果中。
 
 <a id="markdown-extensions"></a>
 

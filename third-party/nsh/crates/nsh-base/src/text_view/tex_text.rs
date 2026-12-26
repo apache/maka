@@ -5,14 +5,23 @@
 //! commands their content, `\frac{a}{b}` `a/b`, spacing a space; a command
 //! it does not know stays as written, its arguments read on.
 
+/// How deep groups, scripts and commands nest: the reader recurses into each.
+/// A formula past it shows as its source.
+const MAX_DEPTH: usize = 128;
+
 /// `tex` as plain text.
 pub(super) fn tex_text(tex: &str) -> String {
     let mut out = String::with_capacity(tex.len());
-    Reader {
+    let mut reader = Reader {
         chars: tex.chars().collect(),
         at: 0,
+        depth: 0,
+        too_deep: false,
+    };
+    reader.group_until(None, &mut out);
+    if reader.too_deep {
+        return tex.trim().to_owned();
     }
-    .group_until(None, &mut out);
     // Spacing commands and the source's own spaces leave runs of spaces.
     let mut text = String::with_capacity(out.len());
     for c in out.trim().chars() {
@@ -27,6 +36,10 @@ pub(super) fn tex_text(tex: &str) -> String {
 struct Reader {
     chars: Vec<char>,
     at: usize,
+    /// How many groups and arguments are being read.
+    depth: usize,
+    /// The formula nests past [`MAX_DEPTH`]: nothing more is read.
+    too_deep: bool,
 }
 
 impl Reader {
@@ -34,8 +47,27 @@ impl Reader {
         self.chars.get(self.at).copied()
     }
 
+    /// One level deeper; `false`, and at the end, past [`MAX_DEPTH`].
+    fn enter(&mut self) -> bool {
+        if self.depth >= MAX_DEPTH {
+            self.too_deep = true;
+            self.at = self.chars.len();
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
     /// Reads into `out` until `close` (or the end), consuming it.
     fn group_until(&mut self, close: Option<char>, out: &mut String) {
+        if !self.enter() {
+            return;
+        }
+        self.read_until(close, out);
+        self.depth -= 1;
+    }
+
+    fn read_until(&mut self, close: Option<char>, out: &mut String) {
         while let Some(c) = self.peek() {
             self.at += 1;
             match c {
@@ -65,7 +97,10 @@ impl Reader {
             }
             Some('\\') => {
                 self.at += 1;
-                self.command(&mut arg);
+                if self.enter() {
+                    self.command(&mut arg);
+                    self.depth -= 1;
+                }
             }
             Some(c) => {
                 self.at += 1;
@@ -313,5 +348,28 @@ mod tests {
         assert_eq!(tex_text(r"x^2 + y_1 \le \sqrt{a+b}"), "x² + y₁ ≤ √(a+b)");
         assert_eq!(tex_text(r"\alpha \times \beta"), "α × β");
         assert_eq!(tex_text(r"e^{i\pi}"), "e^(iπ)");
+    }
+
+    /// Nesting, by a group, a script or a command, is read to a depth: past
+    /// it the formula is its source, on the stack of a small thread too.
+    #[test]
+    fn a_deeply_nested_formula_shows_as_its_source() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let nest = |open: &str, n: usize| format!("{}x", open.repeat(n));
+                assert_eq!(tex_text(&nest("{", 100)), "x");
+                assert_eq!(tex_text(&nest(r"\text ", 100)), "x");
+                for open in ["{", "^{", r"\sqrt", r"\sqrt{", r"\frac{1}", "_{{"] {
+                    let source = nest(open, 100_000);
+                    assert_eq!(tex_text(&source), source, "{open}");
+                }
+                // What follows a deep group is not read into the text.
+                let source = format!("{}y^2", "{".repeat(200) + &"}".repeat(200));
+                assert_eq!(tex_text(&source), source);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

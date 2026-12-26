@@ -604,6 +604,7 @@ fn cursor_name(cursor: Cursor) -> Option<&'static str> {
         Cursor::NwResize => "nw-resize",
         Cursor::SeResize => "se-resize",
         Cursor::SwResize => "sw-resize",
+        Cursor::VerticalText => "vertical-text",
         Cursor::None => "none",
     })
 }
@@ -4549,6 +4550,7 @@ mod tests {
         assert_eq!(cursor_name(Cursor::NotAllowed), Some("not-allowed"));
         assert_eq!(cursor_name(Cursor::NwseResize), Some("nwse-resize"));
         assert_eq!(cursor_name(Cursor::NeswResize), Some("nesw-resize"));
+        assert_eq!(cursor_name(Cursor::VerticalText), Some("vertical-text"));
     }
 
     #[test]

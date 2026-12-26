@@ -1175,6 +1175,11 @@ final class Mounter {
                                     new Object[] {(double) loaded, (double) total});
                         }
                     }
+
+                    @Override
+                    public void changed(String uri) {
+                        imageChanged(self[0], uri);
+                    }
                 }, (image, error) -> placeholderDone(self[0], image));
                 self[0].mounter = this;
                 v = self[0];
@@ -4015,6 +4020,11 @@ final class Mounter {
         int maxPx = Math.max(width, height), coverWidth = cover ? width : 0, coverHeight = cover ? height : 0;
         if (side <= image.sharpenedSide || !shown.coarserThan(side)) return;
         image.sharpenedSide = side;
+        decodeAgain(image, maxPx, coverWidth, coverHeight);
+    }
+
+    /** Requests the source of {@code image} again; the one shown stays until then, and the app hears of nothing. */
+    private void decodeAgain(ImageBox image, int maxPx, int coverWidth, int coverHeight) {
         image.sharpening = true;
         image.requestedPx = maxPx;
         image.coverWidth = coverWidth;
@@ -4025,6 +4035,24 @@ final class Mounter {
         image.requestedPx = 0;
         image.sharpening = false;
         sharpened(image, cached);
+    }
+
+    /**
+     * File {@code uri}, which {@code image} shows, was written again since it was read: what it has now replaces the
+     * one shown once decoded.
+     */
+    private void imageChanged(ImageBox image, String uri) {
+        if (views.get(image.id) != image || !image.imageShown || image.requestedPx != 0 || !uri.equals(image.uri)) return;
+        int maxPx = longestSide(image);
+        if (image.resizeMode == 3) maxPx = Images.NATURAL;
+        else if (maxPx <= 0) maxPx = Images.UNSIZED;
+        // As it was loaded (`loadImage`), so views alike share the bitmap.
+        Box.Frame f = Box.frame(image);
+        boolean cover = CoverDecode.fills(image.resizeMode) && maxPx > 0;
+        image.sharpenedSide = 0;
+        decodeAgain(image, maxPx,
+                cover ? f.right - f.left : maxPx > 0 && zoomsIn(image) ? CoverDecode.SAMPLED : 0,
+                cover ? f.bottom - f.top : 0);
     }
 
     /**

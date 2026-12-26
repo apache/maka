@@ -9579,6 +9579,258 @@ test("a copy gives attachments' copy texts where the layout put them among the r
   assert.equal(player.selectedText(root, reaching(0, 2)), "Area is  here,\n next");
 });
 
+test("a copy keeps an attachment-only text's copy text alone and between paragraphs", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const { player } = fakePlayer();
+  const makeText = (top, copyTexts = null) => ({
+    _copyTexts: copyTexts,
+    getBoundingClientRect: () => ({ top, bottom: top + 20 }),
+    style: {},
+    classList: { contains: () => false },
+  });
+  const p1 = makeText(0);
+  const formula = makeText(30, [[0, "$$\nx^2 + 1\n$$", 0, 0]]);
+  const p2 = makeText(60);
+  const r1 = { _run: 0, _start: 0, textContent: "First.", parentNode: p1, contains: (n) => n === r1, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const rm = { _run: 0, _start: 0, _copyOnly: true, textContent: "", parentNode: formula, contains: (n) => n === rm, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const r2 = { _run: 0, _start: 0, textContent: "Second.", parentNode: p2, contains: (n) => n === r2, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const runs = [r1, rm, r2];
+  const area = {
+    contains: (n) => n === area || runs.includes(n) || [p1, formula, p2].includes(n),
+    querySelectorAll: () => runs,
+    childNodes: [p1, formula, p2],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 100 }),
+    offsetWidth: 300,
+    offsetHeight: 100,
+  };
+  p1.parentNode = area;
+  formula.parentNode = area;
+  p2.parentNode = area;
+  player.root = area;
+  player.selectableText = () => true;
+  player.areaOf = () => area;
+  const order = [p1, r1, formula, rm, p2, r2];
+  const pos = (n, o) => (n === area ? (o === 0 ? -1 : Infinity) : order.indexOf(n) * 1000 + o);
+  class Range {
+    setStart(n, o) { [this.startContainer, this.startOffset] = [n, o]; }
+    setEnd(n, o) { [this.endContainer, this.endOffset] = [n, o]; }
+    intersectsNode(n) {
+      const i = order.indexOf(n) * 1000;
+      const len = n.textContent?.length ?? 0;
+      return i <= pos(this.endContainer, this.endOffset) && i + len >= pos(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+  }
+  globalThis.document = { createRange: () => new Range() };
+  const rangeOf = (sc, so, ec, eo) => {
+    const r = new Range();
+    r.setStart(sc, so);
+    r.setEnd(ec, eo);
+    return r;
+  };
+  // Formula block selected alone.
+  const alone = rangeOf(formula, 0, formula, 0);
+  assert.equal(player.selectedText(area, alone), "$$\nx^2 + 1\n$$");
+  // Formula block between two paragraphs (blank lines preserved).
+  const across = rangeOf(r1, 0, r2, 7);
+  assert.equal(player.selectedText(area, across), "First.\n\n$$\nx^2 + 1\n$$\n\nSecond.");
+  // `selectionStart` for the second paragraph counts the formula block copy.
+  const toSecond = rangeOf(r2, 0, r2, 7);
+  globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => toSecond });
+  assert.equal(player.selectionStart(area), "First.\n\n$$\nx^2 + 1\n$$\n\n".length);
+});
+
+test("copyOnlySpan maps multi-line attachment slots to real UTF-16 offsets", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const { player } = fakePlayer();
+  const makeChild = (i) => ({ id: i, children: [], classList: { contains: () => false } });
+  const c0 = makeChild(0), c1 = makeChild(1), c2 = makeChild(2);
+  const el = {
+    _copyTexts: [[0, "one", 0, 0, 0], [2, "two", 0, 0, 1], [4, "three", 0, 0, 2]],
+    children: [c0, c1, c2],
+    getBoundingClientRect: () => ({ top: 0, bottom: 60 }),
+    querySelectorAll: () => [rm],
+    contains: (n) => n === el || n === rm || slots.includes(n),
+    style: {},
+    classList: { contains: () => false },
+  };
+  const rm = { _run: 0, _start: 0, _copyOnly: true, textContent: "", parentNode: el, contains: (n) => n === rm, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  c0.parentNode = el; c1.parentNode = el; c2.parentNode = el;
+  el.children.push(rm);
+  player.root = el;
+  player.selectableText = () => el;
+  player.areaOf = () => el;
+  const slots = [c0, c1, c2];
+  const makeRange = (start, end) => ({
+    startContainer: slots[start], startOffset: 0,
+    endContainer: slots[end], endOffset: 1,
+    intersectsNode: (n) => n === el || (slots.indexOf(n) >= start && slots.indexOf(n) <= end),
+    compareBoundaryPoints(how, other) {
+      if (how === 0) return start - other.start;
+      return end - other.end;
+    },
+  });
+  globalThis.document = {
+    createRange: () => ({
+      start: 0, end: 0, collapsed: false,
+      selectNode(n) { const i = slots.indexOf(n); this.start = i; this.end = i; this.collapsed = false; },
+      setStart(n) { this.start = slots.indexOf(n); this.collapsed = this.start > this.end; },
+      setEnd(n) { this.end = slots.indexOf(n); this.collapsed = this.start > this.end; },
+    }),
+  };
+  assert.equal(player.selectedText(el, makeRange(0, 1)), "onetwo");
+  assert.equal(player.selectedText(el, makeRange(1, 2)), "twothree");
+  // The selection starts after the copies of the attachments before it.
+  for (const [from, to, start] of [[0, 1, 0], [1, 1, 3], [1, 2, 3], [2, 2, 6]]) {
+    const range = makeRange(from, to);
+    globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => range });
+    assert.equal(player.selectionStart(el), start);
+  }
+  // When slot 1 has no copyText, explicit 5-tuple slot indexes still map accurately.
+  el._copyTexts = [[0, "one", 0, 0, 0], [4, "three", 0, 0, 2]];
+  assert.equal(player.selectedText(el, makeRange(0, 1)), "one");
+  assert.equal(player.selectedText(el, makeRange(1, 2)), "three");
+});
+
+test("mendTextSelection does not scan or measure all runs in a large area gap", (t) => {
+  const saved = ["document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let rectCalls = 0;
+  let queryCalls = 0;
+  const area = {
+    children: [],
+    classList: { contains: (c) => c === "nsh-area" },
+    contains: (n) => n === area,
+    querySelector: () => null,
+    querySelectorAll: () => { queryCalls++; throw new Error("must not scan .nsh-area"); },
+    getBoundingClientRect: () => { rectCalls++; return { left: 0, top: 0, right: 300, bottom: 30000 }; },
+    closest: (sel) => (sel === ".nsh-area" ? area : null),
+  };
+  const { player } = fakePlayer();
+  player.root = area;
+  player.areaOf = () => area;
+  player.areaGap = () => true;
+  player.selectableText = () => null;
+  player.textDrag = { from: [10, 500], to: [200, 520], synthetic: false };
+  globalThis.document = { elementFromPoint: () => area };
+  globalThis.getSelection = () => ({ rangeCount: 1, anchorNode: null, anchorOffset: 0, focusNode: null, focusOffset: 0 });
+  assert.equal(player.mendTextSelection(), false);
+  assert.equal(queryCalls, 0);
+  assert.equal(rectCalls, 0);
+});
+
+test("mendTextSelection keeps native text anchor, ignores unmoved scrolls, and cleans up scroll listener", (t) => {
+  const saved = ["document", "getSelection", "window"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let added = 0;
+  let removed = 0;
+  let onScroll = null;
+  globalThis.window = {
+    addEventListener: (type, fn) => { if (type === "scroll") { added++; onScroll = fn; } },
+    removeEventListener: (type) => { if (type === "scroll") { removed++; onScroll = null; } },
+  };
+  const p1Text = { nodeType: 3, data: "alpha beta gamma", isConnected: true };
+  const p2Text = { nodeType: 3, data: "delta epsilon", isConnected: true };
+  const p1 = {
+    contains: (n) => n === p1 || n === p1Text,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: { contains: () => false },
+  };
+  const p2 = {
+    contains: (n) => n === p2 || n === p2Text,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: { contains: () => false },
+  };
+  let atFrom = p1Text;
+  let selState = { rangeCount: 1, anchorNode: p1Text, anchorOffset: 11, focusNode: p1Text, focusOffset: 16 };
+  let setCalls = 0;
+  selState.setBaseAndExtent = (a, ao, f, fo) => {
+    setCalls++;
+    selState.anchorNode = a; selState.anchorOffset = ao;
+    selState.focusNode = f; selState.focusOffset = fo;
+  };
+  globalThis.getSelection = () => selState;
+  globalThis.document = {
+    elementFromPoint: (x, y) => (y < 50 ? atFrom : p2),
+  };
+  const { player } = fakePlayer();
+  player.root = { contains: (n) => [p1, p2, p1Text, p2Text].includes(n) };
+  player.editable = () => true;
+  player.selectableText = (el) => (el === p1Text || el === p1 ? p1 : el === p2Text || el === p2 ? p2 : null);
+  player.areaOf = () => null;
+  player.areaGap = () => false;
+  player.areaSelectionChanged = () => {};
+
+  // 1. Native text press stores no anchor and ignores scroll before moving.
+  player.textDragPointer({ pointerType: "mouse", type: "pointerdown", button: 0, clientX: 80, clientY: 10, target: p1Text });
+  assert.equal(added, 1);
+  assert.equal(player.textDrag.anchor, null);
+  onScroll?.();
+  assert.equal(setCalls, 0);
+  assert.equal(selState.anchorOffset, 11);
+  assert.equal(selState.focusOffset, 16);
+
+  // Browser moves anchor to the end of the double-clicked word (16) while
+  // dragging left; mendTextSelection keeps the browser's anchor.
+  selState.anchorOffset = 16;
+  selState.focusOffset = 0;
+  player.textDragPointer({ pointerType: "mouse", type: "pointermove", button: 0, buttons: 1, clientX: 10, clientY: 10, target: p1Text });
+  assert.equal(selState.anchorNode, p1Text);
+  assert.equal(selState.anchorOffset, 16);
+  assert.equal(selState.focusOffset, 0);
+
+  player.textDragPointer({ pointerType: "mouse", type: "pointerup", button: 0, clientX: 10, clientY: 10, target: p1Text });
+  assert.equal(removed, 1);
+  assert.equal(player.textDrag, null);
+});
+
+test("a click beside a formula in its text's element selects nothing", (t) => {
+  const saved = ["document", "getSelection", "window", "getComputedStyle"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  const view = { children: [], classList: { contains: () => false }, isConnected: true,
+    getBoundingClientRect: () => ({ left: 0, right: 100, top: 0, bottom: 40 }) };
+  const run = { _copyOnly: true, textContent: "", classList: { contains: (c) => c === "nsh-run" } };
+  const formula = { nodeType: 1, children: [run, view], childNodes: [run, view], isConnected: true,
+    querySelector: () => run, contains: (n) => [formula, run, view].includes(n) };
+  view.parentNode = run.parentNode = formula;
+  let set = 0;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  globalThis.document = { elementFromPoint: () => formula };
+  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  globalThis.getSelection = () => ({ rangeCount: 1, anchorNode: formula, anchorOffset: 0, focusNode: formula, focusOffset: 0, setBaseAndExtent: () => { set++; } });
+  const { player } = fakePlayer();
+  player.root = formula;
+  player.editable = () => true;
+  player.selectableText = () => formula;
+  player.areaSelectionChanged = () => {};
+  const at = { pointerType: "mouse", button: 0, clientX: 200, clientY: 20, target: formula };
+  player.textDragPointer({ ...at, type: "pointerdown", buttons: 1 });
+  player.mendTextSelection();
+  player.textDragPointer({ ...at, type: "pointerup", buttons: 0 });
+  assert.equal(set, 0);
+  // Dragged over it, the formula is selected.
+  player.textDragPointer({ ...at, type: "pointerdown", buttons: 1 });
+  player.textDragPointer({ ...at, type: "pointermove", buttons: 1, clientX: 20 });
+  assert.equal(set, 1);
+  player.clearTextDrag();
+});
+
 test("a selection's start counts the copy before it, with the break before its text", (t) => {
   const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
   t.after(() => {

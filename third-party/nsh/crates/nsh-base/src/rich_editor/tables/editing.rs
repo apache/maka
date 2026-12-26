@@ -294,25 +294,19 @@ fn is_cell_boundary_selection(from: &ResolvedPos, to: &ResolvedPos) -> bool {
         )
 }
 
-fn innermost_cell(pos: &ResolvedPos) -> Option<Node> {
+// The position before the innermost cell around `pos`: equal cells can be
+// one shared node, so only their positions tell them apart.
+fn innermost_cell(pos: &ResolvedPos) -> Option<usize> {
     (1..=pos.depth)
         .rev()
-        .map(|d| pos.node(d))
-        .find(|node| is_cell_type(node))
-        .cloned()
+        .find(|&d| is_cell_type(pos.node(d)))
+        .map(|d| pos.before(d))
 }
 
 // A text selection from inside a cell to the start of another
 // (prosemirror-tables' `isTextSelectionAcrossCells`: a triple click's).
 fn is_text_selection_across_cells(from: &ResolvedPos, to: &ResolvedPos) -> bool {
-    let a = innermost_cell(from);
-    let b = innermost_cell(to);
-    let differ = match (&a, &b) {
-        (Some(a), Some(b)) => !a.ptr_eq(b),
-        (None, None) => false,
-        _ => true,
-    };
-    differ && to.parent_offset == 0
+    innermost_cell(from) != innermost_cell(to) && to.parent_offset == 0
 }
 
 /// The selection of `doc` normalized for tables (prosemirror-tables'
@@ -589,6 +583,22 @@ mod tests {
         // Within one cell: left alone.
         let text = TextSelection::create(&d, in_cell(&d, "a"), Some(in_cell(&d, "a") + 1));
         assert!(normalize_selection(&d, &text, false).is_none());
+    }
+
+    #[test]
+    fn a_selection_across_equal_cells_keeps_to_the_first() {
+        // An inserted table's empty cells are one node.
+        let t = crate::rich_editor::tables::commands::create_table(&schema(), 3, 3, true).unwrap();
+        let map = TableMap::get(&t);
+        let d = doc(vec![t]);
+        let inside = |row: usize, col: usize| 1 + map.map[row * map.width + col] + 2;
+        for (from, to) in [((1, 0), (1, 2)), ((1, 0), (2, 1))] {
+            let first = inside(from.0, from.1);
+            let text = TextSelection::create(&d, first, Some(inside(to.0, to.1)));
+            let normalized = normalize_selection(&d, &text, false).expect("normalized");
+            assert!(normalized.as_custom::<CellSelection>().is_none());
+            assert_eq!((normalized.from(), normalized.to()), (first, first));
+        }
     }
 
     #[test]

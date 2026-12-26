@@ -375,7 +375,8 @@ a drag extends through `create_selection_between`, and past the viewport's top o
 a drag from a press that selected a node keeps the node selected, and moves nothing, until the pointer gets past the
 node (`at_pressed_node`), so a click whose pointer wobbles is still a click. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
-`data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),
+`data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again,
+at most as deep as HTML is read),
 other HTML is fitted to the selection (`parse_with_context`); else text through `transform_pasted_text`,
 `clipboard_text_parser` (else `slice_from_text`, its text with the stored marks when set and only else the marks at the
 selection: a format chosen with nothing selected goes on pasted text as on typed text, where ProseMirror's paste takes
@@ -745,7 +746,9 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
   disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
   1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
-  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. `TableMap::get` computes it on every call so
+  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. What makes or grows a table refuses to go
+  past it too: `create_table`, adding a row or column, a paste of cells (its content then goes in as any other), a
+  repair, and the empty cells that fill a Markdown table's short rows. `TableMap::get` computes it on every call so
   no process-wide cache keeps table subtrees and schemas alive; `EditorState::table_map` (`state/editor_state.rs`)
   caches up to two recent tables by node identity across calls on the same document (shared across `fix_tables`,
   commands, `can()` checks, and view seeding), and the view keeps each drawn table's `TableData` (`TableMemo`) per

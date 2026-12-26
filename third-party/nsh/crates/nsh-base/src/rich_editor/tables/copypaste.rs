@@ -101,22 +101,37 @@ pub(crate) fn pasted_cells(slice: &Slice) -> Option<Area> {
     ensure_rectangular(schema, rows)
 }
 
+/// The most rows a pasted cell's `rowspan` adds below the pasted ones. Each
+/// row is a step of the paste, and HTML allows a cell 65534 rows.
+const MAX_ROWS_ADDED: usize = 1000;
+
 /// Pads short rows with empty cells (prosemirror-tables'
-/// `ensureRectangular`).
+/// `ensureRectangular`); none when the spans make more slots than a table's
+/// map holds, or too many rows.
 fn ensure_rectangular(schema: &Schema, mut rows: Vec<Fragment>) -> Option<Area> {
     let mut widths: Vec<usize> = Vec::new();
+    let mut slots = 0;
     for (i, row) in rows.iter().enumerate() {
         for j in (0..row.child_count()).rev() {
             let cell = row.child(j);
-            for r in i..i + rowspan(cell) {
-                if widths.len() <= r {
-                    widths.resize(r + 1, 0);
-                }
-                widths[r] += colspan(cell);
+            slots += colspan(cell) * rowspan(cell);
+            let bottom = i + rowspan(cell);
+            // Before the loop below, which the spans alone make long.
+            if slots > TableMap::MAX_SLOTS || bottom > rows.len() + MAX_ROWS_ADDED {
+                return None;
+            }
+            if widths.len() < bottom {
+                widths.resize(bottom, 0);
+            }
+            for width in &mut widths[i..bottom] {
+                *width += colspan(cell);
             }
         }
     }
     let width = widths.iter().copied().max().unwrap_or(0);
+    if !TableMap::fits(width, widths.len().max(rows.len())) {
+        return None;
+    }
     let types = table_node_types(schema)?;
     for (r, w) in widths.iter().enumerate() {
         if r >= rows.len() {
@@ -289,12 +304,12 @@ fn isolate_horizontal(
     top: usize,
     map_from: usize,
 ) -> bool {
-    if top == 0 || top == map.height {
+    if top == 0 || top >= map.height {
         return false;
     }
     let mut found = false;
     let mut col = left;
-    while col < right {
+    while col < right.min(map.width) {
         let index = top * map.width + col;
         let pos = map.map[index];
         if map.map[index - map.width] == pos
@@ -339,12 +354,12 @@ fn isolate_vertical(
     left: usize,
     map_from: usize,
 ) -> bool {
-    if left == 0 || left == map.width {
+    if left == 0 || left >= map.width {
         return false;
     }
     let mut found = false;
     let mut row = top;
-    while row < bottom {
+    while row < bottom.min(map.height) {
         let index = row * map.width + left;
         let pos = map.map[index];
         if map.map[index - 1] == pos
@@ -374,7 +389,8 @@ fn isolate_vertical(
 
 /// Puts `cells` into the table starting at `table_start`, its top left
 /// cell at `rect`'s, the table growing to fit, and selects them
-/// (prosemirror-tables' `insertCells`).
+/// (prosemirror-tables' `insertCells`); none when the table would grow past
+/// what its map holds.
 pub(crate) fn insert_cells(
     state: &EditorState,
     table_start: usize,
@@ -386,12 +402,20 @@ pub(crate) fn insert_cells(
     let mut map = TableMap::get(&table);
     let (top, left) = (rect.top, rect.left);
     let (right, bottom) = (left + cells.width, top + cells.height);
+    if !TableMap::fits(right.max(map.width), bottom.max(map.height)) {
+        return None;
+    }
     let mut tr = state.tr();
     let mut map_from = 0;
     macro_rules! recomp {
         () => {{
             table = table_of(tr.doc())?;
             map = TableMap::get(&table);
+            // Spans past the table's end can make the grown one wider than
+            // counted: too large, it has no slots to paste into.
+            if right > map.width || bottom > map.height {
+                return None;
+            }
             map_from = tr.mapping.maps.len();
         }};
     }
@@ -565,6 +589,46 @@ mod tests {
         let state = state_with(d.clone(), selection, vec![]);
         let slice = copied(&d, "a", "a", &state);
         assert_eq!(pasted(&state, &slice), "a|b|c/a|a|a");
+    }
+
+    #[test]
+    fn cells_past_the_slot_cap_paste_as_other_content() {
+        let d = doc(vec![grid(&[&["x", "y"], &["z", "w"]])]);
+        let caret = at(d.clone(), in_cell(&d, "w"));
+        let all = CellSelection::create(&d, cell_pos(&d, "x"), Some(cell_pos(&d, "w"))).unwrap();
+        let selected = state_with(d.clone(), all, vec![]);
+        let slice =
+            |cells: Vec<Node>| Slice::new(Fragment::from(vec![table(vec![tr(cells)])]), 0, 0);
+        let wide = |rowspan| slice(vec![tds("a", 1, rowspan), tds("", 1000, 1)]);
+        // 1500 × 1001 slots, 1001 × 2001, ten such columns 65534 rows tall,
+        // one cell of as many rows.
+        let square = vec![tds("a", 1, 1000), tds("", 1000, 1), tds("", 1000, 1)];
+        let mut huge = vec![tds("a", 1, 65534)];
+        huge.extend((0..10).map(|_| tds("", 1000, 1)));
+        for over in [
+            wide(1500),
+            slice(square),
+            slice(huge),
+            slice(vec![tds("a", 1, 65534)]),
+        ] {
+            assert!(pasted_cells(&over).is_none());
+            assert!(paste_in_table(&caret, &over).is_none());
+            // Over selected cells, each holds what was pasted.
+            let tr = paste_in_table(&selected, &over).expect("pasted into the cells");
+            let after = first_table(selected.apply(tr).unwrap().doc());
+            assert_eq!(after.child_count(), 2);
+            assert!(TableMap::get(&after).problems.is_empty());
+        }
+
+        // The cells fit a map, the table grown for them does not.
+        let tall = doc(vec![table(
+            (0..1200)
+                .map(|i| tr(vec![td(if i == 0 { "top" } else { "" })]))
+                .collect(),
+        )]);
+        let state = at(tall.clone(), in_cell(&tall, "top"));
+        assert!(pasted_cells(&wide(1)).is_some());
+        assert!(paste_in_table(&state, &wide(1)).is_none());
     }
 
     #[test]

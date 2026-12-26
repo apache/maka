@@ -55,9 +55,11 @@ use objc2_quartz_core::CAShapeLayer;
 
 mod raster;
 
+#[cfg(test)]
+pub(crate) use raster::prerender;
 pub(crate) use raster::{
-    Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, compact as compact_rasters,
-    prerender, trim_idle as trim_raster_pool,
+    Painting, Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, compact as compact_rasters,
+    prerender_into, trim_idle as trim_raster_pool,
 };
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features,
@@ -2467,7 +2469,7 @@ impl DrawnText {
 }
 
 /// A text view got new text or a new layout, and the picture of it the
-/// engine thread painted, if it did ([`prerender`]).
+/// engine thread painted, if it did ([`prerender_into`]).
 pub(crate) fn set(
     surface: &crate::surface::Surface,
     view: &crate::view::NshView,

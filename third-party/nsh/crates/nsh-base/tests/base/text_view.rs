@@ -5816,6 +5816,194 @@ fn styled_math_part_boxes_do_not_stretch_or_distort_formulas() {
     );
 }
 
+#[cfg(feature = "math")]
+#[test]
+fn typeset_formula_blocks_copy_as_tex_and_match_markdown_and_html() {
+    use nsh_base::{
+        TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewSelectionEvent,
+    };
+
+    #[component]
+    fn FormulaCopy() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let out = signal(String::new());
+        let md = concat!(
+            "# Intro\n\n",
+            "Given $a^2 + b^2 = c^2$, we have:\n\n",
+            "$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\n",
+            "Hence the Gaussian integral converges.\n\n",
+            "$$\n\\unknowncmd\n$$"
+        );
+        view()
+            .w(px(600.0))
+            .child(
+                text_view()
+                    .component_ref(&doc_ref)
+                    .selectable(true)
+                    .markdown(md)
+                    .on_selection_change(move |e: &TextViewSelectionEvent| {
+                        let (plain, markdown, html) = doc_ref
+                            .api::<TextViewApi>()
+                            .map(|api| {
+                                (
+                                    api.selected_text(None),
+                                    api.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Markdown,
+                                    ))),
+                                    api.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Html,
+                                    ))),
+                                )
+                            })
+                            .unwrap_or_default();
+                        out.set(format!(
+                            "SEL:{}\nEVENT:{}\nMD:{}\nHTML:{}",
+                            plain, e.text, markdown, html
+                        ));
+                    }),
+            )
+            .child(text(move || out.get()))
+    }
+
+    let read = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("SEL:"))
+            .expect("selection output")
+            .to_owned()
+    };
+    let field = |blob: &str, name: &str| {
+        let marker = format!("{name}:");
+        let start = blob.find(&marker).unwrap() + marker.len();
+        let next = ["\nEVENT:", "\nMD:", "\nHTML:"]
+            .into_iter()
+            .filter_map(|m| blob[start..].find(m).map(|i| start + i))
+            .min()
+            .unwrap_or(blob.len());
+        blob[start..next].to_owned()
+    };
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<FormulaCopy>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    let block_tex = "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}";
+    let block_sel = format!("label:{block_tex}");
+    app.wait_for(&block_sel).unwrap();
+
+    // 1. Selecting the typeset display formula block alone: `app.drag`
+    // starts at the block's center (offset 1 in `ApproxTextEngine`), so
+    // drag left past its start to select offset `0..1`.
+    let block_bounds = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.id == app.screen().id(&block_sel).unwrap())
+        .unwrap()
+        .bounds;
+    app.drag(
+        &block_sel,
+        point(px(-block_bounds.size.width.0 - 40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let alone = read(&app);
+    assert_eq!(field(&alone, "EVENT"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(field(&alone, "SEL"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(field(&alone, "MD"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(
+        field(&alone, "HTML"),
+        format!("<div class=\"math\">$${block_tex}$$</div>")
+    );
+
+    // 2. Selecting across inline formula, typeset formula block, and prose.
+    let para_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.contains("converges."))
+        })
+        .unwrap()
+        .bounds;
+    let intro_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == "Intro"))
+        .unwrap()
+        .bounds;
+    app.drag(
+        "text:Intro",
+        point(
+            px(para_box.size.width.0),
+            px(para_box.origin.y.0 - intro_box.origin.y.0),
+        ),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let mixed = read(&app);
+    let expected_suffix = format!(
+        "Given $a^2 + b^2 = c^2$, we have:\n\n$$\n{block_tex}\n$$\n\nHence the Gaussian integral converges."
+    );
+    assert!(
+        field(&mixed, "EVENT").ends_with(&expected_suffix),
+        "unexpected EVENT: {mixed}"
+    );
+    assert_eq!(field(&mixed, "SEL"), field(&mixed, "EVENT"));
+    assert!(
+        field(&mixed, "MD").ends_with(&expected_suffix),
+        "unexpected MD: {mixed}"
+    );
+    assert!(
+        field(&mixed, "HTML").contains("<span class=\"math\">$a^2 + b^2 = c^2$</span>")
+            && field(&mixed, "HTML")
+                .contains(&format!("<div class=\"math\">$${block_tex}$$</div>")),
+        "unexpected html: {mixed}"
+    );
+
+    // 3. Including the un-typesettable display formula block (`\unknowncmd`).
+    let bad_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text == "\\unknowncmd")
+        })
+        .unwrap()
+        .bounds;
+    app.drag(
+        "text:Intro",
+        point(
+            px(bad_box.size.width.0 + 40.0),
+            px(bad_box.origin.y.0 - intro_box.origin.y.0),
+        ),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let with_bad = read(&app);
+    assert!(
+        field(&with_bad, "EVENT").ends_with("converges.\n\n\\unknowncmd"),
+        "un-typesettable formula should copy without $$: {with_bad}"
+    );
+    assert!(
+        field(&with_bad, "MD").contains("$$\n\\unknowncmd\n$$")
+            && field(&with_bad, "MD").contains(&format!("$$\n{block_tex}\n$$"))
+            && field(&with_bad, "MD").contains("$a^2 + b^2 = c^2$"),
+        "unexpected markdown with un-typesettable formula: {with_bad}"
+    );
+    assert!(
+        field(&with_bad, "HTML").contains("<div class=\"math\">$$\\unknowncmd$$</div>")
+            && field(&with_bad, "HTML").contains("<span class=\"math\">$a^2 + b^2 = c^2$</span>"),
+        "unexpected html with un-typesettable formula: {with_bad}"
+    );
+}
+
 #[component]
 fn AlignedTable() -> impl IntoElement {
     text_view().markdown(

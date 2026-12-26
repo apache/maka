@@ -22,7 +22,7 @@ use super::{
     common::{Slugger, apply_patterns},
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Image, ImageLength, Inline, ListItem,
-        Table, TableCell, inline_text,
+        Table, TableCell, fill_row, inline_text,
     },
 };
 
@@ -670,16 +670,15 @@ impl<'p> Reader<'p> {
                 }
             }
         }
-        let pad = |mut row: Vec<TableCell>| {
-            let missing = columns.saturating_sub(width(&row));
-            row.extend(std::iter::repeat_with(TableCell::default).take(missing));
+        let fill = |mut row: Vec<TableCell>| {
+            fill_row(&mut row, columns);
             row
         };
         let table = Table {
             align,
             // No header stays none, not a row of empty cells.
-            head: if head.is_empty() { head } else { pad(head) },
-            rows: rows.into_iter().map(|(row, _)| pad(row)).collect(),
+            head: if head.is_empty() { head } else { fill(head) },
+            rows: rows.into_iter().map(|(row, _)| fill(row)).collect(),
         };
         self.push_block(flow, Block::Table(table));
     }

@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `af88005afc83fb56b51770b6c8011ab61f58f3ec` (0.11.0 + 141 commits).
+synchronized through revision `5adbb9e2c128fef505f2336b07817e14321c70b3` (0.11.0 + 179 commits).
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -42,9 +42,9 @@ patches (`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`), fixe
 superseded by upstream 0.11.0 (inline Markdown image clamping `#7214`,
 multi-digit ordered list indent `#7260`, cross-platform `blob:`/`data:` video
 playback `#7801`, iOS navigation `TopChange`, Windows WebView2 `plan_place`
-and AltGr dead-key `Translation`), and the 21 newly upstreamed patches
-(`#7924`–`#7928`, `#7932`–`#7936`, `#7939`, `#7941`–`#7950`) are now part of
-the synced upstream baseline `af88005af`. `quickjs-jit` and `quickjs-jit-stdlib`
+and AltGr dead-key `Translation`), and the 24 newly upstreamed patches
+(`#7924`–`#7928`, `#7932`–`#7936`, `#7939`, `#7941`–`#7950`, `#8054`, `#8055`,
+`#8060`) are now part of the synced upstream baseline `5adbb9e2c`. `quickjs-jit` and `quickjs-jit-stdlib`
 align with upstream `=0.15.3`. Android local command opcodes sit at `77`–`79`
 after upstream `73`–`76`, and `EventKind` aligns upstream `TextInput = 111`
 ahead of local `Binary = 112`, `PointerLockChange = 113`, and

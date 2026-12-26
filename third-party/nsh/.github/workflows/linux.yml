@@ -32,6 +32,11 @@ on:
       - "crates/nsh-platform-linux/**"
       - "crates/nsh-testing/**"
       - "crates/nsh-base/**"
+      - "crates/nsh-extra/**"
+      - "crates/nsh-platform-android/**"
+      - "crates/nsh-platform-apple/**"
+      - "crates/nsh-platform-ios/**"
+      - "crates/nsh-platform-macos/**"
       - "crates/xtask/**"
       - "examples/counter/**"
       - "examples/gallery/**"
@@ -50,7 +55,8 @@ permissions:
 
 concurrency:
   group: linux-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Main's runs finish: with hours of queue, each would cancel the last.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # CI builds each crate once: no incremental state and no debug info
@@ -68,80 +74,6 @@ jobs:
       actions: read
     uses: ./.github/workflows/changed.yml
 
-  gpui-gallery:
-    needs: changed
-    # Nothing for drafts or a pull request being closed, nor for a scheduled
-    # run when main has not changed since the last one.
-    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
-    environment:
-      name: ci-debounce
-      deployment: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      # Wry embeds GTK 3 web views in X11 child windows. Mesa's software
-      # Vulkan driver draws GPUI on the runner without a physical GPU.
-      GDK_BACKEND: x11
-      WEBKIT_DISABLE_DMABUF_RENDERER: "1"
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Set up temporary directories outside the checkout
-        run: |
-          mkdir -p "$RUNNER_TEMP/tmp"
-          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
-
-      - name: Install GPUI, Vulkan and Xvfb dependencies
-        run: |
-          (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update
-          sudo apt-get install -y \
-            clang libclang-dev build-essential pkg-config \
-            libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
-            libvulkan1 mesa-vulkan-drivers libwayland-dev libx11-xcb-dev libxcb1-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev \
-            libgtk-3-dev libwebkit2gtk-4.1-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good xvfb xauth
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: |
-            . -> target
-            crates/gpui -> ../../target
-          key: gpui-gallery
-
-      - name: Build the CLI and GPUI host
-        run: |
-          cargo build -p nsh-cli
-          cargo build --manifest-path crates/gpui/Cargo.toml --target-dir target -p nsh-gpui-host
-
-      # Match the GTK job's gallery coverage, but for the tests that ask a
-      # window's native alert: `navigation`, and storage's clearing, read a
-      # dialog the GPUI host does not host in an app window yet (not migrated
-      # to window model v2, docs/dev/gpui.md). No allowed failures: each
-      # invocation must pass, and Bash stops at the first failing suite.
-      - name: Run the gallery's tests in GPUI windows
-        run: |
-          run() { env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a -s '-screen 0 1280x1024x24' ./target/debug/nsh test "$@" --target gpui; }
-          for file in context-menu device dock form gestures hover links network photos resizable shortcuts timers; do
-            run "examples/gallery/tests/$file.test.tsx"
-          done
-          run examples/gallery/tests/storage.test.tsx --filter "counts the demo's openings"
-          run examples/gallery/tests/environment.test.tsx --filter appearance
-          # On the virtual display `nsh` starts itself.
-          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/counter --target gpui --headless
-          run crates/nsh-testing/tests/testing/input-target/App.test.tsx --filter 'shared prefix'
-          run crates/nsh-testing/tests/testing/input-target/gpui/Editor.test.tsx
-          run crates/nsh-testing/tests/testing/input-target/gpui/Input.test.tsx
-          run crates/nsh-testing/tests/testing/input-target/gpui/Dialog.test.tsx
-          run crates/nsh-testing/tests/testing/input-target/gpui/Press.test.tsx
-          run crates/nsh-testing/tests/testing/input-target/gpui/PressBlur.test.tsx
-
   check:
     needs: changed
     # Nothing for drafts or a pull request being closed, nor for a scheduled
@@ -152,8 +84,14 @@ jobs:
     environment:
       name: ci-debounce
       deployment: false
+    # One job for everything Linux: the lints, the unit tests and the tests in
+    # GTK and GPUI windows run the same command line and dependencies, which
+    # jobs of their own each built again (docs/dev/workflow.md "CI"). The
+    # tests in windows run even when an earlier step failed.
     # 24.04 has GTK 4.14 and Pango 1.52+, what `nsh-platform-linux` needs.
     runs-on: ubuntu-24.04
+    # Without a cache: a new lockfile or compiler builds every dependency.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v6
 
@@ -161,9 +99,23 @@ jobs:
       # Pango, and WebKitGTK 6.0 for web views (the hosts' default); Xvfb
       # is the display the examples' tests open their windows on. GStreamer
       # decodes and mixes sounds; its base and good plug-ins are what the
-      # sound tests decode (WAV) and mix with.
-      - name: Install clang, GTK 4, WebKitGTK and GStreamer
-        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-color-emoji
+      # sound tests decode (WAV) and mix with. The GPUI host links X11,
+      # Wayland, GTK 3 and WebKitGTK 4.1 (Wry's web views), and Mesa's
+      # software Vulkan driver draws it without a GPU.
+      - name: Install clang, GTK, WebKitGTK, GStreamer, Vulkan and Xvfb
+        run: |
+          (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update
+          sudo apt-get install -y \
+            clang libclang-dev build-essential pkg-config \
+            libgtk-4-dev libwebkitgtk-6.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
+            libvulkan1 mesa-vulkan-drivers libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            xvfb xauth at-spi2-core python3 libxtst6 fonts-noto-color-emoji
+          # A headless Wayland compositor, for the activation test.
+          sudo apt-get install -y --no-install-recommends sway
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -173,9 +125,16 @@ jobs:
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
       - name: Cargo
+        id: cargo
         uses: ./.github/actions/cargo
         with:
           cache: linux
+          # The GPUI workspace's too, and this file: a cache is saved once,
+          # and holds what the job built then.
+          lockfiles: |
+            Cargo.lock
+            crates/gpui/Cargo.lock
+            .github/workflows/linux.yml
 
       - name: Clippy
         run: >
@@ -212,6 +171,7 @@ jobs:
       # display opens: the second run has a virtual one, with a session bus
       # of its own, as the examples' tests below.
       - name: Test
+        id: test
         run: >
           cargo test -p nsh-platform-linux -p nsh-cli -p nsh-dev
           && dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --features webview
@@ -233,6 +193,10 @@ jobs:
           # Two global Alt+Right shortcuts run in order, not round robin as
           # mnemonics (#7329).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib keymap::tests::alt_shortcuts -- --nocapture
+          # A window shown with a panel's token asks the compositor for no
+          # other (#8015; starts a headless sway of its own), and a newer
+          # press drops the token.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib -- --include-ignored --nocapture window::tests::a_token_is_the_only_activation_on_wayland window::tests::a_newer_press_drops_the_activation_token
           # An open overlay's popup the compositor took down shows again with
           # the window's focus.
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
@@ -245,57 +209,23 @@ jobs:
         if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
         run: '[[ -x target/debug/nsh ]] || cargo build -p nsh-cli'
 
-      # The apps with Rust crates build a host of their own from the
-      # workspace the steps above built, so they stay in this job.
+      # The apps with Rust crates build a host of their own.
       - name: Run the Rust examples' tests in GTK windows
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         run: |
-          cargo build -p nsh-cli
           # A session bus of its own: without one, GTK's portal and
           # accessibility lookups wait for D-Bus autolaunch on each display.
           run() { dbus-run-session -- xvfb-run -a ./target/debug/nsh test "$@" --target linux; }
           run examples/rust-exports/App.test.tsx
           run examples/gallery-rs/App.test.tsx
 
-  # The TSX examples' tests in GTK windows on a virtual display, with the
-  # platform's input (`nsh test --target linux`): those a real platform runs
-  # (real time). The job of its own takes the build these need, and runs it
-  # beside the lints and unit tests above. Each `nsh test` keeps its own
-  # display and session bus.
-  examples:
-    needs: changed
-    # Nothing for drafts or a pull request being closed, nor for a scheduled
-    # run when main has not changed since the last one.
-    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
-    # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
-    # push cancels this run before it takes one.
-    environment:
-      name: ci-debounce
-      deployment: false
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-
-      # QuickJS is C (bindgen needs libclang); the backend links GTK 4 and
-      # Pango, WebKitGTK 6.0 for web views, GStreamer for sound, and Xvfb is
-      # the display the tests open their windows on.
-      - name: Install clang, GTK 4, WebKitGTK and GStreamer
-        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-color-emoji
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      # huacnlee/cargo, and the dependencies' builds: main's runs save
-      # them, pull requests restore them.
-      - name: Cargo
-        uses: ./.github/actions/cargo
-        with:
-          cache: linux
-
+      # The TSX examples' tests in GTK windows on a virtual display, with the
+      # platform's input (`nsh test --target linux`): those a real platform
+      # runs (real time). Each `nsh test` keeps its own display and session
+      # bus.
       - name: Run the examples' tests in GTK windows
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         run: |
-          cargo build -p nsh-cli
-          # A session bus of its own: without one, GTK's portal and
-          # accessibility lookups wait for D-Bus autolaunch on each display.
           run() { dbus-run-session -- xvfb-run -a ./target/debug/nsh test "$@" --target linux; }
           run examples/counter
           for file in combobox-click context-menu device dock form gestures hover keymap-defaults links navigation network photos resizable shortcuts storage timers; do
@@ -306,11 +236,41 @@ jobs:
           env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/counter --target linux --headless
           env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/gallery/tests/popover-tab-order.test.tsx --target linux --headless
 
+      # Match the GTK coverage above, but for the tests that ask a
+      # window's native alert: `navigation`, and storage's clearing, read a
+      # dialog the GPUI host does not host in an app window yet (not migrated
+      # to window model v2, docs/dev/gpui.md). No allowed failures: each
+      # invocation must pass, and Bash stops at the first failing suite.
+      - name: Run the gallery's tests in GPUI windows
+        id: gpui
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
+        env:
+          # Wry embeds GTK 3 web views in X11 child windows.
+          GDK_BACKEND: x11
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          TMPDIR: ${{ runner.temp }}/tmp
+        run: |
+          mkdir -p "$TMPDIR"
+          run() { env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a -s '-screen 0 1280x1024x24' ./target/debug/nsh test "$@" --target gpui; }
+          for file in context-menu device dock form gestures hover links network photos resizable shortcuts timers; do
+            run "examples/gallery/tests/$file.test.tsx"
+          done
+          run examples/gallery/tests/storage.test.tsx --filter "counts the demo's openings"
+          run examples/gallery/tests/environment.test.tsx --filter appearance
+          # On the virtual display `nsh` starts itself.
+          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/counter --target gpui --headless
+          run crates/nsh-testing/tests/testing/input-target/App.test.tsx --filter 'shared prefix'
+          run crates/nsh-testing/tests/testing/input-target/gpui/Editor.test.tsx
+          run crates/nsh-testing/tests/testing/input-target/gpui/Input.test.tsx
+          run crates/nsh-testing/tests/testing/input-target/gpui/Dialog.test.tsx
+          run crates/nsh-testing/tests/testing/input-target/gpui/Press.test.tsx
+          run crates/nsh-testing/tests/testing/input-target/gpui/PressBlur.test.tsx
+
       # The action saves them when the whole job succeeds. This does when only
       # tests in windows failed: every step that builds dependencies ran, and
       # a cache missing some would stay until its key changes.
       - name: Save the dependencies' builds
-        if: ${{ failure() && github.ref == 'refs/heads/main' && steps.test.outcome == 'success' && steps.cargo.outputs.saved != 'true' }}
+        if: ${{ failure() && github.ref == 'refs/heads/main' && steps.test.outcome == 'success' && steps.gpui.outcome == 'success' && steps.cargo.outputs.saved != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
