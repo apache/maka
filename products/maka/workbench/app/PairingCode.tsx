@@ -17,37 +17,117 @@
  * under the License.
  */
 
-import { Canvas, View } from 'nsh';
+import { Canvas, Text, View } from 'nsh';
+import { computePairingCodeLayout } from './remoteAccessCore';
+import { SettingsButton } from './SettingsPage';
+import { C, captionTextStyle, fontWeights, lineWidth, radius } from './ui';
 
-export function PairingCode(props: { grid: Uint8Array[] | null | undefined }) {
+export function PairingCode(props: {
+  grid: Uint8Array[] | null | undefined;
+  size?: number;
+  centered?: boolean;
+  loading?: boolean;
+  expired?: boolean;
+  expiredLabel?: string;
+  regenerateLabel?: string;
+  onRegenerate?: () => void;
+}) {
   const code = () => props.grid;
-  const moduleSize = () => Math.max(2, Math.min(5, Math.floor(320 / ((code()?.length ?? 0) + 8))));
+  const minSize = () => props.size ?? 176;
+  const layout = () => {
+    const grid = code();
+    return grid && grid.length > 0 ? computePairingCodeLayout(grid.length, minSize()) : null;
+  };
+  const boxSize = () => layout()?.canvasSize ?? minSize();
+  const shown = () => Boolean(code() || props.loading);
+
   return (
-    <If when={code()}>
-      <View style={{ alignItems: 'center', paddingVertical: 8 }}>
-        <Canvas
-          accessibilityElementsHidden
-          style={{
-            width: (code()!.length + 8) * moduleSize(),
-            height: (code()!.length + 8) * moduleSize(),
-          }}
-          draw={(ctx) => {
-            const grid = code();
-            if (!grid) return;
-            const size = moduleSize();
-            const total = (grid.length + 8) * size;
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, total, total);
-            ctx.fillStyle = '#111111';
-            for (let y = 0; y < grid.length; y++) {
-              for (let x = 0; x < grid.length; x++) {
-                if (grid[y]![x]) {
-                  ctx.fillRect((x + 4) * size, (y + 4) * size, size, size);
+    <If when={shown()}>
+      <View
+        style={{
+          width: boxSize(),
+          height: boxSize(),
+          flexShrink: 0,
+          alignSelf: props.centered === false ? 'flex-start' : 'center',
+          borderRadius: radius(12),
+          borderWidth: lineWidth(),
+          borderColor: C.lineSoft,
+          backgroundColor: code() && !props.expired ? '#ffffff' : C.card,
+          overflow: 'hidden',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <If when={code()}>
+          <View
+            style={{
+              width: boxSize(),
+              height: boxSize(),
+              opacity: props.expired ? 0.14 : 1,
+            }}
+          >
+            <Canvas
+              accessibilityElementsHidden
+              style={{
+                width: boxSize(),
+                height: boxSize(),
+              }}
+              draw={(ctx) => {
+                const grid = code();
+                const geom = layout();
+                if (!grid || !grid.length || !geom) return;
+                const { canvasSize, moduleSize, offset } = geom;
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvasSize, canvasSize);
+                ctx.fillStyle = '#111111';
+                for (let y = 0; y < grid.length; y++) {
+                  for (let x = 0; x < grid.length; x++) {
+                    if (grid[y]![x]) {
+                      ctx.fillRect(
+                        offset + x * moduleSize,
+                        offset + y * moduleSize,
+                        moduleSize,
+                        moduleSize,
+                      );
+                    }
+                  }
                 }
-              }
-            }
-          }}
-        />
+              }}
+            />
+          </View>
+        </If>
+        <If when={props.expired}>
+          <View
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              padding: 12,
+            }}
+          >
+            <If when={props.expiredLabel}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontWeight: fontWeights.medium,
+                  color: C.text,
+                  textAlign: 'center',
+                }}
+              >
+                {props.expiredLabel}
+              </Text>
+            </If>
+            <If when={props.onRegenerate && props.regenerateLabel}>
+              <SettingsButton label={props.regenerateLabel!} onPress={props.onRegenerate!} />
+            </If>
+          </View>
+        </If>
       </View>
     </If>
   );

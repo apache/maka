@@ -122,6 +122,9 @@ const icons = {
   ask: { material: 'contact_support', glyph: '❝' },
   folderOpen: { material: 'folder_open', glyph: '□' },
   squarePen: { material: 'edit_square', glyph: '✎' },
+  computer: { material: 'laptop_mac', glyph: '▢' },
+  phone: { material: 'mobile_2', glyph: '▯' },
+  qr: { material: 'qr_code_2', glyph: '▦' },
 } satisfies Record<
   string,
   | { material: keyof typeof materialSymbols; glyph: string }
