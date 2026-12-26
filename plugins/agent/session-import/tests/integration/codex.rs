@@ -1165,11 +1165,10 @@ async fn codex_keeps_exec_notification_when_reused_call_id_had_rolled_back_resul
 
     let preview = read(&raw, "source").await.unwrap();
     let preview_notes: Vec<_> = preview
-        .messages
+        .records
         .iter()
-        .flat_map(|m| &m.content)
-        .filter_map(|c| match c {
-            maka_session_import::ImportedContent::Note { text } => Some(text.as_str()),
+        .filter_map(|record| match &record.content {
+            Content::Note { text } => Some(text.as_str()),
             _ => None,
         })
         .collect();

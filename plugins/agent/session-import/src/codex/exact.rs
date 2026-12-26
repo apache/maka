@@ -183,7 +183,7 @@ pub async fn read(
     let mut cwd = None;
     let mut meta = super::MetaTracker::new(expected.to_owned());
     // Retained-turn real results keyed by call id with their source line number.
-    let mut resolved = BTreeMap::<String, Vec<(TurnKey, usize)>>::new();
+    let mut resolved = BTreeMap::<String, Vec<(TurnKey, u64)>>::new();
     let mut rows = Rows::new_zstd(file);
     while let Some(raw) = rows.next().await {
         if let Some(row) = raw.value {
