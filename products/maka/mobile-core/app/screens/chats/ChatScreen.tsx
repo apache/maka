@@ -268,6 +268,7 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { insertWorkerReferenceDraft } from '../../../../workbench/app/botWorkerStatus';
+import { BakaPrompts } from './BakaPrompts';
 import { BakaTaskButton, ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
@@ -1234,6 +1235,9 @@ export function ChatScreen(
     const target = picker();
     if (!target || target.generation !== generation() || !canSendTemplate()) return;
     picker.set(null);
+    deliverTemplate(text);
+  };
+  const deliverTemplate = (text: string) => {
     void ctrl.sendTemplate(text).then((sent) => {
       if (sent && props.active() && !selection.active()) scrollToBottom(false);
     });
@@ -4243,6 +4247,18 @@ export function ChatScreen(
       !dictation.active() &&
       !suggestions.visible() &&
       !dropHint();
+    const predictionVisible = signal(false);
+    const showPins = () =>
+      canShowBakaBar() &&
+      composerAvailable() &&
+      !session().archived &&
+      !hasInteractions() &&
+      !showLatest() &&
+      !bakaTasks().length &&
+      !isRunning() &&
+      !hasContent() &&
+      !predictionVisible() &&
+      !ctrl.sending();
     let pendingAnchor: ViewRef;
     const pendingCount = () => choices().length + inlineInteractions().length;
     const showPending = () => canShowBakaBar() && showLatest() && pendingCount() > 0;
@@ -5035,7 +5051,24 @@ export function ChatScreen(
             <BakaTaskButton rows={bakaTasks()} onPress={() => familyOpen.set('active')} />
           </If>
           <If when={hasChatSettings()}>
+            <If when={props.bakaHome}>
+              <BakaPrompts
+                rootId={rootId}
+                generation={generation()}
+                visible={showPins()}
+                canSend={canSendTemplate()}
+                onInsert={(text) => {
+                  if (!inputRef || pickerBlocked() || composerText()) return;
+                  inputRef.focus();
+                  insertComposer({ start: 0, end: 0 }, text);
+                }}
+                onSend={(text) => {
+                  if (canSendTemplate()) deliverTemplate(text);
+                }}
+              />
+            </If>
             <PredictionRow
+              onVisible={props.bakaHome ? predictionVisible.set : undefined}
               rootId={rootId}
               sessionId={sessionId}
               ctrl={ctrl}

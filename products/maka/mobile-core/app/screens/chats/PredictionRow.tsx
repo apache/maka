@@ -49,6 +49,7 @@ export function PredictionRow(props: {
   ctrl: ReturnType<typeof createConversationController>;
   active: boolean;
   occupied: boolean;
+  onVisible?: (visible: boolean) => void;
   insert(text: string): void;
 }) {
   const { rootId, sessionId, ctrl } = props;
@@ -112,6 +113,10 @@ export function PredictionRow(props: {
       ? value
       : null;
   };
+  if (props.onVisible) {
+    effect(() => props.onVisible?.(!!current()));
+    cleanup(() => props.onVisible?.(false));
+  }
   return (
     <If when={current()}>
       {(shown) => {

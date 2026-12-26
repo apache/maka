@@ -33,7 +33,19 @@ import { ActionButton, BannerNotice, GroupRow, InsetGroup, SearchField } from '.
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { ListSkeleton } from '../../ui/Skeleton';
 
+export async function loadPromptTemplates(rootId: string, generation: number) {
+  const { promptTemplates } = await hostQuery<Preferences>(
+    'settings',
+    'assistantPreferences',
+    {},
+    rootId,
+    generation,
+  );
+  return promptTemplates;
+}
+
 export function PromptTemplateSheet(props: {
+  preview?: PromptTemplate;
   rootId: string;
   generation: number;
   canSend: boolean;
@@ -43,8 +55,8 @@ export function PromptTemplateSheet(props: {
 }) {
   const layout = sheetInsets();
   const query = signal('');
-  const selected = signal<PromptTemplate | null>(null);
-  const templates = signal<readonly PromptTemplate[] | 'loading' | 'failed'>('loading');
+  const selected = signal<PromptTemplate | null>(props.preview ?? null);
+  const templates = signal<readonly PromptTemplate[] | 'loading' | Error>('loading');
   let closed = false;
   cleanup(() => {
     closed = true;
@@ -52,23 +64,19 @@ export function PromptTemplateSheet(props: {
   const load = async () => {
     templates.set('loading');
     try {
-      const { promptTemplates } = await hostQuery<Preferences>(
-        'settings',
-        'assistantPreferences',
-        {},
-        props.rootId,
-        props.generation,
-      );
-      if (!closed) templates.set(promptTemplates);
-    } catch {
-      if (!closed) templates.set('failed');
+      const items = await loadPromptTemplates(props.rootId, props.generation);
+      if (!closed) templates.set(items);
+    } catch (cause) {
+      if (!closed) templates.set(cause instanceof Error ? cause : new Error(String(cause)));
     }
   };
-  void load();
+  if (!props.preview) void load();
 
   const matches = computed(() => {
     const items = templates();
-    return typeof items === 'string' ? null : filterTemplates(items, query());
+    return items === 'loading' || items instanceof Error
+      ? null
+      : { ...filterTemplates(items, query()), total: items.length };
   });
   const rows = (items: () => PromptTemplate[], header?: string) => (
     <If when={items().length}>
@@ -127,11 +135,12 @@ export function PromptTemplateSheet(props: {
           <If when={templates() === 'loading'}>
             <ListSkeleton />
           </If>
-          <If when={templates() === 'failed'}>
+          <If when={templates() instanceof Error}>
             <View style={{ marginHorizontal: spacing.pageX }}>
               <BannerNotice
                 tone="warning"
                 title={tr('Could not load prompt templates.')}
+                detail={String(templates())}
                 actionLabel={tr('Retry')}
                 onAction={() => void load()}
               />
@@ -149,9 +158,7 @@ export function PromptTemplateSheet(props: {
                     }}
                   >
                     {tr(
-                      templates().length
-                        ? 'No matching prompt templates.'
-                        : 'No prompt templates yet.',
+                      groups().total ? 'No matching prompt templates.' : 'No prompt templates yet.',
                     )}
                   </Text>
                 </If>
@@ -167,8 +174,8 @@ export function PromptTemplateSheet(props: {
           <View style={{ flex: 1 }}>
             <SheetHeader
               title={tr('Prompt templates')}
-              action={tr('Back')}
-              onPress={() => selected.set(null)}
+              action={props.preview ? tr('Cancel') : tr('Back')}
+              onPress={() => (props.preview ? props.onClose() : selected.set(null))}
             />
             <Scroll
               style={{ flex: 1 }}
@@ -204,7 +211,9 @@ export function PromptTemplateSheet(props: {
                 <ActionButton
                   title={tr('Send template only')}
                   disabled={!props.canSend}
-                  onPress={() => props.onSend(item().content)}
+                  onPress={() => {
+                    if (props.canSend) props.onSend(item().content);
+                  }}
                 />
               </If>
             </View>
