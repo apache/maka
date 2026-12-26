@@ -239,6 +239,7 @@ test('distribution changes select native builds and the packaging contract suite
   for (const path of [
     '.github/workflows/build-release-artifacts.yml',
     '.github/actions/build-distribution-target/action.yml',
+    '.github/actions/install-cargo-portable/action.yml',
     'scripts/rust/build-cli.mjs',
     'scripts/rust/package-nightly.mjs',
   ]) {
@@ -1913,4 +1914,58 @@ test('Nightly keeps Android unsigned and release isolates Android signing with u
   );
   assert.match(release, /rm -f "\$unsigned_apk"/);
   assert.match(release, /- name: Remove Android signing material\n\s+if: always\(\)/);
+});
+
+test('CI setup keys support standard LLVM builds without MAKA_CI_FORGE_VERSION and isolate them from Forge keys', async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'maka-ci-keys-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const setupScript = fileURLToPath(new URL('./ci/setup.mjs', import.meta.url));
+  const readOutputs = async (extraEnv) => {
+    const outFile = join(scratch, `out-${Math.random().toString(16).slice(2)}`);
+    const env = {
+      ...process.env,
+      GITHUB_OUTPUT: outFile,
+      RUNNER_OS: 'Linux',
+      RUNNER_ARCH: 'ARM64',
+      MAKA_CI_ROLE: 'nightly-release-darwin-arm64',
+      MAKA_CI_WORKSPACE: 'root',
+      MAKA_CI_PROFILE: 'dist',
+      ...extraEnv,
+    };
+    if (!('MAKA_CI_FORGE_VERSION' in extraEnv)) delete env.MAKA_CI_FORGE_VERSION;
+    execFileSync(process.execPath, [setupScript, 'keys'], { cwd: root, env });
+    return Object.fromEntries(
+      readFileSync(outFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => {
+          const idx = line.indexOf('=');
+          return [line.slice(0, idx), line.slice(idx + 1)];
+        }),
+    );
+  };
+  const llvmKeys = await readOutputs({});
+  const forgeKeys = await readOutputs({ MAKA_CI_FORGE_VERSION: 'v0.2.3' });
+  assert.match(llvmKeys.downloads, /^cargo-sources-root-[0-9a-f]{64}$/u);
+  assert.equal(llvmKeys.downloads, forgeKeys.downloads);
+  assert.notEqual(llvmKeys.compiled, forgeKeys.compiled);
+});
+
+test('release and nightly workflows wire both Linux and Darwin ARM64 V8 pins into build-release-artifacts', () => {
+  const buildArtifacts = readFileSync(
+    join(root, '.github/workflows/build-release-artifacts.yml'),
+    'utf8',
+  );
+  for (const key of [
+    'v8_linux_arm64_key',
+    'v8_linux_arm64_pinned',
+    'v8_darwin_arm64_key',
+    'v8_darwin_arm64_pinned',
+  ]) {
+    assert.ok(buildArtifacts.includes(`${key}:`), key);
+    for (const caller of ['.github/workflows/release.yml', '.github/workflows/nightly.yml']) {
+      const text = readFileSync(join(root, caller), 'utf8');
+      assert.ok(text.includes(`${key}:`), `${caller} missing ${key}`);
+    }
+  }
 });

@@ -155,7 +155,7 @@ maka-notes-native = { path = "plugins/application/notes/native" }
 maka-web-api = { path = "plugins/workspace/workspace-web/api" }
 maka-agent-api = { path = "plugins/agent/api" }
 maka-transport = { path = "platform/transport" }
-cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "9ef3b19bd794b7176bd54e4df4f22404ca4707a7" }
+cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "adb403b03fcebb8a36d0d9072693af1e62151805" }
 agent-client-protocol = { version = "5.7.0", default-features = false, features = ["unstable_protocol_v2", "unstable_quota", "unstable_session_options", "unstable_end_turn_token_usage"] }
 apply-patch = { path = "plugins/workspace/workspace-files/patch" }
 cap-fs-ext = "4.0.3"
@@ -296,8 +296,8 @@ opt-level = 3
 
 [profile.dist]
 inherits = "release"
-# Forge maps thin and fat to whole-program LTO. The 7 GB macOS runner
-# also needs to skip the per-crate merge of codegen units.
+# Forge maps thin and fat to whole-program LTO; standard LLVM macOS release
+# cross-builds override this to fat LTO with codegen-units = 1 on Linux ARM64.
 # Never set panic = "abort": catch_unwind is required across the workspace.
 opt-level = "z"
 lto = "thin"
@@ -355,8 +355,8 @@ nsh-core = { path = "third-party/nsh/crates/nsh-core" }
 nsh-platform-ios = { path = "third-party/nsh/crates/nsh-platform-ios" }
 nsh-platform-android = { path = "third-party/nsh/crates/nsh-platform-android" }
 nsh-system-controls = { path = "third-party/nsh-system-controls" }
-zbus = { git = "https://github.com/maka-agent/cua", rev = "9ef3b19bd794b7176bd54e4df4f22404ca4707a7" }
-nom = { git = "https://github.com/maka-agent/cua", rev = "9ef3b19bd794b7176bd54e4df4f22404ca4707a7" }
+zbus = { git = "https://github.com/maka-agent/cua", rev = "adb403b03fcebb8a36d0d9072693af1e62151805" }
+nom = { git = "https://github.com/maka-agent/cua", rev = "adb403b03fcebb8a36d0d9072693af1e62151805" }
 reqwest = { path = "third-party/reqwest" }
 gix-index = { path = "third-party/gix-index" }
 gix-discover = { path = "third-party/gix-discover" }

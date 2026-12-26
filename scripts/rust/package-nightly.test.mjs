@@ -28,7 +28,11 @@ import { npmSpawnOptions } from '../npm-spawn.mjs';
 import {
   artifactNames,
   buildAndPackageNightly,
+  compileDistributionBinaries,
+  distributionBinaries,
   packageNightly,
+  packagePrebuiltDistribution,
+  v8FeaturesSuffix,
   packNightlyNpmLaunchers,
   packNightlyNpmPlatform,
   publishNightlyNpm,
@@ -63,8 +67,45 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
     ...jobs.build.strategy.matrix.include,
     ...arm.strategy.matrix.variant.map((variant) => ({ target: inputs(arm).target, variant })),
   ];
+  const macBuild = jobs['build-macos-arm64'];
+  const macPackage = jobs['package-macos-arm64'];
+  assert.equal(macBuild['runs-on'], 'ubuntu-26.04-arm');
+  assert.deepEqual(macBuild.needs, ['v8-darwin-arm64', 'v8-linux-arm64']);
+  assert.ok(
+    macBuild.steps.some((step) => step.with?.name === 'v8-linux-arm64-staged'),
+    'build-macos-arm64 should stage host Linux ARM64 V8 when unpinned',
+  );
+  const swapStep = macBuild.steps.find((step) => step.name === 'Configure swap space for LLVM LTO');
+  assert.ok(swapStep && !swapStep.run.includes('/usr/share/swift'));
+  assert.equal(
+    macBuild.env.CARGO_PROFILE_DIST_LTO,
+    "${{ inputs.channel == 'release' && 'fat' || 'thin' }}",
+  );
+  assert.equal(
+    macBuild.env.CARGO_PROFILE_DIST_CODEGEN_UNITS,
+    "${{ inputs.channel == 'release' && '1' || '16' }}",
+  );
+  assert.ok(
+    macBuild.steps.some((step) => step.uses === './.github/actions/install-cargo-portable'),
+    'build-macos-arm64 should reuse install-cargo-portable action',
+  );
+  assert.ok(
+    !macBuild.steps.some((step) => step.uses === './.github/actions/setup-forge'),
+    'build-macos-arm64 must use standard LLVM rustc rather than Forge',
+  );
+  assert.equal(macPackage['runs-on'], 'macos-latest');
+  assert.deepEqual(macPackage.needs, ['build-macos-arm64']);
+  const macPkgStep = macPackage.steps.find((step) => step.id === 'package');
+  const macPkgUpload = macPackage.steps.find((step) => step.with?.path === 'dist-out/*');
+  assert.equal(macPkgUpload.with.name, '${{ inputs.channel }}-pkg-darwin-arm64');
+
   const { runs } = await github('actions/build-distribution-target/action.yml');
+  assert.ok(
+    runs.steps.some((step) => step.uses === './.github/actions/install-cargo-portable'),
+    'build-distribution-target should reuse install-cargo-portable action',
+  );
   const build = runs.steps.find((step) => step.id === 'build');
+  assert.doesNotMatch(build.run, /CARGO_PROFILE_DIST_LTO=off|FORGE_LTO=0/u);
   assert.equal(build.env.VARIANT, '${{ inputs.variant }}');
   assert.equal(
     runs.steps.find((step) => step.with?.path === 'dist-out/*').with.name,
@@ -107,6 +148,28 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
       assert.equal(args.includes('--v8-output'), variant === 'desktop');
       artifacts.push(name);
     }
+    const macStdout = execFileSync(
+      'bash',
+      ['-ec', 'node() { printf "%s\\n" "$@"; }\n' + macPkgStep.run],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          RELEASE_CHANNEL: channel,
+          RELEASE_VERSION: '1.2.3',
+          PACK_NPM: String(packNpm),
+        },
+      },
+    );
+    const macArgs = macStdout.trim().split('\n');
+    assert.equal(macArgs[1], 'package');
+    assert.equal(macArgs[macArgs.indexOf('--target') + 1], 'darwin-arm64');
+    assert.equal(macArgs[macArgs.indexOf('--prebuilt-dir') + 1], 'macos-bins');
+    assert.equal(macArgs.includes('--npm-output'), packNpm);
+    const macArtifact = macPkgUpload.with.name.replace('${{ inputs.channel }}', channel);
+    assert.ok(matchesGlob(macArtifact, collector.with.pattern), macArtifact);
+    artifacts.push(macArtifact);
+
     const download = gate.steps.find((step) => step.with?.path === 'compat-pkg');
     assert.equal(artifacts[0], download.with.name.replace('${{ inputs.channel }}', channel));
     assert.deepEqual(
@@ -121,6 +184,154 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
       ].map((suffix) => channel + '-pkg-' + suffix),
     );
   }
+});
+
+test('packagePrebuiltDistribution validates staged binaries, restores executable bits, and delegates packaging', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'maka-prebuilt-dist-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const prebuiltDir = join(root, 'bins');
+  await mkdir(prebuiltDir, { recursive: true });
+  await assert.rejects(
+    packagePrebuiltDistribution({
+      target: 'darwin-arm64',
+      version: '1.2.3',
+      channel: 'release',
+      prebuiltDir,
+      output: join(root, 'out'),
+    }),
+    /Missing prebuilt distribution file/u,
+  );
+  for (const name of distributionBinaries('darwin-arm64')) {
+    const file = join(prebuiltDir, name);
+    await writeFile(file, 'bin:' + name);
+    await chmod(file, 0o644);
+  }
+  await writeFile(join(prebuiltDir, 'THIRD_PARTY_NOTICES.txt'), 'notices');
+
+  const calls = [];
+  const result = await packagePrebuiltDistribution({
+    target: 'darwin-arm64',
+    version: '1.2.3',
+    channel: 'release',
+    prebuiltDir,
+    output: join(root, 'out'),
+    npmOutput: join(root, 'npm-out'),
+    packageFn: async (opts) => {
+      calls.push({ kind: 'package', opts });
+      return ['Maka-1.2.3-macos-arm64.dmg', 'Maka-1.2.3-macos-arm64.tar.gz'];
+    },
+    packNpmFn: async (opts) => {
+      calls.push({ kind: 'npm', opts });
+      return { name: '@maka-agent/cli-darwin-arm64' };
+    },
+  });
+  assert.equal(result.produced.length, 2);
+  assert.equal(result.npmPackage.name, '@maka-agent/cli-darwin-arm64');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].opts.binary, join(prebuiltDir, 'maka'));
+  assert.equal(calls[0].opts.notices, join(prebuiltDir, 'THIRD_PARTY_NOTICES.txt'));
+  assert.equal(calls[0].opts.smoke, true);
+  if (process.platform !== 'win32') {
+    for (const name of distributionBinaries('darwin-arm64')) {
+      assert.equal((await stat(join(prebuiltDir, name))).mode & 0o777, 0o755);
+    }
+  }
+});
+
+test('compileDistributionBinaries stages a dual-target RUSTY_V8_MIRROR for cross-compilation without global V8 overrides', async (t) => {
+  assert.equal(v8FeaturesSuffix(['simdutf', 'use_custom_libcxx']), '_simdutf');
+  assert.equal(
+    v8FeaturesSuffix(['simdutf', 'v8_enable_sandbox', 'v8_enable_pointer_compression']),
+    '_ptrcomp_sandbox_simdutf',
+  );
+  const root = await mkdtemp(join(tmpdir(), 'maka-cross-v8-mirror-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cacheDir = join(root, 'v8-cache');
+  const outDir = join(root, 'bins-out');
+  const compiledDir = join(root, 'target-dist');
+  await mkdir(cacheDir, { recursive: true });
+  await mkdir(compiledDir, { recursive: true });
+  for (const name of distributionBinaries('darwin-arm64')) {
+    await writeFile(join(compiledDir, name), 'macho:' + name);
+  }
+  const fakeV8 = {};
+  for (const triple of ['aarch64-apple-darwin', 'aarch64-unknown-linux-gnu']) {
+    const dir = join(cacheDir, triple);
+    await mkdir(dir, { recursive: true });
+    const archive = join(dir, 'librusty_v8.a');
+    const binding = join(dir, 'src_binding.rs');
+    await writeFile(archive, 'archive-for-' + triple);
+    await writeFile(binding, 'binding-for-' + triple);
+    fakeV8[triple] = {
+      environment: {
+        RUSTY_V8_ARCHIVE: archive,
+        RUSTY_V8_SRC_BINDING_PATH: binding,
+      },
+      notices: 'notices-for-' + triple,
+    };
+  }
+  const builtTargets = [];
+  let noticedText = null;
+  let capturedMirror = null;
+  let capturedEnv = null;
+
+  const result = await compileDistributionBinaries({
+    target: 'darwin-arm64',
+    version: '1.2.3',
+    channel: 'release',
+    output: outDir,
+    repositoryRoot: root,
+    hostTarget: 'aarch64-unknown-linux-gnu',
+    baseEnv: {
+      PATH: '/usr/bin',
+      RUSTY_V8_ARCHIVE: '/stale/override.a',
+      RUSTY_V8_SRC_BINDING_PATH: '/stale/override.rs',
+    },
+    loadMetadata: async () => ({
+      packages: [{ id: 'v8-id', name: 'v8', version: '150.4.0' }],
+      resolve: {
+        nodes: [{ id: 'v8-id', features: ['default', 'simdutf', 'use_custom_libcxx'] }],
+      },
+    }),
+    buildV8Fn: async ({ target }) => {
+      builtTargets.push(target);
+      return fakeV8[target];
+    },
+    assembleNoticesFn: async (_repo, text, dest) => {
+      noticedText = text;
+      await writeFile(dest, text);
+    },
+    buildCliFn: async ({ env }) => {
+      capturedEnv = env;
+      capturedMirror = env.RUSTY_V8_MIRROR;
+      assert.ok(capturedMirror);
+      assert.equal(env.RUSTY_V8_ARCHIVE, undefined);
+      assert.equal(env.RUSTY_V8_SRC_BINDING_PATH, undefined);
+      for (const triple of ['aarch64-apple-darwin', 'aarch64-unknown-linux-gnu']) {
+        assert.equal(
+          await readFile(
+            join(capturedMirror, `v150.4.0/librusty_v8_simdutf_release_${triple}.a.gz`),
+            'utf8',
+          ),
+          'archive-for-' + triple,
+        );
+        assert.equal(
+          await readFile(
+            join(capturedMirror, `v150.4.0/src_binding_simdutf_release_${triple}.rs`),
+            'utf8',
+          ),
+          'binding-for-' + triple,
+        );
+      }
+      return { binary: join(compiledDir, 'maka') };
+    },
+  });
+
+  assert.deepEqual(builtTargets, ['aarch64-apple-darwin', 'aarch64-unknown-linux-gnu']);
+  assert.equal(noticedText, 'notices-for-aarch64-apple-darwin');
+  assert.equal(capturedEnv.MAKA_UPDATE_CHANNEL, 'release');
+  assert.equal(result.binaries.length, 4);
+  await assert.rejects(stat(capturedMirror), { code: 'ENOENT' });
 });
 
 test('headless only accepts a Linux archive destination', async () => {

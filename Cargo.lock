@@ -269,25 +269,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ed0f3c900b0e6025b120d0ad9b054c4056604dfd5729484aa6b5a7aba1fafd2"
 
 [[package]]
-name = "apple-cf"
-version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7fd680cd0f3f02ee717b2014b26d18985c57b784384ba47213fcf8791e8c250"
-dependencies = [
- "doom-fish-utils",
-]
-
-[[package]]
-name = "apple-metal"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b1c24b280fad9eadf6f2bf560d826392020ac6258b4c88c6dd356ae7a24f4e3"
-dependencies = [
- "doom-fish-utils",
- "libc",
-]
-
-[[package]]
 name = "apple-native-keyring-store"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2145,7 +2126,7 @@ dependencies = [
 [[package]]
 name = "cua-cursor-motion"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 dependencies = [
  "serde",
 ]
@@ -2153,7 +2134,7 @@ dependencies = [
 [[package]]
 name = "cua-driver-contract"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -2164,7 +2145,7 @@ dependencies = [
 [[package]]
 name = "cua-driver-core"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2215,7 +2196,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 [[package]]
 name = "cursor-overlay"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 dependencies = [
  "anyhow",
  "cua-cursor-motion",
@@ -2782,16 +2763,6 @@ dependencies = [
  "tendril 0.5.1",
  "thiserror 2.0.24",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "doom-fish-utils"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c801f6c2a0db1a1909d89fc395b9dccc594de9ef599659fbde9bb3b55ef67f9f"
-dependencies = [
- "crossbeam-queue",
- "futures-util",
 ]
 
 [[package]]
@@ -9550,7 +9521,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 [[package]]
 name = "nom"
 version = "1.2.4"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 
 [[package]]
 name = "nom"
@@ -11755,7 +11726,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "platform-linux"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -11801,12 +11772,13 @@ dependencies = [
 [[package]]
 name = "platform-macos"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
  "block2",
+ "cc",
  "clipboard-rs",
  "core-foundation",
  "core-graphics",
@@ -11824,7 +11796,6 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "objc2-quartz-core",
- "screencapturekit",
  "security-framework",
  "serde",
  "serde_json",
@@ -11842,7 +11813,7 @@ dependencies = [
 [[package]]
 name = "platform-windows"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14160,16 +14131,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "screencapturekit"
-version = "8.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ddaa8d6b16a2762c9a97c9a6297f04cb8ded0487e5ef02dc98b4e2bee3a26c7"
-dependencies = [
- "apple-cf",
- "apple-metal",
-]
 
 [[package]]
 name = "scroll"
@@ -18116,7 +18077,7 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "5.19.0"
-source = "git+https://github.com/maka-agent/cua?rev=9ef3b19bd794b7176bd54e4df4f22404ca4707a7#9ef3b19bd794b7176bd54e4df4f22404ca4707a7"
+source = "git+https://github.com/maka-agent/cua?rev=adb403b03fcebb8a36d0d9072693af1e62151805#adb403b03fcebb8a36d0d9072693af1e62151805"
 dependencies = [
  "async-broadcast",
  "async-executor",

@@ -61,50 +61,8 @@ runs:
         sudo apt-get install -y binutils pkg-config clang libclang-dev llvm-dev libssl-dev libglib2.0-dev libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libfontconfig1-dev libfreetype6-dev libx11-dev libxi-dev libxtst-dev libxext-dev libxcb1-dev libxrandr-dev libxfixes-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
         echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
 
-    - name: Install cargo-portable (Linux glibc 2.28 baseline)
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        set -euo pipefail
-        case "$(uname -m)" in
-          x86_64) triple="x86_64-unknown-linux-gnu" ;;
-          aarch64|arm64) triple="aarch64-unknown-linux-gnu" ;;
-          *) echo "Unsupported Linux architecture: $(uname -m)" >&2; exit 1 ;;
-        esac
-        effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/messense/cargo-portable/releases/latest)"
-        tag="${effective_url##*/}"
-        if [[ "$tag" != v* ]]; then
-          echo "Failed to resolve latest cargo-portable release tag from $effective_url" >&2
-          exit 1
-        fi
-        archive="cargo-portable-${triple}.tar.xz"
-        base_url="https://github.com/messense/cargo-portable/releases/download/${tag}"
-        tmp_dir="$(mktemp -d)"
-        trap 'rm -rf "$tmp_dir"' EXIT
-        curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
-        curl -fsSL "${base_url}/${archive}.sha256" -o "${tmp_dir}/${archive}.sha256"
-        (cd "$tmp_dir" && sha256sum -c "${archive}.sha256")
-        install_dir="${RUNNER_TEMP:-$HOME/.local}/cargo-portable/bin"
-        mkdir -p "$install_dir"
-        tar -xJf "${tmp_dir}/${archive}" --strip-components=1 -C "$install_dir"
-        chmod +x "${install_dir}/cargo-portable"
-        echo "$install_dir" >> "$GITHUB_PATH"
-        "${install_dir}/cargo-portable" --version
-
-    - name: Select libclang and wasm32 C toolchain on macOS
-      if: runner.os == 'macOS'
-      shell: bash
-      run: |
-        echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
-        if ! clang --target=wasm32-unknown-unknown -x c -c /dev/null -o /dev/null 2>/dev/null; then
-          LLVM_BIN="$(brew --prefix llvm 2>/dev/null || true)/bin"
-          if [ ! -x "$LLVM_BIN/clang" ]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
-            LLVM_BIN="$(brew --prefix llvm)/bin"
-          fi
-          echo "CC_wasm32_unknown_unknown=$LLVM_BIN/clang" >> "$GITHUB_ENV"
-          echo "AR_wasm32_unknown_unknown=$LLVM_BIN/llvm-ar" >> "$GITHUB_ENV"
-        fi
+    - if: runner.os == 'Linux'
+      uses: ./.github/actions/install-cargo-portable
 
     - name: Configure Windows build environment
       if: runner.os == 'Windows'
@@ -221,10 +179,6 @@ runs:
         PACK_NPM: ${{ inputs.pack_npm }}
         RELEASE_VERSION: ${{ inputs.version }}
       run: |
-        if [[ "$RUNNER_OS" == macOS ]]; then
-          export CARGO_PROFILE_DIST_LTO=off
-          export FORGE_LTO=0
-        fi
         artifact="$RELEASE_CHANNEL-pkg-$RELEASE_TARGET"
         outputs=()
         if [[ "$VARIANT" == headless ]]; then
