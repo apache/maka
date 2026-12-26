@@ -60,6 +60,8 @@ jobs:
       update_public_key: ${{ steps.updater-key.outputs.public_key }}
       v8_linux_arm64_key: ${{ steps.v8.outputs.key }}
       v8_linux_arm64_pinned: ${{ steps.v8.outputs.pinned }}
+      v8_darwin_arm64_key: ${{ steps.v8.outputs.darwin_key }}
+      v8_darwin_arm64_pinned: ${{ steps.v8.outputs.darwin_pinned }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -101,12 +103,16 @@ jobs:
           echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
 
       - id: v8
-        name: Check Linux ARM64 V8 prebuilt pin
+        name: Check cross-built V8 prebuilt pins
         run: |
           key=$(node scripts/rust/build-v8.mjs --cache-key --target aarch64-unknown-linux-gnu)
           pinned=$(node scripts/rust/build-v8.mjs --pinned --target aarch64-unknown-linux-gnu)
+          darwin_key=$(node scripts/rust/build-v8.mjs --cache-key --target aarch64-apple-darwin)
+          darwin_pinned=$(node scripts/rust/build-v8.mjs --pinned --target aarch64-apple-darwin)
           echo "key=${key}" >> "$GITHUB_OUTPUT"
           echo "pinned=${pinned}" >> "$GITHUB_OUTPUT"
+          echo "darwin_key=${darwin_key}" >> "$GITHUB_OUTPUT"
+          echo "darwin_pinned=${darwin_pinned}" >> "$GITHUB_OUTPUT"
 
   artifacts:
     needs: [prepare]
@@ -119,6 +125,8 @@ jobs:
       update_public_key: ${{ needs.prepare.outputs.update_public_key }}
       v8_linux_arm64_key: ${{ needs.prepare.outputs.v8_linux_arm64_key }}
       v8_linux_arm64_pinned: ${{ needs.prepare.outputs.v8_linux_arm64_pinned }}
+      v8_darwin_arm64_key: ${{ needs.prepare.outputs.v8_darwin_arm64_key }}
+      v8_darwin_arm64_pinned: ${{ needs.prepare.outputs.v8_darwin_arm64_pinned }}
 
   build-ios:
     needs: [prepare]

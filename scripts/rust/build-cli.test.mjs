@@ -29,6 +29,7 @@ import test from 'node:test';
 import {
   buildCli,
   cargoPortableEnv,
+  cargoPortableTargetSpec,
   linuxSystemLibraryRustflags,
   parseCodesignIdentity,
   resolveCodesignIdentity,
@@ -95,6 +96,7 @@ function mockCodesign(t) {
         return JSON.stringify({
           env: {
             [`CARGO_TARGET_${upper}_LINKER`]: `/portable/${spec}/cc`,
+            [`AR_${lower}`]: `/portable/${spec}/ar`,
             [`CC_${lower}`]: `/portable/${spec}/cc`,
             [`CXX_${lower}`]: `/portable/${spec}/c++`,
             [`CMAKE_TOOLCHAIN_FILE_${lower}`]: `/portable/${spec}/toolchain.cmake`,
@@ -201,6 +203,7 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       target,
       timings: true,
       repositoryRoot: root,
+      ...(macos ? { platform: 'darwin', arch: 'arm64' } : {}),
     });
     assert.equal(
       bundleInputs,
@@ -440,6 +443,8 @@ test('CLI builds use the requested target and artifact path', async (t) => {
         target: 'aarch64-apple-darwin',
         repositoryRoot: sourceRoot,
         env: sourceEnv,
+        platform: 'darwin',
+        arch: 'arm64',
       })
     ).binary,
     join(sourceRoot, 'target/aarch64-apple-darwin/release/maka'),
@@ -463,6 +468,8 @@ test('CLI builds use the requested target and artifact path', async (t) => {
         target: 'aarch64-apple-darwin',
         repositoryRoot: sourceRoot,
         env: sourceEnv,
+        platform: 'darwin',
+        arch: 'arm64',
       })
     ).binary,
     join(sourceRoot, 'target/aarch64-apple-darwin/dist/maka'),
@@ -849,6 +856,124 @@ test('cargoPortableEnv merges target env, handles native pkg-config, and pins sy
     nativeFallback.CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS,
     '-L native=/cache/aarch64-glibc-2.28 -C link-arg=-L/usr/lib/aarch64-linux-gnu -C link-arg=-L/usr/lib -C link-arg=-Wl,--allow-shlib-undefined',
   );
+});
+
+test('cargoPortableEnv configures Darwin cross-compilation with SDKROOT and omits Linux flags', () => {
+  assert.equal(cargoPortableTargetSpec('aarch64-apple-darwin'), 'aarch64-apple-darwin.11.0');
+  assert.throws(
+    () =>
+      cargoPortableEnv('aarch64-apple-darwin', {
+        cwd: '/repo',
+        env: { PATH: '/usr/bin' },
+        exec: () => {
+          throw new Error('should not invoke cargo-portable without SDKROOT');
+        },
+      }),
+    /requires SDKROOT/u,
+  );
+  const calls = [];
+  const darwinEnv = cargoPortableEnv('aarch64-apple-darwin', {
+    cwd: '/repo',
+    env: { PATH: '/usr/bin', SDKROOT: '/cache/MacOSX15.sdk' },
+    native: false,
+    exec: (command, args, options) => {
+      calls.push({ command, args, sdkroot: options.env.SDKROOT });
+      return JSON.stringify({
+        env: {
+          AR_aarch64_apple_darwin: '/portable/darwin/ar',
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: '/portable/darwin/cc',
+          CC_aarch64_apple_darwin: '/portable/darwin/cc',
+          CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin: '/portable/darwin/toolchain.cmake',
+          MACOSX_DEPLOYMENT_TARGET: '11.0',
+        },
+        path_prepend: [],
+        path_append: [],
+      });
+    },
+    exists: () => true,
+  });
+  assert.deepEqual(calls, [
+    {
+      command: 'cargo-portable',
+      args: ['env', '--target', 'aarch64-apple-darwin.11.0', '--cmake', '--bindgen', '--json'],
+      sdkroot: '/cache/MacOSX15.sdk',
+    },
+  ]);
+  assert.equal(darwinEnv.SDKROOT, '/cache/MacOSX15.sdk');
+  assert.equal(darwinEnv.CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER, '/portable/darwin/cc');
+  assert.equal(darwinEnv.MACOSX_DEPLOYMENT_TARGET, '11.0');
+  assert.equal(darwinEnv.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS, undefined);
+});
+
+test('compileCli cross-compiles macOS from Linux via cargo-portable without staging Maka.app', async (t) => {
+  const { portableCalls } = mockCodesign(t);
+  const root = await mkdtemp(join(tmpdir(), 'maka-cross-darwin-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await repository(root);
+  const outDir = join(root, 'target/aarch64-apple-darwin/dist');
+  await mkdir(outDir, { recursive: true });
+  const bins = ['maka', 'maka-desktop-shell', 'maka-host-shell', 'maka-python-worker'];
+  for (const name of bins) await writeFile(join(outDir, name), name);
+  const inputManifest = join(outDir, 'build/cli/out/product/bundle-inputs.json');
+  await mkdir(dirname(inputManifest), { recursive: true });
+  await writeFile(inputManifest, '[]');
+
+  let invocation;
+  t.mock.method(childProcess, 'spawn', (command, args, options) => {
+    invocation = { command, args, options };
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    queueMicrotask(() => {
+      child.stdout.write(
+        JSON.stringify({
+          reason: 'build-script-executed',
+          package_id: 'cli-pkg',
+          out_dir: join(outDir, 'build/cli/out'),
+        }) + '\n',
+      );
+      for (const name of bins) {
+        child.stdout.write(
+          JSON.stringify({
+            reason: 'compiler-artifact',
+            package_id: name === 'maka' ? 'cli-pkg' : name,
+            target: { name, kind: ['bin'] },
+            executable: join(outDir, name),
+          }) + '\n',
+        );
+      }
+      child.stdout.end();
+      child.emit('exit', 0, null);
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const { binary } = await buildCli({
+    profile: 'dist',
+    target: 'aarch64-apple-darwin',
+    repositoryRoot: root,
+    platform: 'linux',
+    arch: 'arm64',
+    env: { PATH: '/usr/bin', SDKROOT: '/cache/MacOSX15.sdk' },
+  });
+  assert.equal(binary, join(outDir, 'maka'));
+  assert.equal(
+    invocation.options.env.CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER,
+    '/portable/aarch64-apple-darwin.11.0/cc',
+  );
+  assert.equal(invocation.options.env.SDKROOT, '/cache/MacOSX15.sdk');
+  assert.deepEqual(
+    portableCalls.map((call) => call.args),
+    [
+      ['env', '--target', 'aarch64-apple-darwin.11.0', '--cmake', '--bindgen', '--json'],
+      ['audit', '--target', 'aarch64-apple-darwin.11.0', ...bins.map((name) => join(outDir, name))],
+    ],
+  );
+  await assert.rejects(lstat(join(outDir, 'Maka.app')), { code: 'ENOENT' });
 });
 
 test('hardened desktop signing grants audio input and camera only to the desktop shell', {

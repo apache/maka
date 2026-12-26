@@ -422,7 +422,7 @@ async function main(action) {
       Buffer.concat([
         ...selectedManifests.map((manifest) => readFileSync(manifest)),
         readFileSync('.cargo/config.toml'),
-        Buffer.from(process.env.MAKA_CI_FORGE_VERSION),
+        Buffer.from(process.env.MAKA_CI_FORGE_VERSION ?? 'llvm'),
         readFileSync('.github/actions/ci-setup/action.yml'),
         readFileSync('.github/actions/ci-cache/action.yml'),
         Buffer.from(katexLock),

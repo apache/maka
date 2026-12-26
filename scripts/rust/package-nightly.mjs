@@ -24,6 +24,7 @@ import {
   appendFile,
   chmod,
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -39,7 +40,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { licenseLines } from '../asf-license-headers.mjs';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
-import { buildCli, rustTarget, signDesktopBundle, stageDesktopBundle } from './build-cli.mjs';
+import {
+  buildCli,
+  rustTarget,
+  signDesktopBundle,
+  signMachO,
+  stageDesktopBundle,
+} from './build-cli.mjs';
 import { buildV8 } from './build-v8.mjs';
 import { updaterArchiveMap } from './nightly-manifest.mjs';
 import { packV8 } from './v8-prebuilt.mjs';
@@ -798,6 +805,11 @@ export async function packNightlyNpmPlatform({
     await writeFile(join(pkgDir, 'README.md'), readme, 'utf8');
 
     if (info.os === 'darwin') {
+      if (process.platform === 'darwin') {
+        for (const name of ['maka', 'maka-python-worker']) {
+          signMachO(join(pkgBin, name), 'org.apache.maka.desktop.' + name);
+        }
+      }
       const resources = [...LEGAL_FILES, 'THIRD_PARTY_NOTICES.txt'].map((name) =>
         join(pkgDir, name),
       );
@@ -1126,6 +1138,253 @@ export function releaseBuildEnv({
   };
 }
 
+export function distributionBinaries(target) {
+  const info = NIGHTLY_TARGETS[target];
+  if (!info) throw new Error('Unsupported distribution target: ' + target);
+  if (info.os === 'darwin') {
+    return ['maka', 'maka-desktop-shell', 'maka-host-shell', 'maka-python-worker'];
+  }
+  if (info.os === 'win32') {
+    return ['maka.exe', 'maka-desktop-shell.exe', 'maka-python-worker.exe', 'maka-service.exe'];
+  }
+  return ['maka', 'maka-desktop-shell', 'maka-python-worker'];
+}
+
+async function packUnpinnedV8({ repositoryRoot, v8CacheDir, triple, v8Output }) {
+  if (!v8Output || !process.env.V8_CACHE_KEY) return;
+  const pins = JSON.parse(
+    await readFile(join(repositoryRoot, 'scripts/rust/v8-prebuilts.json'), 'utf8'),
+  );
+  if (!Object.hasOwn(pins, process.env.V8_CACHE_KEY)) {
+    await packV8({
+      directory: v8CacheDir,
+      key: process.env.V8_CACHE_KEY,
+      target: triple,
+      output: v8Output,
+      verifiedBy: process.env.GITHUB_SHA
+        ? {
+            commit: process.env.GITHUB_SHA,
+            run:
+              'https://github.com/' +
+              process.env.GITHUB_REPOSITORY +
+              '/actions/runs/' +
+              process.env.GITHUB_RUN_ID,
+          }
+        : undefined,
+    });
+  }
+}
+
+function v8MetadataInfo(metadata) {
+  const pkg = metadata.packages.find((entry) => entry.name === 'v8');
+  if (!pkg) throw new Error('Cargo metadata does not contain v8');
+  const node = metadata.resolve.nodes.find((entry) => entry.id === pkg.id);
+  const features = (node?.features ?? []).filter((name) => name !== 'default');
+  return { version: pkg.version, features };
+}
+
+export function v8FeaturesSuffix(features) {
+  const set = new Set(features);
+  let suffix = '';
+  if (set.has('v8_enable_pointer_compression')) suffix += '_ptrcomp';
+  if (set.has('v8_enable_sandbox')) suffix += '_sandbox';
+  if (set.has('simdutf')) suffix += '_simdutf';
+  return suffix;
+}
+
+export async function stageV8Mirror({ mirrorDir, version, entries }) {
+  const versionDir = join(mirrorDir, 'v' + version);
+  await mkdir(versionDir, { recursive: true });
+  for (const { target, features, archive, binding } of entries) {
+    const suffix = v8FeaturesSuffix(features);
+    const isWindows = target.includes('windows');
+    const libName = isWindows
+      ? `rusty_v8${suffix}_release_${target}.lib.gz`
+      : `librusty_v8${suffix}_release_${target}.a.gz`;
+    const bindingName = `src_binding${suffix}_release_${target}.rs`;
+    await copyFile(archive, join(versionDir, libName), constants.COPYFILE_FICLONE);
+    await copyFile(binding, join(versionDir, bindingName), constants.COPYFILE_FICLONE);
+  }
+  return { RUSTY_V8_MIRROR: mirrorDir };
+}
+
+async function cargoMetadataForTarget(repositoryRoot, triple) {
+  return JSON.parse(
+    (
+      await run(
+        'cargo',
+        ['metadata', '--locked', '--format-version', '1', '--filter-platform', triple],
+        { cwd: repositoryRoot, maxBuffer: 16 * 1024 * 1024, timeout: 600_000 },
+      )
+    ).stdout,
+  );
+}
+
+export async function compileDistributionBinaries({
+  target,
+  version,
+  output,
+  channel = 'nightly',
+  v8Output,
+  repositoryRoot = repositoryRootDefault,
+  hostTarget = rustTarget(),
+  baseEnv = process.env,
+  loadMetadata = cargoMetadataForTarget,
+  buildV8Fn = buildV8,
+  assembleNoticesFn = assembleNotices,
+  buildCliFn = buildCli,
+}) {
+  const info = NIGHTLY_TARGETS[target];
+  if (!info) throw new Error('Unsupported distribution target: ' + target);
+  assertChannel(channel, version);
+  const triple = rustTarget(info.os, info.cpu);
+  const outDir = resolve(output);
+  await mkdir(outDir, { recursive: true });
+  const stage = await mkdtemp(join(tmpdir(), 'maka-nightly-compile-'));
+  try {
+    const targetMetadata = await loadMetadata(repositoryRoot, triple);
+    const v8CacheDir = resolve(baseEnv.CARGO_TARGET_DIR || 'target', 'v8');
+    const targetV8 = await buildV8Fn({
+      root: repositoryRoot,
+      directory: join(stage, 'v8-target'),
+      cache: v8CacheDir,
+      target: triple,
+      env: baseEnv,
+      metadata: targetMetadata,
+    });
+    let v8Env = targetV8.environment;
+    let effectiveBaseEnv = baseEnv;
+    if (triple !== hostTarget) {
+      // Host build-dependencies (e.g. maka-js-runtime) also link v8; global
+      // RUSTY_V8_ARCHIVE would hand the target Mach-O archive to the Linux host linker.
+      const hostMetadata = await loadMetadata(repositoryRoot, hostTarget);
+      const hostV8 = await buildV8Fn({
+        root: repositoryRoot,
+        directory: join(stage, 'v8-host'),
+        cache: v8CacheDir,
+        target: hostTarget,
+        env: baseEnv,
+        metadata: hostMetadata,
+      });
+      const targetV8Meta = v8MetadataInfo(targetMetadata);
+      const hostV8Meta = v8MetadataInfo(hostMetadata);
+      if (targetV8Meta.version !== hostV8Meta.version) {
+        throw new Error(
+          `Target v8 (${targetV8Meta.version}) differs from host v8 (${hostV8Meta.version})`,
+        );
+      }
+      v8Env = await stageV8Mirror({
+        mirrorDir: join(stage, 'v8-mirror'),
+        version: targetV8Meta.version,
+        entries: [
+          {
+            target: triple,
+            features: targetV8Meta.features,
+            archive: targetV8.environment.RUSTY_V8_ARCHIVE,
+            binding: targetV8.environment.RUSTY_V8_SRC_BINDING_PATH,
+          },
+          {
+            target: hostTarget,
+            features: hostV8Meta.features,
+            archive: hostV8.environment.RUSTY_V8_ARCHIVE,
+            binding: hostV8.environment.RUSTY_V8_SRC_BINDING_PATH,
+          },
+        ],
+      });
+      effectiveBaseEnv = { ...baseEnv };
+      delete effectiveBaseEnv.RUSTY_V8_ARCHIVE;
+      delete effectiveBaseEnv.RUSTY_V8_SRC_BINDING_PATH;
+    }
+    const buildEnv = releaseBuildEnv({
+      baseEnv: effectiveBaseEnv,
+      v8Env,
+      channel,
+      version,
+    });
+    const noticesPath = join(outDir, 'THIRD_PARTY_NOTICES.txt');
+    await assembleNoticesFn(repositoryRoot, targetV8.notices, noticesPath);
+    const { binary } = await buildCliFn({
+      profile: 'dist',
+      target: triple,
+      repositoryRoot,
+      env: buildEnv,
+    });
+    const binDir = dirname(resolve(binary));
+    const names = distributionBinaries(target);
+    const binaries = [];
+    for (const name of names) {
+      const src = name === 'maka' || name === 'maka.exe' ? resolve(binary) : join(binDir, name);
+      const dst = join(outDir, name);
+      await copyFile(src, dst, constants.COPYFILE_FICLONE);
+      if (info.os !== 'win32') await chmod(dst, 0o755);
+      binaries.push(dst);
+    }
+    await packUnpinnedV8({ repositoryRoot, v8CacheDir, triple, v8Output });
+    return { target, triple, output: outDir, binaries, notices: noticesPath };
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+}
+
+export async function packagePrebuiltDistribution({
+  target,
+  version,
+  prebuiltDir,
+  output,
+  channel = 'nightly',
+  npmOutput,
+  repositoryRoot = repositoryRootDefault,
+  smoke = true,
+  packageFn = packageNightly,
+  packNpmFn = packNightlyNpmPlatform,
+}) {
+  const info = NIGHTLY_TARGETS[target];
+  if (!info) throw new Error('Unsupported distribution target: ' + target);
+  assertChannel(channel, version);
+  const srcDir = resolve(prebuiltDir);
+  const names = distributionBinaries(target);
+  for (const name of [...names, 'THIRD_PARTY_NOTICES.txt']) {
+    const filePath = join(srcDir, name);
+    let statInfo;
+    try {
+      statInfo = await lstat(filePath);
+    } catch {
+      throw new Error('Missing prebuilt distribution file: ' + filePath);
+    }
+    if (!statInfo.isFile() || statInfo.size === 0) {
+      throw new Error('Invalid prebuilt distribution file: ' + filePath);
+    }
+    if (info.os !== 'win32' && name !== 'THIRD_PARTY_NOTICES.txt') {
+      await chmod(filePath, 0o755);
+    }
+  }
+  const binary = join(srcDir, info.os === 'win32' ? 'maka.exe' : 'maka');
+  const notices = join(srcDir, 'THIRD_PARTY_NOTICES.txt');
+  const produced = await packageFn({
+    target,
+    version,
+    binary,
+    notices,
+    output,
+    channel,
+    repositoryRoot,
+    smoke,
+  });
+  let npmPackage = null;
+  if (npmOutput) {
+    npmPackage = await packNpmFn({
+      target,
+      version,
+      binary,
+      notices,
+      output: npmOutput,
+      channel,
+      repositoryRoot,
+    });
+  }
+  return { produced, npmPackage };
+}
+
 export async function buildAndPackageNightly({
   target,
   version,
@@ -1241,29 +1500,7 @@ export async function buildAndPackageNightly({
       });
     }
 
-    if (v8Output && process.env.V8_CACHE_KEY) {
-      const pins = JSON.parse(
-        await readFile(join(repositoryRoot, 'scripts/rust/v8-prebuilts.json'), 'utf8'),
-      );
-      if (!Object.hasOwn(pins, process.env.V8_CACHE_KEY)) {
-        await packV8({
-          directory: v8CacheDir,
-          key: process.env.V8_CACHE_KEY,
-          target: triple,
-          output: v8Output,
-          verifiedBy: process.env.GITHUB_SHA
-            ? {
-                commit: process.env.GITHUB_SHA,
-                run:
-                  'https://github.com/' +
-                  process.env.GITHUB_REPOSITORY +
-                  '/actions/runs/' +
-                  process.env.GITHUB_RUN_ID,
-              }
-            : undefined,
-        });
-      }
-    }
+    await packUnpinnedV8({ repositoryRoot, v8CacheDir, triple, v8Output });
 
     return { produced, npmPackage };
   } finally {
@@ -1434,6 +1671,56 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       variant: values.variant,
     });
     console.log(JSON.stringify(result, null, 2));
+  } else if (command === 'compile') {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        target: { type: 'string' },
+        version: { type: 'string' },
+        output: { type: 'string' },
+        channel: { type: 'string' },
+        'v8-output': { type: 'string' },
+      },
+    });
+    if (!values.target || !values.version || !values.output) {
+      throw new Error(
+        'usage: package-nightly.mjs compile --target <t> --version <v> --output <dir>',
+      );
+    }
+    const result = await compileDistributionBinaries({
+      target: values.target,
+      version: values.version,
+      output: values.output,
+      channel: values.channel ?? 'nightly',
+      v8Output: values['v8-output'],
+    });
+    console.log(JSON.stringify(result, null, 2));
+  } else if (command === 'package') {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        target: { type: 'string' },
+        version: { type: 'string' },
+        'prebuilt-dir': { type: 'string' },
+        output: { type: 'string' },
+        channel: { type: 'string' },
+        'npm-output': { type: 'string' },
+      },
+    });
+    if (!values.target || !values.version || !values['prebuilt-dir'] || !values.output) {
+      throw new Error(
+        'usage: package-nightly.mjs package --target <t> --version <v> --prebuilt-dir <dir> --output <dir>',
+      );
+    }
+    const result = await packagePrebuiltDistribution({
+      target: values.target,
+      version: values.version,
+      prebuiltDir: values['prebuilt-dir'],
+      output: values.output,
+      channel: values.channel ?? 'nightly',
+      npmOutput: values['npm-output'],
+    });
+    console.log(JSON.stringify(result, null, 2));
   } else if (command === 'pack-npm-launchers') {
     const { values } = parseArgs({
       args: rest,
@@ -1535,7 +1822,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     console.log(JSON.stringify(result, null, 2));
   } else {
     throw new Error(
-      'usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm|render-install-script|sign-macos> ...',
+      'usage: package-nightly.mjs <build|compile|package|pack-npm-launchers|publish-npm|render-install-script|sign-macos> ...',
     );
   }
 }
