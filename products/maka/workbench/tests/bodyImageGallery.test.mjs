@@ -26,6 +26,7 @@ import {
   extractMarkdownImagesFromDocument,
   isImageAttachment,
   markdownImageId,
+  resolvePendingGalleryStep,
 } from '../app/bodyImageGalleryCore.ts';
 
 test('extractMarkdownImagesFromDocument collects previewable images in reading order and skips mermaid, spec, code, and linked images', () => {
@@ -271,4 +272,15 @@ test('buildBodyImageDescriptors preserves visual order across user attachments, 
       },
     ],
   );
+});
+
+test('resolvePendingGalleryStep advances across prepended or appended boundary pages', () => {
+  assert.equal(resolvePendingGalleryStep(['img_3', 'img_4'], 'img_3', -1), null);
+  assert.equal(
+    resolvePendingGalleryStep(['img_1', 'img_2', 'img_3', 'img_4'], 'img_3', -1),
+    'img_2',
+  );
+  assert.equal(resolvePendingGalleryStep(['img_3', 'img_4'], 'img_4', 1), null);
+  assert.equal(resolvePendingGalleryStep(['img_3', 'img_4', 'img_5'], 'img_4', 1), 'img_5');
+  assert.equal(resolvePendingGalleryStep(['img_3', 'img_4'], 'missing', -1), null);
 });

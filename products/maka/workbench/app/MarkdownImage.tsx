@@ -141,6 +141,7 @@ export function MarkdownImageView(props: {
     loadState = next;
     if (next.source === null) {
       if (source() !== null) source.set(null);
+      if (gallery && galleryId) gallery.clearLoaded(galleryId);
     } else if (options?.replaceSource) {
       source.set({
         uri: next.source.uri,
@@ -271,12 +272,16 @@ export function MarkdownImageView(props: {
         actions: loadedSource.actions,
       });
       const original = button;
-      gallery.open(galleryId, () => {
-        if (!owns() || !original || button !== original) return false;
-        original.focus();
-        return true;
-      });
-      return;
+      if (
+        gallery.open(galleryId, () => {
+          if (!owns() || !original || button !== original) return false;
+          original.focus();
+          return true;
+        })
+      ) {
+        return;
+      }
+      gallery.clearLoaded(galleryId);
     }
     viewing.set(true);
   };

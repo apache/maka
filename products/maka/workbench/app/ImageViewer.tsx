@@ -39,6 +39,7 @@ import { dialogMotionProps, WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText } from './text';
+import { resolvePendingGalleryStep } from './bodyImageGalleryCore';
 import {
   Button,
   C,
@@ -458,27 +459,45 @@ export function ImageViewer(props: {
   const error = createText();
   let alive = true;
   let closeButton: ViewRef | undefined;
+  const pendingStep = signal<-1 | 1 | null>(null);
   effect(() => {
     if (alive && images().length === 0) props.close();
   });
   const { Canvas, control, move, size, actions, zoomPercent, resetFit } = createImageCanvas(image, {
     failed: error.set,
   });
+  const selectImage = (nextKey: string) => {
+    pendingStep.set(null);
+    error.set('');
+    current.set(nextKey);
+    if (size()) resetFit();
+  };
+  effect(() => {
+    const step = pendingStep();
+    if (!alive || step === null) return;
+    const list = images();
+    const edge = step < 0 ? 'start' : 'end';
+    const more = Boolean(props.canLoadMore?.(edge));
+    const nextKey = resolvePendingGalleryStep(list.map(galleryImageKey), current(), step);
+    if (nextKey !== null) {
+      selectImage(nextKey);
+    } else if (!more) {
+      pendingStep.set(null);
+    }
+  });
   const go = (step: -1 | 1) => {
     if (!alive) return;
     const next = images()[index() + step];
     if (!next) {
-      props.onBoundary?.(step < 0 ? 'start' : 'end');
+      const edge = step < 0 ? 'start' : 'end';
+      if (props.canLoadMore?.(edge)) {
+        pendingStep.set(step);
+        props.onBoundary?.(edge);
+      }
       return;
     }
-    error.set('');
-    current.set(galleryImageKey(next));
-    if (size()) resetFit();
+    selectImage(galleryImageKey(next));
   };
-  const hasGalleryNav = () =>
-    images().length > 1 ||
-    Boolean(props.canLoadMore?.('start')) ||
-    Boolean(props.canLoadMore?.('end'));
   const open = signal(true);
   const dismiss = () => {
     if (platform.idiom === 'terminal') {
@@ -503,8 +522,12 @@ export function ImageViewer(props: {
       'mod+1': () => control({ key: galleryImageKey(image()), kind: 'actual' }),
       '1': () => control({ key: galleryImageKey(image()), kind: 'actual' }),
       // With several images the arrows page through them; dragging still pans.
-      left: () => (hasGalleryNav() ? go(-1) : move(KEY_PAN_STEP, 0)),
-      right: () => (hasGalleryNav() ? go(1) : move(-KEY_PAN_STEP, 0)),
+      left: () =>
+        images().length > 1 || Boolean(props.canLoadMore?.('start'))
+          ? go(-1)
+          : move(KEY_PAN_STEP, 0),
+      right: () =>
+        images().length > 1 || Boolean(props.canLoadMore?.('end')) ? go(1) : move(-KEY_PAN_STEP, 0),
       up: () => move(0, KEY_PAN_STEP),
       down: () => move(0, -KEY_PAN_STEP),
     },

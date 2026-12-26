@@ -886,8 +886,8 @@ export function HistoryAttachments(props: {
                     width: previewed.width,
                     height: previewed.height,
                   });
-                  gallery.open(galleryId, previewed.restoreFocus);
-                  return;
+                  if (gallery.open(galleryId, previewed.restoreFocus)) return;
+                  gallery.clearLoaded(galleryId);
                 }
                 props.preview(previewed);
               };
@@ -993,8 +993,8 @@ export function ArtifactAttachments(props: {
                     width: previewed.width,
                     height: previewed.height,
                   });
-                  gallery.open(galleryId, previewed.restoreFocus);
-                  return;
+                  if (gallery.open(galleryId, previewed.restoreFocus)) return;
+                  gallery.clearLoaded(galleryId);
                 }
                 props.preview?.(previewed);
               };

@@ -43,7 +43,7 @@ export type LoadedBodyImage = {
 export type BodyImageGallery = {
   readonly images: () => readonly GalleryImage[];
   readonly viewing: () => { readonly id: string; readonly restoreFocus?: () => boolean } | null;
-  open(id: string, restoreFocus?: () => boolean): void;
+  open(id: string, restoreFocus?: () => boolean): boolean;
   close(): void;
   reportLoaded(id: string, loaded: LoadedBodyImage): void;
   clearLoaded(id: string): void;
@@ -130,7 +130,7 @@ export function extractBodyMarkdownSegmentImages(
     if (segment.kind !== 'markdown') continue;
     const doc = TextView.parse(
       segment.text,
-      { streaming: interactiveBlocks, preserveLineBreaks: true },
+      { streaming: interactiveBlocks && streaming, preserveLineBreaks: true },
       extensions,
     );
     const images = extractMarkdownImagesFromDocument(doc);
@@ -157,15 +157,6 @@ export function createBodyImageGallery(options: {
   const viewing = signal<{ readonly id: string; readonly restoreFocus?: () => boolean } | null>(
     null,
   );
-  const attachmentUris = new Map<string, string>();
-  const attachmentUri = (descriptor: Extract<BodyImageDescriptor, { kind: 'attachment' }>) => {
-    let uri = attachmentUris.get(descriptor.id);
-    if (!uri) {
-      uri = options.host.assetUri(immutableAsset('attachment-image', descriptor.read));
-      attachmentUris.set(descriptor.id, uri);
-    }
-    return uri;
-  };
   const images = computed<GalleryImage[]>(() => {
     loadedVersion();
     return options.entries().map((descriptor): GalleryImage => {
@@ -173,7 +164,9 @@ export function createBodyImageGallery(options: {
       if (descriptor.kind === 'attachment') {
         return {
           id: descriptor.id,
-          uri: known?.uri ?? attachmentUri(descriptor),
+          uri:
+            known?.uri ??
+            options.host.assetUri(immutableAsset('attachment-image', descriptor.read)),
           title: descriptor.title,
           ...(known?.width !== undefined && known?.height !== undefined
             ? { width: known.width, height: known.height }
@@ -205,7 +198,9 @@ export function createBodyImageGallery(options: {
     images,
     viewing,
     open(id, restoreFocus) {
+      if (!options.entries().some((entry) => entry.id === id)) return false;
       viewing.set({ id, restoreFocus });
+      return true;
     },
     close() {
       const current = viewing();

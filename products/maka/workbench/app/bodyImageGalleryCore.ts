@@ -301,3 +301,17 @@ export function buildBodyImageDescriptors(
   }
   return descriptors;
 }
+
+/**
+ * Resolves the next target key after a boundary history page loads while the
+ * viewer is anchored at `currentKey`.
+ */
+export function resolvePendingGalleryStep(
+  keys: readonly string[],
+  currentKey: string,
+  pendingStep: -1 | 1,
+): string | null {
+  const currentIndex = keys.indexOf(currentKey);
+  if (currentIndex < 0) return null;
+  return keys[currentIndex + pendingStep] ?? null;
+}

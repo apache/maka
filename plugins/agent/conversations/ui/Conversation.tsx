@@ -2752,8 +2752,12 @@ export function Conversation(props: ConversationProps) {
   const bodyGallery = createBodyImageGallery({
     host,
     entries: bodyImageEntries,
-    canLoadOlder: () => historyWindow()?.before != null,
-    loadOlder: () => loadOlder(),
+    canLoadOlder: () =>
+      historyWindow()?.before != null &&
+      !(props.side && historyRows().ordered[0]?.position?.kind !== 'live'),
+    loadOlder: () => void loadOlder().catch(report),
+    canLoadNewer: () => historyWindow()?.after != null,
+    loadNewer: () => void loadNewer().catch(report),
   });
   const navigationItems = computed<TurnNavigationItem[]>(() => {
     const view = botView();
