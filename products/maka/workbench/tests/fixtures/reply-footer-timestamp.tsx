@@ -230,8 +230,9 @@ mount(() => {
             openLink={async () => {}}
             userScroll={() => {}}
             toolMaxHeight={() => 400}
-            finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
+            finalActions={(row, ownerKey, menu, selection, exporter, copy, trailingIcons) => (
               <FinalActions
+                copy={copy}
                 row={row}
                 ownerKey={ownerKey}
                 sessionId="s1"
@@ -267,8 +268,9 @@ mount(() => {
             openLink={async () => {}}
             userScroll={() => {}}
             toolMaxHeight={() => 400}
-            finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
+            finalActions={(row, ownerKey, menu, selection, exporter, copy, trailingIcons) => (
               <FinalActions
+                copy={copy}
                 compact
                 row={row}
                 ownerKey={ownerKey}

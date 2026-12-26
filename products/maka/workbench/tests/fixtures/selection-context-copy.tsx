@@ -798,8 +798,9 @@ mount(() => {
             }
             multiSelect={batchExport.selection}
             multiSelectId={() => historySelectionId('a1')}
-            finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
+            finalActions={(row, ownerKey, menu, selection, exporter, copy, trailingIcons) => (
               <FinalActions
+                copy={copy}
                 row={row}
                 ownerKey={ownerKey}
                 sessionId="s1"

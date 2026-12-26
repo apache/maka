@@ -124,8 +124,9 @@ mount(() => {
           toolMaxHeight={() => 400}
           quoteMessage={() => true}
           commentMessage={() => true}
-          finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
+          finalActions={(row, ownerKey, menu, selection, exporter, copy, trailingIcons) => (
             <FinalActions
+              copy={copy}
               row={row}
               ownerKey={ownerKey}
               sessionId="s1"

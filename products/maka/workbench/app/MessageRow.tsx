@@ -83,7 +83,9 @@ import type { ToolActivity } from './toolActivity';
 import { ToolCard } from './ToolCard';
 import { MessageQuotes } from './MessageQuotes';
 import {
+  createMessageCopy,
   MessageCopy,
+  MessageCopyButton,
   readOriginal,
   reportClipboardError,
   writeClipboardText,
@@ -287,10 +289,11 @@ export function MessageRow({
   finalActions?(
     row: () => Row,
     ownerKey: () => string,
-    menu?: MessageMenu,
-    selection?: MessageSelection,
-    exporter?: MessageExporter,
-    trailingIcons?: JSX.Element,
+    menu: MessageMenu | undefined,
+    selection: MessageSelection,
+    exporter: MessageExporter,
+    copy: JSX.Element,
+    trailingIcons: JSX.Element,
   ): JSX.Element;
   /** What stays under a reply whether or not its actions show. */
   replyNotes?(row: () => Row, marked: () => ReadonlySet<string>): JSX.Element;
@@ -387,7 +390,6 @@ export function MessageRow({
           sourceMode() ||
           Boolean(hasSources?.());
         const quickDetails = () => !row().position && Boolean(row().replyInfo);
-        const actionRow = () => iconActions() || quickDetails();
         const sourceId = () => `${sessionId}/${rowKey(row())}`;
         const userPresentation = computed(() => userMessagePresentation(row()));
         const sender = () => {
@@ -662,6 +664,18 @@ export function MessageRow({
         // On the desktop a message's actions show while the pointer is on it or
         // the keyboard focus is in them; its context menu has the same commands.
         const menu = platform.idiom === 'terminal' || compact() ? undefined : createMessageMenu();
+        const copy =
+          localQuickReply || compact()
+            ? undefined
+            : createMessageCopy(host, {
+                row,
+                ownerKey: () => rowKey(row()),
+                sessionId,
+                through,
+                menu,
+              });
+        const copyButton = () => copy && <MessageCopyButton compact controller={copy} />;
+        const actionRow = () => iconActions() || quickDetails() || (copy?.available() ?? false);
         const selection = createMessageSelection();
         if (scrollTick) {
           let lastTick = scrollTick();
@@ -915,56 +929,48 @@ export function MessageRow({
                                       : 0,
                               }}
                             >
-                              <If when={replyActions()}>
-                                <If
-                                  when={finalActions}
-                                  else={
-                                    <>
-                                      <MessageCopy
+                              <If
+                                when={replyActions() && finalActions !== undefined}
+                                else={
+                                  <>
+                                    <If when={copy?.available()}>{copyButton()}</If>
+                                    <If when={replyActions() && showExportButton()}>
+                                      <MessageExportButton compact exporter={exporter} />
+                                    </If>
+                                  </>
+                                }
+                              >
+                                {finalActions?.(
+                                  row,
+                                  () => rowKey(row()),
+                                  menu,
+                                  selection,
+                                  exporter,
+                                  copyButton(),
+                                  <>
+                                    <If when={hasSources?.() && !compactChat}>
+                                      <IconButton
                                         compact
-                                        row={row}
-                                        ownerKey={() => rowKey(row())}
-                                        sessionId={sessionId}
-                                        through={through}
-                                        menu={menu}
+                                        label={tr('Sources')}
+                                        icon="globe"
+                                        onPress={() => openSources?.()}
                                       />
-                                      <If when={showExportButton()}>
-                                        <MessageExportButton compact exporter={exporter} />
-                                      </If>
-                                    </>
-                                  }
-                                >
-                                  {finalActions?.(
-                                    row,
-                                    () => rowKey(row()),
-                                    menu,
-                                    selection,
-                                    exporter,
-                                    <>
-                                      <If when={hasSources?.() && !compactChat}>
-                                        <IconButton
-                                          compact
-                                          label={tr('Sources')}
-                                          icon="globe"
-                                          onPress={() => openSources?.()}
-                                        />
-                                      </If>
-                                      <If when={iconActions() && !compactChat}>
-                                        <IconButton
-                                          compact
-                                          label={
-                                            sourceMode()
-                                              ? tr('Show formatted message')
-                                              : tr('Show message source')
-                                          }
-                                          icon={sourceMode() ? 'file' : 'code'}
-                                          selected={sourceMode()}
-                                          onPress={toggleSource()}
-                                        />
-                                      </If>
-                                    </>,
-                                  )}
-                                </If>
+                                    </If>
+                                    <If when={iconActions() && !compactChat}>
+                                      <IconButton
+                                        compact
+                                        label={
+                                          sourceMode()
+                                            ? tr('Show formatted message')
+                                            : tr('Show message source')
+                                        }
+                                        icon={sourceMode() ? 'file' : 'code'}
+                                        selected={sourceMode()}
+                                        onPress={toggleSource()}
+                                      />
+                                    </If>
+                                  </>,
+                                )}
                               </If>
                               <If when={!(replyActions() && finalActions !== undefined)}>
                                 <If when={hasSources?.() && !(compactChat && replyActions())}>
@@ -1312,14 +1318,7 @@ export function MessageRow({
                         when={localQuickReply}
                         else={
                           <>
-                            <MessageCopy
-                              compact
-                              row={row}
-                              ownerKey={() => rowKey(row())}
-                              sessionId={sessionId}
-                              through={through}
-                              menu={menu}
-                            />
+                            {copyButton()}
                             <If when={showExportButton()}>
                               <MessageExportButton compact exporter={exporter} />
                             </If>
