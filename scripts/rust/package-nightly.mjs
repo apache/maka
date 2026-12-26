@@ -442,17 +442,65 @@ async function copyLegal(repositoryRoot, noticesPath, destDir) {
   await copyFile(resolve(noticesPath), join(destDir, 'THIRD_PARTY_NOTICES.txt'));
 }
 
-async function createMacDmg(appBundlePath, dmgPath, volumeName = 'Maka Nightly') {
+const DMG_BLOCK_BYTES = 4096;
+const DMG_HEADROOM_MIN_MIB = 128;
+const DMG_HEADROOM_RATIO = 1.25;
+
+async function directoryAllocatedBytes(rootDir) {
+  let total = DMG_BLOCK_BYTES;
+  const entries = await readdir(rootDir);
+  for (const name of entries) {
+    const entryPath = join(rootDir, name);
+    const info = await lstat(entryPath);
+    if (info.isSymbolicLink()) {
+      total += DMG_BLOCK_BYTES;
+    } else if (info.isDirectory()) {
+      total += await directoryAllocatedBytes(entryPath);
+    } else {
+      total += Math.max(DMG_BLOCK_BYTES, Math.ceil(info.size / DMG_BLOCK_BYTES) * DMG_BLOCK_BYTES);
+    }
+  }
+  return total;
+}
+
+export async function macDmgSizeMiB(rootDir) {
+  const bytes = await directoryAllocatedBytes(rootDir);
+  const contentMiB = Math.ceil(bytes / (1024 * 1024));
+  return Math.max(contentMiB + DMG_HEADROOM_MIN_MIB, Math.ceil(contentMiB * DMG_HEADROOM_RATIO));
+}
+
+export async function createMacDmg(
+  appBundlePath,
+  dmgPath,
+  volumeName = 'Maka Nightly',
+  { exec = execFileSync } = {},
+) {
   const staging = await mkdtemp(join(tmpdir(), 'maka-dmg-'));
   try {
-    execFileSync('/usr/bin/ditto', [appBundlePath, join(staging, 'Maka.app')], {
+    exec('/usr/bin/ditto', [appBundlePath, join(staging, 'Maka.app')], {
       stdio: 'inherit',
     });
     await symlink('/Applications', join(staging, 'Applications'));
+    // Pass an explicit -size so hdiutil never underestimates APFS/HFS+ metadata
+    // overhead on larger app bundles ("No space left on device"); UDZO compresses
+    // unused blocks so the final .dmg stays compact.
+    const sizeMiB = await macDmgSizeMiB(staging);
     await rm(dmgPath, { force: true });
-    execFileSync(
+    exec(
       '/usr/bin/hdiutil',
-      ['create', '-volname', volumeName, '-srcfolder', staging, '-ov', '-format', 'UDZO', dmgPath],
+      [
+        'create',
+        '-volname',
+        volumeName,
+        '-size',
+        `${sizeMiB}m`,
+        '-srcfolder',
+        staging,
+        '-ov',
+        '-format',
+        'UDZO',
+        dmgPath,
+      ],
       {
         stdio: 'inherit',
       },
