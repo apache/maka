@@ -154,6 +154,16 @@ impl Owner {
         self.settings.bot && self.bot.is(session_id)
     }
 
+    /// Whether `session_id` currently is or historically carried Baka memory context
+    /// (active Baka, a restored former Baka, or a fork/revision inheriting Baka history).
+    pub(super) async fn has_baka_memory_history(&self, session_id: &str) -> Result<bool, String> {
+        if !self.settings.bot {
+            return Ok(false);
+        }
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        self.inherits_bot_history(session_id).await
+    }
+
     pub(super) async fn memory_policy_with_epoch(&self) -> Result<(bool, bool, u64), String> {
         let (snapshot, epoch) = self
             .configuration
@@ -1397,6 +1407,7 @@ mod tests {
         assert_eq!(
             super::super::driver_executor::external_conversation_key(
                 "baka_sess",
+                true,
                 MemoryAdmission::Enabled
             ),
             "baka_sess"
@@ -1404,9 +1415,279 @@ mod tests {
         assert_eq!(
             super::super::driver_executor::external_conversation_key(
                 "baka_sess",
+                true,
                 MemoryAdmission::Excluded
             ),
             "baka_sess:memory_excluded"
+        );
+        assert_eq!(
+            super::super::driver_executor::external_conversation_key(
+                "ordinary_sess",
+                false,
+                MemoryAdmission::Unknown
+            ),
+            "ordinary_sess"
+        );
+        assert_eq!(
+            super::super::driver_executor::external_conversation_key(
+                "ordinary_sess",
+                false,
+                MemoryAdmission::Excluded
+            ),
+            "ordinary_sess"
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_former_baka_and_baka_fork_preserve_room_and_external_memory_isolation() {
+        let mock = mock_ai(Arc::new(Script::default()), |_, _req, n| async move {
+            Some(
+                TurnPlan::new()
+                    .with_response_id(format!("former-baka-{n}"))
+                    .push_text("ok")
+                    .with_usage(Usage::new(10, 4))
+                    .finish(FinishReason::Stop),
+            )
+        })
+        .await;
+
+        let fx = Boundary::open(mock, true).await;
+
+        // 1. Open Bot A, run a turn, then fork it into a branch inheriting Baka history.
+        let baka_a = open_bot(&fx).await;
+        let _ = send_and_wait(
+            &fx,
+            &baka_a,
+            json!({ "message": "seed bot a", "backend": fx.backend() }),
+        )
+        .await;
+        let observed_a = fx.query("observe", json!({ "sessionId": baka_a })).await;
+        let rev_a = observed_a["session"]["revision"].as_u64().unwrap();
+        let baka_fork = fx
+            .mutate(
+                "fork",
+                json!({
+                    "sessionId": baka_a,
+                    "expectedRevision": rev_a,
+                    "position": { "kind": "end" },
+                    "title": "Forked from Bot A",
+                    "labels": [],
+                    "side": false
+                }),
+            )
+            .await["session"]["id"]
+            .as_str()
+            .expect("forked session id")
+            .to_owned();
+
+        // 2. Archive Bot A, open replacement Bot B, then restore Bot A as an ordinary session.
+        let archived_a = fx
+            .mutate(
+                "changeSession",
+                json!({
+                    "sessionId": baka_a,
+                    "expectedRevision": rev_a,
+                    "action": "archive"
+                }),
+            )
+            .await;
+        assert_eq!(archived_a["kind"], "changed", "{archived_a}");
+        let baka_b = open_bot(&fx).await;
+        assert_ne!(baka_b, baka_a);
+        let restored_a = fx
+            .mutate(
+                "changeSession",
+                json!({
+                    "sessionId": baka_a,
+                    "expectedRevision": archived_a["session"]["revision"],
+                    "action": "restore"
+                }),
+            )
+            .await;
+        assert_eq!(restored_a["kind"], "changed", "{restored_a}");
+
+        // 3. Create a pure ordinary session with no Baka history.
+        let ordinary = fx
+            .mutate(
+                "create",
+                json!({
+                    "title": "Pure ordinary session",
+                    "automaticTitle": false,
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path }
+                }),
+            )
+            .await["session"]["id"]
+            .as_str()
+            .expect("ordinary session id")
+            .to_owned();
+        let _ = send_and_wait(
+            &fx,
+            &ordinary,
+            json!({ "message": "seed ordinary", "backend": fx.backend() }),
+        )
+        .await;
+
+        // Restored former Baka and Baka fork are no longer active Baka, but still carry Baka history.
+        assert!(!fx.owner.is_baka_memory_session(&baka_a));
+        assert!(!fx.owner.is_baka_memory_session(&baka_fork));
+        assert!(!fx.owner.is_baka_memory_session(&ordinary));
+        let former_has_history = fx
+            .owner
+            .has_baka_memory_history(&baka_a)
+            .await
+            .expect("former baka history");
+        let fork_has_history = fx
+            .owner
+            .has_baka_memory_history(&baka_fork)
+            .await
+            .expect("fork history");
+        let ordinary_has_history = fx
+            .owner
+            .has_baka_memory_history(&ordinary)
+            .await
+            .expect("ordinary history");
+        assert!(former_has_history);
+        assert!(fork_has_history);
+        assert!(!ordinary_has_history);
+
+        // External conversation key splits on Excluded for restored former Baka & fork, not pure ordinary.
+        assert_eq!(
+            super::super::driver_executor::external_conversation_key(
+                &baka_a,
+                former_has_history,
+                MemoryAdmission::Excluded,
+            ),
+            format!("{baka_a}:memory_excluded")
+        );
+        assert_eq!(
+            super::super::driver_executor::external_conversation_key(
+                &baka_fork,
+                fork_has_history,
+                MemoryAdmission::Excluded,
+            ),
+            format!("{baka_fork}:memory_excluded")
+        );
+        assert_eq!(
+            super::super::driver_executor::external_conversation_key(
+                &ordinary,
+                ordinary_has_history,
+                MemoryAdmission::Excluded,
+            ),
+            ordinary
+        );
+
+        // 4. Mention all three from a Room: restored former Baka and Baka fork must stay
+        //    MemoryAdmission::Excluded (enforcing Queue + external history scrub), while pure
+        //    ordinary stays unisolated.
+        let room_id = fx
+            .mutate(
+                "create",
+                json!({
+                    "title": "Former Baka Isolation Room",
+                    "kind": "room",
+                    "automaticTitle": false,
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path }
+                }),
+            )
+            .await["session"]["id"]
+            .as_str()
+            .expect("room id")
+            .to_owned();
+        let joined = fx
+            .mutate(
+                "roomManage",
+                json!({
+                    "sessionId": room_id,
+                    "action": {
+                        "kind": "add_members",
+                        "memberSessionIds": [baka_a, baka_fork, ordinary]
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            joined["added"].as_array().map(Vec::len),
+            Some(3),
+            "{joined}"
+        );
+
+        let mut prev_runs = Vec::new();
+        for session_id in [&baka_a, &baka_fork, &ordinary] {
+            let prev = fx
+                .owner
+                .latest_session_run(session_id)
+                .await
+                .expect("previous run")
+                .map(|view| view.run);
+            prev_runs.push((session_id, prev));
+        }
+
+        let _ = fx
+            .mutate(
+                "send",
+                json!({
+                    "sessionId": room_id,
+                    "message": "check room memory isolation",
+                    "mentions": [baka_a, baka_fork, ordinary]
+                }),
+            )
+            .await;
+        for (session_id, prev_run) in prev_runs {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if let Some(view) = fx
+                        .owner
+                        .latest_session_run(session_id)
+                        .await
+                        .expect("latest run")
+                        && Some(view.run) != prev_run
+                        && view.terminal.is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for room run on {session_id}"));
+            fx.wait_idle(session_id).await;
+        }
+
+        let former_run = fx
+            .owner
+            .latest_session_run(&baka_a)
+            .await
+            .expect("former run")
+            .expect("former run view");
+        let fork_run = fx
+            .owner
+            .latest_session_run(&baka_fork)
+            .await
+            .expect("fork run")
+            .expect("fork run view");
+        let ordinary_run = fx
+            .owner
+            .latest_session_run(&ordinary)
+            .await
+            .expect("ordinary run")
+            .expect("ordinary run view");
+
+        assert_eq!(
+            former_run.spec.memory_admission,
+            MemoryAdmission::Excluded,
+            "restored former Baka must remain MemoryAdmission::Excluded on Room wake"
+        );
+        assert_eq!(
+            fork_run.spec.memory_admission,
+            MemoryAdmission::Excluded,
+            "Baka-history fork must remain MemoryAdmission::Excluded on Room wake"
+        );
+        assert_ne!(
+            ordinary_run.spec.memory_admission,
+            MemoryAdmission::Excluded,
+            "pure ordinary session must not be forced into MemoryAdmission::Excluded on Room wake"
         );
     }
 
