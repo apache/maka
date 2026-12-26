@@ -202,7 +202,11 @@
     "run_page_script": "페이지 스크립트 실행",
     "upload_file": "파일 업로드",
     "download_file": "파일 다운로드",
-    "computer_steps": "{count}단계"
+    "computer_steps": "{count}단계",
+    "add_memory": "메모리 추가",
+    "update_memory": "메모리 업데이트",
+    "delete_memory": "메모리 삭제",
+    "list_memories": "메모리 보기"
   },
   "channel_interactive": {
     "approval_header": "[승인 필요 #{id}]",

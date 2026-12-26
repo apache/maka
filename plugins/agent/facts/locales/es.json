@@ -202,7 +202,11 @@
     "run_page_script": "Ejecutar script de página",
     "upload_file": "Subir archivo",
     "download_file": "Descargar archivo",
-    "computer_steps": "{count} pasos"
+    "computer_steps": "{count} pasos",
+    "add_memory": "Añadir memoria",
+    "update_memory": "Actualizar memoria",
+    "delete_memory": "Eliminar memoria",
+    "list_memories": "Ver memorias"
   },
   "channel_interactive": {
     "approval_header": "[Aprobación requerida #{id}]",

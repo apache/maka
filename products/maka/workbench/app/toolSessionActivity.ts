@@ -20,6 +20,14 @@
 import { tr, type MessageKey } from './locale';
 import { record, type ToolSection } from './toolCards';
 import type { ActivityFieldContext, ActivityPresentation } from './toolActivityPresentation';
+import {
+  formatMemoryCounts,
+  formatMemoryExpiry,
+  parseManageMemoryArgs,
+  parseManageMemoryResult,
+  shortMemoryId,
+  type ManageMemoryLabels,
+} from './memoryToolCardCore';
 
 function section(label: MessageKey, value: unknown, style?: ToolSection['style']): ToolSection[] {
   return typeof value === 'string' && value.trim()
@@ -601,7 +609,105 @@ const agentRoleResult = fromRecord((output) => {
   return null;
 });
 
+export function manageMemoryLabels(): ManageMemoryLabels {
+  return {
+    add: tr('Add memory'),
+    update: tr('Update memory'),
+    delete: tr('Delete memory'),
+    list: tr('List memories'),
+    pinned: tr('Pinned'),
+    unpinned: tr('Unpinned'),
+    pinnedOnly: tr('Pinned only'),
+    expirationCleared: tr('Expiration cleared'),
+    expiresDate: (date) => tr('Expires {date}', { date }),
+    expiredDate: (date) => tr('Expired ({date})', { date }),
+    expiresInDays: (count) => tr('Expires in {count} days', { count }),
+    memoriesCount: (count) => tr('{count} memories', { count }),
+    pinnedCount: (count) => tr('{count} pinned', { count }),
+    activeCount: (count) => tr('{count} active', { count }),
+    pinnedRatio: (pinned, max) => tr('{pinned}/{max} pinned', { pinned, max }),
+    showingOf: (shown, total) => tr('Showing {shown} of {total}', { shown, total }),
+  };
+}
+
+function manageMemoryArguments(
+  value: unknown,
+  { returned }: ActivityFieldContext,
+): ToolSection[] | null {
+  const args = parseManageMemoryArgs(value);
+  if (!args) return null;
+  const labels = manageMemoryLabels();
+  if (args.action === 'list') {
+    if (returned && !args.query && !args.pinnedOnly) return [];
+    const parts = [args.query, args.pinnedOnly ? labels.pinnedOnly : ''].filter(Boolean);
+    return parts.length ? [{ label: tr('Filters'), text: parts.join(' · ') }] : [];
+  }
+  if (args.action === 'delete') {
+    return returned
+      ? []
+      : args.id
+        ? [{ label: tr('Delete memory'), text: shortMemoryId(args.id), style: 'code' }]
+        : [];
+  }
+  const rows: ToolSection[] = [];
+  if (args.id) {
+    rows.push({
+      label: args.action === 'add' ? labels.add : labels.update,
+      text: shortMemoryId(args.id),
+      style: 'code',
+    });
+  }
+  if (args.content) {
+    rows.push({ label: tr('Memory'), text: args.content });
+  }
+  return rows;
+}
+
+function manageMemoryResult(value: unknown): ToolSection[] | null {
+  const result = parseManageMemoryResult(value);
+  if (!result) return null;
+  const labels = manageMemoryLabels();
+  const rows: ToolSection[] = [];
+  if (result.entries) {
+    if (result.entries.length === 0) {
+      rows.push({ label: tr('Memory'), text: tr('No matching memories found.') });
+    } else {
+      const lines = result.entries.map((entry) => {
+        const meta = [entry.id];
+        if (entry.pinned) meta.push(labels.pinned);
+        const expiry = formatMemoryExpiry(entry.expiresAt, null, labels);
+        if (expiry) meta.push(expiry.text);
+        return `[${meta.join(' · ')}] ${entry.content}`;
+      });
+      rows.push({
+        label: labels.memoriesCount(result.entries.length),
+        text: lines.join('\n'),
+      });
+    }
+  } else if (result.id) {
+    const meta = [result.id];
+    if (result.pinned === true) meta.push(labels.pinned);
+    const expiry = formatMemoryExpiry(result.expiresAt, null, labels);
+    if (expiry) meta.push(expiry.text);
+    rows.push({
+      label: result.pinned === undefined ? tr('Memory deleted') : tr('Memory'),
+      text: meta.join(' · '),
+    });
+  }
+  rows.push({
+    label: tr('Status'),
+    text: formatMemoryCounts(result.counts, labels),
+  });
+  return rows;
+}
+
 export const sessionToolPresentations: Record<string, ActivityPresentation> = {
+  'maka.agent.Agent@1/manageMemory': {
+    title: () => tr('Manage memory'),
+    icon: 'thinking',
+    arguments: manageMemoryArguments,
+    result: manageMemoryResult,
+  },
   'maka.agent.Agent@1/agentRole': {
     title: () => tr('Manage agent roles'),
     icon: 'user',

@@ -47,6 +47,7 @@ import {
 } from './ToolSource';
 import {
   cardFamily,
+  manageMemoryKey,
   processFamily,
   providerSearchKey,
   videoViewKey,
@@ -64,6 +65,7 @@ import {
   activityTitle,
 } from './toolActivityPresentation';
 import { ToolReader } from './ToolReader';
+import { MemoryToolCard } from './MemoryToolCard';
 import { ProviderSearchCard } from './ProviderSearchCard';
 import { VideoViewCard } from './VideoViewCard';
 import { Presence } from 'nsh/base';
@@ -678,10 +680,19 @@ export function ToolCard(props: {
   };
   const progressLabel = () =>
     progress() === 'preparing' ? tr('Preparing tool') : tr('Running tool');
+  const memoryFields = computed(() => {
+    const value = tool();
+    if (platform.idiom === 'terminal' || value?.call?.presentation !== manageMemoryKey) return [];
+    const args = reference(value, 'arguments');
+    const output = reference(value, 'result');
+    if (!args && !output) return [];
+    return [{ args, output, key: JSON.stringify([args?.key ?? null, output?.key ?? null]) }];
+  });
   const references = () =>
     tool() &&
     !searchFields().length &&
     !videoViewFields().length &&
+    !memoryFields().length &&
     !writeFields().length &&
     !readFields().length
       ? (['arguments', 'result'] as const).flatMap((field) => {
@@ -940,6 +951,18 @@ export function ToolCard(props: {
                 />
               )}
             </Each>
+            <Each of={memoryFields()} key={(fields) => fields.key}>
+              {(fields) => (
+                <MemoryToolCard
+                  args={fields().args}
+                  output={fields().output}
+                  sessionId={props.sessionId}
+                  through={props.row().metadataThrough ?? props.through()}
+                  original={props.original}
+                  isError={!!tool()?.result?.isError}
+                />
+              )}
+            </Each>
             <Each of={writeFields()} key={(fields) => fields.resultRef.key}>
               {(fields) => (
                 <WriteFields
@@ -1024,6 +1047,7 @@ export function ToolCard(props: {
                 !writeFields().length &&
                 !readFields().length &&
                 !videoViewFields().length &&
+                !memoryFields().length &&
                 !references().length &&
                 images().length === 0
               }

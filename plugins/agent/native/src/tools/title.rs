@@ -43,6 +43,7 @@ pub(crate) enum Kind {
     PatchNote,
     MoveNote,
     AgentRole,
+    ManageMemory,
 }
 
 impl Kind {
@@ -109,6 +110,7 @@ impl Kind {
                 return self.render_target(&format!("{id} → {target_id}"), false);
             }
             Self::AgentRole => return render_agent_role_title(input),
+            Self::ManageMemory => return render_manage_memory_title(input),
         };
         let continuation = match self {
             Self::Read => ReadInput::deserialize(input)
@@ -169,6 +171,9 @@ impl Kind {
                 Self::PatchNote => maka_agent_facts::i18n::tool_title::patch_note(locale),
                 Self::MoveNote => maka_agent_facts::i18n::tool_title::move_note(locale),
                 Self::AgentRole => unreachable!("AgentRole renders via render_agent_role_title"),
+                Self::ManageMemory => {
+                    unreachable!("ManageMemory renders via render_manage_memory_title")
+                }
             };
             if continuation {
                 maka_agent_facts::i18n::tool_title::with_target_continued(locale, action, &target)
@@ -209,6 +214,56 @@ fn render_agent_role_title(input: &Value) -> Option<Text> {
             "read" => maka_agent_facts::i18n::tool_title::read_agent_role(locale),
             "save" => maka_agent_facts::i18n::tool_title::save_agent_role(locale),
             "delete" => maka_agent_facts::i18n::tool_title::delete_agent_role(locale),
+            _ => unreachable!("validated action"),
+        };
+        match target.as_deref() {
+            Some(target) => maka_agent_facts::i18n::tool_title::with_target(locale, verb, target),
+            None => verb.to_owned(),
+        }
+    }))
+}
+
+fn render_manage_memory_title(input: &Value) -> Option<Text> {
+    let action = input["action"].as_str()?;
+    let id = input["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(maka_agent_facts::memory::short_memory_id);
+    let preview = input["content"]
+        .as_str()
+        .and_then(Text::single_line)
+        .map(|line| {
+            let mut chars = line.fallback.chars();
+            let head: String = chars.by_ref().take(72).collect();
+            if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        });
+    let query = input["query"]
+        .as_str()
+        .and_then(Text::single_line)
+        .map(|line| line.fallback);
+    let target = match action {
+        "add" => preview,
+        "update" => match (id, preview) {
+            (Some(id), Some(preview)) => Some(format!("{id} · {preview}")),
+            (Some(id), None) => Some(id),
+            (None, Some(preview)) => Some(preview),
+            (None, None) => None,
+        },
+        "delete" => id,
+        "list" => query,
+        _ => return None,
+    };
+    Some(Text::for_locales(|locale| {
+        let verb = match action {
+            "add" => maka_agent_facts::i18n::tool_title::add_memory(locale),
+            "update" => maka_agent_facts::i18n::tool_title::update_memory(locale),
+            "delete" => maka_agent_facts::i18n::tool_title::delete_memory(locale),
+            "list" => maka_agent_facts::i18n::tool_title::list_memories(locale),
             _ => unreachable!("validated action"),
         };
         match target.as_deref() {
@@ -313,6 +368,47 @@ mod tests {
         assert_eq!(Kind::AgentRole.render(&json!({})), None);
         assert_eq!(
             Kind::AgentRole.render(&json!({ "action": "unknown" })),
+            None
+        );
+    }
+
+    #[test]
+    fn manage_memory_tool_titles_cover_all_actions() {
+        assert_eq!(
+            Kind::ManageMemory
+                .render(&json!({ "action": "add", "content": "Prefer concise deployment reports" }))
+                .map(|t| t.fallback),
+            Some("Add memory · Prefer concise deployment reports".to_owned()),
+        );
+        assert_eq!(
+            Kind::ManageMemory
+                .render(
+                    &json!({ "action": "update", "id": "m_9f3a2c10", "content": "Updated fact" })
+                )
+                .map(|t| t.fallback),
+            Some("Update memory · m_9f3a2c10 · Updated fact".to_owned()),
+        );
+        assert_eq!(
+            Kind::ManageMemory
+                .render(&json!({ "action": "delete", "id": "9f3a2c10aabbccdd" }))
+                .map(|t| t.fallback),
+            Some("Delete memory · m_9f3a2c10".to_owned()),
+        );
+        assert_eq!(
+            Kind::ManageMemory
+                .render(&json!({ "action": "list" }))
+                .map(|t| t.fallback),
+            Some("List memories".to_owned()),
+        );
+        assert_eq!(
+            Kind::ManageMemory
+                .render(&json!({ "action": "list", "query": "rust" }))
+                .map(|t| t.fallback),
+            Some("List memories · rust".to_owned()),
+        );
+        assert_eq!(Kind::ManageMemory.render(&json!({})), None);
+        assert_eq!(
+            Kind::ManageMemory.render(&json!({ "action": "unknown" })),
             None
         );
     }

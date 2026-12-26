@@ -202,7 +202,11 @@
     "run_page_script": "执行页面脚本",
     "upload_file": "上传文件",
     "download_file": "下载文件",
-    "computer_steps": "{count} 步"
+    "computer_steps": "{count} 步",
+    "add_memory": "添加记忆",
+    "update_memory": "更新记忆",
+    "delete_memory": "删除记忆",
+    "list_memories": "查看记忆"
   },
   "channel_interactive": {
     "approval_header": "[需要审批 #{id}]",

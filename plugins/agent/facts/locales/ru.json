@@ -202,7 +202,11 @@
     "run_page_script": "Выполнить скрипт страницы",
     "upload_file": "Загрузить файл",
     "download_file": "Скачать файл",
-    "computer_steps": "{count} шагов"
+    "computer_steps": "{count} шагов",
+    "add_memory": "Добавить память",
+    "update_memory": "Обновить память",
+    "delete_memory": "Удалить память",
+    "list_memories": "Показать память"
   },
   "channel_interactive": {
     "approval_header": "[Требуется подтверждение #{id}]",

@@ -202,7 +202,11 @@
     "run_page_script": "Seitenskript ausführen",
     "upload_file": "Datei hochladen",
     "download_file": "Datei herunterladen",
-    "computer_steps": "{count} Schritte"
+    "computer_steps": "{count} Schritte",
+    "add_memory": "Erinnerung hinzufügen",
+    "update_memory": "Erinnerung aktualisieren",
+    "delete_memory": "Erinnerung löschen",
+    "list_memories": "Erinnerungen anzeigen"
   },
   "channel_interactive": {
     "approval_header": "[Genehmigung erforderlich #{id}]",

@@ -202,7 +202,11 @@
     "run_page_script": "ページスクリプト実行",
     "upload_file": "ファイルをアップロード",
     "download_file": "ファイルをダウンロード",
-    "computer_steps": "{count} ステップ"
+    "computer_steps": "{count} ステップ",
+    "add_memory": "メモリを追加",
+    "update_memory": "メモリを更新",
+    "delete_memory": "メモリを削除",
+    "list_memories": "メモリを表示"
   },
   "channel_interactive": {
     "approval_header": "[承認が必要です #{id}]",

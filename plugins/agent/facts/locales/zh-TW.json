@@ -202,7 +202,11 @@
     "run_page_script": "執行網頁指令碼",
     "upload_file": "上傳檔案",
     "download_file": "下載檔案",
-    "computer_steps": "{count} 步"
+    "computer_steps": "{count} 步",
+    "add_memory": "新增記憶",
+    "update_memory": "更新記憶",
+    "delete_memory": "刪除記憶",
+    "list_memories": "檢視記憶"
   },
   "channel_interactive": {
     "approval_header": "[需要核准 #{id}]",

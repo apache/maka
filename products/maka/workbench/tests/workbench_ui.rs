@@ -52,6 +52,8 @@ mod import_settings;
 mod interaction_question_stepper;
 #[path = "workbench_ui/markdown_image_layout.rs"]
 mod markdown_image_layout;
+#[path = "workbench_ui/memory_tool_cards.rs"]
+mod memory_tool_cards;
 #[path = "workbench_ui/model_share_ui.rs"]
 mod model_share_ui;
 #[path = "workbench_ui/notes_plugin_bundle_load.rs"]
