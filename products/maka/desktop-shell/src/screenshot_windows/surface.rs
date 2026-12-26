@@ -32,7 +32,7 @@ pub(super) struct Mark {
 }
 
 pub(super) struct Surface {
-    pub dc: HDC,
+    dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
     bits: *mut u8,

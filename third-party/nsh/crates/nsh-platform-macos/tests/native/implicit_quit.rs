@@ -1,21 +1,20 @@
 //! Standalone macOS close checks for implicit and explicit main windows.
 //! Each case runs in its own process with a real `NSApplication` and `NSWindow`.
 
-use std::{
-    process::Command,
-    sync::atomic::{AtomicBool, Ordering::SeqCst},
-    time::Duration,
-};
+use std::{process::Command, sync::OnceLock, time::Duration};
 
 use nsh_platform_macos::{
     self as platform, Bundle,
     objc2::{MainThreadMarker, rc::Retained},
-    objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSWindow},
+    objc2_app_kit::{
+        NSApplication, NSApplicationDelegate, NSEvent, NSEventModifierFlags, NSEventType, NSWindow,
+    },
     objc2_foundation::{NSPoint, NSString},
 };
 
 const TITLE: &str = "Implicit quit check";
-static STAYED_ALIVE: AtomicBool = AtomicBool::new(false);
+static VISIBLE_AFTER_REOPEN: OnceLock<usize> = OnceLock::new();
+static VISIBLE_AFTER_CLOSE: OnceLock<usize> = OnceLock::new();
 
 fn case() -> String {
     std::env::var("NSH_IMPLICIT_QUIT_CASE").unwrap()
@@ -64,6 +63,37 @@ fn send_cmd_w(app: &NSApplication, window: &NSWindow) {
     assert!(handled, "main menu should handle Cmd+W");
 }
 
+fn reopen_after_hide(number: isize) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    if visible_app_windows(&app) != 0 {
+        schedule(50, move || reopen_after_hide(number));
+        return;
+    }
+    app.delegate()
+        .unwrap()
+        .applicationShouldHandleReopen_hasVisibleWindows(&app, false);
+    schedule(50, move || close_reopened_window(number));
+}
+
+fn close_reopened_window(number: isize) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let Some(window) = app.windowWithWindowNumber(number).filter(|w| w.isVisible()) else {
+        schedule(50, move || close_reopened_window(number));
+        return;
+    };
+    VISIBLE_AFTER_REOPEN.set(visible_app_windows(&app)).unwrap();
+    window.performClose(None);
+    check_hidden();
+}
+
+fn check_hidden() {
+    schedule(600, || {
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        VISIBLE_AFTER_CLOSE.set(visible_app_windows(&app)).unwrap();
+        platform::quit_app();
+    });
+}
+
 fn drive(attempt: usize) {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
@@ -87,21 +117,13 @@ fn drive(attempt: usize) {
         // Red close button action (`performClose:`).
         window.performClose(None);
     }
-    if matches!(
+    if name == "explicit-reopen" {
+        reopen_after_hide(window.windowNumber());
+    } else if matches!(
         name.as_str(),
         "implicit-platform" | "implicit-runtime-platform" | "explicit-window"
     ) {
-        schedule(600, move || {
-            let mtm = MainThreadMarker::new().unwrap();
-            let app = NSApplication::sharedApplication(mtm);
-            assert_eq!(
-                visible_app_windows(&app),
-                0,
-                "window should be closed while app stays alive in Dock"
-            );
-            STAYED_ALIVE.store(true, SeqCst);
-            platform::quit_app();
-        });
+        check_hidden();
     }
 }
 
@@ -150,6 +172,23 @@ pub(super) fn run_case() {
             }});
             "#
         )),
+        "explicit-reopen" => Bundle::source(format!(
+            r#"
+            import {{ mount }} from "nsh";
+            import {{ Application, Window }} from "nsh/desktop";
+            import {{ element }} from "nsh:rt";
+            mount(() => {{
+                Application.on("reopen", () => Window.get("main").focus());
+                return Window({{
+                    id: "main",
+                    title: {TITLE:?},
+                    closeOnPress: false,
+                    onClosePress: () => Window.get("main").hide(),
+                    get children() {{ return element("view"); }},
+                }});
+            }});
+            "#
+        )),
         "explicit-window" => Bundle::source(format!(
             r#"
             import {{ mount, signal }} from "nsh";
@@ -178,7 +217,23 @@ pub(super) fn run_case() {
         platform::run_app(platform::AppSource::Bundle(source), options),
         std::process::ExitCode::SUCCESS
     );
-    println!("returned stayed_alive={}", STAYED_ALIVE.load(SeqCst));
+    if name == "explicit-reopen" {
+        assert_eq!(
+            VISIBLE_AFTER_REOPEN.get(),
+            Some(&1),
+            "Dock reopen exposed the host"
+        );
+    }
+    if let Some(count) = VISIBLE_AFTER_CLOSE.get() {
+        assert_eq!(
+            *count, 0,
+            "window should be closed while app stays alive in Dock"
+        );
+    }
+    println!(
+        "returned stayed_alive={}",
+        VISIBLE_AFTER_CLOSE.get().is_some()
+    );
 }
 
 pub(super) fn run() {
@@ -188,6 +243,7 @@ pub(super) fn run() {
         ("implicit-platform", "returned stayed_alive=true"),
         ("implicit-runtime-platform", "returned stayed_alive=true"),
         ("explicit-window", "returned stayed_alive=true"),
+        ("explicit-reopen", "returned stayed_alive=true"),
     ] {
         let output = Command::new(std::env::current_exe().unwrap())
             .arg("--ignored")

@@ -2,7 +2,7 @@
 
 Read [rust.md](rust.md) first. This page goes family by family: the real constructor, the props and events that matter,
 one snippet, and what trips people up. Full prop tables and Rust examples are at
-`https://nsh.dev/elements/{name}.md` (`website/elements/` in an NSH checkout).
+`https://nsh.dev/elements/{kebab-case-name}.md` (`website/elements/` in an NSH checkout).
 Check the project’s resolved crate source when its version differs from the site.
 
 Host elements come from `nsh_core::prelude`: `view`, `text`, `scroll`, `image`, `svg`, `list`, `canvas`,
@@ -146,7 +146,8 @@ fn shortcuts(find: Signal<bool>) {
 }
 ```
 
-- Controlled input: `.value` and `.on_change` together. Without `.on_change` writing the signal, typing is thrown back.
+- Controlled input: `.value` and `.on_change` together. A write to the signal puts the input back to it, even one that
+  leaves the signal as it was (a rejected letter goes); until something writes it, the input keeps what was typed.
   For a value the app never reads while typing, `.default_value` is simpler and avoids a round trip per key.
 - Do not transform text on a CJK composition. While `on_composition_change` reports composing, do not search or rewrite
   `value`: it breaks pinyin. See `website/docs/forms-and-keyboard.md`, "Controlled and uncontrolled inputs".
@@ -665,7 +666,7 @@ fn quotes() -> impl IntoElement {
 `editor()` (feature `editor`, on by default) is a code editor with highlighting, folding, search and diagnostics.
 
 ```rust
-use nsh_base::{Editor, EditorApi, editor};
+use nsh_base::{Editor, EditorApi, EditorChange, editor};
 use nsh_core::prelude::*;
 
 fn code() -> impl IntoElement {
@@ -683,7 +684,7 @@ fn code() -> impl IntoElement {
             editor()
                 .value(move || Some(source.get()))
                 .language("rust")
-                .on_change(move |value: &SharedString| source.set(value.clone()))
+                .on_change(move |change: &EditorChange| source.set(change.value.clone()))
                 .read_only(false)
                 .soft_wrap(true)
                 .font_size(px(13.0))
@@ -694,7 +695,8 @@ fn code() -> impl IntoElement {
 ```
 
 - `.value` takes an `Option`, so its closure returns `Some(..)`. Each keystroke sends the whole text through `on_change`.
-  For a large file, use `.default_value(..)` and read the text only when saving.
+  For a large file, use `.default_value(..)` and read the text only when saving. `change.edits` has the separate edits,
+  for an app that keeps its own copy of the text (a syntax tree, a language server's document).
 - Give it `.flex_1()` or a height. It scrolls itself, so do not put it in a `scroll`.
 - `font_size`, `line_height` and `font_family` are props, not styles, because the editor measures text itself.
 - Part colors come from `.classes(..)` and `.styles(..)` (`EditorClasses`, `EditorStyles`).

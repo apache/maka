@@ -482,6 +482,38 @@ fn variant_mismatch(
     })
 }
 
+struct BitmapAsset {
+    points: (f64, f64),
+    variants: Vec<(f32, PathBuf)>,
+    warnings: Vec<String>,
+}
+
+/// The point size, density variants and variant-size warnings of bitmap image
+/// `path`, with EXIF orientation applied.
+fn bitmap_asset(
+    path: &Path,
+    rel: impl Fn(&Path) -> String,
+) -> Result<BitmapAsset, (PathBuf, String)> {
+    let (width, height) = crate::image::image_size(path)
+        .map_err(|e| (path.to_path_buf(), format!("cannot read image: {e}")))?;
+    let scale = density(path);
+    let points = (width as f64 / scale, height as f64 / scale);
+    let variants = variants(path);
+    let mut warnings = Vec::new();
+    for (scale, variant) in &variants {
+        let pixels = crate::image::image_size(variant)
+            .map_err(|e| (variant.clone(), format!("cannot read image: {e}")))?;
+        if let Some(warning) = variant_mismatch(&rel(variant), points, *scale, pixels) {
+            warnings.push(warning);
+        }
+    }
+    Ok(BitmapAsset {
+        points,
+        variants,
+        warnings,
+    })
+}
+
 /// The module of an image import: its URL and size in points and, when
 /// it has variants (their `scales`, above 1), the scales it ships in, 1
 /// first. Without variants it is `{ url, size: { width, height } }`.
@@ -927,21 +959,15 @@ impl Plugin for NshPlugin {
             let size = (size.width.0.to_string(), size.height.0.to_string());
             (size, Vec::new())
         } else {
-            let dim = imagesize::size(path)
-                .map_err(|e| self.fail(path, &format!("cannot read image: {e}")))?;
-            let scale = density(path);
-            let (w, h) = (dim.width as f64 / scale, dim.height as f64 / scale);
-            let variants = variants(path);
-            for (scale, variant) in &variants {
-                let d = imagesize::size(variant)
-                    .map_err(|e| self.fail(variant, &format!("cannot read image: {e}")))?;
-                if let Some(warning) =
-                    variant_mismatch(&self.rel(variant), (w, h), *scale, (d.width, d.height))
-                {
-                    log::warn!(target: "nsh::build", "{warning}");
-                }
+            let asset = bitmap_asset(path, |p| self.rel(p))
+                .map_err(|(at, detail)| self.fail(&at, &detail))?;
+            for warning in asset.warnings {
+                log::warn!(target: "nsh::build", "{warning}");
             }
-            ((w.to_string(), h.to_string()), variants)
+            (
+                (asset.points.0.to_string(), asset.points.1.to_string()),
+                asset.variants,
+            )
         };
         let name = self.ship(path, args.id)?;
         for (_, variant) in &variants {
@@ -1784,6 +1810,87 @@ mod tests {
         let bundle = bundled(&dir);
         assert!(!bundle.code.contains("scales"), "{}", bundle.code);
         assert_eq!(assets(&bundle), ["img/mark.svg"]);
+    }
+
+    /// Minimal JPEG (`w`×`h` coded pixels) with an optional EXIF orientation
+    /// tag (1..=8) in APP1.
+    fn jpeg_exif(w: u16, h: u16, orientation: Option<u16>) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        if let Some(orientation) = orientation {
+            let mut app1 = b"Exif\0\0II\x2A\0\x08\0\0\0".to_vec();
+            app1.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD0 entry
+            app1.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+            app1.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+            app1.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+            app1.extend_from_slice(&orientation.to_le_bytes());
+            app1.extend_from_slice(&[0, 0]);
+            app1.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+            out.extend_from_slice(&[0xFF, 0xE1]);
+            out.extend_from_slice(&u16::try_from(app1.len() + 2).unwrap().to_be_bytes());
+            out.extend_from_slice(&app1);
+        }
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0, 0xFF, 0xD9]);
+        out
+    }
+
+    /// An EXIF-rotated bitmap import reports its displayed (swapped) size and
+    /// compares density variants by their displayed sizes too.
+    #[test]
+    fn exif_oriented_image_import_swaps_dimensions_and_matches_variants() {
+        let dir = std::env::temp_dir().join(format!("nsh-exif-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        // Base is 120x240 coded with EXIF orientation 6 (90° CW -> 240x120 display).
+        std::fs::write(dir.join("img/photo.jpg"), jpeg_exif(120, 240, Some(6))).unwrap();
+        // @2x variant is already upright 480x240 (no EXIF).
+        std::fs::write(dir.join("img/photo@2x.jpg"), jpeg_exif(480, 240, None)).unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { Image, mount } from \"nsh\";\nimport photo from \"./img/photo.jpg\";\nmount(() => <Image src={photo} />);\n",
+        )
+        .unwrap();
+
+        let rel = |p: &Path| {
+            p.strip_prefix(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let asset = bitmap_asset(&dir.join("img/photo.jpg"), rel).unwrap();
+        assert_eq!(asset.points, (240.0, 120.0));
+        assert!(asset.warnings.is_empty(), "{:?}", asset.warnings);
+
+        let bundle = bundled(&dir);
+        let code = bundle.code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            code.contains("size: { width: 240, height: 120 }"),
+            "{}",
+            bundle.code
+        );
+        assert!(code.contains("scales: [1, 2]"), "{}", bundle.code);
+        assert_eq!(assets(&bundle), ["img/photo.jpg", "img/photo@2x.jpg"]);
+
+        // @2x variant that is also EXIF-rotated (240x480 coded, orientation 6 -> 480x240).
+        std::fs::write(dir.join("img/photo@2x.jpg"), jpeg_exif(240, 480, Some(6))).unwrap();
+        let rotated = bitmap_asset(&dir.join("img/photo.jpg"), rel).unwrap();
+        assert!(rotated.warnings.is_empty(), "{:?}", rotated.warnings);
+
+        // An unrotated 240x480 @2x variant genuinely disagrees with 240x120 @2x.
+        std::fs::write(dir.join("img/photo@2x.jpg"), jpeg_exif(240, 480, None)).unwrap();
+        let mismatched = bitmap_asset(&dir.join("img/photo.jpg"), rel).unwrap();
+        assert_eq!(mismatched.warnings.len(), 1, "{:?}", mismatched.warnings);
+        assert!(
+            mismatched.warnings[0]
+                .starts_with("img/photo@2x.jpg: 240x480 pixels, expected 480x240"),
+            "{}",
+            mismatched.warnings[0]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

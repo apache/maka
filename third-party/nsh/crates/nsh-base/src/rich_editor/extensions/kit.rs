@@ -738,16 +738,26 @@ pub fn code_block() -> Extension {
         })
 }
 
-/// `image`: `![alt](src)`; `setImage({ src, alt, title })`.
+/// `image` with the option `inline` (false): an image is a block between
+/// the others, or, when true, part of the text. `![alt](src)`;
+/// `setImage({ src, alt, title })`.
 pub fn image() -> Extension {
-    Extension::node("image", |_| nodes::image().1)
-        .add_input_rules(|cx| image_rules(cx.schema))
-        .add_commands(|_| {
-            vec![(
-                "setImage".into(),
-                factory(|args, s| insert_node(s, json!({ "type": "image", "attrs": args }))),
-            )]
-        })
+    Extension::node("image", |options| {
+        let mut spec = nodes::image().1;
+        if opt_bool(options, "inline", false) {
+            spec.inline = true;
+            spec.group = Some("inline".into());
+        }
+        spec
+    })
+    .with_options(json!({ "inline": false }))
+    .add_input_rules(|cx| image_rules(cx.schema))
+    .add_commands(|_| {
+        vec![(
+            "setImage".into(),
+            factory(|args, s| insert_node(s, json!({ "type": "image", "attrs": args }))),
+        )]
+    })
 }
 
 /// `hardBreak` with the option `keepMarks` (true): `Mod-Enter`,

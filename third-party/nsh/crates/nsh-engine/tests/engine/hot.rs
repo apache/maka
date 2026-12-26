@@ -201,6 +201,7 @@ fn edits_replace_modules_and_keep_unrelated_state() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let control = engine.control();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
@@ -367,6 +368,7 @@ fn entry_edits_keep_navigation_and_state() {
             ChannelSink(tx, failed_tx, errors_tx),
         )
         .unwrap();
+        crate::wait_until(|| !rx.is_empty());
         let control = engine.control();
         let mut screen = Screen::default();
         drain(&rx, &mut screen);
@@ -516,6 +518,7 @@ fn nested_hot_components_render_the_stacks_screen() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let mut kinds = std::collections::HashMap::new();
     let mut parents = std::collections::HashMap::new();
     let mut screen = Screen::default();
@@ -643,6 +646,7 @@ fn modules_awaiting_at_the_top_level_start_and_update() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let control = engine.control();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
@@ -752,6 +756,8 @@ fn start_hot(
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    // A bundle that fails reports it and may mount nothing.
+    crate::wait_until(|| !rx.is_empty() || !errors.is_empty());
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
     let _ = std::fs::remove_dir_all(&dir);
@@ -769,6 +775,165 @@ fn an_import_cycle_through_a_module_that_awaits_starts() {
     assert!(errors.try_recv().is_err(), "no errors");
 }
 
+/// A helper with a component's name called directly gets all its arguments,
+/// as in a release build (#7706).
+#[test]
+fn a_direct_call_of_a_component_keeps_its_other_arguments() {
+    let (_engine, screen, errors) = start_hot(
+        "direct-call",
+        &[(
+            "App.tsx",
+            r#"
+import { mount, Text } from "nsh";
+function Greeting(props: { name: string }, labels: { hello: string }) {
+  return <Text>{labels.hello + " " + props.name}</Text>;
+}
+mount(() => Greeting({ name: "Ada" }, { hello: "Hello" }));
+"#,
+        )],
+    );
+    assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+    assert_eq!(screen.texts(), ["Hello Ada"]);
+}
+
+/// Top-level capitalized functions returning components (factories and
+/// higher-order components) return the component itself rather than a hot
+/// memo accessor, and edits to the factory rerun its callers in place.
+#[test]
+fn component_factories_render_and_hot_update() {
+    let speaker = r#"
+import { Text } from "nsh";
+export function Speaker(name: string) {
+  return (props: { line: string }) => <Text>{`${name}: ${props.line}`}</Text>;
+}
+export const Whisper = (name: string) => (props: { line: string }) =>
+  <Text>{`whisper ${name}: ${props.line}`}</Text>;
+"#;
+    let app = r#"
+import { mount, signal, Text, View } from "nsh";
+import { Speaker, Whisper } from "./Speaker";
+
+function Note(tag: string) {
+  return (props: { line: string }) => <Text>{`note ${tag}: ${props.line}`}</Text>;
+}
+
+const Mio = Speaker("Mio");
+const Rin = Whisper("Rin");
+const Dawn = Note("dawn");
+const taps = signal(0);
+
+mount(() => (
+  <View>
+    <Mio line="hello" />
+    <Dawn line="quiet" />
+    <Text onPress={() => taps.set(taps() + 1)}>taps {taps()}</Text>
+    <Rin line="psst" />
+  </View>
+));
+"#;
+    let dir = std::env::temp_dir().join(format!("nsh-hot-factory-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Speaker.tsx"), speaker).unwrap();
+    std::fs::write(dir.join("App.tsx"), app).unwrap();
+
+    let mut bundle =
+        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+    let (code, map) = bundle.script();
+    let bytecode =
+        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
+            .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (failed_tx, failed) = crossbeam_channel::unbounded();
+    let (errors_tx, errors) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        // SAFETY: compiled just now by this runtime.
+        ..EngineConfig::new(nsh_engine::App::Js(
+            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
+        ))
+    };
+    let engine = Engine::start(
+        config,
+        || ApproxTextEngine,
+        ChannelSink(tx, failed_tx, errors_tx),
+    )
+    .unwrap();
+    crate::wait_until(|| !rx.is_empty() || !errors.is_empty());
+    let control = engine.control();
+    let mut screen = Screen::default();
+    drain(&rx, &mut screen);
+    assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+    assert_eq!(
+        screen.texts(),
+        [
+            "Mio: hello",
+            "note dawn: quiet",
+            "taps 0",
+            "whisper Rin: psst",
+        ]
+    );
+
+    control.dispatch_event(
+        screen.find("taps").unwrap(),
+        EventKind::Press,
+        EventPayload::None,
+    );
+    drain(&rx, &mut screen);
+    assert_eq!(
+        screen.texts(),
+        [
+            "Mio: hello",
+            "note dawn: quiet",
+            "taps 1",
+            "whisper Rin: psst",
+        ]
+    );
+
+    // Editing the exported factory module reruns its importer in place so
+    // `Mio` and `Rin` are recreated with the updated implementations while
+    // kept state (`taps`) stays.
+    std::fs::write(
+        dir.join("Speaker.tsx"),
+        speaker
+            .replace("whisper ${name}:", "whisper ${name} -")
+            .replace("${name}: ${props.line}", "${name} says ${props.line}"),
+    )
+    .unwrap();
+    control.hot_update(update(&dir, &mut bundle, 1).unwrap());
+    drain(&rx, &mut screen);
+    assert_eq!(
+        screen.texts(),
+        [
+            "Mio says hello",
+            "note dawn: quiet",
+            "taps 1",
+            "whisper Rin - psst",
+        ]
+    );
+
+    // Editing a factory in the entry module updates the component it makes too.
+    std::fs::write(
+        dir.join("App.tsx"),
+        app.replace("note ${tag}:", "note ${tag}!"),
+    )
+    .unwrap();
+    control.hot_update(update(&dir, &mut bundle, 2).unwrap());
+    drain(&rx, &mut screen);
+    assert_eq!(
+        screen.texts(),
+        [
+            "Mio says hello",
+            "note dawn! quiet",
+            "taps 1",
+            "whisper Rin - psst",
+        ]
+    );
+    assert!(failed.try_recv().is_err(), "no update needed a reload");
+    assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An import that fails after its `await` fails the cycle's run: the
 /// failure is reported, and nothing waits for it forever.
 #[test]
@@ -779,4 +944,395 @@ fn a_failing_import_in_a_cycle_reports_its_failure() {
     assert!(screen.texts().is_empty(), "{:?}", screen.texts());
     let error = errors.try_recv().expect("the failure is reported");
     assert!(error.contains("store failed"), "{error}");
+}
+
+/// The windows an app's entry declares: the first and another.
+const WINDOWS: &str = r#"<>
+    <Window id="main"><View><Text>one</Text></View></Window>
+    <Window id="aside" title="Aside"><Text>aside</Text></Window>
+  </>"#;
+
+/// What a window opens with.
+#[derive(Debug, PartialEq)]
+struct Opened {
+    id: String,
+    title: Option<String>,
+    title_bar: Option<nsh_core::desktop::TitleBarStyle>,
+    size: Option<Size<nsh_core::Points>>,
+}
+
+/// The windows `batches` open.
+fn opened(batches: &[MountBatch]) -> Vec<Opened> {
+    batches
+        .iter()
+        .flat_map(|batch| &batch.items)
+        .filter_map(|item| match item {
+            MountItem::Command {
+                command: nsh_core::Command::Desktop(command),
+                ..
+            } => match &**command {
+                nsh_core::desktop::DesktopCommand::OpenWindow(open) => {
+                    let options = &open.options;
+                    Some(Opened {
+                        id: options.id.clone(),
+                        title: options.attributes.title.clone(),
+                        title_bar: options.attributes.title_bar.as_ref().map(|bar| bar.style),
+                        size: options.default_size,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// An update that runs the entry again opens its windows anew: the first
+/// one still has `nsh.json`'s `"window"` defaults, the others open as they
+/// ask (nsh#7620).
+#[test]
+fn entry_edits_keep_the_first_windows_launch_defaults() {
+    use nsh_core::{
+        desktop::TitleBarStyle,
+        platform::{Idiom, Os},
+    };
+    // The first renders its component again in place, the second undoes the
+    // earlier `mount` and mounts anew.
+    for (n, mount) in [
+        format!("function App() {{ return {WINDOWS}; }}\nmount(App);"),
+        format!("mount(() => {WINDOWS});"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let app = format!(
+            "import {{ mount, Text, View }} from \"nsh\";\nimport {{ Window }} from \"nsh/desktop\";\n{mount}\n"
+        );
+        let dir = std::env::temp_dir().join(format!("nsh-hot-windows-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("App.tsx"), &app).unwrap();
+        let mut bundle =
+            nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+        let (code, map) = bundle.script();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (failed_tx, _failed) = crossbeam_channel::unbounded();
+        let (errors_tx, errors) = crossbeam_channel::unbounded();
+        let mut config = EngineConfig {
+            viewport: Size::new(px(720.0), px(540.0)),
+            ..EngineConfig::new(nsh_engine::App::Js(
+                Bundle::source(code)
+                    .with_source_map(map.unwrap())
+                    .with_main_window(Some(
+                        r#"{"title":"Notes","defaultSize":{"width":900,"height":600},"titleBar":{"style":"hidden","height":44}}"#,
+                    )),
+            ))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let engine = Engine::start(
+            config,
+            || ApproxTextEngine,
+            ChannelSink(tx, failed_tx, errors_tx),
+        )
+        .unwrap();
+        crate::wait_until(|| !rx.is_empty());
+        let batches = || {
+            let mut batches = Vec::new();
+            while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
+                batches.push(batch);
+            }
+            batches
+        };
+        let expected = [
+            Opened {
+                id: "main".into(),
+                title: Some("Notes".into()),
+                title_bar: Some(TitleBarStyle::Hidden),
+                size: Some(Size::new(px(900.0), px(600.0))),
+            },
+            Opened {
+                id: "aside".into(),
+                title: Some("Aside".into()),
+                title_bar: Some(TitleBarStyle::Default),
+                size: None,
+            },
+        ];
+        assert_eq!(opened(&batches()), expected, "{mount}");
+        // Twice: the window that replaced the first is replaced in turn.
+        for (edit, text) in [(1, "two"), (2, "three")] {
+            std::fs::write(dir.join("App.tsx"), app.replace("one", text)).unwrap();
+            engine
+                .control()
+                .hot_update(update(&dir, &mut bundle, edit).unwrap());
+            assert_eq!(opened(&batches()), expected, "{mount} update {edit}");
+        }
+        assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+const FORM: &str = r#"
+import { mount, signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
+
+const name = signal("");
+const email = signal("");
+
+function App() {
+  return (
+    <View>
+      <Text>one</Text>
+      <Input placeholder="Name" value={name()} onChange={({ value }) => name.set(value)} />
+      <Input placeholder="Email" value={email()} onChange={({ value }) => email.set(value)} />
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A form in a development bundle, its first or second input typed in.
+struct Form {
+    dir: std::path::PathBuf,
+    bundle: nsh_bundler::HotBundle,
+    updates: u32,
+    engine: Engine,
+    batches: Receiver<MountBatch>,
+}
+
+impl Form {
+    fn start(name: &str) -> (Form, Vec<MountItem>) {
+        let dir = std::env::temp_dir().join(format!("nsh-hot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("App.tsx"), FORM).unwrap();
+        let bundle =
+            nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+        let (code, map) = bundle.script();
+        let bytecode = nsh_js::compile_bytecode_with(
+            &code,
+            nsh_js::Strip::Source,
+            &[nsh_base::registry().into()],
+        )
+        .unwrap();
+        let (tx, batches) = crossbeam_channel::unbounded();
+        let config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            // SAFETY: compiled just now by this runtime.
+            ..EngineConfig::new(nsh_engine::App::Js(
+                unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
+            ))
+        };
+        let engine = Engine::start(
+            config,
+            || ApproxTextEngine,
+            ChannelSink(
+                tx,
+                crossbeam_channel::unbounded().0,
+                crossbeam_channel::unbounded().0,
+            ),
+        )
+        .unwrap();
+        let form = Form {
+            dir,
+            bundle,
+            updates: 0,
+            engine,
+            batches,
+        };
+        let items = form.items();
+        (form, items)
+    }
+
+    fn items(&self) -> Vec<MountItem> {
+        let mut items = Vec::new();
+        while let Ok(batch) = self.batches.recv_timeout(Duration::from_millis(300)) {
+            items.extend(batch.items);
+        }
+        items
+    }
+
+    /// The user focuses input `id`, types `text` and puts the caret at `at`.
+    fn type_in(&self, id: NodeId, text: &str, at: u32) {
+        let control = self.engine.control();
+        control.set_states(id, nsh_core::tailwind::state::FOCUSED);
+        control.dispatch_event(
+            id,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text.into(),
+                count: 1,
+            },
+        );
+        let at = nsh_core::PayloadValue::Number(f64::from(at));
+        control.dispatch_event(
+            id,
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![("start", at.clone()), ("end", at)]),
+        );
+        self.items();
+    }
+
+    /// Saves the app with `edits` made, and gives what the update mounted.
+    fn save(&mut self, edits: &[(&str, &str)]) -> Vec<MountItem> {
+        let patch = self.patch(edits);
+        self.engine.control().hot_update(patch);
+        self.items()
+    }
+
+    fn patch(&mut self, edits: &[(&str, &str)]) -> HotUpdate {
+        let mut source = FORM.to_owned();
+        for (from, to) in edits {
+            assert!(source.contains(from), "{from}");
+            source = source.replace(from, to);
+        }
+        std::fs::write(self.dir.join("App.tsx"), source).unwrap();
+        self.updates += 1;
+        update(&self.dir, &mut self.bundle, self.updates).unwrap()
+    }
+}
+
+impl Drop for Form {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The inputs `items` configured, by their placeholders.
+fn field(items: &[MountItem], placeholder: &str) -> NodeId {
+    items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Input { id, config } if config.placeholder == placeholder => Some(*id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {placeholder} in {items:?}"))
+}
+
+fn commands(items: &[MountItem]) -> Vec<(NodeId, nsh_core::Command)> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Command { id, command } => Some((*id, command.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+const EMAIL: &str =
+    r#"<Input placeholder="Email" value={email()} onChange={({ value }) => email.set(value)} />"#;
+const NAME: &str =
+    r#"<Input placeholder="Name" value={name()} onChange={({ value }) => name.set(value)} />"#;
+
+/// An update makes the inputs of a component whose code changed again: the
+/// one made in place of the input being typed in takes its focus and its
+/// caret, in the batch that removes the other one, so a phone's keyboard
+/// stays up (#7752).
+#[test]
+fn a_hot_update_keeps_the_focus_and_the_caret_of_the_input_typed_in() {
+    use nsh_core::Command;
+    let (mut form, items) = Form::start("focus");
+    let email = field(&items, "Email");
+    form.type_in(email, "abc", 2);
+
+    let items = form.save(&[("one", "two")]);
+    let made = field(&items, "Email");
+    let caret = |at| Command::SetSelection { start: at, end: at };
+    assert_eq!(commands(&items), [(made, Command::Focus), (made, caret(2))]);
+    let at = |found: &dyn Fn(&MountItem) -> bool| items.iter().position(found).unwrap();
+    let value = at(
+        &|i| matches!(i, MountItem::InputValue { id, text, .. } if *id == made && text == "abc"),
+    );
+    let focus = at(&|i| {
+        matches!(
+            i,
+            MountItem::Command {
+                command: Command::Focus,
+                ..
+            }
+        )
+    });
+    assert!(value < focus, "the caret goes into the text: {items:?}");
+
+    // Typing goes on where it was, over as many updates as come, whatever
+    // else they change.
+    form.type_in(made, "abdefc", 5);
+    let items = form.save(&[
+        ("<Text>one</Text>", ""),
+        (NAME, &format!("{NAME}<Input />")),
+    ]);
+    let made = field(&items, "Email");
+    assert_eq!(commands(&items), [(made, Command::Focus), (made, caret(5))]);
+}
+
+/// The input being typed in is gone from the new code: no other input takes
+/// its focus.
+#[test]
+fn a_hot_update_without_the_input_typed_in_focuses_no_other() {
+    let (mut form, items) = Form::start("focus-gone");
+    form.type_in(field(&items, "Name"), "abc", 3);
+    let items = form.save(&[(NAME, "")]);
+    field(&items, "Email");
+    assert_eq!(commands(&items), []);
+
+    // Nor does the one that comes back later.
+    let items = form.save(&[(EMAIL, "")]);
+    field(&items, "Name");
+    assert_eq!(commands(&items), []);
+}
+
+/// With no input focused, an update focuses none.
+#[test]
+fn a_hot_update_focuses_no_input_on_its_own() {
+    let (mut form, _) = Form::start("focus-none");
+    let items = form.save(&[("one", "two")]);
+    assert_eq!(commands(&items), []);
+}
+
+/// Two saves the engine takes in one turn keep the focus as one does.
+#[test]
+fn hot_updates_of_one_turn_keep_the_focus() {
+    use nsh_core::Command;
+    let (mut form, items) = Form::start("focus-twice");
+    let name = field(&items, "Name");
+    form.type_in(name, "abc", 3);
+    let first = form.patch(&[("one", "two")]);
+    let second = form.patch(&[("one", "three")]);
+    let control = form.engine.control();
+    control.hot_update(first);
+    control.hot_update(second);
+    let items = form.items();
+    let focused: Vec<_> = commands(&items)
+        .into_iter()
+        .filter_map(|(id, command)| (command == Command::Focus).then_some(id))
+        .collect();
+    let made = items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::Input { id, config } if config.placeholder == "Name" => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(focused.last(), Some(&made), "{items:?}");
+}
+
+/// The app's own word on the focus is the last one.
+#[test]
+fn a_hot_update_leaves_the_focus_to_the_app_that_moves_it() {
+    use nsh_core::Command;
+    let (mut form, items) = Form::start("focus-app");
+    form.type_in(field(&items, "Name"), "abc", 3);
+    let items = form.save(&[
+        (
+            "function App() {",
+            "function App() {\n  let email_ref;\n  queueMicrotask(() => email_ref.focus());",
+        ),
+        (
+            r#"<Input placeholder="Email""#,
+            r#"<Input ref={email_ref} placeholder="Email""#,
+        ),
+    ]);
+    assert_eq!(commands(&items), [(field(&items, "Email"), Command::Focus)]);
 }

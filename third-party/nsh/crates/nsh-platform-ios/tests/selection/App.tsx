@@ -30,7 +30,7 @@ function App() {
             <View style={{ height: 314 }} />
           </Scroll>
         </View>
-        <View style={{ height: 600 }} />
+        <View testID="empty" style={{ height: 600 }} />
       </Scroll>
       <Text>{`Selection: ${selected()}`}</Text>
       <Text>{`Toolbar: ${toolbar()}`}</Text>

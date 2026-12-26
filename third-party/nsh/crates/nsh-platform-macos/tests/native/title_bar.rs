@@ -1,8 +1,10 @@
 //! A hidden title bar of the app's height: no toolbar on the window, the
 //! traffic lights centered in the bar after the window resizes, and given
-//! back to AppKit with the system's title bar. A host toolbar attached to
-//! the window afterwards keeps the title bar's container as tall as its
-//! items, so clicks at their lower part reach them.
+//! back to AppKit with the system's title bar. Wherever NSH puts them,
+//! AppKit's title bar view tracks the pointer over them there (their hover
+//! marks). A host toolbar attached to the window afterwards keeps the
+//! title bar's container as tall as its items, so clicks at their lower
+//! part reach them.
 
 use std::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -79,6 +81,9 @@ static TOP: AtomicU32 = AtomicU32::new(u32::MAX);
 static LEFT: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The bar whose window buttons the app draws (`controls: "app"`).
 const APP_CONTROLS: u32 = 44;
+/// A hidden bar with neither a height nor a controls offset: the window
+/// buttons where AppKit lays them out.
+const PLAIN: u32 = 1;
 
 #[component]
 fn Bar() -> impl IntoElement {
@@ -106,7 +111,7 @@ fn Bar() -> impl IntoElement {
                 if want == APP_CONTROLS {
                     bar.controls = TitleBarControls::App;
                 }
-                if want != 53 {
+                if want != 53 && want != PLAIN {
                     bar.height = Some(Points(want as f32));
                 }
             }
@@ -206,9 +211,56 @@ fn assert_clickable(window: &NSWindow, when: &str) {
     }
 }
 
+/// Whether AppKit's title bar view tracks the pointer over the traffic
+/// lights where they are: one of its tracking areas is the three buttons'
+/// frames. The view shows their hover marks while the pointer is in that
+/// area, which it computes again only when its own geometry changes, so
+/// buttons moved alone left it at AppKit's place: no marks over them until
+/// the window resized.
+fn assert_hover_tracked(window: &NSWindow, when: &str) {
+    let frames = [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ]
+    .map(|kind| {
+        window
+            .standardWindowButton(kind)
+            .expect("a traffic light")
+            .frame()
+    });
+    let left = frames.iter().map(|f| f.origin.x).fold(f64::MAX, f64::min);
+    let bottom = frames.iter().map(|f| f.origin.y).fold(f64::MAX, f64::min);
+    let right = frames
+        .iter()
+        .map(|f| f.origin.x + f.size.width)
+        .fold(f64::MIN, f64::max);
+    let top = frames
+        .iter()
+        .map(|f| f.origin.y + f.size.height)
+        .fold(f64::MIN, f64::max);
+    let close = window
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .expect("a traffic light");
+    // SAFETY: read on the main thread; the button is in the live window.
+    let bar = unsafe { close.superview() }.expect("the buttons' title bar view");
+    let areas: Vec<NSRect> = bar.trackingAreas().iter().map(|area| area.rect()).collect();
+    assert!(
+        areas.iter().any(|area| {
+            (area.origin.x - left).abs() <= 0.5
+                && (area.origin.y - bottom).abs() <= 0.5
+                && (area.origin.x + area.size.width - right).abs() <= 0.5
+                && (area.origin.y + area.size.height - top).abs() <= 0.5
+        }),
+        "{when}: the title bar view tracks the pointer over the buttons at \
+         ({left}, {bottom})-({right}, {top}), its tracking areas are {areas:?}"
+    );
+}
+
 fn assert_centered(window: &NSWindow, system: &[(f64, f64)], bar: f64, when: &str) {
     assert!(window.toolbar().is_none(), "{when}: no toolbar");
     assert_clickable(window, when);
+    assert_hover_tracked(window, when);
     for (light, (x, _)) in lights(window).into_iter().zip(system) {
         assert_eq!(light.0, *x, "{when}: the traffic lights keep AppKit's x");
         assert!(
@@ -269,6 +321,17 @@ pub(super) fn run() {
     };
     set_bar(0, 0);
     let system = lights(&window);
+
+    // A bar lower than the title bar's container (the system bar's height,
+    // 32 points on macOS 26.6) leaves the container as it is: centering
+    // moves the buttons alone.
+    set_bar(28, 28);
+    assert_centered(&window, &system, 28.0, "28-point bar");
+    window.setTitle(&NSString::from_str("NSH title bar renamed"));
+    pump(50);
+    assert_centered(&window, &system, 28.0, "28-point bar after setTitle");
+    window.setTitle(&NSString::from_str(TITLE));
+    pump(50);
 
     set_bar(36, 36);
     assert_centered(&window, &system, 36.0, "36-point bar");
@@ -410,6 +473,18 @@ pub(super) fn run() {
             assert_offset(&window, &system, "after a partial AppKit layout");
             assert_clickable(&window, "offset with bar height");
         }
+        // Removing the offset from the same hidden bar resizes nothing
+        // (with only an offset the container keeps the system's height):
+        // the buttons go back to AppKit's places, and the area with them.
+        WANT.store(PLAIN, Ordering::SeqCst);
+        pump(300);
+        for (light, original) in lights(&window).iter().zip(&system) {
+            assert!(
+                (light.0 - original.0).abs() <= 0.5,
+                "removing offset in a hidden bar restores AppKit x: {light:?}, {original:?}"
+            );
+        }
+        assert_hover_tracked(&window, "offset removed in a hidden bar");
         set_bar(0, 0);
         for (light, original) in lights(&window).iter().zip(&system) {
             assert!(
@@ -504,6 +579,7 @@ fn assert_offset(window: &NSWindow, system: &[(f64, f64)], when: &str) {
         let top = window.frame().size.height - rect.origin.y - rect.size.height;
         assert!((top - 19.0).abs() <= 0.5, "{when}: top={top}, expected 19");
     }
+    assert_hover_tracked(window, when);
 }
 
 /// A bordered `NSToolbarItem` named `identifier`, as a host makes one.

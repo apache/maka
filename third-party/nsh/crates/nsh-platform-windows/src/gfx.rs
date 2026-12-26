@@ -91,6 +91,9 @@ thread_local! {
 }
 
 #[cfg(test)]
+static BUDGET_CLEAR_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
 thread_local! {
     static FAIL_NEXT_SWAP_CREATE: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
     static FAIL_NEXT_RESIZE: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
@@ -98,6 +101,7 @@ thread_local! {
     static FAIL_EVERY_TARGET: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
     static FAIL_NEXT_PRESENT: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
     static FAIL_NEXT_REGISTER_WAIT: Cell<bool> = const { Cell::new(false) };
+    static OWNS_BUDGET_CLEAR_GATE: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -142,8 +146,9 @@ pub(crate) fn get() -> Result<std::rc::Rc<Gfx>> {
     Ok(g)
 }
 
-/// Releases transient Direct2D/Direct3D caches and cached image GPU bitmaps,
-/// and trims driver-managed GPU memory when no window on this thread is visible
+/// Releases transient Direct2D/Direct3D caches, cached image GPU bitmaps, and
+/// unleased decoded images from the core image budget, trims driver-managed GPU
+/// memory, and releases process memory when no window on this thread is visible
 /// and unminimized.
 pub(crate) fn trim() {
     if TRIMMED.with(|t| t.replace(true)) {
@@ -151,21 +156,30 @@ pub(crate) fn trim() {
     }
     crate::render::clear_motion_caches();
     crate::decor::clear_caches();
+    crate::canvas::clear_spare_tiles();
     crate::image::clear_bitmaps();
-    let gfx = GFX.with(|g| g.borrow().clone());
-    let Some(gfx) = gfx else { return };
-    // SAFETY: COM calls on the live single-threaded graphics devices; flushing
-    // the immediate context drops deferred references to released swap chains
-    // and bitmaps before Direct2D/DXGI trim their internal pools.
-    unsafe {
-        gfx.dc.SetTarget(None);
-        if let Ok(ctx) = gfx.d3d.GetImmediateContext() {
-            ctx.ClearState();
-            ctx.Flush();
-        }
-        gfx.device.ClearResources(0);
-        if let Ok(dxgi3) = gfx.d3d.cast::<IDXGIDevice3>() {
-            dxgi3.Trim();
+    // Drop unleased decoded CPU images after releasing GPU bitmaps so both
+    // driver pools and process heaps can reclaim the freed buffers below.
+    #[cfg(test)]
+    let _budget_guard = (!OWNS_BUDGET_CLEAR_GATE.with(Cell::get))
+        .then(|| BUDGET_CLEAR_GATE.read().unwrap_or_else(|e| e.into_inner()));
+    nsh_core::image::budget().clear();
+    #[cfg(test)]
+    drop(_budget_guard);
+    if let Some(gfx) = GFX.with(|g| g.borrow().clone()) {
+        // SAFETY: COM calls on the live single-threaded graphics devices; flushing
+        // the immediate context drops deferred references to released swap chains
+        // and bitmaps before Direct2D/DXGI trim their internal pools.
+        unsafe {
+            gfx.dc.SetTarget(None);
+            if let Ok(ctx) = gfx.d3d.GetImmediateContext() {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+            gfx.device.ClearResources(0);
+            if let Ok(dxgi3) = gfx.d3d.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
         }
     }
     crate::app::release_process_memory();
@@ -191,12 +205,21 @@ pub(crate) fn lost() {
     let _ = TRIMMED.try_with(|t| t.set(false));
 }
 
-/// Drops this UI thread's cached Direct2D / Direct3D resources once its last
-/// surface closes, so main-thread callers never release COM devices inside
-/// `ExitProcess` TLS destructors or after `OleUninitialize`.
+/// Drops every COM object this UI thread's caches keep (Direct2D / Direct3D
+/// resources, DirectWrite formats and fonts, WebView2 environments, the
+/// backdrops' compositor) once its last surface closes, so main-thread callers
+/// never release COM objects inside `ExitProcess` TLS destructors or after
+/// `OleUninitialize`. A new `thread_local!` that keeps one on the UI thread is
+/// cleared here too. The exception is `web::WATCHES`: a running download is
+/// kept until it ends.
 pub(crate) fn release_thread_resources() {
     clear_device_caches();
+    crate::chrome::clear_thread_cache();
+    crate::fps::clear_thread_cache();
+    crate::text::clear_presentation_fonts();
+    crate::text_input::clear_thread_cache();
     crate::native::clear_thread_cache();
+    crate::backdrop::clear_thread_cache();
     let _ = GFX.try_with(|g| g.borrow_mut().take());
     let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
     let _ = TRIMMED.try_with(|t| t.set(false));
@@ -386,7 +409,7 @@ pub(crate) struct SwapChain {
     last: Option<Vec<RECT>>,
     /// A frame was presented since the buffers were made or resized.
     shown: bool,
-    /// A transparent window's: composed, premultiplied alpha.
+    /// A composition swap chain uses premultiplied alpha even for opaque content.
     premultiplied: bool,
     /// Frame pacing: one frame in flight per swap chain.
     latency: Latency,
@@ -569,8 +592,8 @@ impl Drop for Latency {
 }
 
 impl SwapChain {
-    /// A swap chain for `hwnd` of `size` pixels; for a transparent window,
-    /// a premultiplied one shown by its `composition` instead.
+    /// A swap chain for `hwnd` of `size` pixels. A composed window uses a
+    /// premultiplied one shown by its `composition`.
     pub(crate) fn new(
         gfx: &Gfx,
         hwnd: HWND,
@@ -640,7 +663,7 @@ impl SwapChain {
         })
     }
 
-    /// A transparent window's (composed, premultiplied alpha).
+    /// Whether this swap chain uses premultiplied alpha for composition.
     pub(crate) fn premultiplied(&self) -> bool {
         self.premultiplied
     }
@@ -657,6 +680,12 @@ impl SwapChain {
     #[cfg(test)]
     pub(crate) fn raw_ptr(&self) -> usize {
         self.swap.as_raw() as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alpha_mode(&self) -> windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE {
+        // SAFETY: the swap chain is live for the duration of the query.
+        unsafe { self.swap.GetDesc1() }.unwrap().AlphaMode
     }
 
     /// The generation of the device it was made on: tests tell a swap chain
@@ -791,5 +820,124 @@ impl SwapChain {
         self.shown = result.is_ok();
         self.last = if result.is_ok() { changed } else { None };
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::RwLockWriteGuard;
+
+    use nsh_core::image::{MemoryCache, budget};
+
+    use super::*;
+
+    struct BudgetClearGuard(Option<RwLockWriteGuard<'static, ()>>);
+
+    impl Drop for BudgetClearGuard {
+        fn drop(&mut self) {
+            OWNS_BUDGET_CLEAR_GATE.with(|owns| owns.set(false));
+            drop(self.0.take());
+        }
+    }
+
+    fn lock_budget_clear() -> BudgetClearGuard {
+        let guard = BUDGET_CLEAR_GATE.write().unwrap_or_else(|e| e.into_inner());
+        OWNS_BUDGET_CLEAR_GATE.with(|owns| owns.set(true));
+        BudgetClearGuard(Some(guard))
+    }
+
+    #[test]
+    fn trim_clears_unleased_image_budget_entries_and_preserves_leased_ones() {
+        std::thread::spawn(|| {
+            let _guard = lock_budget_clear();
+            let cache = MemoryCache::new(budget());
+
+            // 1. Before `GFX` is initialized (`GFX` is `None`).
+            assert!(!is_cached());
+            assert!(!is_trimmed());
+
+            let leased = cache.insert("win-gfx-trim-leased", 1_u8, 4096);
+            drop(cache.insert("win-gfx-trim-unleased-no-gfx", 2_u8, 4096));
+            assert!(cache.contains(&"win-gfx-trim-leased"));
+            assert!(cache.contains(&"win-gfx-trim-unleased-no-gfx"));
+
+            trim();
+            assert!(is_trimmed());
+            assert!(
+                cache.contains(&"win-gfx-trim-leased"),
+                "gfx::trim() without initialized Gfx must keep leased decoded images"
+            );
+            assert!(
+                !cache.contains(&"win-gfx-trim-unleased-no-gfx"),
+                "gfx::trim() without initialized Gfx must evict unleased decoded images"
+            );
+
+            // 2. After `GFX` is initialized (`get()` also clears `TRIMMED`).
+            let gfx = get().expect("initialize thread gfx");
+            assert!(is_cached());
+            assert!(!is_trimmed());
+            drop(gfx);
+
+            drop(cache.insert("win-gfx-trim-unleased-with-gfx", 3_u8, 4096));
+            assert!(cache.contains(&"win-gfx-trim-unleased-with-gfx"));
+
+            trim();
+            assert!(is_trimmed());
+            assert!(
+                cache.contains(&"win-gfx-trim-leased"),
+                "gfx::trim() with initialized Gfx must keep leased decoded images"
+            );
+            assert!(
+                !cache.contains(&"win-gfx-trim-unleased-with-gfx"),
+                "gfx::trim() with initialized Gfx must evict unleased decoded images"
+            );
+
+            drop(leased);
+            cache.clear();
+            release_thread_resources();
+        })
+        .join()
+        .expect("isolated gfx trim budget test thread panicked");
+    }
+
+    #[test]
+    fn consecutive_trim_is_noop_until_get_resets_trimmed() {
+        std::thread::spawn(|| {
+            let _guard = lock_budget_clear();
+            let cache = MemoryCache::new(budget());
+
+            drop(cache.insert("win-gfx-trim-first", 1_u8, 4096));
+            trim();
+            assert!(is_trimmed());
+            assert!(!cache.contains(&"win-gfx-trim-first"));
+
+            // A second consecutive trim while already trimmed must be a no-op
+            // and leave entries inserted while trimmed untouched.
+            drop(cache.insert("win-gfx-trim-while-trimmed", 2_u8, 4096));
+            assert!(cache.contains(&"win-gfx-trim-while-trimmed"));
+            trim();
+            assert!(is_trimmed());
+            assert!(
+                cache.contains(&"win-gfx-trim-while-trimmed"),
+                "consecutive gfx::trim() while already trimmed must not re-clear the image budget"
+            );
+
+            // Re-acquiring Gfx resets `TRIMMED`, so the next trim evicts it.
+            let gfx = get().expect("initialize thread gfx");
+            assert!(!is_trimmed());
+            drop(gfx);
+
+            trim();
+            assert!(is_trimmed());
+            assert!(
+                !cache.contains(&"win-gfx-trim-while-trimmed"),
+                "gfx::trim() after gfx::get() must clear the image budget again"
+            );
+
+            cache.clear();
+            release_thread_resources();
+        })
+        .join()
+        .expect("isolated consecutive gfx trim test thread panicked");
     }
 }

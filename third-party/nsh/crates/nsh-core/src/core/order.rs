@@ -14,7 +14,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The native sibling `child` goes below: native views are stacked by
-    /// `zIndex`, then in tree order.
+    /// `zIndex`, then in tree order. A list in its parent's viewport keeps
+    /// its sticky cells on top.
     pub(super) fn native_before(&mut self, parent: Key, child: Key) -> Option<NodeId> {
         self.flush_detached_node(parent);
         let (pos, looked) = position_from_ends(&self.nodes[parent as usize].children, &child)?;
@@ -51,6 +52,13 @@ impl<M: TextEngine> Core<M> {
         next_anchor: Option<&mut Option<Option<usize>>>,
     ) -> Option<NodeId> {
         self.flush_detached_node(parent);
+        // Paced cells can mount after the list has already raised its headers.
+        if let Some(list) = &self.nodes[parent as usize].list
+            && list.parent
+            && !list.sent_sticky.is_empty()
+        {
+            return self.below_sticky(parent, child);
+        }
         let z = self.nodes[child as usize].stack_rank();
         let in_parent = !self.nodes[child as usize].kind.is_root();
         let anchors = |n: &Node| {
@@ -416,7 +424,10 @@ impl<M: TextEngine> Core<M> {
     /// `allowFontScaling` / `maxFontSizeMultiplier` changed on `key`.
     pub(super) fn font_settings_changed(&mut self, key: Key) {
         match self.nodes[key as usize].kind {
-            Kind::Text => self.mark_text_block(key),
+            Kind::Text => {
+                self.mark_text_block(key);
+                self.font_sized_changed(key);
+            }
             Kind::Input => {
                 self.measure_input(key);
                 self.mark(key, dirty::INPUT);

@@ -11,6 +11,10 @@ final class ComponentBox extends Box {
     String[] slots;
     /** Slot -> the bits of the value last handed to the component. */
     private final android.util.SparseIntArray handed = new android.util.SparseIntArray();
+    /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the view. */
+    private Frozen frozen;
+    /** Deleted while it showed nothing ({@link #draw}), its page still showing leaving: the box shows nothing either. */
+    private boolean frozenUnseen;
 
     ComponentBox(Context context, Mounter mounter, int id) {
         super(context, mounter, id);
@@ -124,8 +128,12 @@ final class ComponentBox extends Box {
      */
     @Override
     public void draw(android.graphics.Canvas canvas) {
-        if (component instanceof TabBarComponent && component.view().getVisibility() == GONE) return;
+        if (frozenUnseen || unseen()) return;
         super.draw(canvas);
+    }
+
+    private boolean unseen() {
+        return component instanceof TabBarComponent && component.view().getVisibility() == GONE;
     }
 
     /** Hands animated slot {@code slot} to the component when it changed (outputs come on every frame). */
@@ -145,8 +153,39 @@ final class ComponentBox extends Box {
         handed.clear();
     }
 
+    /** The view a still of the box is taken of ({@link Mounter#freezeDeleted}), or null when it has none. */
+    android.view.View stillOf() {
+        NshComponent c = component;
+        android.view.View view = c != null ? c.view() : null;
+        return view != null && view.getParent() == this ? view : null;
+    }
+
+    /**
+     * Deleted while its page still shows leaving ({@link Mounter#delete}), as the batch ends: the component hears its
+     * element is gone, and {@code still}, a still of what its view showed, takes the view's place until the box is
+     * taken down. With none, the box shows only its own look meanwhile (none for a bar out of sight): a component may
+     * no longer draw once it let go of what it held.
+     */
+    void freeze(Frozen still) {
+        if (component == null) return;
+        frozenUnseen = unseen();
+        destroy();
+        if (still == null) return;
+        frozen = still;
+        addView(still);
+        // Laid out now: the frame that would show the box empty is the next one.
+        still.measure(MeasureSpec.makeMeasureSpec(getWidth(), MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(getHeight(), MeasureSpec.EXACTLY));
+        still.layout(0, 0, getWidth(), getHeight());
+    }
+
     /** The element is gone, or its app stopped: tells the component once. */
     void destroy() {
+        // Taken down after it froze: its still goes now, the component was told then.
+        if (frozen != null) {
+            frozen.release();
+            frozen = null;
+        }
         NshComponent c = component;
         if (c == null) return;
         if (keyFocused) left(false);

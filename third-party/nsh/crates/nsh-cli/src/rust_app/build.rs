@@ -108,7 +108,7 @@ impl RustApp {
             artifact: &artifact,
             what,
         };
-        self.build_with(Command::new(cargo()), &build)
+        self.build_with(cargo_command(), &build)
     }
 
     /// The generated iOS binary kind and directory of `package` in `workspace`,
@@ -460,14 +460,7 @@ impl RustApp {
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let mut features = rust_runner_features(platform, release, || {
-            (rust_code_features(self), rust_code_use(self).sound)
-        });
-        features.extend(
-            rust_runner_web_view(platform, || may_make_web_view(self))
-                .into_iter()
-                .map(str::to_owned),
-        );
+        let features = self.rust_runner_args(platform, release);
         let features: Vec<&str> = features.iter().map(String::as_str).collect();
         self.build_profiled(
             &self.workspace,
@@ -478,6 +471,53 @@ impl RustApp {
             &features,
             &what,
         )
+    }
+
+    /// The features [`Self::rust_runner`] builds with, as cargo arguments.
+    fn rust_runner_args(&self, platform: Platform, release: bool) -> Vec<String> {
+        let mut features = rust_runner_features(platform, release, || {
+            (rust_code_features(self), rust_code_use(self).sound)
+        });
+        features.extend(
+            rust_runner_web_view(platform, || may_make_web_view(self))
+                .into_iter()
+                .map(str::to_owned),
+        );
+        features
+    }
+
+    /// Whether a Rust app's Windows release runner, built already, links
+    /// NSH's shaders (`nsh-engine`'s `shader`), as Cargo resolved it: the
+    /// app's code, `nsh.json` or the features its crates turn on may each
+    /// keep them. True when Cargo cannot say.
+    pub(crate) fn windows_runner_links_shaders(&self) -> bool {
+        let mut cmd = cargo_command();
+        cmd.args(["tree", "--offline", "-e", "normal", "--prefix", "none"])
+            .args(["-f", "{p}|{f}", "-p", &self.bin("rust-windows")])
+            .args(self.rust_runner_args(Platform::Windows, true))
+            .arg("--manifest-path")
+            .arg(self.workspace.join("Cargo.toml"));
+        if let Some(triple) = Platform::Windows.triple() {
+            cmd.args(["--target", triple]);
+        }
+        match cmd.output() {
+            Ok(output) if output.status.success() => tree_has_feature(
+                &String::from_utf8_lossy(&output.stdout),
+                "nsh-engine",
+                "shader",
+            ),
+            Ok(output) => {
+                ui::debug(format!(
+                    "cargo tree of the Windows runner failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+                true
+            }
+            Err(e) => {
+                ui::debug(format!("cargo tree of the Windows runner did not run: {e}"));
+                true
+            }
+        }
     }
 
     /// Waits until `stop` returns true (or the user stops the command);
@@ -951,7 +991,7 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
 
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    let out = Command::new(cargo())
+    let out = cargo_command()
         .args([
             "metadata",
             "--format-version",
@@ -1678,6 +1718,10 @@ pub(super) const SIZE_OPTIMIZED_CRATES: &[&str] = &[
     "two-face",
     "resvg",
     "usvg",
+    "filtra",
+    "filtra_core",
+    "filtra_kernels",
+    "filtra_types",
     "harfrust",
     "fontdb",
     "skrifa",

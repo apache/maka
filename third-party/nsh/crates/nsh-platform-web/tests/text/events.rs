@@ -296,6 +296,7 @@ fn file_drop_delivers_files_only_when_both_files_and_links_arrive() {
     assert_eq!(read_file.files.len(), 1);
     assert_eq!(read_file.files[0].name, "cat.png");
     assert_eq!(read_file.files[0].data.bytes(), b"png");
+    assert_eq!(read_file.files[0].len, 3);
     assert!(read_file.links.is_empty());
     assert_eq!(read_file.page_position, Some(point(px(10.0), px(20.0))));
 
@@ -319,6 +320,7 @@ fn file_drop_delivers_files_only_when_both_files_and_links_arrive() {
         too_large.files[0].status,
         nsh_core::picker::PickedStatus::TooLarge
     );
+    assert_eq!(too_large.files[0].len, 999_999_999);
     assert!(too_large.links.is_empty());
 }
 

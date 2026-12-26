@@ -148,7 +148,7 @@ export type MessageCreateParseResult =
 
 export interface DiscordRequestSpec {
   url: string;
-  method: 'GET' | 'POST';
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   headers: Record<string, string>;
   body: string | null;
 }
@@ -544,6 +544,38 @@ export function buildCreateMessageRequest(
     method: 'POST',
     headers: authHeaders(token, true),
     body: JSON.stringify(payload),
+  };
+}
+
+export const DISCORD_ACK_REACTION_EMOJI = '%F0%9F%91%80';
+
+export function buildAddReactionRequest(
+  apiBaseUrl: string,
+  token: string,
+  target: DiscordReplyTarget,
+  encodedEmoji: string = DISCORD_ACK_REACTION_EMOJI,
+): DiscordRequestSpec | null {
+  if (!target.messageId) return null;
+  return {
+    url: `${apiBaseUrl}/channels/${encodeURIComponent(target.channelId)}/messages/${encodeURIComponent(target.messageId)}/reactions/${encodedEmoji}/@me`,
+    method: 'PUT',
+    headers: authHeaders(token, false),
+    body: null,
+  };
+}
+
+export function buildRemoveOwnReactionRequest(
+  apiBaseUrl: string,
+  token: string,
+  target: DiscordReplyTarget,
+  encodedEmoji: string = DISCORD_ACK_REACTION_EMOJI,
+): DiscordRequestSpec | null {
+  if (!target.messageId) return null;
+  return {
+    url: `${apiBaseUrl}/channels/${encodeURIComponent(target.channelId)}/messages/${encodeURIComponent(target.messageId)}/reactions/${encodedEmoji}/@me`,
+    method: 'DELETE',
+    headers: authHeaders(token, false),
+    body: null,
   };
 }
 

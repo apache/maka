@@ -179,7 +179,7 @@ pub struct BeginConnectModelShareSource {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RedeemOutcome {
-    Redeemed(ModelShareRecord),
+    Redeemed(Box<ModelShareRecord>),
     Denied(&'static str),
 }
 
@@ -440,7 +440,15 @@ impl ConfigurationStore {
             .map_err(|_| ConfigError::Invalid("invalid consumer peer ID".into()))?;
         let now = to_i64(now_ms)?;
         self.transaction(TransactionMode::Immediate, move |tx| {
-            let row: Option<(Vec<u8>, Option<i64>, Option<i64>, i64, Option<i64>, Option<String>)> = tx
+            type ModelShareRedeemRow = (
+                Vec<u8>,
+                Option<i64>,
+                Option<i64>,
+                i64,
+                Option<i64>,
+                Option<String>,
+            );
+            let row: Option<ModelShareRedeemRow> = tx
                 .query_row(
                     "SELECT secret_hash, revoked_at_ms, grant_expires_at_ms, invite_expires_at_ms, redeemed_at_ms, consumer_peer_id
                      FROM model_shares WHERE share_id = ?1",
@@ -479,7 +487,7 @@ impl ConfigurationStore {
                 )?;
                 let record = load_share(tx, &share_id)?
                     .ok_or_else(|| ConfigError::Invalid("missing share after retry".into()))?;
-                return Ok(RedeemOutcome::Redeemed(record));
+                return Ok(RedeemOutcome::Redeemed(Box::new(record)));
             }
             if invite_exp_u64 <= now_ms {
                 return Ok(RedeemOutcome::Denied("invite has expired"));
@@ -499,7 +507,7 @@ impl ConfigurationStore {
             }
             let record = load_share(tx, &share_id)?
                 .ok_or_else(|| ConfigError::Invalid("missing share after redeem".into()))?;
-            Ok(RedeemOutcome::Redeemed(record))
+            Ok(RedeemOutcome::Redeemed(Box::new(record)))
         })
         .await
     }

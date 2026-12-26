@@ -45,6 +45,8 @@ nsh --version
 
 The install script places files in `~/.nsh` and symlinks `~/.local/bin/nsh` (`%LOCALAPPDATA%\nsh\bin` on Windows — open a new terminal afterwards). Set `NSH_VERSION=v0.10.0` to pin a release or `NSH_INSTALL_DIR` to pick another directory.
 
+`cargo install nsh-cli` builds the command alone, without the runtimes apps run on. Use one of the installs above instead, after `cargo uninstall nsh-cli`, so your terminal finds the new `nsh`.
+
 For manual installs or scripts, each release publishes versionless archives (`nsh-macos-arm64.tar.gz`, `nsh-macos-x86_64.tar.gz`, `nsh-linux-x86_64.tar.gz`, `nsh-linux-arm64.tar.gz`, `nsh-windows-x86_64.zip`, `nsh-windows-arm64.zip`, each with a `.sha256`) at `https://github.com/longbridge/nsh/releases/latest/download/<archive>`. Standalone embedding SDKs ship separately as `nsh-embed-ios.zip` and `nsh-embed-android.zip` ([Embedding](./embedding.md)).
 
 > [!NOTE]
@@ -137,7 +139,7 @@ irm https://huacnlee.github.io/cargo/install.ps1 | iex
 
 ## Updating
 
-Update `nsh` and its installed components with:
+Upgrade `nsh` and its installed components with:
 
 ```sh
 nsh upgrade

@@ -74,9 +74,12 @@ final class TabBarComponent implements NshComponent {
     private final NshComponentContext events;
     private final BooleanSupplier night;
     private final Images images;
-    private final float density;
+    /** The display's density and font scale the tabs were made for ({@link #rescale}). */
+    private float density, fontScale;
     private final Bar bar;
     private final List<Item> items = new ArrayList<>();
+    /** The tabs as the app gave them, {@link #items} made of them. */
+    private List<?> tabs;
     private Future<?> iconLoad;
     private int iconGeneration;
     /**
@@ -113,6 +116,7 @@ final class TabBarComponent implements NshComponent {
         this.night = night;
         this.images = images;
         this.density = context.getResources().getDisplayMetrics().density;
+        this.fontScale = context.getResources().getConfiguration().fontScale;
         this.bar = new Bar(context);
         this.content = px(BAR_DP);
         events.setSize(0, BAR_DP);
@@ -154,7 +158,8 @@ final class TabBarComponent implements NshComponent {
         if (name.startsWith("$")) name = name.substring(1);
         switch (name) {
             case "items":
-                setItems(value instanceof List ? (List<?>) value : null);
+                tabs = value instanceof List ? (List<?>) value : null;
+                setItems(tabs);
                 break;
             case "selectedIndex":
                 // Removed (or not a whole number): the first tab, the default.
@@ -354,6 +359,27 @@ final class TabBarComponent implements NshComponent {
         }
     }
 
+    /**
+     * Sizes the bar for the display again when its density or the font scale changed since: the activity keeps its
+     * views through both. The tabs are made again for another density, their sizes and drawn icons being pixels.
+     */
+    private void rescale() {
+        float nextDensity = context.getResources().getDisplayMetrics().density;
+        float nextScale = context.getResources().getConfiguration().fontScale;
+        if (nextDensity == density && nextScale == fontScale) return;
+        boolean made = nextDensity != density;
+        density = nextDensity;
+        fontScale = nextScale;
+        if (made) {
+            svgIcons.clear();
+            setItems(tabs);
+            events.setSize(0, (content + inset) / density);
+        } else {
+            for (Item item : items) item.textSize();
+            fit();
+        }
+    }
+
     @Override
     public void destroy() {
         cancelIconLoad();
@@ -537,12 +563,18 @@ final class TabBarComponent implements NshComponent {
             }
         }
 
+        /** A bar out of the window (on a covered page) misses configuration changes: one coming back catches up. */
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            rescale();
+        }
+
         @Override
         protected void onConfigurationChanged(Configuration config) {
             super.onConfigurationChanged(config);
             appearanceChanged();
-            for (Item item : items) item.textSize();
-            fit();
+            rescale();
         }
 
         @Override
@@ -561,12 +593,13 @@ final class TabBarComponent implements NshComponent {
         }
     }
 
+    /** The navigation bar at the window's bottom (px), by the window's root {@code insets}: without the keyboard. */
     private static int navigationInset(WindowInsets insets) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Insets nav = insets.getInsets(WindowInsets.Type.navigationBars());
             return nav.bottom;
         }
-        return insets.getSystemWindowInsetBottom();
+        return SafeInsets.navigationBar(insets.getSystemWindowInsetBottom(), insets.getStableInsetBottom());
     }
 
     /** The navigation bar and display cutout at the window's sides (px: left, right). */

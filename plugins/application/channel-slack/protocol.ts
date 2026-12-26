@@ -743,6 +743,8 @@ export async function callAppsConnectionsOpen(
   return { url };
 }
 
+export const SLACK_ACK_REACTION_NAME = 'eyes';
+
 export async function callChatPostMessage(
   http: HttpClient,
   apiBaseUrl: string,
@@ -767,6 +769,62 @@ export async function callChatPostMessage(
     ...(typeof data.ts === 'string' ? { ts: data.ts } : {}),
     ...(typeof data.channel === 'string' ? { channel: data.channel } : {}),
   };
+}
+
+export async function callReactionsAdd(
+  http: HttpClient,
+  apiBaseUrl: string,
+  botToken: string,
+  params: { channel: string; timestamp: string; name?: string },
+  options?: { timeoutMs?: number },
+): Promise<void> {
+  try {
+    await callSlackWebApi(
+      http,
+      apiBaseUrl,
+      'reactions.add',
+      botToken,
+      {
+        channel: params.channel,
+        timestamp: params.timestamp,
+        name: params.name ?? SLACK_ACK_REACTION_NAME,
+      },
+      options?.timeoutMs,
+    );
+  } catch (error) {
+    if (error instanceof SlackProtocolError && error.slackError === 'already_reacted') {
+      return;
+    }
+    throw error;
+  }
+}
+
+export async function callReactionsRemove(
+  http: HttpClient,
+  apiBaseUrl: string,
+  botToken: string,
+  params: { channel: string; timestamp: string; name?: string },
+  options?: { timeoutMs?: number },
+): Promise<void> {
+  try {
+    await callSlackWebApi(
+      http,
+      apiBaseUrl,
+      'reactions.remove',
+      botToken,
+      {
+        channel: params.channel,
+        timestamp: params.timestamp,
+        name: params.name ?? SLACK_ACK_REACTION_NAME,
+      },
+      options?.timeoutMs,
+    );
+  } catch (error) {
+    if (error instanceof SlackProtocolError && error.slackError === 'no_reaction') {
+      return;
+    }
+    throw error;
+  }
 }
 
 export function buildSocketModeAck(envelopeId: string): string {

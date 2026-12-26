@@ -7,11 +7,11 @@ test("sidebar settings stay open during changes and dismiss with Escape", async 
   await app.waitFor("FPS");
   expect(app.count("role:menuitemcheckbox")).toBe(3);
   expect(app.count("role:menuitemradio")).toBe(3);
-  expect(app.spanStyle("Theme").color).toBe("#101319ff");
+  expect(app.spanStyle("Theme").color).toBe("#0e1412ff");
   await app.press("label:Dark");
-  expect(app.spanStyle("Theme").color).toBe("#eeeff1ff");
+  expect(app.spanStyle("Theme").color).toBe("#f2f5f3ff");
   await app.press("role:menuitemradio >> nth=0");
-  expect(app.spanStyle("Theme").color).toBe("#101319ff");
+  expect(app.spanStyle("Theme").color).toBe("#0e1412ff");
   expect(app.shows("Sounds")).toBe(true);
   await app.press("Sounds");
   expect(app.shows("Theme")).toBe(true);

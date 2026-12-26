@@ -29,6 +29,7 @@ pub mod network;
 pub mod preferences;
 mod service;
 mod setup;
+mod shell_candidates;
 pub mod storage;
 pub mod usage;
 mod usage_cache;

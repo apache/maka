@@ -31,7 +31,7 @@ use crate::java::{java, with_env};
 /// Ints per span: start, end, weight, flags, color, decoration color,
 /// family index, feature settings index, decoration style, background color,
 /// background node.
-const SPAN_INTS: usize = 11;
+const SPAN_INTS: usize = 12;
 /// Floats per span: size, line height, letter spacing, decoration
 /// thickness (0: the font's), underline offset (NaN: the font's),
 /// background radius, background room above and below the font.
@@ -152,6 +152,17 @@ pub(crate) fn font_features(style: &nsh_core::ResolvedTextStyle) -> Option<Strin
     (!settings.is_empty()).then_some(settings)
 }
 
+/// The variable font axes of `style` in Android's syntax.
+pub(crate) fn font_axes(style: &nsh_core::ResolvedTextStyle) -> Option<String> {
+    let axes: Vec<_> = style
+        .font_variation_settings
+        .axes()
+        .iter()
+        .map(|(tag, value)| format!("'{}' {value}", tag.escape_ascii()))
+        .collect();
+    (!axes.is_empty()).then(|| axes.join(", "))
+}
+
 fn string_index(strings: &mut Vec<Arc<str>>, value: Arc<str>) -> i32 {
     if let Some(i) = strings.iter().position(|s| *s == value) {
         return i as i32;
@@ -225,6 +236,7 @@ fn prepare_options(
             },
             s.background.map_or(0, |b| argb(b.color)),
             s.background.map_or(0, |b| b.node as i32),
+            font_axes(s).map_or(-1, |axes| string_index(&mut strings, axes.into())),
         ]);
         floats.extend_from_slice(&[
             s.font_size.0,

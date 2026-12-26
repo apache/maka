@@ -24,6 +24,22 @@ test("a drag over a web view that does not scroll scrolls the Scroll around it",
   await app.waitFor("text:plain cancelled");
 });
 
+test("a drag over a scroll area in a web view that does not scroll scrolls the area, not the Scroll", async () => {
+  const app = await open("./WebViewDragInScroll.tsx");
+  await app.waitFor("text:inner ready");
+  await app.drag("id:inner", { x: 0, y: -150 });
+  // While the area scrolls, Chromium sends the page few of the moves.
+  await app.waitFor("text:/^inner kept (few|many) scrolled$/");
+  expect(app.texts()).toContain("outer still");
+});
+
+test("a drag over a web view that does not scroll and runs no scripts scrolls the Scroll around it", async () => {
+  const app = await open("./WebViewDragInScroll.tsx");
+  await app.waitFor("text:untouchable ready");
+  await app.drag("id:scriptless", { x: 0, y: -150 });
+  await app.waitFor("text:outer moved");
+});
+
 test("a page that cancels its touches keeps the drag inside a Scroll", async () => {
   const app = await open("./WebViewDragInScroll.tsx");
   await app.waitFor("text:prevented ready");

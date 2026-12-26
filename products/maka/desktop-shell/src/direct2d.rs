@@ -117,6 +117,7 @@ fn run_deferred(
     runtime: Runtime,
     property: nsh_platform_windows::PreclaimedInstance,
 ) -> Result<(), String> {
+    crate::relaunch::remember_executable();
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
     let (quit_tx, mut quit_rx) = watch::channel(false);
@@ -227,10 +228,12 @@ fn run_deferred(
     {
         updater.wait_for_in_flight_swap();
     }
-    if let Some((Some(bindings), updating_rx)) = connected_exit
-        && !*updating_rx.borrow()
-    {
-        runtime.block_on(host::quit(bindings));
+    if let Some((Some((bindings, endpoint, epoch)), updating_rx)) = connected_exit {
+        if crate::relaunch::is_restarting() {
+            runtime.block_on(host::detach(bindings, &endpoint, epoch));
+        } else if !*updating_rx.borrow() {
+            runtime.block_on(host::quit(bindings));
+        }
     }
     runtime.shutdown_background();
     if result == std::process::ExitCode::SUCCESS {
@@ -419,6 +422,7 @@ fn run(
     runtime: Runtime,
     property: nsh_platform_windows::PreclaimedInstance,
 ) -> Result<(), String> {
+    crate::relaunch::remember_executable();
     let Connection {
         bindings,
         config,
@@ -476,10 +480,12 @@ fn run(
     // Close updater admission before waiting for `following` or quitting the Host.
     updater_exit.wait_for_in_flight_swap();
     let latest_bindings = runtime.block_on(following).ok().flatten();
-    if let Some(bindings) = latest_bindings
-        && !*updating_exit.borrow()
-    {
-        runtime.block_on(host::quit(bindings));
+    if let Some((bindings, endpoint, epoch)) = latest_bindings {
+        if crate::relaunch::is_restarting() {
+            runtime.block_on(host::detach(bindings, &endpoint, epoch));
+        } else if !*updating_exit.borrow() {
+            runtime.block_on(host::quit(bindings));
+        }
     }
     runtime.shutdown_background();
     if result == std::process::ExitCode::SUCCESS {
@@ -778,7 +784,11 @@ async fn follow(
     mut quit: watch::Receiver<bool>,
     active_host: watch::Sender<(std::path::PathBuf, uuid::Uuid)>,
     mut updating: watch::Receiver<bool>,
-) -> Option<maka_workbench::bindings::Bindings> {
+) -> Option<(
+    maka_workbench::bindings::Bindings,
+    std::path::PathBuf,
+    uuid::Uuid,
+)> {
     let mut bindings = Some(bindings);
     let mut pause = FIRST_PAUSE;
     'connected: loop {
@@ -1012,7 +1022,7 @@ async fn follow(
             view.load_with_config(config);
         });
     }
-    bindings
+    bindings.map(|bindings| (bindings, endpoint, epoch))
 }
 
 fn handle_reload(request: Request, config: &nsh_engine::EngineConfig, alive: &Arc<AtomicBool>) {

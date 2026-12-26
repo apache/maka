@@ -41,6 +41,7 @@ final class StackBox extends FrameLayout implements Node {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (retired) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -58,6 +59,8 @@ final class StackBox extends FrameLayout implements Node {
         return !decor.hasOuterShadows();
     }
 
+    /** Deleted, and only its removal animation still shows it: touches go to the views below. */
+    boolean retired;
     /** The app's screens, bottom to top. */
     final List<Integer> screens = new ArrayList<>();
     /** Screens the user popped natively, until the app removes them. */
@@ -65,6 +68,11 @@ final class StackBox extends FrameLayout implements Node {
     /** The screens currently shown, bottom to top. */
     private final List<ScreenBox> shown = new ArrayList<>();
     private Animator transition;
+    /**
+     * The page the push {@link #transition} runs brings, and the one it covers, while it is a push: a pop of that page
+     * turns it back ({@link #turnsBack}).
+     */
+    private ScreenBox pushUpper, pushLower;
     /** The page transition through a shader playing, if any. */
     private NavTransition navTransition;
     /** A page change through a shader waiting for its screens' layout, and the screens it leaves. */
@@ -158,13 +166,15 @@ final class StackBox extends FrameLayout implements Node {
             dragEnded = gestureUpper;
             abandonGesture();
         }
+        // A pop of the page a push still brings turns that push back from where it got, without a jump.
+        float from = !pushing && turnsBack(newTop, oldTop) ? placed : 0;
         if (transition != null) transition.cancel();
         if (oldTop == newTop || oldTop == null || newTop == null) {
             settle(leaving);
             syncBottomBar(false);
             return;
         }
-        if (shaderAnimate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, leaving,
+        if (from == 0 && shaderAnimate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, leaving,
                 false)) {
             syncBottomBar(true);
             return;
@@ -176,7 +186,7 @@ final class StackBox extends FrameLayout implements Node {
             syncBottomBar(false);
             return;
         }
-        animate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, animation == 1, 0, leaving, false);
+        animate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, animation == 1, from, leaving, false);
         syncBottomBar(true);
     }
 
@@ -289,6 +299,7 @@ final class StackBox extends FrameLayout implements Node {
         }
         depthCue(null, 0);
         transition = null;
+        pushUpper = pushLower = null;
         mounter.updateBack();
     }
 
@@ -361,7 +372,15 @@ final class StackBox extends FrameLayout implements Node {
         });
         place(lower, upper, push ? 1 : progress, w, fade);
         transition = a;
+        pushUpper = push ? upper : null;
+        pushLower = push ? lower : null;
         a.start();
+    }
+
+    /** Whether a push still running brings {@code upper} over {@code lower}: a pop of it turns that push back. */
+    private boolean turnsBack(ScreenBox lower, ScreenBox upper) {
+        return pushUpper != null && pushUpper == upper && pushLower == lower && transition != null
+                && transition.isRunning();
     }
 
     /**
@@ -600,7 +619,7 @@ final class StackBox extends FrameLayout implements Node {
         // As in `animate`: the screens follow the finger as layers.
         slideLayer(lower);
         slideLayer(upper);
-        startFlight(upper, lower);
+        startFlight(upper, lower, 0);
         place(lower, upper, 0, getWidth(), upper.animation == 1);
         tell(upper, Native.TRANSITION_START, true);
     }
@@ -724,22 +743,24 @@ final class StackBox extends FrameLayout implements Node {
     protected void onDetachedFromWindow() {
         if (backProgress >= 0) backCancelled();
         if (backCancel != null) backCancel.end();
-        if (flight != null && transition != null) transition.end();
+        // As in `pop()`: `end()` on an animator not running starts and ends it again.
+        if (flight != null && transition != null && transition.isRunning()) transition.end();
         if (flight != null) flightEnded(flight.page);
         mounter.dropKept();
         super.onDetachedFromWindow();
     }
 
     /**
-     * Starts the flight of `upper`'s heroes into `lower`, ending one still running first. None flies before
+     * Starts the flight of `upper`'s heroes into `lower`, from where they are, with the pop `from` of the way already
+     * (a pop that turns the push back), ending one still running first. None flies before
      * Android 10 (render nodes are not public) or for a page that leaves through its `transitionShader`, which
      * takes the place of its animation: there the core moves the sources once the app takes the page out, as for
      * a pop the app makes.
      */
-    private void startFlight(ScreenBox upper, ScreenBox lower) {
+    private void startFlight(ScreenBox upper, ScreenBox lower, float from) {
         if (flight != null) flightEnded(flight.page);
         flight = android.os.Build.VERSION.SDK_INT >= 29 && !NavTransition.wanted(mounter, upper.id)
-                ? HeroFlight.start(this, upper, lower)
+                ? HeroFlight.start(this, upper, lower, from)
                 : null;
     }
 
@@ -763,7 +784,10 @@ final class StackBox extends FrameLayout implements Node {
         mounter.dropKept();
     }
 
-    /** The back button (or a completed back gesture): pops the top screen. */
+    /**
+     * The back button (or a completed back gesture): pops the top screen. A push or pop still running ends first, so
+     * one animator moves the pages: a push of the top screen turns back from where it got, any other lands.
+     */
     void pop() {
         if (backCancel != null) backCancel.end();
         if (!canPop()) return;
@@ -773,8 +797,15 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox lower = shown.get(shown.size() - 2);
         mounter.hideKeyboardIn(upper);
         boolean gesture = backProgress >= 0 && upper == gestureUpper;
-        // From where the gesture left the pages: a fade's alpha, a slide's offset.
-        float progress = gesture ? placed : 0;
+        boolean turning = !gesture && turnsBack(lower, upper);
+        // From where the gesture or the push left the pages: a fade's alpha, a slide's offset.
+        float progress = gesture || turning ? placed : 0;
+        // One that ended or was cancelled is left alone: `end()` on an animator not running starts and ends it again.
+        if (transition != null && transition.isRunning()) {
+            // The push stops where it got; another transition settles where it was going (a page it took off goes).
+            if (turning) transition.cancel();
+            else transition.end();
+        }
         ScreenBox dragged = gestureUpper;
         backProgress = -1;
         gestureUpper = gestureLower = null;
@@ -788,7 +819,7 @@ final class StackBox extends FrameLayout implements Node {
         List<ScreenBox> leaving = new ArrayList<>();
         leaving.add(upper);
         // The back button and the toolbar's arrow fly the heroes too.
-        if (!gesture) startFlight(upper, lower);
+        if (!gesture) startFlight(upper, lower, progress);
         else if (flight != null && flight.page != upper) flightEnded(flight.page);
         HeroFlight heroes = flight;
         if (heroes != null) heroes.returning = true;
@@ -817,7 +848,8 @@ final class StackBox extends FrameLayout implements Node {
     static final class ScreenBox extends ViewGroup implements Node {
         final int id;
         final Box root;
-        final Toolbar toolbar;
+        /** Made again for another display density ({@link #makeToolbar}). */
+        Toolbar toolbar;
         int animation;
         boolean hidesBottomBar;
         /** `ScreenOptions.heroLinks`: the heroes a pop of this page flies back ({@link HeroFlight}). */
@@ -825,7 +857,7 @@ final class StackBox extends FrameLayout implements Node {
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
         boolean preventBack;
-        private final BackArrow arrow;
+        private BackArrow arrow;
         /**
          * The title when the page has a `headerLeft` and a plain `title`: the
          * toolbar lays its own title out before the views it holds, so the
@@ -841,7 +873,7 @@ final class StackBox extends FrameLayout implements Node {
          */
         private final HeaderRow leadRow;
         /** The toolbar's start content inset from its theme, kept for a page without a leading item. */
-        private final int themeInsetStart;
+        private int themeInsetStart;
         /**
          * The title when the page centers it (`headerTitleAlign` "center"): the
          * toolbar's own title always starts at the leading edge, while a view it
@@ -866,24 +898,41 @@ final class StackBox extends FrameLayout implements Node {
             this.mounter = mounter;
             root = new Box(context, mounter, id);
             addView(root);
-            toolbar = new Toolbar(context);
-            arrow = new BackArrow(mounter.density);
-            toolbar.setNavigationOnClickListener(v -> {
-                if (getParent() instanceof StackBox) ((StackBox) getParent()).back();
-            });
-            addView(toolbar, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0));
+            makeToolbar();
             leadTitle = new android.widget.TextView(context);
             leadTitle.setSingleLine(true);
             leadTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
             leadRow = new HeaderRow(context);
             leadRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
-            themeInsetStart = toolbar.getContentInsetStart();
             centerTitle = new android.widget.TextView(context);
             centerTitle.setSingleLine(true);
             centerTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
             titleStyle();
             colors();
         }
+
+        /**
+         * The toolbar and its up arrow for the display's density. A toolbar reads its insets, its title's margins and
+         * its navigation button's size from the theme in pixels when it is made, and has no way to read them again.
+         */
+        private void makeToolbar() {
+            Toolbar old = toolbar;
+            toolbar = new Toolbar(getContext());
+            arrow = new BackArrow(mounter.density);
+            themeInsetStart = toolbar.getContentInsetStart();
+            toolbar.setNavigationOnClickListener(v -> {
+                if (getParent() instanceof StackBox) ((StackBox) getParent()).back();
+            });
+            int at = old == null ? -1 : indexOfChild(old);
+            if (old != null) {
+                old.removeAllViews();
+                removeView(old);
+            }
+            addView(toolbar, at, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0));
+        }
+
+        /** Applies the last {@link #configure} again, to a toolbar made since. */
+        private Runnable configured;
 
         /** The configuration {@link #titleStyle} read its style in. */
         private android.content.res.Configuration styledIn;
@@ -913,9 +962,13 @@ final class StackBox extends FrameLayout implements Node {
 
         /** Styles the titles again if the configuration changed since (a text appearance resets their colors). */
         private void restyle() {
-            if (styledIn.diff(getResources().getConfiguration()) == 0) return;
+            android.content.res.Configuration config = getResources().getConfiguration();
+            if (styledIn.diff(config) == 0) return;
+            boolean rescaled = styledIn.densityDpi != config.densityDpi;
+            if (rescaled) makeToolbar();
             titleStyle();
             colors();
+            if (rescaled && configured != null) configured.run();
         }
 
         @Override
@@ -1131,6 +1184,9 @@ final class StackBox extends FrameLayout implements Node {
                        int tint, int background, int titleColor, boolean backVisible, boolean gesture,
                        boolean preventBack, int animation, int left, int right, int titleView, float headerHeight,
                        boolean centered, boolean hidesBottomBar, boolean canGoBack, String backTitle) {
+            configured = () -> configure(m, title, shown, transparent, backgroundOnScroll, tint, background, titleColor,
+                    backVisible, gesture, preventBack, animation, left, right, titleView, headerHeight, centered,
+                    hidesBottomBar, canGoBack, backTitle);
             this.animation = animation;
             this.hidesBottomBar = hidesBottomBar;
             this.gestureEnabled = gesture;

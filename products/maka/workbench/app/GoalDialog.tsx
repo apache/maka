@@ -29,7 +29,7 @@ import {
   platform,
 } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import type { ComposerGoal } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { AgentGoalDetail, GoalStatus } from '../../../../packages/plugin-sdk/src/index.js';
@@ -327,15 +327,7 @@ export function createGoalContent(props: {
             </If>
           </View>
         </Scroll>
-        <View
-          style={{
-            flexDirection: 'row',
-            justifyContent: 'flex-end',
-            alignItems: 'center',
-            gap: 8,
-            flexWrap: 'wrap',
-          }}
-        >
+        <DialogFooter>
           <If when={props.goal.pending()}>
             <LoadingIndicator />
           </If>
@@ -377,7 +369,7 @@ export function createGoalContent(props: {
               </If>
             </If>
           </If>
-        </View>
+        </DialogFooter>
       </View>
     );
   };

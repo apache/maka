@@ -23,6 +23,7 @@ export type UnreadSessionLike = {
   id: string;
   archived?: boolean;
   hasUnread?: boolean;
+  tailMessageId?: string | null;
   parentSessionId?: string | null;
   ancestorIds?: readonly string[];
   pinned?: boolean;
@@ -113,7 +114,9 @@ export function collectUnread<T extends UnreadSessionLike>(
     ) {
       continue;
     }
-    if (session.hasUnread) unreadSessions.push(session);
+    if (session.hasUnread && session.tailMessageId !== null && session.tailMessageId !== '') {
+      unreadSessions.push(session);
+    }
   }
   const unreadBot =
     bot && bot.isBot && bot.sessionId && bot.through > bot.readThrough

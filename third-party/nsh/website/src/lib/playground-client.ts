@@ -1,5 +1,5 @@
 // The playground in the browser: a CodeMirror editor whose code the player
-// iframe (`play/index.html?playground`) compiles and runs on every pause in
+// iframe (`play/index.html?playground`, an effect's `effects/play/`) compiles and runs on every pause in
 // typing. The code lives in the URL when shared (`#code=`, deflated and
 // base64url-encoded) and in localStorage between visits.
 
@@ -9,7 +9,9 @@ import { javascript } from '@codemirror/lang-javascript';
 import { syntaxHighlighting } from '@codemirror/language';
 import { classHighlighter } from '@lezer/highlight';
 import { onThemeChange, siteTheme } from './demo-client';
+import { askAgain, inBuild } from './effects-client';
 import { inlineGalleryUi } from './inline-gallery-ui';
+import { BASE } from './site';
 import { mountSelect } from './ui/select';
 
 // Each demo's source, loaded when picked.
@@ -44,7 +46,11 @@ type Copy = Record<string, string>;
 
 async function demoSource(name: string): Promise<string | null> {
   const load = DEMOS[`/demos/${name}.tsx`];
-  return load ? load() : null;
+  if (load) return load();
+  // An effect is not in the list: its page's link opens it.
+  const effect = /^fx-([a-z0-9-]+)$/.exec(name)?.[1];
+  const answer = effect && (await fetch(`${BASE}effects/${effect}/source.txt`).catch(() => null));
+  return answer && answer.ok ? answer.text() : null;
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -127,6 +133,12 @@ export async function mountPlayground(root: HTMLElement) {
     log.scrollTop = log.scrollHeight;
   };
 
+  // An effect's demo is not in the list: opened by its link, it joins it.
+  const choose = (name: string) => {
+    select.offer(name, `${name}.tsx`);
+    select.set(name);
+  };
+
   // The initial code: a shared link, then a demo named in the hash, then
   // the last session, then the first example.
   const hash = new URLSearchParams(location.hash.slice(1));
@@ -139,25 +151,29 @@ export async function mountPlayground(root: HTMLElement) {
     }
   }
   const named = hash.get('demo');
-  if (!initial && named && (await demoSource(named)) !== null) {
-    select.set(named);
+  // A shared effect says which it is, for its player.
+  if (initial && named?.startsWith('fx-')) choose(named);
+  if (!initial && named) {
     initial = await demoSource(named);
+    if (initial !== null) choose(named);
   }
   if (!initial) {
     const store = storage();
     initial = store?.getItem(STORAGE_KEY) ?? null;
     const example = initial && store?.getItem(EXAMPLE_KEY);
-    if (example) select.set(example);
+    if (example && (DEMOS[`/demos/${example}.tsx`] || example.startsWith('fx-'))) choose(example);
   }
   if (!initial) initial = (await demoSource(select.value)) ?? '';
 
   let ready = false;
   let pending = false;
   let timer = 0;
+  let player: string | undefined;
 
   const run = () => {
     clearTimeout(timer);
     if (!frame) return;
+    load();
     if (!ready) {
       pending = true;
       return;
@@ -165,6 +181,18 @@ export async function mountPlayground(root: HTMLElement) {
     clearLog();
     frame.contentWindow?.postMessage({ type: 'run', source: withPalette(view.state.doc.toString()) }, '*');
   };
+
+  /** Loads the player the code runs on, unless it is there: an effect has its own. */
+  async function load() {
+    const next = (select.value.startsWith('fx-') && root.dataset.effectsPlayer) || root.dataset.player!;
+    if (next === player) return;
+    player = next;
+    ready = false;
+    setStatus(t.loading);
+    askAgain();
+    const address = await inBuild(next);
+    if (player === next) frame!.src = address.replace(/theme=(dark|light)/, `theme=${siteTheme()}`);
+  }
 
   const view = new EditorView({
     doc: initial,
@@ -211,7 +239,7 @@ export async function mountPlayground(root: HTMLElement) {
   root.querySelector('[data-run]')?.addEventListener('click', run);
   root.querySelector('[data-clear]')?.addEventListener('click', clearLog);
   root.querySelector('[data-share]')?.addEventListener('click', async () => {
-    const link = `${location.origin}${location.pathname}#code=${await encodeCode(view.state.doc.toString())}`;
+    const link = `${location.origin}${location.pathname}#code=${await encodeCode(view.state.doc.toString())}${select.value.startsWith('fx-') ? `&demo=${select.value}` : ''}`;
     history.replaceState(null, '', link);
     try {
       await navigator.clipboard.writeText(link);
@@ -252,6 +280,5 @@ export async function mountPlayground(root: HTMLElement) {
       addLog(data.level, data.message);
     }
   });
-  setStatus(t.loading);
-  frame.src = root.dataset.player!.replace(/theme=(dark|light)/, `theme=${siteTheme()}`);
+  load();
 }

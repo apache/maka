@@ -5,7 +5,7 @@ import { desktop, Log, Panel, Split, ui, CheckboxMark, checkboxLook, controlSize
 // The parts take the shared looks: each row is the checkbox, its label
 // included (`listRow`: the hover fill reaching past the content, the
 // keyboard's focus ring, a press that dims, `disabled` dimmed), and the box
-// (`checkboxLook`) sinks while its row (the `group`) is pressed. The mark
+// (`checkboxLook`) lightens while its row (the `group`) is pressed. The mark
 // shows the value the app owns: a check or, while some are checked, a dash,
 // each fading in on a spring of its own, so a check turning into a dash
 // crosses over. Nothing moves with reduced motion.

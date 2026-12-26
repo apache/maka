@@ -19,7 +19,7 @@
 
 //! Shared plugin declarations and composition planning. No business or platform policy.
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 pub mod authorization;
 pub mod composition;
 pub mod computer;
@@ -33,9 +33,9 @@ pub mod plan;
 pub mod runtime;
 mod schema;
 pub mod scope;
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 pub mod shell_result;
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 pub mod shell_run;
 pub mod space_web;
 pub mod storage;

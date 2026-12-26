@@ -746,15 +746,19 @@ pub(super) fn policy_access(
 }
 
 pub(super) fn canonicalize_anchor(path: &Path) -> io::Result<PathBuf> {
-    match dunce::canonicalize(path) {
-        Ok(canonical) => Ok(canonical),
-        Err(err) => {
-            #[cfg(windows)]
+    #[cfg(windows)]
+    {
+        dunce::canonicalize(path).or_else(|err| {
             if let Some(verbatim) = to_verbatim_path(path) {
-                return dunce::canonicalize(&verbatim);
+                dunce::canonicalize(&verbatim)
+            } else {
+                Err(err)
             }
-            Err(err)
-        }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        dunce::canonicalize(path)
     }
 }
 

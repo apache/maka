@@ -12,7 +12,8 @@
 //! `scroll` from the host's scroll reports through `onScroll`, `list` a
 //! recycled `List` from the host; `NSH_GC_BENCH_TRACE` prints each automatic
 //! collection; `NSH_GC_BENCH_EXTRA` JS run in the frame callback each frame,
-//! such as `Promise.resolve(1).then((v) => v);`).
+//! such as `Promise.resolve(1).then((v) => v);`; `NSH_GC_BENCH_FRAMES=0` runs
+//! no frame callback, so `scroll` gets only the host's scroll reports).
 
 use std::time::{Duration, Instant};
 
@@ -55,7 +56,19 @@ impl MountSink for DisplaySink {
 /// The scenes: `rows` scrolls an `Each` window from the frame callback,
 /// `scroll` scrolls it from the host's scroll reports through `onScroll`,
 /// `list` scrolls a recycled `List` from the host.
-fn app(scene: &str, rows: usize, visible: usize, cycles: usize, extra: &str) -> String {
+fn app(
+    scene: &str,
+    rows: usize,
+    visible: usize,
+    cycles: usize,
+    extra: &str,
+    callback: bool,
+) -> String {
+    let start = if callback {
+        "requestAnimationFrame(loop);"
+    } else {
+        ""
+    };
     let row = r#"<View onPress={() => (globalThis.pressed = row().id)} style={{ padding: 8, height: 36, opacity: 0.5 + (frames() % 10) / 20 }}>
           <Text>{`${row().name} · ${row().price} · ${frames()}`}</Text>
         </View>"#;
@@ -129,7 +142,7 @@ const loop = () => {{
   {advance}
   requestAnimationFrame(loop);
 }};
-requestAnimationFrame(loop);
+{start}
 mount(() => (
   {screen}
 ));
@@ -152,6 +165,11 @@ fn bench_gc_animation() {
     let visible = env("NSH_GC_BENCH_VISIBLE", 40) as usize;
     let cycles = env("NSH_GC_BENCH_CYCLES", 300) as usize;
     let scene = std::env::var("NSH_GC_BENCH_SCENE").unwrap_or_else(|_| "rows".into());
+    let callback = env("NSH_GC_BENCH_FRAMES", 1) != 0;
+    assert!(
+        callback || scene == "scroll",
+        "only `scroll` draws every frame without the frame callback"
+    );
     let dir = crate::temporary_root().join(format!("nsh-gc-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
@@ -163,6 +181,7 @@ fn bench_gc_animation() {
             visible,
             cycles,
             &std::env::var("NSH_GC_BENCH_EXTRA").unwrap_or_default(),
+            callback,
         ),
     )
     .unwrap();
@@ -187,10 +206,16 @@ fn bench_gc_animation() {
     let monitor = std::sync::Arc::new(nsh_engine::perf::PerfMonitor::new());
     engine.control().set_perf_monitor(Some(monitor.clone()));
 
-    // Wait for the app to build its rows and ask for its first frame.
-    frames
-        .recv_timeout(Duration::from_secs(60))
-        .expect("the app never asked for a frame");
+    // Wait for the app to build its rows and show them.
+    if callback {
+        frames
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the app never asked for a frame");
+    } else {
+        batches
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the app never mounted");
+    }
     // The monitor takes the collections QuickJS ran while the app built
     // its rows on its first reading, a second after it starts.
     std::thread::sleep(Duration::from_millis(1500));
@@ -234,7 +259,9 @@ fn bench_gc_animation() {
                 engine.control().scroll(id, point(px(0.0), px(y)), u32::MAX);
             }
             pending = Some(Instant::now());
-            engine.control().frame();
+            if callback {
+                engine.control().frame();
+            }
         }
         next += period;
         let snapshot = monitor.snapshot();

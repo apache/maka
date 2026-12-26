@@ -817,12 +817,6 @@ pub(crate) fn model_settlement_action(
     }
 }
 
-fn has_local_tool_calls(view: &RunView, attempt: ModelAttemptId) -> bool {
-    view.tools
-        .values()
-        .any(|tool| tool.key.attempt == attempt && !tool.call.provider_executed)
-}
-
 fn final_reply(view: &RunView, request: &RequestSpec, now: UnixMillis) -> bool {
     if view.stopped
         || view.cancelled_by_risk
@@ -855,7 +849,6 @@ fn final_reply(view: &RunView, request: &RequestSpec, now: UnixMillis) -> bool {
     };
     attempt.step == request.step
         && attempt.admission.is_some()
-        && !has_local_tool_calls(view, id)
         && attempt.closed.as_ref().is_some_and(|closed| {
             closed.outcome == maka_agent_facts::accounting::Outcome::Success
                 && closed.diagnostic.is_none()
@@ -1736,8 +1729,7 @@ fn next_action(
             return Action::Prepare(Preparation::Notifications { attempt: id });
         }
         let needs_continuation = truncated
-            || protocol.finish_reason == maka_agent_facts::model::ModelFinishReason::ToolCalls
-            || (attempt.has_tools && has_local_tool_calls(view, id));
+            || protocol.finish_reason == maka_agent_facts::model::ModelFinishReason::ToolCalls;
         if let Some(cell) = view
             .cells
             .values()

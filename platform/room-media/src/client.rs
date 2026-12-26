@@ -160,7 +160,7 @@ impl DesktopMedia {
 }
 
 struct Publication {
-    _capture: Capture,
+    capture: Capture,
     active_since: Option<Instant>,
     seq: u64,
 }
@@ -212,7 +212,7 @@ impl Session {
                 self.captures.insert(
                     track_id,
                     Publication {
-                        _capture: capture,
+                        capture,
                         active_since: Some(Instant::now()),
                         seq: 0,
                     },
@@ -283,7 +283,7 @@ impl Session {
             .captures
             .remove(&track_id)
             .ok_or("not track publisher")?;
-        tokio::task::spawn_blocking(move || drop(capture));
+        tokio::task::spawn_blocking(move || capture.capture.stop());
         Ok(())
     }
 

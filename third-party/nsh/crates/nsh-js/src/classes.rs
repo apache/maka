@@ -2498,7 +2498,7 @@ pub(crate) mod tests {
         ))
         .map_err(|e| e.message)?;
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         host.apply_posts(&mut ops);
         Ok(ops
             .into_iter()
@@ -3086,7 +3086,7 @@ pub(crate) mod tests {
              t = null;",
         );
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let sent = ops
             .iter()
             .filter(|op| matches!(op, nsh_core::Op::Rust(_)))
@@ -3111,7 +3111,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let call = ops
             .iter()
             .find_map(|op| match op {
@@ -3157,7 +3157,7 @@ pub(crate) mod tests {
         .unwrap();
         // The op holding the post's place goes without being applied.
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(ops.iter().any(|op| matches!(
             op,
             nsh_core::Op::Rust(nsh_core::element::RustOp {
@@ -3192,7 +3192,7 @@ pub(crate) mod tests {
         assert!(host.warned("Meter.level: expected an integer that fits u32, got 1.5"));
         // The other props are set; the bad one is not sent.
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(ops.iter().any(|op| matches!(
             op,
             nsh_core::Op::SetProp { prop: nsh_core::Prop::TestId(Some(id)), .. } if &**id == "meter"
@@ -3312,9 +3312,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         host.run_jobs();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let calls: Vec<u32> = ops
             .iter()
             .filter_map(|op| match op {

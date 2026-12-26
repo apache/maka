@@ -13,19 +13,22 @@ use std::cell::{Cell, RefCell};
 
 use nsh_core::{Affinity, TextPosition};
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
     runtime::ProtocolObject,
+    sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSRange, NSString};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSRange, NSSet, NSString};
 use objc2_ui_kit::{
-    NSWritingDirection, UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UITextInput,
+    NSWritingDirection, UIControl, UIEvent, UIGestureRecognizer, UIGestureRecognizerState,
+    UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UITapGestureRecognizer, UITextInput,
     UITextInputDelegate, UITextInputStringTokenizer, UITextInteraction, UITextInteractionMode,
-    UITextLayoutDirection, UITextPosition, UITextRange, UITextSelectionRect, UIView,
+    UITextLayoutDirection, UITextPosition, UITextRange, UITextSelectionRect, UITouch, UIView,
 };
 
 use crate::{
+    native_view::NshView,
     text::{CoreTextLayout, line_of},
     text_view::TextView,
 };
@@ -153,6 +156,123 @@ impl SelectionRect {
     }
 }
 
+pub(crate) struct OutsideTapIvars {
+    /// The first responder the selection ends with.
+    responder: Weak<UIView>,
+    /// The view the selection is in: taps on it are its own.
+    inside: Weak<UIView>,
+}
+
+define_class!(
+    /// The tap that ends a selection: on the page around what is selected,
+    /// where nothing takes it. UIKit does not end one there, and a view that
+    /// takes presses or a control may act on what is selected (a toolbar of
+    /// the app's, a header's button). It is on the page only while the
+    /// selection's view is the first responder, and only watches: the touch
+    /// goes on to the views under it.
+    #[unsafe(super(UITapGestureRecognizer, UIGestureRecognizer, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = OutsideTapIvars]
+    pub(crate) struct OutsideTap;
+
+    impl OutsideTap {
+        #[unsafe(method(touchesBegan:withEvent:))]
+        fn touches_began(&self, touches: &NSSet<UITouch>, event: &UIEvent) {
+            if touches.anyObject().is_some_and(|touch| self.ignores(&touch)) {
+                // SAFETY: `setState:` is the subclass API of
+                // UIGestureRecognizer.
+                let _: () = unsafe { msg_send![self, setState: UIGestureRecognizerState::Failed] };
+                return;
+            }
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), touchesBegan: touches, withEvent: event] };
+        }
+
+        #[unsafe(method(canPreventGestureRecognizer:))]
+        fn can_prevent(&self, _other: &UIGestureRecognizer) -> bool {
+            false
+        }
+
+        /// Only a scroll fails it: a page flicked a little way is still a tap
+        /// to UIKit, and scrolling keeps the selection.
+        #[unsafe(method(canBePreventedByGestureRecognizer:))]
+        fn can_be_prevented(&self, other: &UIGestureRecognizer) -> bool {
+            crate::selectable_view::is_scroll_pan(other)
+        }
+
+        #[unsafe(method(endSelection:))]
+        fn end_selection(&self, _recognizer: &UIGestureRecognizer) {
+            match self.ivars().responder.load() {
+                Some(responder) => {
+                    responder.resignFirstResponder();
+                }
+                // Gone without resigning.
+                None => self.detach(),
+            }
+        }
+    }
+);
+
+impl OutsideTap {
+    /// Watches the page around `inside`, whose selection `responder` (the
+    /// first responder) has. `None` out of a page.
+    pub(crate) fn attach(responder: &UIView, inside: &UIView) -> Option<Retained<Self>> {
+        // The outermost of NSH's own views: the surface's root or a modal's.
+        // UIKit shows the edit menu beside it, in the window.
+        let mut page = None;
+        let mut parent = inside.superview();
+        while let Some(view) = parent {
+            parent = view.superview();
+            if view.isKindOfClass(NshView::class()) {
+                page = Some(view);
+            }
+        }
+        let page = page?;
+        let this = Self::alloc(responder.mtm()).set_ivars(OutsideTapIvars {
+            responder: Weak::from_retained(&responder.retain()),
+            inside: Weak::from_retained(&inside.retain()),
+        });
+        // SAFETY: UIGestureRecognizer's `init`; the action is its own.
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        // SAFETY: a recognizer does not retain its targets: this one lives as
+        // long as itself.
+        unsafe { this.addTarget_action(&this, sel!(endSelection:)) };
+        this.setCancelsTouchesInView(false);
+        this.setDelaysTouchesEnded(false);
+        page.addGestureRecognizer(&this);
+        Some(this)
+    }
+
+    /// Leaves the page.
+    pub(crate) fn detach(&self) {
+        if let Some(page) = self.view() {
+            page.removeGestureRecognizer(self);
+        }
+    }
+
+    /// Whether a tap of `touch` keeps the selection.
+    fn ignores(&self, touch: &UITouch) -> bool {
+        let (Some(hit), Some(inside), Some(page)) =
+            (touch.view(), self.ivars().inside.load(), self.view())
+        else {
+            return false;
+        };
+        let control = |view: &UIView| {
+            let mut current = Some(view.retain());
+            while let Some(view) = current {
+                if view.isKindOfClass(UIControl::class()) {
+                    return true;
+                }
+                current = view.superview();
+            }
+            false
+        };
+        hit.isDescendantOfView(&inside)
+            || control(&hit)
+            || crate::selectable_view::has_press_target(&page, touch.locationInView(Some(&page)))
+    }
+}
+
 /// The offset of a position UIKit got from the view (0 for any other).
 pub(crate) fn offset(position: &UITextPosition) -> usize {
     position
@@ -178,6 +298,9 @@ pub(crate) struct Selection {
     tokenizer: RefCell<Option<Retained<UITextInputStringTokenizer>>>,
     /// The haptic of a long press selecting (made on first use).
     feedback: RefCell<Option<Retained<UIImpactFeedbackGenerator>>>,
+    /// Ends the selection from around the text, while the view is first
+    /// responder.
+    outside_tap: RefCell<Option<Retained<OutsideTap>>>,
 }
 
 impl Selection {
@@ -280,9 +403,20 @@ impl TextView {
         }
     }
 
+    /// The view became first responder: its selection starts.
+    pub(crate) fn start_selection(&self) {
+        let tap = OutsideTap::attach(self, self);
+        if let Some(old) = self.ivars().selection.outside_tap.replace(tap) {
+            old.detach();
+        }
+    }
+
     /// The view stopped being first responder: no selection, and no
     /// tokenizer (it may hold the view) until UIKit asks again.
     pub(crate) fn end_selection(&self) {
+        if let Some(tap) = self.ivars().selection.outside_tap.take() {
+            tap.detach();
+        }
         self.change_selection(None);
         *self.ivars().selection.tokenizer.borrow_mut() = None;
     }
@@ -745,6 +879,33 @@ mod tests {
             let none_text: Option<&NSString> = None;
             let _: () = msg_send![view, insertText: none_text];
             let _: () = msg_send![view, setSelectedTextRange: none_range];
+        }
+    }
+
+    /// A selection puts the tap that ends it on the page around it, and
+    /// takes it along as it ends.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn a_selection_listens_for_a_tap_around_it() {
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let (page, row) = (NshView::new(mtm), NshView::new(mtm));
+        let text = TextView::new(mtm);
+        page.addSubview(&row);
+        row.addSubview(&text);
+        let taps = |view: &UIView| {
+            let all = view.gestureRecognizers();
+            all.map_or(0, |all| {
+                all.iter()
+                    .filter(|r| r.isKindOfClass(OutsideTap::class()))
+                    .count()
+            })
+        };
+        for _ in 0..2 {
+            text.start_selection();
+            text.start_selection();
+            assert_eq!((taps(&page), taps(&row)), (1, 0));
+            text.end_selection();
+            assert_eq!(taps(&page), 0);
         }
     }
 

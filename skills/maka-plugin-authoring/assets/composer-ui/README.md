@@ -23,7 +23,7 @@
 
 This compact UI package contributes `composer` with the public `maka.composer` view contract. Its source imports only NSH and SDK types. It receives the selected session's draft, upload actions, queue/send/stop actions and original receipt recovery from the conversation plugin. The conversation plugin retains state and mutation ownership while this package renders the input. Model and pending interaction views arrive through the contract's `models` and `request` slots.
 
-Copy these files together and use Node.js 26 with a Maka executable that supports the view contract:
+Copy these files together and use Node.js 24+ with a Maka executable that supports the view contract:
 
 ```sh
 node build.mjs --output ./composer-build --maka /path/to/maka

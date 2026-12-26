@@ -5,9 +5,9 @@
 //! [`ViewState::concealed`](crate::view::ViewState::concealed), so they are
 //! neither drawn nor hit. Changes of the app's screens are reconciled at
 //! the end of each batch, once every item is applied: a new top screen
-//! slides in from the right over the previous one (which moves left a bit
-//! and dims, as WinUI's and GNOME's navigation views do); a top screen the
-//! app removes slides out as the image it last showed. That image is
+//! shows at once, or with its `animation`: a `"slide"` comes in from the
+//! right over the previous one (which moves left a bit and dims), and a top
+//! screen the app removes slides out as the image it last showed. That image is
 //! recorded into a Direct2D command list ([`record`]) when the batch first
 //! tears something of the screen down ([`removing`]), before its views are
 //! detached.
@@ -1485,16 +1485,21 @@ impl Nav {
     /// first when it listens (it sends `Command::Back` when no listener
     /// takes it), else the innermost stack pops. Whether something took it.
     fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
-        self.go_back_to(
+        self.go_back_in(
             surface,
             surface.root.state().events.contains(EventKind::BackPress),
+            Self::input_window(surface).as_ref(),
         )
     }
 
     /// Goes back to what [`Nav::back_target_in`] names.
-    fn go_back_to(&mut self, surface: &Rc<Surface>, back_press: bool) -> bool {
-        let window = Self::input_window(surface);
-        match self.back_target_in(back_press, window.as_ref()) {
+    fn go_back_in(
+        &mut self,
+        surface: &Rc<Surface>,
+        back_press: bool,
+        window: Option<&NshView>,
+    ) -> bool {
+        match self.back_target_in(back_press, window) {
             Some(Back::Stack(stack)) => self.back(surface, stack),
             Some(Back::Modal(id)) => self.request_close(surface, id),
             Some(Back::App) => surface.event(ROOT_ID, EventKind::BackPress, EventPayload::None),
@@ -1623,15 +1628,22 @@ impl Nav {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
     let key = surface.key();
     surface.ui_thread().invoke(move || {
-        if let Some(surface) = Surface::by_key(key)
-            && let Ok(mut nav) = surface.nav.try_borrow_mut()
-        {
-            nav.go_back_to(&surface, false);
+        let Some(surface) = Surface::by_key(key) else {
+            return;
+        };
+        let own = (window != ROOT_ID).then(|| crate::app_window::root_view(&surface, window));
+        // It closed meanwhile.
+        if matches!(own, Some(None)) {
+            return;
+        }
+        if let Ok(mut nav) = surface.nav.try_borrow_mut() {
+            nav.go_back_in(&surface, false, own.flatten().as_ref());
         }
     });
 }
@@ -1674,7 +1686,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 
 /// Whether `field` is inside the newest modal presented in the window the
 /// input is in (not in a popup over it).
-fn focus_in_modal(surface: &Surface, field: &NshView) -> bool {
+pub(crate) fn focus_in_modal(surface: &Surface, field: &NshView) -> bool {
     let window = Nav::input_window(surface).map(|w| w.id());
     surface.nav.try_borrow().is_ok_and(|nav| {
         nav.newest(window)

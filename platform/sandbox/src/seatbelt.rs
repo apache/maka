@@ -47,11 +47,20 @@ pub(crate) fn prepare(
         };
         validate_anchor(Path::new(root))?;
     }
+    render(filesystem, network, proxy)
+}
+
+fn render(
+    filesystem: &Compiled,
+    network: &Network,
+    proxy: Option<std::net::SocketAddr>,
+) -> Result<Launch, Error> {
+    let policy = filesystem.policy();
     let mut profile = include_str!("seatbelt/base.sbpl").to_owned();
     let mut args = Vec::<OsString>::new();
-    let mut rules = vec![Rule::subtree("/", policy.default)];
-    rules.extend(policy.rules.iter().cloned());
-    for (index, rule) in rules.iter().enumerate() {
+    let root = Rule::subtree("/", policy.default);
+    let rules = || std::iter::once(&root).chain(&policy.rules).enumerate();
+    for (index, rule) in rules() {
         args.push(format!("-DP{index}={}", rule.path.display()).into());
     }
     for (operation, permits) in [
@@ -61,17 +70,28 @@ pub(crate) fn prepare(
         ),
         ("file-write*", Access::can_write as fn(Access) -> bool),
     ] {
-        for (index, rule) in rules.iter().enumerate().filter(|(_, r)| permits(r.access)) {
-            let mut filters = vec![filter(index, rule.scope)];
-            for (excluded, child) in rules.iter().enumerate().skip(1) {
-                if !permits(child.access) && (index == 0 || more_specific(child, rule)) {
-                    filters.push(format!("(require-not {})", filter(excluded, child.scope)));
+        let exclusions: Vec<_> = rules()
+            .skip(1)
+            .filter(|(_, rule)| !permits(rule.access))
+            .collect();
+        let mut remaining = exclusions.as_slice();
+        for (index, rule) in rules().filter(|(_, rule)| permits(rule.access)) {
+            profile.push_str(&format!("\n(allow {operation} (require-all "));
+            profile.push_str(&filter(index, rule.scope));
+            if rule.scope == Scope::Subtree {
+                while remaining.first().is_some_and(|(i, _)| *i < index) {
+                    remaining = &remaining[1..];
+                }
+                for &(excluded, child) in remaining {
+                    if index != 0 && !crate::path::within(&child.path, &rule.path) {
+                        break;
+                    }
+                    profile.push_str(" (require-not ");
+                    profile.push_str(&filter(excluded, child.scope));
+                    profile.push(')');
                 }
             }
-            profile.push_str(&format!(
-                "\n(allow {operation} (require-all {}))",
-                filters.join(" ")
-            ));
+            profile.push_str("))");
         }
     }
     // A rename of an allowed ancestor could move protected descendants outside
@@ -134,14 +154,6 @@ fn filter(index: usize, scope: Scope) -> String {
     }
 }
 
-fn more_specific(child: &Rule, parent: &Rule) -> bool {
-    if crate::path::compare(&child.path, &parent.path).is_eq() {
-        child.scope > parent.scope || (child.scope == parent.scope && child.access > parent.access)
-    } else {
-        parent.scope == Scope::Subtree && crate::path::within(&child.path, &parent.path)
-    }
-}
-
 fn validate_anchor(path: &Path) -> Result<(), Error> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
@@ -159,4 +171,120 @@ fn validate_anchor(path: &Path) -> Result<(), Error> {
     Err(Error::Invalid(
         "sandbox path has no existing ancestor".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filesystem::Policy;
+    use proptest::prelude::*;
+
+    fn assert_permissions(policy: &Policy) -> (String, Vec<OsString>) {
+        let filesystem = policy.compile().unwrap();
+        let Launch::Wrapped { args, .. } = render(&filesystem, &Network::Denied, None).unwrap()
+        else {
+            panic!("expected Seatbelt profile");
+        };
+        let profile = args[1]
+            .to_str()
+            .unwrap()
+            .strip_prefix(include_str!("seatbelt/base.sbpl"))
+            .unwrap()
+            .to_owned();
+        let (permissions, _) = profile.split_once("\n(deny ").unwrap();
+        let compiled = filesystem.policy();
+        let root = Rule::subtree("/", compiled.default);
+        let rules: Vec<_> = std::iter::once(&root).chain(&compiled.rules).collect();
+        for (index, rule) in rules.iter().enumerate() {
+            assert_eq!(
+                args[index + 2],
+                OsString::from(format!("-DP{index}={}", rule.path.display()))
+            );
+        }
+        let mut expected = String::new();
+        for (operation, permits) in [
+            (
+                "file-read* file-map-executable",
+                Access::can_read as fn(Access) -> bool,
+            ),
+            ("file-write*", Access::can_write as fn(Access) -> bool),
+        ] {
+            for (index, rule) in rules.iter().enumerate().filter(|(_, r)| permits(r.access)) {
+                expected.push_str(&format!(
+                    "\n(allow {operation} (require-all {}",
+                    filter(index, rule.scope)
+                ));
+                for (other, child) in rules.iter().enumerate().skip(1) {
+                    let overrides = if crate::path::compare(&rule.path, &child.path).is_eq() {
+                        child.scope > rule.scope
+                    } else {
+                        rule.scope == Scope::Subtree && crate::path::within(&child.path, &rule.path)
+                    };
+                    if !permits(child.access) && (index == 0 || overrides) {
+                        expected
+                            .push_str(&format!(" (require-not {})", filter(other, child.scope)));
+                    }
+                }
+                expected.push_str("))");
+            }
+        }
+        assert_eq!(permissions, expected);
+        (profile, args)
+    }
+
+    #[test]
+    fn renders_exclusions_deduplication_anchors_and_deny_globs() {
+        use Access::*;
+        let policy = Policy {
+            default: Write,
+            rules: vec![
+                Rule::subtree("/", Read),
+                Rule::exact("/", Deny),
+                Rule::subtree("/é", Write),
+                Rule::exact("/e\u{301}", Read),
+                Rule::subtree("/e\u{301}/private", Deny),
+                Rule::subtree("/é/private/out", Write),
+                Rule::exact("/é/private/out/key", Write),
+                Rule::exact("/é/private/out/key", Deny),
+                Rule::subtree("/é2", Deny),
+            ],
+            deny_globs: vec!["/é/**/.env".into()],
+        };
+        let (profile, args) = assert_permissions(&policy);
+        assert!(args.iter().any(|arg| arg == "-DA0=/"));
+        for prefix in ["-DG0=", "-DGP0="] {
+            assert!(
+                args.iter()
+                    .any(|arg| arg.to_string_lossy().starts_with(prefix)),
+                "missing arg {prefix}"
+            );
+        }
+        for clause in [
+            "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param \"A0\"))))",
+            "(deny file-read* file-write* file-map-executable (regex (param \"G0\")))",
+            "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex (param \"GP0\"))))",
+        ] {
+            assert!(profile.contains(clause), "missing clause {clause}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn permissions_match_exhaustive_exclusions(
+            default in 0..3usize,
+            entries in prop::collection::vec((0..9usize, any::<bool>(), 0..3usize), 0..32),
+        ) {
+            let paths = ["/", "/a", "/a/b", "/a/b/c", "/a/d", "/a2", "/b", "/é", "/e\u{301}/a"];
+            let modes = [Access::Read, Access::Write, Access::Deny];
+            let mut policy = Policy::uniform(modes[default]);
+            for (path, exact, mode) in entries {
+                policy.rules.push(if exact {
+                    Rule::exact(paths[path], modes[mode])
+                } else {
+                    Rule::subtree(paths[path], modes[mode])
+                });
+            }
+            assert_permissions(&policy);
+        }
+    }
 }

@@ -14,7 +14,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 
 
@@ -57,6 +59,19 @@ def main():
     if args.size and not re.fullmatch(r"[1-9]\d*x[1-9]\d*", args.size):
         parser.error("size must be WIDTHxHEIGHT")
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    launched = command[0]
+    if args.bundle:
+        # A release runner only reads the `nsh` directory next to its executable.
+        runner = shutil.which(command[0])
+        if runner is None:
+            parser.error(f"no runner at {command[0]}")
+        # Not in the system's temporary directory, and written out: the pages of a
+        # file on tmpfs, or not yet on disk, count as the process' private dirty memory.
+        package = tempfile.TemporaryDirectory(prefix="nsh-memory-", dir=args.out.parent)
+        launched = shutil.copy2(runner, Path(package.name).resolve())
+        with open(launched, "rb+") as copy:
+            os.fsync(copy.fileno())
+        (Path(package.name) / "nsh").symlink_to(args.bundle.resolve(), target_is_directory=True)
     report = {"command": command, "bundle": str(args.bundle.resolve()) if args.bundle else None,
               "uname": list(os.uname()), "size": args.size,
               "environment": {key: os.environ.get(key) for key in
@@ -68,11 +83,9 @@ def main():
             env.pop("GSK_RENDERER", None)
             if renderer != "default":
                 env["GSK_RENDERER"] = renderer
-            if args.bundle:
-                env["NSH_APP_DIR"] = str(args.bundle.resolve())
             log = args.out.with_name(f"{args.out.stem}-{renderer}-{repeat}.log")
             with log.open("w") as output:
-                process = subprocess.Popen(command, env=env, stdout=output, stderr=output)
+                process = subprocess.Popen([launched, *command[1:]], env=env, stdout=output, stderr=output)
                 started = time.monotonic()
                 try:
                     if args.size:

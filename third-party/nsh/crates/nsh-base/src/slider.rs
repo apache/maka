@@ -730,6 +730,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         disabled,
     });
     let focused = signal(None::<Thumb>);
+    let is_range = computed(move || ctl.shown().is_range());
     // A key's change ends when it comes up (its auto-repeats are one
     // change); a terminal reports no release, so each key ends its own.
     let releases = !is_terminal();
@@ -757,6 +758,25 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
                         Thumb::Start => start.blur(),
                         Thumb::End => end.blur(),
                     }
+                }
+            });
+        }
+    });
+    // Switching from a range to a single value unmounts the start thumb
+    // without firing blur or responder terminate; drop its focus and drag
+    // state so stale key bindings or drags never survive the unmount.
+    effect(move || {
+        if !is_range.get() {
+            untracked(|| {
+                if focused.get_untracked() == Some(Thumb::Start) {
+                    ctl.end_keys();
+                    focused.set(None);
+                    start.blur();
+                }
+                if ctl.drag.get().is_some_and(|d| d.thumb == Thumb::Start)
+                    || ctl.dragging.get_untracked() == Some(Thumb::Start)
+                {
+                    ctl.cancel_drag();
                 }
             });
         }
@@ -847,7 +867,8 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
             // responder's.
             .on_press(|| {})
             .on_focus(move || {
-                if disabled.get_untracked() {
+                if disabled.get_untracked() || (which == Thumb::Start && !is_range.get_untracked())
+                {
                     thumb_ref.blur();
                     return;
                 }

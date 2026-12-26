@@ -33,14 +33,14 @@ fn OldMenu() -> impl IntoElement {
     view().flex_1()
 }
 
-/// Sets no menu bar; its selection menu's item has the engine's first menu
+/// Sets no menu bar; its context menu's item has the engine's first menu
 /// id, the old app's item's.
 #[component]
 fn Marked() -> impl IntoElement {
     view()
         .flex_1()
         .selectable(true)
-        .selection_menu(vec![MenuItem::new("Mark").on_select(|| {
+        .context_menu(vec![MenuItem::new("Mark").on_select(|| {
             MARKED.fetch_add(1, Ordering::SeqCst);
         })])
         .child(text("New app"))

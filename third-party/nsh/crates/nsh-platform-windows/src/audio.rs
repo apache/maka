@@ -1156,8 +1156,10 @@ mod tests {
             let _ = send.send((std::thread::current().id(), decoded));
         }));
         assert!(queued.is_ok(), "no decoding thread");
+        // Cold Media Foundation source-resolver initialization on fresh Windows CI VMs
+        // can occasionally stall past 10s even for an in-process 32-bit float WAV.
         let (thread, decoded) = receive
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(30))
             .expect("the decoding thread answers");
         assert_ne!(thread, std::thread::current().id());
         match decoded {

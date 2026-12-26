@@ -7,7 +7,7 @@ import { createI18n } from "./i18n.js";
 
 /** `nsh/i18n` on a stand-in graph and environment; `calls` records what
  * reaches the engine. */
-function i18n() {
+function i18n(wake = () => {}) {
   const calls = [];
   let locale = "en-US", languages = ["en-US"];
   const reactive = {
@@ -20,7 +20,7 @@ function i18n() {
   };
   const env = { api: { locale: () => locale, localeSettings: () => ({ languages }) },
     showLocale(tag) { locale = tag; languages = [tag, ...languages]; } };
-  const created = createI18n(reactive, (op, args) => { calls.push([op, ...args]); }, env);
+  const created = createI18n(reactive, (op, args) => { calls.push([op, ...args]); }, env, wake);
   created.setup(JSON.stringify({ translations: {
     en: { hello: "Hello", greet: "Hello, %{name}!", "only.en": "English" },
     zh: { hello: "你好" },
@@ -116,4 +116,14 @@ test("the browser serves every export of nsh-js's nsh/i18n", async () => {
   const start = source.indexOf("pub(crate) const EXPORTS: &[Item] = &[");
   const names = [...source.slice(start).matchAll(/\(\s*"(\w+)",\s*Export::/g)].map(m => m[1]);
   assert.deepEqual(Object.keys(i18n()).filter(k => !["calls", "prefer"].includes(k)).sort(), names.sort());
+});
+
+test("setting the locale and adding translations wake the engine", () => {
+  let wakes = 0;
+  const { setLocale, addTranslations } = i18n(() => wakes++);
+  for (const write of [() => setLocale("zh-CN"), () => setLocale(null), () => addTranslations({ en: { hello: "Hi" } })]) {
+    wakes = 0;
+    write();
+    assert.equal(wakes, 1);
+  }
 });

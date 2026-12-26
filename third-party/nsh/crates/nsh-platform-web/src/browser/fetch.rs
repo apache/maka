@@ -14,7 +14,10 @@ use nsh_core::{
     platform::{FetchEvent, FetchOp, HttpBody, HttpCache, HttpRequest},
 };
 
-use super::{timers::report, values::Value};
+use super::{
+    timers::report,
+    values::{Args, Value},
+};
 
 #[derive(Default)]
 pub(super) struct Fetches {
@@ -26,10 +29,10 @@ pub(super) struct Fetches {
 }
 
 impl Fetches {
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         match op {
             1007 => {
-                *self.listener.borrow_mut() = Some(args.index(0)?);
+                *self.listener.borrow_mut() = Some(args.index(0)?.clone());
                 Ok(Value(0))
             }
             1008 => {

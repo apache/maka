@@ -1,7 +1,8 @@
 // GPU views on the web, end to end: the fixture app `tests/web/gpu-view` packaged for the web (its renderer clears a
 // rounded box to its `color` prop) in a headless Chromium with WebGPU. What the page shows is read back from a
 // screenshot: the renderer's color inside the box, the page's outside its rounded corner, the new color after a press
-// changes the prop, and the renderer's `drawn` events reaching the app.
+// changes the prop, and the renderer's `drawn` events reaching the app. A second renderer starts to animate while it
+// renders a change, and gets the frames it asks for.
 //
 // Run: nsh package tests/web/gpu-view --target web -o <dir>, then
 //   NSH_GPU_VIEW_SITE=<dir>/<the site> node --test crates/nsh-platform-web/web/gpu-view-browser.test.mjs
@@ -37,6 +38,21 @@ async function serve(root) {
   return server;
 }
 
+/** The port `proc` picked, from its profile once it is up: a browser not in the disk cache takes over 10 s on CI. */
+async function devToolsPort(proc, profile, timeout = 60000) {
+  let failed;
+  proc.once('error', (e) => { failed = e.message; });
+  proc.once('exit', (code, signal) => { failed = `exited with ${signal ?? code} as it started`; });
+  const file = join(profile, 'DevToolsActivePort');
+  for (const end = Date.now() + timeout; ;) {
+    const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
+    if (lines.length > 1) return lines[0];
+    if (failed) throw Error(`${chromium} ${failed}`);
+    if (Date.now() > end) throw Error(`${chromium} did not start in ${timeout / 1000} s`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
 /** A headless Chromium with WebGPU on `url`, driven over the DevTools protocol. */
 async function withPage(url, fn) {
   const profile = mkdtempSync(join(tmpdir(), 'nsh-gpu-view-'));
@@ -44,9 +60,7 @@ async function withPage(url, fn) {
     '--enable-features=Vulkan', '--window-size=800,600', '--remote-debugging-port=0',
     '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
   try {
-    const portFile = join(profile, 'DevToolsActivePort');
-    for (let i = 0; i < 200 && !existsSync(portFile); i++) await new Promise((r) => setTimeout(r, 50));
-    const port = readFileSync(portFile, 'utf8').split('\n')[0];
+    const port = await devToolsPort(proc, profile);
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     const ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
     await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
@@ -125,6 +139,25 @@ test('a GPU view draws its renderer\'s frames into a WebGPU canvas in its rounde
         await until("document.querySelector('[data-testid=drawn]')?.textContent === '#00ff00'", 'drawn #00ff00');
         for (let i = 0; i < 50 && !near(shown = await pixel(...center), [0, 255, 0]); i++) await new Promise((r) => setTimeout(r, 100));
         assert.ok(near(shown, [0, 255, 0]), `center after the press ${shown}`);
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+test('a renderer that starts to animate while it renders a change gets its next frames',
+  { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' }, async () => {
+    const server = await serve(site);
+    try {
+      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, click }) => {
+        const settled = (color) => until(
+          `document.querySelector('[data-testid=settle]')?.textContent === '${color} 0'`, `${color} to settle`);
+        await settled('#ff0000');
+        // At rest, a press changes the prop: only its render makes the renderer animate.
+        const [x, y] = await evaluate(`(() => { const r = document.querySelector('[data-testid=fill]').getBoundingClientRect();
+          return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+        await click(x, y);
+        await settled('#00ff00');
       });
     } finally {
       server.close();

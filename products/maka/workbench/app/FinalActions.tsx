@@ -441,6 +441,7 @@ export function FinalActions(props: {
                     color: C.muted,
                     fontSize: fontSizes.caption,
                     lineHeight: 16,
+                    fontVariant: ['tabular-nums'],
                   }}
                 >
                   {compactMetricsText() ||
@@ -456,6 +457,7 @@ export function FinalActions(props: {
                 fontSize: fontSizes.caption,
                 lineHeight: 16,
                 paddingHorizontal: 4,
+                fontVariant: ['tabular-nums'],
               }}
             >
               {compactMetricsText() ||

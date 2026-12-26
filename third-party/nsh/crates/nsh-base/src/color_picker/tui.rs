@@ -14,7 +14,9 @@
 
 use nsh_core::{AccessibilityValue, Color, element::layout_rtl, prelude::*};
 
-use super::{AREA_KEYS, ColorChannel, ColorFormat, ColorSpace, Nudge, Picker, SliderCtl, action};
+use super::{
+    AREA_KEYS, AreaDrag, ColorChannel, ColorFormat, ColorSpace, Nudge, Picker, SliderCtl, action,
+};
 use crate::{
     keys::bind_while_directed,
     terminal::{self, columns_in, track_cell},
@@ -79,6 +81,7 @@ fn cell_at(x: f64, width: Points, n: usize) -> usize {
 pub(super) fn slider(
     ctl: SliderCtl,
     focused: Signal<bool>,
+    focus_ref: ElementRef,
     label: Prop<Option<SharedString>>,
 ) -> AnyElement {
     let cell = cell_size();
@@ -151,6 +154,7 @@ pub(super) fn slider(
                 .child(cells),
         );
     view()
+        .element_ref(&focus_ref)
         .flex_row()
         // The thumb's mark follows the slider's focus (`thumb_mark`).
         .group()
@@ -178,7 +182,13 @@ pub(super) fn slider(
         // A press makes it a stop of the keyboard focus; the value is the
         // responder's.
         .on_press(|| {})
-        .on_focus(move || focused.set(true))
+        .on_focus(move || {
+            if untracked(|| ctl.disabled()) {
+                focus_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
         .on_blur(move || focused.set(false))
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
             if !untracked(|| ctl.disabled()) {
@@ -222,8 +232,9 @@ pub(super) fn area(
     let cell = cell_size();
     let grid = signal((0usize, 0usize));
     let focused = signal(false);
+    let area_ref = element_ref();
     let mirrored = computed(layout_rtl);
-    let drag = stored(None::<(f64, f64)>);
+    let drag = stored(None::<AreaDrag>);
     let hsb = move |m: &super::Model| {
         [
             m.channel(ColorSpace::Hsb, ColorChannel::Hue),
@@ -254,10 +265,10 @@ pub(super) fn area(
             ((1.0 - b / 100.0) * last(rows)).round() as usize,
         )
     });
-    let place = move |x: f64, y: f64| {
+    let place = move |x: f64, y: f64| -> bool {
         let (columns, rows) = grid.get_untracked();
         if columns == 0 || rows == 0 {
-            return;
+            return false;
         }
         let shown = cell_at(x, cell.width, columns);
         let column = column_of(shown, columns, mirrored.get_untracked());
@@ -265,7 +276,7 @@ pub(super) fn area(
         let (s, b) = at(column, row, (columns, rows));
         let now = picker.now();
         let [h, ..] = hsb(&now);
-        picker.set(now.with_triple(ColorSpace::Hsb, [h, s.round(), b.round()]));
+        picker.set(now.with_triple(ColorSpace::Hsb, [h, s.round(), b.round()]))
     };
     let nudge = move |nudge: Nudge| {
         if untracked(disabled) {
@@ -285,8 +296,32 @@ pub(super) fn area(
         ));
         picker.end();
     };
-    bind_while_directed(move || focused.get(), AREA_KEYS, nudge);
+    let cancel_drag = move || {
+        if let Some(active) = drag.replace(None)
+            && active.changed
+        {
+            picker.end();
+        }
+    };
+    // Disabling ends any active drag (emitting `ChangeEnd` if a `Change` was
+    // already published) and drops keyboard focus immediately.
+    effect(move || {
+        if disabled() {
+            untracked(|| {
+                cancel_drag();
+                if focused.get_untracked() {
+                    focused.set(false);
+                    area_ref.blur();
+                }
+            });
+        }
+    });
+    bind_while_directed(move || focused.get() && !disabled(), AREA_KEYS, nudge);
     let release = move || {
+        if untracked(disabled) {
+            cancel_drag();
+            return;
+        }
         if drag.replace(None).is_some() {
             picker.end();
         }
@@ -319,6 +354,7 @@ pub(super) fn area(
         move |r: ReadSignal<usize>, _| row(r),
     );
     view()
+        .element_ref(&area_ref)
         .disabled(disabled)
         .accessible(true)
         .role(AccessibilityRole::Adjustable)
@@ -340,7 +376,13 @@ pub(super) fn area(
             _ => {}
         })
         .on_press(|| {})
-        .on_focus(move || focused.set(true))
+        .on_focus(move || {
+            if untracked(disabled) {
+                area_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
         .on_blur(move || focused.set(false))
         .on_layout(move |frame: &Bounds<Points>| {
             let n = (
@@ -358,14 +400,38 @@ pub(super) fn area(
         }))
         .keep_touches(true)
         .on_responder_grant(move |e: &ResponderEvent| {
+            if untracked(disabled) {
+                return;
+            }
             let at = (f64::from(e.location.x.0), f64::from(e.location.y.0));
-            drag.replace(Some(at));
-            place(at.0, at.1);
+            drag.replace(Some(AreaDrag {
+                origin: at,
+                changed: false,
+            }));
+            if place(at.0, at.1)
+                && let Some(mut active) = drag.get()
+            {
+                active.changed = true;
+                drag.replace(Some(active));
+            }
         })
         .on_responder_move(move |e: &ResponderEvent| {
-            if let Some((x, y)) = drag.get() {
+            if untracked(disabled) {
+                cancel_drag();
+                return;
+            }
+            if let Some(mut active) = drag.get() {
                 let d = e.gesture.delta;
-                place(x + f64::from(d.x.0), y + f64::from(d.y.0));
+                if place(
+                    active.origin.0 + f64::from(d.x.0),
+                    active.origin.1 + f64::from(d.y.0),
+                ) && !active.changed
+                    && let Some(current) = drag.get()
+                {
+                    active = current;
+                    active.changed = true;
+                    drag.replace(Some(active));
+                }
             }
         })
         .on_responder_release(move |_: &ResponderEvent| release())

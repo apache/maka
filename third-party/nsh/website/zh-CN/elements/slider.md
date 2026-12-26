@@ -257,5 +257,6 @@ const price = signal<[number, number]>([200, 800]);
 ## 平台说明
 
 - 每个平台都绘制应用设置的样式。按压和拖动由核心跟踪，鼠标、触控笔和手指都可以，从滑块开始的拖动不会被外层的滚动视图接管。
+- **Android**：使用手势导航时，从屏幕左右边缘拖动横向滑块，移动的是滑块，不会触发返回（Android 10 及以上）。滑块以外的边缘（包括轨道）和禁用的滑块仍由系统的返回手势处理。
 - 在 macOS 和 Web 上，Tab 在滑块之间移动键盘焦点，获得焦点的滑块响应滑块按键。
 - 屏幕阅读器：VoiceOver（iOS、macOS）和 TalkBack 可以调节每个滑块；UI Automation（Windows）、GTK 的无障碍（Linux）和浏览器（`role="slider"`、`aria-valuenow`、`aria-valuetext`）获得它的范围和数值。

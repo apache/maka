@@ -130,7 +130,7 @@ item and keeps its views while the highlight moves.
 | `items` | `.items(..)` | `CommandItem[]` | `[]` | The commands, in order. |
 | `query` | `.query(..)` | `string` | none | The query (controlled), which the app sets in `onQueryChange`. |
 | `defaultQuery` | `.default_query(..)` | `string` | none | The query at first, while `query` is not set. |
-| `searchable` | `.searchable(..)` | `boolean` | `true` | A search field above the rows. Without it every item shows, and the command is one stop of the keyboard focus with typeahead. |
+| `searchable` | `.searchable(..)` | `boolean` | `true` | A search field above the rows with autocorrection off. Without it every item shows, and the command is one stop of the keyboard focus with typeahead. |
 | `filterable` | `.filterable(..)` | `boolean` | `true` | The query filters the items. Turned off, every item shows: for a search the app answers itself (a server's results set as `items`). A new query still highlights the first item. |
 | `loading` | `.loading(..)` | `boolean` | `false` | A search is under way: `empty` waits, and the list is busy for screen readers. Show your indicator in `searchSuffix`. |
 | `placeholder` | `.placeholder(..)` | `string` | none | The search field's placeholder. |

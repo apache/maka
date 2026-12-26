@@ -1,13 +1,32 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
-let chromium;
-try { execFileSync('chromium', ['--version'], { stdio: 'ignore' }); chromium = 'chromium'; } catch {}
+const chromium = [process.env.CHROME, 'chromium', 'chromium-browser', 'google-chrome',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].filter(Boolean).find((name) => {
+  try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return true; } catch { return false; }
+});
+
+/** The port `proc` picked, from its profile once it is up: a browser not in the disk cache takes over 10 s on CI. */
+async function devToolsPort(proc, profile, timeout = 60000) {
+  let failed;
+  proc.once('error', (e) => { failed = e.message; });
+  proc.once('exit', (code, signal) => { failed = `exited with ${signal ?? code} as it started`; });
+  const file = join(profile, 'DevToolsActivePort');
+  for (const end = Date.now() + timeout; ;) {
+    const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
+    if (lines.length > 1) return lines[0];
+    if (failed) throw Error(`${chromium} ${failed}`);
+    if (Date.now() > end) throw Error(`${chromium} did not start in ${timeout / 1000} s`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
 test('Tab wraps around inside the newest modal', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-modal-tab-browser-'));
   try {
@@ -37,9 +56,9 @@ test('Tab wraps around inside the newest modal', { skip: !chromium }, async () =
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("Tab goes through a shown overlay's content right after the view it follows", { skip: !chromium }, async () => {
@@ -100,9 +119,9 @@ test("Tab goes through a shown overlay's content right after the view it follows
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('Tab keeps the tree order where zIndex moved a view after its sibling (#6276)', { skip: !chromium }, async () => {
@@ -144,7 +163,184 @@ test('Tab keeps the tree order where zIndex moved a view after its sibling (#627
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a link with an href and focusable={false} is skipped by Tab and Shift+Tab, remains clickable, and returns when re-enabled', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-link-focus-browser-'));
+  const profile = join(dir, 'profile');
+  const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+  const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+  const pageUrl = pathToFileURL(join(dir, 'index.html')).href;
+  await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; } #app { width:300px; height:200px; }</style>
+  <div id="app"></div>
+  <script type="module">
+    import { Player } from '${module}';
+    const p = new Player(document.querySelector('#app'), { history: false });
+    p.size = [300, 200];
+    p.wasm = new Proxy({}, { get: () => () => -1 });
+    p.call = (f) => f(p.wasm);
+    window.heard = [];
+    p.event = (id, kind) => window.heard.push([id, kind]);
+    p.installInput();
+    p.op_c(['c', 2, 'view']);
+    p.op_c(['c', 3, 'view']);
+    p.op_c(['c', 4, 'view']);
+    p.view(2).textContent = 'Before';
+    p.view(3).textContent = 'Docs';
+    p.view(4).textContent = 'After';
+    p.root.append(p.view(2), p.view(3), p.view(4));
+    p.op_f(['f', 2, 0, 0, 120, 32]);
+    p.op_f(['f', 3, 0, 40, 120, 32]);
+    p.op_f(['f', 4, 0, 80, 120, 32]);
+    p.op_e(['e', 2, ['onPress']]);
+    p.op_e(['e', 3, ['onPress']]);
+    p.op_e(['e', 4, ['onPress']]);
+    p.op_vp(['vp', 2, {}]);
+    p.op_vp(['vp', 3, { role: 'link', href: 'https://example.com/docs' }]);
+    p.op_vp(['vp', 4, {}]);
+    window.player = p;
+    window.ready = true;
+  </script>`);
+  const proc = spawn(chromium, [
+    '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+    '--no-first-run', '--no-default-browser-check', '--window-size=640,480',
+    '--remote-debugging-port=0', '--user-data-dir=' + profile, pageUrl,
+  ], { stdio: 'ignore' });
+  const exit = new Promise((resolve) => proc.once('exit', resolve));
+  let ws;
+  try {
+    const port = await devToolsPort(proc, profile);
+    let target;
+    for (let i = 0; i < 100 && !target; i++) {
+      const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      target = targets.find((t) => t.type === 'page' && t.url === pageUrl);
+      if (!target) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(target, 'test page target not found');
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    let next = 0;
+    const waiting = new Map();
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id && waiting.has(d.id)) {
+        const { resolve, reject } = waiting.get(d.id);
+        waiting.delete(d.id);
+        if (d.error) reject(Error(d.error.message));
+        else resolve(d.result);
+      }
+    };
+    const send = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++next;
+      waiting.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    const evaluate = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? 'evaluate failed');
+      return r.result.value;
+    };
+    const pressKey = async (key, code, windowsVirtualKeyCode, modifiers = 0) => {
+      await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode, modifiers });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode, modifiers });
+    };
+    const activeId = () => evaluate('document.activeElement?._id ?? null');
+
+    await send('Runtime.enable');
+    await send('Page.enable');
+    await send('Page.bringToFront');
+    for (let i = 0; i < 100 && !(await evaluate('window.ready === true')); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.deepEqual(
+      await evaluate('({ tag: player.view(3).localName, href: player.view(3).getAttribute("href"), tabIndex: player.view(3).tabIndex })'),
+      { tag: 'a', href: 'https://example.com/docs', tabIndex: 0 },
+    );
+
+    // Baseline: Tab and Shift+Tab visit the link between the two buttons.
+    await evaluate('player.view(2).focus()');
+    assert.equal(await activeId(), 2);
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 3, 'Tab reaches enabled link');
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 4, 'Tab leaves enabled link');
+    await pressKey('Tab', 'Tab', 9, 8);
+    assert.equal(await activeId(), 3, 'Shift+Tab reaches enabled link');
+    await pressKey('Tab', 'Tab', 9, 8);
+    assert.equal(await activeId(), 2, 'Shift+Tab returns to first button');
+
+    // Disabling focus while focused blurs the link and removes it from Tab order.
+    await evaluate('player.view(3).focus()');
+    assert.equal(await activeId(), 3);
+    const disabledState = await evaluate(`(() => {
+      player.op_vp(['vp', 3, { role: 'link', href: 'https://example.com/docs', focusable: false }]);
+      const el = player.view(3);
+      return { attr: el.getAttribute('tabindex'), tabIndex: el.tabIndex, active: document.activeElement?._id ?? null };
+    })()`);
+    assert.deepEqual(disabledState, { attr: '-1', tabIndex: -1, active: null });
+
+    await evaluate('player.view(2).focus()');
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 4, 'Tab skips focusable={false} link');
+    await pressKey('Tab', 'Tab', 9, 8);
+    assert.equal(await activeId(), 2, 'Shift+Tab skips focusable={false} link');
+
+    // Mouse click still presses the link without navigating away.
+    const box = await evaluate(`(() => {
+      window.heard.length = 0;
+      const r = player.view(3).getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', buttons: 0, clickCount: 1 });
+    assert.deepEqual(await evaluate('window.heard'), [[3, 'onPress']]);
+    assert.equal(await evaluate('location.href'), pageUrl);
+
+    // Re-enabling focus restores Tab, Shift+Tab, and Enter activation.
+    const reenabled = await evaluate(`(() => {
+      player.op_vp(['vp', 3, { role: 'link', href: 'https://example.com/docs' }]);
+      return player.view(3).tabIndex;
+    })()`);
+    assert.equal(reenabled, 0);
+    await evaluate('player.view(2).focus()');
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 3, 'Tab reaches re-enabled link');
+    await evaluate('window.heard.length = 0');
+    await pressKey('Enter', 'Enter', 13);
+    assert.deepEqual(await evaluate('window.heard'), [[3, 'onPress']]);
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 4, 'Tab leaves re-enabled link');
+    await pressKey('Tab', 'Tab', 9, 8);
+    assert.equal(await activeId(), 3, 'Shift+Tab reaches re-enabled link');
+
+    // Screen-reader focus (a11yFocus) stays on a focusable=false link across prop updates.
+    const a11yBefore = await evaluate(`(() => {
+      player.op_vp(['vp', 3, { role: 'link', href: 'https://example.com/docs', focusable: false }]);
+      player.op_cmd([0, 3, 'a11yFocus']);
+      return { active: document.activeElement?._id ?? null, tabIndex: player.view(3).tabIndex };
+    })()`);
+    assert.deepEqual(a11yBefore, { active: 3, tabIndex: -1 });
+    const a11yAfter = await evaluate(`(() => {
+      player.op_vp(['vp', 3, { role: 'link', href: 'https://example.com/docs', focusable: false, label: 'Docs updated' }]);
+      const el = player.view(3);
+      return {
+        active: document.activeElement?._id ?? null,
+        tabIndex: el.tabIndex,
+        label: el.getAttribute('aria-label'),
+      };
+    })()`);
+    assert.deepEqual(a11yAfter, { active: 3, tabIndex: -1, label: 'Docs updated' });
+    await evaluate('player.view(2).focus()');
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 4, 'Tab still skips focusable={false} link after a11yFocus');
+  } finally {
+    ws?.close();
+    proc.kill();
+    await exit;
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });

@@ -9,10 +9,11 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     future::Future,
+    pin::Pin,
     rc::Rc,
     sync::{Arc, Mutex},
-    task::Poll,
-    time::Duration,
+    task::{Context, Poll, Wake, Waker},
+    time::{Duration, Instant},
 };
 
 use nsh_core::{
@@ -2215,6 +2216,31 @@ enum HostFunction {
     Module(Callback<FakeArgs, JsonValue>),
 }
 
+/// How long a step waits for what a JS function of the test answers to a
+/// request or call made in it: as long as the headless driver waits for a
+/// route function's answer while a step settles.
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// An answer a JS function of the test still owes the app: what it gives,
+/// an error when that fails the step.
+struct Owed {
+    answer: Pin<Box<dyn Future<Output = Result<(), String>>>>,
+    /// How long the step it was asked in waits for it.
+    until: Instant,
+}
+
+/// The steps being served, woken together: those taken at the same time
+/// share the answers owed, and the one that polled them last may end first.
+#[derive(Default)]
+struct Serving(Mutex<Vec<Waker>>);
+
+impl Wake for Serving {
+    fn wake(self: Arc<Self>) {
+        let steps = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        steps.into_iter().for_each(Waker::wake);
+    }
+}
+
 /// The JS functions of an app's routes, and the requests waiting for them:
 /// answered while the app's steps run ([`serve`]).
 pub(crate) struct RouteServer {
@@ -2225,6 +2251,10 @@ pub(crate) struct RouteServer {
     /// name, and the app's calls and posts waiting for them.
     host_handlers: Vec<(String, HostFunction)>,
     host_calls: RefCell<tokio::sync::mpsc::UnboundedReceiver<(usize, HostCall)>>,
+    /// The answers still owed, in the order they were asked for: a function
+    /// may hold one past the step it was asked in.
+    owed: RefCell<Vec<Owed>>,
+    serving: Arc<Serving>,
 }
 
 impl RouteServer {
@@ -2236,55 +2266,100 @@ impl RouteServer {
             calls: RefCell::new(tokio::sync::mpsc::unbounded_channel().1),
             host_handlers: Vec::new(),
             host_calls: RefCell::new(tokio::sync::mpsc::unbounded_channel().1),
+            owed: RefCell::default(),
+            serving: Arc::default(),
         }
+    }
+
+    /// Asks the functions for what the app wants of them now and passes on
+    /// the answers they gave, waking the steps served for the next: the
+    /// first error of those that fail a step.
+    fn poll(&self, cx: &mut Context<'_>) -> Option<String> {
+        self.serving
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cx.waker().clone());
+        let waker = Waker::from(self.serving.clone());
+        let cx = &mut Context::from_waker(&waker);
+        let mut owed = self.owed.borrow_mut();
+        let until = Instant::now() + ANSWER_WAIT;
+        while let Poll::Ready(Some(call)) = self.calls.borrow_mut().poll_recv(cx) {
+            let answer = self.answer(call);
+            owed.push(Owed { answer, until });
+        }
+        while let Poll::Ready(Some((index, call))) = self.host_calls.borrow_mut().poll_recv(cx) {
+            let answer = self.answer_host(index, call);
+            owed.push(Owed { answer, until });
+        }
+        let mut failed = None;
+        owed.retain_mut(|owed| match owed.answer.as_mut().poll(cx) {
+            Poll::Ready(answered) => {
+                if let Err(e) = answered {
+                    failed.get_or_insert(e);
+                }
+                false
+            }
+            Poll::Pending => true,
+        });
+        failed
     }
 
     /// Answers the app's call (or post) with its handler's function: what
     /// it returns resolves the call, what it throws rejects it (the app's
     /// to handle, not the test's failure).
-    async fn answer_host(&self, index: usize, mut call: HostCall) {
+    fn answer_host(
+        &self,
+        index: usize,
+        mut call: HostCall,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
         let data = call.take_data();
         let answer = match &self.host_handlers[index].1 {
-            HostFunction::Host(function) => function.call_async(data).await,
+            HostFunction::Host(function) => function.call_async(data),
             HostFunction::Module(function) => {
                 let args = match data {
                     JsonValue::Array(args) => args,
                     other => vec![other],
                 };
-                function.call_async(FakeArgs(args)).await
+                function.call_async(FakeArgs(args))
             }
         };
-        match answer {
-            Ok(value) => call.resolve(value),
-            Err(error) => call.reject(error.to_string()),
-        }
+        Box::pin(async move {
+            match answer.await {
+                Ok(value) => call.resolve(value),
+                Err(error) => call.reject(error.to_string()),
+            }
+            Ok(())
+        })
     }
 
     /// Answers `call` with its function's response: an error the step
     /// reports when the function threw or gave no response.
-    async fn answer(&self, call: RouteCall) -> Result<(), String> {
-        let key = &self.keys[call.route];
-        let given = self.handlers[call.route]
-            .call_async((&call.request).into())
-            .await
-            .map_err(|e| format!("the route `{key}` threw: {e}"))
-            .and_then(|json| {
-                stub_response(&json)
-                    .map_err(|e| format!("the route `{key}` gave no response: {}", e.0))
-            });
-        match given {
-            Ok(response) => {
-                call.reply.send(response);
-                Ok(())
-            }
-            Err(message) => {
-                call.reply.send(StubResponse {
-                    error: Some(message.clone()),
-                    ..StubResponse::default()
+    fn answer(&self, call: RouteCall) -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
+        let key = self.keys[call.route].clone();
+        let answer = self.handlers[call.route].call_async((&call.request).into());
+        Box::pin(async move {
+            let given = answer
+                .await
+                .map_err(|e| format!("the route `{key}` threw: {e}"))
+                .and_then(|json| {
+                    stub_response(&json)
+                        .map_err(|e| format!("the route `{key}` gave no response: {}", e.0))
                 });
-                Err(message)
+            match given {
+                Ok(response) => {
+                    call.reply.send(response);
+                    Ok(())
+                }
+                Err(message) => {
+                    call.reply.send(StubResponse {
+                        error: Some(message.clone()),
+                        ..StubResponse::default()
+                    });
+                    Err(message)
+                }
             }
-        }
+        })
     }
 }
 
@@ -2328,7 +2403,9 @@ fn network_setup(option: Option<NetworkOption>) -> (NetworkSetup, Option<RouteSe
 }
 
 /// `future`, while `server` answers the requests of the app's routes that
-/// come meanwhile; an error when one of their functions failed.
+/// come meanwhile; an error when one of their functions failed. It goes on
+/// while a function holds its answer, and waits for those asked for in it
+/// [`ANSWER_WAIT`] at most: one held longer is passed on in a later step.
 async fn serve<T>(
     server: Option<&RouteServer>,
     future: impl Future<Output = T>,
@@ -2336,38 +2413,33 @@ async fn serve<T>(
     let Some(server) = server else {
         return Ok(future.await);
     };
-    /// What comes first: the future's end, or a call for a JS function.
-    enum Next<T> {
-        Done(T),
-        Route(RouteCall),
-        Host(usize, HostCall),
-    }
     let mut future = std::pin::pin!(future);
     let mut failed = None;
-    loop {
-        let next = std::future::poll_fn(|cx| {
-            if let Poll::Ready(value) = future.as_mut().poll(cx) {
-                return Poll::Ready(Next::Done(value));
+    let value = std::future::poll_fn(|cx| {
+        if let Some(e) = server.poll(cx) {
+            failed.get_or_insert(e);
+        }
+        future.as_mut().poll(cx)
+    })
+    .await;
+    // Answers held since an earlier step had their wait then.
+    let done = Instant::now();
+    let last = server.owed.borrow().iter().map(|o| o.until).max();
+    if let Some(last) = last.filter(|last| *last > done) {
+        let mut wait = std::pin::pin!(timer(last - done));
+        std::future::poll_fn(|cx| {
+            if let Some(e) = server.poll(cx) {
+                failed.get_or_insert(e);
             }
-            if let Poll::Ready(Some(call)) = server.calls.borrow_mut().poll_recv(cx) {
-                return Poll::Ready(Next::Route(call));
+            let asked = |o: &Owed| o.until > done && o.until <= last;
+            if !server.owed.borrow().iter().any(asked) {
+                return Poll::Ready(());
             }
-            match server.host_calls.borrow_mut().poll_recv(cx) {
-                Poll::Ready(Some((index, call))) => Poll::Ready(Next::Host(index, call)),
-                _ => Poll::Pending,
-            }
+            wait.as_mut().poll(cx)
         })
         .await;
-        match next {
-            Next::Done(value) => return failed.map_or(Ok(value), Err),
-            Next::Route(call) => {
-                if let Err(e) = server.answer(call).await {
-                    failed.get_or_insert(e);
-                }
-            }
-            Next::Host(index, call) => server.answer_host(index, call).await,
-        }
     }
+    failed.map_or(Ok(value), Err)
 }
 
 /// A response as a test writes it.

@@ -26,12 +26,19 @@ import {
 } from '../../../../plugins/agent/conversations/ui/botWorkspaceUi.ts';
 import { sendReceiptFailure } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import {
+  canOpenTerminalSection,
   canOpenWorkspaceResource,
   canShowWorkspaceChangesCommand,
   filterLaunchpadStages,
+  isCurrentTerminalInventory,
+  isHumanOnlyTerminalScope,
   isLaunchpadWorkspaceAllowed,
+  isPersonalTerminalForScope,
+  pruneTerminalInventories,
+  terminalInventoryKey,
   isWorkspaceStageContribution,
   parseStageUriTarget,
+  resolveTerminalBackingSession,
   shouldDispatchFileToExtensionStage,
   WORKSPACE_FILES_PACKAGE_ID,
 } from '../app/stage/launchpadCore.ts';
@@ -310,4 +317,106 @@ test('parseStageUriTarget trims whitespace and lowercases URI scheme while prese
   assert.equal(parseStageUriTarget('   '), null);
   assert.equal(parseStageUriTarget('/Users/alice/report.md'), null);
   assert.equal(parseStageUriTarget('123:invalid-scheme'), null);
+});
+
+test('root-scoped human quick terminal enables isolated terminal in Bot and root scopes without exposing workspace tools', () => {
+  const hideForBot = (sid) => sid === 'bot-session-1';
+  const sessions = ['regular-session-1', 'bot-session-1'];
+
+  assert.equal(isHumanOnlyTerminalScope('bot-session-1', true), true);
+  assert.equal(isHumanOnlyTerminalScope(null, false), true);
+  assert.equal(isHumanOnlyTerminalScope('regular-session-1', false), false);
+
+  assert.equal(resolveTerminalBackingSession(null, sessions, hideForBot), 'bot-session-1');
+  // Production Root scope has sessions() = [] and resolves backing from explicit botSession.
+  assert.equal(
+    resolveTerminalBackingSession(null, [], hideForBot, 'bot-session-1'),
+    'bot-session-1',
+  );
+  // Root scope must never borrow a regular workspace session when no Bot session exists.
+  assert.equal(resolveTerminalBackingSession(null, ['regular-session-1'], hideForBot), null);
+  assert.equal(resolveTerminalBackingSession(null, [], hideForBot), null);
+  // Remote roots hide human-only Quick terminal while keeping regular workspace terminals available.
+  assert.equal(canOpenTerminalSection(null, 'bot-session-1', { localHost: false }), false);
+  assert.equal(
+    canOpenTerminalSection('bot-session-1', 'bot-session-1', {
+      hideWorkspaceTools: true,
+      localHost: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canOpenTerminalSection('regular-session-1', 'regular-session-1', {
+      hideWorkspaceTools: false,
+      localHost: false,
+    }),
+    true,
+  );
+  assert.equal(
+    resolveTerminalBackingSession('bot-session-1', sessions, hideForBot),
+    'bot-session-1',
+  );
+  assert.equal(
+    resolveTerminalBackingSession('regular-session-1', sessions, hideForBot),
+    'regular-session-1',
+  );
+
+  assert.equal(canOpenTerminalSection('bot-session-1', 'bot-session-1'), true);
+  assert.equal(canOpenTerminalSection(null, 'bot-session-1'), true);
+  assert.equal(canOpenTerminalSection(null, null), false);
+  assert.equal(canOpenTerminalSection(null, ''), false);
+
+  assert.equal(canOpenWorkspaceResource('bot-session-1', hideForBot), false);
+  assert.equal(canOpenWorkspaceResource(null, hideForBot), false);
+
+  const userOnlyPty = {
+    initiator: 'user',
+    ownership: { kind: 'local' },
+    visibility: 'user',
+    result: { mode: 'pty' },
+  };
+  const workspacePty = {
+    initiator: 'user',
+    ownership: { kind: 'local' },
+    visibility: 'model',
+    result: { mode: 'pty' },
+  };
+  const agentPty = {
+    initiator: 'agent',
+    ownership: { kind: 'local' },
+    visibility: 'model',
+    result: { mode: 'pty' },
+  };
+
+  assert.equal(isPersonalTerminalForScope(userOnlyPty, true), true);
+  assert.equal(isPersonalTerminalForScope(workspacePty, true), false);
+  assert.equal(isPersonalTerminalForScope(agentPty, true), false);
+
+  assert.equal(isPersonalTerminalForScope(workspacePty, false), true);
+  assert.equal(isPersonalTerminalForScope(userOnlyPty, false), false);
+  assert.equal(isPersonalTerminalForScope(agentPty, false), false);
+});
+
+test('terminal inventories preserve human-only and workspace entries across session refreshes and match changed() lookup', () => {
+  const inventories = new Map();
+  const botHuman = { sessionId: 'bot-session-1', tag: 'bot-human' };
+  const botWorkspace = { sessionId: 'bot-session-1', tag: 'bot-workspace' };
+  const regularWorkspace = { sessionId: 'regular-session-1', tag: 'regular-workspace' };
+  const removedWorkspace = { sessionId: 'deleted-session', tag: 'deleted-workspace' };
+
+  inventories.set(terminalInventoryKey('bot-session-1', true), botHuman);
+  inventories.set(terminalInventoryKey('bot-session-1', false), botWorkspace);
+  inventories.set(terminalInventoryKey('regular-session-1', false), regularWorkspace);
+  inventories.set(terminalInventoryKey('deleted-session', false), removedWorkspace);
+
+  assert.equal(isCurrentTerminalInventory(inventories, 'bot-session-1', true, botHuman), true);
+  assert.equal(isCurrentTerminalInventory(inventories, 'bot-session-1', true, botWorkspace), false);
+  assert.equal(isCurrentTerminalInventory(inventories, 'bot-session-1', false, botWorkspace), true);
+
+  pruneTerminalInventories(inventories, new Set(['bot-session-1', 'regular-session-1']));
+  assert.equal(inventories.has(terminalInventoryKey('bot-session-1', true)), true);
+  assert.equal(inventories.has(terminalInventoryKey('bot-session-1', false)), true);
+  assert.equal(inventories.has(terminalInventoryKey('regular-session-1', false)), true);
+  assert.equal(inventories.has(terminalInventoryKey('deleted-session', false)), false);
+  assert.equal(isCurrentTerminalInventory(inventories, 'bot-session-1', true, botHuman), true);
 });

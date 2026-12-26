@@ -91,9 +91,11 @@ impl Default for StreamReveal {
     }
 }
 
+type StreamSubscriber = (u64, Owner, Rc<dyn Fn(f64) -> bool>);
+
 struct StreamClock {
     next_id: u64,
-    subscribers: Vec<(u64, Owner, Rc<dyn Fn(f64) -> bool>)>,
+    subscribers: Vec<StreamSubscriber>,
     scheduled: Option<(Owner, Spawned<()>)>,
     origin: Option<nsh_core::time::Instant>,
 }
@@ -151,12 +153,11 @@ impl StreamClock {
     }
 
     fn clear_stale_schedule(&mut self) {
-        if let Some((owner, _)) = &self.scheduled {
-            if !owner.is_live() {
-                if let Some((_, handle)) = self.scheduled.take() {
-                    handle.cancel();
-                }
-            }
+        if let Some((owner, _)) = &self.scheduled
+            && !owner.is_live()
+            && let Some((_, handle)) = self.scheduled.take()
+        {
+            handle.cancel();
         }
     }
 
@@ -511,10 +512,10 @@ impl StreamController {
             if just_finished && !announced.get_untracked() {
                 announced.set(true);
             }
-            if next_frame.is_none() {
-                if let Some(id) = tick_clock_id.take() {
-                    StreamClock::unsubscribe(id);
-                }
+            if next_frame.is_none()
+                && let Some(id) = tick_clock_id.take()
+            {
+                StreamClock::unsubscribe(id);
             }
             next_frame.is_some()
         });

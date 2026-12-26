@@ -20,13 +20,14 @@
 import { errorText, message, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, signal, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { SessionMenuAction } from './SessionMenu';
 import { useHost } from './host';
 import { forkTitle, sessionActionTarget, SessionRevisionConflict } from './sessionLifecycle';
 import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
-import { C, inputBorderRadius, inputTextStyle, lineWidth } from './ui';
+import { C } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { modalInputStyle } from './SettingsField';
 import { SettingsButton } from './SettingsPage';
 import { AppliedRoleDialog } from './AppliedRoleDetails';
 import { SessionTree } from './SessionTree';
@@ -200,16 +201,7 @@ export function SessionActions(props: {
             // Enter saves, as the button below does.
             onSubmit={() => void submit(titleAction())}
             placeholder={tr('Conversation title')}
-            style={{
-              height: 32,
-              color: C.text,
-              backgroundColor: C.background,
-              paddingHorizontal: 8,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
-              ...inputTextStyle,
-            }}
+            style={modalInputStyle(pending())}
             focusStyle={{ borderColor: C.accent }}
           />
           <Status />

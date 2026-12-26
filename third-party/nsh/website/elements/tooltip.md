@@ -7,7 +7,7 @@ demo: el-tooltip
 
 # Tooltip
 
-A tooltip is a short hint next to what it is about: what an icon button does, the full text of a truncated label.
+A tooltip is a short hint next to what it is about: what an icon button does, a command's shortcut. A truncated text needs none: it [shows all of itself](../docs/text.md#truncation).
 On the desktops and in desktop browsers it shows once the pointer has rested on its trigger for `delay` (500 ms), and
 hides when the pointer leaves or presses the trigger. Once one tooltip has shown, the pointer reads on without
 waiting: moving to another trigger within 300 ms of leaving shows that one's tooltip at once, so each

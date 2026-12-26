@@ -1162,8 +1162,9 @@ Editor, DiffView and TextView code blocks draw their language token colors at th
 ## Text fields
 
 `text_input.rs` keeps one `nsh_core::text_edit::Model` per Input. The core model owns the text, byte selection,
-character/word boundaries, replacement, deletion and undo history. The backend maps the terminal Key scheme to
-those operations and projects text to Cells. `InputValue` updates are accepted only when their edit count is at
+character/word boundaries, replacement, deletion and undo history, and zeroes the text it lets go (an edited or
+replaced text, dropped history, the whole model when the field goes), since a `masked` field holds a password. The
+backend maps the terminal Key scheme to those operations and projects text to Cells. `InputValue` updates are accepted only when their edit count is at
 least the local count; an equal value preserves the selection and undo history. Every local edit reports one
 `ChangeText` with the new count, including when the app has no change listener. Selection events use UTF-16
 positions; Cell columns and model byte offsets are never used as event offsets. Typed insertions and Backspace
@@ -1201,6 +1202,7 @@ App shortcuts run before editing, with the existing `When::Editing` policy.
 | Ctrl+Shift+A, Cmd+A | Select all; the test agent's clear step uses Ctrl+Shift+A |
 | Ctrl+Z / Ctrl+Shift+Z, Cmd+Z / Cmd+Shift+Z | Undo / redo |
 | Ctrl+Home / Ctrl+End, M-< / M-> | Start / end of the text |
+| Ctrl+Shift+Home / Ctrl+Shift+End | Extend the selection to the start / end of the text |
 | Enter | `InputConfig::submit()`: newline, submit, or submit and blur |
 | Shift+Enter / Alt+Enter (multiline) | Insert a newline even in a field configured to submit |
 | Esc / C-g | Leave the field |
@@ -1278,6 +1280,7 @@ permit clipboard writes; `nsh test` uses memory and never writes to the machine'
 | Font size, family, line height and letter spacing | Terminal font, display width and one row per line; imported fonts load from adjacent `assets/` or the development server |
 | Blur, materials, filters, backdrop effects, 3D transforms and blend modes | Left out |
 | View gradients (`backgroundImage`: linear, radial and conic) | The first stop as a fill, where the view has no fill of its own |
+| Gradient text (`backgroundClip: "text"`) | Each glyph in the background's color at its Cells, the box left empty |
 | Native animated values | Host-frame opacity, background/border/text colors, transforms and canvas slots; completion and cancellation reported |
 | 2D view transforms | Translation, rounded to Cells; scale, rotation and skew left out |
 | Canvas transforms | Affine paths on the braille grid, with animated numeric and color slots |

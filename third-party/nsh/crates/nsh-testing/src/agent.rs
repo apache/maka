@@ -1890,26 +1890,32 @@ pub trait Native: Send + Sync {
     fn mouse(&self) -> bool {
         false
     }
+    /// A mouse can be plugged in here although fingers scroll and drag
+    /// (Android, whose tablets and Chromebooks take one): [`Native::hover`]
+    /// moves it. The desktops and the web answer as [`Native::mouse`].
+    fn plugs_mouse(&self) -> bool {
+        self.mouse()
+    }
     /// Moves the mouse to `at`, without a button: what is under it is
-    /// hovered. Only asked when the platform has a mouse
-    /// ([`Native::mouse`]).
+    /// hovered. Only asked when a mouse can be here ([`Native::plugs_mouse`]).
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
     }
     /// Turns a mouse wheel at `at` by `delta` points (positive: content moves
     /// up / left, as DOM's `deltaY`/`deltaX`), carrying any held modifier
-    /// keys ([`Native::hold_keys`]). Only asked when the platform has a mouse
-    /// ([`Native::mouse`]).
+    /// keys ([`Native::hold_keys`]). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
         let _ = (at, delta);
         Err(crate::failure::unsupported_here(
             "wheel",
-            "it runs headless and on Windows for now",
+            "it runs headless, on Windows and on Android for now",
         ))
     }
     /// The mouse's secondary button pressed and released at `at` (a
-    /// context menu). Only asked when the platform has a mouse.
+    /// context menu). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
@@ -3511,10 +3517,10 @@ impl Agent {
     }
 
     fn right_click(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to right-click with: run the test headless \
-                        as a desktop (`platform`), or on a desktop or the web"
+                        as a desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }
@@ -3571,10 +3577,10 @@ impl Agent {
     }
 
     fn hover(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to hover with: run the test headless as a \
-                        desktop (`platform`), or on a desktop or the web"
+                        desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }
@@ -3584,10 +3590,10 @@ impl Agent {
     }
 
     fn wheel(&self, selector: &str, delta: Point<Points>) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to turn a wheel with: run the test headless as a \
-                 desktop (`platform`), or on Windows"
+                 desktop (`platform`), or on Windows or Android"
                     .into(),
             );
         }
@@ -6857,7 +6863,7 @@ mod tests {
             StepOutcome::Failed {
                 message: crate::failure::unsupported_here(
                     "wheel",
-                    "it runs headless and on Windows for now",
+                    "it runs headless, on Windows and on Android for now",
                 ),
             }
         );

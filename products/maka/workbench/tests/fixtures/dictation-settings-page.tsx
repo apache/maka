@@ -102,6 +102,7 @@ function Fixture() {
           compactionPrompt: 'Summarize the work.',
           defaultCompactionPrompt: 'Summarize the work.',
           shell: { preference: 'auto', executable: '', titles: true },
+          gitBashCandidates: [],
           predictions: {
             enabled: true,
             ordinarySessionsOnly: false,

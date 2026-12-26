@@ -72,12 +72,14 @@ import {
   controlHoverStyle,
   controlStyle,
   layered,
+  lineWidth,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   shortcut,
+  stateLayer,
   textTooltip,
   fontWeights,
 } from '../ui';
@@ -98,18 +100,19 @@ export function bindStageShortcuts(
 ) {
   effect(() => {
     const bindings: (() => void)[] = [];
-    bindings.push(
-      keymap.bind(
-        'ctrl+`',
-        () => {
-          if (options?.active && !options.active()) return;
-          const sid = options?.sessionId ? options.sessionId() : null;
-          if (!sid) return;
-          resources.toggleTerminal(sid);
-        },
-        { when: 'always', overFocused: true },
-      ),
-    );
+    if (platform.os !== 'web') {
+      bindings.push(
+        keymap.bind(
+          'ctrl+`',
+          () => {
+            if (options?.active && !options.active()) return;
+            const sid = options?.sessionId ? options.sessionId() : null;
+            resources.toggleTerminal(sid);
+          },
+          { when: 'always', overFocused: true },
+        ),
+      );
+    }
     if (runtime) {
       for (const item of runtime.stages()) {
         if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
@@ -236,7 +239,13 @@ export function ResourcePane(props: {
       case 'files':
         return { icon: 'folder', label: tr('Files'), a11y: tr('Browse files') };
       case 'terminals':
-        return { icon: 'terminal', label: tr('Terminal'), a11y: tr('Terminal') };
+        return resources.humanOnlyTerminal()
+          ? {
+              icon: 'terminal',
+              label: tr('Quick terminal'),
+              a11y: tr('Quick terminal (local only)'),
+            }
+          : { icon: 'terminal', label: tr('Terminal'), a11y: tr('Terminal') };
       case 'agent-terminals':
         return { icon: 'app', label: tr('Agent commands'), a11y: tr('Agent commands') };
     }
@@ -509,17 +518,6 @@ export function ResourcePane(props: {
               paddingVertical: 3,
               paddingHorizontal: 2,
             }}
-            indicatorStyle={
-              platform.idiom === 'terminal'
-                ? undefined
-                : {
-                    bottom: 0,
-                    height: 2,
-                    marginHorizontal: 6,
-                    borderRadius: 1,
-                    backgroundColor: C.accent,
-                  }
-            }
           >
             {/* Section Stage Tabs */}
             <If when={resources.openSections().length > 0}>
@@ -553,9 +551,14 @@ export function ResourcePane(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          backgroundColor: selected() ? C.card : 'transparent',
+                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
+                        hoverStyle={
+                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                        }
                       >
                         <View
                           {...dragHandlers}
@@ -581,11 +584,11 @@ export function ResourcePane(props: {
                               kind: sec(),
                             })}
                             style={{
-                              minHeight: 26,
-                              height: 26,
+                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
+                              height: platform.idiom === 'terminal' ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(8),
+                              borderRadius: radius(7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -598,9 +601,8 @@ export function ResourcePane(props: {
                                     : 'grab'
                                   : 'pointer',
                             }}
-                            hoverStyle={{ opacity: 0.9 }}
-                            activeStyle={{ opacity: 0.78 }}
-                            focusStyle={{ backgroundColor: C.pressed }}
+                            activeStyle={quietActiveStyle()}
+                            focusVisibleStyle={quietFocusStyle()}
                           >
                             <Icon
                               name={meta().icon}
@@ -721,9 +723,14 @@ export function ResourcePane(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          backgroundColor: selected() ? C.card : 'transparent',
+                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
+                        hoverStyle={
+                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                        }
                       >
                         <View
                           {...dragHandlers}
@@ -752,11 +759,11 @@ export function ResourcePane(props: {
                             })}
                             tooltip={textTooltip(() => tab().title, 'bottom')}
                             style={{
-                              minHeight: 26,
-                              height: 26,
+                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
+                              height: platform.idiom === 'terminal' ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(8),
+                              borderRadius: radius(7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -764,9 +771,8 @@ export function ResourcePane(props: {
                               maxWidth: 192,
                               cursor: draggable() ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
-                            hoverStyle={{ opacity: 0.9 }}
-                            activeStyle={{ opacity: 0.78 }}
-                            focusStyle={{ backgroundColor: C.pressed }}
+                            activeStyle={quietActiveStyle()}
+                            focusVisibleStyle={quietFocusStyle()}
                           >
                             <Icon
                               name={tabIcon(tab())}
@@ -945,7 +951,8 @@ export function ResourcePane(props: {
       <If when={resources.active() === 'launchpad'}>
         <StageLaunchpad
           sessionId={sessionId}
-          hideWorkspaceTools={resources.hideWorkspaceTools(sessionId)}
+          hideWorkspaceTools={() => resources.hideWorkspaceTools(sessionId)}
+          canOpenHumanQuickTerminal={() => resources.canOpenHumanQuickTerminal(sessionId)}
           reviewStore={resources.reviewStore}
           openTerminals={showTerminals('terminals')}
           openAgentTerminals={showTerminals('agent-terminals')}
@@ -1006,20 +1013,22 @@ export function ResourcePane(props: {
         >
           <PersonalTerminals
             model={resources.terminals}
-            cwd={resources.directory()}
+            cwd={() => (resources.humanOnlyTerminal() ? undefined : resources.directory())}
             active={personal}
-            openFile={(target, cwd, line, column) => {
-              if (sessionId !== null) {
-                resources.openTerminalFile(sessionId, target, cwd, line, column);
-              }
-            }}
-            askAgent={
-              sessionId !== null && resources.canPrompt()
-                ? (quote) => {
-                    resources.deliverPrompt(sessionId, { quotes: [quote] }, 'insert');
-                  }
-                : undefined
+            humanOnly={resources.humanOnlyTerminal}
+            canAskAgent={() =>
+              !resources.humanOnlyTerminal() && sessionId !== null && resources.canPrompt()
             }
+            openFile={(target, cwd, line, column) => {
+              if (resources.humanOnlyTerminal() || sessionId === null) return;
+              resources.openTerminalFile(sessionId, target, cwd, line, column);
+            }}
+            askAgent={(quote) => {
+              if (resources.humanOnlyTerminal() || sessionId === null || !resources.canPrompt()) {
+                return;
+              }
+              resources.deliverPrompt(sessionId, { quotes: [quote] }, 'insert');
+            }}
           />
         </View>
       </If>
@@ -1036,7 +1045,9 @@ export function ResourcePane(props: {
               finished={resources.finishedAgentTerminals()}
               open={resources.showTerminal}
               openShellInDir={
-                sessionId !== null ? (cwd) => resources.openShellInDir(sessionId, cwd) : undefined
+                sessionId !== null && platform.os !== 'web'
+                  ? (cwd) => resources.openShellInDir(sessionId, cwd)
+                  : undefined
               }
             />
           </If>

@@ -83,7 +83,7 @@ fn transcript(replies: Signal<Vec<SharedString>>) -> impl IntoElement {
 
 ## 读取选中的文字
 
-在可选择视图上设置 `onSelectionChange`（Rust 中为 `.on_text_selection_change(..)`），每次选区变化时都会收到选中的文字：`{ text, start, bounds, pageBounds, anchor, focus, dragging }`，即复制会得到的内容、它在整个视图文字中的起始位置、它在视图中和所在根视图中的外框（macOS 和 Windows；锚定在 `pageBounds` 的 `Overlay` 就是选区上方的操作栏）、两端所在的列表项（见下文），以及指针或选区手柄是否仍在拖拽中（`dragging`，松手后翻为 `false`，方便操作栏在拖拽稳定后再弹出而不闪烁）；不再有选中内容时（点击别处、按 Escape、另一个视图开始选择）收到 `""`。只在文字、外框、两端或 `dragging` 变化时报告。可选择视图嵌套时由外层视图报告，因为选区只有一个。设置了 `selectable` 的 [`TextView`](./text-view.md) 也以同样方式报告自己的选区（`onSelectionChange`，Rust 中为 `.on_selection_change(..)`）。聊天应用可以用它引用读者在回答中选中的部分：
+在可选择视图上设置 `onSelectionChange`（Rust 中为 `.on_text_selection_change(..)`），每次选区变化时都会收到选中的文字：`{ text, start, bounds, pageBounds, anchor, focus, dragging }`，即复制会得到的内容、它在整个视图文字中的起始位置、它在视图中和所在根视图中的外框（macOS 和 Windows；锚定在 `pageBounds` 的 `Overlay` 就是选区上方的操作栏）、两端所在的列表项（见下文），以及指针或选区手柄是否仍在拖拽中（`dragging`，松手后翻为 `false`，方便操作栏在拖拽稳定后再弹出而不闪烁）；不再有选中内容时（点击别处、按 Escape、另一个视图开始选择）收到 `""`。按下可选择视图之外的按钮或其他控件会保留选区，因此按钮的操作可以使用选中的文字。只在文字、外框、两端或 `dragging` 变化时报告。可选择视图嵌套时由外层视图报告，因为选区只有一个。设置了 `selectable` 的 [`TextView`](./text-view.md) 也以同样方式报告自己的选区（`onSelectionChange`，Rust 中为 `.on_selection_change(..)`）。聊天应用可以用它引用读者在回答中选中的部分：
 
 ```tsx tabs
 import { signal, View } from "nsh";
@@ -181,6 +181,8 @@ fn reply(markdown: SharedString, quote: Signal<String>) -> impl IntoElement {
 它读取的是该视图持有的选区：可选择视图嵌套时选区由外层视图持有，内层 `TextView` 的 ref 返回 `""`。
 
 在 macOS、Windows 和 Linux 上，可选择视图的文字被右键单击时，如果该视图（或其中包住这段文字的视图）监听了 `onContextMenu`，就由它收到事件，选区保持不变，即使文字本身可选择：应用用 `Menu.popup` 显示自己的菜单。在 Windows 上，该菜单的 `copy` 和 `selectAll` 角色作用于选区，旁边是应用针对选中内容的菜单项。没有监听时，平台会打开编辑菜单（“复制”和“全选”）。
+
+`contextMenu` 在手机和桌面上把选区菜单替换为应用的 `MenuItem`：设置后不再合并系统菜单项，空列表表示不显示菜单，应用可以据此在 `onSelectionChange` 给出的 `pageBounds` 上绘制自己的操作栏，高亮、选择手柄、复制、`clearSelection()`、`selectAll()` 和 `onSelectionChange` 都保留。未设置时沿用平台自己的菜单。`copy` 和 `selectAll` 角色会保留，使用平台的标签并作用于当前选区；其他角色、子菜单、快捷键和勾选标记会被省略。与 `TextView` 的 `contextMenu={[]}` 把右键交给平台不同，这里的空列表不会打开菜单。Rust 中为 `.context_menu(vec![..])`（空列表：`.context_menu(Vec::new())`；取消设置：`.context_menu(None)` 或不设置）。在 web 上浏览器仍显示自己的菜单。
 
 [`Input`](./input.md) 的 `onSelectionChange` 是它自己的：输入框文字中的光标和选区（`{ start, end }`）。
 

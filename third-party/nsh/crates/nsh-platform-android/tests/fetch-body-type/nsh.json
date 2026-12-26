@@ -1,0 +1,5 @@
+{
+  "name": "fetch-body-type",
+  "id": "com.longbridge.nsh.fetchbodytype",
+  "capabilities": { "network": { "hosts": ["127.0.0.1"] } }
+}

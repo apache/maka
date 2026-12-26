@@ -9,6 +9,7 @@
 //! the innermost stack pops (or asks, with `popOnBack` false), else the app
 //! exits. The root listens while a listener of either side exists, so with
 //! none the platform goes back on the spot, as `Command::Back` would.
+//! `Command::Back` goes to the root of the window to go back in.
 //!
 //! The root's `BackProgress` event comes while the app listens to it, for
 //! gestures that no modal takes: every listener hears every step, the

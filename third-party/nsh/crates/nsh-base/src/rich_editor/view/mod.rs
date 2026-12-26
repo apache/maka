@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use self::controller::Rv;
 pub use self::{
-    node_view::{MarkView, NodeView, NodeViewCx, NodeViewEvent},
+    node_view::{DecorationViewCx, MarkView, NodeView, NodeViewCx, NodeViewEvent},
     parts::{PartStyles, RichEditorClasses, RichEditorStyles},
     session::{
         DispatchTransaction, EditorSession, EventListener, NodeViews, SESSION_TS_TYPE,

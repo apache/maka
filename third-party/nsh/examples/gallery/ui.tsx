@@ -80,7 +80,7 @@ export function PageHeader(props: {
           accessibilityLabel="Back"
           hitSlop={6}
           class="hover:bg-hover active:bg-accent"
-          style={{ height: 28, flexDirection: "row", alignItems: "center", gap: 2, paddingLeft: 4, paddingRight: 8, borderRadius: radius.control }}
+          style={{ height: 28, flexDirection: "row", alignItems: "center", gap: 2, paddingStart: 4, paddingEnd: 8, borderRadius: radius.control }}
         >
           <Icon name="back" size={18} tint={tint()} />
           <Text style={{ fontSize: 13, fontWeight: "500", color: tint() }}>Back</Text>
@@ -146,7 +146,7 @@ export function DirectionToggle(props: { bar?: boolean }) {
   };
   if (props.bar) {
     return (
-      <Press onPress={flip} scale={0.92} accessibilityLabel={label()} accessibilityState={{ selected: rtl() }}>
+      <Press onPress={flip} accessibilityLabel={label()} accessibilityState={{ selected: rtl() }}>
         <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
           <LucideIcon name="pilcrow" size={18} tint={rtl() ? colors.accent : colors.text} />
         </View>
@@ -178,7 +178,6 @@ export function ThemeToggle(props: { bar?: boolean }) {
           play("toggle", { rate: isDark() ? 1 : 0.9 });
           setAppearance(isDark() ? "light" : "dark");
         }}
-        scale={0.92}
         accessibilityLabel={isDark() ? "Light appearance" : "Dark appearance"}
       >
         <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
@@ -215,7 +214,7 @@ export function SoundToggle(props: { bar?: boolean }) {
   };
   if (props.bar) {
     return (
-      <Press onPress={flip} scale={0.92} accessibilityLabel={label()}>
+      <Press onPress={flip} accessibilityLabel={label()}>
         <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
           <Icon name={soundsOn() ? "volume-high" : "volume-off"} size={18} tint={colors.text} />
         </View>
@@ -271,7 +270,7 @@ export function Banner() {
             for (let y = cell / 2; y < height; y += cell) {
               for (let x = cell / 2; x < width; x += cell) {
                 // Strongest at the top right, gone before the copy.
-                const d = Math.hypot((width - x) / (width * 0.75), y / (height * 1.3));
+                const d = Math.hypot((width - x) / (width * 0.75), y / (height * 0.6));
                 const k = 1 - d;
                 if (k <= 0) continue;
                 const n = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;

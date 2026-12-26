@@ -3,7 +3,8 @@ import type { SiteVersion } from '../src/lib/versions';
 
 // `versions.ts` reads its `PUBLIC_SITE_*` variables once at load, so the test
 // values go into `import.meta.env` before importing it and are restored in
-// `afterAll` for the rest of the suite.
+// `afterAll` for the rest of the suite. The query makes it a copy of its own:
+// another test's file may have loaded the module before.
 
 type VersionsModule = typeof import('../src/lib/versions');
 
@@ -25,7 +26,7 @@ beforeAll(async () => {
   env.PUBLIC_SITE_VERSIONS = JSON.stringify(VERSIONS);
   env.PUBLIC_SITE_VERSION = 'main';
   env.PUBLIC_SITE_LATEST_VERSION = 'v0.8.0';
-  versions = await import('../src/lib/versions');
+  versions = await import(`../src/lib/versions?${ENV_KEYS[0]}`);
 });
 
 afterAll(() => {

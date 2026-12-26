@@ -116,7 +116,7 @@ fn palette() -> impl IntoElement {
 | `items` | `.items(..)` | `CommandItem[]` | `[]` | 按顺序排列的命令。 |
 | `query` | `.query(..)` | `string` | 无 | 查询词（受控），由应用在 `onQueryChange` 里设置。 |
 | `defaultQuery` | `.default_query(..)` | `string` | 无 | 没有设置 `query` 时的初始查询词。 |
-| `searchable` | `.searchable(..)` | `boolean` | `true` | 行上方的搜索框。没有它时显示全部项目，命令面板在键盘焦点里只占一站，支持按首字母跳转。 |
+| `searchable` | `.searchable(..)` | `boolean` | `true` | 行上方的搜索框，已关闭自动纠错。没有它时显示全部项目，命令面板在键盘焦点里只占一站，支持按首字母跳转。 |
 | `filterable` | `.filterable(..)` | `boolean` | `true` | 用查询词过滤项目。关闭后显示全部项目：用于由应用自己给出结果的搜索（服务器返回的结果设为 `items`）。新的查询词仍会高亮第一项。 |
 | `loading` | `.loading(..)` | `boolean` | `false` | 正在搜索：`empty` 暂不显示，列表对屏幕阅读器处于忙碌状态。在 `searchSuffix` 里显示你的加载指示。 |
 | `placeholder` | `.placeholder(..)` | `string` | 无 | 搜索框的占位文字。 |

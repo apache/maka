@@ -623,6 +623,19 @@ impl ElementRef {
         });
     }
 
+    /// Moves a scroll view's content by `delta` (along its axis), keeping a
+    /// drag, a glide or an animation going on: they move along, where
+    /// [`ElementRef::scroll_to`] ends them. For a component that changes
+    /// the size of what is above the rows the user sees and must keep them
+    /// where they are. A list ignores it: it keeps its rows in place itself.
+    #[doc(hidden)]
+    pub fn scroll_by(&self, delta: Point<Points>) {
+        self.send(Command::ScrollBy {
+            x: delta.x,
+            y: delta.y,
+        });
+    }
+
     /// Scrolls a list to `offset` along its axis.
     pub fn scroll_to_offset(&self, offset: Points, animated: bool) {
         self.send(Command::ScrollTo {
@@ -738,8 +751,8 @@ impl ElementRef {
     }
 
     /// Gives a web view's page `input` as the user's own: its events are
-    /// trusted. Needs the `webview.input` capability; macOS delivers it,
-    /// the other platforms ignore it for now
+    /// trusted. Needs the `webview.input` capability; macOS, Windows and
+    /// Android deliver it, the other platforms ignore it for now
     /// ([`web_input_available`](super::web_input_available) tells).
     pub fn send_input(&self, input: crate::WebInput) {
         self.send(Command::SendInput(input));
@@ -748,7 +761,8 @@ impl ElementRef {
     /// Loads `load.src` in a web view with `load.headers` on the document
     /// request only (not its subresources, later navigations or reloads),
     /// as an `Authorization` header for a signed-in page. Its host must be
-    /// one the `webview` capability allows.
+    /// one the `webview` capability allows, or it a page of a scheme the
+    /// web view serves ([`WebView::url_scheme`](crate::element::WebView::url_scheme)).
     pub fn load(&self, load: crate::WebLoad) {
         self.send(Command::Load(load));
     }
@@ -818,10 +832,12 @@ impl ElementRef {
     /// Passes a press on into the element: the innermost, topmost view in
     /// it under `press.page_position` (in its root view, as a pointer's)
     /// that hears presses gets `onPress`, its `position` in that view, with
-    /// the layout of the commit this call goes out with. Answers whether a
-    /// view took it. For a component whose own hit layer lies over content
-    /// the app renders (a table's cells): that content's pressable views
-    /// get the presses on them. The element's own `pointerEvents` do not
+    /// the layout of the commit this call goes out with; an input there
+    /// takes the focus with its caret at the press instead, as under a
+    /// pointer (where the platform can place it). Answers whether a view
+    /// took it. For a component whose own hit layer lies over content the
+    /// app renders (a table's cells): that content's pressable views and
+    /// inputs get the presses on them. The element's own `pointerEvents` do not
     /// count; press states stay the hit layer's, hovers are passed on with
     /// [`Self::hover_at`]. Await it in a task.
     pub fn press_at(&self, press: crate::PressEvent) -> Answer<bool> {

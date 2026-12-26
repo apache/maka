@@ -9,7 +9,7 @@ import { alpha, Appear, Badge, bindRefresh, Button, colors, columnsFor, desktop,
 
 const tones: Tone[] = ["accent", "info", "warn", "up", "danger", "neutral"];
 
-/** A small pill action for list headers (36 pt, 44 pt with its hit slop; a
+/** A small action for list headers (36 pt, 44 pt with its hit slop; a
  * row of text in the terminal). */
 function Action(props: { label: string; icon?: IconName; onPress: () => void }) {
   return (
@@ -18,7 +18,7 @@ function Action(props: { label: string; icon?: IconName; onPress: () => void }) 
         style={{
           height: terminal ? TERMINAL_ROW : 36,
           paddingHorizontal: terminal ? TERMINAL_COLUMN : 14,
-          borderRadius: 18,
+          borderRadius: radius.control,
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
@@ -476,7 +476,7 @@ function More() {
         </View>
         <Section title="Pull to refresh">
           <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-            <IconTile name="arrow-down" tint={refreshing() ? colors.accent : colors.text} />
+            <IconTile name="arrow-down" tint={refreshing() ? colors.text : colors.muted} />
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ fontSize: 15, color: colors.text }}>{refreshing() ? "Refreshing…" : hint("Pull the page down", refreshKey ? `Refresh or ${refreshKey}` : "Refresh below")}</Text>
               <Text style={{ fontSize: 13, color: colors.muted }}>{custom() ? "An indicator the app draws, from pullValue" : "The system spinner on a plain scroll view"}</Text>
@@ -502,9 +502,9 @@ function More() {
                     <Tab selected={range() === label()} onPress={() => range.set(label())} style={tabPress.style} activeStyle={tabPress.activeStyle}>
                       <View
                         style={{
-                          height: 36,
-                          paddingHorizontal: 14,
-                          borderRadius: 18,
+                          height: 32,
+                          paddingHorizontal: 12,
+                          borderRadius: radius.control,
                           justifyContent: "center",
                           backgroundColor: range() === label() ? colors.light : colors.raised,
                           ...(range() === label() ? finish.light : finish.raised),

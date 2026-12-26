@@ -110,11 +110,13 @@ pub(super) async fn execute(
         io,
         request,
         journal,
-        output.as_ref(),
-        &bridge,
+        TurnEnv {
+            output: output.as_ref(),
+            bridge: &bridge,
+            maka_section,
+        },
         &mut custody,
         steering,
-        maka_section,
     )
     .await;
     // Once turn/start may have reached the app-server, a transport/protocol failure
@@ -189,16 +191,25 @@ enum Custody {
     Active(Box<Turn>),
     Settled,
 }
+struct TurnEnv<'a> {
+    output: &'a dyn OutputSink,
+    bridge: &'a mcp::Bridge,
+    maka_section: &'a tokio::sync::Mutex<Option<String>>,
+}
+
 async fn run(
     io: &mut Pipe,
     request: &Value,
     journal: &mut journal::ProtocolSession,
-    output: &dyn OutputSink,
-    bridge: &mcp::Bridge,
+    env: TurnEnv<'_>,
     custody: &mut Custody,
     steering: &mut steering::Steering,
-    maka_section: &tokio::sync::Mutex<Option<String>>,
 ) -> Result<Outcome, Error> {
+    let TurnEnv {
+        output,
+        bridge,
+        maka_section,
+    } = env;
     io.request("initialize", serde_json::json!({"clientInfo":{"name":"maka","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
     io.notify("initialized", serde_json::json!({})).await?;
     let resume = journal.native_session();

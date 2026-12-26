@@ -3735,7 +3735,7 @@ fn project(
         layout,
         visible_receipt,
         &mut fts,
-        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+        state.and_then(|s| s.replay_packer.as_mut()),
     )?;
     Ok(())
 }

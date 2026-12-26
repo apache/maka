@@ -723,6 +723,40 @@ pub(super) async fn discover(
     }
 }
 
+pub(super) async fn probe(
+    config: &NativeCommand,
+    cwd: &str,
+    cancellation: CancellationToken,
+) -> Result<bool, Error> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+    if cancellation.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let spec = match runtime::resolve(config, cwd).await {
+        runtime::Resolution::Native(resolved) => ProbeSpec::from_resolved(resolved, config, cwd),
+        runtime::Resolution::Missing => return Ok(false),
+        #[cfg(windows)]
+        runtime::Resolution::UnsupportedBatch => return Ok(false),
+    };
+    let guard = ProbeGuard::new();
+    let signals = ExecSignals::probe(cancellation);
+    let mut connection = Connection::from_spawner(spec, guard.children.clone());
+    let outcome = wait_initialized(&mut connection, PROBE_TIMEOUT, &signals).await;
+    connection.close();
+    drop(connection);
+    guard.cleanup().await?;
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(
+            error @ (Error::Cancelled
+            | Error::Unknown
+            | Error::CleanupUnconfirmed
+            | Error::ObservationRetired),
+        ) => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
 async fn discover_connected(
     id: &str,
     display_name: &str,
@@ -1603,6 +1637,7 @@ async fn run_v2(
 
     let observation = journal.observation();
     observation.turn_started();
+    projection.enable_model_time();
     let outcome = drive_v2_turn(
         connection,
         &session_id,
@@ -1979,6 +2014,8 @@ fn decode_terminal_base64(encoded: &str) -> String {
 struct V2TurnProjection {
     session_id: String,
     model: Option<String>,
+    track_model_time: bool,
+    clock: Option<crate::model_time::ModelTime>,
     open_messages: BTreeSet<String>,
     emitted_messages: BTreeMap<String, String>,
     last_message_id: Option<String>,
@@ -2006,6 +2043,8 @@ impl V2TurnProjection {
         Self {
             session_id,
             model,
+            track_model_time: false,
+            clock: None,
             open_messages: BTreeSet::new(),
             emitted_messages: BTreeMap::new(),
             last_message_id: None,
@@ -2021,6 +2060,11 @@ impl V2TurnProjection {
             completed: false,
             stop_reason: None,
         }
+    }
+
+    fn enable_model_time(&mut self) {
+        self.track_model_time = true;
+        self.clock = Some(crate::model_time::ModelTime::new());
     }
 
     fn mark_prompt_submitted(&mut self) {
@@ -2179,6 +2223,9 @@ impl V2TurnProjection {
             }
             acp_v2::SessionUpdate::StateUpdate(state) => match state {
                 acp_v2::StateUpdate::Running(_) | acp_v2::StateUpdate::RequiresAction(_) => {
+                    if self.track_model_time && self.clock.is_none() {
+                        self.clock = Some(crate::model_time::ModelTime::new());
+                    }
                     self.running = true;
                     self.completed = false;
                     self.awaiting_steer_turn = false;
@@ -2186,9 +2233,10 @@ impl V2TurnProjection {
                 acp_v2::StateUpdate::Idle(idle)
                     if self.running || self.prompt_submitted || !self.user_messages.is_empty() =>
                 {
+                    let model_time_ms = self.clock.take().and_then(|clock| clock.millis());
                     if let Some(usage) = idle.usage {
-                        sink.emit(Output::TurnUsage {
-                            usage: TurnUsage {
+                        sink.turn_usage(
+                            TurnUsage {
                                 tokens: ModelUsage {
                                     input_tokens: Some(usage.input_tokens),
                                     output_tokens: Some(usage.output_tokens),
@@ -2199,7 +2247,8 @@ impl V2TurnProjection {
                                 total_tokens: Some(usage.total_tokens),
                                 duration_ms: None,
                             },
-                        })
+                            model_time_ms,
+                        )
                         .await?;
                     }
                     if self.pending_steers.pop_first().is_some() {
@@ -2224,6 +2273,9 @@ impl V2TurnProjection {
             }
             acp_v2::SessionUpdate::ToolCallContentChunk(chunk) => {
                 let id = chunk.tool_call_id.0.to_string();
+                if let Some(clock) = &mut self.clock {
+                    clock.observe_tool(&id, false);
+                }
                 let text = tool_content_text_v2(&chunk.content);
                 if !text.is_empty() {
                     self.ensure_tool_started(&id, "tool", Value::Null, sink)
@@ -2398,6 +2450,14 @@ impl V2TurnProjection {
         sink: &dyn OutputSink,
     ) -> Result<(), Error> {
         let id = update.tool_call_id.0.to_string();
+        let terminal_status = update.status.value().and_then(|status| match status {
+            acp_v2::ToolCallStatus::Completed => Some(false),
+            acp_v2::ToolCallStatus::Failed | acp_v2::ToolCallStatus::Cancelled => Some(true),
+            _ => None,
+        });
+        if let Some(clock) = &mut self.clock {
+            clock.observe_tool(&id, terminal_status.is_some());
+        }
         let name = update
             .title
             .value()
@@ -2415,11 +2475,6 @@ impl V2TurnProjection {
                 .join("\n"),
             _ => String::new(),
         };
-        let terminal_status = update.status.value().and_then(|status| match status {
-            acp_v2::ToolCallStatus::Completed => Some(false),
-            acp_v2::ToolCallStatus::Failed | acp_v2::ToolCallStatus::Cancelled => Some(true),
-            _ => None,
-        });
         if terminal_status.is_none() && !content_text.is_empty() {
             sink.emit(Output::ToolProgress {
                 tool_call_id: id.clone(),
@@ -2795,6 +2850,7 @@ async fn run_v1(
     let observation = journal.observation();
     observation.turn_started();
     let mut projection = V1TurnProjection::new(session_id.clone());
+    projection.clock = Some(crate::model_time::ModelTime::new());
     let tx = connection.send.clone();
     connection
         .request(acp_v1::PromptRequest::new(session_id.clone(), blocks))
@@ -2897,6 +2953,7 @@ async fn run_v1(
 
 struct V1TurnProjection {
     session_id: String,
+    clock: Option<crate::model_time::ModelTime>,
     active_message: Option<String>,
     last_message_id: Option<String>,
     message_seq: u64,
@@ -2907,6 +2964,7 @@ impl V1TurnProjection {
     fn new(session_id: String) -> Self {
         Self {
             session_id,
+            clock: None,
             active_message: None,
             last_message_id: None,
             message_seq: 0,
@@ -2973,6 +3031,15 @@ impl V1TurnProjection {
             }
             acp_v1::SessionUpdate::ToolCall(call) => {
                 let id = call.tool_call_id.0.to_string();
+                if let Some(clock) = &mut self.clock {
+                    clock.observe_tool(
+                        &id,
+                        matches!(
+                            call.status,
+                            acp_v1::ToolCallStatus::Completed | acp_v1::ToolCallStatus::Failed
+                        ),
+                    );
+                }
                 let name = if call.title.trim().is_empty() {
                     "tool".into()
                 } else {
@@ -2995,6 +3062,14 @@ impl V1TurnProjection {
             }
             acp_v1::SessionUpdate::ToolCallUpdate(update) => {
                 let id = update.tool_call_id.0.to_string();
+                let terminal_status = update.fields.status.and_then(|status| match status {
+                    acp_v1::ToolCallStatus::Completed => Some(false),
+                    acp_v1::ToolCallStatus::Failed => Some(true),
+                    _ => None,
+                });
+                if let Some(clock) = &mut self.clock {
+                    clock.observe_tool(&id, terminal_status.is_some());
+                }
                 let name = update
                     .fields
                     .title
@@ -3016,11 +3091,6 @@ impl V1TurnProjection {
                     })
                     .await?;
                 }
-                let terminal_status = update.fields.status.and_then(|status| match status {
-                    acp_v1::ToolCallStatus::Completed => Some(false),
-                    acp_v1::ToolCallStatus::Failed => Some(true),
-                    _ => None,
-                });
                 let content_text = update
                     .fields
                     .content
@@ -3093,8 +3163,8 @@ impl V1TurnProjection {
         sink: &dyn OutputSink,
     ) -> Result<Outcome, Error> {
         if let Some(usage) = response.usage {
-            sink.emit(Output::TurnUsage {
-                usage: TurnUsage {
+            sink.turn_usage(
+                TurnUsage {
                     tokens: ModelUsage {
                         input_tokens: Some(usage.input_tokens),
                         output_tokens: Some(usage.output_tokens),
@@ -3105,7 +3175,10 @@ impl V1TurnProjection {
                     total_tokens: Some(usage.total_tokens),
                     duration_ms: None,
                 },
-            })
+                self.clock
+                    .as_ref()
+                    .and_then(crate::model_time::ModelTime::millis),
+            )
             .await?;
         }
         self.finish(sink).await?;
@@ -3706,6 +3779,202 @@ rl.on('line', (line) => {
         }
     }
 
+    #[derive(Default)]
+    struct TimedUsageSink {
+        usages: tokio::sync::Mutex<Vec<(TurnUsage, Option<u64>)>>,
+    }
+    impl OutputSink for TimedUsageSink {
+        fn turn_usage(
+            &self,
+            usage: TurnUsage,
+            model_time_ms: Option<u64>,
+        ) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async move {
+                self.usages.lock().await.push((usage, model_time_ms));
+                Ok(())
+            })
+        }
+        fn emit(&self, _output: Output) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_acp_v1_and_v2_live_projections_report_model_time_and_deduct_tool_wait() {
+        let mut v1 = V1TurnProjection::new("s_v1".into());
+        let v1_started = std::time::Instant::now();
+        v1.clock = Some(crate::model_time::ModelTime::new());
+        let v1_sink = TimedUsageSink::default();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let instant_fail: acp_v1::SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_fail",
+                "title": "read_file",
+                "status": "failed"
+            }
+        }))
+        .unwrap();
+        v1.handle(instant_fail, &v1_sink).await.unwrap();
+        let v1_tool_started = std::time::Instant::now();
+        let start: acp_v1::SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_1",
+                "title": "bash",
+                "status": "in_progress"
+            }
+        }))
+        .unwrap();
+        v1.handle(start, &v1_sink).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let v1_tool_wait_ms = v1_tool_started.elapsed().as_millis() as u64;
+        let finish: acp_v1::SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_1",
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        v1.handle(finish, &v1_sink).await.unwrap();
+        let resp: acp_v1::PromptResponse = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "usage": { "inputTokens": 50, "outputTokens": 25, "totalTokens": 75 }
+        }))
+        .unwrap();
+        v1.finish_with_response(resp, &v1_sink).await.unwrap();
+        let v1_total_ms = v1_started.elapsed().as_millis() as u64;
+        let v1_usages = v1_sink.usages.lock().await;
+        assert_eq!(v1_usages.len(), 1);
+        assert_eq!(v1_usages[0].0.tokens.output_tokens, Some(25));
+        let v1_ms = v1_usages[0].1.expect("v1 live model_time_ms");
+        assert!(
+            v1_ms > 0 && v1_total_ms.saturating_sub(v1_ms) >= v1_tool_wait_ms.saturating_sub(15),
+            "expected v1 tool wait ({v1_tool_wait_ms}ms) deducted from total ({v1_total_ms}ms), got {v1_ms}ms"
+        );
+
+        let mut v2 = V2TurnProjection::new("s_v2".into(), Some("m1".into()));
+        let v2_t1_started = std::time::Instant::now();
+        v2.enable_model_time();
+        v2.mark_prompt_submitted();
+        let v2_sink = TimedUsageSink::default();
+        let running: acp_v2::UpdateSessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v2",
+            "update": { "sessionUpdate": "state_update", "state": "running" }
+        }))
+        .unwrap();
+        v2.handle(running.clone(), &v2_sink).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let v2_tool_started = std::time::Instant::now();
+        let tool_start: acp_v2::UpdateSessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v2",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_v2",
+                "title": "bash",
+                "status": "in_progress"
+            }
+        }))
+        .unwrap();
+        v2.handle(tool_start, &v2_sink).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let v2_tool_wait_ms = v2_tool_started.elapsed().as_millis() as u64;
+        let tool_done: acp_v2::UpdateSessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v2",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_v2",
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        v2.handle(tool_done, &v2_sink).await.unwrap();
+        let idle1: acp_v2::UpdateSessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v2",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 40, "outputTokens": 20, "totalTokens": 60 }
+            }
+        }))
+        .unwrap();
+        v2.handle(idle1, &v2_sink).await.unwrap();
+        let v2_t1_total_ms = v2_t1_started.elapsed().as_millis() as u64;
+
+        v2.accept_steer_prompt("u2".into());
+        let v2_t2_started = std::time::Instant::now();
+        v2.handle(running, &v2_sink).await.unwrap();
+        let bg_term: acp_v2::UpdateSessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v2",
+            "update": {
+                "sessionUpdate": "terminal_update",
+                "terminalId": "bg_term",
+                "command": "tail -f app.log"
+            }
+        }))
+        .unwrap();
+        v2.handle(bg_term, &v2_sink).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let msg_chunk: acp_v2::UpdateSessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v2",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m_bg",
+                "content": { "type": "text", "text": "watching logs" }
+            }
+        }))
+        .unwrap();
+        v2.handle(msg_chunk, &v2_sink).await.unwrap();
+        let idle2: acp_v2::UpdateSessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v2",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 80, "outputTokens": 30, "totalTokens": 110 }
+            }
+        }))
+        .unwrap();
+        v2.handle(idle2, &v2_sink).await.unwrap();
+        let v2_t2_total_ms = v2_t2_started.elapsed().as_millis() as u64;
+
+        let v2_usages = v2_sink.usages.lock().await;
+        assert_eq!(v2_usages.len(), 2);
+        let t1 = v2_usages[0].1.expect("v2 turn 1 model_time_ms");
+        let t2 = v2_usages[1]
+            .1
+            .expect("v2 turn 2 with open background terminal must preserve model_time_ms");
+        assert!(
+            t1 > 0 && v2_t1_total_ms.saturating_sub(t1) >= v2_tool_wait_ms.saturating_sub(15),
+            "expected v2 turn 1 tool wait ({v2_tool_wait_ms}ms) deducted from total ({v2_t1_total_ms}ms), got {t1}ms"
+        );
+        assert!(
+            t2 >= 20 && t2 <= v2_t2_total_ms + 5,
+            "expected v2 turn 2 to preserve generation time with open background terminal (total={v2_t2_total_ms}ms), got {t2}ms"
+        );
+
+        let mut v2_replay = V2TurnProjection::new("s_v2".into(), Some("m1".into()));
+        v2_replay.mark_prompt_submitted();
+        let replay_sink = TimedUsageSink::default();
+        let idle_replay: acp_v2::UpdateSessionNotification = serde_json::from_value(json!({
+            "sessionId": "s_v2",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }
+            }
+        }))
+        .unwrap();
+        v2_replay.handle(idle_replay, &replay_sink).await.unwrap();
+        assert_eq!(replay_sink.usages.lock().await[0].1, None);
+    }
+
     struct ChannelSteer {
         rx: tokio::sync::mpsc::Receiver<Value>,
         buffered: Option<Value>,
@@ -3863,6 +4132,45 @@ rl.on('line', (line) => {
             serde_json::from_value(json!({"runtimes": {"codex": true}})).expect("legacy config");
         assert!(legacy.acp_agents.is_empty());
         assert!(legacy.has_enabled_runtime());
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_only_initialized_acp_peers() {
+        let dir = TempDir::new().expect("temp dir");
+        let acp_script = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'probe-v1', version: '1.0.0' },
+        agentCapabilities: {},
+        authMethods: [],
+      },
+    });
+  }
+});
+"#;
+        let acp = node_script_command(dir.path(), "probe_acp.cjs", acp_script);
+        let plain = node_script_command(dir.path(), "probe_plain.cjs", "process.exit(1);");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        assert!(
+            probe(&acp, &cwd, CancellationToken::new())
+                .await
+                .expect("ACP probe")
+        );
+        assert!(
+            !probe(&plain, &cwd, CancellationToken::new())
+                .await
+                .expect("non-ACP probe")
+        );
     }
 
     #[tokio::test]

@@ -545,10 +545,10 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
           </Text>
         </View>
         <If when={renderableState() !== null}>
-          <Text style={{ ...captionTextStyle, color: C.success }}>
+          <Text style={{ ...captionTextStyle, color: C.success, fontVariant: ['tabular-nums'] }}>
             +{formatCount(stats().added)}
           </Text>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>
+          <Text style={{ ...captionTextStyle, color: C.danger, fontVariant: ['tabular-nums'] }}>
             −{formatCount(stats().deleted)}
           </Text>
         </If>

@@ -138,6 +138,7 @@ mod browser {
         start(id, LocationRequest::default(), true, sink.clone());
         let mut read = super::super::Watch {
             id,
+            source: Some(super::super::Source::Platform),
             sink,
             distance_filter: None,
             last: None,

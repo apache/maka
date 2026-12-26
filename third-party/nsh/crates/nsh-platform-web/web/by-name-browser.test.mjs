@@ -37,15 +37,28 @@ async function serve(root) {
   return server;
 }
 
+/** The port `proc` picked, from its profile once it is up: a browser not in the disk cache takes over 10 s on CI. */
+async function devToolsPort(proc, profile, timeout = 60000) {
+  let failed;
+  proc.once('error', (e) => { failed = e.message; });
+  proc.once('exit', (code, signal) => { failed = `exited with ${signal ?? code} as it started`; });
+  const file = join(profile, 'DevToolsActivePort');
+  for (const end = Date.now() + timeout; ;) {
+    const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
+    if (lines.length > 1) return lines[0];
+    if (failed) throw Error(`${chromium} ${failed}`);
+    if (Date.now() > end) throw Error(`${chromium} did not start in ${timeout / 1000} s`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
 /** A headless Chromium on `url`, driven over the DevTools protocol. */
 async function withPage(url, fn) {
   const profile = mkdtempSync(join(tmpdir(), 'nsh-by-name-'));
   const proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--window-size=800,600', '--remote-debugging-port=0',
     '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
   try {
-    const portFile = join(profile, 'DevToolsActivePort');
-    for (let i = 0; i < 200 && !existsSync(portFile); i++) await new Promise((r) => setTimeout(r, 50));
-    const port = readFileSync(portFile, 'utf8').split('\n')[0];
+    const port = await devToolsPort(proc, profile);
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     const ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
     await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });

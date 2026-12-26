@@ -55,6 +55,18 @@ impl Store {
         validate_owner(&owner)?;
         self.data.query(NotificationStates(owner, runs)).await
     }
+    /// All pending interaction request IDs for each live Run, in the same
+    /// `(created_at, request)` order as `notification_states`.
+    pub async fn pending_interaction_requests(
+        &self,
+        owner: RunOwner,
+        runs: BTreeSet<RunId>,
+    ) -> Result<BTreeMap<RunId, Vec<String>>, StoreError> {
+        validate_owner(&owner)?;
+        self.data
+            .query(PendingInteractionRequests(owner, runs))
+            .await
+    }
     /// Counts admitted operations, not the queue messages aggregated into each operation.
     pub async fn external_steering_admitted_batches(
         &self,
@@ -149,6 +161,44 @@ impl Query for NotificationStates {
             states.get_mut(&run).expect("requested Run").attention = attention;
         }
         Ok(states)
+    }
+}
+
+struct PendingInteractionRequests(RunOwner, BTreeSet<RunId>);
+impl Query for PendingInteractionRequests {
+    type Output = BTreeMap<RunId, Vec<String>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut statement = c.prepare_cached(RUN_STATES_SQL)?;
+        let mut rows = statement.query([serde_json::to_string(&self.1)?])?;
+        let mut pending = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let Some(state) = run_state(row, &self.0)? else {
+                continue;
+            };
+            if !state.stopped && state.terminal.is_none() {
+                pending.insert(state.run, state.metadata.session_id);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut statement = c.prepare_cached(
+            "SELECT wanted.key, p.request
+             FROM json_each(?1) wanted
+             CROSS JOIN agent_interaction_pending p
+             CROSS JOIN agent_interaction_requests q ON q.request=p.request
+             WHERE p.session=wanted.value AND q.run=wanted.key
+             ORDER BY p.created_at, p.request",
+        )?;
+        let mut rows = statement.query([serde_json::to_string(&pending)?])?;
+        let mut requests: BTreeMap<RunId, Vec<String>> = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            requests
+                .entry(run_id(row.get(0)?)?)
+                .or_default()
+                .push(row.get(1)?);
+        }
+        Ok(requests)
     }
 }
 

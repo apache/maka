@@ -49,14 +49,25 @@ enum Drag {
 
 struct Frame {
     picture: Arc<Picture>,
-    origin: POINT,
     scale: f64,
     windows: Vec<area::Area>,
     boxes: Arc<OnceLock<Vec<area::Area>>>,
-    bitmap: RefCell<Option<ID2D1Bitmap1>>,
+}
+
+enum Scene {
+    Waiting,
+    Selecting(Frame),
+    Pinned(Arc<Picture>),
 }
 
 impl Frame {
+    fn rect(&self, area: area::Area) -> JsonValue {
+        json!({
+            "x": area.x as f64 / self.scale, "y": area.y as f64 / self.scale,
+            "width": area.width as f64 / self.scale, "height": area.height as f64 / self.scale,
+        })
+    }
+
     fn target(&self, at: Pixel) -> Option<area::Area> {
         snapping::target(
             &self.windows,
@@ -68,7 +79,8 @@ impl Frame {
 
 struct Stage {
     ctx: ComponentContext,
-    frame: Option<Frame>,
+    scene: Scene,
+    bitmap: RefCell<Option<ID2D1Bitmap1>>,
     selection: Option<area::Area>,
     hover: Option<area::Area>,
     drag: Option<Drag>,
@@ -102,7 +114,8 @@ impl Stage {
     fn new(ctx: ComponentContext) -> Self {
         Self {
             ctx,
-            frame: None,
+            scene: Scene::Waiting,
+            bitmap: RefCell::default(),
             selection: None,
             hover: None,
             drag: None,
@@ -180,16 +193,11 @@ impl Stage {
                 .map_err(|error| error.to_string())?;
         }
         self.ink.scale = scale;
-        self.frame = Some(Frame {
+        self.scene = Scene::Selecting(Frame {
             picture,
-            origin: POINT {
-                x: display.x as i32,
-                y: display.y as i32,
-            },
             windows: snapping::on_display(&desktop.windows, display, (8.0 * scale).round() as i64),
             scale,
             boxes,
-            bitmap: RefCell::default(),
         });
         self.ctx.emit("ready", json!({"elements":true}));
         self.ctx.redraw();
@@ -197,7 +205,13 @@ impl Stage {
     }
 
     fn selected(&self) {
-        self.ctx.emit("selection",self.selection.zip(self.frame.as_ref()).map_or(JsonValue::Null,|(area,frame)|json!({"x":area.x as f64/frame.scale,"y":area.y as f64/frame.scale,"width":area.width as f64/frame.scale,"height":area.height as f64/frame.scale})));
+        if let Scene::Selecting(frame) = &self.scene {
+            self.ctx.emit(
+                "selection",
+                self.selection
+                    .map_or(JsonValue::Null, |area| frame.rect(area)),
+            );
+        }
     }
 
     fn composed(&self) -> Result<Picture, String> {
@@ -205,12 +219,10 @@ impl Stage {
         if let Some(layer) = &self.overlay {
             return Ok(layer.preview.picture(layer.preview.bounds()));
         }
-        Ok(self
-            .frame
-            .as_ref()
-            .ok_or("No frozen picture")?
-            .picture
-            .crop(region.into()))
+        let Scene::Selecting(frame) = &self.scene else {
+            return Err("No frozen picture".into());
+        };
+        Ok(frame.picture.crop(region.into()))
     }
 
     fn refresh_marks(&mut self) -> Result<(), String> {
@@ -238,7 +250,52 @@ impl Stage {
     }
 
     fn action(&mut self, name: &str, args: &JsonValue) -> Result<(), String> {
-        let Some(frame) = &self.frame else {
+        if matches!(name, "save" | "copy") {
+            let picture = match &self.scene {
+                Scene::Pinned(picture) => Arc::clone(picture),
+                Scene::Selecting(_) if self.selection.is_some() => Arc::new(self.composed()?),
+                _ => return Ok(()),
+            };
+            if name == "copy" {
+                picture.copy()?;
+                self.ctx.emit("done", JsonValue::Null);
+            } else {
+                let folder = self.folder.clone();
+                let ctx = self.ctx.clone();
+                let pinned = matches!(self.scene, Scene::Pinned(_));
+                nsh_platform_windows::with_running_view(move |view| {
+                    let owner = if pinned {
+                        // SAFETY: GetActiveWindow queries this UI thread. The main HWND is behind the topmost pin.
+                        unsafe {
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow()
+                                as isize
+                        }
+                    } else {
+                        view.hwnd().0 as isize
+                    };
+                    let worker = ctx.clone();
+                    let task = std::thread::Builder::new()
+                        .name("screenshot-save".into())
+                        .spawn(move || {
+                            let result = save_picture(owner as HWND, &picture, folder.as_deref());
+                            match result {
+                                Ok(true) => worker.emit("done", JsonValue::Null),
+                                Ok(false) => worker.emit("saveCancelled", JsonValue::Null),
+                                Err(error) => worker
+                                    .emit("failed", json!({"message":error,"permission":false})),
+                            }
+                        });
+                    if let Err(error) = task {
+                        ctx.emit(
+                            "failed",
+                            json!({"message":error.to_string(),"permission":false}),
+                        );
+                    }
+                });
+            }
+            return Ok(());
+        }
+        let Scene::Selecting(frame) = &self.scene else {
             return Ok(());
         };
         let whole = area::Area {
@@ -405,59 +462,16 @@ impl Stage {
                     }
                     self.refresh_marks()?;
                 }
-                "copy" | "pin" | "save" => {
+                "pin" => {
                     let Some(area) = self.selection else {
                         return Ok(());
                     };
-                    let picture = self.composed()?;
-                    match name {
-                        "copy" => picture.copy(null_mut())?,
-                        "pin" => pin::open(
-                            picture,
-                            POINT {
-                                x: frame.origin.x + area.x as i32,
-                                y: frame.origin.y + area.y as i32,
-                            },
-                            serde::Deserialize::deserialize(args)
-                                .map_err(|err: serde_json::Error| err.to_string())?,
-                            self.folder.clone(),
-                        )?,
-                        _ => {
-                            let folder = self.folder.clone();
-                            let ctx = self.ctx.clone();
-                            nsh_platform_windows::with_running_view(move |view| {
-                                let owner = view.hwnd().0 as isize;
-                                let worker = ctx.clone();
-                                let task = std::thread::Builder::new()
-                                    .name("screenshot-save".into())
-                                    .spawn(move || {
-                                        let result = save_picture(
-                                            owner as HWND,
-                                            &picture,
-                                            folder.as_deref(),
-                                        );
-                                        match result {
-                                            Ok(true) => worker.emit("done", JsonValue::Null),
-                                            Ok(false) => {
-                                                worker.emit("saveCancelled", JsonValue::Null)
-                                            }
-                                            Err(error) => worker.emit(
-                                                "failed",
-                                                json!({"message":error,"permission":false}),
-                                            ),
-                                        }
-                                    });
-                                if let Err(error) = task {
-                                    ctx.emit(
-                                        "failed",
-                                        json!({"message":error.to_string(),"permission":false}),
-                                    );
-                                }
-                            });
-                            return Ok(());
-                        }
-                    }
-                    self.ctx.emit("done", JsonValue::Null);
+                    let rect = frame.rect(area);
+                    self.scene = Scene::Pinned(Arc::new(self.composed()?));
+                    self.bitmap.get_mut().take();
+                    self.overlay = None;
+                    self.marks.clear();
+                    self.ctx.emit("pin", rect);
                 }
                 "cancel" => self.ctx.emit("cancel", JsonValue::Null),
                 _ => return Ok(()),
@@ -514,7 +528,7 @@ fn display(
                 bitmap,
                 Some(&rect),
                 1.,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                D2D1_INTERPOLATION_MODE_LINEAR,
                 None,
                 None,
             );
@@ -526,7 +540,7 @@ impl NativeComponent for Stage {
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         let value = value.unwrap_or(&JsonValue::Null);
         match name {
-            "viewport" if value.is_object() && self.frame.is_none() => {
+            "viewport" if value.is_object() && matches!(self.scene, Scene::Waiting) => {
                 if let Err(error) = self.open(value) {
                     self.ctx
                         .emit("failed", json!({"message":error,"permission":false}));
@@ -543,7 +557,11 @@ impl NativeComponent for Stage {
         }
     }
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
-        let Some(frame) = &self.frame else { return };
+        let picture = match &self.scene {
+            Scene::Waiting => return,
+            Scene::Selecting(frame) => &frame.picture,
+            Scene::Pinned(picture) => picture,
+        };
         let screen = D2D_RECT_F {
             left: 0.,
             top: 0.,
@@ -552,12 +570,15 @@ impl NativeComponent for Stage {
         };
         display(
             dc,
-            (frame.picture.width, frame.picture.height),
-            &frame.picture.pixels,
+            (picture.width, picture.height),
+            &picture.pixels,
             false,
-            &frame.bitmap,
+            &self.bitmap,
             screen,
         );
+        let Scene::Selecting(frame) = &self.scene else {
+            return;
+        };
         let region = self.selection.or(self.hover).map(|area| D2D_RECT_F {
             left: (area.x as f64 / frame.scale) as f32,
             top: (area.y as f64 / frame.scale) as f32,

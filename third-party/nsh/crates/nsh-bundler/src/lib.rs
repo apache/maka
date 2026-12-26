@@ -17,6 +17,8 @@ mod coverage;
 #[cfg(feature = "bundle")]
 pub mod deps;
 mod hot;
+#[cfg(feature = "bundle")]
+mod image;
 mod jsx;
 #[cfg(feature = "bundle")]
 mod link;

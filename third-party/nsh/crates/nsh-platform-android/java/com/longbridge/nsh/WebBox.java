@@ -6,13 +6,21 @@ import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.view.ContextThemeWrapper;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
@@ -56,25 +64,43 @@ import org.json.JSONTokener;
  */
 @SuppressLint({"ViewConstructor", "SetJavaScriptEnabled"})
 final class WebBox extends WidgetBox {
-    private WebView web;
+    private Page web;
     /** Captures sharing this page's texture; ordinary WebViews need no extra layer. */
     private int captureLayers;
     /** Source kind (0 none, 1 uri, 2 html) and fields; null before the first load. */
     private Object[] source;
     private String injected, injectedBefore, userAgent;
+    /**
+     * {@code injectedBefore}, run by the WebView as each document starts. Null where it cannot, and the fields below
+     * stand in.
+     */
+    private WebStartScript startScript;
+    /**
+     * The {@code html} source's document carries {@code injectedBefore} as its first script ({@link #withBefore}):
+     * pending until its load starts, then the URL Android reports for it, whose loads (a reload, the history) run
+     * the script themselves. {@code onPageStarted} runs it for every other document.
+     */
+    private boolean inlinePending;
+    private String inlineUrl;
     /** {@code allowOrigin}: the one origin besides the app's hosts (null: none). */
     private String allowOrigin;
     /** {@code allowNavigation}: the hosts this view may show, one per line (null: not narrowed). */
     private String allowNavigation;
     private boolean scrollable = true;
     /**
-     * {@code scrollable={false}}: the drag under way waits for the page's word ({@link #KEPT_DRAGS}) before an
-     * enclosing scroll view may take it.
+     * {@code scrollable={false}}: the touch under way keeps enclosing scroll views out until the page leaves its
+     * drag unused ({@link Page#overScrollBy}).
      */
     private boolean awaitingPage;
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
+    /** Rust's {@code defer_downloads}: the app takes downloads without a listener of its own. */
+    private boolean deferDownloads;
+    /** The downloads of this view's pages ({@code onDownload}). */
+    private final WebDownloads downloads;
+    /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the web view. */
+    private Frozen frozen;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
     private android.widget.FrameLayout fullScreen;
     private WebChromeClient.CustomViewCallback fullScreenExit;
@@ -99,31 +125,54 @@ final class WebBox extends WidgetBox {
         }
     }
 
-    private WebBox(Context context, Mounter mounter, int id, WebView web) {
+    private WebBox(Context context, Mounter mounter, int id, Page web) {
         super(context, mounter, id, web);
         this.web = web;
+        downloads = new WebDownloads(mounter, id, new WebDownloads.Delegate() {
+            @Override
+            public boolean offersDownloads() {
+                return deferDownloads || mounter.wants(id, Native.DOWNLOAD) || mounter.wants(id, Native.DOWNLOAD_PENDING);
+            }
+
+            @Override
+            public String pageUrl() {
+                return disposed || processGone ? null : WebBox.this.web.getUrl();
+            }
+
+            @Override
+            public boolean allows(String url) {
+                return mounter.allowsWebview(url, allowOrigin, allowNavigation);
+            }
+        });
         attach(web);
     }
 
-    private void attach(WebView web) {
+    /** The core's request {@code request} for download {@code download}: 0 start into {@code staging}, 1 cancel. */
+    void downloadRequest(String request, int operation, String download, String staging) {
+        if (operation == 0) downloads.start(request, download, staging);
+        else if (operation == 1) downloads.cancel(request, download);
+        else Native.webViewReply(mounter.handle(), id, request, "unsupported web view operation");
+    }
+
+    private void attach(Page web) {
+        web.box = this;
         if (captureLayers > 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         web.getSettings().setDomStorageEnabled(true);
         // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
         // must play without a tap inside the page.
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
         web.addJavascriptInterface(new Bridge(), "nsh");
-        web.addJavascriptInterface(new Drags(), "nshDrags");
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
+        web.setDownloadListener(downloads);
         web.setOnTouchListener((v, e) -> {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
-                // The page handles its drags (scrolls, sliders, sortable lists): keep enclosing scroll views out.
-                // A page that does not scroll keeps only the drags it claims, as WebKit's in a `UIScrollView`
-                // with scrolling off on iOS: until it says ({@link #KEPT_DRAGS}). Without JavaScript it has
-                // no handlers to claim one, so a drag along an enclosing scroll view's axis is that view's.
-                awaitingPage = !scrollable && javaScriptEnabled;
-                if (scrollable || awaitingPage) v.getParent().requestDisallowInterceptTouchEvent(true);
+                // The page handles its drags (scrolls, inner scroll areas, sliders, sortable lists): keep enclosing
+                // scroll views out. A page that does not scroll keeps only the drags it uses, as WebKit's in a
+                // `UIScrollView` with scrolling off on iOS: until its viewport gets the drag ({@link Page}).
+                awaitingPage = !scrollable;
+                v.getParent().requestDisallowInterceptTouchEvent(true);
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 awaitingPage = false;
             }
@@ -132,6 +181,62 @@ final class WebBox extends WidgetBox {
             // view takes a drag the page left, and then a `touchcancel`.
             return false;
         });
+    }
+
+    /**
+     * The page's WebView. Chromium moves the page's viewport through {@link #overScrollBy}, and a drag reaches it
+     * there only when nothing in the page used it: no inner scroll area scrolled along it, no handler cancelled the
+     * touch ({@code preventDefault}), no {@code touch-action} kept it from panning.
+     */
+    static final class Page extends WebView {
+        WebBox box;
+        private final ContextThemeWrapper themed;
+        private boolean night;
+
+        Page(Context context, boolean night) {
+            this(new ContextThemeWrapper(context, theme(night)), night);
+        }
+
+        private Page(ContextThemeWrapper themed, boolean night) {
+            super(themed);
+            this.themed = themed;
+            this.night = night;
+        }
+
+        private static int theme(boolean night) {
+            return night ? android.R.style.Theme_DeviceDefault : android.R.style.Theme_DeviceDefault_Light;
+        }
+
+        /**
+         * The page's {@code prefers-color-scheme}, and the look of its selects' lists. WebView reads it from its
+         * context's theme ({@code isLightTheme}), not from the configuration: the activity's, which stays the one the
+         * app started with, says nothing of the appearance shown. It reads the theme again only as one of its settings
+         * changes.
+         */
+        void setNight(boolean value) {
+            if (value == night) return;
+            night = value;
+            themed.setTheme(theme(value));
+            WebSettings settings = getSettings();
+            boolean gesture = settings.getMediaPlaybackRequiresUserGesture();
+            settings.setMediaPlaybackRequiresUserGesture(!gesture);
+            settings.setMediaPlaybackRequiresUserGesture(gesture);
+        }
+
+        @Override
+        protected boolean overScrollBy(int deltaX, int deltaY, int scrollX, int scrollY, int scrollRangeX,
+                int scrollRangeY, int maxOverScrollX, int maxOverScrollY, boolean isTouchEvent) {
+            WebBox b = box;
+            if (b != null && b.awaitingPage && (deltaX != 0 || deltaY != 0)) {
+                // The drag went to a viewport that does not scroll: enclosing scroll views may take it. The one
+                // along the drag intercepts the next move and the page hears the touch cancelled.
+                b.awaitingPage = false;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                return false;
+            }
+            return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, maxOverScrollX,
+                    maxOverScrollY, isTouchEvent);
+        }
     }
 
     @Override
@@ -146,6 +251,19 @@ final class WebBox extends WidgetBox {
             // ({@link Box#drawChildren}): it records its drawing anew.
             if (p instanceof Box) ((View) p).invalidate();
         }
+        // Out of the window (a covered page) it heard nothing of a change.
+        appearanceChanged();
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        appearanceChanged();
+    }
+
+    /** The appearance shown changed (the system's, or the app's): the page's follows. */
+    void appearanceChanged() {
+        if (!disposed && !processGone) web.setNight(mounter.night());
     }
 
     /**
@@ -162,25 +280,8 @@ final class WebBox extends WidgetBox {
                 + " s.textContent = 'html { overflow: hidden !important; }';"
                 + " document.documentElement.appendChild(s); } }"
                 + " if (document.documentElement) apply();"
-                + " else document.addEventListener('readystatechange', apply, { once: true }); })();"
-                + (scrollable ? "" : KEPT_DRAGS);
+                + " else document.addEventListener('readystatechange', apply, { once: true }); })();";
     }
-
-    /**
-     * {@code scrollable={false}}: tells {@link Drags} when the page leaves a drag to enclosing scroll views. The
-     * page keeps it, as WebKit's on iOS, when its handlers cancel the {@code touchstart} or the first
-     * {@code touchmove} ({@code preventDefault}) or the touch starts in an element with
-     * {@code touch-action: none}. Passive listeners on the window, the last to hear a bubbling event, so the
-     * page's own handlers have run; installed once per document.
-     */
-    private static final String KEPT_DRAGS = "(function () { if (window.__nshDrags) return; window.__nshDrags = true;"
-            + " var told = false;"
-            + " function kept(e) { if (e.defaultPrevented) return true;"
-            + " for (var n = e.target; n && n.nodeType === 1; n = n.parentElement)"
-            + " if (getComputedStyle(n).touchAction === 'none') return true; return false; }"
-            + " addEventListener('touchstart', function (e) { told = kept(e); }, { passive: true });"
-            + " addEventListener('touchmove', function (e) { if (told) return; told = true;"
-            + " if (!e.defaultPrevented) nshDrags.left(); }, { passive: true }); })();";
 
     private static final String NO_SCROLL = noScroll(false);
 
@@ -205,9 +306,9 @@ final class WebBox extends WidgetBox {
      * and shows what it has instead.
      */
     static Box make(Context context, Mounter mounter, int id) {
-        WebView web;
+        Page web;
         try {
-            web = new WebView(context);
+            web = new Page(context, mounter.night());
         } catch (RuntimeException e) {
             android.util.Log.w("nsh", "WebView is not available: " + e);
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code"},
@@ -216,19 +317,6 @@ final class WebBox extends WidgetBox {
             return new Box(context, mounter, id);
         }
         return new WebBox(context, mounter, id, web);
-    }
-
-    /** {@link #KEPT_DRAGS}, from the page on a binder thread. */
-    private final class Drags {
-        /** The page left the drag under way: enclosing scroll views may take it. */
-        @JavascriptInterface
-        public void left() {
-            post(() -> {
-                if (!awaitingPage || disposed) return;
-                awaitingPage = false;
-                web.getParent().requestDisallowInterceptTouchEvent(false);
-            });
-        }
     }
 
     /** Called from the page on a binder thread. */
@@ -253,7 +341,11 @@ final class WebBox extends WidgetBox {
             if (disposed || processGone) return true;
             if (!request.isForMainFrame()) return false;
             String url = request.getUrl().toString();
-            if (mounter.allowsWebview(url, allowOrigin, allowNavigation)) return false;
+            if (mounter.allowsWebview(url, allowOrigin, allowNavigation)) {
+                // A link to the inline document's own URL (its base URL) loads a document of the network, not it.
+                if (url.equals(inlineUrl)) inlineUrl = null;
+                return false;
+            }
             android.util.Log.w("nsh", "web view navigation to " + url + " is not granted");
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code", "url"},
                     new Object[] {"navigation to " + url + " is not granted", "ERR_ACCESS_DENIED", url});
@@ -265,7 +357,12 @@ final class WebBox extends WidgetBox {
             if (disposed || processGone) return;
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The document navigated");
             applyNoScroll(view);
-            if (injectedBefore != null) view.evaluateJavascript(injectedBefore, null);
+            boolean inline = inlinePending || (inlineUrl != null && inlineUrl.equals(url));
+            if (inlinePending) {
+                inlinePending = false;
+                inlineUrl = url;
+            }
+            if (injectedBefore != null && startScript == null && !inline) view.evaluateJavascript(injectedBefore, null);
             state(Native.LOAD_START, url, true);
         }
 
@@ -502,8 +599,9 @@ final class WebBox extends WidgetBox {
     @SuppressWarnings("deprecation") // setSaveFormData: still honored before Android 8.
     void configure(Object[] source, String injected, String injectedBefore, String userAgent,
             boolean scrollable, boolean javaScriptEnabled, boolean incognito, boolean zoomable,
-            String allowOrigin, String allowNavigation) {
+            String allowOrigin, String allowNavigation, boolean deferDownloads) {
         if (disposed) return;
+        this.deferDownloads = deferDownloads;
         boolean revived = processGone;
         if (processGone && !revive()) return;
         if (!javaScriptEnabled) cancelEvaluations("ERR_NSH_WEBVIEW_SCRIPT", "JavaScript is disabled");
@@ -520,7 +618,9 @@ final class WebBox extends WidgetBox {
         boolean scriptsChanged = !Objects.equals(injected, this.injected)
                 || !Objects.equals(injectedBefore, this.injectedBefore);
         this.injected = injected;
+        boolean beforeChanged = !Objects.equals(injectedBefore, this.injectedBefore);
         this.injectedBefore = injectedBefore;
+        if (beforeChanged) setStartScript();
         // The page shown takes the change now; pages loaded later as they start.
         if (this.source != null && scrollable != this.scrollable) web.evaluateJavascript(noScroll(scrollable), null);
         this.scrollable = scrollable;
@@ -556,12 +656,50 @@ final class WebBox extends WidgetBox {
         settings.setDisplayZoomControls(false);
     }
 
+    /** Before a page loads: the script counts from the next document on. */
+    private void setStartScript() {
+        if (startScript != null) startScript.remove();
+        startScript = injectedBefore == null ? null : WebStartScript.add(web, injectedBefore);
+    }
+
     private void loadSource() {
         switch ((int) source[0]) {
-            case 1: web.loadUrl((String) source[1]); break;
-            case 2: web.loadDataWithBaseURL((String) source[2], (String) source[1], "text/html", "UTF-8", null); break;
+            case 1:
+                inlinePending = false;
+                inlineUrl = null;
+                web.loadUrl((String) source[1]);
+                break;
+            case 2:
+                String html = (String) source[1];
+                inlinePending = injectedBefore != null && startScript == null;
+                inlineUrl = null;
+                if (inlinePending) html = withBefore(html, injectedBefore);
+                web.loadDataWithBaseURL((String) source[2], html, "text/html", "UTF-8", null);
+                break;
             default: break;
         }
+    }
+
+    /**
+     * A doctype at the start of a document, after a byte order mark, spaces and comments, which nothing but those
+     * may come before (quirks mode otherwise).
+     */
+    private static final java.util.regex.Pattern DOCTYPE = java.util.regex.Pattern.compile(
+            "^\\uFEFF?(?:\\s|<!--.*?-->)*<!doctype[^>]*>",
+            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
+    private static final java.util.regex.Pattern SCRIPT_END =
+            java.util.regex.Pattern.compile("</script", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /**
+     * {@code html} with {@code script} as its first script, after its doctype, as the web backend writes it: for a
+     * WebView without {@link WebStartScript}, where {@code evaluateJavascript} in {@code onPageStarted} runs
+     * after the document's first scripts.
+     */
+    static String withBefore(String html, String script) {
+        java.util.regex.Matcher doctype = DOCTYPE.matcher(html);
+        int at = doctype.find() ? doctype.end() : 0;
+        String tag = "<script>" + SCRIPT_END.matcher(script).replaceAll("<\\\\/script") + "</script>";
+        return html.substring(0, at) + tag + html.substring(at);
     }
 
     /**
@@ -570,9 +708,9 @@ final class WebBox extends WidgetBox {
      */
     @SuppressWarnings("deprecation") // setSaveFormData, as in configure.
     private boolean revive() {
-        WebView fresh;
+        Page fresh;
         try {
-            fresh = new WebView(getContext());
+            fresh = new Page(getContext(), mounter.night());
         } catch (RuntimeException e) {
             android.util.Log.w("nsh", "WebView is not available: " + e);
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code"},
@@ -592,6 +730,9 @@ final class WebBox extends WidgetBox {
         if (zoomable) zoom(settings);
         settings.setJavaScriptEnabled(javaScriptEnabled);
         if (userAgent != null) settings.setUserAgentString(userAgent);
+        // The former one went with the WebView it was added to.
+        startScript = null;
+        setStartScript();
         fresh.setVerticalScrollBarEnabled(scrollable);
         fresh.setHorizontalScrollBarEnabled(scrollable);
         return true;
@@ -631,6 +772,72 @@ final class WebBox extends WidgetBox {
         if (processGone && !revive()) return;
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The document navigated");
         web.loadUrl(url, headers);
+    }
+
+    /**
+     * Command 75 of `Mounter.command` ({@code sendInput}): input for the page as the user's own, so its events are
+     * trusted. {@code what}: 0 a tap at ({@code x}, {@code y}) of the viewport, in CSS pixels, 1 {@code text} typed,
+     * 2 Enter, 3 Tab, 4 Escape, 5 Backspace. It goes to the page's view, not through the window: the app's own
+     * touch and key handling never sees it. The web view takes the focus, as it does when the user taps it.
+     */
+    void sendInput(int what, float x, float y, String text) {
+        if (disposed || processGone) return;
+        if (!web.hasFocus()) web.requestFocus();
+        switch (what) {
+            case 0: tap(x, y); break;
+            case 1: type(text); break;
+            case 2: key(KeyEvent.KEYCODE_ENTER, 0); break;
+            case 3: key(KeyEvent.KEYCODE_TAB, 0); break;
+            case 4: key(KeyEvent.KEYCODE_ESCAPE, 0); break;
+            case 5: key(KeyEvent.KEYCODE_DEL, 0); break;
+            default: break;
+        }
+    }
+
+    /** A finger down and up at a point of the viewport. */
+    @SuppressWarnings("deprecation") // getScale: onScaleChanged, its replacement, does not tell the first scale.
+    private void tap(float x, float y) {
+        // Pixels per CSS pixel: the display's density at the page's own scale.
+        float scale = web.getScale();
+        long now = SystemClock.uptimeMillis();
+        for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+            MotionEvent e = MotionEvent.obtain(now, now, action, x * scale, y * scale, 0);
+            e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            web.onTouchEvent(e);
+            e.recycle();
+        }
+    }
+
+    /**
+     * Types {@code text} into what has the page's focus: each character on the US layout's key for it, and what no
+     * US key types ({@code é}, CJK, emoji) on no key, as an input method commits it.
+     */
+    private void type(String text) {
+        KeyCharacterMap layout = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        for (int i = 0; i < text.length(); ) {
+            int c = text.codePointAt(i);
+            i += Character.charCount(c);
+            KeyEvent key = c == '\r' ? null : WebKeys.typing(layout, c);
+            if (c == '\r') {
+                // A CR LF is one line break.
+                if (i >= text.length() || text.charAt(i) != '\n') key(KeyEvent.KEYCODE_ENTER, 0);
+            } else if (key != null) {
+                key(key.getKeyCode(), key.getMetaState());
+            } else {
+                // The connection of the page's focused field (WebView keeps one); none: nothing takes text.
+                InputConnection field = web.onCreateInputConnection(new EditorInfo());
+                if (field != null) field.commitText(new String(Character.toChars(c)), 1);
+            }
+        }
+    }
+
+    /** A key's down and up, with its scan code: WebView names {@code KeyboardEvent.code} by it. */
+    private void key(int code, int meta) {
+        long now = SystemClock.uptimeMillis();
+        for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+            web.dispatchKeyEvent(new KeyEvent(now, now, action, code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    WebKeys.scanCode(code), 0, InputDevice.SOURCE_KEYBOARD));
+        }
     }
 
     /** Starts a request without exposing a page-to-native bridge. */
@@ -740,11 +947,44 @@ final class WebBox extends WidgetBox {
         }
     }
 
+    /** The web view a still of the box is taken of ({@link Mounter#freezeDeleted}), or null when it has none. */
+    View stillOf() {
+        return disposed || processGone ? null : web;
+    }
+
+    /**
+     * Deleted while its page still shows leaving ({@link Mounter#delete}), as the batch ends: the web view stops and
+     * goes at once, its media, scripts and frames included, and tells the app nothing more. {@code still}, a still of
+     * what it showed, takes its place until the box is taken down; with none, the box shows only its own look
+     * meanwhile.
+     */
+    void freeze(Frozen still) {
+        if (disposed) return;
+        leaveFullScreen();
+        if (still != null) {
+            frozen = still;
+            web.onPause();
+            replaceWidget(still);
+        }
+        dispose();
+    }
+
     void destroy() {
+        // Taken down after it froze: its still goes now, the web view went then.
+        if (frozen != null) {
+            frozen.release();
+            frozen = null;
+        }
+        dispose();
+    }
+
+    /** Stops the web view and lets it go. */
+    private void dispose() {
         if (disposed) return;
         leaveFullScreen();
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web view was disposed");
         disposed = true;
+        downloads.dispose();
         evaluationHandler.removeCallbacksAndMessages(null);
         if (!processGone) {
             web.stopLoading();

@@ -23,7 +23,7 @@ import { toast } from './toastStore';
 import { cleanup, computed, effect, inputAction, keymap, signal, Text, untracked, View } from 'nsh';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Signal } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { useHost } from './host';
 import {
   canRegenerateFromText,

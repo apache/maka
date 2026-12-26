@@ -722,7 +722,7 @@ fn is_word_char(c: char) -> bool {
 }
 
 /// `text` with `\r\n` and `\r` turned into `\n`.
-fn normalize(text: &str) -> Cow<'_, str> {
+pub(super) fn normalize(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') {
         return Cow::Borrowed(text);
     }

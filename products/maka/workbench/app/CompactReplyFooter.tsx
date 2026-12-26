@@ -65,7 +65,12 @@ export function CompactReplyFooter(props: {
             const at = props.at;
             return isValidMessageTimestamp(at) ? messageDateTime(at) : undefined;
           })}
-          style={{ ...captionTextStyle, color: C.muted, flexShrink: 1 }}
+          style={{
+            ...captionTextStyle,
+            color: C.muted,
+            flexShrink: 1,
+            fontVariant: ['tabular-nums'],
+          }}
         >
           {details()}
         </Text>

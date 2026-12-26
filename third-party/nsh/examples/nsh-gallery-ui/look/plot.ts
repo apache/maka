@@ -65,5 +65,5 @@ export const plotAxisText = (): TextStyle => ({ fontSize: 10.5, fontFamily: mono
 /** A floating tooltip's card: the menu's surface, 10-point corners. */
 export const plotTooltip = (): ViewStyle => ({ ...finish.menu, borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, gap: 6 });
 
-/** A tooltip's title over its values: a small, monospaced, muted label. */
-export const plotTooltipTitle = (): TextStyle => ({ fontSize: 10, fontFamily: mono, letterSpacing: 0.8, color: colors.muted });
+/** A tooltip's title over its values: a small, muted label, in sentence case. */
+export const plotTooltipTitle = (): TextStyle => ({ fontSize: 11, fontWeight: "600", color: colors.muted, fontVariant: ["tabular-nums"] });

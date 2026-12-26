@@ -1244,6 +1244,106 @@ fn a_gradient_fills_each_cell_with_its_color_there() {
 }
 
 #[component]
+fn ClippedRamp() -> impl IntoElement {
+    let ramp = |label| {
+        text(label)
+            .w(px(160.0))
+            .bg_linear_to_r()
+            .gradient_from(nsh_core::color::rgb(0x000000))
+            .gradient_to(nsh_core::color::rgb(0xffffff))
+            .bg_clip_text()
+    };
+    view()
+        .flex_1()
+        .child(ramp("abcdefghijklmnopqrst").text_color(nsh_core::Color::TRANSPARENT))
+        .child(ramp("covered").text_color(nsh_core::color::rgb(0x3b82f6)))
+        .child(ramp("tinted under text").text_color(nsh_core::color::rgb(0xff0000).opacity(0.5)))
+        .child(text("ready"))
+}
+
+#[test]
+fn a_gradient_clipped_to_text_colors_its_glyphs() {
+    for depth in [
+        ColorDepth::TrueColor,
+        ColorDepth::Ansi256,
+        ColorDepth::Ansi16,
+        ColorDepth::Monochrome,
+    ] {
+        let (mut view, rx) = surfaces_at(depth);
+        let mut terminal = Terminal::new(TestBackend::new(24, 5)).unwrap();
+        view.load(App::Rust(Root::new::<ClippedRamp>(|| ())))
+            .unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "ready");
+        let buffer = terminal.backend().buffer();
+        for x in 0..20 {
+            assert_eq!(buffer[(x, 0)].bg, Color::Reset, "{depth:?}: no box at {x}");
+            assert!(
+                !buffer[(x, 0)].modifier.contains(Modifier::HIDDEN),
+                "{depth:?}: the glyph at {x} shows"
+            );
+        }
+        let (left, right) = (buffer[(0, 0)].fg, buffer[(19, 0)].fg);
+        match depth {
+            ColorDepth::TrueColor => {
+                let (Color::Rgb(left, ..), Color::Rgb(right, ..)) = (left, right) else {
+                    panic!("{left:?}, {right:?}");
+                };
+                assert!(left < 20 && right > 235, "black to white: {left}, {right}");
+            }
+            ColorDepth::Ansi256 => assert_ne!(left, right),
+            _ => {}
+        }
+        let covered = row_of(buffer, "covered");
+        assert_eq!(
+            buffer[(0, covered)].fg,
+            buffer[(6, covered)].fg,
+            "{depth:?}: the text's own color covers the gradient"
+        );
+        if depth == ColorDepth::TrueColor {
+            // Half red over the ramp's dark start.
+            let tinted = row_of(buffer, "tinted");
+            let Color::Rgb(red, green, blue) = buffer[(0, tinted)].fg else {
+                panic!("{:?}", buffer[(0, tinted)].fg);
+            };
+            assert!(
+                (110..160).contains(&red) && green < 20 && blue < 20,
+                "a translucent color tints it: {red}, {green}, {blue}"
+            );
+        }
+    }
+}
+
+#[component]
+fn ClippedFade() -> impl IntoElement {
+    view()
+        .flex_1()
+        .child(
+            text("abcdefghijklmnopqrst")
+                .w(px(160.0))
+                .text_color(nsh_core::Color::TRANSPARENT)
+                .bg_linear_to_r()
+                .gradient_from(nsh_core::color::rgb(0xffffff))
+                .gradient_to(nsh_core::Color::TRANSPARENT)
+                .bg_clip_text(),
+        )
+        .child(text("ready"))
+}
+
+#[test]
+fn a_clipped_fade_dims_its_glyphs_without_surfaces() {
+    let (mut view, rx) = surface_with(ColorScheme::Dark, ColorDepth::Ansi16);
+    let mut terminal = Terminal::new(TestBackend::new(24, 3)).unwrap();
+    view.load(App::Rust(Root::new::<ClippedFade>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let buffer = terminal.backend().buffer();
+    let dim = |x| buffer[(x, 0)].modifier.contains(Modifier::DIM);
+    assert!(!dim(0), "the start is bright");
+    let first = (0..20).find(|&x| dim(x)).expect("the fade dims");
+    assert!((first..20).all(dim), "and stays dim to its end");
+}
+
+#[component]
 fn Fill() -> impl IntoElement {
     view()
         .flex_1()

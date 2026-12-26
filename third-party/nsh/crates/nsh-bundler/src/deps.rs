@@ -17,11 +17,12 @@ use std::{
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        BindingPattern, CallExpression, Expression, ImportDeclarationSpecifier, ImportExpression,
-        Statement, VariableDeclarationKind,
+        BindingPattern, CallExpression, Expression, IdentifierReference,
+        ImportDeclarationSpecifier, ImportExpression, Statement, VariableDeclarationKind,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
+    semantic::{Scoping, SemanticBuilder, SymbolId},
     span::SourceType,
 };
 use oxc_resolver::{AliasValue, ResolveError, ResolveOptions, Resolver};
@@ -335,10 +336,17 @@ fn scan_file(path: &Path) -> FileScan {
         };
     }
 
+    let scoping = SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic
+        .into_scoping();
+
     // Static imports/re-exports and top-level `const` string literals only
-    // live in `program.body`; scan them once without walking the full AST.
+    // live in `program.body`; resolve them by lexical `SymbolId` so local
+    // bindings shadowing a top-level `const` or `open` import are distinguished.
     let mut visitor = DepVisitor {
         file_name: display_name(path),
+        scoping,
         consts: HashMap::new(),
         open_idents: HashSet::new(),
         open_namespaces: HashSet::new(),
@@ -355,14 +363,14 @@ fn scan_file(path: &Path) -> FileScan {
                             ImportDeclarationSpecifier::ImportSpecifier(named)
                                 if named.imported.name().as_str() == "open" =>
                             {
-                                visitor
-                                    .open_idents
-                                    .insert(named.local.name.as_str().to_owned());
+                                if let Some(sym) = named.local.symbol_id.get() {
+                                    visitor.open_idents.insert(sym);
+                                }
                             }
                             ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
-                                visitor
-                                    .open_namespaces
-                                    .insert(ns.local.name.as_str().to_owned());
+                                if let Some(sym) = ns.local.symbol_id.get() {
+                                    visitor.open_namespaces.insert(sym);
+                                }
                             }
                             _ => {}
                         }
@@ -384,13 +392,15 @@ fn scan_file(path: &Path) -> FileScan {
             Statement::VariableDeclaration(it) => {
                 let is_const = it.kind == VariableDeclarationKind::Const;
                 for decl in &it.declarations {
-                    if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                    if let BindingPattern::BindingIdentifier(id) = &decl.id
+                        && let Some(sym) = id.symbol_id.get()
+                    {
                         let value = is_const
                             .then(|| decl.init.as_ref().and_then(static_string_expr))
                             .flatten();
                         visitor
                             .consts
-                            .entry(id.name.as_str().to_owned())
+                            .entry(sym)
                             .and_modify(|existing| *existing = None)
                             .or_insert(value);
                     }
@@ -406,11 +416,12 @@ fn scan_file(path: &Path) -> FileScan {
 
 struct DepVisitor {
     file_name: String,
+    scoping: Scoping,
     /// `Some(value)` if bound once at module scope as a `const` string
     /// literal, `None` if ambiguous or non-string.
-    consts: HashMap<String, Option<String>>,
-    open_idents: HashSet<String>,
-    open_namespaces: HashSet<String>,
+    consts: HashMap<SymbolId, Option<String>>,
+    open_idents: HashSet<SymbolId>,
+    open_namespaces: HashSet<SymbolId>,
     scan: FileScan,
 }
 
@@ -448,21 +459,35 @@ impl<'a> Visit<'a> for DepVisitor {
 }
 
 impl DepVisitor {
+    fn resolve_symbol(&self, id: &IdentifierReference<'_>) -> Option<SymbolId> {
+        id.reference_id
+            .get()
+            .and_then(|ref_id| self.scoping.get_reference(ref_id).symbol_id())
+    }
+
     fn is_open_callee(&self, callee: &Expression<'_>) -> bool {
         match callee.get_inner_expression() {
-            Expression::Identifier(id) => self.open_idents.contains(id.name.as_str()),
+            Expression::Identifier(id) => self
+                .resolve_symbol(id)
+                .is_some_and(|sym| self.open_idents.contains(&sym)),
             Expression::StaticMemberExpression(member) => {
                 member.property.name.as_str() == "open"
                     && matches!(
                         member.object.get_inner_expression(),
-                        Expression::Identifier(id) if self.open_namespaces.contains(id.name.as_str())
+                        Expression::Identifier(id)
+                            if self
+                                .resolve_symbol(id)
+                                .is_some_and(|sym| self.open_namespaces.contains(&sym))
                     )
             }
             Expression::ComputedMemberExpression(member) => {
                 static_string_expr(&member.expression).as_deref() == Some("open")
                     && matches!(
                         member.object.get_inner_expression(),
-                        Expression::Identifier(id) if self.open_namespaces.contains(id.name.as_str())
+                        Expression::Identifier(id)
+                            if self
+                                .resolve_symbol(id)
+                                .is_some_and(|sym| self.open_namespaces.contains(&sym))
                     )
             }
             _ => false,
@@ -472,7 +497,9 @@ impl DepVisitor {
     fn eval_string(&self, expr: &Expression<'_>) -> Option<String> {
         let expr = expr.get_inner_expression();
         static_string_expr(expr).or_else(|| match expr {
-            Expression::Identifier(id) => self.consts.get(id.name.as_str()).cloned().flatten(),
+            Expression::Identifier(id) => self
+                .resolve_symbol(id)
+                .and_then(|sym| self.consts.get(&sym).cloned().flatten()),
             _ => None,
         })
     }
@@ -723,6 +750,95 @@ mod tests {
             !deps.files.contains(&logo15x_2x),
             "already-suffixed @1.5x import must not generate nested variants"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn respects_lexical_shadowing_for_consts_and_open_imports() {
+        let dir = temp_dir("lexical-shadowing");
+        write(&dir, "nsh.json", "{}");
+        let app = write(
+            &dir,
+            "App.tsx",
+            "export default function App() { return null; }\n",
+        );
+
+        // 1. A parameter shadowing a top-level `const` passed to `open()` is
+        // dynamic and must mark the test opaque instead of resolving to App.tsx.
+        let shadowed_open_arg = write(
+            &dir,
+            "shadowed-open-arg.test.tsx",
+            concat!(
+                "import { open } from 'nsh/test';\n",
+                "const entry = './App.tsx';\n",
+                "function run(entry: string) { return open(entry); }\n",
+                "void entry; void run;\n",
+            ),
+        );
+
+        // 2. A block-scoped binding shadowing a top-level `const` passed to
+        // `import()` is also dynamic and must mark the test opaque.
+        let shadowed_import_arg = write(
+            &dir,
+            "shadowed-import-arg.test.tsx",
+            concat!(
+                "const target = './App.tsx';\n",
+                "async function load(flag: boolean) {\n",
+                "  let target = flag ? './App.tsx' : './Other.tsx';\n",
+                "  return import(target);\n",
+                "}\n",
+                "void target; void load;\n",
+            ),
+        );
+
+        // 3. A local parameter shadowing imported `open` (or namespace `T`) is
+        // not `nsh/test`'s `open()` and must not falsely mark the test opaque.
+        let shadowed_open_callee = write(
+            &dir,
+            "shadowed-open-callee.test.tsx",
+            concat!(
+                "import { open } from 'nsh/test';\n",
+                "import * as T from 'nsh/test';\n",
+                "const entry = './App.tsx';\n",
+                "function fake(open: (s: string) => void, T: { open(s: string): void }, p: string) {\n",
+                "  open(p);\n",
+                "  T.open(p);\n",
+                "}\n",
+                "open(entry);\n",
+                "void fake;\n",
+            ),
+        );
+
+        let graph = trace_test_files(
+            &dir,
+            &[
+                shadowed_open_arg.clone(),
+                shadowed_import_arg.clone(),
+                shadowed_open_callee.clone(),
+            ],
+            &[],
+        )
+        .unwrap();
+
+        assert!(
+            graph[&shadowed_open_arg].opaque.is_some(),
+            "shadowed parameter in open(entry) must be opaque: {:?}",
+            graph[&shadowed_open_arg]
+        );
+        assert!(
+            graph[&shadowed_import_arg].opaque.is_some(),
+            "shadowed block binding in import(target) must be opaque: {:?}",
+            graph[&shadowed_import_arg]
+        );
+
+        let clean = &graph[&shadowed_open_callee];
+        assert!(
+            clean.opaque.is_none(),
+            "shadowed local open/T.open must not mark test opaque: {:?}",
+            clean.opaque
+        );
+        assert!(clean.files.contains(&app));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

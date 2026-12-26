@@ -69,3 +69,5 @@ export function sideQuestionsAt<T extends Pick<AgentSession, 'branch'>>(
     })
     .reverse();
 }
+
+export { hasSettledSideAnswer } from './sideQuestionAnchors.ts';

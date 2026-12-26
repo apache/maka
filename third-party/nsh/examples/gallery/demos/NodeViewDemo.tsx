@@ -36,7 +36,7 @@ function StockTag(props: RichNodeViewProps) {
         borderRadius: 5,
         backgroundColor: alpha(colors.accent, 0.1),
         borderWidth: 1,
-        borderColor: props.selected ? colors.accent : "transparent",
+        borderColor: props.selected ? colors.text : "transparent",
       }}
     >
       <Text style={{ fontWeight: "600", color: colors.accent }}>{`$${props.node.attrs.symbol}`}</Text>
@@ -63,7 +63,7 @@ function StockCard(props: RichNodeViewProps) {
         padding: 16,
         borderRadius: 12,
         borderWidth: 1,
-        borderColor: props.selected ? colors.accent : colors.border,
+        borderColor: props.selected ? colors.text : colors.border,
       }}
     >
       <View style={{ flex: 1, gap: 2 }}>

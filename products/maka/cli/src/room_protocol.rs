@@ -796,7 +796,7 @@ impl RoomHome {
                     incoming = endpoint.accept() => {
                         let incoming = incoming.ok_or("Room endpoint closed")?;
                         let Ok(permit) = slots.clone().try_acquire_owned() else {
-                            let _ = incoming.refuse();
+                            incoming.refuse();
                             continue;
                         };
                         let home = home.clone();

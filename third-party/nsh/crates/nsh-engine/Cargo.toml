@@ -49,7 +49,7 @@ serde_json.workspace = true
 sha2.workspace = true
 nsh-js = { workspace = true, optional = true }
 crossbeam-channel.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 ureq = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 nsh-gpu = { workspace = true, optional = true }

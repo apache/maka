@@ -21,7 +21,7 @@ import { Button, textTooltip } from './ui';
 import { errorText, message as uiMessage, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { keymap } from 'nsh';
 import { Clipboard } from 'nsh';
 import { platform } from 'nsh';
@@ -34,7 +34,7 @@ import type {
   ComposerSendStatus,
   ComposerSession,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { queueOrder, type QueueMove } from './queueOrder';
+import { queueOrder, visibleQueuedEntries, type QueueMove } from './queueOrder';
 import { PendingMessage } from './PendingMessage';
 import {
   C,
@@ -99,16 +99,7 @@ export function createMessagesDock(
   const connected = session.connected;
   const order = computed(() => queueOrder(queue.snapshot()));
   const sends = computed(() => session.sends());
-  const items = computed(
-    () =>
-      queue
-        .snapshot()
-        ?.entries.filter(
-          (row) =>
-            (row.kind === 'followup' || row.kind === 'held') &&
-            row.origin?.kind !== 'session_completion',
-        ) ?? [],
-  );
+  const items = computed(() => visibleQueuedEntries(queue.snapshot()));
   type Message =
     | { kind: 'send'; id: string; status: ComposerSendStatus }
     | { kind: 'queued'; id: string; entry: ReturnType<typeof items>[number] };

@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { currencyRate } from './exchangeRates.ts';
 import type { ExchangeRatesSnapshot } from './currency.ts';
 
 export const EXCHANGE_RATES_STORAGE_KEY = 'maka.calculator.exchange-rates.v1';
@@ -24,7 +25,6 @@ export const EXCHANGE_RATES_TTL_MS = 6 * 60 * 60 * 1000;
 export const EXCHANGE_RATES_FAILURE_COOLDOWN_MS = 60 * 1000;
 
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const CURRENCY_CODE_PATTERN = /^[A-Z]{3}$/;
 
 export interface ExchangeRatesStorage {
   getItem(key: string): Promise<string | null>;
@@ -90,10 +90,8 @@ export function parseStoredExchangeRates(
 
   const cleanRates: Record<string, number> = Object.create(null);
   for (const [code, value] of Object.entries(candidate.rates as Record<string, unknown>)) {
-    const normalized = code.trim().toUpperCase();
-    if (!CURRENCY_CODE_PATTERN.test(normalized)) continue;
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) continue;
-    cleanRates[normalized] = value;
+    const valid = currencyRate(code, value);
+    if (valid) cleanRates[valid.code] = valid.rate;
   }
   cleanRates.USD = 1;
   if (Object.keys(cleanRates).length <= 1) {

@@ -89,7 +89,7 @@ fn rebase_endpoints(
     } = selection;
     let product_managed = !product_methods.is_empty();
     let mut changes = Vec::new();
-    // A new default is not a grant. Only existing routes can follow their baseline.
+    // Only existing routes can follow their baseline.
     for (name, before) in previous {
         let Some(current) = endpoints.get_mut(name) else {
             continue;
@@ -105,6 +105,24 @@ fn rebase_endpoints(
                     current.import.clone_from(&after.import);
                     changes.push(format!(
                         "/publication/endpoints/{path}: follow current product binding"
+                    ));
+                    continue;
+                }
+
+                // Management stays explicitly scoped: migrate only this exact default delta.
+                if product_managed
+                    && name == "management"
+                    && current.grant.recovery == before.grant.recovery
+                    && current.grant.recovery == after.grant.recovery
+                    && current.grant.methods == before.grant.methods
+                    && !before.grant.methods.contains("roomSpaces")
+                    && after.grant.methods.contains("roomSpaces")
+                    && after.grant.methods.len() == before.grant.methods.len() + 1
+                    && before.grant.methods.is_subset(&after.grant.methods)
+                {
+                    current.grant.methods.insert("roomSpaces".into());
+                    changes.push(format!(
+                        "/publication/endpoints/{path}/grant/methods: add roomSpaces"
                     ));
                 }
             }

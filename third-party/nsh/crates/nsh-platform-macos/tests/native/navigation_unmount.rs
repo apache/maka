@@ -55,6 +55,8 @@ fn Navigator() -> impl IntoElement {
                             nav_page()
                                 .key("detail")
                                 .test_id("detail-page")
+                                // Pages come in at once here by default.
+                                .animation(ScreenAnimation::Slide)
                                 .child(text("Detail"))
                         },
                     )),

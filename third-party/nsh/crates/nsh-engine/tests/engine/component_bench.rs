@@ -229,7 +229,7 @@ impl App {
         let mut items = Vec::new();
         for _ in 0..8 {
             let t = Instant::now();
-            self.host.take_ops(&mut self.ops);
+            self.ops.extend(self.host.take_ops().ops);
             self.ops_applied += self.ops.len();
             for op in self.ops.drain(..) {
                 self.core.apply(op).unwrap();

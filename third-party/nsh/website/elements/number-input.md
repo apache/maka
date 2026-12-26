@@ -88,6 +88,9 @@ The value is a number, or `null` for an empty field. The app owns it with `value
 as for every control of `nsh/base`; or it leaves the value to the input with `defaultValue`, and hears the changes all
 the same.
 
+`null` from the start is the same as no `value`: the input keeps its own value, from `defaultValue`, until the app
+passes a number. From then on `null` empties the field.
+
 The field's text and the value are kept apart where they must be, so the user can type freely:
 
 - `onChange` reports the number the text reads as whenever that number changes: `null` while the text reads as none
@@ -130,7 +133,7 @@ The field takes:
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `value` | `.value(..)` | `number \| null` | none | The value (controlled): a number, or `null` for an empty field. The app sets the one `onChange` reports. |
+| `value` | `.value(..)` | `number \| null` | none | The value (controlled): a number, or `null` for an empty field once a number has been passed (`null` from the start is the same as no `value`, keeping `defaultValue`). The app sets the one `onChange` reports. |
 | `defaultValue` | `.default_value(..)` | `number \| null` | none | The value at first while `value` is not set; the input then keeps its own. |
 | `min` | `.min(..)` | `number` | none | The smallest value: steps stop at it, a typed value below it is held to it when the field is left. |
 | `max` | `.max(..)` | `number` | none | The largest value, as `min` from above; one below `min` is `min`. |

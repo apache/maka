@@ -37,6 +37,13 @@ use std::{
 mod filter;
 pub(crate) mod mounts;
 
+fn launch_snapshot(policy: &Compiled) -> Result<Option<Compiled>, Error> {
+    if policy.policy().deny_globs.is_empty() {
+        return Ok(None);
+    }
+    policy.process_snapshot()?.compile().map(Some)
+}
+
 pub(crate) fn prepare(
     policy: &Compiled,
     network: &Network,
@@ -48,9 +55,10 @@ pub(crate) fn prepare(
             "install bubblewrap 0.11 or newer at /usr/bin/bwrap".into(),
         ));
     }
-    let policy = policy.process_snapshot()?.compile()?;
+    let snapshot = launch_snapshot(policy)?;
+    let policy = snapshot.as_ref().unwrap_or(policy);
     let mut registry = mounts::Registry::open(cwd)?;
-    let (mut args, mut files) = match arguments(&policy, network, &mut registry, cwd, directory) {
+    let (mut args, mut files) = match arguments(policy, network, &mut registry, cwd, directory) {
         Ok(prepared) => prepared,
         Err(error) => {
             registry
@@ -286,4 +294,70 @@ fn sealed(bytes: &[u8]) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filesystem::{Policy, Rule};
+
+    #[test]
+    fn no_globs_reuses_the_compiled_policy() {
+        let policy = Policy {
+            default: Access::Read,
+            rules: vec![
+                Rule::subtree("/work", Access::Write),
+                Rule::subtree("/work/private", Access::Deny),
+                Rule::exact("/work/private/public", Access::Read),
+                Rule::exact("/work/locked", Access::Read),
+                Rule::exact("/work/locked", Access::Deny),
+            ],
+            deny_globs: Vec::new(),
+        }
+        .compile()
+        .unwrap();
+        let snapshot = launch_snapshot(&policy).unwrap();
+        assert!(snapshot.is_none());
+        let previous = policy.process_snapshot().unwrap().compile().unwrap();
+        assert_eq!(policy.policy(), previous.policy());
+        for (path, expected) in [
+            ("/other", Access::Read),
+            ("/work/out", Access::Write),
+            ("/work/private/key", Access::Deny),
+            ("/work/private/public", Access::Read),
+            ("/work/locked", Access::Deny),
+        ] {
+            assert_eq!(policy.access(Path::new(path)), expected);
+            assert_eq!(previous.access(Path::new(path)), expected);
+        }
+    }
+
+    #[test]
+    fn glob_snapshot_refreshes_even_if_the_first_launch_has_no_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("new.secret");
+        let mut policy = Policy::uniform(Access::Read);
+        policy
+            .deny_globs
+            .push(format!("{}/*.secret", root.display()));
+        let compiled = policy.compile().unwrap();
+        let first = launch_snapshot(&compiled).unwrap().unwrap();
+        assert_eq!(first.access(&file), Access::Read);
+        std::fs::write(&file, b"data").unwrap();
+        let second = launch_snapshot(&compiled).unwrap().unwrap();
+        assert_eq!(second.access(&file), Access::Deny);
+        assert!(second.policy().deny_globs.is_empty());
+    }
+
+    #[test]
+    fn snapshot_error_is_propagated() {
+        let mut policy = Policy::uniform(Access::Read);
+        policy.deny_globs.push("/*.secret".into());
+        let compiled = policy.compile().unwrap();
+        assert!(matches!(
+            launch_snapshot(&compiled),
+            Err(Error::Unsupported(_))
+        ));
+    }
 }

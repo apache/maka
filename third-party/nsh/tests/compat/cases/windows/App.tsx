@@ -4,11 +4,13 @@
 // the steps after it are that case's.
 import { type JSX, View, mount, signal } from "nsh";
 import Backdrop from "./backdrop";
+import ImeView from "./ime-view";
 import MenuBar from "./menu-bar";
 import ModKeymapOverFocusedPointer from "./mod-keymap-over-focused-pointer";
 
 const cases: Record<string, () => JSX.Element> = {
   "backdrop": Backdrop,
+  "ime-view": ImeView,
   "menu-bar": MenuBar,
   "mod-keymap-over-focused-pointer": ModKeymapOverFocusedPointer,
 };

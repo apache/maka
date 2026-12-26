@@ -229,6 +229,8 @@ view.load(Bundle::source(code).into());
 
 `AppOptions::handoff` 把应用用 [`UrlScheme.setUrl`](../modules/nsh.md#handoff) 设置的地址交给系统，Handoff 可以在用户的其他设备上接着打开它。应用自己 scheme 的地址需要在 Info.plist 的 `NSUserActivityTypes` 中声明 `<bundle id>.url`。应用包声明了这个类型时（`nsh.json` 的 `"handoff": true`），`run_app` 会打开它。
 
+打包后的应用在 macOS 还在启动它时就开始运行代码，所以启动应用的链接（应用声明的 scheme、Web 链接或它打开的文档）可能在应用的代码运行之后、甚至首次渲染之后才到达，和运行中打开的链接一样。请在 [`UrlScheme.on("open")`](../modules/nsh.md#urlscheme)（文件用 [`Application.on("openFiles")`](../modules/nsh-desktop.md#打开文件)）里打开它，而不是在启动时读取 `UrlScheme.url()`。
+
 `AppOptions::notifications` 把进程的[通知](../modules/nsh.md#notifications)交给视图运行的应用：横幅、点击和角标都归它。默认关闭，这时嵌入应用的通知是 `unavailable`，你的应用的通知仍归你；`run_app` 会打开它。
 
 `AppOptions::login_item` 让 `run_app` 运行的应用拥有[登录项](../modules/nsh-desktop.md#登录时打开)：应用包的登录项
@@ -293,7 +295,7 @@ Escape、Option+Left、Cmd+[ 和鼠标的后退键会关闭最新的对话框或
 它单独显示在所有窗口最前面，在得到回答之前接收应用的输入，应用本身照常运行。不超过两个操作的提示框操作排成一行（取消操作在最左边，最后一个普通操作是
 Return 的默认操作）；更多操作以及操作表的操作按顺序竖排，取消操作在最后，没有默认操作；Escape 选择取消操作。
 
-视图的按下样式设置为 `cursor: "grabbing"` 时，鼠标按住后会立即显示闭合手形，指针静止时也一样。
+被按下的视图切换为 `cursor: "grabbing"` 时（用按下样式，或在自己的按下事件处理里设置），鼠标按住后会立即显示闭合手形，指针静止时也一样，并一直保持到松开鼠标按钮，指针移到别处也一样。
 原生拖动手势开始时（在 `onPanStart` 中）把视图切换为 `cursor: "grabbing"`，会一直显示闭合手形，直到松开鼠标按钮，指针移到别处也一样；松开后显示指针下方内容的光标。
 JS 响应器接管拖动后，指针下方设置了 `cursor: "grabbing"` 的视图可以在鼠标按钮仍按住时显示握手光标。
 拖动结束并移除该视图时，光标会根据指针下方的内容刷新。
