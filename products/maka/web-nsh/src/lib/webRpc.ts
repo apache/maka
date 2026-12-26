@@ -19,7 +19,12 @@
 
 import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/generated/methods.js';
 import type { HostUpdateRequest, HostUpdateStatus } from '../../../workbench/app/HostUpdates';
-import type { DirectorySnapshot, ServerHostEntry, WebTicket } from './api';
+import {
+  NetworkError,
+  type DirectorySnapshot,
+  type ServerHostEntry,
+  type WebTicket,
+} from './api.ts';
 
 type AgentMethods = ServiceMethods['agent'];
 type AgentMethodsByMode<M extends string> = {
@@ -54,11 +59,30 @@ export class HostOfflineError extends Error {
     code: 'host_offline' | 'host_revoked' | 'stream_closed' | 'disconnected',
     message: string,
     mirrorPath?: string,
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, cause !== undefined ? { cause } : undefined);
     this.name = 'HostOfflineError';
     this.code = code;
     this.mirrorPath = mirrorPath;
+  }
+}
+
+export class HostBindingRetiredError extends Error {
+  readonly code = 'binding_retired' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'HostBindingRetiredError';
+  }
+}
+
+export class HostEndpointUnavailableError extends Error {
+  readonly code = 'endpoint_unavailable' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'HostEndpointUnavailableError';
   }
 }
 
@@ -326,6 +350,7 @@ export interface WebRpcOptions {
   createWebSocket?: (url: string) => WebSocketLike;
   /** Called immediately when the Host disconnects or is revoked on the anchor channel. */
   onDisconnect?: (error: HostOfflineError) => void;
+  onInvalidate?: (error: Error) => void;
 }
 
 interface ConnectedPayload {
@@ -636,6 +661,7 @@ export class MakaWebRpcClient {
   private readonly wsFactory: (url: string) => WebSocketLike;
   private readonly connected: ConnectedPayload;
   private readonly anchor: FramedSocket;
+  private readonly onInvalidate?: (error: Error) => void;
   private readonly activeSockets = new Set<FramedSocket>();
   private closed = false;
 
@@ -647,6 +673,7 @@ export class MakaWebRpcClient {
     connected: ConnectedPayload,
     anchor: FramedSocket,
     onDisconnect?: (error: HostOfflineError) => void,
+    onInvalidate?: (error: Error) => void,
   ) {
     this.rootId = rootId;
     this.tickets = tickets;
@@ -654,6 +681,7 @@ export class MakaWebRpcClient {
     this.wsFactory = wsFactory;
     this.connected = connected;
     this.anchor = anchor;
+    this.onInvalidate = onInvalidate;
 
     anchor.setLifecycleHandlers(
       (control) => {
@@ -703,6 +731,11 @@ export class MakaWebRpcClient {
       if (response.kind === 'peer_access_revoked') {
         throw new HostOfflineError('host_revoked', 'Computer access was revoked.');
       }
+      if (response.kind === 'binding_retired') {
+        throw new HostBindingRetiredError(
+          response.reason ?? 'original Host registration is no longer available',
+        );
+      }
       if (response.kind !== 'connected' || !response.value) {
         throw new Error('Host did not establish an application session.');
       }
@@ -718,6 +751,7 @@ export class MakaWebRpcClient {
         connected,
         anchor,
         options.onDisconnect,
+        options.onInvalidate,
       );
     } catch (cause) {
       anchor.close();
@@ -735,8 +769,13 @@ export class MakaWebRpcClient {
     try {
       ticket = await tickets.requestWebTicket(rootId);
     } catch (cause) {
-      if (cause instanceof TypeError) {
-        throw new HostOfflineError('disconnected', cause.message || 'Network request failed.');
+      if (cause instanceof NetworkError) {
+        throw new HostOfflineError(
+          'disconnected',
+          cause.message || 'Network request failed.',
+          undefined,
+          cause,
+        );
       }
       throw cause;
     }
@@ -749,6 +788,22 @@ export class MakaWebRpcClient {
   hasEndpoint(endpoint: string): boolean {
     const desc = this.connected.catalogue.endpoints[endpoint];
     return Boolean(desc?.registration_epoch && this.connected.consumers[endpoint]);
+  }
+
+  private invalidateClient<T extends Error>(error: T): T {
+    if (!this.closed) {
+      this.closed = true;
+      this.closeActive();
+      this.anchor.close();
+      this.onInvalidate?.(error);
+    }
+    return error;
+  }
+
+  private retireBinding(reason?: string): HostBindingRetiredError {
+    return this.invalidateClient(
+      new HostBindingRetiredError(reason ?? 'original Host registration is no longer available'),
+    );
   }
 
   private async openChannel(): Promise<FramedSocket> {
@@ -803,10 +858,15 @@ export class MakaWebRpcClient {
     binaryAttachments?: Record<string, Uint8Array>,
     requestId?: string,
   ): Promise<FramedSocket> {
+    if (this.closed) {
+      throw new HostOfflineError('disconnected', 'Connection to computer is closed.');
+    }
     const desc = this.connected.catalogue.endpoints[endpoint];
     const consumer = this.connected.consumers[endpoint];
     if (!desc?.registration_epoch || !consumer) {
-      throw new Error(`Host endpoint "${endpoint}" is unavailable.`);
+      throw this.invalidateClient(
+        new HostEndpointUnavailableError(`Host endpoint "${endpoint}" is unavailable.`),
+      );
     }
     const socket = await this.openChannel();
 
@@ -872,7 +932,8 @@ export class MakaWebRpcClient {
         throw new HostOfflineError('disconnected', 'Connection to computer is closed.');
       }
       if (ready.kind !== 'ready') {
-        if (ready.kind === 'aborted' || ready.kind === 'binding_retired') {
+        if (ready.kind === 'binding_retired') throw this.retireBinding(ready.reason);
+        if (ready.kind === 'aborted') {
           throw new HostMutationRejectedError(ready.reason ?? 'Host call aborted.');
         }
         throw new Error(ready.reason ?? `Host call rejected (${ready.kind})`);
@@ -903,7 +964,8 @@ export class MakaWebRpcClient {
           if ('Ok' in reply.result) return reply.result.Ok as T;
           throw new Error(reply.result.Err);
         }
-        if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
+        if (reply.kind === 'binding_retired') throw this.retireBinding(reply.reason);
+        if (reply.kind === 'aborted') {
           throw new Error(reply.reason ?? 'Host call aborted.');
         }
         throw new Error(`Unexpected query reply: ${reply.kind}`);
@@ -944,14 +1006,25 @@ export class MakaWebRpcClient {
       onPrepared?: (reference: unknown) => void | Promise<void>;
     },
   ): Promise<MutationExecutionResult> {
-    const socket = await this.openCallChannel(
-      endpoint,
-      method,
-      input,
-      options?.utf8Attachments,
-      options?.binaryAttachments,
-      options?.requestId,
-    );
+    let socket: FramedSocket;
+    try {
+      socket = await this.openCallChannel(
+        endpoint,
+        method,
+        input,
+        options?.utf8Attachments,
+        options?.binaryAttachments,
+        options?.requestId,
+      );
+    } catch (cause) {
+      if (
+        cause instanceof HostBindingRetiredError ||
+        cause instanceof HostEndpointUnavailableError
+      ) {
+        throw new HostMutationRejectedError(cause.message);
+      }
+      throw cause;
+    }
     let preparedReference: unknown;
     let confirmed = false;
     try {
@@ -995,7 +1068,14 @@ export class MakaWebRpcClient {
           }
           return inspectWireCleanup(reply.reply, reply.cleanup);
         }
-        if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
+        if (reply.kind === 'binding_retired') {
+          this.retireBinding(reply.reason);
+          throw new HostMutationRejectedError(
+            reply.reason ?? 'Host mutation aborted.',
+            preparedReference,
+          );
+        }
+        if (reply.kind === 'aborted') {
           throw new HostMutationRejectedError(
             reply.reason ?? 'Host mutation aborted.',
             preparedReference,
@@ -1104,6 +1184,7 @@ export class MakaWebRpcClient {
     const socket = await this.openCallChannel(endpoint, method, input);
     try {
       const first = await socket.read<TransportReply>();
+      if (first.kind === 'binding_retired') throw this.retireBinding(first.reason);
       if (first.kind !== 'subscribed') {
         throw new Error(first.reason ?? `Expected subscribed reply, got ${first.kind}`);
       }
@@ -1129,6 +1210,7 @@ export class MakaWebRpcClient {
       socket.close();
     };
 
+    const rpc = this;
     return {
       async next(): Promise<T | null> {
         if (closed) return null;
@@ -1149,7 +1231,8 @@ export class MakaWebRpcClient {
             teardown(false);
             return null;
           }
-          if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
+          if (reply.kind === 'binding_retired') throw rpc.retireBinding(reply.reason);
+          if (reply.kind === 'aborted') {
             throw new Error(reply.reason ?? 'Subscription ended.');
           }
           throw new Error(`Unexpected subscription reply: ${reply.kind}`);
@@ -1198,14 +1281,25 @@ export class MakaWebRpcClient {
     cancel(): void;
   }> {
     const operationId = options?.requestId ?? randomUuid();
-    const socket = await this.openCallChannel(
-      endpoint,
-      method,
-      input,
-      options?.utf8Attachments,
-      options?.binaryAttachments,
-      operationId,
-    );
+    let socket: FramedSocket;
+    try {
+      socket = await this.openCallChannel(
+        endpoint,
+        method,
+        input,
+        options?.utf8Attachments,
+        options?.binaryAttachments,
+        operationId,
+      );
+    } catch (cause) {
+      if (
+        cause instanceof HostBindingRetiredError ||
+        cause instanceof HostEndpointUnavailableError
+      ) {
+        throw new HostMutationRejectedError(cause.message, undefined);
+      }
+      throw cause;
+    }
     let preparedReference: unknown;
     let immediateSettled: MutationExecutionResult | null = null;
     try {
@@ -1214,7 +1308,10 @@ export class MakaWebRpcClient {
         preparedReference = first.reference;
       } else if (first.kind === 'mutation' && first.reply) {
         immediateSettled = inspectWireCleanup(first.reply, first.cleanup);
-      } else if (first.kind === 'aborted' || first.kind === 'binding_retired') {
+      } else if (first.kind === 'binding_retired') {
+        this.retireBinding(first.reason);
+        throw new HostMutationRejectedError(first.reason ?? 'Host mutation aborted.');
+      } else if (first.kind === 'aborted') {
         throw new HostMutationRejectedError(first.reason ?? 'Host mutation aborted.');
       } else {
         throw new Error(`Unexpected mutation preparation reply: ${first.kind}`);
@@ -1245,6 +1342,7 @@ export class MakaWebRpcClient {
       cleanupSocket(false);
     }
 
+    const rpc = this;
     return {
       operationId,
       async next() {
@@ -1322,7 +1420,14 @@ export class MakaWebRpcClient {
               cleanupError: settled.cleanupError,
             };
           }
-          if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
+          if (reply.kind === 'binding_retired') {
+            rpc.retireBinding(reply.reason);
+            throw new HostMutationRejectedError(
+              reply.reason ?? 'Host mutation aborted.',
+              preparedReference,
+            );
+          }
+          if (reply.kind === 'aborted') {
             throw new HostMutationRejectedError(
               reply.reason ?? 'Host mutation aborted.',
               preparedReference,

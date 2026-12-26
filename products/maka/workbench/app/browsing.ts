@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { createText, errorMessage, errorText, isObservationCancelled, UiError } from './text';
+import { createText, errorText, UiError } from './text';
+import { isRetryableStreamFailure, RetryTimer, StreamRetry } from './connectionRetry.ts';
 import { batch, cleanup, computed, platform, signal } from 'nsh';
 import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
 import type { Host } from './host';
@@ -79,56 +80,12 @@ type CatalogRead = {
   scope: BrowserScope;
   filter: BrowserFilter;
   stream: Subscription | null;
-  reconnectTimer?: ReturnType<typeof setTimeout>;
+  retryTimer: RetryTimer;
   // Local read intent: the last published row and one requested next page.
   extent: string | null;
   extend: boolean;
   ready(): void;
 };
-
-const MAX_CLEAN_STREAM_ENDS = 5;
-const STREAM_STABLE_MS = 1000;
-const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
-const REMOTE_REJECTION_PREFIX = 'Host rejected call or control request: ';
-
-function isTransientConnectionFailure(reason: unknown): boolean {
-  const raw = errorMessage(reason);
-  const message = raw.startsWith(REMOTE_REJECTION_PREFIX)
-    ? raw.slice(REMOTE_REJECTION_PREFIX.length)
-    : raw;
-  if (message === 'original Host registration is no longer available') return false;
-  if (isObservationCancelled(message)) return true;
-  if (
-    message === 'Host is closing' ||
-    message === 'Host deployment is closed' ||
-    message === 'Host deployment is closing' ||
-    message === 'Host admission is closed' ||
-    message === 'Host session is closing' ||
-    message === 'Host session is unavailable' ||
-    message === 'Host subscription is closed' ||
-    message === 'Host subscription reader is closed' ||
-    message === 'Application transport is closing' ||
-    message === 'application bindings are closing' ||
-    message === 'co-located peer link closed' ||
-    message === 'Host WebSocket closed during upgrade' ||
-    message === 'Selected Host disconnected' ||
-    message === 'Application channel ended before a complete frame' ||
-    message.startsWith('transport I/O error:') ||
-    message.startsWith('remote transport failed:') ||
-    message.startsWith('Host protocol violation: Host closed channel mid-frame') ||
-    message.startsWith('Host session handshake failed:') ||
-    /^Root '[^']+' is disconnected$/.test(message) ||
-    /^Co-located Root .+ (?:is disconnected|disconnected|link closed)$/.test(message)
-  )
-    return true;
-  if (!(reason instanceof Error)) return false;
-  if (reason.name === 'HostOfflineError') {
-    const code = (reason as Error & { code?: unknown }).code;
-    return code === 'host_offline' || code === 'stream_closed' || code === 'disconnected';
-  }
-  const status = (reason as Error & { status?: unknown }).status;
-  return typeof status === 'number' && RETRYABLE_HTTP_STATUSES.has(status);
-}
 
 function mountedCatalog() {
   const mounted = signal(new Map<string, BrowserSession>(), { equals: false });
@@ -189,12 +146,12 @@ export function createBrowsing(
   let continuation: SessionPage | null = null;
   let projectRead: object | null = null;
   let groupWatchToken: object | null = null;
-  let groupWatchTimer: ReturnType<typeof setTimeout> | undefined;
+  const groupWatchTimer = new RetryTimer();
   let groupStream: GroupSubscription | null = null;
   const groupedConsumers = new Set<symbol>();
   const groupedSessionsActive = () => groupedConsumers.size > 0;
   let groupedStreamToken: object | null = null;
-  let groupedStreamTimer: ReturnType<typeof setTimeout> | undefined;
+  const groupedStreamTimer = new RetryTimer();
   let groupedStream: Subscription | null = null;
   const checkedMissingProjects = new Set<string>();
   let pendingProjectSync = false;
@@ -239,24 +196,21 @@ export function createBrowsing(
   const close = (read: CatalogRead | null) => {
     if (!read) return;
     read.ready();
-    clearTimeout(read.reconnectTimer);
-    read.reconnectTimer = undefined;
+    read.retryTimer.cancel();
     const stream = read.stream;
     read.stream = null;
     if (stream) void stream.close().catch(() => {});
   };
   const closeGroupWatch = () => {
     groupWatchToken = null;
-    clearTimeout(groupWatchTimer);
-    groupWatchTimer = undefined;
+    groupWatchTimer.cancel();
     const stream = groupStream;
     groupStream = null;
     if (stream) void stream.close().catch(() => {});
   };
   const closeGroupedStream = () => {
     groupedStreamToken = null;
-    clearTimeout(groupedStreamTimer);
-    groupedStreamTimer = undefined;
+    groupedStreamTimer.cancel();
     const stream = groupedStream;
     groupedStream = null;
     if (stream) void stream.close().catch(() => {});
@@ -289,12 +243,11 @@ export function createBrowsing(
     groupedStreamToken = token;
     const ownsGrouped = () => alive && groupedStreamToken === token;
     groupedSessionsError.set('');
-    let delay = 250;
-    let cleanEnds = 0;
+    const retryPolicy = new StreamRetry();
     const connect = async () => {
       if (!ownsGrouped()) return;
+      retryPolicy.beginAttempt();
       let opened: Subscription | null = null;
-      let openedAt: number | null = null;
       let retry = true;
       try {
         // rootsOnly=false ensures explicitly grouped child conversations remain
@@ -311,19 +264,18 @@ export function createBrowsing(
           return;
         }
         groupedStream = opened;
-        openedAt = Date.now();
+        retryPolicy.opened();
         let lastRevision: string | null = null;
         while (ownsGrouped()) {
           const next = await opened.next();
           if (!ownsGrouped()) return;
           if (next === null) {
-            if (cleanEnds >= MAX_CLEAN_STREAM_ENDS)
+            if (!retryPolicy.cleanEnd())
               throw new UiError('Conversation updates ended. Refresh to reconnect.');
-            cleanEnds += 1;
             break;
           }
           if (lastRevision === next.revision) {
-            cleanEnds = 0;
+            retryPolicy.progress();
             continue;
           }
           let tail = next;
@@ -356,25 +308,19 @@ export function createBrowsing(
             groupedCatalog.replace(rows, next.sessions.length);
             groupedSessionsError.set('');
           });
-          cleanEnds = 0;
+          retryPolicy.progress();
         }
       } catch (reason) {
         if (!ownsGrouped()) return;
-        retry = isTransientConnectionFailure(reason);
+        retry = isRetryableStreamFailure(reason);
         groupedSessionsError.set(
           errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
         );
       } finally {
-        const stable = openedAt !== null && Date.now() - openedAt >= STREAM_STABLE_MS;
         if (opened && groupedStream === opened) groupedStream = null;
         if (opened) await opened.close().catch(() => {});
         if (retry && ownsGrouped()) {
-          if (stable) delay = 250;
-          groupedStreamTimer = setTimeout(() => {
-            groupedStreamTimer = undefined;
-            void connect();
-          }, delay);
-          delay = Math.min(delay * 2, 10_000);
+          groupedStreamTimer.schedule(retryPolicy.nextDelay(), () => void connect());
         }
       }
     };
@@ -388,12 +334,11 @@ export function createBrowsing(
     groupWatchToken = token;
     const ownsWatch = () => alive && groupWatchToken === token;
     groupWatchError.set('');
-    let delay = 250;
-    let cleanEnds = 0;
+    const retryPolicy = new StreamRetry();
     const connect = async () => {
       if (!ownsWatch()) return;
+      retryPolicy.beginAttempt();
       let opened: GroupSubscription | null = null;
-      let openedAt: number | null = null;
       let retry = true;
       try {
         opened = await host.subscribe('agent', 'watchSessionGroups', {});
@@ -402,19 +347,18 @@ export function createBrowsing(
           return;
         }
         groupStream = opened;
-        openedAt = Date.now();
+        retryPolicy.opened();
         let lastRevision: string | null = null;
         while (ownsWatch()) {
           const next = await opened.next();
           if (!ownsWatch()) return;
           if (next === null) {
-            if (cleanEnds >= MAX_CLEAN_STREAM_ENDS)
+            if (!retryPolicy.cleanEnd())
               throw new UiError('Conversation updates ended. Refresh to reconnect.');
-            cleanEnds += 1;
             break;
           }
           if (lastRevision === next.revision) {
-            cleanEnds = 0;
+            retryPolicy.progress();
             continue;
           }
           lastRevision = next.revision;
@@ -424,25 +368,19 @@ export function createBrowsing(
             groupWatchError.set('');
           });
           syncGroupedSessionsStream();
-          cleanEnds = 0;
+          retryPolicy.progress();
         }
       } catch (reason) {
         if (!ownsWatch()) return;
-        retry = isTransientConnectionFailure(reason);
+        retry = isRetryableStreamFailure(reason);
         groupWatchError.set(
           errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
         );
       } finally {
-        const stable = openedAt !== null && Date.now() - openedAt >= STREAM_STABLE_MS;
         if (opened && groupStream === opened) groupStream = null;
         if (opened) await opened.close().catch(() => {});
         if (retry && ownsWatch()) {
-          if (stable) delay = 250;
-          groupWatchTimer = setTimeout(() => {
-            groupWatchTimer = undefined;
-            void connect();
-          }, delay);
-          delay = Math.min(delay * 2, 10_000);
+          groupWatchTimer.schedule(retryPolicy.nextDelay(), () => void connect());
         }
       }
     };
@@ -461,6 +399,7 @@ export function createBrowsing(
       scope: scope(),
       filter: filter(),
       stream: null,
+      retryTimer: new RetryTimer(),
       extent,
       extend,
       ready,
@@ -478,14 +417,12 @@ export function createBrowsing(
         needsYouCount.set(0);
       }
     });
-    let delay = 250;
     let needsProjects = false;
-    let reconnectError = false;
-    let cleanEnds = 0;
+    const retryPolicy = new StreamRetry();
     const connect = async () => {
       if (!owns(read)) return;
+      retryPolicy.beginAttempt();
       let opened: Subscription | null = null;
-      let openedAt: number | null = null;
       let retry = true;
       try {
         opened = await host.subscribe('agent', 'catalog', {
@@ -500,7 +437,7 @@ export function createBrowsing(
           return;
         }
         read.stream = opened;
-        openedAt = Date.now();
+        retryPolicy.opened();
         if (needsProjects) {
           needsProjects = false;
           void loadProjects(true);
@@ -509,20 +446,15 @@ export function createBrowsing(
           const next = await opened.next();
           if (!owns(read)) return;
           if (next === null) {
-            if (cleanEnds >= MAX_CLEAN_STREAM_ENDS)
+            if (!retryPolicy.cleanEnd())
               throw new UiError('Conversation updates ended. Refresh to reconnect.');
-            cleanEnds += 1;
             headRevision = null;
             page = null;
             continuation = null;
             break;
           }
           if (headRevision === next.revision) {
-            cleanEnds = 0;
-            if (reconnectError) {
-              reconnectError = false;
-              error.set('');
-            }
+            retryPolicy.progress();
             continue;
           }
           // Reassemble the currently mounted range before replacing the snapshot.
@@ -591,18 +523,16 @@ export function createBrowsing(
             error.set('');
             return snapshot;
           });
+          retryPolicy.progress();
           syncMissingProjects(snapshot);
-          cleanEnds = 0;
-          reconnectError = false;
           read.ready();
         }
       } catch (reason) {
         if (!owns(read)) return;
-        retry = isTransientConnectionFailure(reason);
+        retry = isRetryableStreamFailure(reason);
         headRevision = null;
         page = null;
         continuation = null;
-        reconnectError = true;
         batch(() => {
           error.set(
             errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
@@ -610,7 +540,6 @@ export function createBrowsing(
           loading.set(false);
         });
       } finally {
-        const stable = openedAt !== null && Date.now() - openedAt >= STREAM_STABLE_MS;
         if (opened && read.stream === opened) {
           read.stream = null;
           await opened.close().catch(() => {});
@@ -619,12 +548,7 @@ export function createBrowsing(
           read.ready();
           if (retry) {
             needsProjects = true;
-            if (stable) delay = 250;
-            read.reconnectTimer = setTimeout(() => {
-              read.reconnectTimer = undefined;
-              void connect();
-            }, delay);
-            delay = Math.min(delay * 2, 10_000);
+            read.retryTimer.schedule(retryPolicy.nextDelay(), () => void connect());
           }
         }
       }
