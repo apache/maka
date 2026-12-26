@@ -5197,5 +5197,6 @@
   "This revokes both direct pairing and server access for this device immediately. To reconnect, pair or invite it again.": "Esto revoca de inmediato tanto el emparejamiento directo como el acceso al servidor de este dispositivo. Para volver a conectarlo, emparéjalo o invítalo de nuevo.",
   "Running · Same-network QR, web console, and computer invitations": "En ejecución · QR en la misma red, consola web e invitaciones a equipos",
   "Stopped · Turn on to accept connections on your local network": "Detenido · Actívalo para aceptar conexiones en tu red local",
-  "Remote Access is connecting…": "Conectando acceso remoto…"
+  "Remote Access is connecting…": "Conectando acceso remoto…",
+  "Baka appearance & motion": "Baka · Appearance & Motion"
 }

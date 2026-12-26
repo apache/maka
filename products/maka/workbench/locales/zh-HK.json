@@ -640,5 +640,6 @@
   "Custom token limit": "自訂 Token 限額",
   "Enter a positive token count, e.g. 50M.": "請輸入大過零嘅數值，例如 50M。",
   "Press and hold in any text field to record, then release to insert.": "喺任何輸入框按住開始錄音，放手後自動轉寫並插入游標位置。",
-  "Release to insert · Esc to cancel": "放手插入 · Esc 取消"
+  "Release to insert · Esc to cancel": "放手插入 · Esc 取消",
+  "Baka appearance & motion": "Baka · 形象與動作"
 }

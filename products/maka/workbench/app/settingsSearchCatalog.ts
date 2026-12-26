@@ -78,6 +78,14 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['connections', 'Connections', '模型连接 providers'],
     ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
   ],
+  baka: [
+    [
+      'baka-preview',
+      'Baka appearance & motion',
+      'Baka 形象 头像 动作 动画 avatar motion 预览 preview',
+    ],
+    ['baka-avatar-source', 'Baka', 'Baka 默认形象 本地图片 换装 avatar custom image preset 橘猫'],
+  ],
   memory: [['baka-memories', 'Baka memories', 'Baka 记忆 置顶 自动 提取 recall memory']],
   roles: [],
   skills: [['skills', 'Skills', '技能']],

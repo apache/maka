@@ -39,6 +39,7 @@ import { tr } from './locale';
 import { installWorkbenchLocaleCatalog } from './localeCatalog';
 import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
+import { initializeBakaAppearance } from './bakaAppearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences, sidebarPreferences } from './sidebarPreferences';
 import { initializeTrayMenuPreferences } from './trayMenuPreferences';
@@ -104,6 +105,7 @@ function Bootstrap() {
     });
   void Promise.all([
     appearanceInit,
+    initializeBakaAppearance(),
     initializeComposerToolbar(),
     initializeSidebarPreferences(),
     platform.idiom === 'terminal' ? undefined : sidebarPreferences.layout.load('desktop'),

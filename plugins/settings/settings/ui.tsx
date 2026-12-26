@@ -101,6 +101,8 @@ import { providerVendorTitle } from '../../../products/maka/workbench/app/provid
 import { providerLabel } from '../../../products/maka/workbench/app/settingsLabels';
 import { supportsAppIcon } from '../../../products/maka/workbench/app/appIcons';
 import { appearance, initializeAppearance } from '../../../products/maka/workbench/app/appearance';
+import { initializeBakaAppearance } from '../../../products/maka/workbench/app/bakaAppearance';
+import { BakaAppearanceSettings } from '../../../products/maka/workbench/app/BakaAppearanceSettings';
 import {
   composerToolbar,
   initializeComposerToolbar,
@@ -368,6 +370,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const skills = createSkillSettings(host, operations, configurationWorkspace);
   const mcp = createMcpSettings(host, operations, configurationWorkspace);
   initializeAppearance();
+  void initializeBakaAppearance();
   initializeComposerToolbar();
   initializeUiScale(restored?.scale);
   void general.initializeLanguage().catch(operations.report);
@@ -860,6 +863,29 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           });
           return view;
         },
+      },
+      baka: {
+        kind: 'settings',
+        search: () => settingsItems('baka'),
+        render: (props) =>
+          mountPage(
+            'baka',
+            {
+              activate() {},
+              deactivate() {},
+              navigation: () => 'baka',
+              back: () => false,
+            },
+            props,
+            {
+              title: () => tr('Baka appearance & motion'),
+              nested: () => false,
+              navigation: () => 'baka',
+              back: () => false,
+              busy: operations.navigationBusy,
+            },
+            () => <BakaAppearanceSettings />,
+          ),
       },
       memory: {
         kind: 'settings',

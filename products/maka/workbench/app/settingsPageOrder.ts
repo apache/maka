@@ -35,7 +35,7 @@ export const SETTINGS_SECTION_GROUPS: ReadonlyArray<{
   },
   {
     id: 'agent',
-    ids: ['connections', 'roles', 'memory', 'skills', 'mcp', 'web-search'],
+    ids: ['connections', 'baka', 'roles', 'memory', 'skills', 'mcp', 'web-search'],
   },
   {
     id: 'connections',

@@ -59,6 +59,10 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Models'),
         },
+        baka: {
+          kind: 'settings',
+          title: localizedTitle('Baka'),
+        },
         memory: {
           kind: 'settings',
           title: localizedTitle('Memory'),

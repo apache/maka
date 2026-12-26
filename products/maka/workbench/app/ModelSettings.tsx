@@ -143,6 +143,7 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   general: 'settings',
   dictation: 'mic',
   connections: 'cpu',
+  baka: 'bot',
   memory: 'thinking',
   roles: 'bot',
   skills: 'book',

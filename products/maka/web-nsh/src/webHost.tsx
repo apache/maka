@@ -1237,6 +1237,8 @@ class WebHostRuntime {
       listAppIcons: async () => [],
       applyAppIcon: async () => {},
       chooseAppIcon: async () => null,
+      chooseAvatarImage: async () => null,
+      importBakaAvatar: async () => '',
       importAppIcon: async () => null,
       removeAppIcon: async () => {},
       dictationMicrophones: async () => [],

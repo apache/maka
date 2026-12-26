@@ -812,6 +812,35 @@ impl ApplicationHost {
         .transpose()
     }
 
+    pub async fn choose_avatar_image(this: Instance<Self>) -> Result<Option<String>, String> {
+        use nsh_core::file_dialog::{FileDialog, FileFilter};
+        drop(this);
+        let path = FileDialog::new()
+            .filter(FileFilter::new(
+                "Images (PNG / JPEG / WebP)",
+                ["png", "jpg", "jpeg", "webp"],
+            ))
+            .open_file()
+            .await?;
+        path.map(|p| {
+            p.into_os_string()
+                .into_string()
+                .map_err(|_| "File path is not valid UTF-8".to_owned())
+        })
+        .transpose()
+    }
+
+    pub async fn import_baka_avatar(
+        this: Instance<Self>,
+        input: app_icons::Source,
+    ) -> Result<String, String> {
+        drop(this);
+        tokio::task::spawn_blocking(move || app_icons::encode_avatar_data_uri(input.path.as_ref()))
+            .await
+            .map_err(|e| format!("Avatar import failed: {e}"))?
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn list_app_icons(
         this: Instance<Self>,
         sys: System,

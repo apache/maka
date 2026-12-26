@@ -150,6 +150,41 @@ pub fn import(dir: &Path, path: &Path) -> Result<Choice, Error> {
     Ok(Choice { id })
 }
 
+/// Decode a local image (PNG/JPEG/WebP/GIF), center-crop square, resize to 128×128 RGBA PNG,
+/// and return a self-contained `data:image/png;base64,...` URI for custom Baka avatars.
+pub fn encode_avatar_data_uri(path: &Path) -> Result<String, Error> {
+    let bytes = read_capped(path)?;
+    let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    if w.min(h) < 16 {
+        return Err(format!("Image dimensions must be at least 16×16 pixels (got {w}×{h})").into());
+    }
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let edge = image.width().min(image.height());
+    let square = image
+        .crop_imm(
+            (image.width() - edge).div_ceil(2),
+            (image.height() - edge).div_ceil(2),
+            edge,
+            edge,
+        )
+        .resize_exact(128, 128, FilterType::Lanczos3);
+    let mut png = Cursor::new(Vec::new());
+    square.to_rgba8().write_to(&mut png, ImageFormat::Png)?;
+    Ok(format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(png.into_inner())
+    ))
+}
+
 fn preview(id: String, png: &[u8]) -> Preview {
     Preview {
         id,
