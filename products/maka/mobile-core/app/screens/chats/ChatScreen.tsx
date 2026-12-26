@@ -2798,7 +2798,7 @@ export function ChatScreen(
                             <Text
                               style={{
                                 ...type.footnote,
-                                color: token('accent'),
+                                color: token('glass-accent'),
                                 flexShrink: 1,
                                 numberOfLines: 1,
                                 textOverflow: 'ellipsis',
