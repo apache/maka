@@ -287,7 +287,11 @@ Pages and dialogs come and go through a shader with **`transitionShader`**: `{ s
 `NavPage` or a `Dialog` (Rust: `.transition_shader(TransitionShader::new(program))` on `nav_page()` or `dialog()`).
 When the page is pushed or popped, or the dialog shown or closed, the lower side (the page under it, the app without
 the dialog) is `sample_from` and the upper `sample_to`; `nsh.progress` goes from 0 to 1 as the page or the dialog
-comes and from 1 to 0 as it goes, so one shader draws both ways.
+comes and from 1 to 0 as it goes, so one shader draws both ways. On the web, write the key `transitionShader` out in
+the app's code: a web package has shaders only when the app's code names them, so a change whose key comes only from
+data (`{...props}`) does not run through its shader; the page's or the dialog's `animation` runs instead. The package
+of an app with a Rust root loads its shaders when the app first uses one, so the first such change there usually runs
+its `animation` too.
 
 ```tsx tabs
 <NavPage title="Details" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>
@@ -310,9 +314,9 @@ fn details() -> impl IntoElement {
 
 The shader takes the place of the page's or the dialog's `animation`, whatever it is (`"none"` too). The `animation`
 runs on a device without a GPU, when the user asks for less motion (Reduce Motion, Remove animations), and for a
-source that does not compile; with `"none"` the change then shows at once. A push, pop, show or close that starts
-while one runs completes that one first: its page or dialog arrives or leaves, its `onShow` or `onDismiss` fires, and
-the new change starts from there.
+source that does not compile; with `"none"`, and on desktop for a page without an `animation`, the change then shows
+at once. A push, pop, show or close that starts while one runs completes that one first: its page or dialog arrives or
+leaves, its `onShow` or `onDismiss` fires, and the new change starts from there.
 
 The platforms take the pictures when what they show changes, at most once per display frame. A picture is drawn by
 the platform's own renderer, so what it cannot draw into a picture (a video, a web page, another app's view) shows

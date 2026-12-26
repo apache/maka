@@ -72,7 +72,8 @@ public final class EmbeddedFocusRegression extends Instrumentation {
             sendKeyDownUpSync(KeyEvent.KEYCODE_A);
             await(() -> host.input.getText().toString().equals("a"));
             onMain(() -> require(host.surface.keyDowns == 1, "surface intercepted the native input's key"));
-            result.putString("stream", "EmbeddedFocusRegression: PASS (touch-mode scroll, first hardware key, native-input ownership)\n");
+            arrowsReachAField(host);
+            result.putString("stream", "EmbeddedFocusRegression: PASS (touch-mode scroll, first hardware key, native-input ownership, arrows into a field)\n");
         } catch (Throwable error) {
             result.putString("stream", "EmbeddedFocusRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -83,6 +84,31 @@ public final class EmbeddedFocusRegression extends Instrumentation {
             }
         }
         finish(status, result);
+    }
+
+    /**
+     * Down from a control as wide as the page goes to the field under it, not past it: only the window's own
+     * focus search moves the focus here, which `nsh test`'s keys do not run.
+     */
+    private void arrowsReachAField(HostActivity host) throws Exception {
+        View above = new View(host), below = new View(host);
+        InputBox[] field = new InputBox[1];
+        onMain(() -> {
+            LinearLayout column = new LinearLayout(host);
+            column.setOrientation(LinearLayout.VERTICAL);
+            field[0] = new InputBox(host, host.surface.mounter(), 1000);
+            field[0].edit.setText("ab");
+            for (View v : new View[] {above, field[0], below}) {
+                if (v != field[0]) v.setFocusable(true);
+                column.addView(v, new LinearLayout.LayoutParams(-1, 120));
+            }
+            host.setContentView(column);
+        });
+        await(() -> below.getTop() > 0 && host.hasWindowFocus());
+        onMain(() -> require(above.requestFocus(), "the control above could not take focus"));
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        await(() -> !above.isFocused());
+        onMain(() -> require(field[0].edit.isFocused(), "Down skipped the field"));
     }
 
     private void cycleDialog(HostActivity host) throws Exception {

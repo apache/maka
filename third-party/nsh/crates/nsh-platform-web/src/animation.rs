@@ -13,7 +13,7 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::encode::{Out, css_color, css_transform};
+use crate::encode::{Out, css_color, css_transform, inline_transform};
 
 #[derive(Default)]
 struct Gestures {
@@ -113,6 +113,17 @@ pub(crate) struct UiAnimation {
     seen_epoch: Option<u64>,
     /// Views playing a sampled Web Animation (`op_w`).
     handed: FxHashSet<u32>,
+    /// Views whose Web Animation the next outputs cancel, its samples
+    /// outdated by an operation ([`UiAnimation::outdate`]).
+    taken_back: Vec<u32>,
+    /// Views taken back that wait to be sampled again while the driver set
+    /// is the one sampled.
+    waiting: FxHashSet<u32>,
+    /// An operation on a waiting view since the last drawn frame: it waits
+    /// for a frame without one.
+    outdated: bool,
+    /// Values whose views were taken back since the last outputs.
+    changed: FxHashSet<NodeId>,
     reach: ReachScratch,
 }
 
@@ -140,6 +151,10 @@ impl Default for UiAnimation {
             handoff_epoch: None,
             seen_epoch: None,
             handed: FxHashSet::default(),
+            taken_back: Vec::new(),
+            waiting: FxHashSet::default(),
+            outdated: false,
+            changed: FxHashSet::default(),
             reach: ReachScratch::default(),
         }
     }
@@ -249,15 +264,13 @@ impl UiAnimation {
             }
             self.handoff_epoch = None;
         }
-        // A value set from JS (which no sample knows) or a re-inserted
-        // subtree: the hand-offs are cancelled ([`UiAnimation::outputs`]).
-        if !self.handed.is_empty()
-            && matches!(
-                item,
-                MountItem::Animation(AnimationOp::Set { .. }) | MountItem::Insert { .. }
-            )
-        {
+        // A re-inserted subtree: the hand-offs are cancelled
+        // ([`UiAnimation::outputs`]).
+        if !self.handed.is_empty() && matches!(item, MountItem::Insert { .. }) {
             self.handoff_epoch = None;
+        }
+        if let MountItem::Animation(op) = item {
+            self.outdate(op);
         }
         match item {
             MountItem::Animation(op) => self.graph.apply(op.clone(), &mut self.finished),
@@ -550,7 +563,15 @@ impl UiAnimation {
         if !self.handed.is_empty() && self.handoff_epoch != Some(self.graph.drivers_epoch()) {
             self.handoff_epoch = None;
             self.cancel_handoff(out);
+        } else if self.handoff_epoch != Some(self.graph.drivers_epoch()) {
+            // None is handed off (a drag took over the only one): the next
+            // sampling takes all the views, so none waits.
+            self.waiting.clear();
         }
+        for view in self.taken_back.drain(..) {
+            out.handoff(view, 0.0, 0.0, "");
+        }
+        self.changed.clear();
         for (view, css) in self.unbound.drain(..) {
             out.animation(view, css, "");
         }
@@ -627,6 +648,56 @@ const HANDOFF_MAX: f64 = 4.0;
 const HANDOFF_VIEWS: usize = 64;
 
 impl UiAnimation {
+    /// Takes back the hand-offs `op` outdates without always changing
+    /// [`Graph::drivers_epoch`]: an animation replacing the one running on
+    /// its value leaves the same values running. Only the views that read
+    /// the node: the others' samples hold, and they stay on the compositor
+    /// however often it changes. Other operations change the epoch (a
+    /// composite's start, a stop) or touch nothing a sample has read.
+    fn outdate(&mut self, op: &AnimationOp) {
+        if self.handed.is_empty() && self.waiting.is_empty() {
+            return;
+        }
+        let node = match *op {
+            AnimationOp::Start { node, .. }
+            | AnimationOp::Set { node, .. }
+            | AnimationOp::SetOutput { node, .. }
+            | AnimationOp::SetOffset { node, .. }
+            | AnimationOp::FlattenOffset { node }
+            | AnimationOp::ExtractOffset { node } => node,
+            // Sets the values it recorded, whichever they are.
+            AnimationOp::ResetComposite { .. } => {
+                self.handoff_epoch = None;
+                return;
+            }
+            // Another node may read the values now.
+            _ => {
+                self.changed.clear();
+                return;
+            }
+        };
+        // A value set again in the batch: its views are taken back already.
+        if !self.changed.insert(node) {
+            return;
+        }
+        let (node_views, bindings) = (&self.node_views, &self.bindings);
+        let (handed, waiting) = (&mut self.handed, &mut self.waiting);
+        let (taken_back, outdated) = (&mut self.taken_back, &mut self.outdated);
+        self.graph.any_reachable([node], &mut self.reach, |read| {
+            for &view in node_views.get(&read).into_iter().flatten() {
+                let moves = bindings
+                    .get(&view)
+                    .is_some_and(|b| b.iter().any(|&(p, n)| n == read && on_compositor(p)));
+                if moves && handed.remove(&view) {
+                    taken_back.push(view);
+                    waiting.insert(view);
+                }
+                *outdated |= moves && waiting.contains(&view);
+            }
+            false
+        });
+    }
+
     /// Hands the bound opacity and transform of views that move with an
     /// animation that ends by itself to the browser's compositor
     /// (#6333): when the graph's driver set changed, a copy of the graph is
@@ -634,17 +705,28 @@ impl UiAnimation {
     /// go out as a Web Animation's keyframes (`["w", view, start, ms,
     /// keyframes]`), which keeps moving while the main thread is held. The
     /// per-frame inline writes stay underneath it as the fallback and the
-    /// end value. A change to the drivers (a start, a retarget, an end, a
-    /// grab) cancels and resamples. `now` is the frame time in ms.
+    /// end value. A change to the driver set (a start, an end, a grab)
+    /// cancels and resamples them all, a retarget the views that read its
+    /// value. `now` is the frame time in ms.
     pub(crate) fn handoff(&mut self, now_ms: f64, out: &mut Out) {
         let epoch = self.graph.drivers_epoch();
-        if self.handoff_epoch == Some(epoch) {
-            return;
-        }
+        let outdated = std::mem::take(&mut self.outdated);
+        // The driver set sampled still runs: only views taken back since
+        // are sampled, once a frame passed without another operation on
+        // them: a value retargeted on every frame costs no samples, one
+        // retargeted less often one sampling each time.
+        let only = if self.handoff_epoch == Some(epoch) {
+            if self.waiting.is_empty() || outdated {
+                return;
+            }
+            Some(std::mem::take(&mut self.waiting))
+        } else {
+            None
+        };
         // The driver set changed in this frame: the per-frame writes carry
         // it until it holds still for a frame, so staggered starts (a new
         // driver every frame) and a start's first frame cost no samples.
-        if self.seen_epoch != Some(epoch) {
+        if only.is_none() && self.seen_epoch != Some(epoch) {
             self.seen_epoch = Some(epoch);
             self.cancel_handoff(out);
             return;
@@ -658,7 +740,9 @@ impl UiAnimation {
         // sample on the next frame, when it runs.
         self.handoff_epoch = Some(epoch);
         let Some(end) = end.filter(|&end| end - now >= 2.0 * HANDOFF_STEP) else {
-            self.cancel_handoff(out);
+            if only.is_none() {
+                self.cancel_handoff(out);
+            }
             return;
         };
         // The views whose opacity or transform reads an animating node,
@@ -671,6 +755,9 @@ impl UiAnimation {
             }
             false
         });
+        if let Some(only) = &only {
+            moving.retain(|view| only.contains(view));
+        }
         let mut inputs: Vec<NodeId> = self.scrolls.values().map(|&(n, _)| n).collect();
         inputs.extend(self.pulls.values().copied());
         for g in self.gestures.values() {
@@ -681,6 +768,11 @@ impl UiAnimation {
                     .flatten(),
             );
         }
+        let mut fed = FxHashSet::default();
+        self.graph.any_reachable(inputs, &mut self.reach, |node| {
+            fed.insert(node);
+            false
+        });
         let mut views: Vec<(u32, Vec<(AnimationProp, NodeId)>)> = moving
             .into_iter()
             .filter_map(|view| {
@@ -689,18 +781,16 @@ impl UiAnimation {
                     .get(&view)?
                     .iter()
                     .copied()
-                    .filter(|(p, _)| {
-                        matches!(p, AnimationProp::Opacity | AnimationProp::Transform(_))
-                    })
+                    .filter(|&(p, _)| on_compositor(p))
                     .collect();
-                let reads_input = b
-                    .iter()
-                    .any(|&(_, n)| inputs.iter().any(|&i| i == n || self.graph.depends(n, i)));
+                let reads_input = b.iter().any(|(_, n)| fed.contains(n));
                 (!b.is_empty() && !reads_input).then_some((view, b))
             })
             .collect();
         if views.len() > HANDOFF_VIEWS {
-            self.cancel_handoff(out);
+            if only.is_none() {
+                self.cancel_handoff(out);
+            }
             return;
         }
         views.sort_unstable_by_key(|v| v.0);
@@ -753,6 +843,11 @@ impl UiAnimation {
             out.handoff(*view, now_ms, ms, &keys);
             handed.insert(*view);
         }
+        if only.is_some() {
+            self.handed.extend(handed);
+            return;
+        }
+        self.waiting.clear();
         for &view in self.handed.difference(&handed) {
             out.handoff(view, now_ms, 0.0, "");
         }
@@ -763,7 +858,14 @@ impl UiAnimation {
         for view in self.handed.drain() {
             out.handoff(view, 0.0, 0.0, "");
         }
+        self.waiting.clear();
     }
+}
+
+/// Whether bound property `prop` is one the compositor moves
+/// ([`UiAnimation::handoff`]).
+fn on_compositor(prop: AnimationProp) -> bool {
+    matches!(prop, AnimationProp::Opacity | AnimationProp::Transform(_))
 }
 
 /// A view's bound opacity and transform (its CSS, the static transform
@@ -869,7 +971,7 @@ fn emit_view(
         if !same {
             sent.transform = Some(overrides);
             let statics = statics.get(&view).copied().unwrap_or(Transform::IDENTITY);
-            let css = css_transform(&statics, |i| overrides[i]);
+            let css = inline_transform(&statics, |i| overrides[i]);
             out.animation(view, "transform", css.trim_end());
         }
     }
@@ -877,8 +979,9 @@ fn emit_view(
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::animation::{Composite, Driver, Easing, Extrapolate, MathOp, Operand, Output};
+
     use super::*;
-    use nsh_core::animation::{Driver, Easing};
 
     fn fade(ms: f32) -> UiAnimation {
         let mut a = UiAnimation::default();
@@ -943,6 +1046,270 @@ mod tests {
         a.outputs(&mut out, false);
         let sent = out.finish();
         assert!(sent.contains("[\"w\",7,0,0,null]"), "{sent}");
+    }
+
+    fn start(a: &mut UiAnimation, animation: u32, driver: Driver) {
+        a.apply(&MountItem::Animation(AnimationOp::Start {
+            node: 1,
+            animation,
+            driver,
+        }));
+    }
+
+    fn timing(to: f32) -> Driver {
+        Driver::Timing {
+            to,
+            duration_ms: 300.0,
+            easing: Easing::Linear,
+            delay_ms: 0.0,
+            frame_rate: None,
+        }
+    }
+
+    fn spring(to: f32) -> Driver {
+        Driver::Spring {
+            to,
+            stiffness: 300.0,
+            damping: 30.0,
+            mass: 1.0,
+            velocity: None,
+            frame_rate: None,
+        }
+    }
+
+    fn batch(a: &mut UiAnimation) -> String {
+        let mut out = Out::new();
+        a.outputs(&mut out, false);
+        out.finish()
+    }
+
+    #[test]
+    fn an_animation_replacing_a_handed_off_one_takes_over_at_once() {
+        for (name, first, second) in [
+            ("timing to spring", timing(1.0), spring(0.0)),
+            ("timing to timing", timing(1.0), timing(0.0)),
+            ("spring to timing", spring(1.0), timing(0.0)),
+            ("spring to spring", spring(1.0), spring(0.0)),
+        ] {
+            let mut a = fade(300.0);
+            start(&mut a, 2, first);
+            handoff(&mut a, 1000.0);
+            let mut sent = handoff(&mut a, 1016.0);
+            if !sent.contains("[\"w\"") {
+                sent = handoff(&mut a, 1032.0);
+            }
+            assert!(sent.contains("[\"w\",7,"), "{name}: {sent}");
+            handoff(&mut a, 1100.0);
+            start(&mut a, 3, second);
+            let sent = batch(&mut a);
+            assert!(sent.contains("[\"w\",7,0,0,null]"), "{name}: {sent}");
+            // The new one is handed off once it held still for a frame.
+            assert!(!handoff(&mut a, 1116.0).contains("[\"w\""), "{name}");
+            let sent = handoff(&mut a, 1132.0);
+            assert!(sent.contains("[\"w\",7,1132"), "{name}: {sent}");
+        }
+    }
+
+    #[test]
+    fn a_loop_replacing_a_handed_off_animation_takes_over_at_once() {
+        let mut a = fade(300.0);
+        handoff(&mut a, 1000.0);
+        assert!(handoff(&mut a, 1016.0).contains("[\"w\",7,"));
+        a.apply(&MountItem::Animation(AnimationOp::StartComposite {
+            animation: 2,
+            key: 1,
+            spec: Composite::Loop {
+                child: Box::new(Composite::Run {
+                    node: 1,
+                    driver: timing(0.0),
+                }),
+                iterations: None,
+                reset: true,
+            },
+        }));
+        let sent = batch(&mut a);
+        assert!(sent.contains("[\"w\",7,0,0,null]"), "{sent}");
+    }
+
+    #[test]
+    fn a_value_retargeted_on_every_frame_leaves_other_motions_on_the_compositor() {
+        let mut a = fade(1000.0);
+        a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 0.0,
+        }));
+        a.apply(&MountItem::AnimationBindings {
+            id: 8,
+            bindings: vec![(AnimationProp::Opacity, 2)],
+        });
+        a.apply(&MountItem::Animation(AnimationOp::Start {
+            node: 2,
+            animation: 2,
+            driver: Driver::Timing {
+                to: 1.0,
+                duration_ms: 1000.0,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate: None,
+            },
+        }));
+        handoff(&mut a, 1000.0);
+        let sent = handoff(&mut a, 1016.0);
+        assert!(
+            sent.contains("[\"w\",7,") && sent.contains("[\"w\",8,"),
+            "{sent}"
+        );
+        for i in 0..20u32 {
+            start(&mut a, 3 + i, timing(1.0 + i as f32));
+            let sent = batch(&mut a);
+            assert_eq!(sent.contains("[\"w\",7,0,0,null]"), i == 0, "{i}: {sent}");
+            assert!(!sent.contains("[\"w\",8,"), "{i}: {sent}");
+            let sent = handoff(&mut a, 1032.0 + 16.0 * f64::from(i));
+            assert!(!sent.contains("[\"w\""), "{i}: {sent}");
+        }
+        // Held still for a frame, it goes back alone.
+        let sent = handoff(&mut a, 1352.0);
+        assert!(sent.contains("[\"w\",7,1352"), "{sent}");
+        assert!(!sent.contains("[\"w\",8,"), "{sent}");
+    }
+
+    #[test]
+    fn an_offset_set_under_a_hand_off_shows_at_once() {
+        let mut a = fade(300.0);
+        handoff(&mut a, 1000.0);
+        assert!(handoff(&mut a, 1016.0).contains("[\"w\",7,"));
+        a.apply(&MountItem::Animation(AnimationOp::SetOffset {
+            node: 1,
+            offset: -0.25,
+        }));
+        let sent = batch(&mut a);
+        assert!(sent.contains("[\"w\",7,0,0,null]"), "{sent}");
+    }
+
+    /// What a `set()` of a value with many readers costs: they are walked
+    /// once a batch, and not at all when no view is handed off or waits.
+    #[test]
+    fn the_readers_of_a_value_are_walked_once_a_batch() {
+        let set = |a: &mut UiAnimation, value| {
+            a.apply(&MountItem::Animation(AnimationOp::Set { node: 1, value }));
+        };
+        let mut a = fade(300.0);
+        handoff(&mut a, 1000.0);
+        assert!(handoff(&mut a, 1016.0).contains("[\"w\",7,"));
+        start(&mut a, 2, timing(0.5));
+        assert!(a.changed.contains(&1) && a.waiting.contains(&7));
+        // The value stops with no view handed off any more: none waits.
+        set(&mut a, 0.2);
+        assert!(batch(&mut a).contains("[\"w\",7,0,0,null]"));
+        assert!(a.changed.is_empty() && a.waiting.is_empty());
+        set(&mut a, 0.3);
+        assert!(a.changed.is_empty(), "nothing to take back: no walk");
+    }
+
+    /// Nodes reading value 2 through each input of each node kind.
+    fn readers() -> Vec<(&'static str, AnimationOp)> {
+        let diff_clamp = |input, min, max| AnimationOp::CreateDiffClamp {
+            node: 3,
+            input,
+            min,
+            max,
+            snap: false,
+        };
+        let math = |a, b| AnimationOp::CreateMath {
+            node: 3,
+            op: MathOp::Add,
+            a,
+            b,
+        };
+        let (read, one) = (Operand::Node(2), Operand::Const(1.0));
+        vec![
+            (
+                "interpolate",
+                AnimationOp::CreateInterpolate {
+                    node: 3,
+                    input: 2,
+                    input_range: vec![0.0, 1.0],
+                    output: Output::Numbers(vec![0.0, 1.0]),
+                    extrapolate_left: Extrapolate::Clamp,
+                    extrapolate_right: Extrapolate::Clamp,
+                    easing: Easing::Linear,
+                },
+            ),
+            ("diffClamp input", diff_clamp(2, one, one)),
+            ("diffClamp min", diff_clamp(1, read, one)),
+            ("diffClamp max", diff_clamp(1, one, read)),
+            ("math a", math(read, one)),
+            ("math b", math(one, read)),
+        ]
+    }
+
+    /// A fade of view 7, whose opacity also reads value 2 through `reader`.
+    fn fade_reading(reader: AnimationOp) -> UiAnimation {
+        let mut a = fade(300.0);
+        for op in [
+            AnimationOp::CreateValue {
+                node: 2,
+                value: 0.0,
+            },
+            reader,
+            AnimationOp::CreateMath {
+                node: 4,
+                op: MathOp::Add,
+                a: Operand::Node(1),
+                b: Operand::Node(3),
+            },
+        ] {
+            a.apply(&MountItem::Animation(op));
+        }
+        a.apply(&MountItem::AnimationBindings {
+            id: 7,
+            bindings: vec![(AnimationProp::Opacity, 4)],
+        });
+        a
+    }
+
+    #[test]
+    fn a_change_to_any_input_of_a_handed_off_view_shows_at_once() {
+        for (name, reader) in readers() {
+            for op in [
+                AnimationOp::Set {
+                    node: 2,
+                    value: 0.5,
+                },
+                AnimationOp::SetOffset {
+                    node: 2,
+                    offset: 0.5,
+                },
+            ] {
+                let mut a = fade_reading(reader.clone());
+                handoff(&mut a, 1000.0);
+                let sent = handoff(&mut a, 1016.0);
+                assert!(sent.contains("[\"w\",7,"), "{name}: {sent}");
+                a.apply(&MountItem::Animation(op.clone()));
+                let sent = batch(&mut a);
+                assert!(
+                    sent.contains("[\"w\",7,0,0,null]"),
+                    "{name}, {op:?}: {sent}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_reading_a_drag_through_any_input_stays_on_the_main_thread() {
+        for (name, reader) in readers() {
+            let mut a = fade_reading(reader);
+            a.apply(&MountItem::Gestures {
+                id: 9,
+                values: GestureValues {
+                    pan_x: Some(2),
+                    ..Default::default()
+                },
+            });
+            handoff(&mut a, 1000.0);
+            let sent = handoff(&mut a, 1016.0);
+            assert!(!sent.contains("[\"w\""), "{name}: {sent}");
+        }
     }
 
     #[test]

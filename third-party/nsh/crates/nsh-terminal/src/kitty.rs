@@ -658,7 +658,7 @@ mod tests {
     #[test]
     fn temp_file_and_tiled_kitty_transactions_manage_slots_and_cleanup() {
         let mut f = frame(160, 160);
-        for px in f.pixels.chunks_exact_mut(4) {
+        for px in f.pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         // Full frame over TempFile creates a raw RGBA temp file and unlinks it if dropped undisarmed.
@@ -803,7 +803,7 @@ mod tests {
         };
 
         let mut f = frame(640, 480);
-        for px in f.pixels.chunks_exact_mut(4) {
+        for px in f.pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let full = KittyFrame::encode_with_options(

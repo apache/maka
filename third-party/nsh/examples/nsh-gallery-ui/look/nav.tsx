@@ -8,7 +8,7 @@ import type { PaginationItemState } from "nsh/base";
 import { platform, Text, token, View } from "nsh";
 import { Icon } from "../icons";
 import { alpha, colors, finish, focusRing, terminal } from "../theme";
-import { pressSink, pressTransition } from "./press";
+import { pressFade, pressTransition } from "./press";
 
 const pointer = platform.desktop;
 
@@ -20,7 +20,7 @@ const pointer = platform.desktop;
 export const carouselSizes = pointer ? { arrow: 30, arrowIcon: 16, dot: 7, hit: 15 } : { arrow: 38, arrowIcon: 18, dot: 8, hit: 22 };
 
 /** The properties a carousel control's states change, eased as a press. */
-const fade: ViewStyle = pressTransition("background-color, border-color, opacity");
+const fade: ViewStyle = pressTransition("background-color, border-color");
 
 /** Options of `carouselArrowLook`. */
 export interface CarouselArrowOptions {
@@ -34,8 +34,8 @@ export interface CarouselArrowOptions {
  * A carousel's arrow (spread it on `CarouselPrevious` / `CarouselNext`, or a
  * round control beside them): a circle, raised on a card or glass over a
  * photo, with an icon in the text color (`carouselSizes.arrowIcon`). Under
- * the pointer it takes the hover fill; pressed it sinks to 92% (none with
- * reduced motion); keyboard focus: `focusRing(2)`; with nothing to move to
+ * the pointer it takes the hover fill; pressed it lightens
+ * (`pressFade`); keyboard focus: `focusRing(2)`; with nothing to move to
  * it fades to 30%. A terminal sizes it to its glyph.
  */
 export function carouselArrowLook(o?: CarouselArrowOptions) {
@@ -57,9 +57,7 @@ export function carouselArrowLook(o?: CarouselArrowOptions) {
     get hoverStyle(): ViewStyle {
       return { ...finish.hover };
     },
-    get activeStyle(): ViewStyle {
-      return pressSink(0.92).activeStyle;
-    },
+    activeStyle: pressFade as ViewStyle,
     get focusVisibleStyle(): ViewStyle {
       return focusRing(2);
     },
@@ -79,7 +77,7 @@ export function carouselPaginationLook() {
     get indicatorStyle(): ViewStyle {
       if (terminal) return { display: "none" };
       const inset = (carouselSizes.hit - carouselSizes.dot) / 2;
-      return { top: inset, bottom: inset, marginHorizontal: 1, borderRadius: carouselSizes.dot / 2, backgroundColor: colors.accentFill };
+      return { top: inset, bottom: inset, marginHorizontal: 1, borderRadius: carouselSizes.dot / 2, backgroundColor: colors.light };
     },
   };
 }
@@ -101,7 +99,7 @@ export function carouselDotItemLook() {
  * the slide shown, in a terminal. */
 export function CarouselDot(props: { selected: boolean }) {
   return terminal ? (
-    <Text style={{ color: props.selected ? colors.accent : colors.muted }}>{props.selected ? "●" : "○"}</Text>
+    <Text style={{ color: props.selected ? colors.text : colors.muted }}>{props.selected ? "●" : "○"}</Text>
   ) : (
     <View
       class="opacity-70 group-hover:opacity-100 group-selected:opacity-0"
@@ -115,9 +113,9 @@ export function CarouselDot(props: { selected: boolean }) {
 /** A link's text size: the body's, 13 points with a pointer, 15 on a touch screen. */
 export const linkSize = pointer ? 13 : 15;
 
-/** The color fades and the underline's bar slides; both stand still with reduced motion. */
-const tint = "transition-colors duration-200 motion-reduce:transition-none";
-const slide = "transition-transform duration-300 ease-out motion-reduce:transition-none";
+/** The color and the underline fade, in place; still with reduced motion. */
+const tint = "transition-colors duration-150 motion-reduce:transition-none";
+const fadeIn = "transition-opacity duration-150 motion-reduce:transition-none";
 
 /** What a link is, for its color (`linkColor`). */
 export interface LinkState {
@@ -151,10 +149,10 @@ export function linkLook(o?: { inline?: boolean }) {
 /**
  * A link's text (the child of a `Link` in `linkLook`): `label` in `color`
  * (`linkColor`), medium weight, semibold on the current page; a faint
- * hairline under it (none when quiet or disabled) and a 1.5-point bar of
- * its color over that, growing from the left under the pointer and always
- * there on the current page; `icon` an arrow to a site outside the app,
- * which nudges out of its box under the pointer.
+ * hairline under it (none when quiet or disabled) that turns the text's full
+ * color under the pointer and on the current page; `icon` an arrow to a site
+ * outside the app. Nothing moves: a link in a paragraph is read past far
+ * more often than pressed.
  */
 export function LinkText(props: LinkState & { label: string; color: string; size?: number; icon?: boolean }) {
   const size = () => props.size ?? linkSize;
@@ -169,15 +167,13 @@ export function LinkText(props: LinkState & { label: string; color: string; size
         </If>
         <If when={!props.disabled}>
           <View
-            class={`absolute left-0 right-0 bottom-0 h-[1.5px] origin-left rounded-full ${slide} ${props.current ? "scale-x-100" : "scale-x-0 group-hover:scale-x-100"}`}
+            class={`absolute left-0 right-0 bottom-0 h-px ${fadeIn} ${props.current ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`}
             style={{ backgroundColor: props.color }}
           />
         </If>
       </View>
       <If when={props.icon}>
-        <View class={`${slide} group-hover:translate-x-0.5 group-hover:-translate-y-0.5`}>
-          <Icon name="external" size={Math.round(size() * 0.85)} tint={props.color} />
-        </View>
+        <Icon name="external" size={Math.round(size() * 0.85)} tint={props.color} />
       </If>
     </>
   );

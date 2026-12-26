@@ -17,6 +17,7 @@ use super::{
     transaction::{APPENDED_TRANSACTION, Transaction},
 };
 use crate::rich_editor::{
+    formats::split_inside,
     model::{Fragment, Mark, Node, Schema},
     tables::TableMap,
 };
@@ -433,7 +434,9 @@ impl EditorState {
 
     /// A state read from its JSON form with `config`'s schema and plugins
     /// (its `doc` and `selection` are ignored). Plugins whose key has a
-    /// value read it back; the others start their state.
+    /// value read it back; the others start their state. A document whose
+    /// paragraphs are split at their images ([`Schema::node_from_json`])
+    /// starts a new state: the positions in `json` are not its own.
     pub fn from_json(config: EditorStateConfig, json: &Value) -> Result<EditorState, StateError> {
         let schema = config.schema.clone();
         let doc = json
@@ -441,6 +444,14 @@ impl EditorState {
             .ok_or_else(|| StateError::Json("no `doc`".into()))?;
         let doc =
             Node::from_json(&schema, doc).map_err(|error| StateError::Json(error.to_string()))?;
+        if let Some(doc) = split_inside(&doc) {
+            return EditorState::create(EditorStateConfig {
+                doc: Some(doc),
+                selection: None,
+                stored_marks: None,
+                ..config
+            });
+        }
         let selection = match json.get("selection") {
             Some(selection) => config.selection_registry.from_json(&doc, selection)?,
             None => Selection::at_start(&doc),

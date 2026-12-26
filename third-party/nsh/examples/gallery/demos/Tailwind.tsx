@@ -13,19 +13,19 @@ import { colors, DemoPage } from "../ui";
  */
 const photo = "https://pbs.twimg.com/media/HS6UGjvXkAAyHtp?format=jpg&name=small";
 
-/** The finishes of ui.tsx (`finishes.json`) as classes: a flat fill, a highlight along the top edge, a soft shadow. */
+/** The finishes of ui.tsx (`finishes.json`) as classes: a fill, highlights along its edges, a short drop. */
 const finish = {
   card: "bg-card shadow-[0_1px_0_rgba(10,15,25,0.04)] dark:shadow-[0_1px_0_rgba(0,0,0,0.35)]",
   inset: "inset-shadow-[0_1px_1px_rgba(10,15,25,0.03)] dark:inset-shadow-[0_1px_1px_rgba(0,0,0,0.2)]",
   raised:
-    "bg-[#f3f4f7] border-[#cacbcd] inset-shadow-[0_1px_0_#ffffff] shadow-[0_1px_0_rgba(10,15,25,0.05)] " +
-    "dark:bg-[#33353b] dark:border-[rgba(0,0,0,0.5)] dark:inset-shadow-[0_1px_1px_rgba(255,255,255,0.08)] dark:shadow-[0_1px_1px_rgba(0,0,0,0.12)]",
+    "bg-[#f3f4f7] border-[#cacbcd] inset-shadow-[0_1px_0_#ffffff,0_2px_0_rgba(255,255,255,0.6)] shadow-[0_1px_0_rgba(10,15,25,0.05)] " +
+    "dark:bg-[#2c2f36] dark:border-[#454952] dark:inset-shadow-none dark:shadow-[0_1px_0_rgba(0,0,0,0.35)]",
   light:
-    "bg-[#b4e04a] border-[#8cba22] inset-shadow-[0_1px_0_rgba(255,255,255,0.55)] shadow-[0_1px_0_rgba(60,90,0,0.14)] " +
-    "dark:bg-[#c4ec6a] dark:border-[rgba(40,60,0,0.55)] dark:inset-shadow-[0_1px_1px_rgba(255,255,255,0.35)] dark:shadow-[0_1px_1px_rgba(0,0,0,0.12)]",
+    "bg-[#3f4550] border-[#343943] inset-shadow-[0_1px_0_rgba(255,255,255,0.18)] shadow-[0_1px_2px_rgba(16,24,40,0.18)] " +
+    "dark:bg-[#c9cdd5] dark:border-[#c4c8d1] dark:inset-shadow-[0_1px_0_rgba(255,255,255,0.6)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.3)]",
   accent:
-    "bg-[#b4e04a] border-[#8cba22] inset-shadow-[0_1px_0_rgba(255,255,255,0.55)] shadow-[0_1px_0_rgba(60,90,0,0.14)] " +
-    "dark:bg-[#c4ec6a] dark:border-[rgba(40,60,0,0.55)] dark:inset-shadow-[0_1px_1px_rgba(255,255,255,0.35)] dark:shadow-[0_1px_1px_rgba(0,0,0,0.12)]",
+    "bg-[#b4e04a] border-[#8cba22] inset-shadow-[0_1px_0_rgba(255,255,255,0.55),0_-1px_0_rgba(60,90,0,0.12)] shadow-[0_1px_0_rgba(60,90,0,0.14)] " +
+    "dark:bg-[#c0e866] dark:border-[#d2ef8c] dark:inset-shadow-none dark:shadow-[0_1px_0_rgba(0,0,0,0.35)]",
 };
 
 /** A card: an icon tile, a title and the classes it shows, over a darker inset. */
@@ -128,19 +128,19 @@ function Buttons() {
         onPress={() => count.set(count() + 1)}
         class={`h-11 flex-row items-center justify-center rounded-[10px] border ${finish.light} transition duration-150 active:scale-[0.97] active:opacity-90`}
       >
-        <Text class="text-[15px] font-semibold text-on-brand">Pressed {count()}×</Text>
+        <Text class="text-[15px] font-semibold text-primary-foreground">Pressed {count()}×</Text>
       </View>
       <View class="flex-row gap-2">
         <View
           onPress={() => count.set(0)}
-          class={`h-11 flex-1 items-center justify-center rounded-[10px] border ${finish.raised} transition active:scale-95 active:opacity-80`}
+          class={`h-11 flex-1 items-center justify-center rounded-[10px] border ${finish.raised} transition active:opacity-70`}
         >
           <Text class="text-[15px] font-semibold text-zinc-900 dark:text-zinc-100">Reset</Text>
         </View>
         <View
           onPress={() => busy.set(!busy())}
           disabled={busy()}
-          class={`h-11 flex-1 items-center justify-center rounded-[10px] border ${finish.accent} transition active:scale-95 hover:opacity-90 disabled:opacity-50`}
+          class={`h-11 flex-1 items-center justify-center rounded-[10px] border ${finish.accent} transition active:opacity-70 hover:opacity-90 disabled:opacity-50`}
         >
           <Text class="text-[15px] font-semibold text-on-brand">{busy() ? "Disabled" : "Disable me"}</Text>
         </View>

@@ -12,7 +12,7 @@ mod transaction;
 
 use std::fmt;
 
-pub use decoration::{Decoration, DecorationKind, DecorationSet};
+pub use decoration::{Decoration, DecorationKind, DecorationSet, DecorationView};
 pub use editor_state::{EditorState, EditorStateConfig};
 pub use plugin::{
     ClickEvent, KeyEvent, Plugin, PluginKey, PluginSpec, PluginState, ViewCx, ViewFactory,
@@ -38,6 +38,9 @@ pub enum StateError {
     DuplicatePluginKey(String),
     /// The transaction was not started from this state's document.
     MismatchedTransaction,
+    /// A plugin's `filter_transaction` or `append_transaction` changed the
+    /// session it was asked for: it answers, or returns a transaction.
+    DispatchInHook,
     /// A JSON form could not be read (what was wrong).
     Json(String),
 }
@@ -58,6 +61,11 @@ impl fmt::Display for StateError {
             Self::MismatchedTransaction => {
                 write!(f, "the transaction was not started from this state")
             }
+            Self::DispatchInHook => write!(
+                f,
+                "a plugin's transaction hook cannot change its editor \
+                 (appendTransaction returns the change to make)"
+            ),
             Self::Json(message) => write!(f, "invalid editor state JSON: {message}"),
         }
     }

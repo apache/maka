@@ -466,6 +466,7 @@ impl Shaders {
             }
             more |= view.wants_frame();
         }
+        renderer.present_frames();
         for id in ended {
             self.end_nav(id);
         }

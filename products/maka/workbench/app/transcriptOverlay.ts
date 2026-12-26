@@ -26,7 +26,7 @@ import type {
   AgentPreviewPage,
   AgentRunRecovery,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { modelPartRowId, stableRowId, type Row } from './history.ts';
+import { chatTurnVisibility, modelPartRowId, stableRowId, type Row } from './history.ts';
 import { updateToolActivity, type ToolActivity } from './toolActivity.ts';
 
 type Cut = Extract<AgentPreviewPage, { kind: 'cut' }>;
@@ -263,7 +263,7 @@ export class TranscriptOverlay {
     );
   }
 
-  snapshot(): Overlay {
+  snapshot(chatTurns?: ReadonlyMap<string, readonly Row[]>): Overlay {
     const starts = new Set<number>();
     for (const row of this.rows)
       if (!row.preview && row.closedAt !== null) starts.add(row.startSequence);
@@ -272,14 +272,27 @@ export class TranscriptOverlay {
     // The event cursor can reach a preview's dependency before history has rendered it.
     const through = this.tailThrough;
     const loaded = (sequence: number) => through !== null && sequence <= through;
+    const visibility = new Map<string, boolean>();
+    const visible = (turnId: string | undefined) => {
+      if (!chatTurns) return true;
+      if (turnId === undefined) return false;
+      const known = visibility.get(turnId);
+      if (known !== undefined) return known;
+      const show = chatTurnVisibility(chatTurns.get(turnId)) === 'visible';
+      visibility.set(turnId, show);
+      return show;
+    };
     const recovery =
       this.recovery && (this.activeRun === undefined || this.recovery.runId === this.activeRun)
         ? this.recovery
         : null;
     return {
-      rows: this.rows.filter((row) => !row.preview || loaded(row.startSequence)),
+      rows: this.rows.filter(
+        (row) => visible(row.turnId) && (!row.preview || loaded(row.startSequence)),
+      ),
       tools: this.tools.filter(
-        (tool) => tool.previewOrder === undefined || loaded(tool.startSequence),
+        (tool) =>
+          visible(tool.turnId) && (tool.previewOrder === undefined || loaded(tool.startSequence)),
       ),
       parts: this.parts,
       closedStarts: [...starts],

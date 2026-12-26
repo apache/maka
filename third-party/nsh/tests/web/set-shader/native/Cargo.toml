@@ -1,0 +1,13 @@
+[package]
+name = "web-set-shader-fixture"
+description = "A UI set whose Rust components show shaders the bundle never spells: the web's check that a TSX entry loads shaders with the parts that need them (tests/web/set-shader)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nsh-core.workspace = true

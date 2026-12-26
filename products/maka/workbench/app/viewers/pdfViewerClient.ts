@@ -374,16 +374,9 @@ async function disposeActiveDocument(): Promise<void> {
 
   const prevTask = loadingTask;
   loadingTask = null;
-  const prevDoc = pdfDoc;
   pdfDoc = null;
 
-  if (prevDoc) {
-    try {
-      await prevDoc.destroy();
-    } catch {
-      // Ignore destroy errors.
-    }
-  } else if (prevTask) {
+  if (prevTask) {
     try {
       await prevTask.destroy();
     } catch {
@@ -554,12 +547,19 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
     }
 
     const unscaled = page.getViewport({ scale: 1 });
-    // A late page size can shift other centered pages without a scroll or viewport resize.
-    if (record.pageWidthPt !== unscaled.width || record.pageHeightPt !== unscaled.height)
+    if (record.pageWidthPt !== unscaled.width || record.pageHeightPt !== unscaled.height) {
       selection?.dock();
-    record.pageWidthPt = unscaled.width;
-    record.pageHeightPt = unscaled.height;
-    updatePageShellDimensions(record);
+      // A late page size can shift the pinned passage even after its text has rendered.
+      const anchor = selection?.restoreAnchor;
+      const before = anchor?.getBoundingClientRect();
+      record.pageWidthPt = unscaled.width;
+      record.pageHeightPt = unscaled.height;
+      updatePageShellDimensions(record);
+      if (anchor && before && before.top < innerHeight && before.bottom > 0) {
+        const after = anchor.getBoundingClientRect();
+        container.scrollBy(after.left - before.left, after.top - before.top);
+      }
+    }
 
     const viewport = page.getViewport({ scale: targetScale });
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -689,6 +689,7 @@ function scrollToPage(pageNumber: number): void {
   const clamped = Math.max(1, Math.min(pages.length, Math.floor(pageNumber)));
   const record = pages[clamped - 1];
   if (!record) return;
+  selection?.cancelReveal();
   container.scrollTop = Math.max(0, record.container.offsetTop - 12);
   if (clamped !== currentPage) {
     currentPage = clamped;
@@ -957,11 +958,9 @@ async function openDocument(
 
   const task = pdfjsLib.getDocument({
     range: rangeTransport,
-    length: totalBytes,
     rangeChunkSize: RANGE_CHUNK_SIZE,
     disableAutoFetch: true,
     disableStream: true,
-    isEvalSupported: false,
     enableXfa: false,
     useSystemFonts: true,
     verbosity: pdfjsLib.VerbosityLevel.ERRORS,
@@ -979,7 +978,7 @@ async function openDocument(
   }
 
   if (docId !== activeDocId) {
-    await doc.destroy().catch(() => {});
+    await task.destroy().catch(() => {});
     return;
   }
   pdfDoc = doc;
@@ -1039,7 +1038,7 @@ async function openDocument(
     fragment.appendChild(pageEl);
   }
   pages = nextPages;
-  selection = createPdfSelection(docId, pages, sendToHost);
+  selection = createPdfSelection(docId, pages, sendToHost, scrollToPage);
   pagesRoot.replaceChildren(fragment);
   container.scrollTop = 0;
 
@@ -1144,6 +1143,7 @@ window.addEventListener('message', (event) => {
     case 'open':
       void openDocument(parsed.docId, parsed.totalBytes, parsed.initialChunkBase64, parsed.theme);
       break;
+    case 'restore':
     case 'pin':
     case 'release':
     case 'finish_selection':

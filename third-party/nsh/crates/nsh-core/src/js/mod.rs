@@ -59,6 +59,15 @@ pub const CRYPTO_GLOBALS: &[&str] = &["crypto", "Crypto", "SubtleCrypto", "Crypt
 /// `./bundle.js`.
 pub const ENTRY_CHUNK: &str = "bundle.js";
 
+/// Whether `id` is a valid extension id: one plain path segment with no
+/// path separators, URL/chunk delimiters (`#`, `?`, `:`, `%`), leading `.`
+/// or control characters.
+fn is_valid_extension_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.chars().any(|c| c.is_control() || "/\\:?#%".contains(c))
+}
+
 /// The module name of extension `id`'s code (`ext/<id>.js`): its entry in
 /// the chunk table, which `nsh/extensions` imports, which its stack frames
 /// show, and which its errors are attributed by ([`extension_of_chunk`]).
@@ -66,14 +75,24 @@ pub fn extension_chunk(id: &str) -> String {
     format!("ext/{id}.js")
 }
 
-/// The extension whose code module `name` is (`ext/<id>.js`): an id of one
-/// path segment, nothing that makes it another path or URL.
+/// The extension whose code module `name` is (`ext/<id>.js` or
+/// `ext/<id>#<generation>.js`): an id of one path segment, nothing that makes
+/// it another path or URL.
 pub fn extension_of_chunk(name: &str) -> Option<&str> {
-    let id = name.strip_prefix("ext/")?.strip_suffix(".js")?;
-    let plain = !id.is_empty()
-        && !id.starts_with('.')
-        && !id.chars().any(|c| c.is_control() || "/\\:?#%".contains(c));
-    plain.then_some(id)
+    let rest = name.strip_prefix("ext/")?.strip_suffix(".js")?;
+    let id = match rest.split_once('#') {
+        Some((id, generation)) => {
+            let valid_gen = !generation.is_empty()
+                && generation != "0"
+                && generation.bytes().all(|b| b.is_ascii_digit());
+            if !valid_gen {
+                return None;
+            }
+            id
+        }
+        None => rest,
+    };
+    is_valid_extension_id(id).then_some(id)
 }
 
 /// The global function a split bundle's dynamic imports call (the bundler
@@ -111,12 +130,22 @@ pub use limits::{HostLimits, Limits};
 mod tests {
     #[test]
     fn extension_chunks_name_one_extension() {
+        assert!(super::is_valid_extension_id("com.example.tools"));
+        assert!(!super::is_valid_extension_id(""));
+        assert!(!super::is_valid_extension_id("."));
+        assert!(!super::is_valid_extension_id(".."));
+        assert!(!super::is_valid_extension_id("a/b"));
+        assert!(!super::is_valid_extension_id("a#1"));
         assert_eq!(
             super::extension_chunk("com.example.tools"),
             "ext/com.example.tools.js"
         );
         assert_eq!(
             super::extension_of_chunk("ext/com.example.tools.js"),
+            Some("com.example.tools")
+        );
+        assert_eq!(
+            super::extension_of_chunk("ext/com.example.tools#2.js"),
             Some("com.example.tools")
         );
         for other in [
@@ -126,6 +155,12 @@ mod tests {
             "ext/../a.js",
             "ext/a.mjs",
             "ext/a:b.js",
+            "ext/a#.js",
+            "ext/a#0.js",
+            "ext/a#abc.js",
+            "ext/a#1#2.js",
+            "ext/#1.js",
+            "ext/../a#1.js",
             "x/ext/a.js",
         ] {
             assert_eq!(super::extension_of_chunk(other), None, "{other}");

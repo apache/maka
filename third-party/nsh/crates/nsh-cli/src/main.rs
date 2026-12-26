@@ -4,6 +4,7 @@
 //! hosts and runners built for it.
 
 mod android;
+mod app_assets;
 mod app_extensions;
 mod apple;
 mod bindgen;
@@ -14,6 +15,7 @@ mod compat;
 mod component;
 mod dev;
 mod dev_port;
+mod elf;
 mod entry;
 mod extension;
 mod headless;
@@ -39,7 +41,6 @@ mod requires;
 mod run;
 mod runner_link;
 mod runtime;
-mod runtime_nshm;
 mod rust_app;
 mod self_update;
 mod sign;
@@ -138,6 +139,10 @@ struct Cli {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     verbose: bool,
+    /// Build with no network: every Cargo runs offline, taking the app's
+    /// crates from what `nsh vendor` wrote (else Cargo's caches).
+    #[arg(long, global = true)]
+    offline: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -574,6 +579,14 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
     },
+    /// Download the crates the app's Rust builds take from crates.io and
+    /// Git into `<app>/.nsh/vendor`, so later builds work with no network
+    /// (`--offline`), as `cargo vendor` does.
+    Vendor {
+        /// The app's directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
     /// Build, for `nsh run` on this machine, the app whose Rust is
     /// installed nshm only (what `nsh add` and `nsh upgrade` start in the
     /// background).
@@ -649,6 +662,11 @@ enum Command {
         /// that version download instead of the whole archive.
         #[arg(long)]
         previous: Vec<PathBuf>,
+        /// An earlier signed package of the app (repeatable, with
+        /// `--package`): writes a patch from it beside the manifest, which
+        /// apps that have that package download instead of the whole one.
+        #[arg(long, requires = "package")]
+        previous_package: Vec<PathBuf>,
         /// Prefix of the archives' URLs (default: next to the manifest).
         /// On GitHub, the release's own `releases/download/<tag>`, so a
         /// newer release cannot move them.
@@ -1082,6 +1100,7 @@ impl Command {
             | Command::Compat { .. }
             | Command::Add { .. }
             | Command::Prebuild { .. }
+            | Command::Vendor { .. }
             | Command::Remove { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
@@ -1094,6 +1113,8 @@ impl Command {
 
 /// Runs the command line; errors are printed.
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    raise_open_file_limit();
     // `--target` naming a platform outside NSH: its executable runs the
     // command (`platforms.rs`).
     let args: Vec<_> = std::env::args_os().collect();
@@ -1120,7 +1141,19 @@ fn main() -> ExitCode {
     if json_check {
         check::collect();
     }
-    let result = run(cli.command);
+    let mut command = cli.command;
+    if cli.offline {
+        let entry = command
+            .entry_mut()
+            .map(|e| e.clone())
+            .unwrap_or_else(|| ".".into());
+        let entry = entry::resolve(&entry).unwrap_or(entry);
+        if let Err(e) = rust_app::go_offline(&nsh_bundler::app_dir::app_dir_of(&entry)) {
+            ui::report(&e);
+            return ExitCode::FAILURE;
+        }
+    }
+    let result = run(command);
     // What a thread still holds (a test that timed out) is not dropped.
     headless::stop_all();
     if json_check {
@@ -1138,6 +1171,66 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Raises the soft limit on open files to the hard one, as far as the
+/// system lets one process go. Bundling opens an app's modules in parallel
+/// (thousands of them behind an icon package's barrel file), and the soft
+/// limit a shell hands down can be as low as 256 (on macOS, for anything
+/// started from a GUI terminal): with enough files open at once the bundle
+/// fails with "Too many open files". The processes the command starts
+/// inherit the raised limit. Where it cannot be raised, the command runs
+/// with the limit it was given.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` only writes the limits into `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let target = match max_files_per_process() {
+        Some(max) => limit.rlim_max.min(max),
+        None => limit.rlim_max,
+    };
+    if target > limit.rlim_cur {
+        limit.rlim_cur = target;
+        // SAFETY: `limit` is a valid `rlimit` whose soft limit is at most
+        // its hard one.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+}
+
+/// What one process may open on macOS (`kern.maxfilesperproc`): its hard
+/// limit is unlimited by default, and `setrlimit` refuses a soft limit above
+/// this.
+#[cfg(target_os = "macos")]
+fn max_files_per_process() -> Option<libc::rlim_t> {
+    let mut max: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated, and `max` and `size` describe a
+    // buffer of one `c_int`, the type of this value.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut max).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    libc::rlim_t::try_from(max).ok().filter(|&max| max > 0)
+}
+
+/// Elsewhere the hard limit is what one process may open.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn max_files_per_process() -> Option<libc::rlim_t> {
+    None
 }
 
 /// Warns when the executable is older than the checkout it was built from:
@@ -1481,25 +1574,6 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         Command::Package(args) => args.target.asset_target(),
         _ => None,
     };
-    // A TSX app whose Rust nshm the development host serves runs on it
-    // as is, with no Rust to build, and packages for macOS on Apple
-    // silicon by relinking the prebuilt runner that has them as parts
-    // (`runtime_nshm`).
-    let on_host = match &command {
-        Command::Run { .. } | Command::Dev { .. } => {
-            target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
-        }
-        Command::Package(args) => {
-            args.target == package::PackageTarget::Macos
-                && args.arch.is_none_or(|a| a == package::Arch::Arm64)
-                && runtime_nshm::runner_serves().is_some()
-        }
-        _ => false,
-    };
-    let served = match command.entry_mut() {
-        Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
-        _ => None,
-    };
     // An extension's native modules are its host's: the crates of the app
     // `--app` names describe them.
     let host = match &command {
@@ -1510,13 +1584,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         } => Some(entry::resolve(dir).with_context(|| format!("--app {}", dir.display()))?),
         _ => None,
     };
-    let app = match (served, command.entry_mut()) {
-        (Some(sets), _) => {
-            set_app_sets(sets, Vec::new());
-            None
-        }
-        (None, Some(entry)) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
-        (None, None) => None,
+    let app = match command.entry_mut() {
+        Some(entry) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
+        None => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
     // command that leaves some out keeps the ones written before.
@@ -1837,6 +1907,13 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             nshm::Added::parse(source, path, tag, rev, features)?,
         ),
         Command::Prebuild { dir } => rust_app::prebuild_shared(&dir),
+        Command::Vendor { dir } => match rust_app::of(&entry::resolve(&dir)?, false, None)? {
+            Some(app) => app.vendor().map(drop),
+            None => {
+                ui::done("the app has no Rust crates: nothing to vendor");
+                Ok(())
+            }
+        },
         Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
         Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {
@@ -1862,6 +1939,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             notes,
             links,
             previous,
+            previous_package,
             base_url,
             out,
         } => updater::manifest(updater::ManifestOptions {
@@ -1872,6 +1950,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             notes: &notes,
             links: &links,
             previous: &previous,
+            previous_packages: &previous_package,
             base_url: base_url.as_deref(),
             out: &out,
         }),

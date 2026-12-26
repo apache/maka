@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, globSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -25,10 +25,17 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 const CATALOGS = [
   'products/maka/workbench/locales',
-  'products/maka/ios-shell/locales',
+  'products/maka/mobile-core/locales',
   'plugins/shared/manifest-locales',
   'platform/computer-use/locales',
   'plugins/agent/facts/locales',
+  'plugins/application/channel-dingtalk/locales',
+  'plugins/application/channel-discord/locales',
+  'plugins/application/channel-feishu/locales',
+  'plugins/application/channel-slack/locales',
+  'plugins/application/channel-telegram/locales',
+  'plugins/application/channel-wechat/locales',
+  'plugins/application/stage-browser/locales',
 ];
 
 function flatten(obj, prefix = '', out = new Map()) {
@@ -90,6 +97,9 @@ export async function checkRepository(rootDir = repo) {
     const enMap = flatten(JSON.parse(readFileSync(enPath, 'utf8')));
     const enSchema = new Map();
     for (const [k, v] of enMap) {
+      if (v.trim().length === 0) {
+        fail(relDir + '/' + manifest.defaultLocale + '.json [' + k + '] must be non-empty');
+      }
       try {
         enSchema.set(k, JSON.stringify(extractIcuParams(v)));
       } catch (e) {
@@ -103,7 +113,7 @@ export async function checkRepository(rootDir = repo) {
       const p = join(dir, tag + '.json');
       const isOverlay = overlays.has(tag);
       if (!existsSync(p)) {
-        if (!isOverlay) fail('Missing locale file: ' + relDir + '/' + tag + '.json');
+        fail('Missing locale file: ' + relDir + '/' + tag + '.json');
         continue;
       }
       let map;
@@ -120,6 +130,9 @@ export async function checkRepository(rootDir = repo) {
         }
       }
       for (const [k, v] of map) {
+        if (v.trim().length === 0) {
+          fail(relDir + '/' + tag + '.json [' + k + '] must be non-empty');
+        }
         if (!enMap.has(k)) {
           fail(relDir + '/' + tag + '.json defines unknown key: ' + k);
           continue;
@@ -164,6 +177,84 @@ export async function checkRepository(rootDir = repo) {
       for (const [k, v] of overlayMap) {
         if (parentMap.get(k) === v) {
           fail(relDir + '/' + tag + '.json [' + k + '] duplicates parent ' + parentTag + '.json');
+        }
+      }
+    }
+  }
+
+  // 3. Verify every plugin/workbench package.ts manifest declaration has required manifest-locales keys.
+  const manifestLocaleEnPath = join(
+    rootDir,
+    'plugins/shared/manifest-locales',
+    manifest.defaultLocale + '.json',
+  );
+  if (existsSync(manifestLocaleEnPath)) {
+    const manifestEn = flatten(JSON.parse(readFileSync(manifestLocaleEnPath, 'utf8')));
+    const pkgFiles = [
+      ...globSync('plugins/**/*.ts', { cwd: rootDir }),
+      ...(existsSync(join(rootDir, 'products/maka/workbench/package.ts'))
+        ? ['products/maka/workbench/package.ts']
+        : []),
+    ]
+      .map((p) => p.replaceAll('\\', '/'))
+      .filter(
+        (p) =>
+          p !== 'plugins/shared/package.ts' &&
+          p !== 'plugins/shared/manifest-i18n.ts' &&
+          !p.includes('/tests/') &&
+          !p.endsWith('.test.ts'),
+      )
+      .sort();
+    const idLitRe = /localizePackage\([\s\S]*?\bid:\s*['"]([^'"]+)['"]/;
+    const idIdentRe = /localizePackage\([\s\S]*?\bid:\s*([A-Z0-9_]+)/;
+    const titleRe = /localizedTitle\(\s*(['"])((?:\\.|(?!\1).)+)\1\s*,?\s*\)/g;
+    for (const relPkg of pkgFiles) {
+      const absPkg = join(rootDir, relPkg);
+      const src = readFileSync(absPkg, 'utf8');
+      if (src.includes('localizePackage(')) {
+        let pkgId = src.match(idLitRe)?.[1];
+        if (!pkgId) {
+          const ident = src.match(idIdentRe)?.[1];
+          if (!ident) {
+            fail(relPkg + ': could not parse localizePackage id');
+          } else {
+            const contractPath = join(dirname(absPkg), 'contract.ts');
+            const searchSrc =
+              src + (existsSync(contractPath) ? '\n' + readFileSync(contractPath, 'utf8') : '');
+            const constRe = new RegExp('\\b' + ident + '\\s*=\\s*[\'"]([^\'"]+)[\'"]');
+            pkgId = searchSrc.match(constRe)?.[1];
+            if (!pkgId) fail(relPkg + ': could not resolve package id constant ' + ident);
+          }
+        }
+        if (pkgId) {
+          for (const key of ['pkg.' + pkgId + '.displayName', 'pkg.' + pkgId + '.description']) {
+            if (!manifestEn.has(key)) {
+              fail(
+                'plugins/shared/manifest-locales/' +
+                  manifest.defaultLocale +
+                  '.json missing required key ' +
+                  key +
+                  ' (declared in ' +
+                  relPkg +
+                  ')',
+              );
+            }
+          }
+        }
+      }
+      for (const m of src.matchAll(titleRe)) {
+        const title = m[2].replace(/\\'/g, "'").replace(/\\"/g, '"');
+        const key = 'title.' + title;
+        if (!manifestEn.has(key)) {
+          fail(
+            'plugins/shared/manifest-locales/' +
+              manifest.defaultLocale +
+              '.json missing required key ' +
+              key +
+              ' (declared in ' +
+              relPkg +
+              ')',
+          );
         }
       }
     }

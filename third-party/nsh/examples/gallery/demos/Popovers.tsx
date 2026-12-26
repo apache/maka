@@ -112,7 +112,7 @@ export function Popovers() {
                         disabled={p().role === "Owner"}
                         onPress={() => toggleRole(p().email)}
                         hoverStyle={hovered()}
-                        activeStyle={{ backgroundColor: alpha(colors.text, 0.09), transform: [{ scale: 0.96 }] }}
+                        activeStyle={{ backgroundColor: alpha(colors.text, 0.09) }}
                         style={{ paddingHorizontal: 8, height: pointer ? 24 : 32, justifyContent: "center", borderRadius: 6, transitionProperty: "background-color, transform", transitionDuration: 120 }}
                       >
                         <Text style={{ fontSize: pointer ? 12 : 13, color: p().role === "Owner" ? colors.faint : colors.muted }}>{p().role}</Text>
@@ -256,7 +256,7 @@ export function Popovers() {
                   >
                     <LucideIcon name={r().icon} size={pointer ? 14 : 18} tint={colors.muted} />
                     <Text style={{ flex: 1, fontSize: pointer ? 13 : 16, color: colors.text }}>{r().label}</Text>
-                    <Text style={{ fontSize: pointer ? 11.5 : 14, color: chosen() === r().id ? colors.accent : colors.faint }}>{r().when}</Text>
+                    <Text style={{ fontSize: pointer ? 11.5 : 14, color: chosen() === r().id ? colors.text : colors.faint }}>{r().when}</Text>
                   </View>
                 )}
               </Each>
@@ -358,7 +358,7 @@ export function Popovers() {
                         height: pointer ? 28 : 46,
                         paddingHorizontal: 8,
                         borderRadius: pointer ? 6 : 10,
-                        backgroundColor: selected() === label() ? alpha(colors.accent, 0.14) : undefined,
+                        backgroundColor: selected() === label() ? alpha(colors.text, 0.08) : undefined,
                       }}
                     >
                       <LucideIcon name="circle-check" size={pointer ? 14 : 18} tint={selected() === label() ? colors.accent : colors.muted} />

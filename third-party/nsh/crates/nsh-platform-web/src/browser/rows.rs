@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::HashMap};
 
 use nsh_core::{element::PropError, js::host::HostInput};
 
-use super::values::{Value, invoke};
+use super::values::{Args, Value, invoke};
 
 const INDEX_BITS: u32 = 24;
 const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
@@ -151,13 +151,13 @@ pub(super) struct Rows {
 impl Rows {
     fn dispose_value(value: &Value) {
         if let Ok(dispose) = value.get("dispose") {
-            let _ = Value::array([]).and_then(|args| dispose.call(&Value(0), &args));
+            let _ = dispose.call0();
         }
     }
     fn dispose(row: Row) {
         Self::dispose_value(&row.value);
     }
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         if op == 310 {
             let handle = self.lists.borrow_mut().alloc()?;
             return Ok(Value::number(handle));
@@ -220,7 +220,7 @@ impl Rows {
                 let mut position = None;
                 let key_value = if key_is_fn {
                     let pos = Value::number(index as f64);
-                    let kv = key_fn.call(&Value(0), &Value::array([item.clone(), pos.clone()])?)?;
+                    let kv = key_fn.call2(&item, &pos)?;
                     position = Some(pos);
                     kv
                 } else if key_is_index {
@@ -248,7 +248,7 @@ impl Rows {
                                 row.item_set.insert(set)
                             }
                         };
-                        item_set.call(&Value(0), &Value::array([item])?)?;
+                        item_set.call1(&item)?;
                         if row.index != Some(index) {
                             let pos = position.unwrap_or_else(|| Value::number(index as f64));
                             let index_set = match &row.index_set {
@@ -259,7 +259,7 @@ impl Rows {
                                 }
                             };
                             row.index = None;
-                            index_set.call(&Value(0), &Value::array([pos])?)?;
+                            index_set.call1(&pos)?;
                             row.index = Some(index);
                         }
                         Ok::<_, PropError>(())
@@ -269,7 +269,7 @@ impl Rows {
                 } else {
                     same_order = false;
                     let pos = position.unwrap_or_else(|| Value::number(index as f64));
-                    let value = factory.call(&Value(0), &Value::array([item, pos])?)?;
+                    let value = factory.call2(&item, &pos)?;
                     let output = match value.get("output") {
                         Ok(output) => output,
                         Err(err) => {

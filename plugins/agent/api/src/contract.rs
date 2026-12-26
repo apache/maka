@@ -3126,6 +3126,7 @@ pub fn contract() -> Contract {
                 ("watchModels".into(), method::<ModelsWatch, ModelsPage>(MethodMode::Subscription)),
                 ("model".into(), method::<ModelRead, ModelResult>(MethodMode::Query)),
                 ("externalAgents".into(),method::<crate::external::ExternalAgentsRead, crate::external::ExternalAgents>(MethodMode::Query)),
+                ("externalAcpCandidates".into(),method::<crate::external::ExternalAcpCandidatesRead, crate::external::ExternalAcpCandidates>(MethodMode::Query)),
                 ("externalUsageLimits".into(),method::<crate::external::ExternalUsageLimitsRead, crate::external::ExternalUsageLimits>(MethodMode::Query)),
                 (
                     "executorSetup".into(),

@@ -106,9 +106,9 @@ fn links(tapped: Signal<&'static str>) -> Card {
         .child(caption("Pressed", Some(move || tapped.get())))
 }
 
-/// A selectable view whose selection menu has the app's own items after
+/// A selectable view whose context menu has the app's own items instead of
 /// the system's: Highlight and Define say what they were chosen on.
-fn selection_menu() -> Card {
+fn context_menu() -> Card {
     let selected = signal(String::new());
     let chosen = signal(String::from("nothing yet"));
     let act = move |action: &'static str| {
@@ -116,15 +116,15 @@ fn selection_menu() -> Card {
     };
     Card::new()
         .icon(IconName::Text)
-        .title("Selection menu")
-        .subtitle("The app's actions after Copy and Select All")
+        .title("Context menu")
+        .subtitle("The app's actions replace Copy and Select All")
         .child(
             view()
                 .selectable(true)
                 .on_text_selection_change(move |e: &TextSelectionEvent| {
                     selected.set(e.text.clone())
                 })
-                .selection_menu(vec![
+                .context_menu(vec![
                     MenuItem::new("Highlight").on_select(act("Highlight")),
                     MenuItem::separator(),
                     MenuItem::new("Define").on_select(act("Define")),
@@ -519,7 +519,7 @@ pub(crate) fn TextDemo() -> impl IntoElement {
     let likes = signal(3_u32);
     DemoPage::new()
         .card(move || links(tapped))
-        .card(selection_menu)
+        .card(context_menu)
         .card(move || inline(likes))
         .card(fonts)
         .card(scaling)

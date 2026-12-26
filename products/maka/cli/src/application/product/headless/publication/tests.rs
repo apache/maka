@@ -97,6 +97,68 @@ fn rebase_updates_default_routes_without_restoring_or_expanding_grants() {
 }
 
 #[test]
+fn only_the_previous_product_management_default_gains_room_spaces() {
+    let old = endpoint(1, "management", &["read", "watch"], false);
+    let new = endpoint(1, "management", &["read", "watch", "roomSpaces"], false);
+    let previous = BTreeMap::from([("management".into(), old.clone())]);
+    let broader = endpoint(
+        1,
+        "management",
+        &["read", "watch", "roomSpaces", "write"],
+        false,
+    );
+    let rebound = endpoint(2, "management", &["read", "watch", "roomSpaces"], false);
+
+    for (current, after, managed, migrate) in [
+        (old.clone(), &new, true, true),
+        (old.clone(), &new, false, false),
+        (old.clone(), &broader, true, false),
+        (old, &rebound, true, false),
+        (
+            endpoint(1, "management", &["read"], false),
+            &new,
+            true,
+            false,
+        ),
+        (
+            endpoint(2, "management", &["read", "watch"], false),
+            &new,
+            true,
+            false,
+        ),
+        (
+            endpoint(1, "management", &["read", "watch"], true),
+            &new,
+            true,
+            false,
+        ),
+    ] {
+        let target = BTreeMap::from([("management".into(), after.clone())]);
+        let mut selection = Selection::PublicHost {
+            endpoints: BTreeMap::from([
+                ("agent".into(), endpoint(3, "agent", &["list"], false)),
+                ("management".into(), current.clone()),
+            ]),
+            product_methods: managed.then(|| "agent".to_owned()).into_iter().collect(),
+        };
+        let changes = rebase_endpoints(&mut selection, &previous, &target);
+        if migrate {
+            assert!(!changes.is_empty());
+        }
+        let Selection::PublicHost {
+            endpoints,
+            product_methods,
+        } = &selection;
+        let expected = if migrate { &new } else { &current };
+        assert_eq!(
+            endpoints["management"].grant.methods,
+            expected.grant.methods
+        );
+        assert!(!product_methods.contains("management"));
+    }
+}
+
+#[test]
 fn a_redirected_endpoint_keeps_its_route_and_reports_its_unavailable_binding() {
     let previous = BTreeMap::from([("external".into(), endpoint(1, "default", &["read"], true))]);
     let mut selection = Selection::PublicHost {

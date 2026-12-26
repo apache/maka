@@ -7,7 +7,7 @@
 use unicode_segmentation::GraphemeCursor;
 
 /// How far before a row UAX #14 may look for context.
-const BREAK_CONTEXT: usize = 64;
+pub(crate) const BREAK_CONTEXT: usize = 64;
 
 /// The last break opportunity of plain text (no label in it) after `floor`
 /// and before `bound` (at it too when `inclusive`), the text's context

@@ -111,7 +111,7 @@ popover()
 - 在桌面平台和桌面浏览器中，外部按压会关闭它，并继续传给指针下方的内容，所以一次单击既关闭弹出框，又按下了落点处的按钮。
 - 在手机和平板上，外部按压只会关闭它：一个透明的背景层接住这次按压，与系统的弹出框一致。
 
-一组操作请使用 [Menu](./menu.md)，它在手机上会变成 sheet；面板请使用 [Sheet](./sheet.md)。
+一组操作请使用 [Menu](./menu.md)，它在手机上会变成 sheet；面板请使用 [Sheet](./sheet.md)。如果是输入时的建议列表，用户在输入框里打字、移动光标或选择文字时都要保持打开，请使用锚定在输入框上的 [Overlay](./overlay.md#dismissing)：对浮层来说，按在锚点上不算外部按压；而弹出框的 `anchor` 只决定位置。
 
 <a id="entrance-and-exit"></a>
 
@@ -171,7 +171,7 @@ Popover 仍按完整尺寸选择方向：完整内容能放进上方时会放到
 | `popupStartingClass`、`popupStartingStyle` | `popup_starting_class`、`popup_starting_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层第一帧的外观，叠加在它自己的外观之上：它的过渡从这里开始。 |
 | `popupEndingClass`、`popupEndingStyle` | `popup_ending_class`、`popup_ending_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层关闭后的外观，叠加在它自己的外观之上：过渡播放期间它会保留。 |
 | `popupMacos`、`popupWindows` | `popup_macos`、`popup_windows` | `MacOSProps`、`WindowsProps` | 无 | 弹出层在该平台的视图属性，写法同视图的 `macos` / `windows`：`backdrop` 给它系统材质，macOS 上如 `{ material: "menu", blending: "behindWindow" }`，Windows 11 上如 `{ material: "blur" }`。弹出层的背景要半透明或不设，材质才看得见。 |
-| `anchor` | `.anchor(..)` | `ViewRef` | 无 | 同一个根视图中的外部锚点元素，用于替代 `trigger` 作为弹出层的定位参考。仅控制定位；触发元素既有的焦点恢复与外部点击规则保持不变。 |
+| `anchor` | `.anchor(..)` | `ViewRef` | 无 | 同一个根视图中的外部锚点元素，用于替代 `trigger` 作为弹出层的定位参考。仅控制定位：按在它上面算外部按压，焦点仍按触发元素的规则恢复。 |
 | `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 打开它的元素；未设 `anchor` 时相对这个元素放置。弹出层打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 内容。 |
 

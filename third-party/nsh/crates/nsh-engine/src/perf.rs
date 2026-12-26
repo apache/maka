@@ -62,6 +62,25 @@ pub fn mode_by_env() -> Option<nsh_core::FpsMode> {
 /// the panel and logs these lines only with `-v`.
 pub const LOG_TARGET: &str = "nsh::fps";
 
+/// What the app holds, as the [`LOG_TARGET`] lines of the native backends
+/// have it, after the process' memory: `heap 85.0 MB objects 640000 nodes 6100 ids 8192`,
+/// each `-` before the engine first read it.
+#[doc(hidden)]
+pub fn memory_fields(memory: Option<&MemorySample>) -> String {
+    memory.map_or_else(
+        || "heap - objects - nodes - ids -".to_owned(),
+        |m| {
+            format!(
+                "heap {:.1} MB objects {} nodes {} ids {}",
+                m.js_heap as f64 / 1e6,
+                m.js_objects,
+                m.nodes,
+                m.node_ids
+            )
+        },
+    )
+}
+
 /// The log target of startup milestones (`RUST_LOG=nsh::startup=info`).
 pub const STARTUP_LOG_TARGET: &str = "nsh::startup";
 

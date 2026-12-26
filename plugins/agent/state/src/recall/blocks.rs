@@ -294,7 +294,7 @@ pub(super) fn insert_encoded(
     encoded: &(i64, Option<i64>, Vec<u8>),
 ) -> Result<i64, StoreError> {
     let (encoding, logical_bytes, payload) = encoded;
-    let tag = i64::from(tag_for(&payload));
+    let tag = i64::from(tag_for(payload));
     c.prepare_cached(
         "INSERT INTO agent_recall_blocks(namespace_id, run, tag, encoding, logical_bytes, payload)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6)",

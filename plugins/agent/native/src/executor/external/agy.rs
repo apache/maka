@@ -22,25 +22,43 @@ use super::*;
 // agy's detached --bg-updater spawns `agy --version` without CREATE_NO_WINDOW
 // on Windows (flashing a terminal window) and races binary replacement when
 // short-lived queries or ACP sessions reap the process tree mid-download.
-pub(super) const DISABLE_AUTO_UPDATE_ENV: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+pub(super) const DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
-#[cfg(windows)]
-pub(super) const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
-#[cfg(windows)]
 pub(super) fn auto_update_disabled(config: &NativeCommand) -> bool {
-    if let Some((_, value)) = config
-        .env
-        .iter()
-        .rfind(|(key, _)| key.eq_ignore_ascii_case(DISABLE_AUTO_UPDATE_ENV.0))
-    {
-        return value == DISABLE_AUTO_UPDATE_ENV.1;
-    }
-    std::env::var_os(DISABLE_AUTO_UPDATE_ENV.0)
-        .is_some_and(|value| value == DISABLE_AUTO_UPDATE_ENV.1)
+    runtime::configured_env(config, &[DISABLE_AUTO_UPDATE_ENV], |name| {
+        std::env::var_os(name)
+    })
+    .is_some_and(|value| {
+        ["1", "true", "yes", "on"]
+            .iter()
+            .any(|flag| value.eq_ignore_ascii_case(flag))
+    })
 }
 
-#[cfg(windows)]
+#[derive(Default)]
+pub(super) enum UpdateState {
+    #[default]
+    Ready,
+    InFlight,
+    Cooldown(Instant),
+}
+
+impl UpdateState {
+    pub(super) fn try_start(&mut self, now: Instant) -> bool {
+        match self {
+            Self::InFlight => return false,
+            Self::Cooldown(until) if now < *until => return false,
+            _ => {}
+        }
+        *self = Self::InFlight;
+        true
+    }
+
+    pub(super) fn finish(&mut self, now: Instant) {
+        *self = Self::Cooldown(now + Duration::from_secs(60 * 60));
+    }
+}
+
 pub(super) async fn background_update(
     config: &NativeCommand,
     cwd: &str,
@@ -57,9 +75,8 @@ pub(super) async fn background_update(
     if cancellation.is_cancelled() {
         return Ok(());
     }
-    // Maka disables agy's detached --bg-updater on Windows to avoid terminal flashes;
-    // invoking `agy update` under pipe::spawn's CREATE_NO_WINDOW keeps its child
-    // `--version` probe inside the hidden console without spawning WindowsTerminal.exe.
+    // pipe::spawn owns the updater's process group on Unix and its Job on Windows.
+    // On Windows, CREATE_NO_WINDOW also keeps agy's `--version` probe hidden.
     let mut command = resolved.command(cwd);
     command.arg("update");
     let mut process = match maka_process::pipe::spawn(command).await {
@@ -292,7 +309,8 @@ async fn read_command(
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let mut command = config.command_with_defaults(cwd, &[DISABLE_AUTO_UPDATE_ENV]);
+    let mut command = config.command(cwd);
+    command.env(DISABLE_AUTO_UPDATE_ENV, "true");
     command.args(args);
     let mut process = maka_process::pipe::spawn(command)
         .await
@@ -464,6 +482,41 @@ fn model_variant<'a>(id: &'a str, name: &'a str) -> Option<(&'a str, &'a str, &'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_update_disabled_respects_explicit_cli_values() {
+        for (value, disabled) in [
+            ("1", true),
+            ("true", true),
+            ("TRUE", true),
+            ("yes", true),
+            ("YeS", true),
+            ("on", true),
+            ("ON", true),
+            ("0", false),
+            ("false", false),
+            ("", false),
+        ] {
+            let config = NativeCommand {
+                executable: "agy".into(),
+                args: vec![],
+                env: BTreeMap::from([(DISABLE_AUTO_UPDATE_ENV.into(), value.into())]),
+            };
+            assert_eq!(auto_update_disabled(&config), disabled, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn update_is_single_flight_and_cools_down_for_an_hour_after_exit() {
+        let mut state = UpdateState::default();
+        let start = Instant::now();
+        assert!(state.try_start(start));
+        let exit = start + Duration::from_secs(7200);
+        assert!(!state.try_start(exit));
+        state.finish(exit);
+        assert!(!state.try_start(exit + Duration::from_secs(3599)));
+        assert!(state.try_start(exit + Duration::from_secs(3600)));
+    }
 
     #[tokio::test]
     async fn usage_limits_invokes_usage_subcommand_and_parses_stream_json() {

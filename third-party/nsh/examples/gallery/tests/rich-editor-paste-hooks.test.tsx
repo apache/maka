@@ -57,6 +57,16 @@ test("handlePaste pastes text with pasteText", async () => {
   await app.waitFor("text:log: transform handle");
 });
 
+test("handlePaste is asked about a paste with nothing in it", async () => {
+  const app = await openEditor();
+  // What a terminal sends when the clipboard holds only an image.
+  await app.paste("id:editor", { text: "" });
+  await app.waitFor("text:log: empty");
+  await app.paste("id:editor", { text: "next" });
+  await app.waitFor("text:NEXT");
+  await app.waitFor("text:log: empty transform handle");
+});
+
 test("a paste the document changed under starts over at the new selection", async () => {
   const app = await openEditor();
   await app.press("id:change-once");

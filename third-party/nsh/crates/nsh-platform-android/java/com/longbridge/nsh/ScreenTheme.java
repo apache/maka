@@ -22,6 +22,18 @@ final class ScreenTheme {
     }
 
     /**
+     * The window background color for content that is {@code night} in place
+     * of {@code current}: {@code current} while its darkness matches or it is
+     * translucent (a see-through window stays so), else black or white. Where
+     * edge to edge is enforced (Android 15+), a light color window background
+     * makes the system force dark navigation buttons over a dark app (#7066).
+     */
+    static int windowBackground(int current, boolean night) {
+        if (current >>> 24 != 0xff || isDarkColor(current) == night) return current;
+        return night ? 0xff000000 : 0xffffffff;
+    }
+
+    /**
      * The platform theme resource to wrap the screen's context in for its
      * default colors, or {@code 0} to read the activity's own theme directly.
      *

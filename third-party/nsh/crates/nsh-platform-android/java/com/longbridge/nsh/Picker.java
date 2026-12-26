@@ -446,7 +446,7 @@ final class Picker {
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
         int orientation = orientation(bytes);
-        boolean turned = orientation >= 5 && orientation <= 8;
+        boolean turned = turned(orientation);
         int width = Math.max(0, turned ? bounds.outHeight : bounds.outWidth);
         int height = Math.max(0, turned ? bounds.outWidth : bounds.outHeight);
         return new Object[] {bounds.outMimeType, new int[] {width, height, orientation}};
@@ -460,7 +460,7 @@ final class Picker {
      */
     static Object[] encode(byte[] bytes, int orientation, int width, int height, boolean png, float quality) {
         try {
-            boolean turned = orientation >= 5 && orientation <= 8;
+            boolean turned = turned(orientation);
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
@@ -519,7 +519,8 @@ final class Picker {
         }
     }
 
-    private static int orientation(byte[] bytes) {
+    /** The EXIF orientation the image in {@code bytes} is stored with (1: upright, as one that tells none). */
+    static int orientation(byte[] bytes) {
         try {
             return new ExifInterface(new ByteArrayInputStream(bytes))
                     .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
@@ -528,8 +529,13 @@ final class Picker {
         }
     }
 
+    /** Whether an image stored with EXIF {@code orientation} has its width and height swapped. */
+    static boolean turned(int orientation) {
+        return orientation >= 5 && orientation <= 8;
+    }
+
     /** What turns an image stored with EXIF {@code orientation} upright. */
-    private static Matrix orientationMatrix(int orientation) {
+    static Matrix orientationMatrix(int orientation) {
         Matrix m = new Matrix();
         switch (orientation) {
             case ExifInterface.ORIENTATION_FLIP_HORIZONTAL: m.setScale(-1, 1); break;

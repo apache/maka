@@ -36,7 +36,8 @@ pub struct PackageInfo {
     pub version: String,
     /// Its build number.
     pub build: u64,
-    /// The package's SHA-256 (hex), its identity for revocation.
+    /// The package's identity for revocation (hex,
+    /// [`nsh_package::identity`]).
     pub sha256: String,
 }
 
@@ -217,6 +218,18 @@ mod tests {
             )
             .as_deref(),
             Some("tools")
+        );
+        // Generation-qualified module names from runtime upgrades still
+        // attribute errors to the extension id.
+        assert_eq!(
+            extension_in_stack(
+                "Error: x
+    at activate (ext/com.example.tools#2.js:7:3)
+    at run (bundle.js:1:1)
+"
+            )
+            .as_deref(),
+            Some("com.example.tools")
         );
         assert_eq!(
             extension_in_stack(

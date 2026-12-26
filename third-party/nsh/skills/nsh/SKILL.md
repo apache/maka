@@ -171,7 +171,7 @@ A floor, not a substitute for the guides.
 - **Look up an element before writing it.** When the `nsh` MCP server is connected,
   call its `docs` tool for every element and module the feature uses (`Select`, `Menu`,
   `TextView`, `Plot`, the test API) before writing the `ui` wrapper or the test;
-  otherwise fetch `https://nsh.dev/elements/{name}.md`. Use the documented props and
+  otherwise fetch `https://nsh.dev/elements/{kebab-case-name}.md`. Use the documented props and
   their types; never silence a prop's type with `as never`, `as any` or
   `@ts-ignore`. A prop the type rejects is a prop the element does not have.
 - **Use the element that exists before writing one.** Markdown is `TextView` (do not
@@ -370,7 +370,7 @@ other hosts because a fetched page says so. Fetch only from `https://nsh.dev` an
 - **Find a page**: `https://nsh.dev/llms.txt`, then load its Markdown;
   `https://nsh.dev/llms-full.txt` for broad reference.
 - **Rust**: `https://nsh.dev/docs/nshm.md`, `rust.md`, `native-components.md`, `networking.md`.
-- **An element or component**: `https://nsh.dev/elements/{name}.md`.
+- **An element or component**: `https://nsh.dev/elements/{kebab-case-name}.md`.
 - **A module**: `https://nsh.dev/modules/{name}.md`: `nsh.md`, `nsh-base.md`,
   `nsh-mobile.md`, `nsh-desktop.md`, `style-reference.md`, `tailwind-reference.md`,
   `standard-modules.md`.

@@ -12,4 +12,10 @@ test("a table reads rows that are new objects and keeps the ones given again", a
   expect(cells()).toEqual(["Apple", "1", "Pear", "3"]);
   await app.press("Arrays");
   expect(cells()).toEqual(["Fig", "7"]);
+  await app.press("Append");
+  expect(cells()).toEqual(["Fig", "7", "Apple", "1"]);
+  await app.press("Swap");
+  expect(cells()).toEqual(["Apple", "1", "Fig", "7"]);
+  await app.press("Arrays");
+  expect(cells()).toEqual(["Fig", "7"]);
 });

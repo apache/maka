@@ -227,54 +227,6 @@ async fn local_capture_rejects_corrupt_deduplicated_objects_without_advancing_he
 }
 
 #[tokio::test]
-#[ignore = "manual local capture I/O baseline: 3 fresh 100 MiB workspaces"]
-async fn local_workspace_capture_baseline() {
-    use maka_event_log::checkpoints::{WorkspaceCapture, WorkspaceConsistency};
-    for sample in 0..3 {
-        let base = tempfile::tempdir().unwrap();
-        let store = open(base.path(), true, None).await;
-        session(&store).await;
-        let source = base.path().join("project");
-        fs::create_dir(&source).unwrap();
-        for index in 0..10u8 {
-            fs::write(
-                source.join(format!("file-{index}.bin")),
-                vec![index; 10 * 1024 * 1024],
-            )
-            .unwrap();
-        }
-        let workspace = store
-            .workspace(
-                cap_std::fs::Dir::open_ambient_dir(&source, cap_std::ambient_authority()).unwrap(),
-            )
-            .await
-            .unwrap();
-        let fence = store.fence_workspace(&workspace).await.unwrap();
-        let history = store.history_checkpoints("session", scope()).await.unwrap();
-        let mut publication = request();
-        publication.workspace = Some(WorkspaceCapture {
-            root: source,
-            consistency: WorkspaceConsistency::CallerConfirmedQuiescent,
-        });
-        let started = std::time::Instant::now();
-        let saved = head(
-            history
-                .publish_fenced(publication, material(), &fence)
-                .await
-                .unwrap()
-                .state,
-        );
-        eprintln!(
-            "local capture sample={sample} files=10 bytes=104857600 elapsed_ms={}",
-            started.elapsed().as_millis()
-        );
-        drop(fence);
-        history.checkout_exact(saved.revision).await.unwrap();
-        store.shutdown().await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn local_and_shared_publication_use_the_same_behavior_contract() {
     for shared in [false, true] {
         let base = tempfile::tempdir().unwrap();

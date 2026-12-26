@@ -2095,7 +2095,7 @@ mod tests {
         let matchers = [
             "7runtime5audio6thrown",
             "7runtime5audio7granted",
-            "7element5audio12audio_player",
+            "7element5audio17audio_player_with",
             "7element5audio15audio_available",
             "12encode_audio",
             "13audio_payload",

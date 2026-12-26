@@ -47,7 +47,7 @@ function ticks(lo: number, hi: number, want = 4) {
 function Figure(props: { label: string; value: string; tone?: Tone }) {
   return (
     <View style={{ flex: 1, gap: 4 }}>
-      <Text style={{ fontSize: 10, fontFamily: mono, letterSpacing: 0.8, color: colors.faint }}>{props.label.toUpperCase()}</Text>
+      <Text style={{ fontSize: 11, color: colors.faint }}>{props.label}</Text>
       <Text style={{ fontSize: 14, fontWeight: "500", color: props.tone ? toneColor(props.tone) : colors.text, fontVariant: ["tabular-nums"] }}>{props.value}</Text>
     </View>
   );
@@ -159,7 +159,7 @@ function Live() {
                 </If>
                 <View style={{ position: "absolute", width: 6, height: 6, borderRadius: 3, backgroundColor: running() ? toneColor("up") : colors.faint }} />
               </View>
-              <Text style={{ fontSize: 10, fontFamily: mono, letterSpacing: 0.8, color: running() ? toneColor("up") : colors.faint }}>{running() ? "LIVE" : "PAUSED"}</Text>
+              <Text style={{ fontSize: 11, color: running() ? toneColor("up") : colors.faint }}>{running() ? "Live" : "Paused"}</Text>
             </View>
           </View>
           <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
@@ -358,7 +358,7 @@ function Depth() {
           tooltipOffset={6}
           tooltipContent={
             <View style={tipCard()}>
-              <Text style={{ ...tipTitle(), color: toneColor(side() === "bid" ? "up" : "down") }}>{side() === "bid" ? `BIDS ≥ ${fixed(shown().price)}` : `ASKS ≤ ${fixed(shown().price)}`}</Text>
+              <Text style={{ ...tipTitle(), color: toneColor(side() === "bid" ? "up" : "down") }}>{side() === "bid" ? `Bids ≥ ${fixed(shown().price)}` : `Asks ≤ ${fixed(shown().price)}`}</Text>
               <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"] }}>{count(shown().bid ?? shown().ask ?? 0)}</Text>
             </View>
           }
@@ -469,7 +469,7 @@ function Drawdown() {
           {shown().drawdown < -0.05 ? `${signed(shown().drawdown, 1)}% from the high` : "at a high"}
         </Text>
         <View style={{ flex: 1 }} />
-        <Text style={{ ...axis(), color: colors.muted }}>{`DAY ${shown().day + 1}`}</Text>
+        <Text style={{ ...axis(), color: colors.muted }}>{`Day ${shown().day + 1}`}</Text>
       </View>
       <View style={{ marginTop: size.gap, gap: 6 }}>
         <Plot
@@ -492,7 +492,7 @@ function Drawdown() {
         >
           {/* The worst run, from its high to its low, its value hatched under the curve. */}
           <View style={{ position: "absolute", left: across(PEAK.day), width: `${((TROUGH.day - PEAK.day) / (EQUITY.length - 1)) * 100}%`, top: 0, bottom: 0, backgroundColor: alpha(colors.danger, 0.04), pointerEvents: "none" }}>
-            <Text style={{ ...axis(), position: "absolute", left: 6, top: 6, color: toneColor("danger") }}>{`MAX ${signed(TROUGH.drawdown, 1)}%`}</Text>
+            <Text style={{ ...axis(), position: "absolute", left: 6, top: 6, color: toneColor("danger") }}>{`Max ${signed(TROUGH.drawdown, 1)}%`}</Text>
           </View>
           <Grid y={ticks(VALUE_LO, VALUE_HI, 3)} style={plotGrid()} />
           <Area backgroundStyle={wash(toneColor("accent"), 0.16)} hoverDotClass="hidden" />
@@ -612,7 +612,7 @@ function Capacity() {
           ))}
           <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", gap: 2, pointerEvents: "none" }}>
             <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>{`${fixed(average() * 100, 0)}%`}</Text>
-            <Text style={{ fontSize: 10, fontFamily: mono, letterSpacing: 0.8, color: colors.faint }}>AVG LOAD</Text>
+            <Text style={{ fontSize: 11, color: colors.faint }}>Avg load</Text>
           </View>
         </Plot>
         <View style={{ alignSelf: "stretch", flex: pointer ? 1 : undefined, justifyContent: "center", gap: 14 }}>
@@ -716,7 +716,7 @@ function Revenue() {
             class="transition-opacity duration-300 motion-reduce:transition-none"
             style={{ pointerEvents: "none", position: "absolute", left: 0, top: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", gap: 2, opacity: donut() ? 1 : 0 }}
           >
-            <Text style={{ fontSize: 10, fontFamily: mono, letterSpacing: 0.8, color: colors.faint }}>{(shown()?.name ?? "Total").toUpperCase()}</Text>
+            <Text style={{ fontSize: 11, color: colors.faint }}>{(shown()?.name ?? "Total")}</Text>
             <Text style={{ fontSize: 20, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>{money(shown()?.revenue ?? REVENUE)}</Text>
           </View>
         </Plot>
@@ -963,7 +963,7 @@ function Bridge() {
   return (
     <Card icon="stocks" title="Profit bridge" subtitle="A quarter's revenue down to net profit, step by step">
       <View style={{ gap: 4 }}>
-        <Text style={tipTitle()}>{(shown()?.name ?? "Net profit").toUpperCase()}</Text>
+        <Text style={tipTitle()}>{(shown()?.name ?? "Net profit")}</Text>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: shown() ? toneColor(toneOf(shown()!)) : colors.text, fontVariant: ["tabular-nums"] }}>
             {shown() ? (shown()!.kind === "total" ? millions(shown()!.end) : signedMillions(amount(shown()!))) : millions(net())}
@@ -1175,7 +1175,7 @@ function Funnel() {
   return (
     <Card icon="stocks" title="Conversion funnel" subtitle="From a first visit to a first trade">
       <View style={{ gap: 4 }}>
-        <Text style={tipTitle()}>{(shown()?.name ?? "Visits to first trade").toUpperCase()}</Text>
+        <Text style={tipTitle()}>{(shown()?.name ?? "Visits to first trade")}</Text>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>
             {shown() ? count(shown()!.count) : percentOf(overall())}
@@ -1343,8 +1343,8 @@ const CANDLES: Candle[] = (() => {
     const open = close * (1 + (r() - 0.5) * 0.012);
     const drift = i < 24 ? 0.0035 : i < 40 ? -0.0045 : 0.004;
     close = open * (1 + drift + (r() - 0.5) * 0.026);
-    const high = Math.max(open, close) * (1 + r() * 0.011);
-    const low = Math.min(open, close) * (1 - r() * 0.011);
+    const high = Math.max(open, close) * (1 + r() * 0.005);
+    const low = Math.min(open, close) * (1 - r() * 0.005);
     const volume = Math.round((6 + r() * 6) * (1 + (Math.abs(close - open) / open) * 30) * 100) / 100;
     const dir: Candle["dir"] = close >= open ? "up" : "down";
     const candle: Candle = { date, open: cents(open), high: cents(high), low: cents(low), close: cents(close), volume, dir };
@@ -1438,7 +1438,7 @@ function Candles() {
       <View style={{ gap: 4 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text style={{ fontSize: 13, fontFamily: mono, color: colors.muted }}>NSHL</Text>
-          <Text style={tipTitle()}>{shown().date.toUpperCase()}</Text>
+          <Text style={tipTitle()}>{shown().date}</Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>{fixed(shown().close)}</Text>
@@ -1479,7 +1479,7 @@ function Candles() {
           <Grid y={[last().close]} style={{ stroke: alpha(toneColor(last().dir), 0.55), strokeDasharray: "2 3" }} />
           {/* Wicks under bodies, both in the day's tone. */}
           <Rule value="high" base="low" color="dir" stagger={0.6} inactiveOpacity={0.3} style={{ strokeWidth: 1 }} />
-          <Bar value="close" base="open" color="dir" cornerRadii={1} stagger={0.6} inactiveOpacity={0.3} />
+          <Bar value="close" base="open" color="dir" cornerRadii={2} stagger={0.6} inactiveOpacity={0.3} />
           {mark("price")}
           {/* The gutter: the grid's values clear of the last close's tag. */}
           <PlotAxis
@@ -1669,7 +1669,7 @@ function RiskReturn() {
     <Card icon="stocks" title="Risk vs return" subtitle="Volatility against return, sized by market cap">
       <View style={{ gap: 4 }}>
         <Text style={tipTitle()}>
-          {shown() ? `${shown()!.ticker === "SPX" ? "S&P 500" : shown()!.ticker} · ${shown()!.ticker === "SPX" ? "BENCHMARK" : shown()!.name.toUpperCase()}` : `PORTFOLIO · ${period()}`}
+          {shown() ? `${shown()!.ticker === "SPX" ? "S&P 500" : shown()!.ticker} · ${shown()!.ticker === "SPX" ? "Benchmark" : shown()!.name}` : `Portfolio · ${period()}`}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>
@@ -1854,7 +1854,7 @@ function Targets() {
   return (
     <Card icon="stocks" title="Price targets" subtitle="Analysts' one-year targets against today's price">
       <View style={{ gap: 4 }}>
-        <Text style={tipTitle()}>{shown() ? `${shown()!.ticker} · ${shown()!.analysts} ANALYSTS` : `${name().toUpperCase()} · ${rows().length} STOCKS`}</Text>
+        <Text style={tipTitle()}>{shown() ? `${shown()!.ticker} · ${shown()!.analysts} analysts` : `${name()} · ${rows().length} stocks`}</Text>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>
             {shown() ? dollars(shown()!.mean) : pct(median(rows().map((r) => r.meanUp)))}
@@ -1984,7 +1984,7 @@ const TAPE_HEIGHT = 176;
 const SIDE = 40;
 /** Shares in millions, as a chart writes them: 40M, 1.2B. */
 const shares = (m: number) => (m === 0 ? "0" : m >= 1000 ? `${fixed(m / 1000, m % 1000 === 0 ? 0 : 1)}B` : `${fixed(m, 0)}M`);
-const AXIS_TITLE = () => ({ fontSize: 10, fontFamily: mono, letterSpacing: 0.8, color: colors.faint });
+const AXIS_TITLE = () => ({ fontSize: 11, color: colors.faint });
 const DUAL_UPDATE = { duration: 600, easing: "easeInOut" } as const;
 
 /** A line's swatch in a legend: a short stroke with a dot on it. */
@@ -2035,7 +2035,7 @@ function VolumePrice() {
       <View style={{ gap: 4 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text style={{ fontSize: 13, fontFamily: mono, color: colors.muted }}>ORBX</Text>
-          <Text style={tipTitle()}>{shown().title.toUpperCase()}</Text>
+          <Text style={tipTitle()}>{shown().title}</Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>{`$${fixed(shown().close)}`}</Text>
@@ -2048,7 +2048,7 @@ function VolumePrice() {
       </View>
       {/* Each scale's title over its own axis. */}
       <View style={{ flexDirection: "row", justifyContent: "space-between", marginTop: size.gap + 2, marginBottom: 6 }}>
-        <Text style={AXIS_TITLE()}>SHARES</Text>
+        <Text style={AXIS_TITLE()}>Shares</Text>
         <Text style={AXIS_TITLE()}>USD</Text>
       </View>
       <Plot
@@ -2126,7 +2126,7 @@ function Margins() {
   return (
     <Card icon="stocks" title="Revenue and margin" subtitle="Quarterly revenue on the left, net margin on the right">
       <View style={{ gap: 4 }}>
-        <Text style={tipTitle()}>{shown().quarter.replace(" ", " 20").toUpperCase()}</Text>
+        <Text style={tipTitle()}>{shown().quarter.replace(" ", " 20")}</Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 16, rowGap: 4, marginTop: 2 }}>
           <Legend color={alpha(chart.s2, 0.5)} label="Revenue" value={`$${fixed(shown().revenue, 1)}B`} />
           <LineKey color={chart.s1} label="Net margin" value={`${signed(shown().margin, 1)}%`} />
@@ -2134,7 +2134,7 @@ function Margins() {
       </View>
       <View style={{ flexDirection: "row", justifyContent: "space-between", marginTop: size.gap + 2, marginBottom: 6 }}>
         <Text style={AXIS_TITLE()}>USD</Text>
-        <Text style={AXIS_TITLE()}>MARGIN</Text>
+        <Text style={AXIS_TITLE()}>Margin</Text>
       </View>
       <Plot
         data={rows()}
@@ -2323,7 +2323,7 @@ function Correlation() {
   return (
     <Card icon="table" title="Holdings correlation" subtitle="How closely each pair of holdings moves">
       <View style={{ gap: 4 }}>
-        <Text style={tipTitle()}>{shown() ? `${shown()!.a} × ${shown()!.b}` : `${PAIR_TICKERS.length} HOLDINGS · ${lookback()}`}</Text>
+        <Text style={tipTitle()}>{shown() ? `${shown()!.a} × ${shown()!.b}` : `${PAIR_TICKERS.length} holdings · ${lookback()}`}</Text>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>
             {coefficient(shown()?.r ?? mean())}
@@ -2453,7 +2453,7 @@ function Seasonality() {
   return (
     <Card icon="chart" title="Monthly returns" subtitle="Every month since 2020, red for a loss">
       <View style={{ gap: 4 }}>
-        <Text style={tipTitle()}>{shown() ? `${shown()!.month.toUpperCase()} ${shown()!.year}` : `${name().toUpperCase()} · 2020–2026`}</Text>
+        <Text style={tipTitle()}>{shown() ? `${shown()!.month} ${shown()!.year}` : `${name()} · 2020–2026`}</Text>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: shown() ? toneColor(shown()!.ret >= 0 ? "up" : "down") : colors.text, fontVariant: ["tabular-nums"] }}>
             {pct(shown()?.ret ?? total())}
@@ -2579,7 +2579,7 @@ function Activity() {
   return (
     <Card icon="layers" title="Trading activity" subtitle="Trades every half hour of a week">
       <View style={{ gap: 4 }}>
-        <Text style={tipTitle()}>{shown() ? `${shown()!.day.toUpperCase()} ${shown()!.slot}–${slotEnd(shown()!.slot)}` : `${market()} · TRADES PER HALF HOUR`}</Text>
+        <Text style={tipTitle()}>{shown() ? `${shown()!.day} ${shown()!.slot}–${slotEnd(shown()!.slot)}` : `${market()} · Trades per half hour`}</Text>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>{thousands(shown()?.trades ?? perDay())}</Text>
           <Text style={{ flexShrink: 1, fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
@@ -2701,7 +2701,7 @@ function Factors() {
         </Plot>
         <View style={{ alignSelf: "stretch", flexGrow: 1, flexBasis: pointer ? 200 : undefined, justifyContent: "center", gap: 12 }}>
           <View style={{ gap: 2 }}>
-            <Text style={tipTitle()}>{shown()?.name.toUpperCase() ?? "ALL SIX FACTORS"}</Text>
+            <Text style={tipTitle()}>{shown()?.name ?? "All six factors"}</Text>
             <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
               <Text style={{ fontSize: 26, fontWeight: "600", letterSpacing: -0.6, color: colors.text, fontVariant: ["tabular-nums"] }}>{fixed(ours(), 1)}</Text>
               <Text style={{ fontSize: 12, color: colors.muted }}>{shown() ? "score" : "mean score"}</Text>
@@ -2792,7 +2792,7 @@ function Flows() {
   return (
     <Card icon="stocks" title="Flows" subtitle="A quarter's revenue from its segments to net income">
       <View style={{ gap: 4 }}>
-        <Text style={tipTitle()}>{ACCOUNTS[shown()].name.toUpperCase()}</Text>
+        <Text style={tipTitle()}>{ACCOUNTS[shown()].name}</Text>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
           <Text style={{ fontSize: 22, fontWeight: "600", letterSpacing: -0.4, color: colors.text, fontVariant: ["tabular-nums"] }}>
             {billions(through(quarter(), shown()))}
@@ -3065,12 +3065,12 @@ function MarketMap() {
   const range = () => MAP_RANGE[period()];
   const readout = () => {
     const r = shown();
-    if (!r) return { title: `S&P 500 · TOP ${stocks().length} · ${period()}`, value: weighted(stocks()), note: `${advancing()} up, ${stocks().length - advancing()} down · ${capOf(capOfRows(stocks()))} in all` };
+    if (!r) return { title: `S&P 500 · Top ${stocks().length} · ${period()}`, value: weighted(stocks()), note: `${advancing()} up, ${stocks().length - advancing()} down · ${capOf(capOfRows(stocks()))} in all` };
     if (r.parent == null) {
       const of = sector(r.id);
-      return { title: `${r.name.toUpperCase()} · ${of.length} STOCKS`, value: weighted(of), note: `${capOf(capOfRows(of))} market cap · cap-weighted` };
+      return { title: `${r.name} · ${of.length} stocks`, value: weighted(of), note: `${capOf(capOfRows(of))} market cap · cap-weighted` };
     }
-    return { title: `${r.id} · ${r.name.toUpperCase()}`, value: r.chg!, note: `${r.parent} · ${capOf(r.cap!)} market cap` };
+    return { title: `${r.id} · ${r.name}`, value: r.chg!, note: `${r.parent} · ${capOf(r.cap!)} market cap` };
   };
   const tone = (v: number): Tone => (v > 0 ? "up" : v < 0 ? "down" : "neutral");
   return (
@@ -3113,7 +3113,7 @@ function MarketMap() {
           valueLabelStyle={{ fontSize: 10, fontWeight: "400", opacity: 0.85, fontVariant: ["tabular-nums"] }}
           groupLabel="name"
           groupLabelClass="px-1 text-muted-foreground"
-          groupLabelStyle={{ ...axis(), lineHeight: 18, letterSpacing: 0.6 }}
+          groupLabelStyle={{ ...axis(), lineHeight: 18 }}
           hoverClass="rounded-xs outline-2 outline-foreground"
         />
       </Plot>
@@ -3214,7 +3214,7 @@ function Allocation() {
         tooltipOffset={12}
         tooltipContent={
           <View style={tipCard()}>
-            <Text style={tipTitle()}>{shown().parent == null ? `${shown().name.toUpperCase()} · ${rows().filter((p) => p.parent === shown().id).length} POSITIONS` : `${shown().id} · ${shown().cls.toUpperCase()}`}</Text>
+            <Text style={tipTitle()}>{shown().parent == null ? `${shown().name} · ${rows().filter((p) => p.parent === shown().id).length} positions` : `${shown().id} · ${shown().cls}`}</Text>
             <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>{shown().parent == null ? shown().name : shown().name}</Text>
             <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>{`${kUsd(valueOf(shown()))} · ${weight(valueOf(shown()))} of the portfolio`}</Text>
           </View>

@@ -126,3 +126,73 @@ impl Compiled {
 fn materialized(path: &Path) -> Result<PathBuf, Error> {
     Ok(path::policy_path_from_resolved(&fs::canonicalize(path)?)?.into_owned())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn policy(root: &Path) -> Policy {
+        let mut policy = Policy::uniform(Access::Read);
+        for pattern in ["**/.env", "**/*.pem", "**/private"] {
+            policy
+                .deny_globs
+                .push(root.join(pattern).to_str().unwrap().to_owned());
+        }
+        policy
+    }
+
+    #[test]
+    fn snapshots_refresh_hidden_matches_and_mask_link_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let root = dir.join("repo");
+        let deep = root.join(".git/子目录");
+        let private = deep.join("private");
+        fs::create_dir_all(&private).unwrap();
+        let key = dir.join("key");
+        fs::write(&key, []).unwrap();
+        symlink(&key, deep.join("alias.pem")).unwrap();
+        let secret = deep.join(".env");
+        let mut policy = policy(&root);
+        policy
+            .deny_globs
+            .push(format!("{}//.git/**/.env", root.display()));
+        policy
+            .rules
+            .push(Rule::exact(private.join("child"), Access::Write));
+        let compiled = policy.compile().unwrap();
+        let first = compiled.process_snapshot().unwrap().compile().unwrap();
+        assert_eq!(first.access(&key), Access::Deny);
+        assert_eq!(first.access(&private.join("child")), Access::Deny);
+        assert_eq!(first.access(&secret), Access::Read);
+        fs::write(&secret, []).unwrap();
+        let next = compiled.process_snapshot().unwrap().compile().unwrap();
+        assert_eq!(next.access(&secret), Access::Deny);
+        assert_eq!(next.access(&deep.join("public")), Access::Read);
+    }
+
+    #[test]
+    fn scan_rejects_aliased_prefixes_and_non_unicode_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let root = dir.join("root");
+        let alias = dir.join("alias");
+        fs::create_dir(&root).unwrap();
+        symlink(&root, &alias).unwrap();
+        assert!(matches!(
+            policy(&alias).compile().unwrap().process_snapshot(),
+            Err(Error::Unsupported(_))
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xff")), []).unwrap();
+            assert!(matches!(
+                policy(&root).compile().unwrap().process_snapshot(),
+                Err(Error::Invalid(_))
+            ));
+            assert!(policy(&dir).compile().unwrap().process_snapshot().is_err());
+        }
+    }
+}

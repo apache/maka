@@ -23,9 +23,63 @@ import type { TextViewImage } from 'nsh/base';
 import { useHost, type Host } from './host';
 import { diskFileActions, type FileActions } from './fileActions';
 import { ImageViewer } from './ImageViewer';
-import { createText, errorText, UiError } from './text';
+import { createText, errorText, UiError, type UiText } from './text';
 import { tr } from './locale';
 import { Button, C, captionTextStyle, quietFocusStyle } from './ui';
+import {
+  createInitialMarkdownImageState,
+  onMarkdownImageElementError,
+  onMarkdownImageReadFailure,
+  onMarkdownImageReadStart,
+  onMarkdownImageReadSuccess,
+  type CachedMarkdownImage,
+  type MarkdownImageLoadState,
+} from './markdownImageStateCore';
+
+type DiskImagePath = Parameters<typeof diskFileActions>[3];
+
+function sameDiskPath(a: DiskImagePath | undefined, b: DiskImagePath | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+const MARKDOWN_IMAGE_CACHE_MAX = 128;
+const IMAGE_KEY_SEP = '\u0000';
+const markdownImageCaches = new WeakMap<Host, Map<string, CachedMarkdownImage<DiskImagePath>>>();
+
+function cacheForHost(host: Host): Map<string, CachedMarkdownImage<DiskImagePath>> {
+  let cache = markdownImageCaches.get(host);
+  if (!cache) {
+    cache = new Map();
+    markdownImageCaches.set(host, cache);
+  }
+  return cache;
+}
+
+function getCachedImage(host: Host, key: string): CachedMarkdownImage<DiskImagePath> | undefined {
+  const cache = cacheForHost(host);
+  const hit = cache.get(key);
+  if (!hit) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function setCachedImage(host: Host, key: string, entry: CachedMarkdownImage<DiskImagePath>): void {
+  const cache = cacheForHost(host);
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > MARKDOWN_IMAGE_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function deleteCachedImage(host: Host, key: string): void {
+  markdownImageCaches.get(host)?.delete(key);
+}
 
 type Reading = { stream: Awaited<ReturnType<Host['readFile']>> | null };
 const close = async (reading: Reading | null) => {
@@ -46,22 +100,60 @@ export function MarkdownImageView(props: {
   const host = useHost();
   const target = props.image().src;
   const sessionId = props.sessionId;
-  const source = signal<{ uri: string; actions?: FileActions } | null>(null);
-  const dimensions = signal<{ width: number; height: number } | null>(null);
+  const cacheKey = sessionId + IMAGE_KEY_SEP + target;
+  const cached = getCachedImage(host, cacheKey);
+  let loadState: MarkdownImageLoadState<DiskImagePath, UiText> =
+    createInitialMarkdownImageState(cached);
+  const source = signal<{
+    uri: string;
+    actions?: FileActions;
+    kind: 'immutable' | 'disk';
+    diskPath?: DiskImagePath;
+  } | null>(
+    loadState.source
+      ? {
+          uri: loadState.source.uri,
+          kind: loadState.source.kind,
+          diskPath: loadState.source.diskPath,
+          actions:
+            loadState.source.kind === 'disk' && loadState.source.diskPath
+              ? diskFileActions(host, platform.idiom, sessionId, loadState.source.diskPath)
+              : undefined,
+        }
+      : null,
+  );
+  const dimensions = signal<{ width: number; height: number } | null>(loadState.dimensions);
   const error = createText();
   const viewing = signal(false);
   let reading: Reading | null = null;
   let button: ViewRef | undefined;
   let alive = true;
   const owns = () => alive && props.sessionId === sessionId && props.image().src === target;
-  const read = () => {
+  const applyState = (
+    next: MarkdownImageLoadState<DiskImagePath, UiText>,
+    options?: { actions?: FileActions; replaceSource?: boolean },
+  ) => {
+    loadState = next;
+    if (next.source === null) {
+      if (source() !== null) source.set(null);
+    } else if (options?.replaceSource) {
+      source.set({
+        uri: next.source.uri,
+        kind: next.source.kind,
+        diskPath: next.source.diskPath,
+        actions: options.actions,
+      });
+    }
+    dimensions.set(next.dimensions);
+    error.set(next.error ?? '');
+  };
+  const read = (options?: { silent?: boolean }) => {
     if (!owns()) return;
+    const silent = options?.silent === true;
     const previous = reading;
     const request: Reading = { stream: null };
     reading = request;
-    error.set('');
-    source.set(null);
-    dimensions.set(null);
+    applyState(onMarkdownImageReadStart(loadState, silent));
     void (async () => {
       await close(previous);
       if (!owns() || reading !== request) return;
@@ -75,7 +167,22 @@ export function MarkdownImageView(props: {
             ? await host.resolveImageUri(selected.uri)
             : selected.uri;
         if (!owns() || reading !== request) return;
-        source.set({ uri });
+        const previousCached = getCachedImage(host, cacheKey);
+        const preservedDimensions =
+          previousCached?.uri === uri ? previousCached.dimensions : undefined;
+        setCachedImage(host, cacheKey, {
+          kind: 'immutable',
+          uri,
+          dimensions: preservedDimensions,
+        });
+        const settled = onMarkdownImageReadSuccess(
+          loadState,
+          { kind: 'immutable', uri },
+          preservedDimensions,
+          sameDiskPath,
+          false,
+        );
+        applyState(settled.state, { replaceSource: settled.replaceSource });
         return;
       }
       const stream = await host.readFile({ sessionId, path: selected.path, imageOnly: true });
@@ -93,22 +200,47 @@ export function MarkdownImageView(props: {
             'This file changed while it was being read. Refresh to capture it again.',
           );
         if (captured.kind !== 'image') throw new UiError('This file is not a supported image.');
-        source.set({
+        const actions = diskFileActions(host, platform.idiom, sessionId, selected.path);
+        const previousCached = getCachedImage(host, cacheKey);
+        const preservedDimensions =
+          previousCached?.uri === captured.uri ? previousCached.dimensions : undefined;
+        setCachedImage(host, cacheKey, {
+          kind: 'disk',
           uri: captured.uri,
-          actions: diskFileActions(host, platform.idiom, sessionId, selected.path),
+          diskPath: selected.path,
+          dimensions: preservedDimensions,
         });
+        const settled = onMarkdownImageReadSuccess(
+          loadState,
+          { kind: 'disk', uri: captured.uri, diskPath: selected.path },
+          preservedDimensions,
+          sameDiskPath,
+          Boolean(source()?.actions),
+        );
+        applyState(settled.state, { actions, replaceSource: settled.replaceSource });
       } finally {
         await close(request);
       }
-    })().catch((reason) => {
-      if (owns() && reading === request) error.set(errorText(reason, 'Image unavailable'));
-    });
+    })()
+      .catch((reason) => {
+        if (owns() && reading === request) {
+          const failed = onMarkdownImageReadFailure<DiskImagePath, UiText>(
+            errorText(reason, 'Image unavailable'),
+          );
+          if (failed.invalidateCache) deleteCachedImage(host, cacheKey);
+          applyState(failed.state);
+        }
+      })
+      .finally(() => {
+        if (reading === request) reading = null;
+      });
   };
   cleanup(() => {
     alive = false;
     void close(reading).catch(() => {});
   });
-  read();
+  if (!cached) read();
+  else if (cached.kind === 'disk') read({ silent: true });
   const name = () => props.image().alt || target;
   const width = () => dimensions()?.width;
   const aspectRatio = () => {
@@ -129,19 +261,31 @@ export function MarkdownImageView(props: {
           cleanup(() => {
             mounted = false;
           });
-          const current = () => owns() && mounted && source() === captured;
+          const current = () => owns() && mounted && source()?.uri === captured.uri;
           return (
             <Image
               src={captured.uri}
               role="image"
               accessibilityLabel={name()}
               onLoad={({ size }) => {
-                if (current()) dimensions.set(size);
+                if (current()) {
+                  const active = source();
+                  setCachedImage(host, cacheKey, {
+                    kind: active?.kind ?? captured.kind,
+                    uri: captured.uri,
+                    diskPath: active?.diskPath ?? captured.diskPath,
+                    dimensions: size,
+                  });
+                  loadState = { ...loadState, dimensions: size };
+                  dimensions.set(size);
+                }
               }}
               onError={(reason) => {
                 if (current()) {
-                  dimensions.set(null);
-                  error.set(reason.message);
+                  const next = onMarkdownImageElementError(loadState, reason.message);
+                  if (next.invalidateCache) deleteCachedImage(host, cacheKey);
+                  applyState(next.state);
+                  if (next.retryRead && !reading) read();
                 }
               }}
               style={[

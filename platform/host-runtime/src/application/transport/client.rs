@@ -605,16 +605,14 @@ mod tests {
         }
     }
 
+    type TrackedDuplexCall = Call<
+        TrackedRead<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        TrackedWrite<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
+    >;
+
     fn make_call(
         client_stream: tokio::io::DuplexStream,
-    ) -> (
-        Call<
-            TrackedRead<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
-            TrackedWrite<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
-        >,
-        Arc<AtomicBool>,
-        Arc<AtomicBool>,
-    ) {
+    ) -> (TrackedDuplexCall, Arc<AtomicBool>, Arc<AtomicBool>) {
         let (r, w) = tokio::io::split(client_stream);
         let r_dropped = Arc::new(AtomicBool::new(false));
         let w_dropped = Arc::new(AtomicBool::new(false));

@@ -230,6 +230,58 @@ fn a_sheet_submenu_reports_its_items_shown_and_the_back_row() {
     );
 }
 
+/// A menu under a 40-point `header`, with a plain item and a Share submenu.
+#[component]
+fn TitledMenus() -> impl IntoElement {
+    let row =
+        |id: &'static str, label: &'static str| view().test_id(id).h(px(30.0)).child(text(label));
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        menu()
+            .trigger(row("file", "File").w(px(80.0)))
+            .header(row("header", "Document").h(px(40.0)))
+            .child(menu_item().child(row("new", "New")))
+            .child(
+                submenu()
+                    .trigger(row("share", "Share"))
+                    .back(row("back", "Back"))
+                    .child(menu_item().child(row("mail", "Mail"))),
+            ),
+    )
+}
+
+/// In a sheet a submenu's items take the place of the menu's in the same
+/// scroll view: the menu's header stays where it was, above them.
+#[test]
+fn a_sheets_header_stays_above_a_submenus_items() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<TitledMenus>())
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.press("id:file").unwrap();
+    app.wait_for("Share").unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    assert_eq!(
+        bounds_of(&app, "header").bottom(),
+        bounds_of(&app, "new").origin.y,
+        "the items start under it"
+    );
+    app.press("id:share").unwrap();
+    app.wait_for("Mail").unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    assert!(app.shows("Document"), "the header is still there");
+    let header = bounds_of(&app, "header");
+    assert_eq!(header.size.height, px(40.0));
+    let (back, mail) = (bounds_of(&app, "back"), bounds_of(&app, "mail"));
+    assert!(
+        header.bottom() <= back.origin.y && header.bottom() <= mail.origin.y,
+        "the back row and the items are under it: {header:?}, {back:?}, {mail:?}"
+    );
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct PaddedProps {
     /// Where the menu's trigger is, down the window.

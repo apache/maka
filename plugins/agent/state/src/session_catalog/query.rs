@@ -124,6 +124,13 @@ impl SqlParams {
         self.0.len()
     }
 }
+#[derive(Clone, Copy)]
+struct ScopeParamRefs {
+    owner_p: usize,
+    prefix_lo_p: usize,
+    prefix_hi_p: usize,
+}
+
 #[derive(Default)]
 struct ScopeJoinState {
     joined_bindings: bool,
@@ -222,14 +229,17 @@ impl Selection {
     fn append_scope_predicates(
         &self,
         p: &mut SqlParams,
-        owner_p: usize,
-        prefix_lo_p: usize,
-        prefix_hi_p: usize,
+        scope: ScopeParamRefs,
         from_clause: &mut String,
         where_clauses: &mut Vec<String>,
         state: &mut ScopeJoinState,
         include_roots_only: bool,
     ) {
+        let ScopeParamRefs {
+            owner_p,
+            prefix_lo_p,
+            prefix_hi_p,
+        } = scope;
         let s = &self.spec;
         if !state.applied_session
             && let Some(scope_id) = &s.session
@@ -409,9 +419,11 @@ impl Selection {
         );
         self.append_scope_predicates(
             &mut p,
-            owner_p,
-            prefix_lo_p,
-            prefix_hi_p,
+            ScopeParamRefs {
+                owner_p,
+                prefix_lo_p,
+                prefix_hi_p,
+            },
             &mut from_clause,
             &mut where_clauses,
             &mut state,
@@ -560,9 +572,11 @@ impl Selection {
         let mut state = ScopeJoinState::default();
         self.append_scope_predicates(
             &mut p,
-            owner_p,
-            prefix_lo_p,
-            prefix_hi_p,
+            ScopeParamRefs {
+                owner_p,
+                prefix_lo_p,
+                prefix_hi_p,
+            },
             &mut from_clause,
             &mut where_clauses,
             &mut state,
@@ -658,9 +672,11 @@ impl Selection {
         let mut state = ScopeJoinState::default();
         self.append_scope_predicates(
             &mut p,
-            owner_p,
-            prefix_lo_p,
-            prefix_hi_p,
+            ScopeParamRefs {
+                owner_p,
+                prefix_lo_p,
+                prefix_hi_p,
+            },
             &mut from_clause,
             &mut where_clauses,
             &mut state,
@@ -702,9 +718,11 @@ impl Selection {
         };
         self.append_scope_predicates(
             &mut p,
-            owner_p,
-            prefix_lo_p,
-            prefix_hi_p,
+            ScopeParamRefs {
+                owner_p,
+                prefix_lo_p,
+                prefix_hi_p,
+            },
             &mut from_clause,
             &mut where_clauses,
             &mut state,

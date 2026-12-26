@@ -10,8 +10,10 @@ demo: el-select
 A select chooses one value from a list of items: a setting, a filter, a country, a time zone. The app's trigger
 opens the list, presented as each device expects:
 
-- On the desktops and in desktop browsers, a popup as wide as the trigger (the app's `popupStyle` / `popupClass`
-  width sets another, as `gpui-component`'s `menu_width`) and as tall as its rows up to the room on the screen. On
+- On the desktops and in desktop browsers, a popup at least as wide as the trigger and as wide as the item with the
+  longest title, up to the room on the screen, and as tall as its rows up to that room. A width in `popupClass` /
+  `popupStyle` changes it: `max-w-*` caps how far it grows past the trigger, `w-0` keeps it as wide as the trigger,
+  and `min-w-0` with a width makes it narrower. On
   macOS it opens with the selected row laid over the trigger, so the chosen title stays where it was, as the
   system's pop-up buttons do (shadcn/ui's `item-aligned` position); with nothing selected it opens below the
   trigger. On Windows, Linux and in browsers it opens below the trigger, as their drop-down lists do; `cover` chooses
@@ -288,6 +290,20 @@ const split = (title: string, q: string) => {
 
 Without `searchable` there is no field, and no query filters the items.
 
+## Header
+
+`header` is the app's element above the search field and the rows: a title that says what the choice is about, on
+the sheet of touch screens above all, which covers the trigger. It stays in place while the rows scroll. Keep it to
+content that is read: on the desktops the keyboard stays with the list, where Tab closes it.
+
+```tsx
+<Select
+  items={cities}
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">City</Text>}
+  trigger={trigger}
+/>
+```
+
 ## Rows the app draws
 
 `itemClass` styles each item's row, which shows the item's title until `renderItem` draws it: `focus:` applies to the highlighted row (where the
@@ -351,6 +367,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | none | The content of the clear button: a cross, an icon. |
 | `clearButtonAccessibilityLabel` | `.clear_button_accessibility_label(..)` | `string` | none | What screen readers call the clear button. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens the list when pressed; the list is placed against it. |
+| `header` | `.header(..)` | `JSX.Element` | none | What the popup or sheet shows above the search field and the rows: a title. |
 | `empty` | `.empty(..)` | `JSX.Element` | none | What the list shows while no item does (a search with no match). |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | none | An item's row, drawn by the app from what the item is (its states are the row's classes); the item's title otherwise. |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | none | A section's header, drawn by the app; its title otherwise. |
@@ -393,14 +410,15 @@ In Rust they are `nsh_base::SelectItem`, `SelectEntry` and `SelectGroup`; `value
 | The clear button | the select's view, after the trigger (`cleanable`, while an item is chosen) | `clearButtonClass`, `clearButtonStyle`; its content `clearButton` |
 | The popup or sheet | over everything, at the trigger (desktops) or at the bottom (touch screens) | `popupClass`, `popupStyle` |
 | The backdrop | behind the sheet (touch screens) | `backdropClass`, `backdropStyle` |
-| The search field | the popup, first (`searchable`) | `searchClass`, `searchStyle`, `searchPlaceholder`, `searchAccessibilityLabel`, `searchTestID` |
+| The header | the popup, first (`header`) | the app's own element |
+| The search field | the popup, after the header (`searchable`) | `searchClass`, `searchStyle`, `searchPlaceholder`, `searchAccessibilityLabel`, `searchTestID` |
 | The list | the popup, after the search field | `listClass`, `listStyle` |
 | A section's header | the list, before its items | `groupClass`, `groupStyle`, `renderGroup` |
 | An item's row | the list | `itemClass`, `itemStyle`, `renderItem` (`group-focus:`, `group-selected:`, `group-disabled:` inside, under `group` in `itemClass`) |
 | The empty state | the popup, while no item shows | its own element (`empty`) |
 
-The popup is a column: its height follows the search field and the rows, and the list scrolls within it. Left to
-itself, the popup is held to the room on its side of the trigger: it opens on the side where it fits whole (with
+The popup is a column: its height follows the header, the search field and the rows, and the list scrolls within it.
+Left to itself, the popup is held to the room on its side of the trigger: it opens on the side where it fits whole (with
 neither, the side with more room) and is never taller than that room. A `max-h-*` on `popupClass` caps it instead:
 the popup is at most that high on either side and chooses its side at that height, but no longer keeps to the room,
 so keep the cap short of what a small window leaves.
@@ -433,7 +451,7 @@ shortcuts rather than opening the list again. The pointer highlights the row it 
 
 | | Desktops and desktop browsers | Phones and tablets |
 | --- | --- | --- |
-| The list | a popup over the trigger with the selected row on it on macOS (below it while none is), below the trigger on Windows, Linux and in browsers (`cover` chooses), as wide as the trigger unless `popupStyle` sets a width, as tall as its rows up to the room on the screen | a sheet at the bottom over a backdrop, as tall as its rows up to the status bar |
+| The list | a popup over the trigger with the selected row on it on macOS (below it while none is), below the trigger on Windows, Linux and in browsers (`cover` chooses), at least as wide as the trigger and as wide as the item with the longest title unless `popupStyle` / `popupClass` sets a width, as tall as its rows up to the room on the screen | a sheet at the bottom over a backdrop, as tall as its rows up to the status bar |
 | Closing it | a choice, Escape, a press outside (which goes on to what is under the pointer) | a choice, the backdrop, the Android back button |
 | Search | the field takes the keyboard as the list opens | the keyboard comes up when the field is pressed |
 | A choice | the press going down chooses, so the search field keeps the keyboard | a tap |

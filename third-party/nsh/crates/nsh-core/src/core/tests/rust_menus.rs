@@ -722,6 +722,7 @@ fn TrayAndShortcut() -> impl IntoElement {
             ])
             .title_placement(crate::desktop::TrayTitlePlacement::Left)
             .menu([MenuItem::new("Pause").on_select(move || log.set("pause".into()))])
+            .on_menu_open(move || log.set("opening".into()))
             .on_click(move |e| log.set(format!("click {}", e.bounds.is_some()))),
     );
     let taken = crate::element::desktop::register_global_shortcut("ctrl+alt+p", move || {
@@ -800,6 +801,9 @@ fn rust_tray_and_global_shortcuts_run_their_handlers() {
             shown.extend(texts_of(&batch));
         }
     }
+
+    assert!(menu_event(&mut c, vec![("id", n(tray.menu_open))]));
+    assert!(texts_of(&c.commit().unwrap()).contains(&"opening".to_owned()));
 
     assert!(menu_event(&mut c, vec![("id", n(pause.id))]));
     let batch = c.commit().unwrap();

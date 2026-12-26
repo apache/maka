@@ -108,19 +108,14 @@ impl Args {
         {
             maka_computer_use::extension_browser_host::sync_official_registration_in_background();
         }
-        let code = Self::launch(&root, &stop, &wsl_env).await?;
-        #[cfg(target_os = "macos")]
-        let code = {
-            let mut code = code;
-            while code == i32::from(maka_updater::RELAUNCH_DESKTOP) {
-                if stop.is_cancelled() {
-                    code = 0;
-                    break;
-                }
-                code = Self::launch(&root, &stop, &wsl_env).await?;
+        let mut code = Self::launch(&root, &stop, &wsl_env).await?;
+        while code == i32::from(maka_updater::RELAUNCH_DESKTOP) {
+            if stop.is_cancelled() {
+                code = 0;
+                break;
             }
-            code
-        };
+            code = Self::launch(&root, &stop, &wsl_env).await?;
+        }
         #[cfg(windows)]
         std::process::exit(code);
         #[cfg(unix)]
@@ -207,6 +202,7 @@ impl Args {
         let child = {
             let mut command = Command::new(&executable);
             command
+                .env(maka_updater::RELAUNCH_SUPPORTED_ENV, "1")
                 .env("MAKA_HOST_ROOT", &root)
                 .env("MAKA_LAUNCHER", &launcher)
                 .env_remove("MAKA_HOST_ENDPOINT")

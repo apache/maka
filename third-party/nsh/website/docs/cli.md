@@ -141,7 +141,7 @@ Use `nsh dev --server-only` with an app that embeds the development SDK (`Native
 ## nsh test
 
 ```sh
-nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--headless] [--attach[=<PORT>]]
+nsh test [PATH] [--filter <NAME>] [--only-failed] [--bail[=<N>]] [--retry <N>] [--changed[=<BASE>]] [--release] [--coverage] [--trace] [--fps] [--reporter <REPORTER>] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--headless] [--attach[=<PORT>]]
 ```
 
 Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test files (`*.test.tsx`, `*.test.ts`, importing `nsh/test`) in `PATH`, a directory (default: the current one; hidden directories, `node_modules`, `target` and what Git ignores are skipped, unless `PATH` is that directory), or the test file `PATH`. Given a directory of an app with Rust crates of its own (`nsh.json` `"rust"`: a Rust app or a TSX app with a crate), it first runs `cargo test` for each crate in the directory, in the crate's own directory, and shows and counts each Rust test with the TypeScript tests, under the file of its test target (`src/lib.rs › tests::adds`); a Rust app with only Rust tests is tested this way too. Each test file runs on an engine of its own and each app its tests open on another, fresh one. It prints a line per test, and for a failure what was thrown, where in the test file and the texts on screen; any failure makes it exit with a non-zero code. Given the app's entry (`nsh test App.tsx`; a Rust app's: `nsh test nsh.json`), it opens the app on the network, lets it run for 1.2 s and takes the steps standard input gives (`await app.press("Add")`, with `app` the app). A TSX app runs in the CLI's own process; an app with Rust crates of its own runs in a headless runner built with them, which the CLI builds the entries for. Headless runs behave as iOS unless a test opens the app as Android (`open`'s `platform`): `platform.os` is `"ios"`, and `ios:` classes and `ios={{…}}` props apply.
@@ -154,10 +154,15 @@ Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test file
 | Flag | Description |
 |---|---|
 | `--filter <NAME>` | Runs only the tests whose name (after the names of the `describe` blocks it is in) contains `NAME`; for the crates, `cargo test <NAME>`. |
+| `--only-failed` | Reruns only the test files and test cases that failed in the previous run (saved in `.nsh/test/last-failed.json`). |
+| `--bail[=<N>]` | Stops running the remaining tests and files once `N` failures occur (1 when given without a value). Put `PATH` before `--bail` when omitting `N`, or write `--bail=N` or `--`. |
+| `--retry <N>` | Retries a failed test up to `N` more times (default 0), cleanly rerunning `beforeEach` and `afterEach` and opening fresh apps on each attempt. |
+| `--changed[=<BASE>]` | Runs only the test files affected by Git changes since `BASE` (staged, unstaged, committed since `BASE`, and untracked files). `BASE` defaults to `HEAD`; if the working tree is clean, it falls back to the merge-base with `origin/main` (then `main`, `origin/master`, `master`). It runs all tests when shared config, manifests, Rust sources, or deleted non-test files change. Put `PATH` before `--changed` when omitting `BASE`, or write `--changed=BASE`. |
 | `--release` | Minifies and strips debug info from the app bundles under test. For an app with Rust crates (`nsh.json` `"rust"` or a Rust nshm), also runs `cargo test --release` on its crates and builds its headless runner and development hosts optimized (`--release`), as in a package. |
 | `--coverage` | Collects line and function coverage during headless tests. |
 | `--trace` | Prints every mount batch of the apps the tests open, under the step it came in (`── press(Add): 7 items`), and the time of every commit: what the first frame, a step or a frame of scrolling costs. With `--target`, the host's batches and timings. |
 | `--fps` | With `--target linux`, `macos`, `windows`, `ios` or `android`: the host logs its performance monitor's readings once a second (frame rate, frame phases, commits, CPU, memory), shown with `-v`. |
+| `--reporter <REPORTER>` | The format of the results: `default` is the terminal output on stderr; `json` prints one versioned JSON document on stdout, for agents and tools. `json` conflicts with `--trace`. |
 | `--junit <FILE>` | Also writes the results to `FILE` as a JUnit XML report, the format CI services show test results from: a `testsuite` per test file, a `testcase` per test. |
 | `-j, --jobs <N>` | How many test files run at once, each on its own engine (default: the number of cores). Results still show file by file, in order. Headless runs only: with `--target` or `--trace` files run one at a time. |
 | `--target <TARGET>` | Runs the apps the tests open on this platform's development host instead of headless (`macos`, `linux`, `windows`, `gpui`, `tui`, `web`, `ios` and `android`; `tui` runs them in an in-memory terminal, `web` in a headless Chrome, Edge or Chromium): the steps act with the platform's own input ([Testing](./testing-and-trace.md#on-a-real-platform)), and `open` checks its options against the platform, rejecting one it cannot honor (`ERR_NSH_TEST_UNSUPPORTED`: `width` and `height` on iOS and Android, a `platform` of another kind of device). The crates' Rust tests run on this machine, in runs without `--target`. |
@@ -226,8 +231,12 @@ In TSX and JSX, `nsh check` runs the runtime WGSL compiler on static [Shader](..
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` does not extend `./.nsh/tsconfig.json`. |
 | `nsh-nshm-requirement` | `nsh` | warning | `nsh.json` accepts versions of a Rust nshm older than the one that first offered what the app uses of it, by the nshm's [API record](./nshm.md#recording-its-api). |
 | `nsh-nshm-untagged` | `nsh` | warning | A Git nshm is locked at a commit other than the tag of its version, which hosts cannot tell apart. |
-| `nsh-warning` | `nsh` | warning | Another warning, such as a key of `nsh.json` that NSH ignores. |
+| `nsh-unknown-key` | `nsh` | warning | The `nsh.json` parser ignored a key it doesn't recognize. |
+| `nsh-invalid-value` | `nsh` | warning | The `nsh.json` parser ignored a value it couldn't read. |
+| `nsh-warning` | `nsh` | warning | Other warnings, including manifest warnings without a field path. |
 | `nsh-error` | `nsh` | error | What stopped the check, with the details below it (Cargo's errors for a crate that does not compile). |
+
+Both `nsh-unknown-key` and `nsh-invalid-value` include `"file": "nsh.json"` and the field's `path`, such as `web.connect[1]`. If your tool filters on `nsh-warning`, include these two codes as well.
 
 Codes and fields stay stable across releases; new codes and fields may be added.
 
@@ -366,6 +375,17 @@ Removes nshm from the app: from `nsh.json` `"dependencies"`, `nsh.lock` and the 
 nsh remove <NAME>...
 ```
 
+## nsh vendor
+
+Downloads the crates an app's Rust builds take from crates.io and Git into `.nsh/vendor` in the app's directory, as `cargo vendor` does. Later builds then need no network: pass `--offline` to any command.
+
+```sh
+nsh vendor [DIR]
+nsh build --offline
+```
+
+Run it with a network once, and again after changing the app's crates, its nshm or the nsh version. Keep `.nsh/vendor` with the app's source for a build sandbox with no network (Nix, a distribution's package build, air-gapped CI): it works from wherever the app is checked out. Rust nshm installed with `nsh add` must be in `~/.nsh/nshms` before an offline build. A TSX app with no Rust crates has nothing to vendor.
+
 ## nsh component
 
 Adds, removes or lists the runtimes installed next to an installed `nsh`: those of the platforms other than the one it runs on (`android`, `android-symbols`, `ios`, `web`, `gpui`, `tui`), and on Windows, Apple silicon Macs and Linux the linker `nsh package` uses (`windows-linker`, `macos-linker`, `linux-linker`). A command that needs one adds it itself the first time ([Installation](./installation.md#components)).
@@ -409,7 +429,7 @@ Creates an Ed25519 key pair: `<NAME>.secret` and `<NAME>.pub` (e.g. `nsh keygen 
 ### nsh update-manifest
 
 ```sh
-nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--base-url <URL>] [-o <DIR>]
+nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--previous-package <FILE.nshpkg>]... [--base-url <URL>] [-o <DIR>]
 ```
 
 Writes `latest.json` (and `latest.json.sig` with `--key`) for the archives `nsh package` made on each platform and,
@@ -420,6 +440,9 @@ with `--package`, a signed package of the app's code (`nsh publish`'s), which it
 `notes.<TAG>.md`; it needs an untagged `--notes` too.
 `--previous <ARCHIVE>` takes the previous release's archive of a platform and writes a patch from it beside the
 manifest (`<archive>.from-<version>.patch`): apps running that version download it instead of the whole archive.
+`--previous-package <FILE.nshpkg>` (with `--package`, repeatable) takes an earlier package of the app and writes a
+patch from it beside the manifest (`<package>.from-<build>-<id>.nshpatch`): apps that have that package download it
+instead of the whole package ([OTA Updates](/docs/ota-updates#smaller-downloads)).
 `--base-url <URL>` writes the archives', patches' and notes' URLs under it instead of next to the manifest; on GitHub
 pass the release's own `https://github.com/<owner>/<repo>/releases/download/<tag>`, so that publishing a newer release
 does not move them (see [App Updates](/docs/app-updates#publish-a-release)).
@@ -571,7 +594,7 @@ listing) is made in Partner Center; later ones go through this command.
 nsh verify <PACKAGE> [--root <ROOT.pub>]... [--revocations <LIST>]
 ```
 
-Verifies a package as an app trusting the given roots would. Without `--root`, only the package's own signature is checked. It prints the package's SHA-256, which `nsh revoke --package` takes. For an extension package, it prints the host app and the API it is built for.
+Verifies a package as an app trusting the given roots would. Without `--root`, only the package's own signature is checked. It prints the package's SHA-256, which `nsh revoke --package` takes: its identity, the same whether its files are stored compressed or not, so not a checksum of a compressed file. For an extension package, it prints the host app and the API it is built for.
 
 ### nsh symbolicate
 
@@ -579,9 +602,10 @@ Verifies a package as an app trusting the given roots would. Without `--root`, o
 nsh symbolicate <MAP> [INPUT]
 ```
 
-Rewrites the bundle positions (`bundle.js:LINE:COL`) of an error a package reported to your sources and prints the
-result. `MAP` is a source map (`<package>.map` from `nsh publish --source-map file`, `bundle.js.map`) or a package that
-holds one; `INPUT` is the error text (default: standard input).
+Rewrites the bundle positions (`bundle.js:LINE:COL`) of an error a package or a packaged app reported to your sources
+and prints the result. `MAP` is a source map (`<Name>-<target>.map` from `nsh package`, `<package>.map` from
+`nsh publish --source-map file`, `bundle.js.map`) or a signed package that holds one; `INPUT` is the error text, such as
+an app's log file (default: standard input).
 
 ### nsh revoke
 

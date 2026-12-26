@@ -779,7 +779,7 @@ impl Client {
         )
         .await?
         {
-            Response::RemoteAccessStatus(result) => result,
+            Response::RemoteAccessStatus(result) => result.map(|status| *status),
             _ => Err("Host remote access status response mismatch".into()),
         }
     }

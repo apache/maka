@@ -31,7 +31,7 @@ function Field(props: InputProps) {
         color: colors.text,
         backgroundColor: colors.field,
         borderWidth: 1,
-        borderColor: focused() ? colors.accent : colors.fieldBorder,
+        borderColor: focused() ? colors.text : colors.fieldBorder,
         borderRadius: radius.control,
         ...finish.field,
       }}
@@ -47,7 +47,7 @@ function Cell(props: { children: JSX.Element }) {
 /** A row that pushes a screen. */
 function LinkRow(props: { icon: IconName; title: string; note: string; onPress: () => void }) {
   return (
-    <Press onPress={props.onPress} scale={0.98} accessibilityLabel={props.title}>
+    <Press onPress={props.onPress} accessibilityLabel={props.title}>
       <View style={{ minHeight: 60, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 10, paddingVertical: 8 }}>
         <IconTile name={props.icon} size={34} />
         <View style={{ flex: 1, gap: 2 }}>
@@ -101,7 +101,7 @@ function LayoutAnimations() {
         </Each>
       </View>
       <View style={{ flexDirection: "row", gap: 8 }}>
-        <Cell><Button label="Add" icon="plus" onPress={() => animate(() => items.set([next++, ...items()]))} /></Cell>
+        <Cell><Button variant="secondary" label="Add" icon="plus" onPress={() => animate(() => items.set([next++, ...items()]))} /></Cell>
         <Cell><Button label="Shuffle" variant="secondary" onPress={() => animate(() => items.set([...items()].sort(() => Math.random() - 0.5)))} /></Cell>
         <Cell><Button label="Remove" variant="secondary" disabled={items().length === 0} onPress={() => animate(() => items.set(items().slice(1)))} /></Cell>
       </View>
@@ -117,7 +117,7 @@ function PressableSheet() {
         onPress={() => sheet.set(true)}
         role="button"
         style={{ boxShadow: finish.accent.boxShadow }}
-        class="h-12 flex-row items-center justify-center gap-2 rounded-[12px] bg-primary transition motion-reduce:transition-none active:scale-[0.97] active:opacity-85 focus-visible:outline-2 focus-visible:outline-ring"
+        class="h-12 flex-row items-center justify-center gap-2 rounded-[12px] bg-brand-fill transition motion-reduce:transition-none active:scale-[0.97] active:opacity-85 focus-visible:outline-2 focus-visible:outline-ring"
       >
         <Text style={{ fontSize: 15, fontWeight: "600", color: colors.onAccent }}>Open a sheet</Text>
       </View>
@@ -144,7 +144,7 @@ function PressableSheet() {
             {hint("Tap outside it or press back (Android) to close.", "Press Escape or click outside it to close.")}
           </Text>
         </View>
-        <Button label="Close" onPress={() => sheet.set(false)} />
+        <Button variant="secondary" label="Close" onPress={() => sheet.set(false)} />
       </Sheet>
     </Card>
   );
@@ -318,7 +318,7 @@ function ModalOptions() {
               The olive background starts {translucent() ? "under" : "below"} the status bar on Android.
             </Text>
             <View style={{ flex: 1 }} />
-            <Button label="Close" onPress={() => visible.set(false)} />
+            <Button variant="secondary" label="Close" onPress={() => visible.set(false)} />
           </View>
         </View>
       </Dialog>
@@ -360,6 +360,7 @@ function PlatformInfo() {
       <Caption label="The line above is one device pixel tall" note={`${hairline().toFixed(3)} pt`} />
       <View style={{ flexDirection: "row", gap: 8 }}>
         <Cell><Button
+          variant="secondary"
           label="Announce"
           onPress={() => {
             announced.set(announced() + 1);

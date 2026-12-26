@@ -315,6 +315,65 @@ when(confirm, move || {
 })
 ```
 
+弹出层自己没有高度限制：比窗口、或比键盘留出的空间更高的卡片，会连同按钮一起伸出屏幕。把标题和操作固定，让正文滚动：弹出层在安全区域内是 `max-h-full shrink`，正文是带 `shrink` 的 `Scroll`，这样在矮窗口里或键盘弹出时，按钮仍然可见：
+
+```tsx tabs
+<Dialog
+  open={open()}
+  animation="fade"
+  onOpenChange={(e) => open.set(e.open)}
+  backdropClass="bg-black/40"
+  class="m-auto max-h-full w-80 shrink gap-3 rounded-2xl bg-white p-5"
+  style={{
+    marginTop: "calc(env(safe-area-inset-top) + 12px)",
+    marginBottom: "calc(env(safe-area-inset-bottom) + 12px)",
+  }}
+>
+  <Text style={{ fontSize: 20, fontWeight: "700" }}>条款</Text>
+  <Scroll class="shrink">
+    <Text>{terms}</Text>
+  </Scroll>
+  <Button onPress={() => open.set(false)} class="items-center rounded-lg bg-blue-600 px-4 py-3 active:opacity-70">
+    <Text class="font-semibold text-white">同意</Text>
+  </Button>
+</Dialog>
+```
+
+```rust tabs
+when(open, move || {
+    dialog()
+        .animation(ModalAnimation::Fade)
+        .on_cancel(move || open.set(false))
+        .flex_1()
+        .child(
+            // 背景层：按下即关闭对话框。
+            view()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000066))
+                .on_press(move || open.set(false)),
+        )
+        .child(
+            view()
+                .m(auto())
+                .mt_safe_area_plus(px(12.0))
+                .mb_safe_area_plus(px(12.0))
+                .max_h(relative(1.0))
+                .flex_shrink(1.0)
+                .w_80()
+                .gap_3()
+                .rounded_2xl()
+                .bg(white())
+                .p_5()
+                .child(text("条款").text_xl().font_weight(FontWeight::BOLD))
+                .child(scroll().flex_shrink(1.0).child(text(terms)))
+                .child(primary("同意", move || open.set(false))),
+        )
+})
+```
+
+铺满屏幕的 dialog（`fullScreen` 加 `flex-1`）会像第一个例子那样自己为安全区域留出内边距，不需要这些。
+
 如果需要系统提示框或操作表，请使用 `nsh/base` 的 [`AlertDialog`](./alert-dialog.md)。
 
 ## ref 方法

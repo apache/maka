@@ -1,0 +1,22 @@
+---
+// Twelve of the components, one to a tile, under their own names. All of them work: Continue fills the Progress and
+// ends in the Toast. What CSS cannot do is in features.js.
+import { icon } from '../home/icons';
+interface Props { parts: { button: string; input: string; select: string[]; tabs: string[]; tooltip: string; copied: string; toast: string } }
+const { parts } = Astro.props;
+---
+
+<form class="f-parts" autocomplete="off">
+  <div><button type="submit" class="p-button"><b>{parts.button}</b><i class="p-spin"></i><Fragment set:html={icon('check', 15)} /></button><span>Button</span></div>
+  <div><input type="checkbox" role="switch" class="p-switch" aria-label="Switch" checked /><span>Switch</span></div>
+  <div><p>{[true, false].map((on, i) => <input type="checkbox" class="p-box" aria-label={`Checkbox ${i + 1}`} checked={on} />)}</p><span>Checkbox</span></div>
+  <div><p>{[true, false].map((on, i) => <input type="radio" name="radio" class="p-radio" aria-label={`Radio ${i + 1}`} checked={on} />)}</p><span>Radio</span></div>
+  <div><label class="p-field p-find"><Fragment set:html={icon('find', 13)} /><input type="text" placeholder={parts.input} aria-label={parts.input} /></label><span>Input</span></div>
+  <div><label class="p-field p-pick"><select aria-label="Select">{parts.select.map((name) => <option>{name}</option>)}</select><Fragment set:html={icon('down', 13)} /></label><span>Select</span></div>
+  <div><p class="p-slider"><input type="range" aria-label="Slider" value="62" /><output>62</output></p><span>Slider</span></div>
+  <div><p class="p-tabs">{parts.tabs.map((tab, i) => <label><input type="radio" name="tab" checked={i === 0} />{tab}</label>)}</p><span>Tabs</span></div>
+  <div><p class="p-progress" role="progressbar" aria-label="Progress" aria-valuenow="64"><u><i></i></u><em><b>64</b><Fragment set:html={icon('check', 13)} /></em></p><span>Progress</span></div>
+  <div><p class="p-faces">{['E', 'N', 'T'].map((name) => <i>{name}</i>)}</p><span>Avatar</span></div>
+  <div><button type="button" class="p-tip"><Fragment set:html={icon('copy', 16)} /><em aria-live="polite" data-done={parts.copied}>{parts.tooltip}</em></button><span>Tooltip</span></div>
+  <div><button type="button" class="p-toast"><i set:html={icon('check', 10)} />{parts.toast}</button><span>Toast</span></div>
+</form>

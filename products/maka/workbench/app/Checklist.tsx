@@ -20,33 +20,42 @@
 import { tr } from './locale';
 import { Canvas, cleanup, effect, platform, Text, untracked, View, List, type ListRef } from 'nsh';
 import type { ComposerChecklistSource } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { C, bodyTextStyle, captionTextStyle } from './ui';
+import { C, captionTextStyle, fontSizes, fontWeights, lineWidth, secondaryTextStyle } from './ui';
 import { Icon } from './Icon';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { createChecklistState } from './checklistState';
 
-const itemHeight = bodyTextStyle.lineHeight + 16;
+const itemHeight = secondaryTextStyle.lineHeight + 14;
+const headerHeight = platform.idiom === 'terminal' ? 28 : 33;
 
-// How far the list has come: a pie filling clockwise from twelve o'clock.
+// How far the list has come: a circular ring filling clockwise from twelve o'clock.
 function ChecklistProgress(props: { share: () => number }) {
   return (
     <Canvas
       accessibilityElementsHidden
       style={[{ width: 16, height: 16, flexShrink: 0 }, { pointerEvents: 'none' }]}
       draw={(cx) => {
-        cx.lineWidth = 1.5;
+        cx.lineWidth = 1.75;
+        cx.globalAlpha = 0.32;
         cx.strokeStyle = C.muted;
         cx.beginPath();
-        cx.arc(8, 8, 6.25, 0, Math.PI * 2);
+        cx.arc(8, 8, 5.75, 0, Math.PI * 2);
         cx.stroke();
-        if (props.share() <= 0) return;
+        cx.globalAlpha = 1;
+        const share = Math.max(0, Math.min(1, props.share()));
+        if (share <= 0) {
+          cx.fillStyle = C.accent;
+          cx.beginPath();
+          cx.arc(8, 8, 2, 0, Math.PI * 2);
+          cx.fill();
+          return;
+        }
         const start = -Math.PI / 2;
-        cx.fillStyle = C.accent;
+        cx.lineCap = 'round';
+        cx.strokeStyle = C.accent;
         cx.beginPath();
-        cx.moveTo(8, 8);
-        cx.arc(8, 8, 4, start, start + props.share() * Math.PI * 2);
-        cx.closePath();
-        cx.fill();
+        cx.arc(8, 8, 5.75, start, start + share * Math.PI * 2);
+        cx.stroke();
       }}
     />
   );
@@ -121,6 +130,48 @@ export function createChecklist(
       });
       return (
         <View style={{ minHeight: 0, flexShrink: 1 }}>
+          <View
+            style={{
+              minHeight: headerHeight,
+              paddingHorizontal: 12,
+              paddingVertical: platform.idiom === 'terminal' ? 6 : 8,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              borderBottomWidth: lineWidth(),
+              borderBottomColor: C.lineSoft,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: fontSizes.small,
+                lineHeight: 16,
+                fontWeight: fontWeights.medium,
+                color: C.secondary,
+              }}
+            >
+              {tr('Task Checklist')}
+            </Text>
+            <If when={!!snapshot()?.total}>
+              <Text
+                style={{
+                  fontSize: fontSizes.small,
+                  lineHeight: 16,
+                  fontWeight: fontWeights.medium,
+                  color: complete() ? C.success : C.muted,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {complete()
+                  ? tr('All items complete')
+                  : tr('{completed}/{total} completed', {
+                      completed: snapshot()!.completed,
+                      total: snapshot()!.total,
+                    })}
+              </Text>
+            </If>
+          </View>
           <If when={items().length > 0}>
             <List
               ref={(node) => {
@@ -136,7 +187,7 @@ export function createChecklist(
                 flexShrink: 1,
                 height: Math.min(
                   items().length * itemHeight,
-                  error() ? Math.max(itemHeight, height() - itemHeight) : height(),
+                  Math.max(itemHeight, height() - headerHeight - (error() ? itemHeight : 0)),
                 ),
               }}
             >
@@ -144,15 +195,15 @@ export function createChecklist(
                 <View
                   style={{
                     minHeight: itemHeight,
-                    paddingHorizontal: 16,
-                    paddingVertical: 8,
+                    paddingHorizontal: 12,
+                    paddingVertical: 7,
                     flexDirection: 'row',
                     alignItems: 'flex-start',
-                    gap: 8,
+                    gap: 10,
                   }}
                 >
                   {/* As tall as the first line, so the mark centres on it. */}
-                  <View style={{ height: bodyTextStyle.lineHeight, justifyContent: 'center' }}>
+                  <View style={{ height: secondaryTextStyle.lineHeight, justifyContent: 'center' }}>
                     <If
                       when={item().status === 'in_progress'}
                       else={
@@ -165,20 +216,39 @@ export function createChecklist(
                   <Text
                     style={[
                       {
-                        ...bodyTextStyle,
+                        ...secondaryTextStyle,
                         flex: 1,
+                        minWidth: 0,
+                        fontWeight:
+                          item().status === 'in_progress'
+                            ? fontWeights.medium
+                            : fontWeights.regular,
                         color:
                           item().status === 'in_progress'
-                            ? C.accentText
+                            ? C.text
                             : item().status === 'completed'
                               ? C.muted
                               : C.secondary,
+                        textDecorationLine: item().status === 'completed' ? 'line-through' : 'none',
                       },
                       { userSelect: 'text' },
                     ]}
                   >
                     {item().content}
                   </Text>
+                  <If when={item().status === 'in_progress'}>
+                    <Text
+                      style={{
+                        fontSize: fontSizes.small,
+                        lineHeight: secondaryTextStyle.lineHeight,
+                        fontWeight: fontWeights.medium,
+                        color: C.accentText,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {tr('Checklist items in progress')}
+                    </Text>
+                  </If>
                 </View>
               )}
             </List>
@@ -186,7 +256,12 @@ export function createChecklist(
           <If when={error()}>
             <Text
               style={[
-                { ...captionTextStyle, paddingHorizontal: 16, paddingVertical: 8, color: C.danger },
+                {
+                  ...captionTextStyle,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  color: C.danger,
+                },
                 { userSelect: 'text' },
               ]}
             >

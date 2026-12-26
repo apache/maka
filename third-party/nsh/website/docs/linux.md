@@ -21,8 +21,8 @@ from `nsh_core::element::desktop` in Rust ([Desktop title bars](./rust.md#deskto
   later), `gtk4 clang` on Arch, `gtk4-devel clang` on Fedora.
 - **WebKitGTK 6.0** (2.42 or later) for web views and download decisions: `libwebkitgtk-6.0-dev` on Debian and Ubuntu, `webkitgtk-6.0` on
   Arch, `webkitgtk6.0-devel` on Fedora to build the runtime. The development host and the release runner use it by
-  default, so packaged apps need WebKitGTK 6.0 where they run (`libwebkitgtk-6.0-4` on Debian and Ubuntu; GNOME
-  desktops have it). `cargo xtask dist` on a machine without its development files builds a runtime whose web views
+  default and open it with the first web view, so packaged apps that show one need WebKitGTK 6.0 where they run
+  (`libwebkitgtk-6.0-4` on Debian and Ubuntu; GNOME desktops have it). `cargo xtask dist` on a machine without its development files builds a runtime whose web views
   are placeholders, and whose apps need only GTK. An app with its own Rust crates builds its development host and
   runner with WebKitGTK only when it makes a `WebView`, so `nsh run` of an app without one compiles none of it.
 - **GStreamer** 1.14 or later, which GTK plays video through and NSH plays sound with. Nothing of it is needed to
@@ -84,8 +84,8 @@ Writes a directory and the same as an archive:
 .nsh/out/<Name>.tar.gz
 ```
 
-The executable finds `nsh/` next to itself (a symbolic link to it, in `~/.local/bin` say, works too). GTK 4, Pango and
-WebKitGTK 6.0 must be installed where the app runs. To show the app in a desktop's launcher, put the executable (or a link) on the
+The executable finds `nsh/` next to itself (a symbolic link to it, in `~/.local/bin` say, works too). GTK 4 and Pango
+must be installed where the app runs, and WebKitGTK 6.0 for web views. To show the app in a desktop's launcher, put the executable (or a link) on the
 `PATH`, the `.desktop` file in `~/.local/share/applications` and the icon in an icon theme directory. `--run` launches
 the app after packaging it.
 

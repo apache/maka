@@ -1248,7 +1248,7 @@ fn bc_respond(cx: Ctx, c: Raw, written: usize) -> R<()> {
         if written == 0 {
             return Err(js::type_error(cx, "bytesWritten must be greater than 0"));
         }
-        if filled + written > len {
+        if filled.checked_add(written).is_none_or(|end| end > len) {
             return Err(js::range_error(cx, "bytesWritten is out of range"));
         }
     }
@@ -1299,7 +1299,7 @@ fn bc_respond_with_new_view(cx: Ctx, c: Raw, view: Raw) -> R<()> {
             "the view's buffer length does not match the request",
         ));
     }
-    if filled + v.length > len {
+    if filled.checked_add(v.length).is_none_or(|end| end > len) {
         return Err(js::range_error(cx, "the view is too long"));
     }
     let moved = js::transfer(cx, v.buffer.raw())?;
@@ -1325,7 +1325,7 @@ fn bc_pull_steps(cx: Ctx, c: Raw, request: ReadRequest) -> R<()> {
     }
     let auto_allocate = bc(cx, c)?.auto_allocate;
     if let Some(size) = auto_allocate {
-        let buffer = match js::array_buffer(cx, &vec![0; size]) {
+        let buffer = match js::zeroed_buffer(cx, size) {
             Ok(b) => b,
             Err(_) => {
                 let e = js::take_exception(cx);
@@ -1743,6 +1743,15 @@ native!(
     fn byob_reader_read_method(cx, this, args) {
         data::<ByobReader>(cx, this, "ReadableStreamBYOBReader")?;
         js::promise_of(cx, || {
+            // The options first: a getter of theirs may detach or resize the
+            // view's buffer.
+            let options = args.get(1);
+            let min = if js::is_object(options) {
+                let m = js::get(cx, options, "min")?;
+                if m.is_undefined() { 1 } else { js::to_index(cx, m.raw())? }
+            } else {
+                1
+            };
             let view = args.get(0);
             let v = js::view(cx, view).ok_or_else(|| js::type_error(cx, "read needs an ArrayBufferView"))?;
             if v.length == 0 {
@@ -1753,13 +1762,6 @@ native!(
             if buffer_len == 0 || js::is_detached(cx, v.buffer.raw()) {
                 return Err(js::type_error(cx, "the view's buffer is empty or detached"));
             }
-            let options = args.get(1);
-            let min = if js::is_object(options) {
-                let m = js::get(cx, options, "min")?;
-                if m.is_undefined() { 1 } else { js::to_index(cx, m.raw())? as usize }
-            } else {
-                1
-            };
             if min == 0 {
                 return Err(js::type_error(cx, "min must be greater than 0"));
             }
@@ -1887,7 +1889,7 @@ native!(
 
 native!(
     fn byob_request_respond(cx, this, args) {
-        let written = js::to_index(cx, args.get(0))? as usize;
+        let written = js::to_index(cx, args.get(0))?;
         let (controller, view) = {
             let r = byob_request(cx, this)?;
             (r.controller.clone_ref(), r.view.clone_ref())
@@ -1928,7 +1930,7 @@ native!(
         let source_v = V::dup(cx, source);
         let auto = if js::is_object(source) {
             let a = js::get(cx, source, "autoAllocateChunkSize")?;
-            if a.is_undefined() { None } else { Some(js::to_index(cx, a.raw())? as usize) }
+            if a.is_undefined() { None } else { Some(js::to_index(cx, a.raw())?) }
         } else {
             None
         };
@@ -3371,6 +3373,10 @@ pub(crate) fn read_all_bytes(cx: Ctx, s: Raw) -> R<V> {
 
 fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>) -> R<()> {
     let acc = state.clone();
+    let limit = match crate::dom::shared(cx).limits.memory_bytes {
+        0 => usize::MAX,
+        heap => heap,
+    };
     let chunk = js::closure(
         cx,
         vec![reader.clone_ref(), close.clone_ref(), reject.clone_ref()],
@@ -3393,7 +3399,29 @@ fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>
                 let _ = cancel_stream(cx, s.raw(), e.raw());
                 return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
             };
-            acc.bytes.borrow_mut().extend_from_slice(bytes);
+            let kept = {
+                let mut all = acc.bytes.borrow_mut();
+                // Outside the JS heap, whose limit it is held to: the bytes
+                // end in one Uint8Array there.
+                let fits = all
+                    .len()
+                    .checked_add(bytes.len())
+                    .is_some_and(|len| len <= limit)
+                    && all.try_reserve(bytes.len()).is_ok();
+                if fits {
+                    all.extend_from_slice(bytes);
+                }
+                fits
+            };
+            if !kept {
+                drop(acc.bytes.take());
+                let _ =
+                    js::range_error(cx, &format!("the body is over the VM's {limit}-byte limit"));
+                let e = js::take_exception(cx);
+                let s = common(cx, reader.raw())?.stream.clone_ref();
+                let _ = cancel_stream(cx, s.raw(), e.raw());
+                return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
+            }
             if acc.reading.get() {
                 acc.read_again.set(true);
             } else if read_all_step(cx, reader, close, reject, &acc).is_err() {

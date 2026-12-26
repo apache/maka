@@ -25,7 +25,7 @@ autotests = false
 
 [dependencies]
 base64 = "0.23.1"
-notify = "9.0.0"
+notify = "9.0.1"
 maka-agent-facts.workspace = true
 maka-plugin-core.workspace = true
 maka-sandbox.workspace = true
@@ -33,11 +33,11 @@ apply-patch.workspace = true
 cap-std.workspace = true
 cap-fs-ext.workspace = true
 dunce = "1.0.5"
-calamine = { version = "0.40.0", features = ["dates"] }
+calamine = { version = "0.41.0", features = ["dates"] }
 chrono = { version = "0.4.45", default-features = false }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-quick-xml = { version = "0.42.0", features = ["encoding"] }
-zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = { version = "0.43.0", features = ["encoding"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 gix = { workspace = true, features = ["status", "worktree-mutation"] }
 ignore = "0.4.35"
 imagesize.workspace = true
@@ -51,7 +51,7 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.7", features = ["fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

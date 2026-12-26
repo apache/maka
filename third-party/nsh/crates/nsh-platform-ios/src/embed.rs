@@ -17,7 +17,7 @@ use std::{
 };
 
 use nsh_engine::{
-    Bundle,
+    AppError, AppErrorKind, Bundle,
     package::{PublicKey, Revocations, TrustStore},
 };
 use objc2::MainThreadMarker;
@@ -545,33 +545,61 @@ pub unsafe extern "C" fn nsh_app_connect_dev_server(
     }
 }
 
-/// A C callback and its context; `release` (if any) runs when it is dropped.
-struct Callback {
-    handler: unsafe extern "C" fn(context: *mut c_void, message: *const c_char),
+/// The C function an error handler calls.
+type ErrorHandlerFn = unsafe extern "C" fn(context: *mut c_void, message: *const c_char);
+
+/// The C function a handler of errors with their parts calls: `kind` is a
+/// `NSH_APP_ERROR_*`, `stack` `NULL` without one.
+type AppErrorHandlerFn = unsafe extern "C" fn(
+    context: *mut c_void,
+    kind: u32,
+    message: *const c_char,
+    stack: *const c_char,
+);
+
+/// A C error callback and its context; `release` (if any) runs when it is
+/// dropped.
+struct Callback<F> {
+    handler: F,
     context: *mut c_void,
     release: Option<unsafe extern "C" fn(context: *mut c_void)>,
 }
 
-impl Drop for Callback {
+impl<F> Drop for Callback<F> {
     fn drop(&mut self) {
         if let Some(release) = self.release {
-            // SAFETY: the contract of `nsh_app_set_error_handler`.
+            // SAFETY: the contract of `nsh_app_set_error_handler` and
+            // `nsh_app_set_app_error_handler`.
             unsafe { release(self.context) };
         }
     }
 }
 
-impl Callback {
+impl Callback<ErrorHandlerFn> {
     fn call(&self, message: &CStr) {
         // SAFETY: the contract of `nsh_app_set_error_handler`.
         unsafe { (self.handler)(self.context, message.as_ptr()) };
     }
 }
 
-/// Receives fatal app errors (load failures, uncaught JS exceptions) on the
-/// main thread, replacing the previous handler. `context` is passed back
-/// unchanged; `release` (optional) is called with it when the handler is
-/// replaced or the app destroyed.
+impl Callback<AppErrorHandlerFn> {
+    fn call(&self, kind: u32, message: &CStr, stack: Option<&CStr>) {
+        let stack = stack.map_or(std::ptr::null(), CStr::as_ptr);
+        // SAFETY: the contract of `nsh_app_set_app_error_handler`.
+        unsafe { (self.handler)(self.context, kind, message.as_ptr(), stack) };
+    }
+}
+
+/// `text` for a C callback, its NULs as spaces.
+fn c_text(text: &str) -> CString {
+    CString::new(text.replace('\0', " ")).unwrap_or_default()
+}
+
+/// Receives the app's errors as text (load failures, uncaught JS exceptions,
+/// which the app outlives, a stopped VM) on the main thread, replacing the
+/// previous handler. `context` is passed back unchanged; `release`
+/// (optional) is called with it when the handler is replaced or the app
+/// destroyed.
 ///
 /// # Safety
 ///
@@ -581,7 +609,7 @@ impl Callback {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_app_set_error_handler(
     app: *mut NshApp,
-    handler: Option<unsafe extern "C" fn(context: *mut c_void, message: *const c_char)>,
+    handler: Option<ErrorHandlerFn>,
     context: *mut c_void,
     release: Option<unsafe extern "C" fn(context: *mut c_void)>,
 ) {
@@ -607,10 +635,78 @@ pub unsafe extern "C" fn nsh_app_set_error_handler(
 /// It calls a method of the whole `callback`: a closure using only its `Copy`
 /// fields would copy those, and `callback` (its `release`) would be dropped
 /// here.
-fn error_handler(callback: Callback) -> impl Fn(&str) + 'static {
-    move |message| {
-        let message = CString::new(message.replace('\0', " ")).unwrap_or_default();
-        callback.call(&message);
+fn error_handler(callback: Callback<ErrorHandlerFn>) -> impl Fn(&str) + 'static {
+    move |message| callback.call(&c_text(message))
+}
+
+/// The kinds of `nsh_app_set_app_error_handler` (`nsh.h`).
+pub const NSH_APP_ERROR_LOAD: u32 = 0;
+/// See `nsh.h`.
+pub const NSH_APP_ERROR_UNCAUGHT: u32 = 1;
+/// See `nsh.h`.
+pub const NSH_APP_ERROR_STOPPED: u32 = 2;
+/// See `nsh.h`.
+pub const NSH_APP_ERROR_HOT_UPDATE: u32 = 3;
+/// See `nsh.h`.
+pub const NSH_APP_ERROR_ASSET: u32 = 4;
+
+/// The `NSH_APP_ERROR_*` of `error`. A kind the engine has and `nsh.h` does
+/// not is the one that says the same of whether the app goes on.
+fn app_error_kind(error: &AppError) -> u32 {
+    match error.kind {
+        AppErrorKind::Load => NSH_APP_ERROR_LOAD,
+        AppErrorKind::Uncaught => NSH_APP_ERROR_UNCAUGHT,
+        AppErrorKind::Stopped => NSH_APP_ERROR_STOPPED,
+        AppErrorKind::HotUpdate => NSH_APP_ERROR_HOT_UPDATE,
+        AppErrorKind::Asset => NSH_APP_ERROR_ASSET,
+        _ if error.is_fatal() => NSH_APP_ERROR_STOPPED,
+        _ => NSH_APP_ERROR_UNCAUGHT,
+    }
+}
+
+/// Receives the app's errors with their parts on the main thread, replacing
+/// the previous handler: the kind (`NSH_APP_ERROR_*`), the message and the
+/// stack (`NULL` without one), valid during the call. The handler of
+/// [`nsh_app_set_error_handler`] hears the same errors. `context` and
+/// `release` are as there.
+///
+/// # Safety
+///
+/// As [`nsh_app_set_error_handler`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_app_error_handler(
+    app: *mut NshApp,
+    handler: Option<AppErrorHandlerFn>,
+    context: *mut c_void,
+    release: Option<unsafe extern "C" fn(context: *mut c_void)>,
+) {
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    let Some(handler) = handler else {
+        app.view.on_app_error(|_| {});
+        if let Some(release) = release {
+            // SAFETY: guaranteed by the caller.
+            unsafe { release(context) };
+        }
+        return;
+    };
+    app.view.on_app_error(app_error_handler(Callback {
+        handler,
+        context,
+        release,
+    }));
+}
+
+/// The handler [`nsh_app_set_app_error_handler`] installs; it owns
+/// `callback` as [`error_handler`] does.
+fn app_error_handler(callback: Callback<AppErrorHandlerFn>) -> impl Fn(&AppError) + 'static {
+    move |error| {
+        let stack = error.stack.as_deref().map(c_text);
+        callback.call(
+            app_error_kind(error),
+            &c_text(&error.message),
+            stack.as_deref(),
+        );
     }
 }
 
@@ -1734,7 +1830,12 @@ mod tests {
         rc::Rc,
     };
 
-    use super::{Callback, error_handler};
+    use nsh_engine::{AppError, AppErrorKind};
+
+    use super::{
+        AppErrorHandlerFn, Callback, ErrorHandlerFn, app_error_handler, app_error_kind,
+        error_handler,
+    };
 
     /// What a handler's context saw: the messages and how often it was released.
     #[derive(Default)]
@@ -1764,7 +1865,7 @@ mod tests {
         *handler_box.0.releases.borrow_mut() += 1;
     }
 
-    fn callback(probe: &Rc<Probe>) -> Callback {
+    fn callback(probe: &Rc<Probe>) -> Callback<ErrorHandlerFn> {
         Callback {
             handler,
             context: Box::into_raw(Box::new(HandlerBox(probe.clone()))).cast(),
@@ -1818,6 +1919,82 @@ mod tests {
         assert_eq!(*probe.messages.borrow(), ["no release"]);
         // SAFETY: never released by the handler (no `release`).
         drop(unsafe { Box::from_raw(context) });
+    }
+
+    /// Writes `kind|message|stack` to the probe.
+    unsafe extern "C" fn app_handler(
+        context: *mut c_void,
+        kind: u32,
+        message: *const c_char,
+        stack: *const c_char,
+    ) {
+        // SAFETY: `context` is a live `HandlerBox` until `release`.
+        let probe = unsafe { &(*context.cast::<HandlerBox>()).0 };
+        // SAFETY: a C string from `app_error_handler`.
+        let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+        let stack = if stack.is_null() {
+            "none".into()
+        } else {
+            // SAFETY: as above.
+            unsafe { CStr::from_ptr(stack) }.to_string_lossy()
+        };
+        probe
+            .messages
+            .borrow_mut()
+            .push(format!("{kind}|{message}|{stack}"));
+    }
+
+    fn app_callback(probe: &Rc<Probe>) -> Callback<AppErrorHandlerFn> {
+        Callback {
+            handler: app_handler,
+            context: Box::into_raw(Box::new(HandlerBox(probe.clone()))).cast(),
+            release: Some(release),
+        }
+    }
+
+    #[test]
+    fn an_app_error_handler_gets_the_parts_and_is_released_once() {
+        type Slot = Option<Rc<dyn Fn(&AppError)>>;
+        let first = Rc::new(Probe::default());
+        let second = Rc::new(Probe::default());
+        let mut slot: Slot = Some(Rc::new(app_error_handler(app_callback(&first))));
+        assert_eq!(*first.releases.borrow(), 0, "released while installed");
+        let thrown = AppError::new(
+            AppErrorKind::Uncaught,
+            "Error: boom\0two\n    at fail (App.tsx:5:9)",
+        );
+        (slot.as_ref().unwrap())(&thrown);
+        (slot.as_ref().unwrap())(&AppError::new(AppErrorKind::Load, "no engine"));
+        assert_eq!(
+            *first.messages.borrow(),
+            [
+                "1|Error: boom two|    at fail (App.tsx:5:9)",
+                "0|no engine|none"
+            ]
+        );
+        drop(slot.replace(Rc::new(app_error_handler(app_callback(&second)))));
+        assert_eq!(*first.releases.borrow(), 1);
+        assert_eq!(*second.releases.borrow(), 0);
+        drop(slot.take());
+        assert_eq!(*first.releases.borrow(), 1);
+        assert_eq!(*second.releases.borrow(), 1);
+    }
+
+    /// Every kind crosses as the value `nsh.h` gives it, which Swift reads.
+    #[test]
+    fn app_error_kinds_cross_as_the_header_says() {
+        let header = include_str!("../include/nsh.h");
+        for (kind, name) in [
+            (AppErrorKind::Load, "LOAD"),
+            (AppErrorKind::Uncaught, "UNCAUGHT"),
+            (AppErrorKind::Stopped, "STOPPED"),
+            (AppErrorKind::HotUpdate, "HOT_UPDATE"),
+            (AppErrorKind::Asset, "ASSET"),
+        ] {
+            let value = app_error_kind(&AppError::new(kind, "x"));
+            let line = format!("NSH_APP_ERROR_{name} = {value},");
+            assert!(header.contains(&line), "nsh.h has no `{line}`");
+        }
     }
 
     /// A Swift host cannot call `set_ui_sets`: a part missing from the

@@ -167,7 +167,7 @@ async fn cold_directory_from_only_a_control_peer_and_relay() {
             .directory()
             .await
             .unwrap();
-        assert_eq!(http_dir.hosts[0].relay_urls, [route.clone()]);
+        assert_eq!(http_dir.hosts[0].relay_urls, std::slice::from_ref(&route));
         let reader = MakaServerReadClient::via_relay(target()).await.unwrap();
         let connection = ServerConnection::ephemeral(reader, token);
         let directory = connection.directory().await.unwrap();

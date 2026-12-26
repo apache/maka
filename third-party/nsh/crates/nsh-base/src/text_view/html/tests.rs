@@ -22,6 +22,45 @@ fn cell(text: &str) -> TableCell {
 }
 
 #[test]
+fn later_inline_declarations_win_at_equal_priority() {
+    let html = "<p style='display:none;display:block'>one</p>\
+                <p style='display:block; DISPLAY: none'>two</p>\
+                <p style='display:none !important; display:block'>three</p>\
+                <p style='display:none!important; display:block !IMPORTANT'>four</p>";
+    assert_eq!(doc(html), [p(vec![t("one")]), p(vec![t("four")])]);
+}
+
+#[test]
+fn unsupported_inline_styles_keep_the_usable_fallback() {
+    let html = concat!(
+        "<p><span style='color:#ff0000;color:color(display-p3 1 0 0)'>red</span>",
+        "<img src='x' style='width:100px;width:calc(100% - 1px);height:40px;height:var(--h)!important'></p>"
+    );
+    assert_eq!(
+        doc(html),
+        [p(vec![
+            Inline::TextStyle {
+                content: vec![t("red")],
+                color: Some("#ff0000".into()),
+            },
+            sized("x", pt(100.0), pt(40.0)),
+        ])]
+    );
+    let html = concat!(
+        "<p style='text-align:center;text-align:-webkit-center'>center</p>",
+        "<p style='display:none;display:bogus'>hidden</p>",
+        "<p style='display:block!important;display:none'>shown</p>"
+    );
+    assert_eq!(
+        aligns(&doc(html)),
+        [
+            ("center".into(), ColumnAlign::Center),
+            ("shown".into(), ColumnAlign::None)
+        ]
+    );
+}
+
+#[test]
 fn paragraphs_and_containers() {
     assert_eq!(
         doc("<p>One</p><p>Two</p>"),
@@ -322,6 +361,13 @@ fn task_lists() {
     assert_eq!(states, vec![Some(true), Some(false), Some(false), None]);
     assert_eq!(items[0].children, vec![p(vec![t("done")])]);
     assert_eq!(items[2].children, vec![p(vec![t("in p")])]);
+}
+
+#[test]
+fn hidden_code_annotations_are_omitted() {
+    let html = "<pre><span hidden>01</span>a<br hidden><span style='display:none'>x</span>\
+                <br><code>b<span aria-hidden='true'>!</span></code></pre>";
+    assert_eq!(Parser::new().html(html).plain_text(), "a\nb");
 }
 
 #[test]
@@ -630,6 +676,110 @@ fn math() {
             }
         ])]
     );
+
+    // Other common TeX/LaTeX MIME types (with optional parameters and casing).
+    for (encoding, tex) in [
+        ("application/x-latex", "a^2 + b^2 = c^2"),
+        ("text/x-tex; charset=utf-8", "\\alpha + \\beta"),
+        ("TEXT/X-LATEX", "\\sum_i x_i"),
+    ] {
+        assert_eq!(
+            doc(&format!(
+                "<p><math><semantics><mi>x</mi><annotation encoding=\"{encoding}\">{tex}</annotation></semantics></math></p>"
+            )),
+            vec![p(vec![Inline::Math { tex: tex.into() }])],
+            "inline encoding: {encoding}"
+        );
+        assert_eq!(
+            doc(&format!(
+                "<math display=\"block\"><semantics><mi>x</mi><annotation encoding=\"{encoding}\">{tex}</annotation></semantics></math>"
+            )),
+            vec![Block::Math {
+                tex: tex.into(),
+                source: Vec::new()
+            }],
+            "block encoding: {encoding}"
+        );
+    }
+
+    // LaTeXML (`class="ltx_Math"`) `alttext` fallback.
+    assert_eq!(
+        doc(
+            "<math class=\"ltx_Math\" display=\"block\" alttext=\"  x^2 + y^2 = z^2  \"><mrow><msup><mi>x</mi><mn>2</mn></msup></mrow></math>"
+        ),
+        vec![Block::Math {
+            tex: "x^2 + y^2 = z^2".into(),
+            source: Vec::new(),
+        }]
+    );
+
+    // Ordinary MathML `alttext` (accessible prose without `ltx_Math`) keeps the formula's text.
+    assert_eq!(
+        doc(concat!(
+            "<p><math alttext=\"x squared plus 5% of y\">",
+            "<mrow><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><mn>5</mn><mo>%</mo><mtext> of </mtext><mi>y</mi></mrow>",
+            "</math></p>"
+        )),
+        vec![p(vec![t("x2+5% of y")])]
+    );
+    assert_eq!(
+        doc(
+            "<math display=\"block\" alttext=\"Equation 3\"><mrow><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></mrow></math>"
+        ),
+        vec![p(vec![t("E=mc2")])]
+    );
+    assert_eq!(
+        doc(concat!(
+            "<p><math alttext=\"x plus y\"><semantics>",
+            "<mrow><mi>x</mi><mo>+</mo><mi>y</mi></mrow>",
+            "<annotation encoding=\"application/x-tex\">   </annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![t("x+y")])]
+    );
+
+    // Non-empty TeX annotation takes precedence over `alttext`.
+    assert_eq!(
+        doc(concat!(
+            "<p><math class=\"ltx_Math\" alttext=\"fallback\"><semantics><mi>x</mi>",
+            "<annotation encoding=\"application/x-latex\">\\frac{1}{2}</annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![Inline::Math {
+            tex: "\\frac{1}{2}".into()
+        }])]
+    );
+
+    // Empty / whitespace annotations are skipped rather than emitting empty math.
+    assert_eq!(
+        doc(concat!(
+            "<p><math class=\"ltx_Math ltx_eqn_inline\" alttext=\"a + b\"><semantics><mi>x</mi>",
+            "<annotation encoding=\"application/x-tex\">   </annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![Inline::Math {
+            tex: "a + b".into()
+        }])]
+    );
+    assert_eq!(
+        doc(concat!(
+            "<p><math><semantics><mi>r</mi>",
+            "<annotation encoding=\"application/x-tex\">   </annotation>",
+            "<annotation encoding=\"text/x-latex\">E = mc^2</annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![Inline::Math {
+            tex: "E = mc^2".into()
+        }])]
+    );
+    assert_eq!(
+        doc(concat!(
+            "<p><math class=\"ltx_Math\" alttext=\"   \"><semantics><mi>r</mi>",
+            "<annotation encoding=\"application/x-tex\">   </annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![t("r")])]
+    );
 }
 
 #[test]
@@ -904,4 +1054,30 @@ fn an_aligned_paragraph_serializes_its_alignment() {
     let json = serde_json::to_value(doc("<p align=\"center\">A</p><p>B</p>")).unwrap();
     assert_eq!(json[0]["align"], "center");
     assert!(json[1].get("align").is_none());
+}
+
+/// One wide row does not fill every other with as many empty cells: a row
+/// that misses many stays short, and all that is written is kept.
+#[test]
+fn a_very_wide_row_leaves_the_others_short() {
+    let cells = |source: &str| -> Vec<Vec<usize>> {
+        let [Block::Table(t)] = &doc(source)[..] else {
+            panic!("one table");
+        };
+        t.rows
+            .iter()
+            .map(|row| row.iter().map(TableCell::span).collect())
+            .collect()
+    };
+    let table = |wide: usize| {
+        let wide = "<td colspan=\"64\"></td>".repeat(wide);
+        format!("<table><tr>{wide}</tr><tr><td>a</td><td>b</td></tr></table>")
+    };
+    assert_eq!(cells(&table(1)), [vec![64], vec![1; 64]]);
+    assert_eq!(cells(&table(2)), [vec![64, 64], vec![1, 1]]);
+    // 6,400 columns in 5,000 rows, from 100 KB.
+    let wide = "<td colspan=\"64\"></td>".repeat(100);
+    let rows = "<tr><td>a</td></tr>".repeat(5_000);
+    let read = cells(&format!("<table><tr>{wide}</tr>{rows}</table>"));
+    assert_eq!(read.iter().map(Vec::len).sum::<usize>(), 5_100);
 }

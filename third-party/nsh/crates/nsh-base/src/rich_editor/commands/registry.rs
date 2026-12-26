@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::{BoxCommand, Dispatch, base, chain, list, tiptap};
 use crate::rich_editor::{
     extensions::{history, input_rules},
-    formats::DomParser,
+    formats::{DomParser, split_fragment},
     model::{Attrs, Fragment, MarkType, NodeType, Schema},
     state::EditorState,
 };
@@ -185,18 +185,21 @@ fn plain(f: fn(&EditorState, Dispatch<'_>) -> bool) -> BoxCommand {
 /// whole document's children) or an HTML string (Tiptap's
 /// `createNodeFromContent`).
 pub fn content_fragment(schema: &Schema, content: &Value) -> Result<Fragment, String> {
-    match content {
-        Value::String(html) => Ok(DomParser::from_schema(schema).parse_insert_fragment(html)),
-        Value::Array(_) => Fragment::from_json(schema, content).map_err(|e| e.to_string()),
+    let content = match content {
+        Value::String(html) => {
+            return Ok(DomParser::from_schema(schema).parse_insert_fragment(html));
+        }
+        Value::Array(_) => Fragment::from_json(schema, content).map_err(|e| e.to_string())?,
         json => {
             let node = schema.node_from_json(json).map_err(|e| e.to_string())?;
-            Ok(if node.ty() == &schema.top_node_type() {
+            if node.ty() == &schema.top_node_type() {
                 node.content().clone()
             } else {
                 Fragment::from(vec![node])
-            })
+            }
         }
-    }
+    };
+    Ok(split_fragment(&content).unwrap_or(content))
 }
 
 fn focus_position(value: Option<&Value>) -> Result<tiptap::FocusPosition, String> {

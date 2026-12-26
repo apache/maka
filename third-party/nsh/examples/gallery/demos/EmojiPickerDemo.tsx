@@ -54,7 +54,7 @@ function SmileButton(props: { open: boolean; onPress?: () => void; label: string
       accessibilityLabel={props.label}
       tooltip={pointer ? <Tip label={props.label} /> : undefined}
       onPress={props.onPress}
-      class="items-center justify-center hover:bg-hover active:scale-95 transition duration-100 motion-reduce:transition-none"
+      class="items-center justify-center hover:bg-hover active:opacity-70 transition duration-100 motion-reduce:transition-none"
       style={{ width: pointer ? 32 : 40, height: pointer ? 32 : 40, borderRadius: radius.control, backgroundColor: props.open ? alpha(colors.text, 0.08) : undefined }}
     >
       <Icon name="smile" size={pointer ? 18 : 22} tint={props.open ? colors.text : colors.muted} />
@@ -140,19 +140,19 @@ function Reactions() {
                 class="flex-row items-center gap-1 rounded-full border px-2 active:opacity-70"
                 style={{
                   height: 26,
-                  borderColor: r().mine ? alpha(colors.accent, 0.45) : colors.border,
-                  backgroundColor: r().mine ? alpha(colors.accent, 0.12) : colors.surface,
+                  borderColor: r().mine ? alpha(colors.text, 0.4) : colors.border,
+                  backgroundColor: r().mine ? alpha(colors.text, 0.08) : colors.surface,
                 }}
               >
                 <Text style={{ fontSize: 14 }}>{r().emoji}</Text>
-                <Text style={{ fontSize: 12, fontWeight: "600", color: r().mine ? colors.accent : colors.muted, fontVariant: ["tabular-nums"] }}>{r().count}</Text>
+                <Text style={{ fontSize: 12, fontWeight: "600", color: r().mine ? colors.text : colors.muted, fontVariant: ["tabular-nums"] }}>{r().count}</Text>
               </View>
             )}
           </Each>
         </View>
         <View class="flex-row items-center gap-0.5 self-start rounded-full border border-border" style={{ marginLeft: 42, padding: 3, backgroundColor: colors.surface }}>
           {recent().slice(0, 6).map((emoji) => (
-            <View role="button" accessibilityLabel={`React ${emoji}`} onPress={() => react(emoji)} class="items-center justify-center hover:bg-hover active:scale-90" style={{ width: pointer ? 30 : 38, height: pointer ? 30 : 38, borderRadius: radius.control }}>
+            <View role="button" accessibilityLabel={`React ${emoji}`} onPress={() => react(emoji)} class="items-center justify-center hover:bg-hover active:opacity-70" style={{ width: pointer ? 30 : 38, height: pointer ? 30 : 38, borderRadius: radius.control }}>
               <Text style={{ fontSize: pointer ? 18 : 22 }}>{emoji}</Text>
             </View>
           ))}

@@ -299,9 +299,15 @@ pub(crate) struct Surface {
     draining: Cell<bool>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
-    /// The app's appearance (`nsh.json`, `setColorScheme`): the color
-    /// scheme is the system's resolved with it ([`crate::system`]).
+    /// The app's appearance (`nsh.json`, `setColorScheme`): what is drawn
+    /// follows it over the environment's color scheme, which stays the
+    /// system's ([`crate::system::dark`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// Whether the running app set `appearance` itself. Until then it is the
+    /// launch value (`AppOptions::appearance`, or what an app before it
+    /// left), which the engine does not know: it hears that one as the
+    /// system's.
+    pub(crate) appearance_set: Cell<bool>,
     /// The embedding app's light or dark mode
     /// ([`crate::AppView::set_appearance`]), which stands in for the
     /// system's (`None`: the system's).
@@ -478,6 +484,7 @@ impl Surface {
             draining: Cell::new(false),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            appearance_set: Cell::new(false),
             host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -562,11 +569,14 @@ impl Surface {
             }
         });
         let weak = Rc::downgrade(&surface);
-        root.connect_unmap(move |_| {
+        root.connect_unmap(move |root| {
+            crate::popup::close_menus(root.upcast_ref());
             if let Some(surface) = weak.upgrade() {
+                crate::chrome::close_bar_menus(&surface);
                 surface.ensure_ticking();
             }
         });
+        crate::popup::watch(&surface, &surface.root);
         crate::input::install(&surface);
         crate::text_input::install_keyboard(&surface);
         crate::scroll::install_keyboard(&surface);
@@ -689,7 +699,13 @@ impl Surface {
             nsh_engine::App::Js(bundle) => bundle.policy.access(),
             nsh_engine::App::Rust(_) => nsh_engine::Policy::default().access(),
         });
-        let env = self.environment.get();
+        let mut env = self.environment.get();
+        // The app that ran may have left an appearance it forced, which is a
+        // launch value to the one that starts.
+        if self.appearance_set.replace(false) {
+            env.color_scheme = self.appearance.get().resolve(env.color_scheme);
+            self.environment.set(env);
+        }
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
         // A test session's app: the test's storage, network and trace.
@@ -2201,6 +2217,10 @@ mod tests {
                         before: None,
                     },
                     focusable_props(2),
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
                     MountItem::Command {
                         id: 2,
                         command: Command::Focus,
@@ -2228,6 +2248,10 @@ mod tests {
                         before: None,
                     },
                     focusable_props(3),
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
                     MountItem::Delete { id: 2 },
                 ],
             });
@@ -2744,6 +2768,10 @@ mod tests {
                     MountItem::ViewProps {
                         id,
                         props: Box::new(props.clone()),
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
                     },
                 ],
             };

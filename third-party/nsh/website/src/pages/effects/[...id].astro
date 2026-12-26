@@ -1,0 +1,36 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import EffectDetail from '../../components/EffectDetail.astro';
+import EffectsWall from '../../components/EffectsWall.astro';
+import Nav from '../../components/Nav.astro';
+import SiteFooter from '../../components/SiteFooter.astro';
+import { builtEffects } from '../../lib/effects';
+import { url } from '../../lib/site';
+
+// One route for the wall and the effects: a build without the effects (an older
+// version's) has neither.
+export function getStaticPaths() {
+  const effects = builtEffects();
+  if (effects.length === 0) return [];
+  return [
+    { params: { id: undefined }, props: { effects, effect: undefined } },
+    ...effects.map((effect) => ({ params: { id: effect.id }, props: { effects, effect } })),
+  ];
+}
+
+const { effects, effect } = Astro.props;
+const route = effect ? `effects/${effect.id}` : 'effects';
+---
+
+<BaseLayout
+  lang="en"
+  title={effect ? `${effect.name} · Effects` : 'Effects'}
+  description={effect ? `${effect.description} Built with Native Shell, with its source.` : 'Motion and visual effects built with Native Shell, each running live with its source: gestures, springs and shaders in the screens apps ship.'}
+  alternates={{ en: `/${route}`, 'zh-CN': effect ? undefined : '/zh-CN/effects' }}
+>
+  <Nav lang="en" currentPath={Astro.url.pathname} langHref={url('zh-CN/effects')} />
+  <main id="main">
+    {effect ? <EffectDetail effect={effect} effects={effects} /> : <EffectsWall effects={effects} />}
+  </main>
+  <SiteFooter lang="en" />
+</BaseLayout>

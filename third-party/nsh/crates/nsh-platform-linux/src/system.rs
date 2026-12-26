@@ -10,8 +10,9 @@
 //! ([`end_batch`]), so views mounted later never cover them.
 //!
 //! The environment follows:
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else the
+//! - the color scheme, whatever appearance the app forces over it
+//!   (`nsh.json` `"appearance"`, `setColorScheme`; [`set_appearance`]: the
+//!   core resolves it, and [`dark`] does for what this backend draws): the
 //!   XDG desktop portal's `org.freedesktop.appearance color-scheme` (what
 //!   GTK itself follows), live; before it answers, and without a portal,
 //!   GTK's own `gtk-interface-color-scheme` (GTK 4.20+) or
@@ -110,8 +111,21 @@ const WATCHER_DEFER: Duration = Duration::from_millis(200);
 const FADE_IN: f64 = 150.0;
 const FADE_OUT: f64 = 120.0;
 
+/// The priority of the style sheets NSH draws its own widgets with: over the
+/// user's `~/.config/gtk-4.0/gtk.css`, where many GTK themes are installed.
+/// Of two sheets GTK takes the one of the higher priority, however specific
+/// the other's selectors are, so a theme's `textview > text` or `.background`
+/// would paint over what the app chose. The sheets of GTK's menus and window
+/// buttons ([`crate::menu_style`]) and of the development overlays stay
+/// below the user's.
+///
+/// Sheets that go over others take the next ones: [`UNCOMPOSITED_CSS`] and an
+/// input's own `+ 1`, its animated color and a popup's reset `+ 2`, a popup's
+/// shadow `+ 3`.
+pub(crate) const STYLE_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
+
 const CSS: &str = "
-window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark { background: none; }
+window.nsh-transparent { background: none; }
 window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
 /* An alert sits over the window undimmed, as a macOS sheet does: its card's
    shadow sets it apart. An action sheet dims what is behind it. */
@@ -123,7 +137,7 @@ window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
 }
 .nsh-dark .nsh-dialog-card { background-color: #171717; color: #fafafa; border-color: #262626; }
 .nsh-dialog-card.sheet { padding: 6px; }
-.nsh-dialog-title { font-size: 17px; font-weight: 600; }
+.nsh-dialog-title { font-size: 17px; font-weight: 600; color: inherit; }
 .nsh-dialog-message { font-size: 14px; color: #737373; }
 .nsh-dark .nsh-dialog-message { color: #a3a3a3; }
 .nsh-dialog-card.sheet .nsh-dialog-title { font-size: 13px; color: #737373; }
@@ -134,6 +148,7 @@ button.nsh-dialog-button {
   background-image: none; background-color: #ffffff; color: #0a0a0a;
   box-shadow: none; font-size: 14px; font-weight: 500;
 }
+button.nsh-dialog-button > label { color: inherit; }
 button.nsh-dialog-button:hover { background-color: #f5f5f5; }
 button.nsh-dialog-button:active { background-color: #e5e5e5; }
 .nsh-dark button.nsh-dialog-button { background-color: #171717; color: #fafafa; border-color: #262626; }
@@ -357,7 +372,7 @@ pub(crate) fn watch_environment(surface: &Rc<Surface>) {
 
 /// Installs what every surface shares (once per thread): the style sheet
 /// and the synchronous GTK settings signals.
-fn install() {
+pub(crate) fn install() {
     ensure_initial_dark();
     if SYSTEM.with(|s| std::mem::replace(&mut s.borrow_mut().installed, true)) {
         return;
@@ -367,11 +382,7 @@ fn install() {
     };
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    gtk::style_context_add_provider_for_display(&display, &provider, STYLE_PRIORITY);
     let menus = gtk::CssProvider::new();
     menus.load_from_string(&crate::menu_style::css(&Default::default()));
     gtk::style_context_add_provider_for_display(
@@ -583,7 +594,12 @@ fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {
     } else {
         ColorScheme::Light
     };
-    env.color_scheme = surface.appearance.get().resolve(system);
+    // The core resolves the appearance the app set over it.
+    env.color_scheme = if surface.appearance_set.get() {
+        system
+    } else {
+        surface.appearance.get().resolve(system)
+    };
     env.accent_color = SYSTEM
         .with(|s| s.borrow().portal_accent.flatten())
         .map(|accent| AdaptiveColor::new(accent, accent));
@@ -633,10 +649,18 @@ fn update(surface: &Surface, appearance: Appearance) {
     }
 }
 
-/// The surface's environment changed (from the system or a test): GTK's
-/// theme and the root's background follow its scheme.
+/// Whether the surface shows in dark: the app's appearance, else the
+/// system's as the engine was last told.
+pub(crate) fn dark(surface: &Surface) -> bool {
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
+}
+
+/// The surface's environment or the app's appearance changed (from the
+/// system, the app or a test): GTK's theme and the root's background follow
+/// the scheme shown.
 pub(crate) fn environment_applied(surface: &Surface) {
-    let dark = surface.environment.get().color_scheme == ColorScheme::Dark;
+    let dark = dark(surface);
     let root = &surface.root;
     // The main window's content: a `colorScheme` it fixes, else the app's.
     let (add, remove) = if crate::window::main_dark(surface) {
@@ -709,11 +733,7 @@ fn sync_composited(display: &gdk::Display) {
     });
     if let Some(provider) = toggle {
         if want {
-            gtk::style_context_add_provider_for_display(
-                display,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-            );
+            gtk::style_context_add_provider_for_display(display, &provider, STYLE_PRIORITY + 1);
         } else {
             gtk::style_context_remove_provider_for_display(display, &provider);
         }
@@ -1123,7 +1143,7 @@ fn screen_reader(proxy: &gio::DBusProxy) {
 }
 
 /// A command not addressed to a kind of view.
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
     match command {
         Command::Dialog(dialog) => show_dialog(surface, dialog),
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
@@ -1185,7 +1205,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::MediaSession(command) => {
             surface.control(|c| crate::media_session::command(c, surface, command));
         }
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::Tokens(tokens) => {
             set_menu_tokens(tokens);
             surface
@@ -1400,22 +1420,19 @@ impl DialogAnswer {
         });
         // The focus goes back where it was (as desktop dialogs do), not to
         // whatever GTK picks once the focused button goes.
-        match self.previous_focus.upgrade() {
-            Some(previous) if previous.root().is_some() && previous.is_sensitive() => {
-                // A text field would select all its text otherwise.
-                match previous.downcast_ref::<gtk::Text>() {
-                    Some(text) => text.grab_focus_without_selecting(),
-                    None => previous.grab_focus(),
-                };
-            }
-            _ => {
-                if let Some(root) = self.backdrop.root() {
-                    root.set_focus(gtk::Widget::NONE);
-                }
-            }
-        }
+        crate::key_focus::give_back(&self.backdrop, self.previous_focus.upgrade());
         remove_overlay(&self.backdrop);
     }
+}
+
+/// Whether `widget` is in an alert or action sheet, which gives the focus
+/// back as it closes.
+pub(crate) fn in_dialog(widget: &gtk::Widget) -> bool {
+    DIALOGS.with(|dialogs| {
+        dialogs
+            .try_borrow()
+            .is_ok_and(|dialogs| dialogs.iter().any(|d| widget.is_ancestor(&d.backdrop)))
+    })
 }
 
 /// Takes back the dialog [`show_dialog`] showed as `id`
@@ -2102,8 +2119,15 @@ fn read_clipboard_files(surface: &Rc<Surface>, id: u32) {
 /// system again). The environment, GTK's theme (hosted widgets, dialogs)
 /// and the root's background follow.
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platform::Appearance) {
-    if surface.appearance.replace(appearance) != appearance {
+    let first = !surface.appearance_set.replace(true);
+    let changed = surface.appearance.replace(appearance) != appearance;
+    if changed || first {
         update(surface, self::appearance());
+    }
+    if changed {
+        // What the backend draws follows it, though the system's stayed.
+        surface.nav.borrow().refresh_background(surface);
+        environment_applied(surface);
     }
 }
 
@@ -2383,6 +2407,33 @@ mod tests {
             });
             provider.load_from_string(UNCOMPOSITED_CSS);
             assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+        });
+    }
+
+    /// A theme in the user's `gtk.css` gives every window a ground, which
+    /// would fill a transparent one outside what the app draws.
+    #[test]
+    fn a_user_theme_leaves_a_transparent_window_clear() {
+        crate::gtk_test::run(|| {
+            install();
+            let ground = |transparent: bool| {
+                let window = gtk::Window::new();
+                window.set_decorated(false);
+                window.set_default_size(40, 40);
+                if transparent {
+                    window.add_css_class("nsh-transparent");
+                }
+                window.present();
+                assert!(crate::gtk_test::wait_until(|| window.width() > 0));
+                let pixels = crate::gtk_test::pixels(&window);
+                window.destroy();
+                pixels.iter().any(|p| *p != [0; 4])
+            };
+            let _theme = crate::gtk_test::UserTheme::new(
+                "window, .background { background-color: #ff0000; }",
+            );
+            assert!(ground(false), "the theme applies");
+            assert!(!ground(true), "a transparent window has no ground");
         });
     }
 

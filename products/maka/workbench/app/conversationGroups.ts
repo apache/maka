@@ -229,18 +229,111 @@ export function topLevelCount(group: ConversationGroup<unknown>): number {
   return group.sessions.length - group.nested.size;
 }
 
+type MergeableUnreadSession = {
+  id: string;
+  hasUnread?: boolean;
+  parentSessionId?: string | null;
+  ancestorIds?: readonly string[];
+  pinned?: boolean;
+  groupId?: string | null;
+  activity?: 'idle' | 'working' | 'waiting';
+};
+
 /**
- * Appends unread sessions that sit past the browser's loaded pages so they can
- * surface in their project group without disturbing the Host's recency order.
+ * Reconciles unread sessions from the app-wide unread summary into the loaded
+ * sidebar list: upgrades stale already-loaded snapshots in-place, appends
+ * off-page unread sessions without disturbing recency order, and defers
+ * waiting-only child sessions to `attachBubbledChildren` only when a visible
+ * ancestor will actually host them.
  */
-export function mergeUnreadSessions<T extends { id: string }>(
+export function mergeUnreadSessions<T extends MergeableUnreadSession>(
   loaded: readonly T[],
   unread: readonly T[],
+  bubbles?: readonly BubbledChild[],
 ): readonly T[] {
   if (!unread.length) return loaded;
-  const seen = new Set(loaded.map((session) => session.id));
-  const missing = unread.filter((session) => !seen.has(session.id));
-  return missing.length ? [...loaded, ...missing] : loaded;
+  const indexById = new Map<string, number>();
+  loaded.forEach((session, index) => indexById.set(session.id, index));
+
+  let updatedLoaded: T[] | null = null;
+  const missingPrimary: T[] = [];
+  const missingWaitingChildren: T[] = [];
+  const seenMissing = new Set<string>();
+
+  for (const session of unread) {
+    const existingIndex = indexById.get(session.id);
+    if (existingIndex !== undefined) {
+      const existing = (updatedLoaded ?? loaded)[existingIndex]!;
+      if (session.hasUnread && !existing.hasUnread) {
+        if (!updatedLoaded) updatedLoaded = [...loaded];
+        updatedLoaded[existingIndex] = session;
+      }
+      continue;
+    }
+    if (seenMissing.has(session.id)) continue;
+    seenMissing.add(session.id);
+    const isWaitingOnlyChild =
+      session.parentSessionId != null &&
+      session.pinned !== true &&
+      session.groupId == null &&
+      session.activity === 'waiting';
+    if (isWaitingOnlyChild) missingWaitingChildren.push(session);
+    else missingPrimary.push(session);
+  }
+
+  const base = updatedLoaded ?? loaded;
+  if (!missingPrimary.length && !missingWaitingChildren.length) return base;
+
+  const extra: T[] = [...missingPrimary];
+  if (missingWaitingChildren.length) {
+    const bubbleById = new Map<string, BubbledChild>();
+    const bubbleParents = new Map<string, string | null>();
+    for (const bubble of bubbles ?? []) {
+      bubbleParents.set(bubble.id, bubble.parentSessionId);
+      if (!bubble.archived && !bubble.pinned && !bubbleById.has(bubble.id)) {
+        bubbleById.set(bubble.id, bubble);
+      }
+    }
+    const present = new Set<string>(base.map((session) => session.id));
+    for (const session of missingPrimary) present.add(session.id);
+
+    const pendingBubble: Array<{ session: T; bubble: BubbledChild }> = [];
+    for (const session of missingWaitingChildren) {
+      const bubble = bubbleById.get(session.id);
+      if (!bubble) {
+        extra.push(session);
+        present.add(session.id);
+      } else {
+        pendingBubble.push({ session, bubble });
+      }
+    }
+    const waitingSet = new Set(pendingBubble.map(({ session }) => session.id));
+    for (;;) {
+      let promoted = false;
+      for (const { session, bubble } of pendingBubble) {
+        if (present.has(session.id)) continue;
+        if (visibleAncestor(bubble.id, present, bubbleParents, bubble.ancestorIds) !== null)
+          continue;
+        if (visibleAncestor(bubble.id, waitingSet, bubbleParents, bubble.ancestorIds) === null) {
+          extra.push(session);
+          present.add(session.id);
+          promoted = true;
+        }
+      }
+      if (!promoted) break;
+    }
+    for (const { session, bubble } of pendingBubble) {
+      if (
+        !present.has(session.id) &&
+        visibleAncestor(bubble.id, present, bubbleParents, bubble.ancestorIds) === null
+      ) {
+        extra.push(session);
+        present.add(session.id);
+      }
+    }
+  }
+
+  return extra.length ? [...base, ...extra] : base;
 }
 
 export function mergeGroupedSessions<T extends { id: string; pinned: boolean; updatedAt?: number }>(

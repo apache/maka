@@ -17,13 +17,14 @@
  * under the License.
  */
 
-pub(super) mod quick_look;
+pub(crate) mod quick_look;
 
-use super::{
-    Loaded, MediaBlob, Selection, Source, StagedFile, UploadFile, check_size, error, exported_video,
-};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
+use maka_mobile_core::media::{
+    MediaBlob, MediaLoaded as Loaded, MediaSelection as Selection, MediaSource as Source,
+    StagedFile, UploadFile, check_size, error, exported_video,
+};
 use nsh_core::{element::JsError, geometry::DevicePixels, picker::PickRequest};
 use objc2::{
     ClassType, DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, RefEncode,
@@ -216,7 +217,7 @@ fn library(_: MainThreadMarker, limit: u32) -> Result<Retained<UIViewController>
     }
 }
 
-pub(super) async fn pick(use_camera: bool, limit: u32) -> Result<Vec<Selection>, JsError> {
+pub(crate) async fn pick(use_camera: bool, limit: u32) -> Result<Vec<Selection>, JsError> {
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main queue");
@@ -271,7 +272,7 @@ fn selection(video: bool, name: &str) -> (Selection, LoadReply) {
             name,
             video,
             loaded: Some(loaded),
-            transfer: None,
+            on_drop: None,
             original: None,
         },
         tx,
@@ -325,12 +326,12 @@ fn library_item(provider: &NSItemProvider) -> Selection {
             if video {
                 inspect(Arc::new(file))
             } else {
-                if file.path.metadata().map_err(error)?.len()
+                if file.path().metadata().map_err(error)?.len()
                     > nsh_platform_ios::file_budget::CAPACITY as u64
                 {
                     return Err(error("Not enough photo memory").with_code("memory"));
                 }
-                photo(std::fs::read(file.path).map_err(error)?, &name)
+                photo(std::fs::read(file.path()).map_err(error)?, &name)
             }
         });
     });
@@ -340,9 +341,19 @@ fn library_item(provider: &NSItemProvider) -> Selection {
         NSString::from_str("public.image")
     };
     // SAFETY: the provider copies the block; its captures are Send + Sync.
-    item.transfer = Some(unsafe {
+    let progress = unsafe {
         provider.loadFileRepresentationForTypeIdentifier_completionHandler(&uti, &handler)
-    });
+    };
+    let progress = dispatch2::MainThreadBound::new(
+        progress,
+        MainThreadMarker::new().expect("PHPicker callback runs on main thread"),
+    );
+    item.on_drop = Some(Box::new(move || {
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            progress.get(mtm).cancel();
+        });
+    }));
     item
 }
 
@@ -366,7 +377,7 @@ fn capture(info: &NSDictionary<NSString, AnyObject>) -> Result<Selection, JsErro
         // Take ownership before dismissing the picker. Both paths are in the
         // app's temporary directory, so this moves a directory entry, not video bytes.
         let file = Arc::new(StagedFile::new("Video.mov")?);
-        std::fs::rename(path, &file.path).map_err(error)?;
+        std::fs::rename(path, file.path()).map_err(error)?;
         item.original = Some(file.clone());
         prepare(tx, move || inspect(file));
         Ok(item)
@@ -440,7 +451,7 @@ fn file_url(path: &Path) -> Retained<NSURL> {
 
 fn inspect(file: Arc<StagedFile>) -> Result<Loaded, JsError> {
     // SAFETY: the local asset is immutable and confined to the media worker.
-    let asset = unsafe { AVAsset::assetWithURL(&file_url(&file.path)) };
+    let asset = unsafe { AVAsset::assetWithURL(&file_url(file.path())) };
     // SAFETY: AVAsset.duration returns the CMTime layout defined above.
     let time: Time = unsafe { msg_send![&asset, duration] };
     if time.flags & 0x1d != 1 || time.scale <= 0 || time.value <= 0 {
@@ -505,7 +516,7 @@ fn thumbnail(asset: &AVAsset) -> Result<String, JsError> {
     ))
 }
 
-pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFile, JsError> {
+pub(crate) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFile, JsError> {
     let file = StagedFile::new("clip.mp4")?;
     let (tx, rx) = mpsc::channel();
     // SAFETY: immutable local asset, fresh output URL, and a copied Send completion.
@@ -522,7 +533,7 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFil
             return Err(error("MP4 export unsupported"));
         }
         session.setOutputFileType(Some(mp4));
-        session.setOutputURL(Some(&file_url(&file.path)));
+        session.setOutputURL(Some(&file_url(file.path())));
         session.setShouldOptimizeForNetworkUse(true);
         session.setMetadataItemFilter(Some(&AVMetadataItemFilter::metadataItemFilterForSharing()));
         session.exportAsynchronouslyWithCompletionHandler(&RcBlock::new(move || {
@@ -602,7 +613,7 @@ fn present_share(
         let _ = tx.send(Err(error("No view for sharing")));
         return;
     };
-    let url = file_url(&file.path);
+    let url = file_url(file.path());
     let items = NSArray::<AnyObject>::from_slice(&[&url]);
     let tx = RefCell::new(Some(tx));
     let done = RcBlock::new(
@@ -634,7 +645,7 @@ fn present_share(
     top.presentViewController_animated_completion(&activity, true, None);
 }
 
-pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
+pub(crate) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main queue");

@@ -211,7 +211,7 @@ final class TouchTracker {
         View p = (View) parent;
         if (!toRoot(p, transform)) return false;
         transform.preTranslate(view.getLeft() - p.getScrollX(), view.getTop() - p.getScrollY());
-        if (!view.getMatrix().isIdentity()) transform.preConcat(view.getMatrix());
+        transform.preConcat(Skew.matrix(view));
         return true;
     }
 
@@ -515,6 +515,8 @@ final class TouchTracker {
         if (v instanceof TextBox) return ((TextBox) v).pointerEvents;
         if (v instanceof ImageBox) return ((ImageBox) v).pointerEvents;
         if (v instanceof InputBox) return ((InputBox) v).pointerEvents;
+        if (v instanceof ScrollBox) return ((ScrollBox) v).retired ? 1 : 0;
+        if (v instanceof StackBox) return ((StackBox) v).retired ? 1 : 0;
         return 0;
     }
 
@@ -529,7 +531,7 @@ final class TouchTracker {
                 View c = g.getChildAt(i);
                 pt[0] = x + g.getScrollX() - c.getLeft();
                 pt[1] = y + g.getScrollY() - c.getTop();
-                Matrix m = c.getMatrix();
+                Matrix m = Skew.matrix(c);
                 if (!m.isIdentity()) {
                     Matrix inverse = new Matrix();
                     if (m.invert(inverse)) inverse.mapPoints(pt);

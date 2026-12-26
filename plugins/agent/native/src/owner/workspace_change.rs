@@ -103,20 +103,32 @@ impl Owner {
             return Ok(rejected(Rejection::Busy));
         }
         let writer = guard.data_writer().clone();
-        let Some((projects::PreparedProjectWorkspace { workspace, project }, target)) =
-            self.prepare_project_workspace(&input.path, &writer).await?
-        else {
-            return Ok(rejected(Rejection::WorkspaceUnavailable));
+        let configuration: StoredSessionConfiguration =
+            serde_json::from_value(record.metadata.configuration)
+                .map_err(|error| format!("agent_session_configuration_invalid: {error}"))?;
+        let (workspace, project, target) = if configuration.parent_session_id.is_some() {
+            let Some((workspace, target)) = self.child_directory_workspace(&input.path).await?
+            else {
+                return Ok(rejected(Rejection::WorkspaceUnavailable));
+            };
+            (workspace, None, target)
+        } else {
+            let Some((prepared, target)) =
+                self.prepare_project_workspace(&input.path, &writer).await?
+            else {
+                return Ok(rejected(Rejection::WorkspaceUnavailable));
+            };
+            (prepared.workspace, Some(prepared.project), target)
         };
         let (_, workspace) = match self
             .store
             .prepare_creation_workspace(
                 &self.prefix,
                 move |project_id| Workspace {
-                    project_id,
+                    project_id: project_id.or(workspace.project_id),
                     ..workspace
                 },
-                Some(project),
+                project,
                 &writer,
             )
             .await

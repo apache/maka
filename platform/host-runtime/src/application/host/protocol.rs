@@ -267,7 +267,7 @@ pub enum Response {
     ServerDeviceAccessSet(Result<()>),
     HostUpdate(Result<super::update::Status>),
     ComputerPermissionRequested(Result<()>),
-    RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
+    RemoteAccessStatus(Result<Box<super::remote_access::RemoteAccessStatus>>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),
     RemoteAccessUpdatedReceipt(Result<super::remote_access::RemoteAccessUpdateReceipt>),
     ServerJoined(Result<super::remote_access::JoinedServer>),

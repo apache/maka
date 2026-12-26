@@ -31,6 +31,12 @@ import type {
 import type { Host, ScopedHost } from './host';
 import { abandonTerminal, pendingTerminals, recoverTerminal, terminalMutation } from './host';
 import { tr } from './locale';
+import {
+  isCurrentTerminalInventory,
+  isPersonalTerminalForScope,
+  pruneTerminalInventories,
+  terminalInventoryKey,
+} from './stage/launchpadCore';
 import { createPendingRecovery } from './pendingRecovery';
 import { controlQueue } from './terminalInput';
 import {
@@ -49,7 +55,7 @@ import { ActionPending, errorText, isObservationCancelled, renderText, UiError }
 type Stream<T> = { next(): Promise<T | null>; close(): Promise<void> };
 type Watch<T> = { closed: boolean; stream: Stream<T> | null };
 type TerminalRow = { value: Signal<ResourceUpdate> };
-type TerminalTarget = { sessionId: string; ref: string };
+type TerminalTarget = { sessionId: string; ref: string; humanOnly?: boolean };
 export type TerminalAttention = 'success' | 'danger' | 'accent';
 
 type GridApplyResult = {
@@ -133,6 +139,7 @@ export function createTerminals(
     sessions(): readonly string[];
     active(): 'terminals' | 'agent-terminals' | null;
     keepAlive?(): boolean;
+    humanOnly?(): boolean;
     empty(sessionId: string): void;
     report(reason: unknown): void;
   },
@@ -166,7 +173,9 @@ export function createTerminals(
   const known = signal(false);
   const models = new Map<string, TerminalModel>();
   const modelVersion = signal(0);
+  const isHumanOnly = () => Boolean(options.humanOnly?.());
   let scope: ScopedHost | null = null;
+  let scopeHumanOnly = false;
   let alive = true;
   let tabSeq = 0;
   const nextLayoutId = () => `term-${++tabSeq}`;
@@ -174,7 +183,10 @@ export function createTerminals(
   type ListWatch = Watch<unknown> & { dismissed: Set<string> };
   let watch: ListWatch | null = null;
   const owns = (session: string) =>
-    alive && options.sessionId() === session && scope?.sessionId === session;
+    alive &&
+    options.sessionId() === session &&
+    scope?.sessionId === session &&
+    isHumanOnly() === scopeHumanOnly;
 
   const refreshPending = async (session: string, owner: ScopedHost) => {
     const originals = await pendingTerminals(owner);
@@ -213,6 +225,7 @@ export function createTerminals(
 
   type Shell = TerminalRow & { number: number };
   type Inventory = {
+    sessionId: string;
     next: number;
     selected: string | null;
     numbers: Map<string, number>;
@@ -226,10 +239,12 @@ export function createTerminals(
   };
 
   const inventories = new Map<string, Inventory>();
-  const inventory = (session: string) => {
-    let value = inventories.get(session);
+  const inventory = (session: string, humanOnly = scopeHumanOnly) => {
+    const key = terminalInventoryKey(session, humanOnly);
+    let value = inventories.get(key);
     if (!value) {
       value = {
+        sessionId: session,
         next: 1,
         selected: null,
         numbers: new Map(),
@@ -241,7 +256,7 @@ export function createTerminals(
         autoClosed: new Set(),
         pendingPlacement: null,
       };
-      inventories.set(session, value);
+      inventories.set(key, value);
     }
     return value;
   };
@@ -270,7 +285,11 @@ export function createTerminals(
   const activePaneRef = computed(() => activeTab()?.activeRef ?? selectedShellRef());
 
   const changed = (list: Inventory) => {
-    if (alive && scope && inventories.get(scope.sessionId) === list) {
+    if (
+      alive &&
+      scope &&
+      isCurrentTerminalInventory(inventories, scope.sessionId, scopeHumanOnly, list)
+    ) {
       closing.set(new Set(list.closing.keys()));
       closingAll.set(list.all);
       starting.set(Boolean(list.launch));
@@ -279,7 +298,7 @@ export function createTerminals(
 
   effect(() => {
     const ids = new Set(options.sessions());
-    for (const id of inventories.keys()) if (!ids.has(id)) inventories.delete(id);
+    pruneTerminalInventories(inventories, ids);
   });
 
   effect(() => {
@@ -288,8 +307,8 @@ export function createTerminals(
     }
   });
 
-  const personal = (entry: ResourceUpdate) =>
-    entry.initiator === 'user' && entry.ownership.kind === 'local' && entry.result.mode === 'pty';
+  const personal = (entry: ResourceUpdate, humanOnly = scopeHumanOnly) =>
+    isPersonalTerminalForScope(entry, humanOnly);
 
   const syncTabs = (
     list: Inventory,
@@ -437,7 +456,7 @@ export function createTerminals(
             raiseAttention('danger');
           }
         }
-      } else if (entry.initiator === 'agent') {
+      } else if (!scopeHumanOnly && entry.initiator === 'agent') {
         const row = previous.get(ref) ?? { value: signal(entry) };
         row.value.set(entry);
         agents.push(row);
@@ -465,10 +484,17 @@ export function createTerminals(
     }
   };
 
-  const pages = async (sessionId: string, page: TerminalPage, current: () => boolean) => {
+  const pages = async (
+    sessionId: string,
+    humanOnly: boolean,
+    page: TerminalPage,
+    current: () => boolean,
+  ) => {
     const resources = [...page.resources];
     for (let offset = page.nextOffset ?? null; offset !== null && current(); ) {
-      const more = completed(await host.query('terminal', 'list', { sessionId, offset }));
+      const more = completed(
+        await host.query('terminal', 'list', { sessionId, offset, humanOnly }),
+      );
       if (more.revision !== page.revision) return null;
       resources.push(...more.resources);
       offset = more.nextOffset ?? null;
@@ -493,9 +519,11 @@ export function createTerminals(
         for (let reconnects = 0; current(); ) {
           try {
             listState.set('loading');
+            const expectedHumanOnly = scopeHumanOnly;
             const opened = await host.subscribe('terminal', 'watchList', {
               sessionId: session,
               offset: 0,
+              humanOnly: expectedHumanOnly,
             });
             if (!current()) {
               await opened.close();
@@ -516,7 +544,12 @@ export function createTerminals(
                   throw new UiError('The Host closed the terminal list.');
                 }
                 reconnects = 0;
-                const resources = await pages(session, completed(outcome), current);
+                const resources = await pages(
+                  session,
+                  expectedHumanOnly,
+                  completed(outcome),
+                  current,
+                );
                 if (!current()) return;
                 if (!resources) continue;
                 accept(resources);
@@ -614,8 +647,9 @@ export function createTerminals(
     agent.set(null);
   };
 
-  const syncSession = (sessionId: string | null) => {
-    if (sessionId === (scope?.sessionId ?? null)) return;
+  const syncSession = (sessionId: string | null, humanOnly = isHumanOnly()) => {
+    if (sessionId === (scope?.sessionId ?? null) && humanOnly === scopeHumanOnly) return;
+    scopeHumanOnly = humanOnly;
     wantShell.set(false);
     stopList();
     for (const model of [...models.values()]) model.dispose();
@@ -646,7 +680,8 @@ export function createTerminals(
 
   effect(() => {
     const session = options.sessionId();
-    untracked(() => syncSession(session));
+    const humanOnly = isHumanOnly();
+    untracked(() => syncSession(session, humanOnly));
   });
 
   // Keep personal shells live across Stage tab switches (zero unmount, zero flicker).
@@ -693,9 +728,15 @@ export function createTerminals(
 
   effect(() => {
     const selectedSession = options.sessionId();
+    const humanOnly = isHumanOnly();
     const observing = observe();
     untracked(() => {
-      if (selectedSession && selectedSession === scope?.sessionId && observing) {
+      if (
+        selectedSession &&
+        selectedSession === scope?.sessionId &&
+        humanOnly === scopeHumanOnly &&
+        observing
+      ) {
         if (!watch) follow(selectedSession);
       } else stopList();
     });
@@ -748,6 +789,7 @@ export function createTerminals(
           sessionId,
           size: initialSize,
           ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+          ...(scopeHumanOnly ? { humanOnly: true } : {}),
         };
         const entry = completed(await mutate(owner, 'start', payload));
         if (!owns(sessionId) || scope !== owner) return null;
@@ -863,7 +905,11 @@ export function createTerminals(
   };
 
   const closeOne = (owner: ScopedHost, list: Inventory, entry: ResourceUpdate) => {
-    const target = { sessionId: owner.sessionId, ref: entry.result.ref };
+    const target: TerminalTarget = {
+      sessionId: owner.sessionId,
+      ref: entry.result.ref,
+      humanOnly: entry.visibility === 'user',
+    };
     const pendingClose = list.closing.get(target.ref);
     if (pendingClose) return pendingClose;
     const done = Promise.resolve().then(async () => {
@@ -1008,7 +1054,8 @@ export function createTerminals(
   const closeAll = async (sessionId: string) => {
     const owner = scope;
     if (!owner || !owns(sessionId)) return;
-    const list = inventory(sessionId);
+    const ownerHumanOnly = scopeHumanOnly;
+    const list = inventory(sessionId, ownerHumanOnly);
     if (list.all) return;
     wantShell.set(false);
     list.all = true;
@@ -1021,17 +1068,23 @@ export function createTerminals(
       for (const done of inFlight.values()) if (!(await done)) ok = false;
       if (scope === owner && !known()) await refreshPending(sessionId, owner);
       if (scope === owner && pending().length) throw new ActionPending();
-      const first = completed(await host.query('terminal', 'list', { sessionId, offset: 0 }));
-      const resources = await pages(sessionId, first, () => true);
+      const first = completed(
+        await host.query('terminal', 'list', {
+          sessionId,
+          offset: 0,
+          humanOnly: ownerHumanOnly,
+        }),
+      );
+      const resources = await pages(sessionId, ownerHumanOnly, first, () => true);
       if (!resources) throw new UiError('Could not load terminals. Refresh to try again.');
-      if (scope === owner) accept(resources);
+      if (scope === owner && scopeHumanOnly === ownerHumanOnly) accept(resources);
       const targets =
-        scope === owner
+        scope === owner && scopeHumanOnly === ownerHumanOnly
           ? shells().map((row) => row.value())
           : resources.filter(
               (entry) =>
                 entry.sessionId === sessionId &&
-                personal(entry) &&
+                personal(entry, ownerHumanOnly) &&
                 (terminalRunning(entry) || list.numbers.has(entry.result.ref)),
             );
       for (const entry of targets) {
@@ -1197,7 +1250,11 @@ function createTerminal(
   const refusal = signal<{ reason: unknown } | null>(null);
   const stopping = signal(false);
   const grid = nativeTerminal && initial.result.mode === 'pty' ? new TerminalGrid(startSize) : null;
-  const target = { sessionId: initial.sessionId, ref: initial.result.ref };
+  const target: TerminalTarget = {
+    sessionId: initial.sessionId,
+    ref: initial.result.ref,
+    humanOnly: initial.visibility === 'user',
+  };
   let alive = true;
   const active = signal(false);
   let after = 0;

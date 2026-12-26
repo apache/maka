@@ -83,6 +83,9 @@ export interface Palette {
   sidebarBorder: string;
   /** A switch's track when off. */
   track: string;
+  /** The recess a segmented control or a tab strip lies in: darker than every
+   * surface it is cut into, so the selected segment stands up out of it. */
+  well: string;
   /** A switch's knob when off. */
   knob: string;
   /** Code inside insets. */
@@ -132,6 +135,7 @@ export const colors: Palette = tokens<keyof Palette>({
   sidebarSelected: "sidebar-accent",
   sidebarBorder: "sidebar-border",
   track: "track",
+  well: "well",
   knob: "knob",
   code: "code",
   info: "info",
@@ -194,24 +198,22 @@ export interface Finish {
 }
 
 /**
- * Light and depth, kept quiet: one-color edges (corners join cleanly), a
- * hard 1-point drop under what stands up and a 1-point inner shade in what
- * is sunk; only floating surfaces (menus, glass) cast a soft
- * shadow. `hover` and `pressed` are a raised control's states, `fill` a
- * slider's or a meter's run of the accent; `knob` a switch's knob on its
- * sunk track, `knobOn` the white one with an olive edge on the citrus.
- * `thumb` is a segmented control's or a tab strip's selected segment on
- * its flat track: the page's color with a soft drop.
- * `on` is what stays on (a toggle, a chosen tool, a selected button): a
- * fill that stands off every surface it sits on, and off a raised control
- * at rest, further than a hover does, so on and off read apart at a
- * glance. Dark, a step lighter than the raised fill; light, where a raised
- * fill is all but the color of the card and the inset under it, a deeper
- * neutral with an edge. `groove` is a hairline's lip of light under it, a
- * menu's separator cut into the surface.
+ * Surfaces and their edges, in the glass of the mark, lit from the upper
+ * left. A card is one flat fill in one hairline; a raised control is white
+ * glass (`raised`, and its `hover` and `pressed`, which only shade). What is
+ * lit is green glass: `accent`, the one main action (`accentHover`,
+ * `accentPressed`), and `clear` the same glass without color, any other button
+ * (`clearHover`, `clearPressed`); `light`, what is checked, and `fill`, a slider's or a
+ * meter's run. `knob` is the white bead on a track (`knobOn` the same bead
+ * on a lit one). `danger` (`dangerPressed`) is clear glass with a breath of
+ * red. `thumb` is a segmented control's or a tab strip's selected segment.
+ * `on` is what stays on (a toggle, a chosen tool): a pale green fill.
+ * What opens over the page (`menu`) is an opaque sheet; `glass` is for what
+ * stays over a picture or moving content. `groove` is the lip under a
+ * menu's separator.
  */
 export const finish = themed<
-  Record<"card" | "inset" | "field" | "raised" | "hover" | "pressed" | "light" | "accent" | "track" | "fill" | "knob" | "knobOn" | "pill" | "thumb" | "on" | "chip" | "glass" | "menu" | "groove", Finish>
+  Record<"card" | "inset" | "field" | "raised" | "hover" | "pressed" | "light" | "accent" | "accentHover" | "accentPressed" | "clear" | "clearHover" | "clearPressed" | "danger" | "dangerPressed" | "track" | "fill" | "knob" | "knobOn" | "pill" | "thumb" | "on" | "chip" | "glass" | "menu" | "groove", Finish>
 >(finishes.dark, finishes.light);
 
 export type Tone = "neutral" | "accent" | "info" | "warn" | "danger" | "up" | "down";
@@ -304,14 +306,14 @@ export const ghostFill = () => (terminal ? token("secondary") : "transparent");
 
 /**
  * The keyboard focus (`focusVisibleStyle`: not after a click or a tap): the
- * edge turns the theme's muted olive `ring` and a 3-point halo of it lies
+ * edge turns the theme's pale green `ring` and a 3-point halo of it lies
  * around the view (`offset` moves the halo out from the edge).
  */
 export const focusRing = (offset = 0): ViewStyle => ({
   borderColor: token("ring"),
   outlineStyle: "solid",
   outlineWidth: 3,
-  outlineColor: isDark() ? "rgba(160,170,190,0.14)" : "rgba(100,110,130,0.14)",
+  outlineColor: alpha(token("hue-green"), isDark() ? 0.14 : 0.17),
   outlineOffset: offset,
 });
 

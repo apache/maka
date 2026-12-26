@@ -68,7 +68,7 @@ export function DockTab(props: { title: string; active: boolean; testID?: string
       </Text>
       {props.children}
       <If when={props.active}>
-        <View style={{ pointerEvents: "none" }} class="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-brand" />
+        <View style={{ pointerEvents: "none" }} class="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-foreground" />
       </If>
     </View>
   );
@@ -108,9 +108,9 @@ export const richEditorClasses = {
   placeholder: "text-muted-foreground",
   bulletMarker: "text-muted-foreground",
   orderedMarker: "text-muted-foreground",
-  // A box that answers the pointer: its edge and fill step up on hover (a checked one softens), and it sinks while pressed.
+  // A box that answers the pointer: its edge and fill step up on hover (a checked one softens), and it lightens while pressed.
   taskCheckbox:
-    "size-4 mr-2 mt-1 rounded border border-border cursor-pointer transition duration-150 ease-out hover:border-foreground/40 hover:bg-foreground/5 active:scale-90 checked:bg-primary checked:border-primary checked:hover:bg-primary/80",
+    "size-4 mr-2 mt-1 rounded border border-border cursor-pointer transition duration-150 ease-out hover:border-foreground/40 hover:bg-foreground/5 active:opacity-70 checked:bg-primary checked:border-primary checked:hover:bg-primary/80",
   // The check mark on the filled box.
   taskCheckmark: "text-primary-foreground",
   nodes: {

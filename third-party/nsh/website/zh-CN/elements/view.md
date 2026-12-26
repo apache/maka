@@ -187,11 +187,13 @@ view()
 
 在 AppKit 上，以图片数据形式携带图片的拖动也会被接收。聊天应用等 App 就这样拖出图片：有时只有图片数据，有时图片旁还带着一个文件 URL，指向它们自己容器里、你的应用读不到的文件。这类拖动常常只提供通用（generic）拖放操作而不提供 Copy，NSH 同样接收。它的放下方式与承诺文件相同：`onFileDragEnter` 给出 `uris: []` 和图片的 `mimeTypes`；`onFileDrop` 给出 `uris: []`，内容在 `files` 里，顺序与拖动项一致，并带 `pagePosition`。图片保持原有类型，只有 TIFF 和 BMP 转成 PNG；文件名取旁边那个文件的名字，没有时为 `image-<n>`。同一次拖动里可读的文件也读进 `files`，目录不包含在内。拖动项全是可读的文件（或旁边没有图片的文件）时，仍按上文给出 `uris`；承诺提供文件的拖动给出那些文件，而不是图片。
 
+在 Win32 上，以图片数据形式携带图片的拖动（`PNG`、`image/png`、`JPEG`、`image/jpeg`、`image/gif`、`image/webp`、`CF_DIBV5` 或 `CF_DIB`）也会被接收，无论图片单独出现，还是旁边带着一个不可读的本地文件路径。`onFileDragEnter` 在不读取字节的情况下给出 `uris: []` 和图片的 MIME 类型；`onFileDrop` 给出 `uris: []`，内容在 `files` 里，并带 `pagePosition`。编码图片保留原有类型，BMP 和 TIFF 转成 PNG；`CF_DIBV5` 和 `CF_DIB` 也会转成 PNG。图片文件名取旁边不可读文件的名字，没有时为 `image-1.<ext>`。拖动携带可读的本地文件时，仍按上文给出 `uris`。
+
 在 iOS（和 iPadOS）上，带有 `onFileDrop` 的视图接收拖入的文件，例如从照片、文件 App、Safari 或应用自己的网页视图拖来的图片和文档。与桌面一致，由最近的监听视图接收。拖动项不带文件 URL，只带按类型提供、松手时才读取的数据，所以 `onFileDragEnter` 在 iOS 上给出 `uris: []`，`onFileDrop` 给出复制到应用临时目录里的文件的 `file:` URL（也带 `pagePosition`），顺序与拖动项一致。NSH 不删除这些副本，由系统适时清理临时目录：应用要保留的文件请自行移走或上传。只带文字或链接的项不是文件，不会提供给视图。视图里的文本输入框保留它能接收的内容：UIKit 的文本拖放接收文字和链接，所以带着自身链接的图片（来自网页）拖到输入框上会作为链接插入。
 
 在 Android 上，带有 `onFileDrop` 的视图接收其他应用在分屏或自由窗口中拖入的文件，例如从相册拖来的照片、从文件管理器拖来的文档。按与触摸相同的命中规则，由最近的监听视图接收。与 iOS 一样，Android 只在松手时才开放拖动数据：`onFileDragEnter` 给出 `uris: []`，`onFileDrop` 给出复制到应用缓存目录里的文件的 `file:` URL（文件名取提供方应用给的名字，名字没有扩展名时按类型补上），顺序与拖动项一致，并带 `pagePosition`；之后视图收到 `onFileDragLeave`。NSH 不删除这些副本，由系统适时清理缓存目录：应用要保留的文件请自行移走或上传。只带文字或链接的拖动不是文件拖动，仍交给文本输入框；视图里的文本输入框上方拖动的文件交给该视图。
 
-监听 `onFileDrop` 的视图也会在 `onFileDragEnter` 和 `onFileDrop` 的 `links` 字段中收到从浏览器拖入的网页链接（Rust 中为 `FileDragEvent::links` 和 `FileDropEvent::links`）。`uris` 仍然只包含本地 `file:` URL。只有带主机名的绝对 `http:` 和 `https:` URL 才算网页链接。Native Shell 会忽略其他协议（`javascript:`、`data:`、`ftp:`）、相对 URL 和纯文本。同一拖动项同时提供文件（本地文件、承诺文件或图片数据）和 URL 时，只按文件送达。同一次拖动中的多个项各自落入对应字段，并保持拖动顺序。macOS（AppKit）、Linux（GTK）、Windows（Win32）和 Web 支持接收链接，iOS、Android 和 GPUI 后端上 `links` 目前为空。在 Linux 和 Windows 上，从浏览器拖出的图片会作为链接出现在 `links` 中。在 Web 和 Windows 上，带有文件的拖动只送达文件。浏览器在松手前隐藏拖动数据，因此 Web 上的 `onFileDragEnter` 给出空的 `links`。
+监听 `onFileDrop` 的视图也会在 `onFileDragEnter` 和 `onFileDrop` 的 `links` 字段中收到从浏览器拖入的网页链接（Rust 中为 `FileDragEvent::links` 和 `FileDropEvent::links`）。`uris` 仍然只包含本地 `file:` URL。只有带主机名的绝对 `http:` 和 `https:` URL 才算网页链接。Native Shell 会忽略其他协议（`javascript:`、`data:`、`ftp:`）、相对 URL 和纯文本。同一拖动项同时提供文件（本地文件、承诺文件或图片数据）和 URL 时，只按文件送达。同一次拖动中的多个项各自落入对应字段，并保持拖动顺序。macOS（AppKit）、Linux（GTK）、Windows（Win32）和 Web 支持接收链接，iOS、Android 和 GPUI 后端上 `links` 目前为空。在 Win32 上，从浏览器拖入的本地 `file:` 链接会和 `CF_HDROP` 一样落在 `uris` 中，以图片数据拖入的图片落在 `files` 中。在 Linux 上，从浏览器拖出的图片会作为链接出现在 `links` 中；在 Windows 上，只以承诺文件内容提供的图片会作为链接出现在 `links` 中。在 Web 和 Windows 上，带有文件的拖动只送达文件。浏览器在松手前隐藏拖动数据，因此 Web 上的 `onFileDragEnter` 给出空的 `links`。
 
 ```tsx tabs
 const hint = signal("");
@@ -251,6 +253,6 @@ view()
 - `boxShadow` 在所有平台上都会绘制；`android={{ elevation }}` 则改用 Android 的 Material 阴影。在 Android 上阴影需要背景色（背景透明的视图不会投下阴影）。
 - view 上的 `filter`：iOS 支持 `opacity()`、不超过 1 的 `brightness()` 和 `drop-shadow()`（图片支持所有颜色滤镜和 `blur()`）；Android 从 API 31 起全部支持，低于该版本支持颜色滤镜。
 - `backdropFilter: "blur(…)"` 在 iOS 上是系统材质（近似效果），在 Android 上需要 API 31。
-- Android 绘制 `translate`、`scale` 和 `rotate` 变换；斜切（`skew()`、`skewX()`、`skewY()`）在其他平台上生效。
+- Android 从 Android 10 起绘制斜切（`skew()`、`skewX()`、`skewY()`）。
 - `borderCurve: "continuous"`（`.border_curve(BorderCurve::Continuous)`）在两个平台上都会绘制平滑过渡到边的圆角（如同 iOS 应用图标）。
 - `cursor` 样式在有指针的场合生效（Mac Catalyst、连接指针设备的 iPad、桌面平台）。

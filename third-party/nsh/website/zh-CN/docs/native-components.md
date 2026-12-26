@@ -15,7 +15,7 @@ NSH 本身就用系统原生视图渲染，所以原生组件只是同一视图�
 一样被裁剪、随内容滚动并接收触摸。
 
 > [!NOTE]
-> 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
+> 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)、[GPUI](./gpui.md#嵌入-gpui-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
 > 在 Windows、macOS、Linux、iOS、Android 和终端里也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
 > 没有任何地方注册的名称会渲染成一个空视图（并记录一次“未知名称”日志）。
 
@@ -679,9 +679,21 @@ fn register(app: &AppView) {
 
 `draw` 在窗口的每一帧都会调用，坐标为视图自身的坐标（点），并裁剪到视图边界；显示的内容变化时调用 `ComponentContext::redraw`。
 绘制出来的组件会像普通视图一样被遮挡、裁剪和变换，触摸由它的容器接收。通过 `window` 返回子窗口的组件会随视图移动、裁剪和隐藏，
-自己接收输入，并位于 NSH 绘制的所有内容之上（绘制在它上方的 NSH 内容会被遮住，和 Web 视图一样）。`ComponentContext::emit`、
-`set_size`（单位为点）和 `redraw` 可以在任意线程调用。请在 `AppView::load` 之前注册；注册表属于一个 `AppView`（以及用同一个
-`AppOptions` 创建的视图）。
+自己接收输入，并位于 NSH 绘制的所有内容之上（绘制在它上方的 NSH 内容会被遮住，和 Web 视图一样）。`ComponentContext::emit`、`set_size`（单位为点）和 `redraw` 可以在任意线程调用。请在 `AppView::load` 之前注册；注册表属于一个 `AppView`（以及用同一个 `AppOptions` 创建的视图）。
+
+提供合成 visual 的组件（`composed()` / `visual()` / `placed(&mut self, at: Option<Placement>)`）收到的 `Placement::size`、`clip` 和 `radii` 已经是物理像素，无需再乘缩放比即可确定 swap chain 尺寸。如果组件需要所在窗口的逻辑点到物理像素的缩放比（用于文字、线宽或把 `Pointer` 的点坐标换算成像素），可以通过 `currentWindow()` 搭配 `pixelRatio()` 兜底作为 prop 传入（Rust 侧对应 `current_window().state()` 的 `scale_factor`，回退到 `pixel_ratio()`），或在传给 `run_on_main_thread` 的回调中用应用传入的元素 `ref` 节点读取 `nsh_platform_windows::element_bounds(node)`：
+
+```tsx
+import { pixelRatio } from "nsh";
+import { currentWindow } from "nsh/desktop";
+
+function Preview() {
+  const win = currentWindow(); // 渲染期间读取当前窗口
+  return <MyComponent scale={win.state()?.scaleFactor ?? pixelRatio()} />;
+}
+```
+
+`currentWindow()` 会跟随视图树返回各自所在窗口的缩放比，窗口跨屏改变 DPI 时 `state()` 会响应式更新。在嵌入宿主应用的 `AppView` 中（以及窗口首次显示之前），`state()` 为 `null`，此时由 `pixelRatio()` 提供视图缩放比；如果宿主应用设置了界面缩放（`set_ui_scale`），`pixelRatio()` 会包含该缩放，而 `element_bounds` 返回不含界面缩放的缩放比。由于该 prop 可能比 `placed` 早一帧或晚一帧到达，组件应在 `set_prop("scale", ..)` 更新时触发重绘。
 
 组件还可以通过 `wheel` 接收落在它上面的鼠标滚轮和触控板滚动（比如图片查看器用它来缩放）。它收到的 `Wheel` 包含指针位置
 （`x`、`y`，组件自身坐标，单位为点）、以点为单位的距离（`dx`、`dy`，向右、向下为正，和滚动视图移动内容的方向一致）、以滚轮刻度
@@ -742,6 +754,119 @@ impl NativeComponent for ImageView {
 }
 ```
 
+## 在 Android 上注册（Rust）
+
+在 Android 上，组件是通过 JNI 创建的 `View`，注册到[应用 crate](#从应用的-crate-注册) 的 `Components` 上。组件若要在自己里面运行
+另一个应用（例如小程序），就持有一个 `AppView`，它是 [`NshView`](./android.md#nshview) 的 Rust 一侧：
+
+```rust
+use nsh::{
+    jni::{objects::GlobalRef, JNIEnv},
+    AppView, Bundle, ComponentContext, NativeComponent, SurfaceOptions,
+};
+use nsh_core::JsonValue;
+
+struct MiniApp {
+    app: AppView,
+}
+
+impl MiniApp {
+    fn new(context: &ComponentContext) -> nsh::jni::errors::Result<MiniApp> {
+        let options = SurfaceOptions::default();
+        // 小程序的 `host.call("greet", { name })`。
+        options.host.handle("greet", |call| {
+            let name = call.data()["name"].as_str().unwrap_or_default().to_owned();
+            call.resolve(format!("hello {name}").into());
+        });
+        let app = context.with_env(|env| AppView::new(env, context.android_context().as_obj(), options))?;
+        Ok(MiniApp { app })
+    }
+}
+
+impl NativeComponent for MiniApp {
+    fn view(&self) -> &GlobalRef {
+        self.app.view()
+    }
+
+    fn set_prop(&mut self, _: &mut JNIEnv<'_>, name: &str, value: Option<&JsonValue>) {
+        if let ("bundle", Some(path)) = (name, value.and_then(|v| v.as_str())) {
+            match Bundle::read(path.as_ref()) {
+                Ok(bundle) => self.app.load(bundle),
+                Err(err) => log::error!("cannot read {path}: {err}"),
+            }
+        }
+    }
+}
+```
+
+`SurfaceOptions` 还可以设置小程序的限额、授予的能力、数据和缓存目录以及原生组件；`AppView` 另有 `run`（运行 Rust 应用的根组件）、
+`set_theme_overrides`、`set_locale`、`set_font_scale` 和 `set_additional_safe_area_insets`。请在 UI 线程上创建、使用和释放它，
+组件的方法就在该线程上运行。释放 `AppView` 会停止其中的应用。
+
+## 在 GPUI 上注册（Rust）
+
+在 GPUI 应用里，组件本身就是 GPUI 内容：`render` 返回要绘制的元素，NSH 按容器的位置和大小为它布局，并在绘制容器的地方绘制它。
+组件注册在 `nsh-platform-gpui` 的 [`AppView`](./gpui.md#嵌入-gpui-应用) 上：
+
+```rust
+use std::rc::Rc;
+use nsh_platform_gpui::{
+    AppView, ComponentContext, NativeComponent,
+    gpui::{
+        AnyElement, App, InteractiveElement, IntoElement, ParentElement,
+        StatefulInteractiveElement, Styled, Window, div, rgb,
+    },
+};
+use serde_json::{Value as JsonValue, json};
+
+struct Badge {
+    context: ComponentContext,
+    text: String,
+}
+
+impl NativeComponent for Badge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        let context = self.context.clone();
+        Some(
+            div()
+                .id("badge")
+                .size_full()
+                .bg(rgb(0x8250df))
+                .text_color(rgb(0xffffff))
+                .child(self.text.clone())
+                .on_click(move |_, _, _| context.emit("tap", json!({})))
+                .into_any_element(),
+        )
+    }
+
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>, _window: &mut Window, _cx: &mut App) {
+        if name == "text" {
+            self.text = value.and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            self.context.set_size(120.0, 40.0);
+            self.context.redraw();
+        }
+    }
+}
+
+fn register(app: &AppView) {
+    app.register_component(
+        "embed.badge",
+        Rc::new(|context: ComponentContext| -> Box<dyn NativeComponent> {
+            Box::new(Badge { context, text: String::new() })
+        }),
+    );
+}
+```
+
+容器可见时，界面每绘制一帧都会调用 `render`。组件显示的内容变化时，调用 `ComponentContext::redraw`。如果元素显示的是一个
+`Entity`，它收到 notify 后会自己重绘。`set_prop` 和 `command` 会拿到组件所在的 `Window` 和 `App`，所以组件可以包装一个现有的视图
+`Entity`，并在这两个方法里更新它。
+
+需要键盘输入的组件从 `focus_handle()` 返回焦点句柄，这样就能加入 Tab 顺序。只负责显示的组件让 `takes_pointer()` 返回 `false`，
+鼠标事件就仍归它上方的 NSH 内容。`emit`、`set_size` 和 `redraw` 可以在任意线程调用。
+
+`register_component` 只对调用之后创建的元素生效，所以要在应用创建这个组件的元素之前注册。每个 `AppView` 都有自己的注册表。
+
 ## 从应用的 crate 注册
 
 带有自己 Rust crate 的应用（`nsh.json` 的 `"rust"`，见 [Rust](./rust.md)）可以在这个 crate 里注册原生组件，NSH 为应用构建的宿主都会用到它们：
@@ -780,6 +905,8 @@ nsh-platform-android = { version = "0.6", default-features = false }
 ```
 
 宿主在创建每个视图时注册 crate 的组件，早于持有该视图的代码自己的注册：之后在视图上注册的同名组件（`AppView::register_component`）会替换 crate 的。
+
+如果 nshm 用到另一个 nshm 的原生组件，要在自己的 `nsh.json` 里列出那个 nshm，这样每个应用都会注册该组件（[依赖](./nshm.md#依赖)）。
 
 在[终端](./tui.md)里（`nsh run --target tui`、`nsh test --target tui`、`nsh package --target tui`），平台是 `tui`，组件来自
 `nsh_platform_tui`：`NativeComponent` 把一个 ratatui 组件绘制到它所在区域的 Cell 中。终端在 Linux、macOS 和 Windows 上运行，

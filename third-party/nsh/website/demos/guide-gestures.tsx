@@ -102,8 +102,8 @@ function App() {
         onPress={() => add("active:")}
         class={
           desktop
-            ? "h-8 items-center justify-center rounded-lg bg-up px-3 transition motion-reduce:transition-none hover:opacity-90 active:scale-95 active:opacity-75"
-            : "flex-1 items-center rounded-xl bg-up p-3.5 transition motion-reduce:transition-none hover:opacity-90 active:scale-95 active:opacity-75"
+            ? "h-8 items-center justify-center rounded-lg bg-up px-3 transition motion-reduce:transition-none hover:opacity-90 active:opacity-75"
+            : "flex-1 items-center rounded-xl bg-up p-3.5 transition motion-reduce:transition-none hover:opacity-90 active:opacity-75"
         }
         focusVisibleStyle={focusRing()}
       >

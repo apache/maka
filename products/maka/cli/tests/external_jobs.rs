@@ -4105,9 +4105,8 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disable() {
+async fn antigravity_runs_quiet_background_update_once_and_respects_disable() {
     let run_scenario = |extra_env: Vec<(&'static str, String)>, expect_update: bool| async move {
         let mut rig = Rig::new().await.expect("isolated ACP Host");
         let update_log = rig.sandbox.directory.path().join("agy-update.log");
@@ -4129,7 +4128,7 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
                     &sdk,
                     &rig.sandbox.workspace,
                     "ACP-followup",
-                    "Windows background update 1",
+                    "Background update 1",
                     false,
                     "antigravity",
                 ),
@@ -4154,20 +4153,14 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
                         break;
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        return Err("expected Windows background agy update to run".into());
+                        return Err("expected background agy update to run".into());
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
             let second_run = phase(
                 "run second Antigravity turn while Host stays alive",
-                send_native(
-                    &sdk,
-                    &session,
-                    "ACP-followup",
-                    "Windows background update 2",
-                    false,
-                ),
+                send_native(&sdk, &session, "ACP-followup", "Background update 2", false),
             )
             .await?;
             phase(
@@ -4178,13 +4171,7 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
             if expect_update {
                 let third_run = phase(
                     "run third Antigravity turn to ensure second turn exited before observing log",
-                    send_native(
-                        &sdk,
-                        &session,
-                        "ACP-followup",
-                        "Windows background update 3",
-                        false,
-                    ),
+                    send_native(&sdk, &session, "ACP-followup", "Background update 3", false),
                 )
                 .await?;
                 phase(
@@ -4224,7 +4211,12 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
     };
 
     run_scenario(vec![], true).await;
-    run_scenario(vec![("agy_cli_disable_auto_update", "true".into())], false).await;
+    let key = if cfg!(windows) {
+        "agy_cli_disable_auto_update"
+    } else {
+        "AGY_CLI_DISABLE_AUTO_UPDATE"
+    };
+    run_scenario(vec![(key, "YeS".into())], false).await;
 }
 
 #[tokio::test]
@@ -4914,6 +4906,7 @@ enum BridgeCut {
     NestedPair,
     LocalReturned,
     ChildAdmitted,
+    #[cfg(unix)]
     ChildStarted,
     WaitAdmitted,
     WaitInterrupted,
@@ -4924,10 +4917,13 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
     let path = rig.sandbox.root.join("runtime-rust.sqlite");
     let run = run.as_str().unwrap().to_owned();
     let cleanup = matches!(cut, BridgeCut::CleanupConfirmed);
+    #[cfg(unix)]
     let child = matches!(
         cut,
         BridgeCut::ChildAdmitted | BridgeCut::ChildStarted | BridgeCut::NestedPair
     );
+    #[cfg(not(unix))]
+    let child = matches!(cut, BridgeCut::ChildAdmitted | BridgeCut::NestedPair);
     let local = matches!(cut, BridgeCut::LocalReturned);
     let count = if matches!(cut, BridgeCut::Pair | BridgeCut::NestedPair) {
         2
@@ -4978,13 +4974,17 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
                 |r| r.get::<_,bool>(0),
             )
         }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
-        if reached
-            && (!matches!(cut, BridgeCut::ChildStarted)
+        if reached {
+            #[cfg(unix)]
+            let child_started_ok = !matches!(cut, BridgeCut::ChildStarted)
                 || tokio::fs::try_exists(rig.sandbox.workspace.join("nested-shell-started"))
                     .await
-                    .map_err(|e| e.to_string())?)
-        {
-            return Ok(());
+                    .map_err(|e| e.to_string())?;
+            #[cfg(not(unix))]
+            let child_started_ok = true;
+            if child_started_ok {
+                return Ok(());
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

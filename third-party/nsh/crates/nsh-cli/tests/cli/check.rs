@@ -19,6 +19,8 @@ fn check_warns_of_nsh_json_it_ignores() {
     fs::write(
         root.join("nsh.json"),
         r##"{
+            "exports": { "acme-ui": "App.tsx" },
+            "platform": "harmony",
             "window": { "width": 1000, "defaultSize": { "width": 1000, "height": 700 } },
             "futureKey": true
         }"##,
@@ -48,6 +50,8 @@ fn check_warns_of_nsh_json_it_ignores() {
     );
     assert!(stderr.contains(r#"unknown key "width""#), "{stderr}");
     assert!(stderr.contains("unknown key `futureKey`"), "{stderr}");
+    assert!(!stderr.contains("unknown key `exports`"), "{stderr}");
+    assert!(!stderr.contains("unknown key `platform`"), "{stderr}");
 }
 
 #[test]

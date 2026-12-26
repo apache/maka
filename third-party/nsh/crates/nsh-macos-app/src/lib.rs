@@ -15,7 +15,7 @@
 pub fn main() -> std::process::ExitCode {
     use nsh_platform_macos::{AppSource, AssetBase, Bundle, run_app};
 
-    let (dir, mut options) = setup();
+    let (dir, mut options) = setup(None);
     // SAFETY: the bytecode is a resource of this app's own bundle (which
     // the code signature covers).
     let bundle = match unsafe { Bundle::read_trusted(&dir.join("bundle.nshc")) } {
@@ -45,9 +45,9 @@ pub fn main() -> std::process::ExitCode {
 /// the bundle's assets, name and appearance as [`main`] has them.
 #[cfg(target_os = "macos")]
 pub fn run_rust(root: nsh_platform_macos::Root) -> std::process::ExitCode {
-    let (_, options) = setup();
+    let (_, options) = setup(development_dir());
     // `nsh run` adds -ApplePersistenceIgnoreState YES before the app's args.
-    let _launch = (std::env::var_os("NSH_APP_DIR").is_some()
+    let _launch = (development_dir().is_some()
         && std::env::args_os()
             .skip(1)
             .take(2)
@@ -63,15 +63,30 @@ pub fn main() -> std::process::ExitCode {
     std::process::ExitCode::FAILURE
 }
 
+/// The `nsh` directory `nsh run` of a Rust app names (`NSH_APP_DIR`), as it
+/// runs the runner in place, in a debug build. A packaged app ignores the
+/// variable: its resources are its own package's. [`main`] never reads it:
+/// it trusts the bytecode it finds, and `nsh run` runs a JS app in the
+/// development host.
+#[cfg(target_os = "macos")]
+fn development_dir() -> Option<std::ffi::OsString> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("NSH_APP_DIR")
+    } else {
+        None
+    }
+}
+
 /// Reads the app's resources and installs the logger: its `nsh` directory
-/// (in the app bundle, or `NSH_APP_DIR`: `nsh run` of a Rust app) and the
+/// (in the app bundle, or `development`: [`development_dir`]) and the
 /// window's options.
 #[cfg(target_os = "macos")]
-fn setup() -> (std::path::PathBuf, nsh_platform_macos::AppOptions) {
+fn setup(
+    development: Option<std::ffi::OsString>,
+) -> (std::path::PathBuf, nsh_platform_macos::AppOptions) {
     use nsh_platform_macos::{ActivationPolicy, AppOptions, Appearance, AssetBase, Limits};
 
     // Run by `nsh run`: the app's own logs go to its terminal too.
-    let development = std::env::var_os("NSH_APP_DIR");
     let developing = development.is_some();
 
     // `<App>.app/Contents/MacOS/<exe>` -> `<App>.app/Contents/Resources/nsh`.

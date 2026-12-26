@@ -215,7 +215,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             let shown = c.shown_popup.borrow().clone();
             if let Some(menu) = shown {
                 *c.closed_by_core.borrow_mut() = Some(menu.clone());
-                menu.popdown();
+                crate::popup::close_menu(surface, menu.upcast_ref());
             }
         }
         DesktopCommand::SetQuitMode(_) => {}
@@ -443,9 +443,23 @@ fn hide_header(surface: &Surface, window: &gtk::Window) {
 /// what `gtk_window_set_titlebar` does then (unrealize, set, map again if
 /// it was mapped), without the warning it prints on every launch and
 /// toggle.
+///
+/// A tiled window keeps its size (also once it floats again): GTK maps it
+/// again at its default size, which does not follow the size a compositor
+/// tiles it at. An app that sets its window's buttons by the window's size
+/// would else see the default size after each change, change them back, and
+/// never settle under a compositor that sizes a window only once it is
+/// mapped (sway).
 pub(crate) fn set_titlebar(window: &gtk::Window, titlebar: Option<&gtk::Widget>) {
     let widget = window.upcast_ref::<gtk::Widget>();
     let mapped = widget.is_mapped();
+    let tiled = window
+        .surface()
+        .and_downcast::<gdk::Toplevel>()
+        .is_some_and(|toplevel| sized_by_tiling(toplevel.state()));
+    if mapped && tiled && window.width() > 0 && window.height() > 0 {
+        window.set_default_size(window.width(), window.height());
+    }
     if widget.is_realized() {
         widget.unrealize();
     }
@@ -453,6 +467,16 @@ pub(crate) fn set_titlebar(window: &gtk::Window, titlebar: Option<&gtk::Widget>)
     if mapped {
         widget.map();
     }
+}
+
+/// Whether a window in `state` has the size its tile has. Maximized or in
+/// full screen it maps again in that mode, and its default size is the one
+/// it returns to. Hyprland calls every window maximized: there this is
+/// false, and need not be true, as it sizes a window before it is mapped.
+fn sized_by_tiling(state: gdk::ToplevelState) -> bool {
+    use gdk::ToplevelState as S;
+    state.intersects(S::TILED | S::TOP_TILED | S::RIGHT_TILED | S::BOTTOM_TILED | S::LEFT_TILED)
+        && !state.intersects(S::MAXIMIZED | S::FULLSCREEN)
 }
 
 /// Shows the header `hide_header` hid.
@@ -973,6 +997,15 @@ fn set_menu_bar(surface: &Rc<Surface>, model: Option<&gio::Menu>) {
     show_menu_bar(surface);
 }
 
+/// Closes the menu bar's open menu, as the app is hidden
+/// ([`crate::popup::close_menus`]).
+pub(crate) fn close_bar_menus(surface: &Surface) {
+    let bar = surface.chrome.bar.borrow().clone();
+    if let Some(bar) = bar {
+        crate::popup::close_menus(bar.upcast_ref());
+    }
+}
+
 /// The menu bar shows unless the title bar is hidden or the window is in
 /// full screen.
 fn show_menu_bar(surface: &Surface) {
@@ -1016,7 +1049,7 @@ pub(crate) fn choose_open_menu(surface: &Rc<Surface>, path: &[String]) -> Result
     let (id, role) = chosen.ok_or("no item chosen")?;
     // What the item's action does.
     choose(surface, id, role);
-    menu.popdown();
+    crate::popup::close_menu(surface, menu.upcast_ref());
     Ok(())
 }
 
@@ -1029,7 +1062,7 @@ pub(crate) fn close_open_menu(surface: &Surface) -> Result<(), String> {
         .borrow()
         .clone()
         .ok_or("no context menu is open")?;
-    menu.popdown();
+    crate::popup::close_menu(surface, menu.upcast_ref());
     Ok(())
 }
 
@@ -1108,7 +1141,7 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
             }
         });
     });
-    menu.popup();
+    crate::key_focus::popup_menu(surface, &menu);
 }
 
 /// An item was chosen: the platform carries out its role, the app hears
@@ -1344,6 +1377,21 @@ mod tests {
             window.destroy();
             drop(restore);
         });
+    }
+
+    #[test]
+    fn only_a_tiled_window_keeps_its_size_with_a_new_title_bar() {
+        use gdk::ToplevelState as S;
+        // What sway gives a tiled window.
+        let edges = S::TOP_TILED | S::RIGHT_TILED | S::BOTTOM_TILED | S::LEFT_TILED;
+        assert!(sized_by_tiling(S::FOCUSED | edges));
+        assert!(sized_by_tiling(S::LEFT_TILED));
+        // GTK's default size follows a floating window's, or is one the
+        // app just asked for.
+        assert!(!sized_by_tiling(S::FOCUSED));
+        // Also what Hyprland gives every window.
+        assert!(!sized_by_tiling(S::MAXIMIZED | edges));
+        assert!(!sized_by_tiling(S::FULLSCREEN | edges));
     }
 
     #[test]

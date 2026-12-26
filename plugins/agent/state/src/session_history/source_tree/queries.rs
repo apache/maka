@@ -42,19 +42,38 @@ impl Query for Latest {
 pub(crate) const TRANSCRIPT_CELL_SQL: &str =
     " AND (h.kind <> 'cell' OR (h.tool_use_id IS NOT NULL AND d.transcript_visible=1))";
 
-pub(crate) const ROOM_USER_SQL: &str = r#"SELECT 1 FROM agent_recall_messages INDEXED BY agent_recall_user_origin
-    WHERE namespace_id=?1 AND role='"user"' AND json_extract(origin_json,'$.kind')='room'
-      AND sequence<=?2 LIMIT 1"#;
+macro_rules! room_origins_sql {
+    () => {
+        "'room','room_space'"
+    };
+}
+
+macro_rules! activity_origins_sql {
+    () => {
+        concat!(
+            "'session','session_completion','automation','bot_worker','discovery_report','discovery',",
+            room_origins_sql!()
+        )
+    };
+}
+
+pub(crate) const ROOM_USER_SQL: &str = concat!(
+    r#"SELECT 1 FROM agent_recall_messages INDEXED BY agent_recall_user_origin
+       WHERE namespace_id=?1 AND role='"user"' AND json_extract(origin_json,'$.kind') IN ("#,
+    room_origins_sql!(),
+    ") AND sequence<=?2 LIMIT 1"
+);
 
 fn room_only_sql(key: &str) -> String {
     format!(
         r#"SELECT {key} FROM agent_recall_messages INDEXED BY agent_recall_user_origin
            WHERE namespace_id=?1 AND role='"user"' AND sequence<=?2
-             AND json_extract(origin_json,'$.kind')='room'
+             AND json_extract(origin_json,'$.kind') IN ({rooms})
            EXCEPT
            SELECT {key} FROM agent_recall_messages INDEXED BY agent_recall_user_origin
            WHERE namespace_id=?1 AND role='"user"' AND sequence<=?2
-             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind')<>'room')"#
+             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind') NOT IN ({rooms}))"#,
+        rooms = room_origins_sql!()
     )
 }
 
@@ -94,15 +113,17 @@ pub(crate) fn live_positions_sql(
     let constraint = match filter.run() {
         None => "?7 IS NULL AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL",
         Some(RunRows::Only { .. }) => "d.run=?7 AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL",
-        Some(RunRows::Folded { .. }) => {
+        Some(RunRows::Folded { .. }) => concat!(
             r#"(d.run<>?7 OR (
                     d.role='"compaction"'
                     OR (d.role='"user"' AND coalesce(json_extract(d.origin_json,'$.kind'),'')
-                        NOT IN ('session','session_completion','automation','bot_worker','discovery_report','room'))
+                        NOT IN ("#,
+            activity_origins_sql!(),
+            r#"))
                     OR (?8 IS NOT NULL AND d.role='"assistant"' AND d.internal=0 AND h.attempt=?8)
                     OR (?9 IS NOT NULL AND d.sequence=?9 AND d.ordinal=?10)
                 ))"#
-        }
+        ),
     };
     format!(
         "SELECT d.run,d.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal
@@ -564,13 +585,15 @@ fn bot_run_slept(
     ))
 }
 
+type BotTurnWorkerMetadata = (Option<String>, Vec<(String, String)>);
+
 fn bot_turn_worker_metadata(
     c: &Connection,
     namespace_id: crate::namespace::NamespaceId,
     turn: &str,
     run: &str,
     through: i64,
-) -> Result<(Option<String>, Vec<(String, String)>), StoreError> {
+) -> Result<BotTurnWorkerMetadata, StoreError> {
     let mut stmt = c.prepare_cached(
         r#"SELECT d.origin_json,
                   maka_content_text(d.body,d.body_encoding),
@@ -601,7 +624,7 @@ fn bot_turn_worker_metadata(
             continue;
         };
         let sender = match &origin {
-            maka_agent_facts::message::MessageOrigin::BotWorker { session_id }
+            maka_agent_facts::message::MessageOrigin::BotWorker { session_id, .. }
             | maka_agent_facts::message::MessageOrigin::DiscoveryReport { session_id }
             | maka_agent_facts::message::MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {
@@ -649,11 +672,12 @@ fn load_completed_work_group(
            WHERE d.namespace_id=?1 AND d.turn=?2 AND d.sequence<=?3 AND d.run=?4
              AND d.transcript_visible=1{visible_thinking}{TRANSCRIPT_CELL_SQL}
              AND NOT (d.role='"user"' AND coalesce(json_extract(d.origin_json,'$.kind'),'')
-                      NOT IN ('session','session_completion','automation','bot_worker','discovery_report'))
+                      NOT IN ({activity}))
              AND d.role NOT IN ('"failure"','"compaction"')
              AND NOT (d.role='"assistant"' AND d.internal=0)
              AND NOT (d.internal=1 AND d.block_id IS NULL AND trim(d.body)='')
-             AND NOT (d.internal=1 AND d.block_id IS NOT NULL AND d.body_bytes=0)"#
+             AND NOT (d.internal=1 AND d.block_id IS NOT NULL AND d.body_bytes=0)"#,
+        activity = activity_origins_sql!()
     );
     let select_cols = "SELECT d.sequence,d.ordinal,h.fact_id,d.role,d.internal,d.at,h.tool_use_id";
     let first_sql =
@@ -740,10 +764,12 @@ fn load_completed_work_group(
     }))
 }
 
-pub(crate) const COMPLETED_WORK_AGGREGATE_SQL: &str = r#"WITH visible AS (
+pub(crate) const COMPLETED_WORK_AGGREGATE_SQL: &str = concat!(
+    r#"WITH visible AS (
                      SELECT d.sequence, d.role, d.internal, d.body, d.block_id, d.body_bytes,
-                            coalesce(json_extract(d.origin_json,'$.kind'),'') IN
-                              ('session','session_completion','automation','bot_worker','discovery_report') AS activity,
+                            coalesce(json_extract(d.origin_json,'$.kind'),'') IN ("#,
+    activity_origins_sql!(),
+    r#") AS activity,
                             h.tool_use_id, h.tool_start, h.attempt
                      FROM agent_recall_messages d INDEXED BY agent_recall_turn
                      JOIN agent_session_history h
@@ -762,7 +788,8 @@ pub(crate) const COMPLETED_WORK_AGGREGATE_SQL: &str = r#"WITH visible AS (
                                      OR (role='"user"' AND activity)
                                      OR (internal AND ((block_id IS NULL AND trim(body)<>'') OR (block_id IS NOT NULL AND body_bytes>0)))
                                    THEN sequence END)
-                   FROM visible"#;
+                   FROM visible"#
+);
 
 pub(crate) const BOT_TURN_ASSISTANT_PHASE_SQL: &str = r#"SELECT h.attempt=?5,
                       CASE WHEN h.kind='model_observed'

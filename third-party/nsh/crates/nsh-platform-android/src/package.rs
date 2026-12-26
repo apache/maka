@@ -35,7 +35,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustCreate(
             packages: dir.join("packages"),
         })) as jlong,
         Err(err) => {
-            log::error!("cannot open the trust store in {}: {err}", dir.display());
+            crate::logger::early_error!("cannot open the trust store in {}: {err}", dir.display());
             0
         }
     }
@@ -67,7 +67,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustAddRoot(
             1
         }
         Err(err) => {
-            log::error!("invalid root key: {err}");
+            crate::logger::early_error!("invalid root key: {err}");
             0
         }
     }
@@ -90,7 +90,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustUpdateRevocations(
     match result {
         Ok(_) => 1,
         Err(err) => {
-            log::error!("revocation list refused: {err}");
+            crate::logger::early_error!("revocation list refused: {err}");
             0
         }
     }
@@ -242,6 +242,63 @@ pub(crate) fn downloaded(
             None
         }
     }
+}
+
+/// Sets the extensions a packaged app's `bundle` (the shipped one or a
+/// package's) runs beside its code, as [`nsh_engine::updates::launch`] does
+/// on the other platforms: those installed, after installing the newer ones
+/// of `shipped`, the directory of those the APK ships (null: none). The
+/// view then reads their files.
+pub(crate) fn extensions(
+    env: &mut JNIEnv<'_>,
+    host: &crate::host::Host,
+    bundle: &mut Bundle,
+    shipped: &JString<'_>,
+) {
+    let shipped = (!shipped.is_null())
+        .then(|| env.get_string(shipped).ok().map(String::from))
+        .flatten();
+    nsh_engine::updates::extensions_to_run(
+        bundle,
+        shipped.as_deref().map(std::path::Path::new),
+        host.support_dir.as_deref(),
+        &crate::host_profile(),
+    );
+    let dirs: Vec<_> = bundle
+        .extensions
+        .iter()
+        .filter_map(|extension| extension.assets.as_deref())
+        .collect();
+    if dirs.is_empty() {
+        return;
+    }
+    // Before the engine starts: it may read assets (fonts) at once.
+    if let Err(err) = set_asset_dirs(env, host, "useExtensionAssets", &dirs) {
+        log::error!("cannot set the extensions' assets: {err}");
+    }
+}
+
+/// Hands the view the directories of extensions' assets through its `method`.
+pub(crate) fn set_asset_dirs(
+    env: &mut JNIEnv<'_>,
+    host: &crate::host::Host,
+    method: &str,
+    dirs: &[&std::path::Path],
+) -> jni::errors::Result<()> {
+    env.with_local_frame(4 + dirs.len() as i32, |env| {
+        let array = env.new_object_array(dirs.len() as i32, "java/lang/String", JObject::null())?;
+        for (i, dir) in dirs.iter().enumerate() {
+            let dir = env.new_string(dir.to_string_lossy())?;
+            env.set_object_array_element(&array, i as i32, &dir)?;
+        }
+        env.call_method(
+            host.view.as_obj(),
+            method,
+            "([Ljava/lang/String;)V",
+            &[JValue::Object(&array)],
+        )
+        .map(drop)
+    })
 }
 
 /// Frees a package that will not run.

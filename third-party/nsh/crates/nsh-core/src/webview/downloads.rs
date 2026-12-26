@@ -646,10 +646,97 @@ pub(crate) fn automatic_destination(id: &str, filename: &str) -> Option<Download
 pub(crate) mod files {
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    #[cfg(windows)]
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
     use std::{
         fs, io,
         path::{Path, PathBuf},
     };
+
+    /// The volume serial number and 64-bit file index of directory `path`,
+    /// opened without following a symlink or junction.
+    #[cfg(windows)]
+    fn dir_identity(path: &Path) -> io::Result<(u64, u64)> {
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+            },
+        };
+
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains a NUL character",
+            ));
+        }
+        wide.push(0);
+        // SAFETY: `wide` is a live NUL-terminated UTF-16 path. Zero desired
+        // access queries metadata without conflicting with writers or read
+        // ACLs; `FILE_FLAG_OPEN_REPARSE_POINT` prevents following links or
+        // junctions.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `CreateFileW` returned a fresh handle owned by this frame.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 POD struct
+        // overwritten by `GetFileInformationByHandle` on success.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is live and `info` points to writable stack storage.
+        let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a directory",
+            ));
+        }
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
+    }
+
+    /// Removes a non-directory entry (a file, symlink, or Windows junction)
+    /// without following its target.
+    #[cfg(windows)]
+    fn remove_non_directory_entry(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+
+        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+
+    /// Removes a non-directory entry (a file or symlink) without following
+    /// its target.
+    #[cfg(not(windows))]
+    fn remove_non_directory_entry(path: &Path, _meta: &fs::Metadata) -> io::Result<()> {
+        fs::remove_file(path)
+    }
 
     /// A private directory the core made for one download, and the file
     /// inside it the platform (or the engine) writes. The leaf does not
@@ -662,10 +749,10 @@ pub(crate) mod files {
         /// The app's own `downloads/<id>` (automatic): remove it too when
         /// it is left empty.
         owned_parent: bool,
-        /// The directory's identity when it was made (Unix): cleanup never
+        /// The directory's identity when it was made: cleanup never
         /// removes a directory that replaced ours.
-        #[cfg(unix)]
-        identity: (u64, u64),
+        #[cfg(any(unix, windows))]
+        identity: Option<(u64, u64)>,
     }
 
     impl Staging {
@@ -685,13 +772,19 @@ pub(crate) mod files {
         pub(crate) fn adopt(dir: PathBuf, path: PathBuf) -> Self {
             #[cfg(unix)]
             let identity = fs::symlink_metadata(&dir)
-                .map(|meta| (meta.dev(), meta.ino()))
-                .unwrap_or((0, 0));
+                .ok()
+                .filter(|meta| meta.is_dir())
+                .map(|meta| (meta.dev(), meta.ino()));
+            #[cfg(windows)]
+            let identity = fs::symlink_metadata(&dir)
+                .ok()
+                .filter(|meta| meta.is_dir())
+                .and_then(|_| dir_identity(&dir).ok());
             Self {
                 dir,
                 path,
                 owned_parent: false,
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 identity,
             }
         }
@@ -787,16 +880,21 @@ pub(crate) mod files {
         }
         let path = dir.join(name);
         #[cfg(unix)]
-        let identity = {
+        let identity = Some({
             let meta = fs::symlink_metadata(&dir)
                 .map_err(|error| format!("`{}` cannot be read: {error}", dir.display()))?;
             (meta.dev(), meta.ino())
-        };
+        });
+        #[cfg(windows)]
+        let identity = Some(
+            dir_identity(&dir)
+                .map_err(|error| format!("`{}` cannot be read: {error}", dir.display()))?,
+        );
         Ok(Staging {
             dir,
             path,
             owned_parent: create_parent,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             identity,
         })
     }
@@ -916,22 +1014,31 @@ pub(crate) mod files {
         match fs::symlink_metadata(&staging.dir) {
             Ok(meta) if meta.is_dir() => {
                 #[cfg(unix)]
-                let ours = (meta.dev(), meta.ino()) == staging.identity;
-                #[cfg(not(unix))]
+                let ours = staging.identity == Some((meta.dev(), meta.ino()));
+                #[cfg(windows)]
+                let ours = match dir_identity(&staging.dir) {
+                    Ok(identity) => staging.identity == Some(identity),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        removed = true;
+                        false
+                    }
+                    Err(_) => false,
+                };
+                #[cfg(not(any(unix, windows)))]
                 let ours = true;
                 if ours {
                     removed = fs::remove_dir_all(&staging.dir).is_ok();
-                } else {
+                } else if !removed {
                     log::warn!(
                         "web view download: `{}` is not the directory this download made; left alone",
                         staging.dir.display()
                     );
                 }
             }
-            Ok(_) => {
-                // Not a directory any more (a symlink or a file replaced
-                // it): remove only that entry, never follow it.
-                removed = fs::remove_file(&staging.dir).is_ok();
+            Ok(meta) => {
+                // Not a directory any more (a symlink, junction or file
+                // replaced it): remove only that entry, never follow it.
+                removed = remove_non_directory_entry(&staging.dir, &meta).is_ok();
             }
             Err(_) => {
                 removed = true;
@@ -951,6 +1058,112 @@ pub(crate) mod files {
                 "`{}` could not be removed (it is not this download's directory any more)",
                 staging.dir.display()
             ))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::{fs, path::PathBuf};
+
+        use super::{Staging, cleanup, stage};
+
+        fn temp(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-download-staging-{}-{name}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn cleanup_removes_staged_directory_and_contents() {
+            let dir = temp("removes-staged");
+            let staging = stage(&dir.join("out.bin"), "d1", false, false).unwrap();
+            fs::write(staging.path(), b"partial").unwrap();
+
+            assert_eq!(cleanup(&staging), Ok(()));
+            assert!(!staging.dir().exists());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[cfg(any(unix, windows))]
+        #[test]
+        fn cleanup_leaves_renamed_replacement_directory_alone() {
+            let dir = temp("renamed-replacement");
+            let staging = stage(&dir.join("out.bin"), "d2", false, false).unwrap();
+            let aside = dir.join("aside");
+            fs::rename(staging.dir(), &aside).unwrap();
+            fs::create_dir(staging.dir()).unwrap();
+            let keep = staging.dir().join("keep.txt");
+            fs::write(&keep, b"important").unwrap();
+
+            assert!(cleanup(&staging).is_err());
+            assert_eq!(fs::read(&keep).unwrap(), b"important");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // Unix filesystems may immediately reuse a freed inode after removal,
+        // whereas NTFS increments the file index sequence number.
+        #[cfg(windows)]
+        #[test]
+        fn cleanup_leaves_recreated_replacement_directory_alone() {
+            let dir = temp("recreated-replacement");
+            let staging = stage(&dir.join("out.bin"), "d3", false, false).unwrap();
+            fs::remove_dir_all(staging.dir()).unwrap();
+            fs::create_dir(staging.dir()).unwrap();
+            let keep = staging.dir().join("keep.txt");
+            fs::write(&keep, b"important").unwrap();
+
+            assert!(cleanup(&staging).is_err());
+            assert_eq!(fs::read(&keep).unwrap(), b"important");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[cfg(any(unix, windows))]
+        #[test]
+        fn adopted_staging_verifies_directory_identity() {
+            let dir = temp("adopted-identity");
+
+            let unchanged = dir.join("unchanged");
+            fs::create_dir(&unchanged).unwrap();
+            let staging = Staging::adopt(unchanged.clone(), unchanged.join("out.bin"));
+            assert_eq!(cleanup(&staging), Ok(()));
+            assert!(!unchanged.exists());
+
+            let replaced = dir.join("replaced");
+            fs::create_dir(&replaced).unwrap();
+            let staging = Staging::adopt(replaced.clone(), replaced.join("out.bin"));
+            let replaced_aside = dir.join("replaced-aside");
+            fs::rename(&replaced, &replaced_aside).unwrap();
+            fs::create_dir(&replaced).unwrap();
+            let keep = replaced.join("keep.txt");
+            fs::write(&keep, b"important").unwrap();
+            assert!(cleanup(&staging).is_err());
+            assert_eq!(fs::read(&keep).unwrap(), b"important");
+
+            let missing = dir.join("missing");
+            let staging = Staging::adopt(missing.clone(), missing.join("out.bin"));
+            fs::create_dir(&missing).unwrap();
+            let keep_missing = missing.join("keep.txt");
+            fs::write(&keep_missing, b"important").unwrap();
+            assert!(cleanup(&staging).is_err());
+            assert_eq!(fs::read(&keep_missing).unwrap(), b"important");
+
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn cleanup_removes_replacement_file() {
+            let dir = temp("replacement-file");
+            let staging = stage(&dir.join("out.bin"), "d4", false, false).unwrap();
+            fs::remove_dir_all(staging.dir()).unwrap();
+            fs::write(staging.dir(), b"file").unwrap();
+
+            assert_eq!(cleanup(&staging), Ok(()));
+            assert!(!staging.dir().exists());
+            fs::remove_dir_all(&dir).unwrap();
         }
     }
 }

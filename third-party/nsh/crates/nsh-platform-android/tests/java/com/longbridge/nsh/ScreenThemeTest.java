@@ -54,6 +54,19 @@ public final class ScreenThemeTest {
         check("embedded explicit light overrides light host theme",
                 ScreenTheme.overlay(1, false, false, 0xfffef9f0) == LIGHT);
 
+        // The window background follows the content's darkness, so Android 15+
+        // does not force dark navigation buttons over a dark app (#7066).
+        check("dark app replaces a light theme background",
+                ScreenTheme.windowBackground(0xfffafafa, true) == 0xff000000);
+        check("light app replaces a dark background",
+                ScreenTheme.windowBackground(0xff000000, false) == 0xffffffff);
+        check("dark app keeps a dark launch background",
+                ScreenTheme.windowBackground(0xff14100d, true) == 0xff14100d);
+        check("light app keeps a light launch background",
+                ScreenTheme.windowBackground(0xfffef7ff, false) == 0xfffef7ff);
+        check("a transparent background stays",
+                ScreenTheme.windowBackground(0x00000000, false) == 0x00000000);
+
         System.out.println("ScreenThemeTest: ok");
     }
 

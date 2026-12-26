@@ -19,8 +19,8 @@
 
 import { tr } from './locale';
 import { cleanup, computed, effect, platform, signal, Text, untracked, View, List } from 'nsh';
-import { Input } from 'nsh/base';
-import type { ListRef, ViewStyle } from 'nsh';
+import { WorkbenchInput as Input } from './WorkbenchInput';
+import type { InputRef, ListRef, ViewStyle } from 'nsh';
 import { keymap } from 'nsh';
 import { Icon } from './Icon';
 import type { CommandEntry } from './composerCommands';
@@ -31,9 +31,8 @@ import {
   compact,
   controlDisabledStyle,
   lineWidth,
-  menuSeparatorStyle,
-  quietHoverStyle,
   radius,
+  SearchClearButton,
   secondaryTextStyle,
   selectedRowStyle,
   fontSizes,
@@ -48,15 +47,17 @@ export function Palette(props: {
 }) {
   const query = signal('');
   const selected = signal(0);
+  const terminal = platform.idiom === 'terminal';
+  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
   const rowStyle = () =>
     ({
-      height: 48,
-      paddingHorizontal: 8,
+      height: 46,
+      paddingHorizontal: 10,
       paddingVertical: 4,
       flexDirection: 'row',
       alignItems: 'center',
       gap: 12,
-      borderRadius: radius(8),
+      borderRadius: terminal ? 0 : radius(10),
     }) satisfies ViewStyle;
   const open = signal(true);
   const dismiss = () => {
@@ -86,6 +87,7 @@ export function Palette(props: {
   const byId = computed(() => new Map(matches().map((entry) => [entry.id, entry])));
   const ids = computed(() => matches().map((entry) => entry.id));
   let list: ListRef | undefined;
+  let input: InputRef | undefined;
   const move = (delta: number) => {
     const next = Math.max(0, Math.min(matches().length - 1, index() + delta));
     selected.set(next);
@@ -104,16 +106,33 @@ export function Palette(props: {
       launcher
       onCancel={dismiss}
       onClose={() => props.close(props.instance)}
-      style={{ maxWidth: 640, flexShrink: 1, padding: 4, gap: 0 }}
+      style={{
+        maxWidth: 580,
+        flexShrink: 1,
+        padding: 0,
+        gap: 0,
+        ...(terminal ? {} : { borderRadius: radius(16), overflow: 'hidden' }),
+      }}
     >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8 }}>
-        <Icon name="search" color={C.muted} />
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 10,
+          paddingHorizontal: terminal ? 8 : 14,
+          height: terminal ? 24 : compact() ? 42 : 48,
+        }}
+      >
+        <Icon name="search" size={15} color={searchFocused() ? C.text : C.muted} />
         <Input
+          ref={(node) => {
+            input = node;
+          }}
           onFocus={() => searchFocused.set(true)}
           onBlur={() => searchFocused.set(false)}
           testID="palette-search"
           accessibilityLabel={tr('Search commands')}
-          autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
+          autoFocus={!touch}
           value={query()}
           onChange={({ value: text }) => {
             selected.set(0);
@@ -123,92 +142,113 @@ export function Palette(props: {
           placeholder={tr('Search commands…')}
           style={{
             flex: 1,
+            minWidth: 0,
+            height: '100%',
             placeholderColor: C.muted,
             color: C.text,
-            height: compact() ? 32 : 40,
-            fontSize: platform.idiom === 'phone' || platform.idiom === 'pad' ? 16 : fontSizes.body,
+            backgroundColor: 'transparent',
+            borderWidth: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            fontSize: touch ? 16 : fontSizes.body,
+          }}
+        />
+        <SearchClearButton
+          compact
+          visible={query().length > 0}
+          onPress={() => {
+            selected.set(0);
+            query.set('');
+            list?.scrollToIndex({ index: 0, animated: false });
+            input?.focus();
           }}
         />
       </View>
-      <View style={menuSeparatorStyle()} />
-      <List
-        each={ids()}
-        ref={(node) => {
-          list = node;
-        }}
-        estimatedItemSize={48}
-        style={{ height: Math.max(1, ids().length) * 48, flexShrink: 1, minHeight: 0 }}
-        empty={<Text style={{ color: C.muted, padding: 8 }}>{tr('No matches.')}</Text>}
-      >
-        {(id) => (
-          <Each of={[id()]} key={(key: string) => key}>
-            {(key) => {
-              const initial = byId().get(key());
-              if (!initial) return <View />;
-              const entry = () => byId().get(key()) ?? initial;
-              return (
-                <Button
-                  accessibilityLabel={entry().title}
-                  selected={matches()[index()]?.id === entry().id}
-                  onPress={entry().run}
-                  style={rowStyle()}
-                  selectedStyle={selectedRowStyle()}
-                  focusStyle={quietHoverStyle()}
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <View style={[{ flex: 1, minWidth: 0 }, { pointerEvents: 'none' }]}>
-                    <Text
-                      style={[
-                        {
-                          ...secondaryTextStyle,
-                          color: C.text,
-                          fontSize: fontSizes.body,
-                          fontWeight: fontWeights.medium,
-                        },
-                        { numberOfLines: 1, textOverflow: 'ellipsis' },
-                      ]}
-                    >
-                      {entry().title}
-                    </Text>
-                    <If when={entry().detail}>
+      <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
+      <View style={{ padding: terminal ? 0 : 6, flexShrink: 1, minHeight: 0 }}>
+        <List
+          each={ids()}
+          ref={(node) => {
+            list = node;
+          }}
+          estimatedItemSize={46}
+          style={{ height: Math.max(1, ids().length) * 46, flexShrink: 1, minHeight: 0 }}
+          empty={
+            <View style={{ paddingVertical: 20, alignItems: 'center' }}>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No matches.')}</Text>
+            </View>
+          }
+        >
+          {(id) => (
+            <Each of={[id()]} key={(key: string) => key}>
+              {(key) => {
+                const initial = byId().get(key());
+                if (!initial) return <View />;
+                const entry = () => byId().get(key()) ?? initial;
+                return (
+                  <Button
+                    accessibilityLabel={entry().title}
+                    selected={matches()[index()]?.id === entry().id}
+                    onPress={entry().run}
+                    style={rowStyle()}
+                    selectedStyle={selectedRowStyle()}
+                    disabledStyle={controlDisabledStyle}
+                  >
+                    <View style={[{ flex: 1, minWidth: 0 }, { pointerEvents: 'none' }]}>
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.muted },
+                          {
+                            ...secondaryTextStyle,
+                            color: C.text,
+                            fontSize: fontSizes.secondary,
+                            lineHeight: 19,
+                            fontWeight: fontWeights.medium,
+                          },
                           { numberOfLines: 1, textOverflow: 'ellipsis' },
                         ]}
                       >
-                        {entry().detail}
+                        {entry().title}
+                      </Text>
+                      <If when={entry().detail}>
+                        <Text
+                          style={[
+                            { fontSize: fontSizes.small, lineHeight: 16, color: C.muted },
+                            { numberOfLines: 1, textOverflow: 'ellipsis' },
+                          ]}
+                        >
+                          {entry().detail}
+                        </Text>
+                      </If>
+                    </View>
+                    <If when={entry().hint}>
+                      <Text
+                        style={[
+                          {
+                            ...captionTextStyle,
+                            color: C.secondary,
+                            fontSize: fontSizes.caption,
+                            fontWeight: fontWeights.medium,
+                            paddingHorizontal: 6,
+                            paddingVertical: 2,
+                            borderWidth: lineWidth(),
+                            borderColor: C.lineSoft,
+                            borderRadius: radius(4),
+                            backgroundColor: C.card,
+                            flexShrink: 0,
+                          },
+                          { pointerEvents: 'none' },
+                        ]}
+                      >
+                        {entry().hint}
                       </Text>
                     </If>
-                  </View>
-                  <If when={entry().hint}>
-                    <Text
-                      style={[
-                        {
-                          ...captionTextStyle,
-                          color: C.secondary,
-                          fontSize: fontSizes.caption,
-                          fontWeight: fontWeights.medium,
-                          paddingHorizontal: 6,
-                          paddingVertical: 2,
-                          borderWidth: lineWidth(),
-                          borderColor: C.lineSoft,
-                          borderRadius: radius(4),
-                          backgroundColor: C.card,
-                          flexShrink: 0,
-                        },
-                        { pointerEvents: 'none' },
-                      ]}
-                    >
-                      {entry().hint}
-                    </Text>
-                  </If>
-                </Button>
-              );
-            }}
-          </Each>
-        )}
-      </List>
+                  </Button>
+                );
+              }}
+            </Each>
+          )}
+        </List>
+      </View>
     </ModalDialog>
   );
 }

@@ -2169,7 +2169,7 @@ mod r3_grant_recovery_tests {
                 control_endpoint: None,
                 endpoints: pool.clone(),
             };
-            let ep_day0 = dir_day0.endpoint(&device, &[route.clone()]).await.unwrap();
+            let ep_day0 = dir_day0.endpoint(&device, std::slice::from_ref(&route)).await.unwrap();
 
             // Day 1: rotated grant string arrives while ep_day0 is still healthy (29d left).
             // Pool lookup must reuse ep_day0 by route identity rather than binding a second
@@ -2185,7 +2185,7 @@ mod r3_grant_recovery_tests {
                 control_endpoint: None,
                 endpoints: pool.clone(),
             };
-            let ep_day1 = dir_day1.endpoint(&device, &[route.clone()]).await.unwrap();
+            let ep_day1 = dir_day1.endpoint(&device, std::slice::from_ref(&route)).await.unwrap();
             assert!(
                 Arc::ptr_eq(&ep_day0, &ep_day1),
                 "daily grant rotation must reuse healthy endpoint instead of self-preempting"

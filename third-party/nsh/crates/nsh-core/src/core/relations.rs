@@ -344,6 +344,7 @@ impl<M: TextEngine> Core<M> {
         let parent = self.nodes[key as usize].parent;
         if parent == super::NO_KEY
             || !self.nodes[key as usize].is_overlay()
+            || self.is_cut_text_overlay(self.nodes[key as usize].id)
             // An anchored hint is another element's.
             || !self
                 .overlay(key)

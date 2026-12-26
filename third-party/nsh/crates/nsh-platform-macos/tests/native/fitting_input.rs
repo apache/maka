@@ -18,10 +18,10 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSScrollElasticity, NSScrollView, NSTextView, NSView,
-        NSWindow, NSWindowStyleMask,
+        NSApplication, NSBackingStoreType, NSScrollElasticity, NSScrollView, NSTextInputClient,
+        NSTextView, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
+    objc2_foundation::{NSDate, NSNotFound, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString},
 };
 
 /// Inputs whose box is exactly their lines: (text, text size, line height).
@@ -32,6 +32,8 @@ static ZOOMED: AtomicBool = AtomicBool::new(false);
 
 /// One line's box holding three lines.
 const OVERFLOWING: &str = "One\nTwo\nThree";
+
+const GROWING: &str = "Alpha Bravo Charlie";
 
 #[component]
 fn Fields() -> impl IntoElement {
@@ -59,7 +61,14 @@ fn Fields() -> impl IntoElement {
     for (text, size, line) in FITTING {
         column = column.child(field(text, size, line));
     }
-    column.child(field(OVERFLOWING, 14.0, 20.0))
+    column.child(field(OVERFLOWING, 14.0, 20.0)).child(
+        input()
+            .multiline(true)
+            .default_value(GROWING)
+            .text_size(px(16.0))
+            .line_height(LineHeight::Points(px(24.0)))
+            .w(px(200.0)),
+    )
 }
 
 /// The scroll view of the text view holding `text`, wherever its input
@@ -119,7 +128,7 @@ pub(super) fn run() {
     let surface: Rc<platform::AppView> = platform::AppView::new(mtm, options);
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Fields>()));
-    window.orderFront(None);
+    window.makeKeyAndOrderFront(None);
     let root = surface.view();
 
     let texts = FITTING.map(|(text, ..)| text);
@@ -127,7 +136,7 @@ pub(super) fn run() {
     until("the inputs laying out their text", || {
         texts
             .iter()
-            .chain([&OVERFLOWING])
+            .chain([&OVERFLOWING, &GROWING])
             .all(|text| heights(&root, text).is_some())
     });
     // TextKit 2 lays the text out after the views have their frames.
@@ -167,6 +176,33 @@ pub(super) fn run() {
     if elasticity == NSScrollElasticity::None {
         failures
             .push("the overflowing input: does not bounce though its text overflows".to_owned());
+    }
+
+    for text in [GROWING, FITTING[0].0] {
+        let scroll = scroller(&root, text).expect("laid out");
+        let document = scroll.documentView().unwrap();
+        let editor = document.downcast_ref::<NSTextView>().unwrap();
+        assert!(window.makeFirstResponder(Some(editor)));
+        editor.setSelectedRange(NSRange::new(text.encode_utf16().count(), 0));
+        settle();
+        let before = scroll.contentSize().height;
+        // SAFETY: a plain string replacing the selection (NSNotFound).
+        unsafe {
+            editor.insertText_replacementRange(
+                &NSString::from_str("\n"),
+                NSRange::new(NSNotFound as usize, 0),
+            );
+        }
+        let offset = || scroll.documentVisibleRect().origin.y;
+        if text == GROWING {
+            // Read before the run loop can apply the larger frame and hide the jump.
+            assert_eq!(offset(), 0.0, "first line scrolled away during insertion");
+            until("the input growing", || scroll.contentSize().height > before);
+            assert_eq!(offset(), 0.0);
+        } else {
+            until("the fixed input revealing the new line", || offset() > 0.0);
+            assert_eq!(scroll.contentSize().height, before);
+        }
     }
 
     surface.stop();

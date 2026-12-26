@@ -3,7 +3,7 @@
 //! a selection highlights the whole line; a run of its font's own height
 //! carries none.
 
-use nsh_core::{AttributedText, Points, ResolvedTextStyle, TextEngine};
+use nsh_core::{AttributedText, FontFamily, Points, ResolvedTextStyle, TextEngine};
 
 use crate::text::{WebLayout, WebTextEngine};
 
@@ -144,4 +144,89 @@ fn a_lines_ascender_reaches_its_baseline() {
     // Leading 4 (2 above), and an odd leading floored above.
     assert_eq!(line(Some(20.0)), (14.0, 6.0, 20.0, 14.0));
     assert_eq!(line(Some(21.0)), (14.0, 7.0, 21.0, 14.0));
+}
+
+#[test]
+fn an_empty_text_is_as_tall_as_its_first_line() {
+    // It has no spans: its line is the text's own style's (its strut).
+    let engine = WebTextEngine::default();
+    // The browser has no metrics for this face, so its line grows with its
+    // size; the stub answers the same ones for every loaded face.
+    let big = ResolvedTextStyle {
+        font_size: Points(20.0),
+        font_family: Some(FontFamily::new("unloaded")),
+        ..ResolvedTextStyle::default()
+    };
+    let spaced = |line_height: f32| ResolvedTextStyle {
+        line_height: Points(line_height),
+        ..big
+    };
+    for style in [big, spaced(40.0), spaced(12.0)] {
+        let line = |s: &str| {
+            let mut t = AttributedText {
+                paragraph_strut: Some(style),
+                ..AttributedText::default()
+            };
+            t.push(s, style);
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(Points(100.0)));
+            let lines = engine.lines(&engine.layout(&p, size));
+            assert_eq!(lines.len(), 1, "{s:?}");
+            (
+                size.height,
+                lines[0].height,
+                engine.first_baseline(&p, size.width),
+            )
+        };
+        assert_eq!(line(""), line("x"), "{style:?}");
+    }
+}
+
+#[test]
+fn attachment_only_text_places_copy_texts_at_run_zero() {
+    use nsh_core::{Size, TextAttachment};
+
+    let engine = WebTextEngine::default();
+    let attachment = |index| TextAttachment {
+        index,
+        width: Points(40.0),
+        height: Points(20.0),
+    };
+
+    // Single attachment without any text runs.
+    let mut single = AttributedText::default();
+    single.push("\u{FFFC}", ResolvedTextStyle::default());
+    single.attachments.push(attachment(0));
+    let p = engine.prepare(&single);
+    let layout = engine.layout(&p, engine.measure(&p, Some(Points(100.0))));
+    let web = layout.downcast::<WebLayout>().unwrap();
+    assert!(web.runs.is_empty());
+    assert_eq!(web.attachment_place(0), Some((0, false)));
+
+    // Two attachments without any text runs.
+    let mut pair = AttributedText::default();
+    pair.push("\u{FFFC}\u{FFFC}", ResolvedTextStyle::default());
+    pair.attachments.push(attachment(0));
+    pair.attachments.push(attachment(1));
+    let p = engine.prepare(&pair);
+    let layout = engine.layout(&p, engine.measure(&p, Some(Points(100.0))));
+    let web = layout.downcast::<WebLayout>().unwrap();
+    assert!(web.runs.is_empty());
+    assert_eq!(web.attachment_place(0), Some((0, false)));
+    assert_eq!(web.attachment_place(1), Some((0, false)));
+
+    // Attachment on a line cut off by `max_lines` still returns `None`.
+    let mut clamped = AttributedText::default();
+    clamped.push("\u{FFFC}\n\u{FFFC}", ResolvedTextStyle::default());
+    clamped.max_lines = 1;
+    clamped.ellipsize = nsh_core::EllipsizeMode::Clip;
+    clamped.attachments.push(attachment(0));
+    clamped.attachments.push(attachment(2));
+    let p = engine.prepare(&clamped);
+    let measured = engine.measure(&p, Some(Points(100.0)));
+    let layout = engine.layout(&p, Size::new(measured.width, measured.height));
+    let web = layout.downcast::<WebLayout>().unwrap();
+    assert!(web.runs.is_empty());
+    assert_eq!(web.attachment_place(0), Some((0, false)));
+    assert_eq!(web.attachment_place(2), None);
 }

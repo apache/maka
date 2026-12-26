@@ -7,7 +7,7 @@ use nsh_core::{
     TextEngine, TextLink,
 };
 
-use crate::text::{WebLayout, WebTextEngine};
+use crate::text::{RunSide, WebLayout, WebTextEngine};
 
 fn clamped(s: &str, max_lines: u32) -> AttributedText {
     let mut t = AttributedText::default();
@@ -441,6 +441,69 @@ fn a_cut_text_is_spoken_whole() {
     assert_eq!(
         spoken(&t, 150.0).as_deref(),
         Some("The quick brown fox jumps over the lazy dog")
+    );
+}
+
+/// Inline views are found among the runs in text order, for the page to read
+/// them in their place: not the padding of spans nor hidden views, and those a
+/// line limit cut off are still counted.
+#[test]
+fn inline_views_are_placed_among_the_runs() {
+    let engine = WebTextEngine::default();
+    let style = ResolvedTextStyle::default();
+    let size = nsh_core::Size::new(Points(10.0), Points(10.0));
+    let text = |max_lines| {
+        let mut t = clamped("", max_lines);
+        t.push("Take the ", style);
+        t.push_attachment(size, style);
+        t.push(" line ", style);
+        // The padding of a span.
+        t.push_attachment(nsh_core::Size::new(Points(4.0), Points(0.0)), style);
+        t.push_attachment(
+            size,
+            ResolvedTextStyle {
+                hidden: true,
+                ..style
+            },
+        );
+        t.push("north and then west to ", style);
+        t.push_attachment(size, style);
+        t
+    };
+    let places = |t: &AttributedText, width| {
+        let p = engine.prepare(t);
+        let layout = engine.layout(&p, engine.measure(&p, width));
+        let web = layout.downcast::<WebLayout>().unwrap();
+        web.inline_views(t)
+            .iter()
+            .map(|v| v.map(|v| (web.runs[v.run].text.trim().to_owned(), v.side)))
+            .collect::<Vec<_>>()
+    };
+    let views = places(&text(0), None);
+    assert_eq!(views.len(), 2);
+    assert_eq!(views[0], Some(("Take the".to_owned(), RunSide::After)));
+    assert!(
+        views[1]
+            .as_ref()
+            .is_some_and(|(run, side)| run.ends_with("west to") && *side == RunSide::After)
+    );
+    let cut = places(&text(1), Some(Points(120.0)));
+    assert_eq!(cut, [Some(("Take the".to_owned(), RunSide::After)), None]);
+    // First in the text, a view comes before the first run.
+    let mut first = clamped("", 0);
+    first.push_attachment(size, style);
+    first.push(" north", style);
+    assert_eq!(
+        places(&first, None),
+        [Some(("north".to_owned(), RunSide::Before))]
+    );
+    // Alone on the last line, after the break that led to it.
+    let mut last = clamped("", 0);
+    last.push("north\n", style);
+    last.push_attachment(size, style);
+    assert_eq!(
+        places(&last, None),
+        [Some(("north".to_owned(), RunSide::AfterBreak))]
     );
 }
 

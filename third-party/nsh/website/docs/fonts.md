@@ -223,14 +223,10 @@ Prefer `fontVariant` and its classes (such as `tabular-nums`) for features they 
 <Text style={{ fontFeatureSettings: '"liga" off, "ss01" 2' }}>Office</Text>
 ```
 
-In Rust, pass a typed list to `FontFeatureSettings::new`:
+In Rust, `font_feature_settings` takes the same text (or a `FontFeatureSettings`, built from tags and numbers):
 
 ```rust
-use nsh_core::{FontFeatureSettings, prelude::*};
-
-text("Office").font_feature_settings(
-    FontFeatureSettings::new(&[(*b"liga", 0), (*b"ss01", 2)]).unwrap(),
-)
+text("Office").font_feature_settings("'liga' off, 'ss01' 2")
 ```
 
 Tailwind: `font-features-['liga'_off,'ss01'_2]` or `font-features-[normal]`.
@@ -246,6 +242,36 @@ NSH supports these settings on macOS, iOS, Android, Linux, Windows, GPUI and web
 
 On macOS and iOS, nonzero `letterSpacing` takes precedence over `"kern" 0` when laying out text.
 On Windows, `fontFeatureSettings` applies to text and input placeholders, but not to the editable text of native RichEdit inputs.
+
+## Variable fonts
+
+`fontWeight` sets the weight axis (`wght`) of a variable font. `fontVariationSettings` sets its other axes, written as in CSS: width (`wdth`), optical size (`opsz`), grade (`GRAD`), or an axis of the font's own.
+
+```tsx tabs
+<Text style={{ fontFamily: RobotoFlex, fontVariationSettings: "'GRAD' 150, 'wdth' 75" }}>Selected</Text>
+```
+
+```rust tabs
+text("Selected")
+    .font_family(ROBOTO_FLEX.family)
+    .font_variation_settings("'GRAD' 150, 'wdth' 75")
+```
+
+Tailwind: `[font-variation-settings:'GRAD'_150,'wdth'_75]`. A higher grade thickens the strokes and keeps every character's width, so a hovered or selected row stands out without moving its text:
+
+```tsx
+<View class="group">
+  <Text class="group-hover:[font-variation-settings:'GRAD'_150]">Inbox</Text>
+</View>
+```
+
+- Values are numbers, and a value outside the axis's range is the nearest end of it. An axis the font does not have does nothing; the font's documentation lists the ones it has.
+- Settings inherit through the text tree. A new value replaces the inherited one as a whole; `normal` clears it.
+- A `wght` in it wins over `fontWeight`.
+- Changes apply at once: [transitions](./animation.md) do not animate them.
+- NSH retains each distinct setting for the lifetime of the process, as it does font features.
+
+NSH supports them on macOS, iOS, Android, Linux, Windows and web; GPUI and terminals ignore them. On Windows they apply to text and input placeholders, but not to the editable text of inputs.
 
 ## Related
 

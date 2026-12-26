@@ -14,7 +14,8 @@
 //! views register together. A scheme first asked for once the environment is
 //! made is not registered, and a warning says so: its web view's filter
 //! still gets the requests of images (tested on Windows 11, from `https`
-//! pages too, its URLs as written), but `fetch` and XHR never reach it.
+//! pages too, its URLs as written), but `fetch` and XHR never reach it, and
+//! its pages stay refused ([`registered`]).
 //!
 //! Each scheme is registered with an authority, as secure and with every
 //! origin allowed (`HasAuthorityComponent`, `TreatAsSecure`,
@@ -149,9 +150,22 @@ pub(super) fn want(folder: &str, schemes: &[WebUrlScheme]) {
     for scheme in late {
         log::warn!(
             target: "js",
-            "web view: WebView2 registers the URL schemes of the app's first web views; `{scheme}:` came later, so pages load its URLs only as images, not with fetch or XMLHttpRequest"
+            "web view: WebView2 registers the URL schemes of the app's first web views; `{scheme}:` came later, so pages load its URLs only as images, not with fetch or XMLHttpRequest, and it opens no pages"
         );
     }
+}
+
+/// Those of `schemes` the environment of profile `folder`, already made,
+/// registers. WebView2 hands a page of any other to the system, which asks
+/// for an app to open it.
+pub(super) fn registered(folder: &str, schemes: &[WebUrlScheme]) -> Vec<WebUrlScheme> {
+    registrations(folder, |r| {
+        schemes
+            .iter()
+            .filter(|s| r.wanted.contains(s.scheme()))
+            .cloned()
+            .collect()
+    })
 }
 
 /// The options the environment of profile `folder` is made with: its URL
@@ -279,11 +293,13 @@ fn cancel_pending(server: u64, before: u64) {
 }
 
 /// Serves `schemes` to `webview`'s pages; `None` when there is nothing to
-/// serve.
+/// serve. `own` answers a request itself, before the app is asked, and says
+/// whether it did (the document of HTML whose base URL is of a scheme).
 pub(super) fn serve(
     webview: &ICoreWebView2,
     env: &ICoreWebView2Environment,
     schemes: &[WebUrlScheme],
+    own: impl Fn(&ICoreWebView2WebResourceRequestedEventArgs) -> bool + 'static,
 ) -> Option<SchemeServer> {
     if schemes.is_empty() {
         return None;
@@ -293,7 +309,9 @@ pub(super) fn serve(
     let env = env.clone();
     let ui = UiThread::current();
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-        if let Some(args) = args {
+        if let Some(args) = args
+            && !own(&args)
+        {
             start(id, &served, &env, ui, args);
         }
         Ok(())
@@ -628,6 +646,17 @@ mod tests {
         assert_eq!(r.want(["late", "gallery"]), ["late"]);
         assert!(r.want(["late"]).is_empty());
         assert_eq!(r.fix(), ["app-image", "gallery"]);
+    }
+
+    #[test]
+    fn a_scheme_that_came_late_opens_no_pages() {
+        let folder = "a_scheme_that_came_late_opens_no_pages";
+        let scheme = |name| WebUrlScheme::new(name, |request| request.fail()).unwrap();
+        let (first, late) = (scheme("app-assets"), scheme("late"));
+        want(folder, std::slice::from_ref(&first));
+        environment_options(folder);
+        want(folder, std::slice::from_ref(&late));
+        assert_eq!(registered(folder, &[first.clone(), late]), [first]);
     }
 
     #[test]

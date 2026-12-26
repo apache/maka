@@ -2,6 +2,7 @@
 //! `height: auto`: it grows with each line, stops at its `max-height` and
 //! scrolls past it, holds its `min-height`; a set height stays.
 
+use nsh_base::rich_editor::state::Selection;
 use nsh_testing::LayoutNode;
 
 use super::*;
@@ -335,9 +336,9 @@ fn SingleCapped(props: SingleCappedProps) -> impl IntoElement {
         .child(text("Ready"))
 }
 
-pub(super) struct ProportionalWrapEngine;
+pub(crate) struct ProportionalWrapEngine;
 
-pub(super) struct WrapPrepared {
+pub(crate) struct WrapPrepared {
     text: String,
     bold: bool,
 }
@@ -457,7 +458,8 @@ impl nsh_core::TextEngine for ProportionalWrapEngine {
                 let x = l
                     .advances
                     .iter()
-                    .find(|&&(u, _, _)| u == position.offset)
+                    // At its end, not where the next line's first character is.
+                    .find(|&&(u, _, _)| u == position.offset && u < line.end)
                     .map_or(line.width.0, |&(_, x, _)| x);
                 return Some(Bounds::new(
                     Point::new(px(x), line.y),
@@ -1024,6 +1026,17 @@ fn reverse_cell_selection_scrolls_to_head_cell() {
 /// yank the scroll view back to the old caret.
 #[test]
 fn unresolvable_scroll_target_clears_pending_before_manual_scroll_and_resize() {
+    unresolvable_scroll_target_clears_pending(true);
+}
+
+/// The same with the block out of view: its text never gets a layout, so the
+/// request has to end without one.
+#[test]
+fn a_scroll_to_text_that_never_gets_a_layout_does_not_come_back() {
+    unresolvable_scroll_target_clears_pending(false);
+}
+
+fn unresolvable_scroll_target_clears_pending(target_in_view: bool) {
     use nsh_base::rich_editor::state::{Decoration, Selection};
 
     struct ConditionalSlot;
@@ -1089,8 +1102,10 @@ fn unresolvable_scroll_target_clears_pending_before_manual_scroll_and_resize() {
 
     // 1. Scroll down first, then request scroll_into_view on a selection inside
     // the collapsed block whose `scroll_target_rect` is `None`.
-    app.scroll("id:resizable", px(1000.0)).unwrap();
-    app.wait(Duration::from_millis(40)).unwrap();
+    if target_in_view {
+        app.scroll("id:resizable", px(1000.0)).unwrap();
+        app.wait(Duration::from_millis(40)).unwrap();
+    }
     let last_pos = {
         let st = ed.state();
         let doc_node = st.doc();
@@ -1222,4 +1237,265 @@ fn long_document_window_grows_only_after_resize_settles() {
         },
     )
     .expect("the window should take the taller viewport's blocks after the resize");
+}
+
+/// An editor, and `jump`: a button centering the text numbered 45.
+#[component]
+fn JumpingEditor(props: ResizableEditorProps) -> impl IntoElement {
+    let r = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    let session = props.session.clone().expect("a session");
+    let read = session.clone();
+    view()
+        .size_full()
+        .child(
+            view()
+                .test_id("resizable")
+                .flex_1()
+                .min_h(px(0.0))
+                .child(rich_editor().editor(session).size_full().component_ref(&r)),
+        )
+        .child(
+            view()
+                .test_id("jump")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    let mut target = None;
+                    read.state().doc().descendants(&mut |node, pos, _, _| {
+                        if node.is_text() && node.text_content().starts_with("row045") {
+                            target = Some(pos);
+                        }
+                        true
+                    });
+                    let mut options =
+                        nsh_base::rich_editor::view::RichEditorScrollOptions::default();
+                    options.block = Some(nsh_core::ScrollAlignment::Center);
+                    options.animated = Some(false);
+                    r.api::<nsh_base::rich_editor::view::RichEditorApi>()
+                        .unwrap()
+                        .scroll_to_position(target.unwrap() as u32, Some(options));
+                }),
+        )
+        .child(text("Ready"))
+}
+
+/// The text numbered `i`: its wide glyphs take several times the lines the
+/// core estimates before it lays the text out.
+fn long_row(i: usize) -> String {
+    format!("row{i:03}{}", "W".repeat(40))
+}
+
+/// Opens `doc` the way apps run: the scroll view culls its content, so only
+/// what is near the viewport is rendered and laid out (test drivers lay out
+/// everything otherwise).
+fn start_culled(doc: Value) -> (Headless, EditorSession) {
+    let (mut app, ed) = start_culled_in::<JumpingEditor>(doc);
+    app.type_text("id:resizable", "").unwrap();
+    (app, ed)
+}
+
+/// [`start_culled`] in the view `C` puts the editor in.
+fn start_culled_in<C: Component<Props = ResizableEditorProps>>(
+    doc: Value,
+) -> (Headless, EditorSession) {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let capture = captured.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(move || {
+            let sess = session(paragraphs(&["first"]));
+            *capture.lock().unwrap() = Some(sess.clone());
+            ResizableEditorProps {
+                session: Some(sess),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start_with_text_engine(config, || ProportionalWrapEngine)
+        .expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.engine().control().set_content_culling(true);
+    let ed = captured.lock().unwrap().clone().expect("session mounted");
+
+    let state = ed.state();
+    let doc = state.schema().node_from_json(&doc).unwrap();
+    let mut tr = state.tr();
+    tr.replace_with(0, state.doc().content().size(), doc.content().clone())
+        .unwrap();
+    let start = Selection::at_start(tr.doc());
+    tr.set_selection(start);
+    ed.dispatch(tr).unwrap();
+    app.wait(Duration::from_millis(200)).unwrap();
+    assert!(
+        !app.shows(&long_row(45)),
+        "the text to scroll to is not laid out yet"
+    );
+    (app, ed)
+}
+
+/// Documents of long texts: every block mounted, windowed, and all of the
+/// texts in one list.
+fn culled_documents() -> [(&'static str, usize, Value); 3] {
+    let row = |i| json!({"type": "paragraph", "content": [{"type": "text", "text": long_row(i)}]});
+    let doc = |content: Vec<Value>| json!({"type": "doc", "content": content});
+    let items = (0..60).map(|i| json!({"type": "listItem", "content": [row(i)]}));
+    let list = json!({"type": "bulletList", "content": items.collect::<Vec<_>>()});
+    [
+        ("mounted", 60, doc((0..60).map(row).collect())),
+        ("windowed", 400, doc((0..400).map(row).collect())),
+        ("one list", 60, doc(vec![list])),
+    ]
+}
+
+/// Ctrl+End brings the caret into view where the end of the document was
+/// never near the viewport, so it has no layout to scroll to (#7603).
+#[test]
+fn ctrl_end_shows_the_caret_in_a_text_not_laid_out_yet() {
+    // A list gets an empty paragraph after it, which holds the caret.
+    for (name, count, doc) in culled_documents().into_iter().take(2) {
+        let (mut app, _) = start_culled(doc);
+        keys(&mut app, &["ctrl+end"]);
+        app.wait(Duration::from_millis(300)).unwrap();
+        let editor = node(&app, "resizable").bounds;
+        let last = long_row(count - 1);
+        assert!(app.shows(&last), "{name}: the end of the document shows");
+        let end = text_bounds(&app, &last);
+        assert!(
+            end.bottom() <= editor.bottom() + px(0.5) && end.bottom() >= editor.top() + px(20.0),
+            "{name}: the last line, at the bottom of {end:?}, is not in {editor:?}"
+        );
+        let (off, _) = view_features::sink_off(&app, &last);
+        assert!(off < 2.0, "{name}: the caret is {off} off the last line");
+
+        // The request is over: a scroll away and back stays where it is put.
+        app.scroll("id:resizable", px(-2000.0)).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        app.scroll("id:resizable", px(1700.0)).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        let moved = text_bounds(&app, &last);
+        assert!(
+            moved.bottom() > editor.bottom() + px(100.0),
+            "{name}: scrolled back to the caret by itself: {moved:?}"
+        );
+    }
+}
+
+/// `scroll_to_position` reaches a text not laid out yet too, and aligns it
+/// by its real place.
+#[test]
+fn scroll_to_position_reaches_a_text_not_laid_out_yet() {
+    for (name, _, doc) in culled_documents() {
+        let (mut app, _) = start_culled(doc);
+        app.press("id:jump").unwrap();
+        app.wait(Duration::from_millis(300)).unwrap();
+        let editor = node(&app, "resizable").bounds;
+        assert!(app.shows(&long_row(45)), "{name}: the text shows");
+        // Its first line, where the position is, is centered.
+        let line = text_bounds(&app, &long_row(45)).top() + px(10.0);
+        let middle = (editor.top() + editor.bottom()) * 0.5;
+        assert!(
+            (line - middle).0.abs() < 2.0,
+            "{name}: the line at {line:?}, the middle at {middle:?}"
+        );
+    }
+}
+
+/// Moves the caret into the text that starts with `label`, from the app.
+fn reveal_text(session: &EditorSession, label: &str) {
+    let state = session.state();
+    let mut target = None;
+    state.doc().descendants(&mut |node, pos, _, _| {
+        if node.is_text() && node.text_content().starts_with(label) {
+            target = Some(pos);
+        }
+        true
+    });
+    let mut tr = state.tr();
+    let at = tr.doc().resolve(target.expect("the text")).unwrap();
+    tr.set_selection(Selection::near(&at, 1));
+    tr.scroll_into_view();
+    session.dispatch(tr).unwrap();
+}
+
+/// The items not rendered yet are placed by the average height of those that
+/// are, however long their texts turn out to be.
+#[test]
+fn a_caret_in_a_list_of_uneven_items_is_revealed() {
+    let label = |i: usize| format!("row{i:03}{}", "W".repeat(if i < 32 { 0 } else { 90 }));
+    let items: Vec<Value> = (0..100)
+        .map(|i| {
+            json!({"type": "listItem", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": label(i)}]}
+            ]})
+        })
+        .collect();
+    let (mut app, ed) = start_culled(json!({"type": "doc", "content": [
+        {"type": "bulletList", "content": items}
+    ]}));
+    for i in [41, 90] {
+        reveal_text(&ed, &label(i));
+        app.wait(Duration::from_millis(300)).unwrap();
+        assert!(app.shows(&label(i)), "item {i} shows");
+        let editor = node(&app, "resizable").bounds;
+        let top = text_bounds(&app, &label(i)).top();
+        assert!(
+            top >= editor.top() - px(0.5) && top + px(20.0) <= editor.bottom() + px(0.5),
+            "item {i}: the caret's line at {top:?} is not in {editor:?}"
+        );
+    }
+}
+
+/// An editor as tall as its document, far down a scroll view of the app's,
+/// where `open` puts it.
+#[component]
+fn EditorBelowTheFold(props: ResizableEditorProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let opened = signal(false);
+    view()
+        .size_full()
+        .child(
+            view()
+                .test_id("open")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || opened.set(true)),
+        )
+        .child(
+            scroll()
+                .test_id("outer")
+                .flex_1()
+                .min_h(px(0.0))
+                .child(view().h(px(2000.0)).flex_shrink_0())
+                .child(dynamic(move || {
+                    opened.get().then(|| {
+                        view()
+                            .flex_shrink_0()
+                            .child(rich_editor().editor(session.clone()))
+                            .into_element()
+                    })
+                })),
+        )
+        .child(text("Ready"))
+}
+
+/// The scroll views around the editor are what bring its text near, so they
+/// go to its estimated place first.
+#[test]
+fn a_caret_not_laid_out_yet_is_revealed_in_the_scroll_view_around() {
+    let [(_, _, doc), ..] = culled_documents();
+    let (mut app, ed) = start_culled_in::<EditorBelowTheFold>(doc);
+    app.press("id:open").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(!app.shows(&long_row(0)), "the editor is not laid out yet");
+    reveal_text(&ed, "row045");
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert!(app.shows(&long_row(45)), "the text shows");
+    let outer = node(&app, "outer").bounds;
+    let top = text_bounds(&app, &long_row(45)).top();
+    assert!(
+        top >= outer.top() - px(0.5) && top + px(20.0) <= outer.bottom() + px(0.5),
+        "the caret's line at {top:?} is not in {outer:?}"
+    );
 }

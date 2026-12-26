@@ -31,7 +31,8 @@ import {
   windowSize,
   type ScrollRef,
 } from 'nsh';
-import { Input, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { formatCount } from './numberFormat';

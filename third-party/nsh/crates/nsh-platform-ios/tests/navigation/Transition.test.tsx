@@ -1,7 +1,7 @@
 // UIKit regression: run this directory with `nsh test --target ios`.
 // `StackDelegate::tell_transition` reads the transition off what
-// `navigationController:willShowViewController:` sees, which differs for an
-// animated `setViewControllers` (a pop by code), a change without UIKit's
+// `navigationController:willShowViewController:` sees, which differs for a
+// change by code (a pop, a replace: `reconcile` tells it), one without UIKit's
 // animation (fade, shared: no transition coordinator) and a swipe the user
 // lets go (UIKit calls it again, cancelled). A pop the user makes (the back
 // button, a swipe carried through) ends before the page is dismissed: the app
@@ -41,16 +41,32 @@ for (const [animation, after] of [["fade", "after-fade"], ["shared", "after-hero
   });
 }
 
-test("a fade page popped before its motion is over hears its first end before the second start", async () => {
-  const app = await open("./Transition.tsx");
-  await app.press("text:Interrupt fade");
-  await app.waitFor("text:interrupted-at-depth:2");
-  await app.waitFor("text:depth:1");
-  await app.waitFor("text:detail:start:false,end:false,start:true,end:true");
-  await app.wait(400);
-  expect(app.shows("text:detail:start:false,end:false,start:true,end:true")).toBe(true);
-  expect(app.shows("text:root:")).toBe(true);
-});
+for (const animation of ["default", "fade"]) {
+  test(`a ${animation} page popped before its motion is over hears its first end before the second start`, async () => {
+    const app = await open("./Transition.tsx");
+    await app.press(`text:Glance ${animation}`);
+    const heard = "text:detail:start:false,end:false,start:true,end:true";
+    await app.waitFor(heard);
+    await app.wait(800);
+    expect(app.shows(heard)).toBe(true);
+    expect(app.shows("text:depth:1")).toBe(true);
+    expect(app.shows("text:root:")).toBe(true);
+  });
+}
+
+for (const [from, to] of [["default", "fade"], ["fade", "default"]]) {
+  test(`a ${to} page that replaces another hears itself come in`, async () => {
+    const app = await open("./Transition.tsx");
+    await push(app, from);
+    await app.wait(800);
+    await app.press("text:Replace");
+    await app.waitFor("text:detail:start:false,end:false");
+    await app.wait(800);
+    expect(app.shows("text:detail:start:false,end:false")).toBe(true);
+    expect(app.shows("text:depth:2")).toBe(true);
+    expect(app.shows("text:root:")).toBe(true);
+  });
+}
 
 // The push's own start and end come first: a gesture does not clear the log.
 const pushed = "detail:start:false,end:false";

@@ -669,7 +669,7 @@ const report = (v) => text(String(v));
     /// The texts reported since the last call.
     fn reported(host: &Host) -> Vec<String> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|op| match op {
                 Op::CreateText { text, .. } => Some(text),

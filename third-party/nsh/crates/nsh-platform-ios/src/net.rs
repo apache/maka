@@ -176,6 +176,20 @@ impl Network for UrlSessionNetwork {
         for (name, value) in &request.headers {
             ns.addValue_forHTTPHeaderField(&NSString::from_str(value), &NSString::from_str(name));
         }
+        // CFNetwork announces a `POST` body without a type as a submitted
+        // form, which a server that goes by the type parses it as. It cannot
+        // be told to send none, so the body goes as what RFC 9110 (8.3) lets
+        // a recipient assume without one.
+        let typed = |(name, _): &(String, String)| name.eq_ignore_ascii_case("content-type");
+        if request.method == "POST"
+            && !matches!(request.body, HttpBody::Empty)
+            && !request.headers.iter().any(typed)
+        {
+            ns.setValue_forHTTPHeaderField(
+                Some(&NSString::from_str("application/octet-stream")),
+                &NSString::from_str("Content-Type"),
+            );
+        }
         let mut writer = None;
         match &request.body {
             HttpBody::Empty => {}
@@ -428,5 +442,74 @@ impl Delegate {
         let this = Self::alloc().set_ivars(DelegateIvars { follow });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    /// The `Content-Type` a server on this machine is sent with a request of
+    /// `method` and `body` (streamed when `stream`).
+    fn sent_type(method: &str, body: &[u8], stream: bool, named: Option<&str>) -> Option<String> {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let mut request = HttpRequest::new(method, url);
+        request.headers = named
+            .map(|v| ("content-type".to_owned(), v.to_owned()))
+            .into_iter()
+            .collect();
+        request.body = match stream {
+            true => HttpBody::Stream,
+            false if body.is_empty() => HttpBody::Empty,
+            false => HttpBody::Bytes(body.to_vec()),
+        };
+        let mut task = UrlSessionNetwork::new().fetch(request, Box::new(|_| {}));
+        if stream {
+            task.send(body.to_vec());
+            task.finish();
+        }
+        let (mut socket, _) = server.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let (mut sent, mut length) = (None, 0);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let Some((name, value)) = line.trim_end().split_once(": ") else {
+                if line.trim_end().is_empty() {
+                    break;
+                }
+                continue;
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "content-type" => sent = Some(value.to_owned()),
+                "content-length" => length = value.parse().unwrap(),
+                _ => {}
+            }
+        }
+        reader.take(length).read_to_end(&mut Vec::new()).unwrap();
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        sent
+    }
+
+    /// CFNetwork calls a `POST` body without a type a submitted form.
+    #[test]
+    fn a_body_without_a_type_is_not_sent_as_a_form() {
+        let bytes = Some("application/octet-stream".to_owned());
+        assert_eq!(sent_type("POST", &[1, 2], false, None), bytes);
+        assert_eq!(sent_type("POST", &[1, 2], true, None), bytes);
+        // A type the app names stays, and no other request gets one.
+        let named = "application/x-protobuf";
+        assert_eq!(
+            sent_type("POST", &[1, 2], false, Some(named)).as_deref(),
+            Some(named)
+        );
+        assert_eq!(sent_type("PUT", &[1, 2], false, None), None);
+        assert_eq!(sent_type("POST", &[], false, None), None);
     }
 }

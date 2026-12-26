@@ -665,6 +665,9 @@ pub fn drop_point(doc: &Node, pos: usize, slice: &Slice) -> Option<usize> {
     if slice.content.size() == 0 {
         return Some(pos);
     }
+    if !slice.opens_its_content() {
+        return None;
+    }
     let mut content = slice.content.clone();
     for _ in 0..slice.open_start {
         content = content.child(0).content().clone();

@@ -54,6 +54,25 @@ fn has_children(node: &Node) -> bool {
     node.children().is_some_and(|children| !children.is_empty())
 }
 
+/// The positions in `node` moved `offset` bytes and `lines` lines on.
+pub(crate) fn shift(node: &mut Node, offset: usize, lines: usize) {
+    if offset == 0 && lines == 0 {
+        return;
+    }
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if let Some(position) = node.position_mut() {
+            for point in [&mut position.start, &mut position.end] {
+                point.offset += offset;
+                point.line += lines;
+            }
+        }
+        if let Some(children) = node.children_mut() {
+            stack.extend(children.iter_mut());
+        }
+    }
+}
+
 /// The text of `nodes`, as `to_string` gives it (literals' values in order,
 /// parents' children, nothing for voids), walked with a stack of its own.
 pub(crate) fn plain_text(nodes: &[Node]) -> String {

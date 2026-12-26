@@ -1,198 +1,290 @@
 {
   "dark": {
     "card": {
-      "backgroundImage": "linear-gradient(180deg, #1f2228 0%, #1f2228 100%)",
-      "boxShadow": "0 1px 0 rgba(0,0,0,0.35)"
+      "backgroundImage": "linear-gradient(180deg, #131716 0%, #111414 100%)",
+      "boxShadow": "none"
     },
     "inset": {
-      "boxShadow": "inset 0 1px 1px rgba(0,0,0,0.2)"
+      "boxShadow": "none"
     },
     "field": {
       "boxShadow": "none"
     },
     "raised": {
-      "backgroundColor": "#33353b",
-      "backgroundImage": "linear-gradient(180deg, #33353b 0%, #33353b 100%)",
-      "boxShadow": "inset 0 0 0 1px rgba(255,255,255,0.06), inset 0 1px 1px rgba(255,255,255,0.08), 0 1px 1px rgba(0,0,0,0.12)",
-      "borderColor": "rgba(0,0,0,0.5)"
+      "backgroundColor": "#1f2423",
+      "backgroundImage": "linear-gradient(180deg, #222726 0%, #1b201f 100%)",
+      "boxShadow": "inset 1px 1px 0 rgba(255,255,255,0.08), 0 1px 2px rgba(0,0,0,0.4)",
+      "borderColor": "rgba(255,255,255,0.11)"
     },
     "hover": {
-      "backgroundColor": "#383a40",
-      "backgroundImage": "linear-gradient(180deg, #383a40 0%, #383a40 100%)",
-      "boxShadow": "inset 0 0 0 1px rgba(255,255,255,0.07), inset 0 1px 1px rgba(255,255,255,0.09), 0 1px 1px rgba(0,0,0,0.12)",
-      "borderColor": "rgba(0,0,0,0.5)"
+      "backgroundColor": "#262c2a",
+      "backgroundImage": "linear-gradient(180deg, #292f2d 0%, #222826 100%)",
+      "boxShadow": "inset 1px 1px 0 rgba(255,255,255,0.08), 0 1px 2px rgba(0,0,0,0.4)",
+      "borderColor": "rgba(255,255,255,0.14)"
     },
     "pressed": {
-      "backgroundColor": "#2e3036",
-      "backgroundImage": "linear-gradient(180deg, #2e3036 0%, #2e3036 100%)",
-      "boxShadow": "inset 0 1px 1px rgba(0,0,0,0.18)",
-      "borderColor": "rgba(0,0,0,0.5)"
+      "backgroundColor": "#161b1a",
+      "backgroundImage": "linear-gradient(180deg, #161b1a 0%, #161b1a 100%)",
+      "boxShadow": "inset 0 1px 2px rgba(0,0,0,0.35)",
+      "borderColor": "rgba(255,255,255,0.1)"
     },
     "light": {
-      "backgroundColor": "#c4ec6a",
-      "backgroundImage": "linear-gradient(180deg, #c4ec6a 0%, #c4ec6a 100%)",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.55), inset 0 -1px 0 rgba(40,60,0,0.16), 0 1px 0 rgba(0,0,0,0.35)",
-      "borderColor": "#b0d956"
+      "backgroundColor": "#62dc2e",
+      "backgroundImage": "linear-gradient(180deg, #62dc2e 0%, #62dc2e 100%)",
+      "boxShadow": "none",
+      "borderColor": "#62dc2e"
     },
     "accent": {
-      "backgroundColor": "#c4ec6a",
-      "backgroundImage": "linear-gradient(180deg, #c4ec6a 0%, #c4ec6a 100%)",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.55), inset 0 -1px 0 rgba(40,60,0,0.16), 0 1px 0 rgba(0,0,0,0.35)",
-      "borderColor": "#b0d956"
+      "backgroundColor": "#64e437",
+      "backgroundImage": "linear-gradient(180deg, #7eef4f 0%, #57d92b 100%)",
+      "boxShadow": "inset 0 1px 0 rgba(244,255,232,0.5)",
+      "borderColor": "rgba(64,186,28,0.9)"
     },
     "track": {
-      "boxShadow": "inset 0 1px 1px rgba(0,0,0,0.25)",
-      "borderColor": "#3d4046"
+      "boxShadow": "inset 0 1px 2px rgba(0,0,0,0.35)",
+      "borderColor": "rgba(255,255,255,0.09)"
     },
     "fill": {
-      "backgroundImage": "linear-gradient(180deg, #c3ea6c 0%, #b4dc58 100%)",
-      "borderColor": "#8db536",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.3)"
+      "backgroundImage": "linear-gradient(180deg, #82e64c 0%, #54cc24 60%, #43b817 100%)",
+      "borderColor": "rgba(171,255,120,0.24)",
+      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.35)"
     },
     "knob": {
-      "backgroundColor": "#e4e5e8",
-      "backgroundImage": "linear-gradient(180deg, #eceef0 0%, #d6d8dc 100%)",
-      "boxShadow": "0 1px 1px rgba(0,0,0,0.45)",
-      "borderColor": "#c6c8cc"
+      "backgroundColor": "#f7f9f8",
+      "backgroundImage": "linear-gradient(180deg, #f7f9f8 0%, #f7f9f8 100%)",
+      "boxShadow": "0 0.5px 2px rgba(0,0,0,0.35)",
+      "borderColor": "rgba(0,0,0,0)"
     },
     "knobOn": {
-      "backgroundColor": "#ffffff",
-      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #f7f9f2 100%)",
-      "boxShadow": "0 1px 0 rgba(60,90,0,0.18)",
-      "borderColor": "#8db536"
+      "backgroundColor": "#f7f9f8",
+      "backgroundImage": "linear-gradient(180deg, #f7f9f8 0%, #f7f9f8 100%)",
+      "boxShadow": "0 0.5px 2px rgba(0,0,0,0.35)",
+      "borderColor": "rgba(0,0,0,0)"
     },
     "pill": {
-      "backgroundColor": "#33353b",
-      "backgroundImage": "linear-gradient(180deg, #33353b 0%, #33353b 100%)",
-      "boxShadow": "inset 0 0 0 1px rgba(255,255,255,0.06), inset 0 1px 1px rgba(255,255,255,0.08), 0 1px 1px rgba(0,0,0,0.12)",
-      "borderColor": "rgba(0,0,0,0.5)"
+      "backgroundColor": "#2b3230",
+      "backgroundImage": "linear-gradient(180deg, #2b3230 0%, #2b3230 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(255,255,255,0)"
     },
     "thumb": {
-      "backgroundColor": "#16191f",
-      "backgroundImage": "linear-gradient(180deg, #16191f 0%, #16191f 100%)",
-      "boxShadow": "0 1px 2px rgba(0,0,0,0.10)",
-      "borderColor": "#16191f"
+      "backgroundColor": "#2b3230",
+      "backgroundImage": "linear-gradient(180deg, #2b3230 0%, #2b3230 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(255,255,255,0)"
     },
     "on": {
-      "backgroundColor": "#4b4f57",
-      "backgroundImage": "linear-gradient(180deg, #4b4f57 0%, #4b4f57 100%)",
-      "boxShadow": "inset 0 0 0 1px rgba(255,255,255,0.10), inset 0 1px 1px rgba(255,255,255,0.12), 0 1px 1px rgba(0,0,0,0.12)",
-      "borderColor": "rgba(0,0,0,0.5)"
+      "backgroundColor": "#323937",
+      "backgroundImage": "linear-gradient(180deg, #323937 0%, #323937 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(255,255,255,0)"
     },
     "chip": {
-      "boxShadow": "0 1px 0 rgba(0,0,0,0.3)"
+      "boxShadow": "none"
     },
     "glass": {
-      "backgroundColor": "rgba(31,34,40,0.78)",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.06), 0 1px 0 rgba(0,0,0,0.4)",
-      "borderColor": "#31343a",
-      "backdropFilter": "blur(20px)"
+      "backgroundColor": "rgba(24,29,28,0.56)",
+      "boxShadow": "inset 1px 1.5px 0 rgba(255,255,255,0.22), inset -1px -1px 0 rgba(255,255,255,0.08), 0 18px 40px -16px rgba(0,0,0,0.8)",
+      "borderColor": "rgba(255,255,255,0.08)",
+      "backdropFilter": "blur(14px) saturate(1.5)"
     },
     "menu": {
-      "backgroundColor": "#1f2228",
-      "boxShadow": "0 1px 0 rgba(0,0,0,0.4), 0 16px 32px -10px rgba(0,0,0,0.6)",
-      "borderColor": "#31343a"
+      "backgroundColor": "#191d1c",
+      "boxShadow": "0 18px 40px -12px rgba(0,0,0,0.75)",
+      "borderColor": "rgba(255,255,255,0.1)"
     },
     "groove": {
-      "boxShadow": "0 1px 0 rgba(255,255,255,0.05)"
+      "boxShadow": "none"
+    },
+    "frost": {
+      "backgroundColor": "rgba(28,31,39,0.78)",
+      "backdropFilter": "blur(28px) saturate(1.7)"
+    },
+    "accentHover": {
+      "backgroundColor": "#71ec45",
+      "backgroundImage": "linear-gradient(180deg, #8ef562 0%, #64e437 100%)",
+      "boxShadow": "inset 0 1px 0 rgba(244,255,232,0.5)",
+      "borderColor": "rgba(64,186,28,0.9)"
+    },
+    "accentPressed": {
+      "backgroundColor": "#50cb28",
+      "backgroundImage": "linear-gradient(180deg, #55cf2d 0%, #4ac323 100%)",
+      "boxShadow": "inset 0 1px 0 rgba(244,255,232,0.16)",
+      "borderColor": "rgba(52,158,20,0.9)"
+    },
+    "danger": {
+      "backgroundColor": "#241e1e",
+      "backgroundImage": "linear-gradient(180deg, #2a2323 0%, #201a1a 100%)",
+      "boxShadow": "inset 0 1px 0 rgba(255,236,233,0.08)",
+      "borderColor": "rgba(255,190,184,0.17)"
+    },
+    "dangerPressed": {
+      "backgroundColor": "#2a1e1d",
+      "backgroundImage": "linear-gradient(180deg, #2a1e1d 0%, #2b1f1e 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(255,190,184,0.2)"
+    },
+    "clear": {
+      "backgroundColor": "#202624",
+      "backgroundImage": "linear-gradient(180deg, #262d2a 0%, #1c2220 100%)",
+      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.09)",
+      "borderColor": "rgba(214,232,224,0.15)"
+    },
+    "clearHover": {
+      "backgroundColor": "#28302d",
+      "backgroundImage": "linear-gradient(180deg, #2f3734 0%, #252c29 100%)",
+      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.1)",
+      "borderColor": "rgba(214,232,224,0.2)"
+    },
+    "clearPressed": {
+      "backgroundColor": "#1a1f1d",
+      "backgroundImage": "linear-gradient(180deg, #1a1f1d 0%, #1b201e 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(214,232,224,0.15)"
     }
   },
   "light": {
     "card": {
       "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #ffffff 100%)",
-      "boxShadow": "0 1px 0 rgba(10,15,25,0.04)"
+      "boxShadow": "0 1px 2px rgba(14,24,20,0.03)"
     },
     "inset": {
-      "boxShadow": "inset 0 1px 1px rgba(10,15,25,0.03)"
+      "boxShadow": "none"
     },
     "field": {
       "boxShadow": "none"
     },
     "raised": {
-      "backgroundColor": "#f3f4f7",
-      "backgroundImage": "linear-gradient(180deg, #f3f4f7 0%, #f3f4f7 100%)",
-      "boxShadow": "inset 0 1px 0 #ffffff, inset 0 2px 0 rgba(255,255,255,0.6), 0 1px 0 rgba(10,15,25,0.05)",
-      "borderColor": "#cacbcd"
+      "backgroundColor": "#fcfdfc",
+      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #fafbfa 100%)",
+      "boxShadow": "0 1px 2px rgba(14,24,20,0.05)",
+      "borderColor": "rgba(14,24,20,0.13)"
     },
     "hover": {
-      "backgroundColor": "#f8f8fb",
-      "backgroundImage": "linear-gradient(180deg, #f8f8fb 0%, #f8f8fb 100%)",
-      "boxShadow": "inset 0 1px 0 #ffffff, inset 0 2px 0 rgba(255,255,255,0.6), 0 1px 0 rgba(10,15,25,0.05)",
-      "borderColor": "#c6c7ca"
+      "backgroundColor": "#f5f7f6",
+      "backgroundImage": "linear-gradient(180deg, #f8faf9 0%, #f3f5f4 100%)",
+      "boxShadow": "0 1px 2px rgba(14,24,20,0.05)",
+      "borderColor": "rgba(14,24,20,0.13)"
     },
     "pressed": {
-      "backgroundColor": "#edeef1",
-      "backgroundImage": "linear-gradient(180deg, #edeef1 0%, #edeef1 100%)",
-      "boxShadow": "inset 0 1px 1px rgba(10,15,25,0.10)",
-      "borderColor": "#c1c2c4"
+      "backgroundColor": "#eef1f0",
+      "backgroundImage": "linear-gradient(180deg, #eef1f0 0%, #eef1f0 100%)",
+      "boxShadow": "inset 0 1px 2px rgba(14,24,20,0.06)",
+      "borderColor": "rgba(14,24,20,0.13)"
     },
     "light": {
-      "backgroundColor": "#b4e04a",
-      "backgroundImage": "linear-gradient(180deg, #b4e04a 0%, #b4e04a 100%)",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.55), inset 0 -1px 0 rgba(60,90,0,0.12), 0 1px 0 rgba(60,90,0,0.14)",
-      "borderColor": "#8cba22"
+      "backgroundColor": "#62dc2e",
+      "backgroundImage": "linear-gradient(180deg, #62dc2e 0%, #62dc2e 100%)",
+      "boxShadow": "none",
+      "borderColor": "#62dc2e"
     },
     "accent": {
-      "backgroundColor": "#b4e04a",
-      "backgroundImage": "linear-gradient(180deg, #b4e04a 0%, #b4e04a 100%)",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.55), inset 0 -1px 0 rgba(60,90,0,0.12), 0 1px 0 rgba(60,90,0,0.14)",
-      "borderColor": "#8cba22"
+      "backgroundColor": "#84e755",
+      "backgroundImage": "linear-gradient(180deg, #9bf06d 0%, #78e14a 100%)",
+      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.65), 0 1px 2px rgba(46,120,18,0.16)",
+      "borderColor": "rgba(78,182,38,0.75)"
     },
     "track": {
-      "boxShadow": "inset 0 1px 1px rgba(10,15,25,0.05)",
-      "borderColor": "#cacbcd"
+      "boxShadow": "inset 0 1px 2px rgba(14,24,20,0.08)",
+      "borderColor": "rgba(14,24,20,0.1)"
     },
     "fill": {
-      "backgroundImage": "linear-gradient(180deg, #a2d33c 0%, #8fc21f 100%)",
-      "borderColor": "#8cba22",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.3)"
+      "backgroundImage": "linear-gradient(180deg, #91ec58 0%, #5dd02a 60%, #50c51f 100%)",
+      "borderColor": "rgba(40,132,8,0.55)",
+      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.45)"
     },
     "knob": {
       "backgroundColor": "#ffffff",
-      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #f2f3f6 100%)",
-      "boxShadow": "0 1px 0 rgba(10,15,25,0.08)",
-      "borderColor": "#c1c2c4"
+      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #ffffff 100%)",
+      "boxShadow": "0 0 0 0.5px rgba(14,24,20,0.1), 0 0.5px 2px rgba(14,24,20,0.2)",
+      "borderColor": "rgba(0,0,0,0)"
     },
     "knobOn": {
       "backgroundColor": "#ffffff",
-      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #f7f9f2 100%)",
-      "boxShadow": "0 1px 0 rgba(60,90,0,0.18)",
-      "borderColor": "#8fb536"
+      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #ffffff 100%)",
+      "boxShadow": "0 0 0 0.5px rgba(14,24,20,0.1), 0 0.5px 2px rgba(14,24,20,0.2)",
+      "borderColor": "rgba(0,0,0,0)"
     },
     "pill": {
-      "backgroundColor": "#f3f4f7",
-      "backgroundImage": "linear-gradient(180deg, #f3f4f7 0%, #f3f4f7 100%)",
-      "boxShadow": "inset 0 1px 0 #ffffff, inset 0 2px 0 rgba(255,255,255,0.6), 0 1px 0 rgba(10,15,25,0.05)",
-      "borderColor": "#cacbcd"
+      "backgroundColor": "#ffffff",
+      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #ffffff 100%)",
+      "boxShadow": "0 1px 2px rgba(14,24,20,0.08)",
+      "borderColor": "rgba(14,24,20,0.06)"
     },
     "thumb": {
       "backgroundColor": "#ffffff",
       "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #ffffff 100%)",
-      "boxShadow": "0 1px 2px rgba(10,15,25,0.10)",
-      "borderColor": "#ffffff"
+      "boxShadow": "0 1px 2px rgba(14,24,20,0.08)",
+      "borderColor": "rgba(14,24,20,0.06)"
     },
     "on": {
-      "backgroundColor": "#dbdce0",
-      "backgroundImage": "linear-gradient(180deg, #dbdce0 0%, #dbdce0 100%)",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.35), 0 1px 0 rgba(10,15,25,0.05)",
-      "borderColor": "#c1c2c4"
+      "backgroundColor": "#dfe4e1",
+      "backgroundImage": "linear-gradient(180deg, #dfe4e1 0%, #dfe4e1 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(14,24,20,0)"
     },
     "chip": {
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.65)"
+      "boxShadow": "none"
     },
     "glass": {
-      "backgroundColor": "rgba(248,248,251,0.8)",
-      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.9), 0 1px 0 rgba(10,15,25,0.04)",
-      "borderColor": "#cacbcd",
-      "backdropFilter": "blur(20px)"
+      "backgroundColor": "rgba(255,255,255,0.52)",
+      "boxShadow": "inset 1px 1.5px 0 rgba(255,255,255,0.95), inset -1px -1px 0 rgba(255,255,255,0.55), 0 14px 30px -14px rgba(14,24,20,0.24)",
+      "borderColor": "rgba(14,24,20,0.09)",
+      "backdropFilter": "blur(14px) saturate(1.5)"
     },
     "menu": {
-      "backgroundColor": "#f8f8fb",
-      "boxShadow": "0 1px 0 rgba(10,15,25,0.04), 0 12px 28px -10px rgba(10,15,25,0.22)",
-      "borderColor": "#cacbcd"
+      "backgroundColor": "#ffffff",
+      "boxShadow": "0 1px 2px rgba(14,24,20,0.05), 0 14px 32px -10px rgba(14,24,20,0.18)",
+      "borderColor": "rgba(14,24,20,0.09)"
     },
     "groove": {
-      "boxShadow": "0 1px 0 #ffffff"
+      "boxShadow": "none"
+    },
+    "frost": {
+      "backgroundColor": "rgba(255,255,255,0.78)",
+      "backdropFilter": "blur(28px) saturate(1.7)"
+    },
+    "accentHover": {
+      "backgroundColor": "#90ed62",
+      "backgroundImage": "linear-gradient(180deg, #a8f57d 0%, #84e755 100%)",
+      "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.65), 0 1px 2px rgba(46,120,18,0.16)",
+      "borderColor": "rgba(78,182,38,0.75)"
+    },
+    "accentPressed": {
+      "backgroundColor": "#74d847",
+      "backgroundImage": "linear-gradient(180deg, #76da4a 0%, #70d443 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(68,164,32,0.75)"
+    },
+    "danger": {
+      "backgroundColor": "#fefbfa",
+      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #fdf7f6 100%)",
+      "boxShadow": "0 1px 2px rgba(60,20,16,0.05)",
+      "borderColor": "rgba(150,70,62,0.22)"
+    },
+    "dangerPressed": {
+      "backgroundColor": "#f9ebe9",
+      "backgroundImage": "linear-gradient(180deg, #f9ebe9 0%, #faeeec 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(150,60,54,0.26)"
+    },
+    "clear": {
+      "backgroundColor": "#fcfdfc",
+      "backgroundImage": "linear-gradient(180deg, #ffffff 0%, #f8faf9 100%)",
+      "boxShadow": "0 1px 2px rgba(14,40,24,0.06)",
+      "borderColor": "rgba(70,92,83,0.2)"
+    },
+    "clearHover": {
+      "backgroundColor": "#f5f8f6",
+      "backgroundImage": "linear-gradient(180deg, #f9fbfa 0%, #f1f4f3 100%)",
+      "boxShadow": "0 1px 2px rgba(14,40,24,0.06)",
+      "borderColor": "rgba(70,92,83,0.25)"
+    },
+    "clearPressed": {
+      "backgroundColor": "#ebefed",
+      "backgroundImage": "linear-gradient(180deg, #ebefed 0%, #edf1ef 100%)",
+      "boxShadow": "none",
+      "borderColor": "rgba(70,92,83,0.25)"
     }
   }
 }

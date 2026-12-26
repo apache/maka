@@ -258,13 +258,25 @@ async fn selected_json(
     Ok(FieldSource::new(format, bytes))
 }
 
-pub(super) async fn write_bytes(
+pub(super) async fn write_sanitized_bytes(
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     bytes: &[u8],
     stop: &CancellationToken,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
+    let mut sanitized = Vec::new();
     for chunk in bytes.chunks(32 * 1024) {
+        let chunk = if chunk.contains(&0) {
+            sanitized.clear();
+            sanitized.extend(
+                chunk
+                    .iter()
+                    .map(|&byte| if byte == 0 { b'?' } else { byte }),
+            );
+            sanitized.as_slice()
+        } else {
+            chunk
+        };
         tokio::select! {
             biased;
             () = stop.cancelled() => return Err("agent_history_cancelled".into()),
@@ -321,7 +333,7 @@ pub(super) async fn write_json(
             let Some(chunk) = chunk else {
                 return Ok(());
             };
-            write_bytes(writer, &chunk, stop).await?;
+            write_sanitized_bytes(writer, &chunk, stop).await?;
         }
     }
     .await;
@@ -843,7 +855,7 @@ pub(super) async fn write_field(
     match field {
         projection::Field::Text(body) => {
             for chunk in body.chunks() {
-                write_bytes(writer, chunk.as_bytes(), stop).await?;
+                write_sanitized_bytes(writer, chunk.as_bytes(), stop).await?;
             }
             Ok(())
         }
@@ -864,7 +876,8 @@ pub(super) async fn write_field(
                     .read_chunk(buffer)
                     .await
                     .map_err(|error| error.to_string())?;
-                write_bytes(writer, &read.buffer.as_ref()[..read.bytes_read], stop).await?;
+                write_sanitized_bytes(writer, &read.buffer.as_ref()[..read.bytes_read], stop)
+                    .await?;
                 buffer = read.buffer;
                 if read.eof {
                     return Ok(());

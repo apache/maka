@@ -97,7 +97,7 @@ public final class SelectionGeometryTest extends android.app.Instrumentation {
 
     /** One run over all of {@link #TEXT}: the text of a `<Text>` without spans. */
     private static Object prepare() {
-        int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
+        int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0, -1};
         float[] floats = {16, 0, 0, 0, 0, 0, 0, 0, 0};
         return TextLayouts.prepare(TEXT, ints, floats, new String[0], TextLayouts.ALIGN_LEFT, 0, 0, DENSITY, 0, 0, 0, 0, 0,
                 new float[0], null, 400, false, 16, 0);
@@ -105,11 +105,11 @@ public final class SelectionGeometryTest extends android.app.Instrumentation {
 
     /** {@code text} in runs: {start, end, size (sp), weight, letter spacing (sp)} each. */
     private static Object prepare(String text, int align, float indent, float[][] runs) {
-        int[] ints = new int[runs.length * 11];
+        int[] ints = new int[runs.length * 12];
         float[] floats = new float[runs.length * 9];
         for (int i = 0; i < runs.length; i++) {
-            int[] run = {(int) runs[i][0], (int) runs[i][1], (int) runs[i][3], 0, 0xff000000, 0, -1, -1, 0, 0, 0};
-            System.arraycopy(run, 0, ints, i * 11, 11);
+            int[] run = {(int) runs[i][0], (int) runs[i][1], (int) runs[i][3], 0, 0xff000000, 0, -1, -1, 0, 0, 0, -1};
+            System.arraycopy(run, 0, ints, i * 12, 12);
             floats[i * 9] = runs[i][2];
             floats[i * 9 + 2] = runs[i][4];
         }

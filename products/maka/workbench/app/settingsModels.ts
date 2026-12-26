@@ -24,7 +24,7 @@ import type {
   SettingsModelsRead,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host } from './host';
-import { UiError } from './text';
+import { UiError } from './text-value.ts';
 
 export const settingsModelKey = (selection: Pick<ModelSelection, 'connectionId' | 'modelId'>) =>
   JSON.stringify([selection.connectionId, selection.modelId]);

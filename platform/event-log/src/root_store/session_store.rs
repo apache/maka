@@ -67,11 +67,12 @@ impl SessionStore {
         session: &str,
         provider_prefix: &str,
         offset: u64,
+        visibility: Option<maka_plugin_core::shell_run::ShellVisibility>,
     ) -> Result<ShellResourcePage, StoreError> {
         self.check_session(session)?;
         self.scoped()
             .await?
-            .query_shell_catalog(session, provider_prefix, offset)
+            .query_shell_catalog(session, provider_prefix, offset, visibility)
             .await
     }
     pub async fn change_session_archived<T: serde::de::DeserializeOwned + Send + 'static>(

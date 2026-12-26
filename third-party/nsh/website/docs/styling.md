@@ -264,6 +264,19 @@ Colors mix between stops as in CSS: in the space a gradient names (`linear-gradi
 
 Text elements do not draw gradients on iOS.
 
+### Gradient text
+
+`backgroundClip: "text"` draws the background only inside the glyphs of the text it is set on; set it on the `Text` itself, not on a container around it. With a transparent text color, the gradient becomes the text's color. In Rust it is `.bg_clip_text()`; in classes, `bg-clip-text`:
+
+```tsx
+<Text style={{ color: "transparent", backgroundImage: "linear-gradient(90deg, #54aeff, #8250df)", backgroundClip: "text" }}>
+  Gradient
+</Text>
+<Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
+```
+
+GPUI cannot fill glyphs with a gradient: it draws the text in the gradient's first visible color, and no box behind it. Windows fills the glyphs with the top gradient layer only. In a terminal each character takes the gradient's color at its place.
+
 ## Filters and blending
 
 | Property | Value | Rust |
@@ -479,7 +492,7 @@ Each is a property of its own, as with classes: a style's `scale` replaces a `sc
 
 Rust's `.perspective(..)` is CSS's `perspective` property, as Tailwind's `perspective-*`: it gives the view's children their depth, while the `perspective()` function of a `transform` applies to the view's own transform. `transformOrigin` takes keywords, percentages and lengths (`"top left"`, `"50% 0"`, `[10, 20]`; `.origin_top_left()`, `.transform_origin(..)` in Rust); the default is the center. Transforms do not affect layout: siblings are placed as if the view were untransformed.
 
-Android has no skew transforms. GPUI cannot turn an image's pixels: a rotated or skewed `Image` is drawn upright at its own size, centered where it would be.
+Android draws skews from Android 10. GPUI cannot turn an image's pixels: a rotated or skewed `Image` is drawn upright at its own size, centered where it would be.
 
 ## Transitions
 
@@ -527,7 +540,8 @@ A `cubic-bezier()` whose `y` goes past 0..1 overshoots, as in CSS (`"cubic-bezie
 the transition on a spring's physics instead: its stiffness, its damping (the coefficient, not a ratio) and its mass
 (1 when left out), from rest. A spring times itself, lasting until it settles, so `transitionDuration` is not used;
 `"spring(620, 36)"` passes its target by about 4% and settles in about 380 ms. The class is `ease-spring-[620,36]`
-(`ease-spring-[620,36,1]` with the mass), and a popup's exit waits for its spring as for any transition.
+(`ease-spring-[620,36,1]` with the mass), and a popup's exit waits for its spring as for any transition. A
+spring that interrupts another keeps its speed: a panel sent back halfway slows down and turns.
 
 ```tsx tabs
 <View class="transition-transform ease-spring-[620,36]" style={{ scale: open() ? 1 : 0.95 }} />

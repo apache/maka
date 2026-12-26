@@ -48,8 +48,8 @@ An embedded app has these limits:
 (including the rendering it causes), bind one list row, run one timer, run one frame's `requestAnimationFrame`
 callbacks, drain the microtask queue. A long-running app never accumulates time toward a limit; only a single call
 that does not return in time is interrupted. Calls nested inside another share the outer call's budget.
-A call is charged the time it runs: its thread's CPU time on Linux, Android, macOS and iOS, monotonic time on
-Windows and the web. Time the system keeps the app frozen or suspended in the background, or waiting for a CPU, is not
+A call is charged the time it runs: its thread's CPU time on Linux, Android, macOS, iOS and Windows, and monotonic
+time on the web. Time the system keeps the app frozen or suspended in the background, or waiting for a CPU, is not
 the call's.
 
 An interrupted call ends with an exception that no `catch` can swallow, and the error is reported with the budget it
@@ -232,6 +232,8 @@ The page's own subresources (its scripts, images, XHRs) are the web content's bu
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
+Pages of a URL scheme the app serves itself need no host either: a web view may show those of the scheme your app
+[opened in it](./web-view-and-video.md#pages-the-app-ships).
 
 A page may show and download a `blob:` URL it made (`URL.createObjectURL`, a `<a download>` link): a blob URL
 embeds the origin of the document that made it, so it is allowed when that origin is a host in `hosts`, and a
@@ -391,6 +393,7 @@ if (host.available()) {
 | `Image.getSize`, `Image.prefetch` | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"network"` and `resource` the URL; the image is never requested. |
 | Remote image, video source, web view source or `html` | Nothing is shown, and the element's `onError` reports it with `code` `"ERR_ACCESS_DENIED"`. A web view's navigation to a host not granted is cancelled and reported the same way. |
 | Status bar change, canvas image | Nothing changes or is drawn; the refusal is logged. |
+| A notification's `icon` | The notification shows without it; the refusal is logged. |
 | Clipboard | Every function of `Clipboard` rejects with `ERR_ACCESS_DENIED`, `permission` `"clipboard"` and `resource` `""`; the system clipboard is never touched. |
 | Picker & FileDialog | `Picker.pickImages`, `Picker.pickFiles`, and `nsh/desktop`'s `FileDialog` methods show nothing and reject with `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`. |
 | Share | `Share.available()` resolves `false` and `Share.show` shows nothing and rejects with `ERR_ACCESS_DENIED`, `permission` `"share"` and `resource` `""`. |

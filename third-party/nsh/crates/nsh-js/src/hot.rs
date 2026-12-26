@@ -20,9 +20,13 @@
 //! components whose code changed render again, and a navigator keeps its
 //! screens. Other `mount` calls of a module that runs again are undone, from
 //! the first one that differs, and made anew.
+//!
+//! The effects a module's top-level code made are disposed before it runs
+//! again (`undo_on_rerun`), its computeds and resources stopped once nothing
+//! follows them (`park_on_rerun`).
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::CString,
     rc::Rc,
@@ -78,6 +82,11 @@ struct Inner {
     /// Module id -> functions undoing what its top-level code did
     /// (`undo_on_rerun`), called before it runs again.
     undo: HashMap<String, Vec<V>>,
+    /// Module id -> the memos its last run made at its top level
+    /// (`park_on_rerun`).
+    memos: HashMap<String, Vec<Memo>>,
+    /// Those of the runs before (`park_superseded`).
+    superseded: Vec<Memo>,
     /// Module id -> what its `mount` calls mounted.
     renders: HashMap<String, Vec<Render>>,
     /// Module id -> the renders of its previous run, while it runs again:
@@ -93,6 +102,15 @@ struct Inner {
     forced: bool,
     /// Components to render again once the update ran.
     stale: Vec<String>,
+}
+
+/// A memo a module's top-level code made: a `computed`, or what runs a
+/// `resource`.
+pub(crate) struct Memo {
+    pub(crate) id: u32,
+    pub(crate) generation: u32,
+    /// The root of a resource's loads, which goes when the memo is parked.
+    pub(crate) loads: Option<Rc<Cell<u32>>>,
 }
 
 /// A `mount` call.
@@ -215,6 +233,35 @@ pub(crate) fn undo_on_rerun(cx: Ctx, f: V) {
     });
 }
 
+/// `memo` was made by the module running now, at its top level. Once the
+/// module ran again, the memo goes on only while something follows it: a
+/// component whose code did not change still shows what the old code computes,
+/// and a signal kept with its value may hold the memo.
+pub(crate) fn park_on_rerun(cx: Ctx, memo: Memo) {
+    with(cx, |h| {
+        if let Some(id) = h.current.clone() {
+            h.memos.entry(id).or_default().push(memo);
+        }
+    });
+}
+
+/// Parks the memos of earlier runs that nothing follows, once the stale
+/// components follow the new ones. What still reads a parked one (a timer, a
+/// press) gets its current value.
+fn park_superseded(cx: Ctx) {
+    let mut memos = with(cx, |h| std::mem::take(&mut h.superseded));
+    memos.retain(|memo| crate::reactive::is_live(cx, memo));
+    // One that parks may be all that followed another, made before it. Each
+    // parks once: a load that ends may read its resource, which starts it.
+    let mut going: Vec<&Memo> = memos.iter().rev().collect();
+    let mut before = usize::MAX;
+    while going.len() < before {
+        before = going.len();
+        going.retain(|memo| !crate::reactive::park(cx, memo));
+    }
+    with(cx, |h| h.superseded.append(&mut memos));
+}
+
 /// Whether a module's top-level code runs now (in a development bundle).
 pub(crate) fn running(cx: Ctx) -> bool {
     with(cx, |h| h.current.is_some())
@@ -313,6 +360,7 @@ native! {
             h.entry = Some(entry.clone());
             h.natives = V::dup(cx, args.get(1));
         });
+        crate::dom::push_op(cx, nsh_core::Op::TakeHotUpdates).map_err(|_| js::Throw)?;
         load(cx, &entry)?;
         Ok(ready(cx, &entry).unwrap_or_else(V::undefined))
     }
@@ -340,6 +388,9 @@ native! {
         let Some(order) = with(cx, |h| affected(h, changed)) else {
             return Ok(V::bool(false));
         };
+        // The input being typed in keeps the focus (the core's
+        // `hot_focus.rs`).
+        crate::dom::push_op(cx, nsh_core::Op::HotUpdate).map_err(|_| js::Throw)?;
         // A module that awaits runs the rest later: what fails then is
         // reported (the update was applied).
         if let Some(rest) = rerun(cx, Rc::from(order), 0, Rc::new(defined))? {
@@ -385,6 +436,7 @@ fn rerun(cx: Ctx, order: Rc<[String]>, from: usize, defined: Rc<BTreeSet<String>
             crate::reactive::set_signal(cx, version.raw(), qjs::JS_NewFloat64(n + 1.0));
         }
     });
+    park_superseded(cx);
     Ok(None)
 }
 
@@ -560,6 +612,8 @@ fn evaluate(cx: Ctx, id: &str) -> R<Option<V>> {
         // replaced by this run's `mount` calls (`reuse`).
         let previous = h.renders.remove(id).unwrap_or_default();
         h.pending.insert(id.to_owned(), previous);
+        let memos = h.memos.remove(id).unwrap_or_default();
+        h.superseded.extend(memos);
         Some((factory, module.exports.clone_ref(), h.fixed.contains(id)))
     }) else {
         return Err(type_error(cx, &format!("nsh hot: no module {id}")));
@@ -812,7 +866,7 @@ native! {
         let proxy = {
             let key = key.clone();
             closure(cx, vec![version.clone_ref()], move |cx, captures, args| {
-                render(cx, &key, captures[0].raw(), args.get(0))
+                render(cx, &key, captures[0].raw(), &args)
             })?
         };
         let name = js::to_string(cx, args.get(1))?;
@@ -833,28 +887,29 @@ native! {
 }
 
 /// A proxy's render: a memo of the component's implementation now, run
-/// again when its version changes.
-fn render(cx: Ctx, key: &str, version: Raw, props: Raw) -> R<V> {
+/// again when its version changes. It gets every argument of the call: a
+/// helper with a component's name may be called directly, with more than
+/// its props.
+fn render(cx: Ctx, key: &str, version: Raw, args: &Args<'_>) -> R<V> {
     let key = key.to_owned();
-    let run = closure(
-        cx,
-        vec![V::dup(cx, version), V::dup(cx, props)],
-        move |cx, captures, _| {
-            js::call(cx, captures[0].raw(), UNDEFINED, &[])?;
-            let Some(fun) = with(cx, |h| h.components.get(&key).map(|c| c.fun.clone_ref())) else {
-                return Ok(V::undefined());
-            };
-            let out = crate::reactive::untracked_with(cx, || {
-                js::call(cx, fun.raw(), UNDEFINED, &[captures[1].raw()])
-            });
-            // A component that throws reports the error and renders
-            // nothing, ready for the fix.
-            Ok(out.unwrap_or_else(|_| {
-                js::report_exception(cx);
-                V::undefined()
-            }))
-        },
-    )?;
+    let captures = std::iter::once(version)
+        .chain((0..args.len()).map(|i| args.get(i)))
+        .map(|value| V::dup(cx, value))
+        .collect();
+    let run = closure(cx, captures, move |cx, captures, _| {
+        js::call(cx, captures[0].raw(), UNDEFINED, &[])?;
+        let Some(fun) = with(cx, |h| h.components.get(&key).map(|c| c.fun.clone_ref())) else {
+            return Ok(V::undefined());
+        };
+        let args: Vec<Raw> = captures[1..].iter().map(V::raw).collect();
+        let out = crate::reactive::untracked_with(cx, || js::call(cx, fun.raw(), UNDEFINED, &args));
+        // A component that throws reports the error and renders
+        // nothing, ready for the fix.
+        Ok(out.unwrap_or_else(|_| {
+            js::report_exception(cx);
+            V::undefined()
+        }))
+    })?;
     let memo = crate::reactive::memo(cx, run.take(), false);
     V::checked(cx, crate::reactive::finish_value(cx, memo))
 }

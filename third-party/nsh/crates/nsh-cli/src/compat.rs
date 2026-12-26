@@ -32,7 +32,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 
 use anyhow::{Context as _, bail};
@@ -149,7 +149,7 @@ struct Package {
 /// The package whose manifest is in `dir`, by `cargo metadata`.
 fn package(dir: &Path) -> anyhow::Result<Package> {
     let manifest = dir.join("Cargo.toml");
-    let output = Command::new(rust_app::cargo())
+    let output = rust_app::cargo_command()
         .args([
             "metadata",
             "--no-deps",
@@ -794,7 +794,7 @@ fn fresh(committed: Option<&Record>, files: &[(String, String)], since: &str) ->
 /// The files `cargo package` puts in the crate in `dir`.
 fn packaged(dir: &Path) -> anyhow::Result<String> {
     let manifest = dir.join("Cargo.toml");
-    let output = Command::new(rust_app::cargo())
+    let output = rust_app::cargo_command()
         .args(["package", "--list", "--allow-dirty", "--manifest-path"])
         .arg(&manifest)
         .current_dir(dir)

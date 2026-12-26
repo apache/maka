@@ -6,7 +6,7 @@ import { carouselArrowLook, CarouselDot, carouselDotItemLook, carouselPagination
 // over a shade at its foot. The arrows, the dots and the pill that springs
 // between them come from the shared look (`carouselArrowLook`,
 // `carouselPaginationLook`, `carouselDotItemLook`, `CarouselDot`): raised
-// arrows that sink a little while pressed, fade out with nothing to move to
+// arrows that lighten while pressed, fade out with nothing to move to
 // and take the palette's hover and focus ring.
 const shots: { photo: PhotoName; name: string; detail: string }[] = [
   { photo: "rays", name: "On the pad", detail: "Dusk at the launch site" },

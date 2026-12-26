@@ -6,7 +6,9 @@ use std::time::Duration;
 use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, MountItem, PayloadValue, ROOT_ID, Size,
     geometry::px,
-    notifications::{Notification, NotificationCommand as N, NotificationEvent as Field},
+    notifications::{
+        Notification, NotificationCommand as N, NotificationEvent as Field, NotificationPress,
+    },
 };
 use nsh_engine::{Bundle, Capabilities, Engine, EngineConfig};
 
@@ -17,7 +19,7 @@ import { mount, Notifications, signal, Text } from "nsh";
 function App() {
   const said = signal("");
   const say = (s) => said.set(`${said()} ${s}`);
-  Notifications.on("press", ({ id }) => say(`pressed:${id}`));
+  Notifications.on("press", ({ id, action }) => say(`pressed:${id}/${action}`));
   (async () => {
     await Notifications.setBadge(4);
     await Notifications.close("old");
@@ -28,6 +30,17 @@ function App() {
     say(`shown:${await Notifications.show({ id: "a", title: "T", body: "B" })}`);
     await Notifications.show({ id: "c", title: "T", sound: "https://x/y.caf" }).catch((e) => say(e.name));
     await Notifications.show({ id: "d", title: "T", sound: "asset:/sounds/ding.caf" });
+    await Notifications.show({ id: "e", title: "T", icon: { url: "asset:/ada.png", size: { width: 8, height: 8 }, scales: [1, 2] } });
+    const url = URL.createObjectURL(new Blob(["png"], { type: "image/png" }));
+    const blob = Notifications.show({ id: "f", title: "T", icon: url });
+    URL.revokeObjectURL(url);
+    await blob;
+    await Notifications.show({ id: "g", title: "T", icon: "" });
+    await Notifications.show({ id: "h", title: "T", icon: 3 }).catch((e) => say(e.name));
+    const actions = [{ id: "reply", label: "Reply" }];
+    for (const bad of [{ id: "", label: "L" }, { id: "x", label: "" }])
+      await Notifications.show({ id: "i", title: "T", actions: [bad] }).catch((e) => say(`action:${e.name}`));
+    await Notifications.show({ id: "reply-to", title: "T", actions });
     say(`silent:${await Notifications.show({ id: "b", title: "T", silent: true })}`);
   })();
   return <Text>{said()}</Text>;
@@ -80,7 +93,8 @@ fn bundle(app: &str, name: &str) -> Bundle {
 }
 
 /// Plays a platform that shows notifications until a text contains `end`,
-/// granting what is asked and pressing `a` once it shows.
+/// granting what is asked and pressing each notification that shows, on its
+/// first button when it has any.
 fn play(config: EngineConfig, end: &str) -> (String, Vec<N>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
@@ -110,7 +124,13 @@ fn play(config: EngineConfig, end: &str) -> (String, Vec<N>) {
                         ],
                         _ => vec![],
                     };
-                    let shown = matches!(command, N::Show { .. });
+                    let press = match &command {
+                        N::Show { notification, .. } => Some(NotificationPress::new(
+                            &*notification.id,
+                            notification.actions.first().map(|a| a.id.clone()),
+                        )),
+                        _ => None,
+                    };
                     commands.push(command);
                     if !answer.is_empty() {
                         control.dispatch_event(
@@ -119,14 +139,11 @@ fn play(config: EngineConfig, end: &str) -> (String, Vec<N>) {
                             EventPayload::Map(answer),
                         );
                     }
-                    if shown {
+                    if let Some(press) = press {
                         control.dispatch_event(
                             ROOT_ID,
                             EventKind::Notification,
-                            EventPayload::Map(vec![(
-                                Field::PRESSED,
-                                PayloadValue::Str("a".into()),
-                            )]),
+                            press.into_payload(),
                         );
                     }
                 }
@@ -158,8 +175,14 @@ fn the_platform_answers_the_app() {
         "{text}"
     );
     assert!(text.contains("shown:true RangeError"), "{text}");
+    assert!(text.contains("TypeError"), "{text}");
     assert!(text.contains("shown:true"), "{text}");
-    assert!(text.contains("pressed:a"), "{text}");
+    assert!(text.contains("pressed:a/null"), "{text}");
+    assert!(text.contains("pressed:reply-to/reply"), "{text}");
+    assert!(
+        text.contains("action:RangeError action:RangeError"),
+        "{text}"
+    );
     assert!(commands.contains(&N::SetBadge(4)));
     assert!(commands.contains(&N::Close("old".into())));
     assert!(commands.contains(&N::CloseAll));
@@ -174,9 +197,26 @@ fn the_platform_answers_the_app() {
         notification: Notification::new("d", "T", "").sound("sounds/ding.caf"),
     }));
     assert!(commands.contains(&N::Show {
-        id: 3,
+        id: 6,
+        notification: Notification::new("reply-to", "T", "").action("reply", "Reply"),
+    }));
+    assert!(commands.contains(&N::Show {
+        id: 7,
         notification: Notification::new("b", "T", "").silent(true),
     }));
+    let icon = |name: &str| {
+        commands.iter().find_map(|c| match c {
+            N::Show { notification, .. } if notification.id == name => {
+                Some(notification.icon.clone())
+            }
+            _ => None,
+        })
+    };
+    let asset = icon("e").unwrap().expect("an icon");
+    assert_eq!(&*asset.uri, "asset:/ada.png");
+    let blob = icon("f").unwrap().expect("a blob's icon");
+    assert_eq!(blob.data.expect("its bytes").bytes(), b"png");
+    assert_eq!(icon("g"), Some(None), "an empty source is no icon");
 }
 
 #[test]

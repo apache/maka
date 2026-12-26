@@ -856,7 +856,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Wheel,
         on::ALL,
         "(e: WheelEvent) => void",
-        "A mouse wheel or touchpad scrolled over the view (or a view inside it); desktops and the web. The nearest listener hears it. A listener nearer than any scroll view under the pointer takes the wheel: nothing scrolls or zooms natively (a canvas zooms on `e.modifiers.control` and pans otherwise); a scroll view listening, or a view around one, only observes it.",
+        "A mouse wheel or touchpad scrolled over the view (or a view inside it); desktops, the web and Android (a mouse's wheel). The nearest listener hears it. A listener nearer than any scroll view under the pointer takes the wheel: nothing scrolls or zooms natively (a canvas zooms on `e.modifiers.control` and pans otherwise); a scroll view listening, or a view around one, only observes it.",
     ),
     (
         EventKind::Pinch,
@@ -1184,6 +1184,18 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         on::INPUT,
         "(e: { composing: boolean; text: string }) => void",
         "An input method's composition started, changed or ended: `text` is what is being composed (pinyin before a character is chosen), empty once it ends. The committed text reaches `onChange` before the composition's end; while composing, the platform holds the `value` the app sets and shows it once the composition ends.",
+    ),
+    (
+        EventKind::CompositionChange,
+        on::VIEW,
+        "(e: { composing: boolean; text: string }) => void",
+        "An input method's composition in a view that listens with `onTextInput` started, changed or ended (including a cancel): `text` is what is being composed, empty once it ends. The committed text reaches `onTextInput` before the end.",
+    ),
+    (
+        EventKind::TextInput,
+        on::VIEW,
+        "(e: { text: string }) => void",
+        "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly. Text inputs report edits as `onChange`. Only while the view holds the focus; nothing while it composes.",
     ),
     (
         EventKind::ContentSizeChange,

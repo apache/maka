@@ -25,7 +25,7 @@ use maka_agent_facts::{
     },
     context::{ModelOperation, ModelRequestContext},
     execution::{CodeLanguage, EditingTools, ThinkingLevel},
-    executor::Output as ExecutorOutput,
+    executor::{Output as ExecutorOutput, TurnUsage as ExecutorTurnUsage},
     language::Language,
     model::{
         ModelEvent,
@@ -178,6 +178,8 @@ pub(crate) enum ExternalClientFrame {
         workspace_path: String,
         tool_definitions: Vec<Value>,
         attachments: Vec<RemoteAttachmentManifest>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_turn_usage_timing: bool,
     },
     Steer {
         message: String,
@@ -196,6 +198,11 @@ pub(crate) enum ExternalClientFrame {
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub(crate) enum ExternalServerFrame {
     Output(ExecutorOutput),
+    TurnUsage {
+        usage: ExecutorTurnUsage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_time_ms: Option<u64>,
+    },
     ToolCall {
         call_id: Uuid,
         name: String,

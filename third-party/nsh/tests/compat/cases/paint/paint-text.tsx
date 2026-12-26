@@ -167,6 +167,12 @@ function App() {
       <Text testID="features-class" class="font-features-['liga'_off,'ss01'_2]">
         Class features
       </Text>
+      <Text testID="variations" style={{ fontVariationSettings: "'wdth' 75, 'GRAD' 150" }}>
+        Variable axes
+      </Text>
+      <Text testID="variations-class" class="[font-variation-settings:'GRAD'_150]">
+        Class axes
+      </Text>
     </View>
   );
 }

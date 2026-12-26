@@ -8,7 +8,7 @@ test("back returns to the demo index", async () => {
   await app.waitFor("Native stack");
   await app.back();
   expect(app.shows("Native stack")).toBe(false);
-  expect(app.texts()).toContain("APPS");
+  expect(app.texts()).toContain("Apps");
 });
 
 test("unsaved changes ask before going back", async () => {

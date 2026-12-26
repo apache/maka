@@ -60,12 +60,14 @@ pub struct ToolbarProps {
 #[component]
 pub fn Toolbar(props: ToolbarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
+    let root = (axis == Axis::Horizontal).then(element_ref);
     provide_bar(Bar::new(
-        Roving::new(Pattern::Toolbar(axis)),
+        Roving::new(Pattern::Toolbar(axis), root),
         props.disabled,
         Some(axis),
     ));
     view()
+        .when_some(root, |v, r| v.element_ref(&r))
         .when(axis == Axis::Horizontal, |v| v.flex_row())
         .role(AccessibilityRole::Toolbar)
         .optional_label(props.accessibility_label)

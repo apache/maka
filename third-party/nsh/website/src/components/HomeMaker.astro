@@ -1,0 +1,28 @@
+---
+// An answer that is an interface: a to-do list a model made, and requests that change it on the spot, each with the
+// line of TSX the model wrote for it. The list works; features.js plays the requests.
+import { icon } from '../home/icons';
+
+interface Props { make: { chat: string[]; requests: string[][]; again: string; more: string; title: string; left: string; groups: [string, string[][]][]; add: string } }
+const { make } = Astro.props;
+const wrote = [['group', '<Section title={day}>'], ['last', '{[...open, ...done].map(row)}'], ['bar', '<Progress value={percent} />']];
+---
+
+<div class="f-window f-maker">
+  <div>
+    <header class="f-dots" aria-hidden="true"><i></i></header>
+    <div class="f-log"><p class="mine">{make.chat[0]}</p><p>{make.chat[1]}</p></div>
+    <footer><small>{make.more}</small><button type="button" class="again" data-does="again" hidden>{make.again}</button>{make.requests.map(([ask, reply], i) => <button type="button" data-does={wrote[i][0]} data-reply={reply} data-code={wrote[i][1]}>{ask}</button>)}</footer>
+  </div>
+  <form class="f-todo" data-left={make.left}>
+    <header><h4>{make.title}</h4><output></output></header>
+    <i class="f-far"><i></i></i>
+    <div class="f-list">
+      {make.groups.map(([name, tasks], group) => <>
+        <h5 data-group={group} hidden>{name}</h5>
+        {tasks.map(([task, when], i) => <label data-group={group}><input type="checkbox" checked={group === 0 && i === 0} /><span>{task}</span><small>{when}</small></label>)}
+      </>)}
+    </div>
+    <p><Fragment set:html={icon('plus', 14)} /><input name="task" autocomplete="off" maxlength="24" placeholder={make.add} aria-label={make.add} /></p>
+  </form>
+</div>

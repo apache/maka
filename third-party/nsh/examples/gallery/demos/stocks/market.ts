@@ -1,4 +1,4 @@
-import { batch, type Signal, signal } from "nsh";
+import { batch, type Signal, signal, token } from "nsh";
 import { colors } from "../../ui";
 
 /** A simulated market: fictional companies whose prices walk every 50 ms.
@@ -23,6 +23,15 @@ export const LEVELS = 10;
 const TAPE = 40;
 /** A trade at least this big is a block (highlighted on the tape). */
 export const BLOCK = 8000;
+/** Trades a stock out of focus reports as one: only the focused stock's are
+ * made one by one, so both trade about as many shares a minute. */
+const PRINTS = 11;
+/** How much of the morning's volatility a minute of live trading keeps: a
+ * live minute moves the price about as far as one of the history's. */
+const CALM = 0.45;
+/** What a minute of an earlier session keeps of its distance from the day's
+ * line: a walk that turns back covers its range in steps as big as today's. */
+const PULL = 0.82;
 /** The composite's previous close. */
 export const INDEX_BASE = 4120.55;
 /** Issues in the composite (the listing and the rest, for breadth). */
@@ -45,6 +54,11 @@ export const buckets = [
   { label: "Large", note: "≤ 8K", max: BLOCK - 1 },
   { label: "Block", note: "8K +", max: Infinity },
 ] as const;
+
+/** Each sector's color, in charts and on a stock's mark: hues that mean
+ * nothing else here (green and red are rises and falls), then the neutrals. */
+export const sectorColor = (sector: Sector): string =>
+  ({ tech: colors.info, health: token("violet"), finance: token("hue-sky-text"), consumer: colors.warn, industry: colors.muted, energy: colors.code })[sector];
 
 export interface Quote {
   last: number;
@@ -70,6 +84,8 @@ export interface Candle {
   v: number;
   /** The day's average price (turnover / volume) at the candle's close. */
   a: number;
+  /** Days before today, of a candle within an earlier session. */
+  day?: number;
 }
 
 export interface Level {
@@ -120,6 +136,8 @@ export interface Stock {
   sigma: number;
   /** Where the price drifts back to. */
   anchor: number;
+  /** The price before it is rounded to a tick. */
+  fair: number;
 }
 
 /** The fictional listing: code, name, sector, previous close, volatility. */
@@ -175,12 +193,14 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
   const tick = prevClose < 10 ? 0.005 : 0.01;
   const days: Candle[] = [];
   let close = prevClose;
-  for (let d = 120; d >= 1; d--) {
-    const o = close * (1 - gauss(rand) * sigma * 6);
+  // Back from yesterday: a day opens where the one before it closed, and
+  // reaches about as far as today does.
+  for (let d = 1; d <= 120; d++) {
+    const o = close * (1 - gauss(rand) * sigma * 9);
     const c = close;
-    const h = Math.max(o, c) * (1 + rand() * sigma * 14);
-    const l = Math.min(o, c) * (1 - rand() * sigma * 14);
-    days.unshift({ t: d, o: round(o, tick), h: round(h, tick), l: round(l, tick), c: round(c, tick), v: 2e6 + rand() * 6e6, a: c });
+    const h = Math.max(o, c) * (1 + (0.2 + rand()) * sigma * 8);
+    const l = Math.min(o, c) * (1 - (0.2 + rand()) * sigma * 8);
+    days.unshift({ t: d, o: round(o, tick), h: round(h, tick), l: round(l, tick), c: round(c, tick), v: 24e6 + rand() * 36e6, a: c });
     close = o;
   }
   // Today, minute by minute up to the start.
@@ -188,14 +208,17 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
   let price = round(prevClose * (1 + gauss(rand) * sigma * 4), tick);
   const open = price;
   let high = price, low = price, volume = 0, turnover = 0;
+  // A lean that holds for five minutes, over a smaller jitter: a candle travels further than it wavers.
+  let lean = 0;
   for (let t = OPEN; t < START; t += 60) {
+    if ((t - OPEN) % 300 === 0) lean = gauss(rand) * sigma * 0.11;
     const o = price;
     let h = o, l = o, v = 0;
     for (let s = 0; s < 60; s += 4) {
-      price = round(price + gauss(rand) * sigma * 2 * price - 0.002 * (price - prevClose), tick);
+      price = round(price + (lean + gauss(rand) * sigma * 0.45) * price - 0.002 * (price - prevClose), tick);
       h = Math.max(h, price);
       l = Math.min(l, price);
-      const size = lotSize(rand);
+      const size = lotSize(rand) * PRINTS;
       v += size;
       volume += size;
       turnover += size * price;
@@ -211,10 +234,79 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
     tick,
     sigma,
     anchor: prevClose,
+    fair: price,
     days,
     quote: signal<Quote>({ last: price, open, high, low, prevClose, volume, turnover, dir: 0, changedAt: -1 }),
     minutes: signal(minutes, { equals: false }),
   };
+}
+
+/** `minutes` merged into candles of `span` seconds. */
+export function merge(minutes: Candle[], span: number): Candle[] {
+  if (span === 60) return minutes;
+  const out: Candle[] = [];
+  for (const m of minutes) {
+    const t = m.t - ((m.t - OPEN) % span);
+    const last = out[out.length - 1];
+    if (last && last.t === t) {
+      last.h = Math.max(last.h, m.h);
+      last.l = Math.min(last.l, m.l);
+      last.c = m.c;
+      last.v += m.v;
+      last.a = m.a;
+    } else {
+      out.push({ ...m, t });
+    }
+  }
+  return out;
+}
+
+const sessions = new WeakMap<Stock, Map<string, Candle[]>>();
+/** The candles of `span` seconds of the `count` sessions before today, the
+ * oldest first: minutes that open, close and reach as the days' candles do. */
+export function sessionsBefore(stock: Stock, count: number, span: number): Candle[] {
+  let made = sessions.get(stock);
+  if (!made) sessions.set(stock, (made = new Map()));
+  const key = `${count}/${span}`;
+  let out = made.get(key);
+  if (!out) {
+    out = [];
+    for (let day = count; day >= 1; day--) out.push(...merge(sessionOf(stock, day), span));
+    made.set(key, out);
+  }
+  return out;
+}
+
+/** The minutes of the session `day` days before today: a walk from the day's open to its close, stretched to its high and its low. */
+function sessionOf(stock: Stock, day: number): Candle[] {
+  const d = stock.days[stock.days.length - day];
+  // Seeded by the day alone, so every period shows the same session whenever it is opened.
+  const rand = random(day * 104729 + Math.round(d.o * 1000) + Math.round(d.c * 7919));
+  const walk = [0];
+  for (let i = 1; i <= SESSION; i++) walk.push(walk[i - 1] * PULL + gauss(rand));
+  const drift = walk[SESSION] / SESSION;
+  const line = (i: number) => d.o + ((d.c - d.o) * i) / SESSION;
+  let up = Infinity, down = Infinity;
+  for (let i = 1; i < SESSION; i++) {
+    walk[i] -= drift * i;
+    if (walk[i] > 0) up = Math.min(up, (d.h - line(i)) / walk[i]);
+    else if (walk[i] < 0) down = Math.min(down, (d.l - line(i)) / walk[i]);
+  }
+  walk[SESSION] = 0;
+  // A walk that stays on one side leaves the other's stretch infinite: a zero is no step at all.
+  const at = (i: number) => round(line(i) + (walk[i] ? walk[i] * (walk[i] > 0 ? up : down) : 0), stock.tick);
+  const out: Candle[] = [];
+  for (let i = 0; i < SESSION; i++) {
+    const o = at(i), c = at(i + 1);
+    const wick = () => Math.abs(gauss(rand)) * stock.sigma * 0.3 * c;
+    // Busy at the open and at the close.
+    const busy = 0.6 + 1.2 * ((2 * i) / SESSION - 1) ** 2;
+    out.push({ t: OPEN + i * 60, day, o, c, h: round(Math.min(d.h, Math.max(o, c) + wick()), stock.tick), l: round(Math.max(d.l, Math.min(o, c) - wick()), stock.tick), v: (d.v / SESSION) * busy * (0.6 + rand() * 0.8), a: c });
+  }
+  // Such a walk has not been to the day's high or low: its nearest minute's wick has.
+  out.reduce((a, b) => (b.h > a.h ? b : a)).h = d.h;
+  out.reduce((a, b) => (b.l < a.l ? b : a)).l = d.l;
+  return out;
 }
 
 export interface Market {
@@ -366,13 +458,16 @@ export function createMarket(): Market {
         }
         let { last, high, low, volume, turnover } = q;
         const count = isFocused ? 1 + Math.floor(rand() * 3) : 1;
+        // The focused stock trades about seven times as often: each trade
+        // moves it less, so a minute goes as far as any other stock's.
+        const pace = isFocused ? 0.15 : 1;
         let side = 1;
         for (let k = 0; k < count; k++) {
-          const move = gauss(rand) * stock.sigma * last - 0.003 * (last - stock.anchor);
-          const next = round(last + move, stock.tick);
+          stock.fair += gauss(rand) * stock.sigma * CALM * Math.sqrt(pace) * last - 0.003 * pace * (stock.fair - stock.anchor);
+          const next = round(stock.fair, stock.tick);
           side = next > last ? 1 : next < last ? -1 : rand() < 0.5 ? 1 : -1;
           last = next;
-          let size = lotSize(rand);
+          let size = lotSize(rand) * (isFocused ? 1 : PRINTS);
           // Now and then an institution trades the focused stock in size.
           if (isFocused && rand() < 0.035) size *= 8 + Math.floor(rand() * 16);
           volume += size;
@@ -388,7 +483,7 @@ export function createMarket(): Market {
           }
         }
         // The anchor wanders too, so the day has a trend.
-        stock.anchor += gauss(rand) * stock.sigma * 0.2 * stock.anchor;
+        stock.anchor += gauss(rand) * stock.sigma * 0.2 * Math.sqrt(isFocused ? 0.3 : 1) * stock.anchor;
         const dir = last > q.last ? 1 : last < q.last ? -1 : q.dir;
         stock.quote.set({ ...q, last, high, low, volume, turnover, dir, changedAt: last !== q.last ? n : q.changedAt });
         mean += (last - q.prevClose) / q.prevClose;
@@ -517,6 +612,27 @@ export function grouped(value: number, decimals = 2) {
   return `${value < 0 ? "-" : ""}${out}${fraction ? `.${fraction}` : ""}`;
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const dates = new Map<number, string>();
+/** `Dec 10`: the weekday `days` trading days before today. */
+export function dateOf(days: number) {
+  let label = dates.get(days);
+  if (!label) dates.set(days, (label = findDate(days)));
+  return label;
+}
+
+function findDate(days: number) {
+  const date = new Date();
+  // The market is open today: on a weekend, today is the Friday before.
+  while (date.getDay() % 6 === 0) date.setDate(date.getDate() - 1);
+  for (let left = days; left > 0; ) {
+    date.setDate(date.getDate() - 1);
+    if (date.getDay() % 6 !== 0) left--;
+  }
+  return `${MONTHS[date.getMonth()]} ${date.getDate()}`;
+}
+
 /** 1.23M, 45.6K. */
 export function compact(n: number) {
   const a = Math.abs(n);
@@ -527,10 +643,16 @@ export function compact(n: number) {
 }
 
 /** `+1.23` / `-1.23`: an explicit sign. */
-export const signed = (value: number, decimals = 2) => `${value >= 0 ? "+" : ""}${value.toFixed(decimals)}`;
+export const signed = (value: number, decimals = 2) => {
+  const text = value.toFixed(decimals);
+  // What rounds to zero is not a loss: never "-0.00".
+  return Number(text) < 0 ? text : `+${text.replace("-", "")}`;
+};
 
 /** Change against the previous close, in percent. */
 export const percent = (q: Quote) => ((q.last - q.prevClose) / q.prevClose) * 100;
 
 /** Rising, falling and flat colors. */
 export const toneOf = (value: number) => (value > 0 ? colors.up : value < 0 ? colors.down : colors.muted);
+/** The color of a percentage as `signed` writes it: what reads "+0.00%" has no direction. */
+export const percentTone = (value: number) => toneOf(Number(value.toFixed(2)));

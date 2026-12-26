@@ -58,7 +58,7 @@ function App() {
       <Split gap={14} inspector={<Log title={`onPress · ${section()}, ${folder()}`} lines={events()} minHeight={76} />}>
         {/* A tab list on a capsule track: the list's indicator is the raised pill, inside the track's padding, which
             springs to the tab the app selects. */}
-        <Tabs style={strip.style} indicatorStyle={strip.indicatorStyle}>
+        <Tabs class={strip.class} style={strip.style} indicatorClass={strip.indicatorClass} indicatorStyle={strip.indicatorStyle}>
           <Each of={sections}>
             {(s) => (
               <Tab

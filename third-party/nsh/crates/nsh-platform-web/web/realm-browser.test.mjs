@@ -27,7 +27,7 @@ async function inChromium(prefix, html) {
       throw Error(`${chromium} failed: ${error.message}\n${error.stderr ?? ''}`, { cause: error });
     }
     return result.match(/data-result="([^"]*)"/)?.[1];
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 }
 
 // A page that keeps one player for its whole life (a player has no way to be disposed) moves it from view to view:
