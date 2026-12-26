@@ -106,11 +106,6 @@ enum Scene {
     Connected(AppState),
 }
 
-enum Scene {
-    Waiting(Vec<String>),
-    Connected(AppState),
-}
-
 thread_local! {
     static APP: RefCell<Scene> = const { RefCell::new(Scene::Waiting(Vec::new())) };
 }

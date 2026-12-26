@@ -142,7 +142,7 @@ import {
   type SessionLink,
 } from './state/hostPool';
 import { notificationBinding } from './state/notificationPolicy';
-import { followNewChatLink } from './state/pendingDeepLink';
+import { consumeUnpairedRootLink, followNewChatLink } from './state/pendingDeepLink';
 import { requestedReview, startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
@@ -220,8 +220,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
   effect(() => {
     const link = currentDeepLink();
-    if ((link?.target === 'chats' || link?.target === 'newChat') && !props.isModal) {
-      clearDeepLink();
+    if (!props.isModal && consumeUnpairedRootLink(link, clearDeepLink)) {
       showToast(tr('Open Maka Settings on your computer to show the pairing QR code.'));
     } else if (link?.target === 'roomInvite' && !props.isModal) {
       clearDeepLink();
@@ -648,6 +647,7 @@ function MainTabShell() {
       if (nav.routes().length > 1) nav.popToRoot();
       selectTab(pending ? 1 : 0);
       chatSelection.set(null);
+      if (pending) return;
       const compose = target === 'newChat';
       const open = compose && canCompose();
       newChatOpen.set(open);

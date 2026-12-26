@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  consumeUnpairedRootLink,
   followNewChatLink,
   followScanLink,
   isPendingDeepLink,
@@ -454,3 +455,14 @@ for (const scanFirst of [true, false]) {
     });
   }
 }
+
+test('Pending prompts for pairing once and cannot replay after pairing', () => {
+  let link: { target: string } | null = { target: 'pending' };
+  const consume = () =>
+    consumeUnpairedRootLink(link, () => {
+      link = null;
+    });
+  assert.equal(consume(), true);
+  assert.equal(link, null);
+  assert.equal(consume(), false);
+});

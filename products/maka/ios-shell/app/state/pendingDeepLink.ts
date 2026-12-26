@@ -101,3 +101,13 @@ export function followScanLink(
 ) {
   if (ready() && currentLink()?.target === 'scan' && paired()) openModal();
 }
+
+export function consumeUnpairedRootLink(
+  link: { target: string } | null,
+  clear: () => void,
+): boolean {
+  if (link?.target !== 'chats' && link?.target !== 'newChat' && link?.target !== 'pending')
+    return false;
+  clear();
+  return true;
+}
