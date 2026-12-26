@@ -317,19 +317,18 @@ pub(crate) async fn mark_configured(
 ) {
     let mut entries = Vec::with_capacity(configured.len());
     for (id, agent) in configured {
-        let resolved = runtime::locate(&agent.as_command(), cwd).await;
-        let canonical = match resolved {
-            Some(located) => tokio::fs::canonicalize(&located.identity)
-                .await
-                .unwrap_or(located.identity),
+        let canonical = match runtime::locate(&agent.as_command(), cwd).await {
+            Some(located) => Some(
+                tokio::fs::canonicalize(&located.identity)
+                    .await
+                    .unwrap_or(located.identity),
+            ),
             None => {
                 let raw = Path::new(&agent.executable);
                 if raw.is_absolute() {
-                    tokio::fs::canonicalize(raw)
-                        .await
-                        .unwrap_or_else(|_| raw.to_path_buf())
+                    tokio::fs::canonicalize(raw).await.ok()
                 } else {
-                    PathBuf::new()
+                    None
                 }
             }
         };
@@ -342,10 +341,15 @@ pub(crate) async fn mark_configured(
             if agent.args != candidate.args {
                 continue;
             }
-            let same_exec = same_configured_executable(&candidate.executable, &agent.executable)
-                || candidate_canonical.as_ref().is_some_and(|cand| {
-                    !configured_canonical.as_os_str().is_empty() && cand == configured_canonical
-                });
+            // When both sides resolve to canonical files, trust that comparison
+            // instead of falling back to a bare basename match.
+            let same_exec = match (
+                candidate_canonical.as_deref(),
+                configured_canonical.as_deref(),
+            ) {
+                (Some(cand), Some(conf)) => cand == conf,
+                _ => same_configured_executable(&candidate.executable, &agent.executable),
+            };
             if !same_exec {
                 continue;
             }
@@ -969,6 +973,64 @@ mod tests {
         .await;
         assert!(candidates[0].configured);
         assert_eq!(candidates[0].configured_id.as_deref(), Some("linked"));
+    }
+
+    #[tokio::test]
+    async fn mark_configured_does_not_match_bare_command_resolved_to_different_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let system_bin = dir.path().join("system");
+        let profile_bin = dir.path().join("profile");
+        std::fs::create_dir_all(&system_bin).expect("system bin");
+        std::fs::create_dir_all(&profile_bin).expect("profile bin");
+        let binary_name = if cfg!(windows) {
+            "gemini.exe"
+        } else {
+            "gemini"
+        };
+        let system_gemini = system_bin.join(binary_name);
+        let profile_gemini = profile_bin.join(binary_name);
+        write_executable(&system_gemini, "");
+        write_executable(&profile_gemini, "");
+
+        let mut candidates = vec![
+            ExternalAcpCandidate {
+                name: "Gemini CLI".into(),
+                executable: system_gemini.to_string_lossy().into_owned(),
+                args: vec!["--acp".into()],
+                configured: false,
+                configured_id: None,
+            },
+            ExternalAcpCandidate {
+                name: "Gemini CLI".into(),
+                executable: profile_gemini.to_string_lossy().into_owned(),
+                args: vec!["--acp".into()],
+                configured: false,
+                configured_id: None,
+            },
+        ];
+        let configured = BTreeMap::from([(
+            "profile-gemini".to_owned(),
+            CustomAcpAgent {
+                name: "Profile Gemini".into(),
+                enabled: true,
+                executable: "gemini".into(),
+                args: vec!["--acp".into()],
+                env: BTreeMap::from([("PATH".into(), profile_bin.to_string_lossy().into_owned())]),
+            },
+        )]);
+        mark_configured(
+            &mut candidates,
+            &configured,
+            dir.path().to_str().expect("cwd"),
+        )
+        .await;
+        assert!(!candidates[0].configured);
+        assert_eq!(candidates[0].configured_id, None);
+        assert!(candidates[1].configured);
+        assert_eq!(
+            candidates[1].configured_id.as_deref(),
+            Some("profile-gemini")
+        );
     }
 
     #[tokio::test]
