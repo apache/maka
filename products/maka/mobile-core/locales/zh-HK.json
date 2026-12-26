@@ -154,5 +154,7 @@
   "Add to room": "加入到房間",
   "Connection to room space closed.": "與房間空間的連線已斷開。",
   "Room space is disconnected.": "房間空間已斷開連線。",
-  "Awaiting form": "等待填寫表格"
+  "Awaiting form": "等待填寫表格",
+  "Message {name}\u2026": "傳送給 {name}…",
+  "What can I help you with?": "想我幫你做甚麼？"
 }

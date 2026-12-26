@@ -1092,5 +1092,7 @@
   "Join Room…": "ルームに参加…",
   "Invite to Room…": "ルームに招待…",
   "Invite to Room": "ルームに招待",
-  "Enter a valid Room invitation link.": "有効なルームの招待リンクを入力してください。"
+  "Enter a valid Room invitation link.": "有効なルームの招待リンクを入力してください。",
+  "Message {name}\u2026": "{name} に送信…",
+  "What can I help you with?": "何をお手伝いしましょうか？"
 }

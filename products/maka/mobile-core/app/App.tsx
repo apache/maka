@@ -53,7 +53,14 @@ import {
   Toast,
   ToastStack,
 } from 'nsh/base';
-import { isAvailable, TabView, type TabBarItem, type TabAccessoryPlacement } from 'nsh/mobile';
+import { bakaTabSvg, bakaSelectedSvg } from './ui/Icon';
+import {
+  isAvailable,
+  Icon as TabIcon,
+  TabView,
+  type TabBarItem,
+  type TabAccessoryPlacement,
+} from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
 import { NewChatSheet } from './screens/chats/NewChatSheet';
@@ -81,7 +88,6 @@ import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
-import { DeviceDetailScreen } from './screens/settings/DeviceDetailScreen';
 import type { HostSettingDomain } from './screens/settings/hostSettingDomains';
 import {
   RolesSettingsScreen,
@@ -137,10 +143,13 @@ import {
   openAddComputerFlow,
   isPairingModalOpen,
   startHostPool,
+  rememberConversation,
+  initialComputer,
   hostById,
   hostConnectionState,
   savedHosts,
 } from './state/hostPool';
+import { conversationBookmark } from './state/lastConversation';
 import { notificationBinding } from './state/notificationPolicy';
 import {
   allowsSessionHost,
@@ -193,7 +202,6 @@ type SettingsRoute =
   | { name: 'skill'; rootId: string; target: SkillTarget }
   | { name: 'root' }
   | ({ name: 'notes' } & NotesTarget)
-  | { name: 'device'; rootId: string }
   | { name: 'computer'; rootId: string }
   | { name: 'hostSetting'; domain: HostSettingDomain; rootId: string; backLabel?: string }
   | { name: 'providers'; rootId: string; catalog: () => ConnectionCatalog | null }
@@ -334,7 +342,9 @@ function MainTabShell() {
     activeTab.set(index);
   };
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
-  const homeNav = createNavStack<ChatsRoute>([nativeTabs ? { name: 'baka' } : { name: 'pending' }]);
+  const homeNav = createNavStack<ChatsRoute>([
+    nativeTabs ? { name: 'baka', rootId: initialComputer() } : { name: 'pending' },
+  ]);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
     const root = homeNav.routes()[0]!;
     homeNav.setRoutes([
@@ -345,6 +355,8 @@ function MainTabShell() {
     selectTab(homeTab);
   };
   const switchComputer = (rootId: string) => {
+    if (!hostById(rootId)) return;
+    hapticSelection();
     homeNav.setRoutes([{ name: 'baka', rootId }]);
     selectTab(homeTab);
   };
@@ -381,9 +393,14 @@ function MainTabShell() {
           ? homeNav.routes().at(-1)
           : undefined;
     if (lifecycle() !== 'active' || isPairingModalOpen()) return viewingSession();
-    if (route?.name === 'chat')
-      viewingSession({ rootId: route.item.rootId, sessionId: route.item.session.id });
-    else if (route?.name === 'review')
+    if (route?.name === 'chat') {
+      const { rootId, session } = route.item;
+      if (nativeTabs && !session.incognito) {
+        const home = homeNav.routes()[0] === route;
+        rememberConversation(conversationBookmark(hostById(rootId), home ? undefined : session.id));
+      }
+      viewingSession({ rootId, sessionId: session.id });
+    } else if (route?.name === 'review')
       viewingSession({ rootId: route.item.rootId, sessionId: route.item.sessionId });
     else viewingSession();
   });
@@ -422,7 +439,15 @@ function MainTabShell() {
     const badge = pending > 0 ? formatCount(pending) : undefined;
     return [
       ...(nativeTabs
-        ? [{ title: 'Baka', icon: 'sparkles', badge }, chats]
+        ? [
+            {
+              title: 'Baka',
+              icon: <TabIcon svg={bakaTabSvg} />,
+              selectedIcon: <TabIcon svg={bakaSelectedSvg} />,
+              badge,
+            },
+            chats,
+          ]
         : [
             chats,
             {
@@ -993,7 +1018,6 @@ function MainTabShell() {
         active={() => activeTab() === tab && nav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
-        onPending={nativeTabs ? () => showPending() : undefined}
         onBaka={
           nativeTabs
             ? (rootId) => {
@@ -1106,15 +1130,6 @@ function MainTabShell() {
               backLabel: hostById(rootId)?.hostName,
             })
           }
-        />
-      );
-    }
-    if (route.name === 'device') {
-      return (
-        <DeviceDetailScreen
-          rootId={route.rootId}
-          onOpenNotes={openNotes}
-          onBack={() => settingsNav.remove(route)}
         />
       );
     }
@@ -1325,10 +1340,6 @@ function MainTabShell() {
           settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
         }
         onOpenComputer={(rootId) => settingsNav.push({ name: 'computer', rootId })}
-        onOpenDevice={(rootId) => settingsNav.push({ name: 'device', rootId })}
-        onOpenHostSetting={(domain, rootId) =>
-          settingsNav.push({ name: 'hostSetting', domain, rootId })
-        }
       />
     );
   };

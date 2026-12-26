@@ -1092,5 +1092,7 @@
   "Join Room…": "룸 참여…",
   "Invite to Room…": "룸에 초대…",
   "Invite to Room": "룸에 초대",
-  "Enter a valid Room invitation link.": "올바른 룸 초대 링크를 입력하세요."
+  "Enter a valid Room invitation link.": "올바른 룸 초대 링크를 입력하세요.",
+  "Message {name}\u2026": "{name}에 메시지 보내기…",
+  "What can I help you with?": "무엇을 도와드릴까요?"
 }

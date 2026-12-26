@@ -1092,5 +1092,7 @@
   "Join Room…": "Join Room…",
   "Invite to Room…": "Invite to Room…",
   "Invite to Room": "Invite to Room",
-  "Enter a valid Room invitation link.": "Enter a valid Room invitation link."
+  "Enter a valid Room invitation link.": "Enter a valid Room invitation link.",
+  "Message {name}\u2026": "Message {name}…",
+  "What can I help you with?": "What can I help you with?"
 }

@@ -122,6 +122,7 @@ import {
   savedHosts,
   showToast,
 } from '../../state/hostPool';
+import { BakaTitle } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
@@ -903,7 +904,7 @@ export function ChatScreen(
       isBot: isBot(),
       hostName: hostName(),
       workspacePath: session().workspace?.path,
-      multiHost: savedHosts().length > 1,
+      multiHost: !props.bakaHome && savedHosts().length > 1,
       labels: {
         creatingFork: tr('Creating fork…'),
         sideQuestion: tr('Side Question'),
@@ -3074,21 +3075,6 @@ export function ChatScreen(
               label: tr('Pending'),
               onPress: props.bakaHome.pending,
             },
-            ...(savedHosts().length > 1
-              ? [
-                  {
-                    key: 'computer',
-                    symbol: 'desktopcomputer',
-                    label: tr('Computer'),
-                    menu: savedHosts().map((host) => ({
-                      label: host.hostName + ' · ' + hostStatusText(host.rootId),
-                      symbol: host.rootId === rootId ? 'checkmark' : 'desktopcomputer',
-                      disabled: host.rootId === rootId,
-                      onSelect: () => props.bakaHome?.switchComputer(host.rootId),
-                    })),
-                  },
-                ]
-              : []),
           ]
         : undefined,
     headerRightItems:
@@ -3237,7 +3223,13 @@ export function ChatScreen(
       title={headerTitle()}
       headerBackTitle={backTitle()}
       headerTitle={
-        !dropHint() && fitsTitleStatus() && titleStatus() ? (
+        props.bakaHome && savedHosts().length > 1 && !dropHint() && !selection.active() ? (
+          <BakaTitle
+            rootId={rootId}
+            choose={props.bakaHome.switchComputer}
+            status={fitsTitleStatus() ? titleStatus() : null}
+          />
+        ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (
           <View
             accessible
             role="header"
@@ -4328,16 +4320,49 @@ export function ChatScreen(
           empty={
             <If
               when={
-                !pending &&
+                props.bakaHome &&
+                ctrl.historyLoaded() &&
                 hostOnline() &&
-                ctrl.loading() &&
-                !ctrl.historyLoaded() &&
+                !ctrl.error() &&
                 !hasLivePreview() &&
                 !hasInteractions() &&
-                !ctrl.error()
+                !keyboardFrame().height
+              }
+              else={
+                <If
+                  when={
+                    !pending &&
+                    hostOnline() &&
+                    ctrl.loading() &&
+                    !ctrl.historyLoaded() &&
+                    !hasLivePreview() &&
+                    !hasInteractions() &&
+                    !ctrl.error()
+                  }
+                >
+                  <TranscriptSkeleton />
+                </If>
               }
             >
-              <TranscriptSkeleton />
+              <View
+                style={{ alignItems: 'center', gap: 12, paddingTop: windowSize().height * 0.19 }}
+              >
+                <Icon name="baka" size={56} color={token('primary')} />
+                <Text style={{ ...type.headline, color: token('foreground') }}>
+                  {tr('What can I help you with?')}
+                </Text>
+                <Text
+                  style={{
+                    ...type.subheadline,
+                    color: token('muted-foreground'),
+                    numberOfLines: 1,
+                  }}
+                >
+                  {savedHosts().length === 1
+                    ? tr('Connected to {name}', { name: hostName() })
+                    : undefined}
+                </Text>
+              </View>
             </If>
           }
           header={
@@ -5058,7 +5083,9 @@ export function ChatScreen(
                       ? tr('Your question')
                       : isRunning() && !compact()
                         ? tr('Steer or message…')
-                        : tr('Message…')
+                        : props.bakaHome && savedHosts().length > 1
+                          ? tr('Message {name}…', { name: hostName() })
+                          : tr('Message…')
                   }
                   disabled={sideDraft?.busy()}
                   ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}

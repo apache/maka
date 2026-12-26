@@ -67,7 +67,7 @@ security-framework = "3.7.0"
 security-framework-sys = "2.17.0"
 zeroize = "1"
 nsh-platform-apple = { path = "../../../third-party/nsh/crates/nsh-platform-apple" }
-nsh-platform-ios = { path = "../../../third-party/nsh/crates/nsh-platform-ios", default-features = false, features = ["js", "math", "shader"] }
+nsh-platform-ios = { path = "../../../third-party/nsh/crates/nsh-platform-ios", default-features = false, features = ["js", "math", "shader", "svg"] }
 
 [target.'cfg(not(target_os = "ios"))'.dev-dependencies]
 nsh-testing = { path = "../../../third-party/nsh/crates/nsh-testing" }
