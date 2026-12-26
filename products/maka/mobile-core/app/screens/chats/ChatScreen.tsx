@@ -267,7 +267,7 @@ import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
-import { selectionStroke } from './selectionStroke';
+import { scrollingStroke } from './selectionStroke';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
@@ -2467,9 +2467,10 @@ export function ChatScreen(
   const messageRows = new Map<string, ViewRef>();
   const stroking = signal(false);
   let firstDown: number | undefined;
-  let stroke: ReturnType<typeof selectionStroke>;
+  let stroke: ReturnType<typeof scrollingStroke>;
   const endStroke = () => {
     firstDown = undefined;
+    stroke?.cancel();
     stroke = undefined;
     stroking.set(false);
   };
@@ -2481,14 +2482,14 @@ export function ChatScreen(
   const canStroke = () =>
     !searching() &&
     (selection.active() ? selectionGeneration() !== undefined && !selection.busy() : canSelect());
-  const applyStroke = () => {
-    if (!canStroke()) return endStroke();
-    const keys = stroke?.crossed();
-    if (!keys?.length) return;
+  effect(() => {
+    if (!selection.active() || selection.busy()) endStroke();
+  });
+  const applyStroke = (keys: string[]) => {
     batch(() => {
       for (const key of keys) {
         const index = selection.index(key);
-        if (index === undefined || !messageRows.has(key)) continue;
+        if (index === undefined) continue;
         const turn = turns()[index];
         if (!selection.active()) {
           startSelecting(turn);
@@ -2498,48 +2499,6 @@ export function ChatScreen(
         if (message && !selection.selected(message)) selection.toggle(message);
       }
     });
-  };
-  const prepareStroke = ({ touches, changedTouches, timestamp }: GestureResponderEvent) => {
-    if (touches.length === 1) {
-      endStroke();
-      firstDown = timestamp;
-      return;
-    }
-    if (touches.length !== 2) return endStroke();
-    if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
-      return;
-    firstDown = undefined;
-    const next = selectionStroke(touches, windowSize().width);
-    const range = visibleRange();
-    if (!next || !range || !canStroke()) return;
-    const rows = turns().slice(range[0], range[1] + 1);
-    if (rows.length < 2) return;
-    stroke = next;
-    void Promise.all(
-      rows.map(async ({ key }) => {
-        const frame = await messageRows.get(key)?.measure();
-        return (
-          frame && {
-            key,
-            top: frame.pagePosition.y,
-            bottom: frame.pagePosition.y + frame.bounds.size.height,
-          }
-        );
-      }),
-    ).then((frames) => {
-      if (next !== stroke) return;
-      next.layout(frames.filter((frame) => !!frame));
-      if (next.cancelled || !canStroke()) endStroke();
-    });
-  };
-  const moveStroke = ({ touches }: GestureResponderEvent) => {
-    if (!stroke) return false;
-    const vertical = stroke.move(touches);
-    if (stroke.cancelled || !canStroke()) {
-      endStroke();
-      return false;
-    }
-    return !!vertical;
   };
   const AgentTranscriptItem = (props: {
     turn: DisplayTurn;
@@ -2591,28 +2550,6 @@ export function ChatScreen(
           messageRows.set(key, view);
         }}
         style={{ flexDirection: 'row' }}
-        onTouchStartCapture={prepareStroke}
-        onTouchCancelCapture={endStroke}
-        onTouchEndCapture={() => {
-          if (!stroking()) endStroke();
-        }}
-        onMoveShouldSetResponderCapture={moveStroke}
-        onResponderGrant={() => {
-          stroking.set(true);
-          return true;
-        }}
-        onResponderStart={endStroke}
-        onResponderMove={(event) => {
-          if (moveStroke(event) && selection.active()) applyStroke();
-        }}
-        onResponderEnd={() => {
-          // Entering selection changes row widths, reply actions and the dock.
-          if (stroke) applyStroke();
-          endStroke();
-        }}
-        onResponderReject={endStroke}
-        onResponderTerminate={endStroke}
-        onResponderTerminationRequest={() => !stroking()}
       >
         <If when={selection.active() ? candidate() : undefined}>
           {(message) => (
@@ -3805,6 +3742,44 @@ export function ChatScreen(
       searching() &&
       pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight;
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
+    let transcriptOffset = 0;
+    cleanup(endStroke);
+    const prepareStroke = ({ touches, changedTouches, timestamp }: GestureResponderEvent) => {
+      if (touches.length === 1) {
+        endStroke();
+        firstDown = timestamp;
+        return;
+      }
+      if (touches.length !== 2) return endStroke();
+      if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
+        return;
+      firstDown = undefined;
+      const ref = transcriptRef();
+      if (!ref || !canStroke() || !visibleRange() || turns().length < 2) return;
+      stroke?.cancel();
+      stroke = scrollingStroke(
+        touches,
+        windowSize().width,
+        {
+          ref,
+          offset: () => transcriptOffset,
+          insets: () => ({ top: transcriptTop(), bottom: transcriptBottom() }),
+        },
+        () => Array.from(messageRows, ([key, view]) => ({ key, view })),
+        canStroke,
+        selection.active,
+        applyStroke,
+      );
+    };
+    const moveStroke = ({ touches }: GestureResponderEvent) => {
+      if (!stroke) return false;
+      const vertical = stroke.move(touches);
+      if (stroke.cancelled || !canStroke()) {
+        endStroke();
+        return false;
+      }
+      return !!vertical;
+    };
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
       compact() && !hasLivePreview() && !hasInteractions() ? 4 - transcriptGap : 8;
@@ -4229,6 +4204,27 @@ export function ChatScreen(
         </If>
         <List
           ref={(ref) => transcriptRef.set(ref)}
+          onTouchStartCapture={prepareStroke}
+          onTouchCancelCapture={endStroke}
+          onTouchEndCapture={() => {
+            if (!stroking()) endStroke();
+          }}
+          onMoveShouldSetResponderCapture={moveStroke}
+          onResponderGrant={() => {
+            stroking.set(true);
+            return stroke!.grant();
+          }}
+          onResponderStart={({ touches }) => {
+            if (touches.length !== 2) endStroke();
+          }}
+          onResponderMove={moveStroke}
+          onResponderEnd={() => {
+            stroke?.finish();
+            endStroke();
+          }}
+          onResponderReject={endStroke}
+          onResponderTerminate={endStroke}
+          onResponderTerminationRequest={() => !stroking()}
           testID="chat-transcript"
           each={transcript()}
           keyExtractor={(item) => item.key}
@@ -4267,6 +4263,8 @@ export function ChatScreen(
           }}
           onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
+            transcriptOffset = offset.y;
+            stroke?.scroll();
             if (ctrl.isRoom() && !openedTranscript) return;
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));

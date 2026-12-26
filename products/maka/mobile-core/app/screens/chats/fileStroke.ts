@@ -17,17 +17,19 @@
  * under the License.
  */
 
-import { cleanup, windowSize, type GestureResponderEvent, type ViewRef } from 'nsh';
+import { cleanup, windowSize, type GestureResponderEvent, type ScrollRef, type ViewRef } from 'nsh';
 import { spacing } from '../../theme/tokens';
-import { selectionStroke } from './selectionStroke';
+import { nearbyRows, scrollingStroke, type StrokeViewport } from './selectionStroke';
 
 export function fileStroke(
   enabled: () => boolean,
   editing: () => boolean,
   select: (paths: string[]) => void,
 ) {
-  const rows = new Map<number, { view: ViewRef; path: string }>();
-  let stroke: ReturnType<typeof selectionStroke>;
+  const rows = new Map<number, { view: ViewRef; path?: string }>();
+  let stroke: ReturnType<typeof scrollingStroke>;
+  let viewport: StrokeViewport | undefined;
+  let offset = 0;
   let firstDown: number | undefined;
   let suppressPress = false;
   let stroking = false;
@@ -35,15 +37,10 @@ export function fileStroke(
     firstDown = undefined;
     suppressPress = false;
     stroking = false;
+    stroke?.cancel();
     stroke = undefined;
   };
   cleanup(cancel);
-
-  function apply() {
-    if (!enabled()) return cancel();
-    const paths = stroke?.crossed();
-    if (paths?.length) select(paths);
-  }
 
   function move({ touches }: GestureResponderEvent) {
     if (!stroke) return false;
@@ -56,6 +53,14 @@ export function fileStroke(
   }
 
   return {
+    attach(ref: ScrollRef, insets: StrokeViewport['insets']) {
+      viewport = { ref, offset: () => offset, insets };
+      offset = 0;
+    },
+    scroll(y: number) {
+      offset = y;
+      stroke?.scroll();
+    },
     rows,
     cancel,
     suppressPress: () => suppressPress,
@@ -71,51 +76,32 @@ export function fileStroke(
         return;
       firstDown = undefined;
       const size = windowSize();
-      const next = selectionStroke(touches, size.width);
-      const start = rows.get(index);
-      if (!next || !enabled() || !start) return;
-      stroke = next;
+      if (!enabled() || !rows.get(index)?.path || !viewport) return;
       const radius = Math.ceil(size.height / spacing.rowMinHeight) + 1;
-      // Spend limited quote slots from the origin out, even if layout arrives after several moves.
-      const nearby = [start];
-      for (let distance = 1; distance <= radius; distance++) {
-        const above = rows.get(index - distance);
-        const below = rows.get(index + distance);
-        if (above) nearby.push(above);
-        if (below) nearby.push(below);
-      }
-      void Promise.all(
-        nearby.map(async ({ view, path }) => {
-          const frame = await view.measure();
-          return (
-            frame && {
-              key: path,
-              top: frame.pagePosition.y,
-              bottom: frame.pagePosition.y + frame.bounds.size.height,
-            }
-          );
+      stroke = scrollingStroke(
+        touches,
+        size.width,
+        viewport,
+        nearbyRows(index, radius, (i) => {
+          const row = rows.get(i);
+          if (row) return { key: row.path, view: row.view };
         }),
-      ).then((frames) => {
-        if (stroke !== next) return;
-        next.layout(frames.filter((frame) => !!frame));
-        if (next.cancelled || !enabled()) cancel();
-      });
+        enabled,
+        editing,
+        select,
+      );
     },
     move,
     grant() {
       stroking = true;
-      return true;
+      return stroke!.grant();
     },
     canTerminate: () => !stroking,
     touchEnd() {
       if (!stroking) cancel();
     },
-    extend(event: GestureResponderEvent) {
-      if (move(event) && editing()) apply();
-    },
     finish() {
-      // Entering selection shrinks the scroll view; keep the measured layout until lift.
-      if (stroke) apply();
+      stroke?.finish();
       cancel();
     },
   };
