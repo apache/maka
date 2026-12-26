@@ -476,8 +476,11 @@ test('internal Cancel close invokes onClose exactly once', async () => {
   try {
     open.set(true);
     await flushMicrotasks();
-    const header = findNode(mounted.result, (n) => n.type === 'SheetHeader');
-    assert.ok(header, 'SheetHeader should exist');
+    const header = findNode(
+      mounted.result,
+      (n) => n.type === 'ActionButton' && n.props.title === 'Cancel',
+    );
+    assert.ok(header, 'Cancel should exist');
     header.props.onPress();
     await flushMicrotasks();
     assert.equal(closeCalls, 1);
@@ -668,9 +671,9 @@ test('stale create rejecting after external close and reopen does not pollute ne
       tree,
       (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
     );
-    const header = findNode(tree, (n) => n.type === 'SheetHeader');
+    const header = findNode(tree, (n) => n.type === 'ActionButton' && n.props.title === 'Cancel');
     assert.ok(primary, 'primary ActionButton should exist');
-    assert.ok(header, 'SheetHeader should exist');
+    assert.ok(header, 'Cancel should exist');
 
     // Case 1: stale A1 rejects while reopened draft B1 is idle.
     open.set(true);

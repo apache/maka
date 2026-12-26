@@ -1,6 +1,11 @@
 {
   "Me": "Профиль",
-  "Connect your computer to chat with Baka and follow tasks on your phone.": "Подключите компьютер, чтобы общаться с Baka и следить за задачами с телефона.",
+  "Connect your computer to chat and track tasks.": "Подключите компьютер для чата и отслеживания задач.",
+  "Start": "Начать",
+  "Create": "Создать",
+  "Open": "Открыть",
+  "What should the agent accomplish?": "Что должен сделать агент?",
+  "Add a project on this computer to get started.": "Сначала добавьте проект на этом компьютере.",
   "Check status": "Проверить статус",
   "Show details for this message": "Показать сведения о сообщении",
   "Hide details for this message": "Скрыть сведения о сообщении",
