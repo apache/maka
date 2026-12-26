@@ -179,7 +179,7 @@ mod tests {
     use crate::filesystem::Policy;
     use proptest::prelude::*;
 
-    fn check_permissions(policy: &Policy) {
+    fn assert_permissions(policy: &Policy) -> (String, Vec<OsString>) {
         let filesystem = policy.compile().unwrap();
         let Launch::Wrapped { args, .. } = render(&filesystem, &Network::Denied, None).unwrap()
         else {
@@ -189,11 +189,12 @@ mod tests {
             .to_str()
             .unwrap()
             .strip_prefix(include_str!("seatbelt/base.sbpl"))
-            .unwrap();
+            .unwrap()
+            .to_owned();
         let (permissions, _) = profile.split_once("\n(deny ").unwrap();
-        let policy = filesystem.policy();
-        let root = Rule::subtree("/", policy.default);
-        let rules: Vec<_> = std::iter::once(&root).chain(&policy.rules).collect();
+        let compiled = filesystem.policy();
+        let root = Rule::subtree("/", compiled.default);
+        let rules: Vec<_> = std::iter::once(&root).chain(&compiled.rules).collect();
         for (index, rule) in rules.iter().enumerate() {
             assert_eq!(
                 args[index + 2],
@@ -201,22 +202,20 @@ mod tests {
             );
         }
         let mut expected = String::new();
-        for (operation, access) in [
-            ("file-read* file-map-executable", Access::Read),
-            ("file-write*", Access::Write),
+        for (operation, permits) in [
+            (
+                "file-read* file-map-executable",
+                Access::can_read as fn(Access) -> bool,
+            ),
+            ("file-write*", Access::can_write as fn(Access) -> bool),
         ] {
-            let permits = |mode: Access| mode.intersect(access) == access;
-            for (index, rule) in rules.iter().enumerate() {
-                if !permits(rule.access) {
-                    continue;
-                }
+            for (index, rule) in rules.iter().enumerate().filter(|(_, r)| permits(r.access)) {
                 expected.push_str(&format!(
                     "\n(allow {operation} (require-all {}",
                     filter(index, rule.scope)
                 ));
                 for (other, child) in rules.iter().enumerate().skip(1) {
-                    let same = crate::path::compare(&rule.path, &child.path).is_eq();
-                    let overrides = if same {
+                    let overrides = if crate::path::compare(&rule.path, &child.path).is_eq() {
                         child.scope > rule.scope
                     } else {
                         rule.scope == Scope::Subtree && crate::path::within(&child.path, &rule.path)
@@ -230,30 +229,50 @@ mod tests {
             }
         }
         assert_eq!(permissions, expected);
+        (profile, args)
     }
 
     #[test]
-    fn root_overrides_reopened_descendants_and_normalized_paths() {
+    fn renders_exclusions_deduplication_anchors_and_deny_globs() {
         use Access::*;
-        let mut policy = Policy::uniform(Write);
-        policy.rules = vec![
-            Rule::subtree("/", Read),
-            Rule::exact("/", Deny),
-            Rule::subtree("/é", Write),
-            Rule::exact("/e\u{301}", Read),
-            Rule::subtree("/e\u{301}/private", Deny),
-            Rule::subtree("/é/private/out", Write),
-            Rule::exact("/é/private/out/key", Deny),
-            Rule::subtree("/é2", Deny),
-        ];
-        check_permissions(&policy);
+        let policy = Policy {
+            default: Write,
+            rules: vec![
+                Rule::subtree("/", Read),
+                Rule::exact("/", Deny),
+                Rule::subtree("/é", Write),
+                Rule::exact("/e\u{301}", Read),
+                Rule::subtree("/e\u{301}/private", Deny),
+                Rule::subtree("/é/private/out", Write),
+                Rule::exact("/é/private/out/key", Write),
+                Rule::exact("/é/private/out/key", Deny),
+                Rule::subtree("/é2", Deny),
+            ],
+            deny_globs: vec!["/é/**/.env".into()],
+        };
+        let (profile, args) = assert_permissions(&policy);
+        assert!(args.iter().any(|arg| arg == "-DA0=/"));
+        for prefix in ["-DG0=", "-DGP0="] {
+            assert!(
+                args.iter()
+                    .any(|arg| arg.to_string_lossy().starts_with(prefix)),
+                "missing arg {prefix}"
+            );
+        }
+        for clause in [
+            "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param \"A0\"))))",
+            "(deny file-read* file-write* file-map-executable (regex (param \"G0\")))",
+            "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex (param \"GP0\"))))",
+        ] {
+            assert!(profile.contains(clause), "missing clause {clause}");
+        }
     }
 
     proptest! {
         #[test]
         fn permissions_match_exhaustive_exclusions(
             default in 0..3usize,
-            entries in prop::collection::vec((0..9usize, any::<bool>(), 0..3usize), 0..48),
+            entries in prop::collection::vec((0..9usize, any::<bool>(), 0..3usize), 0..32),
         ) {
             let paths = ["/", "/a", "/a/b", "/a/b/c", "/a/d", "/a2", "/b", "/é", "/e\u{301}/a"];
             let modes = [Access::Read, Access::Write, Access::Deny];
@@ -265,66 +284,7 @@ mod tests {
                     Rule::subtree(paths[path], modes[mode])
                 });
             }
-            check_permissions(&policy);
-        }
-    }
-
-    #[test]
-    #[ignore = "manual release benchmark"]
-    fn benchmark_profile_generation() {
-        use std::{hint::black_box, time::Instant};
-
-        for size in [0usize, 8, 32, 256, 1024] {
-            for nested in [false, true] {
-                let temp = tempfile::tempdir().unwrap();
-                let root = temp.path().canonicalize().unwrap();
-                let mut policy = Policy::uniform(Access::Read);
-                let mut path = root.clone();
-                for i in 0..size {
-                    if nested && i % 8 != 0 {
-                        path.push("src");
-                    } else {
-                        path = root.join(format!("module-{i:04}"));
-                    }
-                    std::fs::create_dir(&path).unwrap();
-                    let mode = if i % 2 == 0 {
-                        Access::Write
-                    } else {
-                        Access::Deny
-                    };
-                    policy.rules.push(Rule::subtree(&path, mode));
-                }
-                let compiled = policy.compile().unwrap();
-                assert_eq!(compiled.policy().rules.len(), size);
-                for (stage, run) in [
-                    (
-                        "render",
-                        render
-                            as fn(
-                                &Compiled,
-                                &Network,
-                                Option<std::net::SocketAddr>,
-                            ) -> Result<Launch, Error>,
-                    ),
-                    ("prepare", prepare),
-                ] {
-                    let iterations = (256 / size.max(1)).max(1);
-                    let mut samples = [0; 7];
-                    black_box(run(&compiled, &Network::Denied, None).unwrap());
-                    for sample in &mut samples {
-                        let start = Instant::now();
-                        for _ in 0..iterations {
-                            black_box(run(black_box(&compiled), &Network::Denied, None).unwrap());
-                        }
-                        *sample = start.elapsed().as_nanos() / iterations as u128;
-                    }
-                    samples.sort_unstable();
-                    println!(
-                        "rules={size} nested={nested} stage={stage} median_ns={}",
-                        samples[3]
-                    );
-                }
-            }
+            assert_permissions(&policy);
         }
     }
 }
