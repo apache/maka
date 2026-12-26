@@ -389,7 +389,13 @@ export function createRootCatalog(
           if (!owns(read)) return;
           if (page === null) break;
           delay = 250;
-          if (read.window?.headRevision === page.revision) continue;
+          if (read.window?.headRevision === page.revision) {
+            if (read.catalogError !== undefined) {
+              read.catalogError = undefined;
+              publish();
+            }
+            continue;
+          }
           // Reassemble the currently visible page range before replacing the mounted
           // window, re-checking the live window count after every await so an in-flight
           // extension on the previous window cannot cause a shrink on swap.
