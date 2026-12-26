@@ -125,14 +125,11 @@ pub fn is_transparent_reparse_tag(tag: u32) -> bool {
 /// Inspects a held Windows `File` handle (carrying `FILE_READ_ATTRIBUTES`) to
 /// distinguish transparent storage/sync filters from disallowed reparse points.
 pub fn inspect_reparse_point(file: &std::fs::File) -> io::Result<ReparsePointKind> {
-    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
         GetFileInformationByHandleEx,
     };
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return Ok(ReparsePointKind::None);
-    }
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: the held handle remains live and the output matches FileAttributeTagInfo.
     if unsafe {
@@ -204,10 +201,12 @@ mod reparse_tests {
     }
 
     #[test]
-    fn inspect_reparse_point_distinguishes_ordinary_directories_and_junctions() {
+    fn inspect_reparse_point_distinguishes_ordinary_entries_and_junctions() {
         let dir = tempfile::tempdir().unwrap();
+        let regular_file = dir.path().join("file.txt");
         let target = dir.path().join("target");
         let junction = dir.path().join("link");
+        std::fs::write(&regular_file, b"ok").unwrap();
         std::fs::create_dir(&target).unwrap();
 
         let status = std::process::Command::new("cmd.exe")
@@ -226,6 +225,13 @@ mod reparse_tests {
                 .open(path)
                 .unwrap()
         };
+
+        let file = open_pin(&regular_file);
+        assert_eq!(
+            inspect_reparse_point(&file).unwrap(),
+            ReparsePointKind::None
+        );
+        assert!(!is_disallowed_reparse_point(&file).unwrap());
 
         let ordinary = open_pin(&target);
         assert_eq!(

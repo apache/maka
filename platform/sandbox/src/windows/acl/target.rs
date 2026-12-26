@@ -384,23 +384,50 @@ fn reject_reparse(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+const FINAL_NAME_STACK_LEN: usize = 512;
+const FINAL_NAME_MAX_LEN: usize = 32_768;
+
 fn final_name(file: &File, flags: GETFINALPATHNAMEBYHANDLE_FLAGS) -> io::Result<String> {
-    let mut name = vec![0u16; 32768];
-    let length = unsafe {
+    let mut stack = [0u16; FINAL_NAME_STACK_LEN];
+    // SAFETY: `file` is a live handle and `stack` is writable for `stack.len()` UTF-16 code units.
+    let mut length = unsafe {
         GetFinalPathNameByHandleW(
             file.as_raw_handle(),
-            name.as_mut_ptr(),
-            name.len() as u32,
+            stack.as_mut_ptr(),
+            stack.len() as u32,
             flags,
         )
     } as usize;
     if length == 0 {
         return Err(io::Error::last_os_error());
     }
-    if length >= name.len() {
-        return Err(io::Error::other("ACL target path exceeds Windows limit"));
+    if length < stack.len() {
+        return String::from_utf16(&stack[..length]).map_err(io::Error::other);
     }
-    String::from_utf16(&name[..length]).map_err(io::Error::other)
+    loop {
+        if length > FINAL_NAME_MAX_LEN {
+            return Err(io::Error::other("ACL target path exceeds Windows limit"));
+        }
+        let mut heap = vec![0u16; length];
+        // SAFETY: `file` is a live handle and `heap` is writable for `heap.len()` UTF-16 code units.
+        length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                heap.as_mut_ptr(),
+                heap.len() as u32,
+                flags,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < heap.len() {
+            return String::from_utf16(&heap[..length]).map_err(io::Error::other);
+        }
+        if length == heap.len() {
+            return Err(io::Error::other("ACL target path exceeds Windows limit"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -472,5 +499,82 @@ mod tests {
             Reopen::VolumeOffline
         ));
         assert!(offline.reopen().is_err());
+    }
+
+    #[test]
+    fn final_name_and_target_handle_ordinary_and_long_paths_beyond_stack_buffer() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let verbatim_root = directory.path().canonicalize().unwrap();
+        let root = crate::path::policy_path_from_resolved(&verbatim_root).unwrap();
+
+        let ordinary = root.join("ordinary.txt");
+        std::fs::write(&ordinary, []).unwrap();
+        let (ordinary_target, ordinary_pin) = Target::pin_read(&ordinary).unwrap();
+        let ordinary_dos = final_name(&ordinary_pin, VOLUME_NAME_DOS).unwrap();
+        assert!(ordinary_dos.encode_utf16().count() < FINAL_NAME_STACK_LEN);
+        assert!(
+            crate::path::compare(
+                &ordinary,
+                &crate::path::policy_path_from_resolved(Path::new(&ordinary_dos)).unwrap()
+            )
+            .is_eq()
+        );
+        assert!(
+            final_name(&ordinary_pin, VOLUME_NAME_GUID)
+                .unwrap()
+                .starts_with(r"\\?\Volume{")
+        );
+        drop(ordinary_pin);
+        assert!(matches!(
+            ordinary_target.reopen_read_if_online().unwrap(),
+            Reopen::Open(_)
+        ));
+
+        let nested_root = verbatim_root.join("long");
+        let _cleanup = Cleanup(nested_root.clone());
+        let mut long_dir = nested_root;
+        let segment = "s".repeat(64);
+        while long_dir.as_os_str().len() <= FINAL_NAME_STACK_LEN + 32 {
+            long_dir.push(&segment);
+        }
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let long_file = long_dir.join("leaf.txt");
+        std::fs::write(&long_file, []).unwrap();
+
+        for path in [&long_file, &long_dir] {
+            let handle = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .unwrap();
+            let dos = final_name(&handle, VOLUME_NAME_DOS).unwrap();
+            let guid = final_name(&handle, VOLUME_NAME_GUID).unwrap();
+            assert!(dos.encode_utf16().count() > FINAL_NAME_STACK_LEN);
+            assert!(guid.encode_utf16().count() > FINAL_NAME_STACK_LEN);
+            assert!(guid.starts_with(r"\\?\Volume{"));
+            assert!(
+                crate::path::compare(
+                    &crate::path::policy_path_from_resolved(path).unwrap(),
+                    &crate::path::policy_path_from_resolved(Path::new(&dos)).unwrap()
+                )
+                .is_eq()
+            );
+
+            let target = Target::capture_handle(&handle).unwrap();
+            drop(handle);
+            assert!(matches!(
+                target.reopen_read_if_online().unwrap(),
+                Reopen::Open(_)
+            ));
+            assert!(matches!(target.remove_empty().unwrap(), Removal::Removed));
+        }
     }
 }
