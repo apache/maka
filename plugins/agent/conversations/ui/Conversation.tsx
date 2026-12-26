@@ -24,6 +24,7 @@ import {
   type InlineCitation,
 } from '../../../../products/maka/workbench/app/answerCitations';
 import { createTrajectoryRequests } from './trajectoryRequests';
+import { decideDraftReload } from './draftReload';
 import {
   DRAFT_QUOTE_LIMIT,
   appendDistinctDraftQuotes,
@@ -873,6 +874,7 @@ export function Conversation(props: ConversationProps) {
   const focusedQuote = signal<number | null>(null);
   const selectionScrollTick = signal(0);
   const draftReady = signal(false);
+  const draftReloading = signal(false);
   const savingFailed = signal(false);
   const unresolved = signal<SendOperation[]>([]);
   type ComposerDraftEdit = AttachmentEdit & { text: string; quotes: QuoteRef[] };
@@ -3255,6 +3257,8 @@ export function Conversation(props: ConversationProps) {
   const landmarkEligibility = (): LandmarkEligibility => (botView() === 'bot' ? 'bot' : 'ordinary');
   const landmarkRefresh = createLandmarkRefreshState(landmarkEligibility());
   let draftRevision = 0;
+  let draftReload = 0;
+  let draftReloadTask: Promise<void> | null = null;
   let pendingDraft: ComposerDraftEdit | null = null;
   let saveTask: Promise<void> | null = null;
   // From Enter until the send is reserved, the saved draft must stay the
@@ -5169,7 +5173,7 @@ export function Conversation(props: ConversationProps) {
   // A slow disk retains one in-flight snapshot and one replaceable latest
   // edit, rather than one complete draft and Promise closure per keystroke.
   const startSave = () => {
-    if (saveTask || pendingDraft === null || !alive || savingFailed()) return;
+    if (draftReloading() || saveTask || pendingDraft === null || !alive || savingFailed()) return;
     saveTask = (async () => {
       while (alive && pendingDraft !== null) {
         const edit = pendingDraft;
@@ -5190,6 +5194,7 @@ export function Conversation(props: ConversationProps) {
       });
   };
   const flushDraft = async () => {
+    if (draftReloadTask) await draftReloadTask;
     while (alive && !savingFailed() && (saveTask || pendingDraft !== null)) {
       startSave();
       await saveTask;
@@ -5724,7 +5729,7 @@ export function Conversation(props: ConversationProps) {
       };
     if (workspaceUnavailable())
       return { kind: 'workspace', message: tr('The workspace for this task is unavailable.') };
-    if (!draftReady() || restoringSends().size > 0)
+    if (!draftReady() || draftReloading() || restoringSends().size > 0)
       return { kind: 'draft', message: tr('Loading the saved draft…'), transient: true };
     if (savingFailed())
       return {
@@ -8311,6 +8316,7 @@ export function Conversation(props: ConversationProps) {
     sideSettled: () =>
       ready() &&
       draftReady() &&
+      !draftReloading() &&
       receiptsKnown() &&
       runId() === null &&
       !confirmingContinuation() &&
@@ -8828,33 +8834,67 @@ export function Conversation(props: ConversationProps) {
   );
 
   // A hot-pooled conversation stays mounted while another session shows; an
-  // external draft edit must be picked up when it is shown again.
+  // external draft edit must be picked up when it is shown again. Typing that
+  // starts while the reload is in flight is queued and saved on top of the
+  // reloaded revision instead of racing it.
   let draftShown = untracked(props.visible);
+  const reloadDraft = () => {
+    if (
+      !alive ||
+      draftReloading() ||
+      saveTask !== null ||
+      pendingDraft !== null ||
+      holding ||
+      heldDraft !== null
+    )
+      return;
+    const generation = ++draftReload;
+    draftReloading.set(true);
+    const task = (async () => {
+      try {
+        const stored = await loadDraft(client);
+        if (!alive || generation !== draftReload) return;
+        const decision = decideDraftReload(draftRevision, stored.revision, pendingDraft !== null);
+        if (decision === 'ignore') return;
+        if (decision === 'advance') {
+          draftRevision = stored.revision;
+          return;
+        }
+        batch(() => {
+          draftRevision = stored.revision;
+          draft.set(stored.text);
+          quotes.set(stored.quotes ?? []);
+          attachments.restore(stored.attachments);
+          savingFailed.set(false);
+        });
+      } catch (reason) {
+        if (alive && generation === draftReload) report(reason);
+      } finally {
+        if (generation === draftReload) {
+          draftReloadTask = null;
+          if (alive) {
+            draftReloading.set(false);
+            if (pendingDraft !== null) startSave();
+          }
+        }
+      }
+    })();
+    draftReloadTask = task;
+    void task;
+  };
   effect(() => {
     if (!props.visible()) {
       draftShown = false;
+      if (draftReloading() && pendingDraft === null) {
+        draftReload += 1;
+        draftReloadTask = null;
+        draftReloading.set(false);
+      }
       return;
     }
     if (draftShown || !draftReady()) return;
     draftShown = true;
-    untracked(() => {
-      void (async () => {
-        const idle = () =>
-          alive &&
-          !savingFailed() &&
-          saveTask === null &&
-          pendingDraft === null &&
-          !holding &&
-          heldDraft === null;
-        if (!idle()) return;
-        const stored = await loadDraft(client);
-        if (!idle() || !props.visible() || stored.revision === draftRevision) return;
-        draftRevision = stored.revision;
-        draft.set(stored.text);
-        quotes.set(stored.quotes ?? []);
-        attachments.restore(stored.attachments);
-      })().catch(report);
-    });
+    untracked(reloadDraft);
   });
 
   let botReadThrough = 0;
