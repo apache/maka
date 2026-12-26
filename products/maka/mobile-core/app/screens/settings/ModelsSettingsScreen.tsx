@@ -37,6 +37,7 @@ import {
   setExternalRuntime,
   connectionBasis,
 } from '../../state/settings/models';
+import { imageGenerationMenu } from '../../state/settings/imageGeneration';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import {
   SettingChoice,
@@ -56,7 +57,18 @@ export function ModelsSettingsScreen(
 ) {
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
+  const readImagePreferences = async () => {
+    const { revision, imageGeneration, imageGenerationChoices, imageGenerationResolved } =
+      await rpc.query('settings', 'assistantPreferences', {});
+    return { revision, imageGeneration, imageGenerationChoices, imageGenerationResolved };
+  };
+  const loadImages = () =>
+    readImagePreferences().then(
+      (value) => ({ value }),
+      (error: unknown) => ({ value: null, error }),
+    );
   const data = signal<{
+    images: Awaited<ReturnType<typeof readImagePreferences>> | null;
     catalog: ConnectionCatalog;
     generation: number;
     revision: number;
@@ -72,13 +84,22 @@ export function ModelsSettingsScreen(
     const started = generation();
     const revision = props.revision;
     if (started === undefined) return;
-    const [catalog, models, external] = await Promise.all([
+    const [catalog, models, external, images] = await Promise.all([
       connectionCatalog(rpc),
       modelChoices(rpc),
       loadExternal(),
+      loadImages(),
     ]);
     if (started === generation() && revision === props.revision) {
-      data.set({ catalog, models, external, generation: started, revision });
+      data.set({
+        catalog,
+        models,
+        external,
+        images: images.value,
+        generation: started,
+        revision,
+      });
+      if ('error' in images) throw images.error;
     }
   };
   const reload = () => void work.run(load);
@@ -145,6 +166,40 @@ export function ModelsSettingsScreen(
         },
       })),
     ];
+  };
+  const imageMenu = computed(() => {
+    const images = data()?.images;
+    return (
+      images &&
+      imageGenerationMenu(images, {
+        automatic: tr('Automatic'),
+        off: tr('Off'),
+        unavailable: tr('Unavailable'),
+      })
+    );
+  });
+  const changeImage = (id: string) => {
+    const snapshot = data();
+    const menu = imageMenu();
+    if (!ready() || !snapshot?.images || !menu || id === menu.selected) return;
+    const option = menu.options.find((item) => item.id === id);
+    if (!option) return;
+    const expectedRevision = snapshot.images.revision;
+    void work.run(async () => {
+      const result = await rpc.mutate('settings', 'updateAssistantPreferences', {
+        expectedRevision,
+        mutation: { kind: 'image_generation', value: option.policy },
+      });
+      if (!work.canWrite() || !ready()) return;
+      if (result.kind === 'rejected')
+        throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
+      const images = await loadImages();
+      if (!work.canWrite() || !ready()) return;
+      data.set({ ...snapshot, images: images.value });
+      if ('error' in images) throw images.error;
+      if (result.kind === 'revision_conflict')
+        throw new Error(tr('Refresh and try again.'), { cause: result.kind });
+    });
   };
   const externalStatus = () => {
     switch (data()?.external?.state.kind) {
@@ -232,6 +287,27 @@ export function ModelsSettingsScreen(
           </If>
         </InsetGroup>
       </If>
+      <InsetGroup>
+        <If
+          when={imageMenu()}
+          else={
+            <GroupRow
+              title={tr('Image generation')}
+              value={tr('Retry')}
+              disabled={work.busy()}
+              onPress={reload}
+            />
+          }
+        >
+          <SettingChoice
+            title={tr('Image generation')}
+            value={imageMenu()!.selected}
+            options={imageMenu()!.options}
+            disabled={work.busy()}
+            change={changeImage}
+          />
+        </If>
+      </InsetGroup>
       <InsetGroup header={tr('Connections')}>
         <Each of={data()?.catalog.rows ?? []} key={(row) => row.basis.connectionId}>
           {(row) => (

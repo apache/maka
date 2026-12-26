@@ -1138,5 +1138,6 @@
   "Update goal status": "Update goal status",
   "Read skill": "Read skill",
   "Find available models": "Find available models",
-  "Manage agent roles": "Manage agent roles"
+  "Manage agent roles": "Manage agent roles",
+  "Image generation": "Image generation"
 }

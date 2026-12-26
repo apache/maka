@@ -1138,5 +1138,6 @@
   "Update goal status": "Обновить статус цели",
   "Read skill": "Прочитать навык",
   "Find available models": "Найти доступные модели",
-  "Manage agent roles": "Управление ролями агента"
+  "Manage agent roles": "Управление ролями агента",
+  "Image generation": "Генерация изображений"
 }

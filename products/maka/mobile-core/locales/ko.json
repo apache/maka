@@ -1138,5 +1138,6 @@
   "Update goal status": "목표 상태 업데이트",
   "Read skill": "스킬 읽기",
   "Find available models": "사용 가능한 모델 찾기",
-  "Manage agent roles": "역할 관리"
+  "Manage agent roles": "역할 관리",
+  "Image generation": "이미지 생성"
 }
