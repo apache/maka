@@ -47,11 +47,10 @@ import type { Host } from './host';
 import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { dispatchRoomModelShare } from './roomModelShare';
 import { RoomPluginSurface } from './RoomPluginSurface';
-import { SettingsSelect } from './SettingsPage';
-import { Input } from './Workbench';
+import { SettingsSearch, SettingsSelect } from './SettingsPage';
 import { currentLocale, tr } from './locale';
 import {
   CHAT_PACKAGE,
@@ -73,7 +72,7 @@ import {
   type RoomLayout,
 } from './roomSpacesCore';
 import { formatVersionLabel, formatVersionTransition } from './pluginLifecycle';
-import type { CommunityPluginRepo } from './pluginSettingsState';
+import { communityProblem, searchCommunity, type CommunityPluginRepo } from './community';
 import {
   ActionButton,
   Button,
@@ -83,14 +82,14 @@ import {
   captionTextStyle,
   fontSizes,
   fontWeights,
-  inputBorderRadius,
-  inputTextStyle,
   lineWidth,
   motion,
   quietFocusStyle,
   radius,
   selectedRowStyle,
   stateLayer,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 
 export function CreateRoomSpaceSelector(props: {
@@ -656,7 +655,7 @@ export function RoomSpaceStage(props: {
             <DialogFooter>
               <ActionButton
                 label={tr('Deny')}
-                tone="default"
+                tone="quiet"
                 onPress={() => prompt().finish(false)}
               />
               <ActionButton
@@ -711,16 +710,12 @@ export function RoomSpacesModal(props: {
     discoverBusy.set(true);
     discoverError.set('');
     try {
-      const page = await nativeHost.communityRoomPlugins(term.trim(), 1, currentLocale());
+      const page = await searchCommunity(term.trim(), 1, currentLocale(), 'room');
       if (ticket !== discoverGeneration) return;
       discoverRows.set(page.repositories);
     } catch (reason) {
       if (ticket !== discoverGeneration) return;
-      discoverError.set(
-        String(reason).includes('GitHub rate limit')
-          ? tr('GitHub rate limit reached. Try again later.')
-          : String(reason),
-      );
+      discoverError.set(communityProblem(reason, tr));
     } finally {
       if (ticket === discoverGeneration) discoverBusy.set(false);
     }
@@ -792,57 +787,23 @@ export function RoomSpacesModal(props: {
       <DialogHeader
         title={tr('Room spaces')}
         trailing={
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <Button
-              testID="room-spaces-tab-room"
-              accessibilityLabel={tr('This room')}
-              onPress={() => tab.set('room')}
-              style={{
-                height: 26,
-                paddingHorizontal: 10,
-                borderRadius: radius(PILL),
-                backgroundColor: tab() === 'room' ? stateLayer('selected') : 'transparent',
-                borderWidth: lineWidth(),
-                borderColor: tab() === 'room' ? C.accent : C.lineSoft,
-              }}
-              focusStyle={quietFocusStyle()}
-            >
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: tab() === 'room' ? C.accentText : C.secondary,
-                  fontWeight: tab() === 'room' ? fontWeights.semibold : fontWeights.regular,
-                }}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <ViewSegmentGroup accessibilityLabel={tr('Room spaces')}>
+              <Each
+                of={props.guest ? (['room'] as const) : (['room', 'discover'] as const)}
+                key={(id) => id}
               >
-                {tr('This room')}
-              </Text>
-            </Button>
-            <If when={!props.guest}>
-              <Button
-                testID="room-spaces-tab-discover"
-                accessibilityLabel={tr('Discover')}
-                onPress={() => tab.set('discover')}
-                style={{
-                  height: 26,
-                  paddingHorizontal: 10,
-                  borderRadius: radius(PILL),
-                  backgroundColor: tab() === 'discover' ? stateLayer('selected') : 'transparent',
-                  borderWidth: lineWidth(),
-                  borderColor: tab() === 'discover' ? C.accent : C.lineSoft,
-                }}
-                focusStyle={quietFocusStyle()}
-              >
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: tab() === 'discover' ? C.accentText : C.secondary,
-                    fontWeight: tab() === 'discover' ? fontWeights.semibold : fontWeights.regular,
-                  }}
-                >
-                  {tr('Discover')}
-                </Text>
-              </Button>
-            </If>
+                {(id) => (
+                  <ViewSegment
+                    testID={`room-spaces-tab-${id()}`}
+                    label={id() === 'room' ? tr('This room') : tr('Discover')}
+                    selected={tab() === id()}
+                    onPress={() => tab.set(id())}
+                  />
+                )}
+              </Each>
+            </ViewSegmentGroup>
+            <DialogClose onPress={props.onClose} />
           </View>
         }
       />
@@ -1062,7 +1023,7 @@ export function RoomSpacesModal(props: {
                           borderRadius: radius(10),
                           borderWidth: lineWidth(),
                           borderColor: C.lineSoft,
-                          backgroundColor: C.surface,
+                          backgroundColor: C.card,
                         }}
                       >
                         <Icon name="mosaic" size={15} color={C.secondary} />
@@ -1106,21 +1067,10 @@ export function RoomSpacesModal(props: {
 
       <If when={tab() === 'discover'}>
         <View style={{ gap: 10 }}>
-          <Input
-            accessibilityLabel={tr('Search room plugins')}
-            placeholder={tr('Search room plugins…')}
+          <SettingsSearch
+            label={tr('Search room plugins')}
             value={search()}
-            onChange={({ value }) => search.set(value)}
-            style={{
-              ...inputTextStyle,
-              color: C.text,
-              backgroundColor: C.raised,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
-              padding: 9,
-            }}
-            focusStyle={{ borderColor: C.accent }}
+            change={(value) => search.set(value)}
           />
           <If when={discoverError()}>
             <Text style={{ ...captionTextStyle, color: C.danger }}>{discoverError()}</Text>
@@ -1140,12 +1090,8 @@ export function RoomSpacesModal(props: {
                     animationFrameRate: 30,
                   }}
                 >
-                  <View
-                    style={{ height: 48, borderRadius: radius(10), backgroundColor: C.surface }}
-                  />
-                  <View
-                    style={{ height: 48, borderRadius: radius(10), backgroundColor: C.surface }}
-                  />
+                  <View style={{ height: 48, borderRadius: radius(10), backgroundColor: C.card }} />
+                  <View style={{ height: 48, borderRadius: radius(10), backgroundColor: C.card }} />
                 </View>
               }
             >
@@ -1186,7 +1132,7 @@ export function RoomSpacesModal(props: {
                             borderRadius: radius(10),
                             borderWidth: lineWidth(),
                             borderColor: C.lineSoft,
-                            backgroundColor: C.surface,
+                            backgroundColor: C.card,
                           }}
                         >
                           <Icon name="mosaic" size={16} color={C.accentText} />

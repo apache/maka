@@ -5,7 +5,11 @@ use nsh_core::{
     js::host::HostInput,
 };
 
-use super::{bindings::Bindings, compat, protocol, values::Value};
+use super::{
+    bindings::Bindings,
+    compat, protocol,
+    values::{Args, Value},
+};
 fn numbers(values: impl IntoIterator<Item = f32>) -> Result<Value, PropError> {
     Value::array(values.into_iter().map(|v| Value::number(v.into())))
 }
@@ -14,8 +18,8 @@ pub(super) struct Animations {
     derived: std::cell::RefCell<Vec<(nsh_core::animation::AnimationOp, u32)>>,
 }
 impl Animations {
-    pub(super) fn call(&self, host: &Bindings, op: u32, args: &Value) -> Result<Value, PropError> {
-        let input = compat::Value::new(args.index(0)?);
+    pub(super) fn call(&self, host: &Bindings, op: u32, args: &Args) -> Result<Value, PropError> {
+        let input = compat::Value::new(args.index(0)?.clone());
         match op {
             507 => {
                 use nsh_core::animation::AnimationOp;
@@ -101,7 +105,7 @@ impl Animations {
                 Ok(Value(0))
             }
             506 => {
-                let from = nsh_core::js::animation::stagger_from(&args.index(0)?);
+                let from = nsh_core::js::animation::stagger_from(args.index(0)?);
                 let index = args.index(1)?.as_number().unwrap_or(0.0).max(0.0) as usize;
                 let count = args.index(2)?.as_number().unwrap_or(0.0).max(0.0) as usize;
                 Ok(Value::number(

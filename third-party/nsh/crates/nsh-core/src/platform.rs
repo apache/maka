@@ -613,8 +613,8 @@ pub struct Environment {
     /// "Layout in a terminal").
     pub cell: Option<Size<Points>>,
     /// The platform gives web views trusted input
-    /// ([`crate::Command::SendInput`], macOS and Windows); without it, the
-    /// command does nothing.
+    /// ([`crate::Command::SendInput`], macOS, Windows and Android); without
+    /// it, the command does nothing.
     pub web_input: bool,
     /// The platform answers awaitable WebView evaluations
     /// ([`crate::Command::Evaluate`]); false rejects as unavailable.
@@ -628,9 +628,9 @@ pub struct Environment {
     pub web_views: bool,
     /// The platform carries out a web view's requests
     /// ([`crate::Command::WebViewRequest`]: a pending download's
-    /// destination or cancellation; the desktops); without it, they answer
-    /// at once with an error and no web view downloads behind the app's
-    /// back.
+    /// destination or cancellation; the desktops, iOS and Android); without
+    /// it, they answer at once with an error and no web view downloads
+    /// behind the app's back.
     pub webview_requests: bool,
     /// The platform draws shader views (`Shader`, `ShaderEffect`,
     /// `ShaderTransition`, the screen's; TS: `shadersAvailable()`). `true`

@@ -62,8 +62,10 @@ pub(crate) struct Watch {
 }
 
 /// An order watch's handler: the order of the elements, as indices into
-/// the list it was given.
-pub(crate) type OrderHandler = Rc<dyn Fn(&[usize])>;
+/// the list it was given, and of each element of that list whether its node
+/// is out of the tree. Returns whether it changed anything (another round
+/// runs).
+pub(crate) type OrderHandler = Rc<dyn Fn(&[usize], &[bool]) -> bool>;
 
 /// What an order watch asks for its elements when the core looks.
 pub(crate) type OrderElements = Rc<dyn Fn() -> Vec<ElementRef>>;
@@ -74,12 +76,18 @@ pub(crate) struct Order {
     /// The elements, asked when the core looks.
     pub(crate) elements: OrderElements,
     pub(crate) handler: OrderHandler,
+    /// Whether it also follows its elements out of the tree and back
+    /// ([`super::watch_placement`]).
+    pub(crate) placement: bool,
+    /// Whether an element it follows was out of the tree when the core last looked.
+    pub(crate) away: Rc<Cell<bool>>,
     /// Whether the core looks at the end of the round.
     pub(crate) dirty: Rc<Cell<bool>>,
     /// The nearest common ancestor of the elements in the tree when the
     /// core last looked: only a move inside it can reorder them. `None`
-    /// before the first look and while none of them is in the tree (any
-    /// move makes the core look again).
+    /// before the first look, while none of them is in the tree and while
+    /// one whose placement it follows is away (any move makes the core look
+    /// again).
     pub(crate) container: Rc<Cell<Option<NodeId>>>,
 }
 
@@ -129,6 +137,10 @@ pub(crate) struct Watches {
     next: u32,
     pub(crate) list: Vec<Watch>,
     pub(crate) orders: Vec<Order>,
+    /// How many of `orders` follow their elements' placement.
+    pub(crate) placements: usize,
+    /// Whether an element one of them follows is out of the tree.
+    pub(crate) away: bool,
     pub(crate) focus: Vec<FocusWatch>,
     pub(crate) measures: Vec<MeasureWatch>,
     pub(crate) directions: Vec<DirectionWatch>,
@@ -165,14 +177,18 @@ impl Watches {
         &mut self,
         elements: Rc<dyn Fn() -> Vec<ElementRef>>,
         handler: OrderHandler,
+        placement: bool,
     ) -> (u32, Rc<Cell<bool>>) {
         let id = self.next;
         self.next += 1;
         let dirty = Rc::new(Cell::new(true));
+        self.placements += usize::from(placement);
         self.orders.push(Order {
             id,
             elements,
             handler,
+            placement,
+            away: Rc::default(),
             dirty: dirty.clone(),
             container: Rc::new(Cell::new(None)),
         });
@@ -183,7 +199,12 @@ impl Watches {
     /// borrow.
     pub(crate) fn remove_order(&mut self, id: u32) -> Option<Order> {
         let i = self.orders.iter().position(|w| w.id == id)?;
-        Some(self.orders.remove(i))
+        let order = self.orders.remove(i);
+        self.placements -= usize::from(order.placement);
+        if order.away.get() {
+            self.away = self.orders.iter().any(|o| o.away.get());
+        }
+        Some(order)
     }
 
     /// Whether an order watch waits to be looked at.

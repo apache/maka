@@ -337,23 +337,12 @@ impl ResolvedCommand<'_> {
     }
 
     pub fn command(&self, cwd: &str) -> maka_process::Command {
-        self.command_with_defaults(cwd, &[])
-    }
-
-    pub fn command_with_defaults(
-        &self,
-        cwd: &str,
-        defaults: &[(&str, &str)],
-    ) -> maka_process::Command {
         let mut command = maka_process::Command::new(&self.executable, cwd);
         for arg in &self.prefix_args {
             command.arg(arg);
         }
         for arg in &self.configuration.args {
             command.arg(arg);
-        }
-        for &(key, value) in defaults {
-            command.env(key, value);
         }
         for (key, value) in &self.configuration.env {
             command.env(key, value);
@@ -367,7 +356,7 @@ enum Candidate {
     Batch(PathBuf),
 }
 
-fn configured_env(
+pub(super) fn configured_env(
     config: &NativeCommand,
     names: &[&str],
     inherited: impl Fn(&str) -> Option<OsString>,
@@ -392,7 +381,7 @@ fn configured_search_path(config: &NativeCommand) -> Option<OsString> {
     configured_env(config, &["PATH"], |name| std::env::var_os(name))
 }
 
-pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
+fn candidate_paths(config: &NativeCommand, cwd: &str) -> Vec<Candidate> {
     let executable = std::path::Path::new(&config.executable);
     let mut candidates = Vec::new();
     let mut push_candidate = |path: PathBuf| {
@@ -437,7 +426,7 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
         add_candidates(std::path::Path::new(cwd).join(executable));
     } else {
         let Some(search) = configured_search_path(config) else {
-            return Resolution::Missing;
+            return candidates;
         };
         for directory in std::env::split_paths(&search) {
             if directory.as_os_str().is_empty() {
@@ -451,6 +440,66 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
             add_candidates(directory.join(executable));
         }
     }
+    candidates
+}
+
+async fn executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) struct Located {
+    pub(super) launcher: PathBuf,
+    pub(super) identity: PathBuf,
+}
+
+pub(super) async fn locate(config: &NativeCommand, cwd: &str) -> Option<Located> {
+    for candidate in candidate_paths(config, cwd) {
+        match candidate {
+            Candidate::Native(executable) => {
+                if executable_file(&executable).await {
+                    return Some(Located {
+                        identity: executable.clone(),
+                        launcher: executable,
+                    });
+                }
+            }
+            #[cfg(windows)]
+            Candidate::Batch(executable) => {
+                if !tokio::fs::metadata(&executable)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    continue;
+                }
+                if let Some((unwrapped, _, shim_target)) =
+                    unwrap_windows_cmd_shim(&executable, config, cwd).await
+                {
+                    return Some(Located {
+                        identity: shim_target.unwrap_or(unwrapped),
+                        launcher: executable,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
+    let candidates = candidate_paths(config, cwd);
     resolve_candidates(config, cwd, candidates).await
 }
 
@@ -466,24 +515,15 @@ async fn resolve_candidates<'a>(
     for candidate in candidates {
         match candidate {
             Candidate::Native(executable) => {
-                if let Ok(metadata) = tokio::fs::metadata(&executable).await {
-                    if !metadata.is_file() {
-                        continue;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if metadata.permissions().mode() & 0o111 == 0 {
-                            continue;
-                        }
-                    }
-                    return Resolution::Native(ResolvedCommand {
-                        executable,
-                        prefix_args: Vec::new(),
-                        shim_target: None,
-                        configuration: config,
-                    });
+                if !executable_file(&executable).await {
+                    continue;
                 }
+                return Resolution::Native(ResolvedCommand {
+                    executable,
+                    prefix_args: Vec::new(),
+                    shim_target: None,
+                    configuration: config,
+                });
             }
             #[cfg(windows)]
             Candidate::Batch(executable) => {
@@ -711,7 +751,7 @@ impl DeferredHistory {
 )]
 pub(super) async fn execute(
     runtime: ExternalRuntime,
-    external: &External,
+    external: &Arc<External>,
     cwd: &str,
     request: Value,
     journal: &mut journal::ProtocolSession,
@@ -721,6 +761,7 @@ pub(super) async fn execute(
     deferred_history: Option<DeferredHistory>,
     owner: TaskOwner,
 ) -> Result<Outcome, Error> {
+    let is_antigravity = runtime == ExternalRuntime::Native(NativeRuntime::Antigravity);
     let observation = journal.observation();
     let stopped = CancellationToken::new();
     let done = CancellationToken::new();
@@ -744,6 +785,13 @@ pub(super) async fn execute(
         result
     };
     let ((), result) = tokio::join!(biased; monitor, work);
+    if is_antigravity
+        && matches!(result, Ok(Outcome::Completed { .. }))
+        && !observation.raw.is_cancelled()
+        && !observation.retired.is_cancelled()
+    {
+        external.maybe_update_antigravity(cwd);
+    }
     result
 }
 #[expect(

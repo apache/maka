@@ -15,7 +15,7 @@
 //! layout's character of the same key, as menus do, so shortcuts work on
 //! any layout.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use crate::platform::Os;
 
@@ -925,6 +925,7 @@ impl KeyMatch {
 /// The bindings of a surface, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keymap {
+    pub(crate) titles: Arc<[(u32, Arc<str>)]>,
     bindings: Vec<KeyBinding>,
     /// The bindings of typed characters ([`Self::find_typed`]); their
     /// keystroke is not matched.
@@ -937,9 +938,21 @@ impl Keymap {
     pub fn new(bindings: Vec<KeyBinding>) -> Keymap {
         Keymap {
             bindings,
+            titles: Arc::default(),
             typed: Vec::new(),
             pointer_focus: false,
         }
+    }
+
+    /// Localized command titles keyed by binding ID, for platform shortcut menus.
+    pub fn with_titles(mut self, titles: Arc<[(u32, Arc<str>)]>) -> Self {
+        self.titles = titles;
+        self
+    }
+
+    /// Localized titles of bindings that opt into shortcut discovery.
+    pub fn titles(&self) -> &[(u32, Arc<str>)] {
+        &self.titles
     }
 
     /// The table with `typed` as its bindings of typed characters, oldest
@@ -962,13 +975,15 @@ impl Keymap {
     /// key types on the layout in use, in their case (the DOM's `key` of a
     /// printable key, AppKit's `characters`, `WM_CHAR`, the GDK keyval's
     /// character), with `modifiers` held. The newest binding of typed
-    /// characters of `window` (or of no window) takes it while no text
-    /// input edits, when it is text: printable characters, not Space
-    /// alone (it presses the focused control, and its bindings are keys'),
-    /// typed without Command, and without Control or Alt unless AltGr typed
-    /// it ([`Modifiers::alt_graph`]) or `apple` (Option types characters
-    /// on Apple platforms). Keys an input method composes are never text
-    /// here: the platform does not ask while one composes.
+    /// characters of `window` (or of no window) takes it when it is text:
+    /// printable characters, not Space alone (it presses the focused
+    /// control, and its bindings are keys'), typed without Command, and
+    /// without Control or Alt unless AltGr typed it
+    /// ([`Modifiers::alt_graph`]) or `apple` (Option types characters on
+    /// Apple platforms). While a text input edits, only a binding that
+    /// fires in text ([`KeyBinding::in_text`]: [`When::Always`]) takes it,
+    /// as [`Self::find_with`] matches keys. Keys an input method composes
+    /// are never text here: the platform does not ask while one composes.
     #[doc(hidden)]
     pub fn find_typed(
         &self,
@@ -979,14 +994,14 @@ impl Keymap {
         repeat: bool,
         apple: bool,
     ) -> KeyMatch {
-        if self.typed.is_empty() || focus.editing || !is_typed_text(text, modifiers, apple) {
+        if self.typed.is_empty() || !is_typed_text(text, modifiers, apple) {
             return KeyMatch::None;
         }
         let found = self
             .typed
             .iter()
             .rev()
-            .find(|b| b.window.is_none_or(|w| w == window));
+            .find(|b| b.window.is_none_or(|w| w == window) && (b.in_text || !focus.editing));
         match found {
             None => KeyMatch::None,
             Some(b) if repeat && !b.repeat => KeyMatch::Held,
@@ -1229,6 +1244,33 @@ mod tests {
         assert_eq!(
             Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
             KeyMatch::None
+        );
+    }
+
+    #[test]
+    fn typed_text_reaches_a_binding_that_fires_in_text_while_an_input_edits() {
+        let any = Keystroke::parse_with("a", false).unwrap();
+        // The newest binding does not fire in text; an older one does.
+        let table = Keymap::new(vec![]).with_typed(vec![
+            KeyBinding::new(1, any, When::Always, false),
+            KeyBinding::new(2, any, When::NotEditing, false),
+        ]);
+        let none = Modifiers::default();
+        let editing = KeyFocus {
+            editing: true,
+            ..KeyFocus::default()
+        };
+        assert_eq!(
+            table.find_typed(7, "s", none, editing, false, false),
+            KeyMatch::Fire(1)
+        );
+        assert_eq!(
+            table.find_typed(7, "s", none, KeyFocus::default(), false, false),
+            KeyMatch::Fire(2)
+        );
+        assert_eq!(
+            table.find_typed(7, "s", none, editing, true, false),
+            KeyMatch::Held
         );
     }
 

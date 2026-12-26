@@ -24,6 +24,13 @@ pub(super) fn draw_panel(
         return false;
     }
 
+    // Partial-frame damage is handled uniformly by `DrawCx::clip_rounded`
+    // (for both circular and continuous corners); this helper only splits
+    // whole frames of large continuous-corner panels.
+    if cx.damage.is_some() {
+        return false;
+    }
+
     if !world.is_pure_translation()
         || !matches!(state.kind, ViewKind::View)
         || !state.natives.is_empty()
@@ -55,26 +62,6 @@ pub(super) fn draw_panel(
         * (1.0 + nsh_core::shape::SMOOTHING as f32);
     if reach <= 0.0 || reach * 2.0 >= h.min(w) {
         return false;
-    }
-
-    // The damage clip already excludes every edge. Retain the panel's
-    // bounds for culling and recording where children were painted.
-    if let Some(damage) = &cx.damage {
-        if damage.iter().any(|a| {
-            intersection(a, &full).is_some_and(|d| {
-                d.left < x + reach
-                    || d.right > x + w - reach
-                    || d.top < y + reach
-                    || d.bottom > y + h - reach
-            })
-        }) {
-            return false;
-        }
-        cx.push_clip_rect(0.0, 0.0, w, h);
-        draw_children(cx, view, world);
-        cx.set_transform(world);
-        cx.pop();
-        return true;
     }
 
     // Each replay has a cost per command. Sparse, single-shape children

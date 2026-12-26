@@ -99,18 +99,91 @@ fn files_of_one_kind_share_its_type() {
 }
 
 #[test]
-fn a_share_is_answered_once() {
-    let (first, mut first_answer) = Reply::new(None);
-    open().insert(None, first.clone());
-    assert!(first.send(Ok(ShareOutcome::shared(Some("mail".into())))));
-    assert!(first.is_answered());
-    // A late answer settles nothing.
-    assert!(!first.send(Ok(ShareOutcome::dismissed())));
+fn a_host_receives_checked_shares_and_answers_each_once() {
+    use std::{
+        pin::pin,
+        sync::mpsc,
+        task::{Context, Poll, Waker},
+    };
+
+    struct Host(mpsc::Sender<(ShareRequest, oneshot::Sender<Answered>)>);
+
+    impl ShareBackend for Host {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn show(&self, request: ShareRequest) -> ShareFuture {
+            let (reply, answer) = oneshot::channel();
+            self.0.send((request, reply)).unwrap();
+            Box::pin(async move { answer.await.unwrap() })
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    set_backend(Some(Arc::new(Host(tx))));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(pin!(available()).poll(&mut cx), Poll::Ready(true));
+    let mut first = pin!(show(ShareRequest::new().text("first").title("")));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let (request, earlier) = rx.try_recv().unwrap();
+    assert_eq!(request.text.as_deref(), Some("first"));
+    assert_eq!(request.title, None);
+
+    // A rejected request neither reaches the host nor replaces the open share.
+    let invalid = ShareRequest::new().url("file:///etc/hosts");
+    assert!(matches!(
+        pin!(show(invalid)).poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    assert!(rx.try_recv().is_err());
+    assert!(!earlier.is_closed());
+
+    let mut second = pin!(show(ShareRequest::new().text("second")));
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    let (_, reply) = rx.try_recv().unwrap();
+    // A late result and the dismissal can be ready together.
+    earlier.send(Err(ShareError::failed("late"))).unwrap();
     assert_eq!(
-        first_answer.try_recv().unwrap(),
-        Ok(ShareOutcome::shared(Some("mail".into())))
+        first.poll(&mut cx),
+        Poll::Ready(Ok(ShareOutcome::dismissed()))
     );
-    // The answered share is no longer open.
+    assert!(open().contains_key(&None));
+    reply.send(Ok(ShareOutcome::dismissed())).unwrap();
+    assert_eq!(
+        second.poll(&mut cx),
+        Poll::Ready(Ok(ShareOutcome::dismissed()))
+    );
+
+    let mut held = pin!(show(ShareRequest::new().text("hold")));
+    assert!(held.as_mut().poll(&mut cx).is_pending());
+    let (_, previous) = rx.try_recv().unwrap();
+    let mut cancelled = Box::pin(show(ShareRequest::new().text("cancel")));
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    let (_, cancelled_reply) = rx.try_recv().unwrap();
+    assert_eq!(
+        held.poll(&mut cx),
+        Poll::Ready(Ok(ShareOutcome::dismissed()))
+    );
+    assert!(previous.is_closed());
+    drop(cancelled);
+    assert!(cancelled_reply.is_closed());
+    assert!(!open().contains_key(&None));
+
+    let mut failed = pin!(show(ShareRequest::new().text("error")));
+    assert!(failed.as_mut().poll(&mut cx).is_pending());
+    let (_, error) = rx.try_recv().unwrap();
+    let failure = ShareError::failed("could not share");
+    error.send(Err(failure.clone())).unwrap();
+    assert_eq!(failed.poll(&mut cx), Poll::Ready(Err(failure)));
+
+    let mut last = pin!(show(ShareRequest::new().text("last")));
+    assert!(last.as_mut().poll(&mut cx).is_pending());
+    let (_, reply) = rx.try_recv().unwrap();
+    set_backend(None);
+    let shared = ShareOutcome::shared(Some("mail".into()));
+    reply.send(Ok(shared.clone())).unwrap();
+    assert_eq!(last.poll(&mut cx), Poll::Ready(Ok(shared)));
     assert!(!open().contains_key(&None));
 }
 

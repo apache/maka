@@ -610,7 +610,7 @@ Screen readers announce a plain image from `renderImage` as a button named by it
 stays a link.
 
 `Highlighted` and `MathView` (`highlighted` and `math_view` in Rust) stand for the app's own components (a
-highlighter, a formula renderer, or a component of its Rust crate). Without `renderMath` `TextView` typesets a formula itself (`math` and `mathBlock` parts) with KaTeX's TeX support and fonts, in the text's color, the same on every platform; TeX it cannot read shows as its source in monospace.
+highlighter, a formula renderer, or a component of its Rust crate). Without `renderMath` `TextView` typesets a formula itself (`math` and `mathBlock` parts) with KaTeX's TeX support and fonts, in the text's size and color, the same on every platform; TeX it cannot read shows as its source in monospace.
 
 A copy of a selected paragraph gives a formula in its text (`$…$`) as its source, `$x^2$`. Formula blocks (`$$…$$`)
 are not in a text and stay out of a copy. A formula of `renderMath` copies as its source when the

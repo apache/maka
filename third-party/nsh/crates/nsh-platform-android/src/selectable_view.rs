@@ -27,7 +27,8 @@ use nsh_core::{
     Points,
     geometry::{Bounds, Point, bounds, point, px, size},
     selection::{
-        Handle, KeptRows, SelectionModel, SelectionTexts, marker_of, reading_order, reorder,
+        Handle, KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of,
+        reading_order, reorder,
     },
 };
 
@@ -43,6 +44,13 @@ struct Area {
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
     frames: Vec<Bounds<Points>>,
+    /// Every line the area shows, when it mounts only those in view, and
+    /// its token (`encode.rs`; 0 none). Held here: the core may already
+    /// have the next one, which the views do not show yet.
+    document: Option<SelectionDocument>,
+    token: jint,
+    /// The line of it each text shows.
+    lines: Vec<Option<u32>>,
     /// The virtual list rows its ends are in, kept rendered.
     kept: KeptRows,
 }
@@ -55,6 +63,8 @@ struct Texts<'a, 'local> {
     continues: &'a [bool],
     markers: &'a [Option<String>],
     frames: &'a [Bounds<Points>],
+    document: Option<&'a SelectionDocument>,
+    lines: &'a [Option<u32>],
     env: RefCell<&'a mut JNIEnv<'local>>,
     this: &'a JObject<'local>,
 }
@@ -78,6 +88,14 @@ impl SelectionTexts for Texts<'_, '_> {
 
     fn continues(&self, i: usize) -> bool {
         self.continues.get(i).copied().unwrap_or(false)
+    }
+
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.cloned()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.lines.get(i).copied().flatten()
     }
 
     fn marker(&self, i: usize) -> Option<&str> {
@@ -186,6 +204,8 @@ fn with_texts<'local, R>(
         continues,
         markers,
         frames,
+        document,
+        lines,
         ..
     } = area;
     let texts = Texts {
@@ -194,6 +214,8 @@ fn with_texts<'local, R>(
         continues,
         markers,
         frames,
+        document: document.as_ref(),
+        lines,
         env: RefCell::new(env),
         this,
     };
@@ -223,8 +245,9 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeDestroy(
 }
 
 /// The area's texts, in document order, are now these (content, view
-/// ids, whether each continues the one before, frames, and the text left
-/// out listed last before each with its frame, maybe its list marker): the
+/// ids, whether each continues the one before, the line of the area's
+/// document (its token, 0 none) each shows (-1 none), frames, and the text
+/// left out listed last before each with its frame, maybe its list marker): the
 /// selection follows (`texts_changed`). Returns whether it changed.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -236,6 +259,8 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeSetTexts<'local>
     contents: JObjectArray<'local>,
     keys: JIntArray<'local>,
     continues: JBooleanArray<'local>,
+    document: jint,
+    lines: JIntArray<'local>,
     frames: JFloatArray<'local>,
     chromes: JObjectArray<'local>,
     chrome_frames: JFloatArray<'local>,
@@ -274,6 +299,19 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeSetTexts<'local>
         flags.clear();
     }
     area.continues = flags.into_iter().map(|flag| flag != 0).collect();
+    if area.token != document {
+        let next = SelectionDocument::from_token(document);
+        if next.is_some() || document == 0 {
+            area.document = next;
+            area.token = document;
+        }
+    }
+    let len = env.get_array_length(&lines).unwrap_or(0).max(0) as usize;
+    let mut shown = vec![-1; len];
+    if env.get_int_array_region(&lines, 0, &mut shown).is_err() {
+        shown.clear();
+    }
+    area.lines = shown.into_iter().map(|l| u32::try_from(l).ok()).collect();
     read_frames(&env, &frames, &mut area.frames);
     // Frames for every text, even if Java's array falls short.
     area.frames.resize(area.contents.len(), Bounds::default());
@@ -360,7 +398,8 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeRanges<'local>(
 }
 
 /// The selection's start and end (text, offset, text, offset), or an
-/// empty array without one.
+/// empty array without one. No text's index while it is only in lines of
+/// the area's document that no text shows.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeBounds(
     env: JNIEnv<'_>,
@@ -376,6 +415,7 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeBounds(
             end.text as jint,
             end.offset as jint,
         ],
+        None if !area.model.is_empty() => vec![jint::MAX, 0, jint::MAX, 0],
         _ => Vec::new(),
     };
     ints_array(&env, &ints)
@@ -399,6 +439,22 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeEnds<'local>(
         vec![a as jint, a_at as jint, f as jint, f_at as jint]
     });
     ints_array(&env, &ints)
+}
+
+/// Where the selection starts in the copy of the whole area
+/// (`onSelectionChange`'s `start`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeStart<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+    this: JObject<'local>,
+) -> jint {
+    // SAFETY: Java passes its live handle, on the UI thread.
+    let area = unsafe { area(handle) };
+    with_texts(&mut env, &this, area, |model, texts| {
+        model.start_offset(texts)
+    }) as jint
 }
 
 /// The selected text, as a copy gives it.

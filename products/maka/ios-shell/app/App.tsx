@@ -18,8 +18,14 @@
  */
 
 import { startLiveActivityStore } from './state/liveActivity';
-import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
-import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
+import { closeCodeBlock, codeBlockOpen, CodeBlockModal } from './CodeBlockModal';
+import {
+  registerNotificationActions,
+  hasAgentEndpoint,
+  hostQuery,
+  type AgentObservation,
+  type AgentSession,
+} from './bridge';
 import {
   cleanup,
   computed,
@@ -49,8 +55,9 @@ import {
 } from 'nsh/base';
 import { isAvailable, TabView, type TabBarItem, type TabAccessoryPlacement } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
-import { ChatListScreen } from './screens/chats/ChatListScreen';
-import type { Selection } from './screens/chats/chatListSelection';
+import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
+import { NewChatSheet } from './screens/chats/NewChatSheet';
+import { canCompose, ChatListScreen } from './screens/chats/ChatListScreen';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
@@ -110,10 +117,13 @@ import { seedSideDraft, sendDraft, type ParsedDiffFile } from './state/chat';
 import type { SideDraftRequest } from './state/sideQuestions';
 import {
   activeHostInfo,
+  hostListStatus,
+  scopedHosts,
   closeAddComputerFlow,
   currentDeepLink,
   showToast,
   clearDeepLink,
+  clearPendingDeepLink,
   currentPendingTicket,
   currentToastMessage,
   dismissToast,
@@ -123,6 +133,7 @@ import {
   hostBootstrapError,
   isBootstrapped,
   isPairingBusy,
+  openAddComputerFlow,
   isPairingModalOpen,
   startHostPool,
   hostById,
@@ -131,7 +142,8 @@ import {
   type SessionLink,
 } from './state/hostPool';
 import { notificationBinding } from './state/notificationPolicy';
-import { startNotifications, viewingSession } from './state/notifications';
+import { consumeUnpairedRootLink, followNewChatLink } from './state/pendingDeepLink';
+import { requestedReview, startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
@@ -160,9 +172,9 @@ type ChatsRoute =
   | MirrorDetail
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
   | { name: 'sideDraft'; request: SideDraftRequest }
-  | { name: 'files'; item: ScopedSession }
-  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
-type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
+  | { name: 'files'; item: ScopedSession; fileDragScope: () => string | undefined }
+  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
+type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'notifications' }
   | { name: 'serverSettings' }
@@ -208,7 +220,9 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
   effect(() => {
     const link = currentDeepLink();
-    if (link?.target === 'roomInvite' && !props.isModal) {
+    if (!props.isModal && consumeUnpairedRootLink(link, clearDeepLink)) {
+      showToast(tr('Open Maka Settings on your computer to show the pairing QR code.'));
+    } else if (link?.target === 'roomInvite' && !props.isModal) {
       clearDeepLink();
       showToast(tr('Connect a computer to join a Room.'));
     } else if (link?.target === 'session' && !props.isModal) {
@@ -228,10 +242,9 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
       }
     } else if (link?.target === 'scan') {
       clearDeepLink();
-      const routes = nav.routes();
-      if (routes[routes.length - 1]?.name !== 'scan') {
-        nav.push({ name: 'scan', purpose: 'pair' });
-      }
+      const current = nav.routes().at(-1);
+      if (current?.name !== 'scan') nav.push({ name: 'scan', purpose: 'pair' });
+      else if (current.purpose === 'server') nav.replace({ name: 'scan', purpose: 'pair' });
     }
   });
 
@@ -300,6 +313,8 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 function MainTabShell() {
   const activeTab = signal(0);
   const runningOpen = signal(false);
+  const newChatOpen = signal(false);
+  const choosingLinkHost = signal(0);
   const chatSelection = signal<Selection | null>(null);
   const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
@@ -310,6 +325,27 @@ function MainTabShell() {
   };
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
   const inboxNav = createNavStack<InboxRoute>([{ name: 'list' }]);
+  effect(() => {
+    const review = requestedReview();
+    if (!review) return;
+    requestedReview.set(undefined);
+    untracked(() => {
+      clearPendingDeepLink();
+      closeCodeBlock();
+      if (isPairingModalOpen()) closeAddComputerFlow();
+      inboxNav.setRoutes([{ name: 'list' }, { name: 'review', ...review }]);
+      selectTab(1);
+    });
+  });
+  effect(() => {
+    const top = inboxNav.routes().at(-1);
+    if (
+      top?.name === 'review' &&
+      top.binding &&
+      notificationBinding(hostById(top.item.rootId)) !== top.binding
+    )
+      inboxNav.remove(top);
+  });
   effect(() => {
     const route =
       activeTab() === 0
@@ -375,10 +411,13 @@ function MainTabShell() {
   const handleTabChange = (index: number) => {
     if (index === activeTab()) {
       const stack = stacks[index];
-      if (stack.routes().length > 1) stack.popToRoot();
+      if (stack.routes().length > 1) {
+        clearPendingDeepLink();
+        stack.popToRoot();
+      }
       return;
     }
-    if (currentDeepLink()?.target === 'session') clearDeepLink();
+    clearPendingDeepLink();
     selectTab(index);
     hapticSelection();
   };
@@ -408,20 +447,21 @@ function MainTabShell() {
     known: ScopedSession | undefined,
     {
       pending,
-      fromAccessory,
+      fromCatalogRoot,
       afterClose,
       stillSelected,
       replaceMirror,
       link,
     }: {
       pending?: InboxRoute;
-      fromAccessory?: boolean;
+      fromCatalogRoot?: boolean;
       afterClose?: Promise<void>;
       stillSelected?: () => boolean;
       replaceMirror?: MirrorDetail;
       link?: SessionLink;
     } = {},
   ) => {
+    if (!link && !replaceMirror) clearPendingDeepLink();
     const request = ++openRequest;
     const routes = chatsNav.routes();
     const inboxRoutes = pending ? inboxNav.routes() : undefined;
@@ -449,7 +489,7 @@ function MainTabShell() {
           : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
       const parentRoutes =
-        pending || fromAccessory || (link && !link.inChat)
+        pending || fromCatalogRoot || (link && !link.inChat)
           ? routes.slice(0, 1)
           : replaceMirror
             ? routes.slice(0, -1)
@@ -527,6 +567,7 @@ function MainTabShell() {
     const implicit = !link.rootId && hosts.length === 1;
     const selected = signal(implicit ? paired[0]!.rootId : link.rootId);
     if (!selected()) {
+      choosingLinkHost.update((count) => count + 1);
       void AlertDialog.show({
         title: tr('Open Conversation'),
         presentation: 'actionSheet',
@@ -537,11 +578,19 @@ function MainTabShell() {
           })),
           { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
         ],
-      }).then(({ action }) => {
-        if (currentDeepLink() !== link) return;
-        if (action && action !== 'cancel') selected.set(action);
-        else clearDeepLink();
-      }, fail);
+      }).then(
+        ({ action }) => {
+          choosingLinkHost.update((count) => count - 1);
+          if (currentDeepLink() !== link) return;
+          if (action && action !== 'cancel') selected.set(action);
+          else clearDeepLink();
+        },
+        (cause) => {
+          choosingLinkHost.update((count) => count - 1);
+          fail();
+          console.warn('Could not choose a computer', cause);
+        },
+      );
     }
     let openingGeneration: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -586,10 +635,67 @@ function MainTabShell() {
     });
   };
 
+  const openRootLink = (target: 'activity' | 'chats' | 'newChat' | 'pending') => {
+    openRequest++;
+    untracked(() => {
+      runningOpen.set(false);
+      if (isPairingModalOpen() && !isPairingBusy() && !currentPendingTicket()) {
+        closeAddComputerFlow();
+      }
+      const pending = target === 'pending';
+      const nav = pending ? inboxNav : chatsNav;
+      if (nav.routes().length > 1) nav.popToRoot();
+      selectTab(pending ? 1 : 0);
+      chatSelection.set(null);
+      if (pending) return;
+      const compose = target === 'newChat';
+      const open = compose && canCompose();
+      newChatOpen.set(open);
+      if (compose && !open && !isPairingModalOpen()) openAddComputerFlow();
+    });
+  };
+
   effect(() => {
     const link = currentDeepLink();
     if (!link || link.target === 'scan') return;
     if (link.target === 'session') return untracked(() => followSessionLink(link));
+    if (link.target === 'newChat') {
+      return untracked(() => {
+        const request = ++openRequest;
+        const tab = tabEpoch;
+        const initialTab = activeTab();
+        const chats = chatsNav.routes();
+        const inbox = inboxNav.routes();
+        const settings = settingsNav.routes();
+        const pairing = isPairingModalOpen();
+        const sheet = newChatOpen();
+        const running = runningOpen();
+        followNewChatLink({
+          link,
+          currentLink: currentDeepLink,
+          clearLink: clearDeepLink,
+          isConnecting: () => hostListStatus(scopedHosts()) === 'connecting',
+          unchanged: () =>
+            request === openRequest &&
+            tabEpoch === tab &&
+            activeTab() === initialTab &&
+            chatsNav.routes() === chats &&
+            inboxNav.routes() === inbox &&
+            settingsNav.routes() === settings &&
+            (!isPairingModalOpen() || pairing) &&
+            (!newChatOpen() || sheet) &&
+            (!runningOpen() || running),
+          open: () => {
+            closeCodeBlock();
+            clearDeepLink();
+            openRootLink('newChat');
+          },
+          effect,
+          cleanup,
+          untracked,
+        });
+      });
+    }
     closeCodeBlock();
     clearDeepLink();
     if (link.target === 'server' || link.target === 'roomInvite') {
@@ -603,17 +709,8 @@ function MainTabShell() {
         else chatsNav.push(confirmation);
         selectTab(0);
       });
-    } else if (link.target === 'activity') {
-      openRequest++;
-      untracked(() => {
-        if (isPairingModalOpen()) closeAddComputerFlow();
-        runningOpen.set(false);
-        chatSelection.set(null);
-        chatsNav.popToRoot();
-        selectTab(0);
-      });
-    } else if (link.target === 'chats') selectTab(0);
-    else if (link.target === 'pending') selectTab(1);
+    } else if (link.target === 'activity' || link.target === 'chats' || link.target === 'pending')
+      openRootLink(link.target);
     else if (link.target === 'settings') selectTab(2);
   });
 
@@ -645,6 +742,28 @@ function MainTabShell() {
     main,
   });
 
+  const compose = () => {
+    clearPendingDeepLink();
+    if (canCompose()) newChatOpen.set(true);
+    else openAddComputerFlow();
+  };
+  const chatsCovered = () =>
+    newChatOpen() ||
+    Boolean(choosingLinkHost()) ||
+    runningOpen() ||
+    isPairingModalOpen() ||
+    codeBlockOpen() ||
+    currentDeepLink()?.target === 'session';
+  let visibleRows: (() => Iterable<ScopedSession>) | undefined;
+  const openFromCatalog = (item: ScopedSession) =>
+    openConversation(item.rootId, item.session.id, item.hostName, item, { fromCatalogRoot: true });
+  const newChatSheet = () => (
+    <NewChatSheet
+      open={newChatOpen()}
+      onClose={() => newChatOpen.set(false)}
+      onCreated={openFromCatalog}
+    />
+  );
   const chatsPage = (route: ChatsRoute) => {
     if (route.name === 'roomInvite') {
       return (
@@ -731,7 +850,14 @@ function MainTabShell() {
     if (route.name === 'chat') {
       return (
         <ChatScreen
-          covered={runningOpen()}
+          covered={chatsCovered()}
+          onNewChat={compose}
+          onShowChats={() => chatsNav.popToRoot()}
+          onStepChat={(step) => {
+            if (!visibleRows) return;
+            const next = adjacentChat(visibleRows(), route.item.key, step);
+            if (next) openFromCatalog(next);
+          }}
           item={route.item}
           backToChat={chatsNav.routes().indexOf(route) > 1}
           mainChat={route.main}
@@ -739,6 +865,7 @@ function MainTabShell() {
           onBack={() => chatsNav.pop()}
           active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+          onBotRestarted={(item) => chatsNav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent')
@@ -753,16 +880,32 @@ function MainTabShell() {
           onOpenSideQuestion={(main, session, zoomSource) =>
             chatsNav.push(wireSide(main, session, zoomSource))
           }
-          onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
+          onOpenProjectFiles={(item, fileDragScope) =>
+            chatsNav.push({ name: 'files', item, fileDragScope })
+          }
         />
       );
     }
     if (route.name === 'files') {
       return (
         <ProjectFilesScreen
+          fileDragScope={route.fileDragScope}
+          active={() => {
+            const routes = chatsNav.routes();
+            const chat = routes.at(-2);
+            return (
+              activeTab() === 0 &&
+              routes.at(-1) === route &&
+              chat?.name === 'chat' &&
+              chat.item.rootId === route.item.rootId &&
+              chat.item.session.id === route.item.session.id
+            );
+          }}
           item={route.item}
           onBack={() => chatsNav.pop()}
-          onOpenDiff={(file) => chatsNav.push({ name: 'diff', item: route.item, file })}
+          onOpenDiff={(file, zoomSource) =>
+            chatsNav.push({ name: 'diff', item: route.item, file, zoomSource })
+          }
           onQuotedBackToChat={() => chatsNav.pop()}
         />
       );
@@ -770,10 +913,12 @@ function MainTabShell() {
     if (route.name === 'diff') {
       return (
         <DiffScreen
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           rootId={route.item.rootId}
           sessionId={route.item.session.id}
           canQuote={route.item.session.kind !== 'room'}
           file={route.file}
+          zoomSource={route.zoomSource}
           onBack={() => chatsNav.pop()}
           onQuotedBackToChat={() => chatsNav.pop(2)}
         />
@@ -784,6 +929,14 @@ function MainTabShell() {
         active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
+        covered={chatsCovered()}
+        onNewChat={compose}
+        registerRows={(rows) => {
+          visibleRows = rows;
+          return () => {
+            if (visibleRows === rows) visibleRows = undefined;
+          };
+        }}
         onOpenJoinedRoom={(room) => chatsNav.push({ name: 'joinedRoom', room })}
         onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>
@@ -1117,9 +1270,9 @@ function MainTabShell() {
     const openRunning = (item: ScopedSession, afterClose?: Promise<void>) => {
       const origin = stacks[activeTab()];
       const routes = origin.routes();
-      if (currentDeepLink()?.target === 'session') clearDeepLink();
+      clearPendingDeepLink();
       openConversation(item.rootId, item.session.id, item.hostName, item, {
-        fromAccessory: true,
+        fromCatalogRoot: true,
         afterClose,
         stillSelected: () => origin.routes() === routes && !selectingChats(),
       });
@@ -1157,6 +1310,7 @@ function MainTabShell() {
             {settingsPage}
           </NavStack>
         </TabView>
+        {newChatSheet()}
         <RunningChatsSheet
           open={runningOpen()}
           close={() => runningOpen.set(false)}
@@ -1183,6 +1337,7 @@ function MainTabShell() {
   });
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+      {newChatSheet()}
       <NavStack state={chatsNav} style={tabStyle(0)}>
         {chatsPage}
       </NavStack>
@@ -1339,6 +1494,11 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  effect(() => {
+    void registerNotificationActions(tr('View request'), tr('Remind me in 10 minutes')).catch(
+      (cause) => console.warn('iOS notifications', cause),
+    );
+  });
   startLiveActivityStore();
   startNotifications();
 

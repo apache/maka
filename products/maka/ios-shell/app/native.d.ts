@@ -31,15 +31,31 @@ declare module 'nsh' {
 }
 
 declare module 'maka/host' {
+  export interface UploadFile {
+    readonly name: string;
+    readonly mime: string;
+    readonly size: number;
+    present(): Promise<void>;
+    dispose(): void;
+  }
   export interface MediaPick {
     readonly video: boolean;
     readonly name: string;
     load(): Promise<{ name: string } | { duration: number; thumbnail: string | null }>;
-    encode(): Promise<Blob>;
+    photo(): Blob;
+    encode(): Promise<UploadFile>;
     shareOriginal(): Promise<void>;
     dispose(): void;
   }
   export const iosAttachments: {
+    pickFiles(limit: number, inlineBytes: number): Promise<(File | UploadFile)[]>;
+    referenceDrag(
+      view: import('nsh').ViewRef,
+      scope: string,
+      key: string,
+      event: ((key: string) => void) | undefined,
+    ): Promise<void>;
+    imageDrag(view: import('nsh').ViewRef, blobUrl: string): Promise<void>;
     pickMedia(camera: boolean, limit: number): Promise<MediaPick[]>;
     documentPreview(
       mimeType: string,
@@ -48,6 +64,7 @@ declare module 'maka/host' {
       present(blobUrl: string): Promise<File | null>;
       dispose(): void;
     } | null;
+    copyPng(blobUrl: string): Promise<void>;
     share(blobUrl: string, name: string): Promise<void>;
     scanTextAvailable(): Promise<boolean>;
     liveText(image: import('nsh').ViewRef): void;
@@ -60,7 +77,7 @@ declare module 'maka/host' {
       sessionId: string,
       attemptId: string,
       name: string,
-      blobUrl: string,
+      source: string | UploadFile,
     ): Promise<import('./state/attachments').UploadResult>;
     cancel(attemptId: string): void;
     cancelBeforeConfirm(attemptId: string): void;

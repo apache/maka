@@ -96,11 +96,13 @@ pub async fn read(
                     match role {
                         "assistant" => {
                             let part = if let Some(value) = block.as_str() {
-                                content::text(value, false, content::options(message))
+                                Some(content::text(value, false, content::options(message)))
                             } else {
                                 content::assistant(block, &mut calls, "claude-code")?
                             };
-                            parts.push((HistoricalRole::Assistant, part));
+                            if let Some(part) = part {
+                                parts.push((HistoricalRole::Assistant, part));
+                            }
                         }
                         "user" | "system" => {
                             if block.get("type").and_then(Value::as_str) == Some("tool_result") {

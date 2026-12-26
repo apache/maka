@@ -152,10 +152,12 @@ impl FrameDamage {
     }
 }
 
+type FramePoolBuffers = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+
 /// Bounded pool of pre-faulted RGBA buffers tagged with their last synced version.
 #[derive(Clone, Debug, Default)]
 pub struct FramePool {
-    buffers: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+    buffers: FramePoolBuffers,
 }
 
 impl FramePool {
@@ -260,7 +262,7 @@ impl FramePool {
 pub struct PixelBuffer {
     bytes: Vec<u8>,
     version: u64,
-    pool: Option<Arc<Mutex<Vec<(u64, Vec<u8>)>>>>,
+    pool: Option<FramePoolBuffers>,
 }
 
 impl PixelBuffer {
@@ -733,7 +735,12 @@ impl FrameAccumulator {
 
                 let s_slice = &src_row[rx * 4..seg_end * 4];
                 let d_slice = &mut dst_row[rx * 4..seg_end * 4];
-                for (s, d) in s_slice.chunks_exact(4).zip(d_slice.chunks_exact_mut(4)) {
+                for (s, d) in s_slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(d_slice.as_chunks_mut::<4>().0.iter_mut())
+                {
                     let a = s[3];
                     let rgba = match a {
                         255 => {

@@ -29,7 +29,8 @@ import {
   windowSize,
   type InputRef,
 } from 'nsh';
-import { Input, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentImportPreviewItem } from '../../../../packages/plugin-sdk/src/index.js';
 import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
@@ -70,6 +71,7 @@ import {
   fontSizes,
   fontWeights,
   ink,
+  controlWellRadius,
   inputBorderRadius,
   inputTextStyle,
   interactiveTransition,
@@ -80,6 +82,7 @@ import {
   PILL,
   radius,
   sectionHeaderTextStyle,
+  segmentedThumbStyle,
   selectedRowStyle,
   sheetStyle,
   singleLineText,
@@ -109,6 +112,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
   cleanup(() => setWide(false));
 
   const terminal = platform.idiom === 'terminal';
+  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
   const wideToolbar = () => !terminal && windowSize().width >= 1040;
   const listWidth = () => (windowSize().width >= 1160 ? 336 : 292);
   const searchFocused = signal(false);
@@ -125,7 +129,9 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             onPress={() => owner.openSourceChooser(tool().kind)}
             style={{
               ...controlStyle(),
-              height: 32,
+              minHeight: touch ? 36 : 28,
+              height: touch ? 36 : 28,
+              paddingVertical: 0,
               paddingHorizontal: 12,
               flexDirection: 'row',
               alignItems: 'center',
@@ -270,7 +276,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         alignItems: 'center',
         gap: 2,
         padding: 2,
-        borderRadius: terminal ? radius(8) : radius(PILL),
+        borderRadius: terminal ? radius(8) : controlWellRadius(radius(PILL), 2),
         backgroundColor: terminal ? C.card : ink(0.055),
         alignSelf: 'flex-start',
       }}
@@ -284,13 +290,13 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           if (!owner.actionBusy()) owner.toolFilter.set('all');
         }}
         style={{
-          height: 28,
+          height: touch ? 32 : 26,
           paddingHorizontal: 11,
           borderRadius: terminal ? radius(6) : radius(PILL),
           flexDirection: 'row',
           alignItems: 'center',
-          backgroundColor: owner.toolFilter() === 'all' ? C.sheet : 'transparent',
-          ...(owner.toolFilter() === 'all' ? controlShadow() : {}),
+          backgroundColor: 'transparent',
+          ...(owner.toolFilter() === 'all' ? segmentedThumbStyle() : {}),
         }}
       >
         <Text
@@ -318,13 +324,13 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                 if (!owner.actionBusy()) owner.toolFilter.set(kind());
               }}
               style={{
-                height: 28,
+                height: touch ? 32 : 26,
                 paddingHorizontal: 11,
                 borderRadius: terminal ? radius(6) : radius(PILL),
                 flexDirection: 'row',
                 alignItems: 'center',
-                backgroundColor: active() ? C.sheet : 'transparent',
-                ...(active() ? controlShadow() : {}),
+                backgroundColor: 'transparent',
+                ...(active() ? segmentedThumbStyle() : {}),
               }}
             >
               <Text
@@ -359,7 +365,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         style={{
           flex: 1,
           minWidth: 140,
-          height: 32,
+          height: touch ? 36 : 30,
           flexDirection: 'row',
           alignItems: 'center',
           paddingHorizontal: 10,
@@ -396,6 +402,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             paddingHorizontal: 0,
             paddingVertical: 0,
             ...inputTextStyle,
+            ...(touch || terminal ? {} : { fontSize: fontSizes.secondary, lineHeight: 18 }),
           }}
         />
         <If when={Boolean(owner.searchDraft())}>
@@ -439,10 +446,10 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             accessibilityLabel={tr('Filters')}
             style={{
               ...controlStyle(),
-              minHeight: 32,
-              height: 32,
+              minHeight: touch ? 36 : 30,
+              height: touch ? 36 : 30,
               paddingVertical: 0,
-              paddingHorizontal: 12,
+              paddingHorizontal: 10,
               borderWidth: lineWidth(),
               borderColor: owner.hasActiveFilters() ? C.line : C.lineSoft,
               backgroundColor: owner.hasActiveFilters() ? stateLayer('selected') : 'transparent',
@@ -454,7 +461,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             <Icon name="filter" size={14} color={owner.hasActiveFilters() ? C.text : C.secondary} />
             <Text
               style={{
-                fontSize: fontSizes.small,
+                fontSize: fontSizes.secondary,
                 color: owner.hasActiveFilters() ? C.text : C.secondary,
                 fontWeight: owner.hasActiveFilters() ? fontWeights.medium : fontWeights.regular,
               }}
@@ -931,11 +938,28 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
               when={currentPreview()}
               else={
                 <View
-                  style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}
+                  style={{
+                    flex: 1,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: 24,
+                    gap: 6,
+                  }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.danger }}>
+                  <Text style={{ ...captionTextStyle, color: C.danger, textAlign: 'center' }}>
                     {owner.previewError() || tr('Could not load conversation preview.')}
                   </Text>
+                  <If when={Boolean(owner.previewErrorDetail())}>
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        color: C.muted,
+                        textAlign: 'center',
+                      }}
+                    >
+                      {owner.previewErrorDetail()}
+                    </Text>
+                  </If>
                 </View>
               }
             >
@@ -1032,8 +1056,15 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                 <If when={Boolean(owner.previewError())}>
                   <InlineCallout
                     tone="danger"
-                    message={owner.previewError()}
-                    onDismiss={() => owner.previewError.set('')}
+                    message={
+                      owner.previewErrorDetail()
+                        ? owner.previewError() + ' (' + owner.previewErrorDetail() + ')'
+                        : owner.previewError()
+                    }
+                    onDismiss={() => {
+                      owner.previewError.set('');
+                      owner.previewErrorDetail.set('');
+                    }}
                   />
                 </If>
                 <If when={Boolean(owner.actionError())}>
@@ -1111,10 +1142,10 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   onPress={owner.openWorkspaceChooser}
                   style={{
                     ...controlStyle(),
-                    minHeight: 32,
-                    height: 32,
+                    minHeight: touch ? 36 : 28,
+                    height: touch ? 36 : 28,
                     paddingVertical: 0,
-                    paddingHorizontal: 12,
+                    paddingHorizontal: 10,
                     borderWidth: lineWidth(),
                     borderColor: C.lineSoft,
                     flexDirection: 'row',
@@ -1159,7 +1190,6 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                           !owner.targetWorkspacePath()
                         }
                         onPress={() => void owner.runImportCopy()}
-                        style={{ height: 32, paddingHorizontal: 14 }}
                       />
                     }
                   >
@@ -1173,14 +1203,12 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                         !owner.targetWorkspacePath()
                       }
                       onPress={() => void owner.runImportCopy()}
-                      style={{ height: 32, paddingHorizontal: 10 }}
                     />
                     <ActionButton
                       label={tr('Open imported')}
                       tone="primary"
                       disabled={owner.actionBusy()}
                       onPress={() => void owner.openExistingImported()}
-                      style={{ height: 32, paddingHorizontal: 14 }}
                     />
                   </If>
                 </View>
@@ -1443,7 +1471,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
               >
                 <View
                   style={{
-                    paddingLeft: settingsInset,
+                    paddingLeft: 0,
                     paddingRight: 0,
                     paddingTop: 2,
                     paddingBottom: 12,

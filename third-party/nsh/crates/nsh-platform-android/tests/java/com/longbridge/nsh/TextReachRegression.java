@@ -10,7 +10,10 @@ import android.os.SystemClock;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
-import java.util.List;
+import java.io.File;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -22,6 +25,9 @@ import java.util.function.BooleanSupplier;
  * focus when no input does (`NshView`, a modal's container) is focusable, so in the tree TalkBack
  * reads it was every text's ancestor: touching a text focused the whole window and next-item never
  * reached a text. The holder stays focusable but is out of that tree; a button stays a stop.
+ *
+ * In an app run by its engine (tests/text-reach/App.tsx), a {@code MenuButton} that needs no view for
+ * itself is a stop, its content is not read a second time, and what is beside it stays in the tree.
  */
 public final class TextReachRegression extends Instrumentation {
     private static final int TEXT = 9301, BUTTON = 9302, MODAL = 9303, MODAL_TEXT = 9304;
@@ -81,7 +87,28 @@ public final class TextReachRegression extends Instrumentation {
             });
             waitForIdleSync();
             requireStop(find(automation, "modal text"), "the modal's text");
-            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text)\n");
+            onMain(modal[0]::dismiss);
+            modal[0] = null;
+
+            File bundle = copyApp();
+            AtomicReference<String> failure = new AtomicReference<>();
+            onMain(() -> {
+                host.app = new NshView(host);
+                host.app.setErrorListener(failure::set);
+                host.setContentView(host.app);
+                host.app.loadBundleFile(bundle);
+            });
+            for (String label : new String[] {"Sort", "Filter", "Beside the menus"}) {
+                try {
+                    requireStop(find(automation, label), label);
+                } catch (AssertionError error) {
+                    throw new AssertionError(error.getMessage() + ", app error: " + failure.get(), error);
+                }
+            }
+            for (String content : new String[] {"By name", "Unread only"}) {
+                require(node(automation, content) == null, "a menu button's content is read beside it: " + content);
+            }
+            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons)\n");
         } catch (Throwable error) {
             result.putString("stream", "TextReachRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -92,19 +119,50 @@ public final class TextReachRegression extends Instrumentation {
         finish(status, result);
     }
 
+    /** The app's bundle, out of the APK. */
+    private File copyApp() throws Exception {
+        File bundle = new File(getTargetContext().getFilesDir(), "bundle.js");
+        try (InputStream asset = getTargetContext().getAssets().open("bundle.js")) {
+            Files.copy(asset, bundle.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+        return bundle;
+    }
+
     /** The node labeled {@code label} in any of the app's windows, once it shows. */
     private static AccessibilityNodeInfo find(UiAutomation automation, String label) throws Exception {
         long deadline = SystemClock.uptimeMillis() + 5000;
         do {
-            for (AccessibilityWindowInfo window : automation.getWindows()) {
-                AccessibilityNodeInfo root = window.getRoot();
-                if (root == null) continue;
-                List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByText(label);
-                if (!found.isEmpty()) return found.get(0);
-            }
+            AccessibilityNodeInfo found = node(automation, label);
+            if (found != null) return found;
             Thread.sleep(50);
         } while (SystemClock.uptimeMillis() < deadline);
         throw new AssertionError("no node for " + label);
+    }
+
+    /** The node labeled {@code label} showing now (null: none). */
+    private static AccessibilityNodeInfo node(UiAutomation automation, String label) {
+        for (AccessibilityWindowInfo window : automation.getWindows()) {
+            AccessibilityNodeInfo found = within(window.getRoot(), label);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    /**
+     * The node labeled {@code label} at or under {@code node}, child by child as a screen reader goes:
+     * {@code findAccessibilityNodeInfosByText} searches the views, and finds one its parent leaves out.
+     */
+    private static AccessibilityNodeInfo within(AccessibilityNodeInfo node, String label) {
+        if (node == null) return null;
+        if (label.contentEquals(node.getText() == null ? "" : node.getText())
+                || label.contentEquals(node.getContentDescription() == null ? "" : node.getContentDescription())) {
+            return node;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo found = within(node.getChild(i), label);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     /**
@@ -158,6 +216,8 @@ public final class TextReachRegression extends Instrumentation {
     public static final class HostActivity extends Activity {
         NshView owner;
         TextBox text;
+        /** The app run by its engine, in place of {@link #owner} once the test loads it. */
+        NshView app;
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
@@ -181,6 +241,7 @@ public final class TextReachRegression extends Instrumentation {
 
         @Override protected void onDestroy() {
             if (owner != null) owner.destroy();
+            if (app != null) app.destroy();
             super.onDestroy();
         }
     }

@@ -33,6 +33,8 @@ pub(crate) struct RichLinkOptions {
     pub(crate) open_on_click: Option<bool>,
     /// A press on a link selects the whole link (false).
     pub(crate) enable_click_selection: Option<bool>,
+    /// Shows a link's destination while the pointer rests on it (true).
+    pub(crate) hint: Option<bool>,
     /// Protocols allowed and found beyond `http`, `https`, `ftp`, `ftps`,
     /// `mailto`, `tel`, `callto`, `sms`, `cid` and `xmpp`.
     pub(crate) protocols: Option<Vec<String>>,
@@ -111,6 +113,9 @@ pub(crate) fn link_plugins(options: &RichLinkOptions) -> Vec<Plugin> {
     }
     if let Some(v) = options.enable_click_selection {
         out.enable_click_selection = v;
+    }
+    if let Some(v) = options.hint {
+        out.hint = v;
     }
     if let Some(v) = &options.protocols {
         out.protocols = v.clone();

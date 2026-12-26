@@ -18,7 +18,6 @@ const releasesUrl = `${REPO_URL}/releases`;
 const t = upgrade
   ? zh
     ? {
-        kicker: '升级',
         title: '升级指南',
         lead: '每个正式版本的 Breaking Changes 及升级说明，最新版本在最前。从旧版本升级时，逐个阅读当前版本之后的每个版本，按说明中的替代写法修改。说明为 GitHub 上的英文原文。',
         other: '查看完整发布说明',
@@ -28,7 +27,6 @@ const t = upgrade
         empty: '构建时未能读取发布说明。',
       }
     : {
-        kicker: 'Upgrading',
         title: 'Upgrade guide',
         lead: 'The Breaking Changes and upgrade notes of every stable release, the newest first. Upgrading from an older version, read each version after yours and apply the replacements it names.',
         other: 'Full release notes',
@@ -39,7 +37,6 @@ const t = upgrade
       }
   : zh
     ? {
-        kicker: '版本发布',
         title: '发布说明',
         lead: 'Native Shell 最近的版本及其 GitHub Release 说明，最新版本在最前。说明为 GitHub 上的英文原文。',
         other: '升级指南：只看各版本的 Breaking Changes',
@@ -49,7 +46,6 @@ const t = upgrade
         empty: '构建时未能读取发布说明。',
       }
     : {
-        kicker: 'Releases',
         title: 'Release notes',
         lead: 'The most recent versions of Native Shell, with the notes from their GitHub releases. The newest comes first.',
         other: 'Upgrade guide: only the Breaking Changes of each version',
@@ -62,10 +58,9 @@ const t = upgrade
 
 <div class="releases-page">
   <div class="releases-hero page-head">
-    <span class="releases-kicker page-head__kicker">{t.kicker}</span>
     <h1>{t.title}</h1>
     <p>{t.lead}</p>
-    <p><a href={otherPage}>{t.other}</a> · <a href={releasesUrl} target="_blank" rel="noopener noreferrer">{t.all}</a></p>
+    <p class="releases-links"><a href={otherPage}>{t.other}</a><a href={releasesUrl} target="_blank" rel="noopener noreferrer">{t.all}</a></p>
     {releases.length === 0 && <p>{t.empty}</p>}
   </div>
 
@@ -86,10 +81,11 @@ const t = upgrade
 </div>
 
 <style>
+  /* The nav's width, so the page's edge lines up with the logo. */
   .releases-page {
-    max-width: 1200px;
+    width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;
-    padding: 3rem clamp(1rem, 3vw, 2.5rem) 4rem;
+    padding: 3rem 0 4rem;
     color: var(--foreground);
   }
 
@@ -101,14 +97,7 @@ const t = upgrade
 
   :global(html[lang^='zh']) .releases-hero h1 { letter-spacing: normal; }
 
-  .releases-kicker {
-    display: block;
-    margin-bottom: 0.9rem;
-    color: var(--muted-foreground);
-    font: 0.68rem var(--font-mono);
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-  }
+  .releases-links { display: flex; flex-wrap: wrap; gap: 0.25rem 1.5rem; }
 
   .releases-hero p {
     margin-top: 1rem;
@@ -117,7 +106,8 @@ const t = upgrade
     line-height: 1.7;
   }
 
-  .releases-hero a { color: var(--foreground); text-decoration: underline; text-underline-offset: 3px; }
+  .releases-hero a { color: var(--doc-link); font-size: 0.95rem; text-decoration: none; }
+  .releases-hero a:hover { text-decoration: underline; text-underline-offset: 3px; }
 
   /* The version and date stay in view while its notes scroll. */
   .release {
@@ -130,7 +120,7 @@ const t = upgrade
   }
 
   .release__header h2 {
-    font-size: 1.35rem;
+    font-size: 1.2rem;
     font-weight: 640;
     letter-spacing: -0.022em;
     line-height: 1.2;
@@ -173,8 +163,9 @@ const t = upgrade
   .release__body :global(.doc-body > p:first-child) { color: inherit; font-size: inherit; line-height: 1.75; }
   .release__body :global(img) { max-width: 100%; height: auto; border-radius: var(--radius-card); }
 
+  @media (max-width: 640px) { .releases-page { width: calc(100% - 2rem); } }
   @media (min-width: 960px) {
-    .release { grid-template-columns: 13rem minmax(0, 1fr); padding-block: 2.5rem 3rem; }
+    .release { grid-template-columns: 15rem minmax(0, 1fr); padding-block: 2.5rem 3rem; }
     .release__header { align-self: start; position: sticky; top: calc(var(--nav-height) + 1.5rem); }
   }
 </style>

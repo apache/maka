@@ -245,6 +245,35 @@ fn url_follows_the_cores_address_and_reads_back_what_set_url_set() {
     );
 }
 
+/// Listens from its first render, as an app that opens the link it was
+/// launched with; says the link and what `url()` reads once it heard it.
+const LISTENING_APP: &str = r#"
+import { mount, UrlScheme, signal, Text } from "nsh";
+function App() {
+  const said = signal("");
+  UrlScheme.on("open", ({ url }) => said.set(`${said()} ${url} url:${UrlScheme.url()} done`));
+  return <Text>{`links: ${said()}`}</Text>;
+}
+mount(App);
+"#;
+
+#[test]
+fn a_launch_link_after_the_first_render_reaches_the_listener() {
+    // macOS starts the engine before `NSApplication` finishes launching
+    // (#7342): the link that launched the app comes after the app's code
+    // ran and rendered, as one opened while it runs.
+    let text = run_app(
+        bundle_of(LISTENING_APP, "nsh-late-launch-link"),
+        &["myapp"],
+        &[],
+        |control| open(control, "myapp://launch?ref=mail"),
+    );
+    assert_eq!(
+        text,
+        "links:  myapp://launch?ref=mail url:myapp://launch?ref=mail done"
+    );
+}
+
 /// Reads `url()` for the first time only later, in a timer, after a link
 /// came while the app ran.
 const LATE_APP: &str = r#"

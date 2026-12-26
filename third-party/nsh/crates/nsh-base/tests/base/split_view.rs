@@ -4,14 +4,18 @@
 //! the visibility shows, and every column's stack keeps its pages and its
 //! state across both presentations.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use nsh_base::{
     ColumnVisibility, SplitColumnWidth, h_resizable, nav_page, nav_stack, resizable_panel,
     split_view,
 };
 use nsh_core::{
-    Size,
+    MountItem, PointerEvents, Size,
     element::Root,
     platform::{Idiom, Os},
     prelude::*,
@@ -448,4 +452,58 @@ fn narrow_and_out_of_range_column_widths_clamp_predictably() {
     .unwrap();
     app.idle(Duration::from_millis(100)).unwrap();
     assert_eq!(width(&app, "Mailboxes"), 64.0);
+}
+
+/// A split view whose sidebar has a button and, beside it, a strip that
+/// lets touches through to what is under it.
+#[component]
+fn Strip() -> impl IntoElement {
+    split_view()
+        .column_visibility(ColumnVisibility::All)
+        .sidebar(
+            nav_stack().child(
+                nav_page().title("Mailboxes").child(
+                    view()
+                        .flex_1()
+                        .child(view().test_id("button").size(px(20.0)).on_press(|| {}))
+                        .child(
+                            view()
+                                .test_id("strip")
+                                .size(px(20.0))
+                                .pointer_events(PointerEvents::BoxNone),
+                        ),
+                ),
+            ),
+        )
+        .detail(nav_stack().child(page("Message")))
+}
+
+/// On iOS the split shows a column's views outside the wrapper that lays
+/// them out (#7417): what the wrapper takes says nothing about them.
+#[test]
+fn a_column_on_ios_takes_touches_beside_a_view_that_lets_them_through() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Strip>())
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Pad;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let mounted = Arc::new(Mutex::new(HashMap::new()));
+    let into = mounted.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewProps { props, .. } = item
+                && let Some(id) = &props.test_id
+            {
+                into.lock()
+                    .unwrap()
+                    .insert(id.to_string(), props.pointer_events);
+            }
+        }
+    });
+    app.first_render().unwrap();
+    let mounted = mounted.lock().unwrap();
+    assert_eq!(mounted["strip"], PointerEvents::BoxNone);
+    assert_eq!(mounted["button"], PointerEvents::Auto);
 }

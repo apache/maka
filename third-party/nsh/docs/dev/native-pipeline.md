@@ -102,7 +102,8 @@ module:
   Components are called untracked with a props object whose changing props are getters; spreads go through `merge`.
   A spread that changes by the same rule (`{...props()}`, `{...p.inner}`) is passed as a function, alone too, which
   `merge` reads through on every access (its keys too) and a host element's `spread` calls in its effect, as Solid's
-  `mergeProps` does; a name or a literal is passed as it is.
+  `mergeProps` does; a name or a literal is passed as it is. That effect follows every prop of the spread but an
+  element (`tooltip`, `dragPreview`), which gets a binding of its own (`docs/dev/elements.md`).
   `ref={…}` sets a signal, calls a function or assigns a `let` variable or field; anything else is an error saying
   what to write.
 - **Static subtrees**: a view or text whose props are literals (strings, numbers, booleans, `null`, and arrays and
@@ -145,6 +146,8 @@ module:
   handler, touches to the responder system (`touch.rs`).
 - Dynamic children are reconciled natively: a node that comes again is moved, never remade, and a change in one
   `<If>`, `<Each>` or expression among siblings re-runs only that part (an input beside it keeps its text and focus).
+  Each function among them gets a memo (`memoize_items`; `memoize` in the browser's `dom.js`), those in nested arrays
+  too: components beside each other that return fragments share one insert, whose effect reads the memos of them all.
 - `each` keys rows (`key(item, index)`, the index for `key="index"`, else the item; objects by identity, primitives by
   value) and updates the item and index of kept rows (rows get accessors: `item()`, `index()`); each row has its own
   owner, and a function the row renders (an `<If>` whose branch is an expression, each one in a fragment) gets a memo
@@ -152,6 +155,12 @@ module:
   row keeps what that function made while other rows come and go and its siblings change, and a change of rows makes
   no memo per row. `cond` renders a branch per change of truthiness; an `<If>` whose child is a function gets an
   accessor of `when`'s value (Solid's `<Show>`).
+- `ErrorBoundary`, `Loading` and a context's `Provider` read their children in a memo under the owner that sets their
+  context (`children_memo`; `readChildren` in the browser's `reactive.js`), tracked: a lone child's expression
+  (`{items().map(..)}`) is evaluated in the compiler's `children` getter and is read again as what it reads changes. A
+  child component or an `<Each>` is made once. A getter that throws hands its error to the boundary above without
+  failing the memo, which would render the children again when it is read. A desktop `<Window>`'s insert reads its
+  children tracked as well.
 - Errors: a computation that throws is thrown out of the native that ended the round (the first wins), unless an
   `ErrorBoundary` is above it, which then shows `fallback(error, reset)`; what fails in the fallback goes to the
   boundary above. A handler's exception goes to the boundary of the owner its node was made under

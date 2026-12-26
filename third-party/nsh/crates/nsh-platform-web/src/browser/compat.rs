@@ -1,6 +1,6 @@
 //! Read-only views used by the property/animation decoders. These wrap
 //! browser handles, not VM objects; no JavaScript evaluation occurs here.
-use std::marker::PhantomData;
+use std::{marker::PhantomData, rc::Rc};
 
 use nsh_core::{
     element::PropError,
@@ -22,13 +22,15 @@ impl Exception {
         PropError(message.into())
     }
 }
+/// The handle is shared: a decoder's copies of a value count here, not in the
+/// page.
 #[derive(Clone)]
-pub(super) struct Value<'a>(pub(super) Handle, PhantomData<&'a ()>);
+pub(super) struct Value<'a>(pub(super) Rc<Handle>, PhantomData<&'a ()>);
 #[derive(Clone)]
 pub(super) struct Object<'a>(Value<'a>);
 #[derive(Clone)]
 pub(super) struct Array<'a>(Value<'a>);
-pub(super) struct StringValue<'a>(Value<'a>);
+pub(super) struct StringValue(String);
 #[derive(Clone, Copy)]
 pub(super) enum Type {
     Undefined,
@@ -43,7 +45,7 @@ pub(super) enum Type {
 }
 impl<'a> Value<'a> {
     pub(super) fn new(value: Handle) -> Self {
-        Self(value, PhantomData)
+        Self(Rc::new(value), PhantomData)
     }
     pub(super) fn ctx(&self) -> &Ctx<'a> {
         &CONTEXT
@@ -91,8 +93,8 @@ impl<'a> Value<'a> {
             .filter(|v| v.fract() == 0.0 && *v >= i32::MIN as f64 && *v <= i32::MAX as f64)
             .map(|v| v as i32)
     }
-    pub(super) fn as_string(&self) -> Option<StringValue<'a>> {
-        (self.0.kind() == 4).then(|| StringValue(self.clone()))
+    pub(super) fn as_string(&self) -> Option<StringValue> {
+        self.0.as_string().map(StringValue)
     }
     pub(super) fn as_array(&self) -> Option<Array<'a>> {
         (self.0.kind() == 5).then(|| Array(self.clone()))
@@ -104,12 +106,9 @@ impl<'a> Value<'a> {
         self.0.node()
     }
 }
-impl StringValue<'_> {
+impl StringValue {
     pub(super) fn to_string(&self) -> Result<String> {
-        self.0
-            .0
-            .as_string()
-            .ok_or_else(|| PropError("expected a string".into()))
+        Ok(self.0.clone())
     }
 }
 pub(super) trait FromValue<'a>: Sized {

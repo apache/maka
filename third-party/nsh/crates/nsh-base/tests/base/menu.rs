@@ -24,7 +24,7 @@ use std::{
 
 use nsh_base::{
     ContextMenuEvents, MenuButtonItem, MenuEvent, SubmenuEvent, context_menu, dialog, input, menu,
-    menu_item, submenu,
+    menu_item, submenu, toolbar, toolbar_group,
 };
 use nsh_core::{
     Checked, Command, MountItem, NodeId, Size,
@@ -479,8 +479,198 @@ fn FileMenu() -> impl IntoElement {
         .child(text(move || format!("chose:{}", chose.get())))
 }
 
+/// A menu of 60 items, 30 points each, under a 40-point `header`, with a
+/// 16-point grabber as a sheet.
+#[component]
+fn TitledMenu() -> impl IntoElement {
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        menu()
+            .trigger(
+                view()
+                    .test_id("sort")
+                    .w(px(80.0))
+                    .h(px(30.0))
+                    .child(text("Sort")),
+            )
+            .grabber(true)
+            .grabber_content(view().test_id("grip").h(px(16.0)))
+            .header(view().test_id("header").h(px(40.0)).child(text("Sort by")))
+            .children((0..60).map(|i| {
+                menu_item()
+                    .test_id(&format!("item-{i}"))
+                    .h(px(30.0))
+                    .child(text(format!("Item {i}")))
+            })),
+    )
+}
+
+/// The header is the popup's or sheet's first child, above the items and
+/// outside their scroll view: it keeps its height and its place while a
+/// menu taller than its room scrolls under it, and comes with each opening.
+#[test]
+fn the_header_stays_above_a_long_menus_items() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<TitledMenu>())
+        };
+        config.environment.os = os;
+        config.environment.idiom = idiom;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        let bounds = |app: &Headless, test_id: &str| {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some(test_id))
+                .unwrap_or_else(|| panic!("{os:?}: a view {test_id}"))
+                .bounds
+        };
+        assert!(!app.shows("Sort by"), "{os:?}");
+        app.press("id:sort").unwrap();
+        app.wait_for("Sort by").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let header = bounds(&app, "header");
+        let first = bounds(&app, "item-0");
+        assert_eq!(header.size.height, px(40.0), "{os:?}: it keeps its height");
+        // A sheet's grabber comes first; a popup has none.
+        if idiom == Idiom::Phone {
+            assert_eq!(bounds(&app, "grip").bottom(), header.origin.y, "{os:?}");
+        }
+        assert_eq!(
+            header.bottom(),
+            first.origin.y,
+            "{os:?}: the items start under it"
+        );
+        assert!(
+            header.origin.y >= px(0.0),
+            "{os:?}: it is in the window: {header:?}"
+        );
+
+        // The last item scrolls into view under it; the header has not moved.
+        app.press_key("end").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let last = bounds(&app, "item-59");
+        assert_eq!(bounds(&app, "header"), header, "{os:?}: it stays in place");
+        assert!(last.origin.y >= header.bottom(), "{os:?}: {last:?}");
+        assert!(
+            last.bottom() <= px(844.0),
+            "{os:?}: the last item is in view: {last:?}"
+        );
+
+        // Gone with the menu, there again at the next opening.
+        app.press_key("escape").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        assert!(!app.shows("Sort by"), "{os:?}");
+        app.press("id:sort").unwrap();
+        app.wait_for("Sort by").unwrap();
+    }
+}
+
+const LONG_HEADER: &str = "A header far longer than the widest of the items in the menu below it";
+
+/// A menu and a context menu, each of two short items under a header whose
+/// text is far longer, and a menu of two short items under a short one.
+#[component]
+fn LongTitledMenus() -> impl IntoElement {
+    let trigger = |id: &'static str| view().test_id(id).w(px(80.0)).h(px(30.0)).child(text(id));
+    let item = |id: &'static str, label: &'static str| {
+        menu_item().test_id(id).h(px(30.0)).child(text(label))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(trigger("sort"))
+                .header(text(LONG_HEADER))
+                .child(item("name", "Name"))
+                .child(item("size", "Size")),
+        )
+        .child(
+            context_menu()
+                .trigger(trigger("doc"))
+                .header(text(LONG_HEADER))
+                .child(item("name", "Name"))
+                .child(item("size", "Size")),
+        )
+        .child(
+            menu()
+                .trigger(trigger("order"))
+                .header(text("Sort by"))
+                .child(item("name", "Up"))
+                .child(item("size", "Down")),
+        )
+}
+
+/// As a popup a menu fits its items, not its header: a header longer than
+/// every item wraps in the popup's width and does not widen it, a `Menu`'s
+/// and a `ContextMenu`'s alike. With a header the popup is at least 128
+/// points wide, so a short one stays on its line over narrow items.
+#[test]
+fn a_long_header_wraps_in_the_popups_width() {
+    // The trigger to open, by a press or the secondary button, and the
+    // header's text.
+    for (trigger, secondary, title) in [
+        ("sort", false, LONG_HEADER),
+        ("doc", true, LONG_HEADER),
+        ("order", false, "Sort by"),
+    ] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<LongTitledMenus>())
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        match secondary {
+            true => app.right_click(&format!("id:{trigger}")).unwrap(),
+            false => app.press(&format!("id:{trigger}")).unwrap(),
+        }
+        app.wait_for(title).unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let item = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("name"))
+            .unwrap_or_else(|| panic!("{trigger}: the first item"))
+            .bounds;
+        let header = app
+            .screen()
+            .layout(&format!("text:{title}"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert_eq!(
+            item.size.width,
+            px(128.0),
+            "{trigger}: the floor, not the header's width: {item:?}"
+        );
+        assert!(
+            item.origin.x >= px(40.0),
+            "{trigger}: it stays where it opened: {item:?}"
+        );
+        assert!(
+            header.size.width <= item.size.width,
+            "{trigger}: the header keeps to the popup's width: {header:?} over {item:?}"
+        );
+        assert_eq!(
+            header.size.height > px(30.0),
+            title == LONG_HEADER,
+            "{trigger}: a long header wraps, a short one does not: {header:?}"
+        );
+        assert!(
+            header.bottom() <= item.origin.y,
+            "{trigger}: the items start under all of it: {header:?} over {item:?}"
+        );
+    }
+}
+
 /// A search field over the File menu: the field edits while the pointer
-/// opens the menu. The text says the item chosen last.
+/// opens the menu, whose trigger takes no focus from it (`focusable(false)`,
+/// as a toolbar's button on macOS). The text says the item chosen last.
 #[component]
 fn FieldAndMenu() -> impl IntoElement {
     let chose = signal("none");
@@ -500,6 +690,7 @@ fn FieldAndMenu() -> impl IntoElement {
                 .trigger(
                     view()
                         .test_id("file")
+                        .focusable(false)
                         .w(px(80.0))
                         .h(px(30.0))
                         .child(text("File")),
@@ -525,17 +716,35 @@ fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_arrows() {
         app.app.screen().input_text("id:search").unwrap(),
         Some("ab")
     );
-    // Letters still go to the field while the menu is open; Home goes in.
+    // Home goes in too.
     app.app.press("id:file").unwrap();
     app.app.wait_for("Open").unwrap();
-    app.app.type_text("id:search", "c").unwrap();
+    app.app.press_key("home").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+#[test]
+fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_letters() {
+    let mut app = start_with(nsh_testing::windowed_root::<FieldAndMenu>());
+    app.app.type_text("id:search", "ab").unwrap();
+    // While the menu is closed the field types what the keys type.
+    app.app.press_char("c").unwrap();
     assert_eq!(
         app.app.screen().input_text("id:search").unwrap(),
         Some("abc")
     );
-    app.app.press_key("home").unwrap();
+    // Open, a letter moves the focus to the item it starts, as the arrows
+    // enter the menu: the field keeps its text.
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.press_char("s").unwrap();
     app.app.press_key("enter").unwrap();
-    app.app.wait_for("text:chose:Open").unwrap();
+    app.app.wait_for("text:chose:Save").unwrap();
+    assert_eq!(
+        app.app.screen().input_text("id:search").unwrap(),
+        Some("abc")
+    );
 }
 
 /// A menu with a filter field of its own above its items.
@@ -1214,6 +1423,39 @@ fn the_arrow_keys_move_between_enabled_items_and_wrap_around() {
             app.app.wait_for(&format!("text:chose:{chosen}")).unwrap();
         }
     }
+}
+
+/// A context menu whose trigger the app focuses.
+#[component]
+fn FocusedMenu() -> impl IntoElement {
+    let doc = element_ref();
+    view()
+        .pt(px(100.0))
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(40.0))
+                .on_press(move |_: &()| doc.focus()),
+        )
+        .child(
+            context_menu()
+                .trigger(
+                    view()
+                        .element_ref(&doc)
+                        .focusable(true)
+                        .size(px(40.0))
+                        .child(text("Document")),
+                )
+                .child(menu_item().child(text("Rename"))),
+        )
+}
+
+#[test]
+fn shift_f10_opens_a_context_menu_on_android() {
+    let mut app = start_on(nsh_testing::windowed_root::<FocusedMenu>(), Os::Android);
+    app.app.press("id:focus").unwrap();
+    app.app.press_key("shift+f10").unwrap();
+    app.app.wait_for("Rename").unwrap();
 }
 
 #[test]
@@ -2305,6 +2547,38 @@ fn a_system_menus_choice_told_after_its_dismissal_still_reaches_the_app() {
         .unwrap();
 }
 
+/// An item with `closeOnSelect` false: the choice alone is reported, the
+/// menu stays shown, and its dismissal later is the user's own.
+#[test]
+fn a_system_menus_item_that_keeps_it_open_reports_only_the_choice() {
+    for os in [Os::Ios, Os::Android] {
+        let mut app = start_on(nsh_testing::windowed_root::<SystemMenuRow>(), os);
+        if os == Os::Android {
+            hold_row(&mut app, PointerType::Touch);
+        }
+        system_menu_event(&mut app, "open", serde_json::json!("touch"));
+        system_menu_event(&mut app, "selectOpen", serde_json::json!("rename"));
+        system_menu_event(&mut app, "selectOpen", serde_json::json!("rename"));
+        app.app
+            .wait_for("text:heard: true:LongPress open select:rename select:rename")
+            .unwrap();
+        if os == Os::Android {
+            assert_eq!(
+                system_menu_prop(&app, "open"),
+                Some(serde_json::json!(true)),
+                "the menu is not asked closed"
+            );
+        }
+        system_menu_event(&mut app, "close", serde_json::Value::Null);
+        app.app
+            .wait_for(
+                "text:heard: true:LongPress open select:rename select:rename \
+                 cancel false:PressOutside close",
+            )
+            .unwrap();
+    }
+}
+
 /// A system menu the app owns the `open` of, and opens ("Open it") and
 /// closes ("Close it") itself.
 #[component]
@@ -2899,4 +3173,116 @@ fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
         before + 1,
         "a menu without a trigger warns once"
     );
+}
+
+#[component]
+fn UnmountableBarMenus() -> impl IntoElement {
+    let show_file = move || !nsh_core::element::reduce_motion();
+    view().child(nsh_core::element::catch_error(
+        move || {
+            toolbar()
+                .flex_row()
+                .child(
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Edit")))
+                        .child(menu_item().child(text("Undo"))),
+                )
+                .child(when(show_file, || {
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("File")))
+                        .child(menu_item().child(text("New File")))
+                }))
+        },
+        |err, _| text(format!("PANICKED: {}", err.message)),
+    ))
+}
+
+#[test]
+fn unmounting_open_bar_menu_clears_bar_handle_without_panic_on_hover() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<UnmountableBarMenus>(),
+        Os::MacOs,
+    );
+    // Open Edit first, then hover File to verify both menus share the bar's `open_menu`.
+    app.app.press("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+    app.app.hover("text:File").unwrap();
+    app.app.wait_for("text:New File").unwrap();
+
+    // Unmount the open File menu while `bar.open_menu` still referenced it.
+    app.app
+        .set_environment("hide-file", |env| env.reduce_motion = true)
+        .unwrap();
+    app.app.settle();
+    assert!(!app.app.shows("File"));
+
+    // Hovering Edit must not invoke the disposed File menu's handle (panic)
+    // and must not open Edit since no menu is currently open.
+    app.app.hover("text:Edit").unwrap();
+    app.app.settle();
+    assert!(
+        app.app
+            .screen()
+            .texts()
+            .iter()
+            .all(|t| !t.starts_with("PANICKED")),
+        "unmounted bar menu caused a panic on hover: {:?}",
+        app.app.screen().texts()
+    );
+    assert!(!app.app.shows("Undo"));
+
+    // Pressing Edit still opens it normally afterward.
+    app.app.press("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+}
+
+#[component]
+fn DisabledGroupBarMenus() -> impl IntoElement {
+    view().child(
+        toolbar()
+            .flex_row()
+            .child(
+                toolbar_group()
+                    .flex_row()
+                    .child(
+                        menu()
+                            .trigger(view().w(px(60.0)).h(px(32.0)).child(text("File")))
+                            .child(menu_item().child(text("New File"))),
+                    )
+                    .child(
+                        menu()
+                            .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Edit")))
+                            .child(menu_item().child(text("Undo"))),
+                    ),
+            )
+            .child(
+                toolbar_group().flex_row().disabled(true).child(
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Admin")))
+                        .child(menu_item().child(text("Danger"))),
+                ),
+            ),
+    )
+}
+
+#[test]
+fn hovering_disabled_bar_menu_trigger_does_not_open_it_or_close_active_menu() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<DisabledGroupBarMenus>(),
+        Os::MacOs,
+    );
+    app.app.press("text:File").unwrap();
+    app.app.wait_for("text:New File").unwrap();
+
+    // Hovering a menu inside a disabled ToolbarGroup must neither close File
+    // nor force open the disabled Admin menu.
+    app.app.hover("text:Admin").unwrap();
+    app.app.settle();
+    assert!(app.app.shows("New File"));
+    assert!(!app.app.shows("Danger"));
+
+    // Hovering an enabled sibling menu in the same bar still switches menus.
+    app.app.hover("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+    assert!(!app.app.shows("New File"));
 }

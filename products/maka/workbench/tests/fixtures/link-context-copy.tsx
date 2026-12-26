@@ -124,7 +124,7 @@ mount(() => {
           toolMaxHeight={() => 400}
           quoteMessage={() => true}
           commentMessage={() => true}
-          finalActions={(row, ownerKey, menu, selection) => (
+          finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
             <FinalActions
               row={row}
               ownerKey={ownerKey}
@@ -132,6 +132,8 @@ mount(() => {
               through={() => 10}
               menu={menu}
               selection={selection}
+              exporter={exporter}
+              trailingIcons={trailingIcons}
               canRetry={() => false}
               retry={() => {}}
               canComment={() => false}

@@ -6,8 +6,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nsh_core::{
-    Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, Transform, TransformKind, ViewKind,
-    ViewStyle,
+    Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, Transform,
+    TransformKind, ViewKind, ViewStyle,
     desktop::DesktopCommand,
     detach_batch::{DetachAction, DetachBatch},
 };
@@ -83,6 +83,9 @@ pub(crate) struct Mounter {
         nsh_core::SharedResize,
         nsh_core::Size<nsh_core::Points>,
     )>,
+    /// The moves views go on with (`MountItem::FrameFrom`), until their next
+    /// frames.
+    carried: nsh_core::transition::CarriedFrames,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
     /// The inputs whose value from JS this batch dropped as stale: a
@@ -98,6 +101,65 @@ pub(crate) struct Mounter {
     /// Whether [`Self::apply`] is currently inside a batch ending with
     /// [`Self::end_batch`]; standalone calls detach immediately.
     in_batch: bool,
+    /// Whether the current batch mutated text content, tree topology, or
+    /// selectable-view geometry.
+    selection_dirty: bool,
+    /// Whether the current batch moved, sized, transformed, clipped or
+    /// inserted views: the built-in bars are pinned again once it is
+    /// applied ([`crate::scroll::pin_bars`]).
+    bars_moved: bool,
+    /// Whether this batch changed hit-testable geometry, visibility, tree
+    /// structure, or hover tracking and should schedule a coalesced hover and
+    /// cursor repick at [`Self::end_batch`].
+    content_changed: bool,
+    /// The views that lost the keyboard focus as this batch took them out of
+    /// the tree, and whether it put them in a parent again
+    /// ([`Self::report_moved_blurs`]).
+    unfocused: Vec<(NshView, bool)>,
+}
+
+/// Items known never to alter text content, tree topology, or view geometry.
+/// Everything else — including any future `MountItem` variant — marks the
+/// active area selection dirty so cached hit-test geometry cannot go stale.
+/// `ViewStyle`, `ViewProps`, and `Frame` are checked inline in `Mounter::apply`
+/// so opacity/color/a11y-only updates preserve the drag cache.
+fn item_keeps_selection_geometry(item: &MountItem) -> bool {
+    matches!(
+        item,
+        MountItem::TrackStates { .. }
+            | MountItem::ProjectStates { .. }
+            | MountItem::Events { .. }
+            | MountItem::Image { .. }
+            | MountItem::Refreshing { .. }
+            | MountItem::Canvas { .. }
+            | MountItem::Shader { .. }
+            | MountItem::GpuView { .. }
+            | MountItem::ShaderTransition { .. }
+            | MountItem::NavShader { .. }
+            | MountItem::ShaderInput { .. }
+            | MountItem::Appearance { .. }
+            | MountItem::Keymap(_)
+            | MountItem::AccessibilityLabel { .. }
+            | MountItem::LayoutAnimation(_)
+            | MountItem::Animation(_)
+            | MountItem::AnimationBindings { .. }
+            | MountItem::Gestures { .. }
+            | MountItem::InputValue { .. }
+            | MountItem::ComponentPropSlots { .. }
+            | MountItem::ComponentProps { .. }
+            | MountItem::ViewStyle { .. }
+            | MountItem::ViewProps { .. }
+            | MountItem::Frame { .. }
+    )
+}
+
+/// Commands that can change hit-test geometry in place without already
+/// scheduling a repick through scroll or layout updates.
+fn command_moves_content(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Dialog(_) | Command::CloseDialog(_) | Command::Back
+    )
 }
 
 impl Mounter {
@@ -110,11 +172,16 @@ impl Mounter {
             terminal_windows: FxHashSet::default(),
             layout_animation: None,
             frame_content: None,
+            carried: Default::default(),
             rtl: false,
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             pending_unparents: DetachBatch::new(),
             in_batch: false,
+            selection_dirty: false,
+            bars_moved: false,
+            content_changed: false,
+            unfocused: Vec::new(),
         }
     }
 
@@ -122,6 +189,15 @@ impl Mounter {
     /// non-removal item or [`Self::end_batch`].
     pub(crate) fn begin_batch(&mut self) {
         self.in_batch = true;
+        self.selection_dirty = false;
+    }
+
+    fn mark_selection_dirty(&mut self, surface: &Surface) {
+        if self.in_batch {
+            self.selection_dirty = true;
+        } else {
+            crate::selectable_view::invalidate_cache(surface.key());
+        }
     }
 
     pub(crate) fn flush_unparents(&mut self) {
@@ -132,6 +208,7 @@ impl Mounter {
     /// Removes every view but the root.
     pub(crate) fn clear(&mut self) {
         self.in_batch = false;
+        self.selection_dirty = false;
         self.flush_unparents();
         let root_children = self.root.child_views();
         self.root.unparent_children(&root_children);
@@ -151,13 +228,36 @@ impl Mounter {
         self.terminal_windows.clear();
         self.layout_animation = None;
         self.frame_content = None;
+        self.carried.clear();
         self.dirty_sticky.clear();
+        self.bars_moved = false;
+        self.content_changed = false;
+        self.unfocused.clear();
+    }
+
+    /// The focused views the batch moved, taken out of the tree and put back
+    /// in it, hear their blur. The core blurs a view left out of any window
+    /// itself (one still in it only as its removal animates too), and a
+    /// deleted one hears none.
+    fn report_moved_blurs(&mut self, surface: &Surface) {
+        let views = &self.views;
+        let moved = self.unfocused.extract_if(.., |(view, moved)| {
+            *moved && view.attached() && !crate::transition::animating_out(view)
+        });
+        for (view, _) in moved {
+            if views.get(view.id()).as_ref() == Some(&view) {
+                surface.event(view.id(), EventKind::Blur, EventPayload::None);
+            }
+        }
     }
 
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.in_batch = false;
+        let content_changed = std::mem::replace(&mut self.content_changed, false);
         self.flush_unparents();
+        self.report_moved_blurs(surface);
+        self.unfocused.clear();
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(id) {
@@ -165,16 +265,31 @@ impl Mounter {
                 }
             }
         }
+        if std::mem::take(&mut self.bars_moved) {
+            // Every frame of the batch is in place now: a bar pinned while a
+            // clipping ancestor already had its new frame and its own view
+            // still had its old one is pinned again.
+            let roots = std::iter::once(self.root.clone()).chain(
+                crate::app_window::ids(surface)
+                    .into_iter()
+                    .filter_map(|id| self.views.get(id)),
+            );
+            crate::scroll::pin_bars(surface, roots);
+        }
         self.layout_animation = None;
         self.frame_content = None;
         crate::text_input::end_batch(surface);
+        self.carried.clear();
         self.stale_values.clear();
-        crate::selectable_view::end_batch(surface);
+        let selection_dirty = std::mem::replace(&mut self.selection_dirty, false);
+        crate::selectable_view::end_batch(surface, selection_dirty);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
         crate::native::end_batch(surface);
-        // Overlays shown, moved or gone: their popup windows follow.
         crate::popup::sync(surface);
+        if content_changed {
+            crate::input::content_moved(surface, None);
+        }
     }
 
     fn get(&self, id: NodeId) -> Option<NshView> {
@@ -190,17 +305,8 @@ impl Mounter {
             .flush_before(item, |_, parent, children| {
                 parent.unparent_children(&children)
             });
-        if matches!(
-            item,
-            MountItem::Text { .. }
-                | MountItem::Insert { .. }
-                | MountItem::Remove { .. }
-                | MountItem::Delete { .. }
-                | MountItem::ViewProps { .. }
-                | MountItem::Frame { .. }
-                | MountItem::ViewStyle { .. }
-        ) {
-            crate::selectable_view::tree_changed();
+        if !item_keeps_selection_geometry(item) {
+            self.mark_selection_dirty(surface);
         }
         match item {
             MountItem::Create { id, kind } => {
@@ -221,6 +327,7 @@ impl Mounter {
             MountItem::TrackStates { id, states } => {
                 if let Some(view) = &self.get(*id) {
                     crate::input::track_states(surface, view, *states);
+                    self.content_changed = true;
                 }
             }
             MountItem::Insert { child, .. } if self.terminal_windows.contains(child) => {}
@@ -233,6 +340,15 @@ impl Mounter {
                 let (Some(parent), Some(child)) = (&self.get(parent_id), &self.get(*child)) else {
                     return;
                 };
+                // Its scroll views are in sight where their new ancestors
+                // leave them.
+                if child.scroll_count() > 0 {
+                    self.bars_moved = true;
+                }
+                self.content_changed = true;
+                for (view, moved) in &mut self.unfocused {
+                    *moved |= crate::input::holds(child, view);
+                }
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
@@ -257,8 +373,10 @@ impl Mounter {
             }
             MountItem::Remove { id } => {
                 if let Some(view) = self.get(*id) {
-                    crate::text_input::removing(surface, &view);
-                    crate::input::removed(surface, &view);
+                    self.content_changed = true;
+                    if let Some(focused) = crate::input::removed(surface, &view) {
+                        self.unfocused.push((focused, false));
+                    }
                     crate::navigation::removing(surface, &view);
                     crate::native::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
@@ -272,9 +390,12 @@ impl Mounter {
                 self.terminal_windows.remove(id);
                 crate::file_drop::deleted(surface, *id);
                 if let Some(view) = self.views.remove(*id) {
-                    crate::text_input::removing(surface, &view);
-                    crate::input::removed(surface, &view);
+                    self.content_changed = true;
+                    if let Some(focused) = crate::input::removed(surface, &view) {
+                        self.unfocused.push((focused, false));
+                    }
                     crate::navigation::removing(surface, &view);
+                    crate::access::deleted(&view);
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
                     crate::gpu_view::deleted(surface, &view);
@@ -290,9 +411,16 @@ impl Mounter {
             MountItem::FrameContent { id, resize, size } => {
                 self.frame_content = Some((*id, *resize, *size));
             }
+            MountItem::FrameFrom { id, from, by } => {
+                if let Some(view) = self.views.get(*from) {
+                    let s = view.state();
+                    self.carried.carry(*id, *by, s.frame, s.live.as_deref());
+                }
+            }
             MountItem::Frame { id, frame } => {
                 // What `FrameContent` said holds for this frame alone.
                 let content = self.frame_content.take_if(|(v, ..)| v == id);
+                let carried = self.carried.take(*id);
                 let Some(view) = &self.get(*id) else { return };
                 // A window's root takes its window's size, which the core
                 // lays it out at (`set_root_size`).
@@ -306,14 +434,25 @@ impl Mounter {
                     let old = view.state().frame;
                     (frame.origin.x.0, frame.origin.y.0) = (old.origin.x.0, old.origin.y.0);
                 }
+                let start = frame;
+                if let Some(carried) = &carried {
+                    frame = carried.shown(start);
+                }
                 let frame = &frame;
                 // Compared with where a running layout animation is headed,
                 // not with the in-between frame it shows: a frame set back
                 // to the shown one must still stop the animation.
                 let target = crate::transition::frame_target(view);
-                if target.unwrap_or(view.state().frame) == *frame {
+                if carried.is_none() && target.unwrap_or(view.state().frame) == *frame {
+                    // It goes on with the move it took over, its content
+                    // following as the batch says.
+                    if let Some((_, resize, size)) = content {
+                        crate::transition::follow_content(view, resize, size);
+                    }
                     return;
                 }
+                self.mark_selection_dirty(surface);
+                self.bars_moved = true;
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 let same_size = old.size == frame.size;
                 if same_size {
@@ -328,6 +467,12 @@ impl Mounter {
                     old,
                     self.layout_animation.as_ref(),
                 );
+                if let Some(carried) = carried {
+                    crate::transition::resume_frame(surface, view, carried, start);
+                }
+                if view.state().frame != old {
+                    self.content_changed = true;
+                }
                 if let Some((_, resize, size)) = content {
                     crate::transition::follow_content(view, resize, size);
                 }
@@ -358,12 +503,38 @@ impl Mounter {
                     crate::text_input::removing(surface, view);
                 }
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                if old.hidden != style.hidden
+                    || old.transform != style.transform
+                    || old.transform_origin != style.transform_origin
+                {
+                    self.mark_selection_dirty(surface);
+                }
+                if old.transform != style.transform
+                    || old.transform_origin != style.transform_origin
+                    || old.overflow_hidden != style.overflow_hidden
+                {
+                    self.bars_moved = true;
+                }
                 crate::input::style_changed(view);
                 if old.cursor != style.cursor {
                     crate::input::cursor_changed(surface);
                 }
                 crate::transition::style_changed(surface, view, &old);
                 crate::access::style_changed(view, &old);
+                if old.background_color != style.background_color {
+                    crate::native::style_changed(surface, view);
+                }
+                {
+                    let s = view.state();
+                    if old.hidden != s.style.hidden
+                        || old.overflow_hidden != s.style.overflow_hidden
+                        || old.transform != s.style.transform
+                        || old.transform_origin != s.style.transform_origin
+                        || old.clip_path() != s.style.clip_path()
+                    {
+                        self.content_changed = true;
+                    }
+                }
                 let pure_translation_only = only_pure_translation_style_changed(&old, style)
                     && only_pure_translation_style_changed(&old, &view.state().style);
                 if pure_translation_only {
@@ -386,14 +557,21 @@ impl Mounter {
                         crate::transition::text_changed(surface, view, &old, text);
                     }
                     crate::access::text_changed(view);
+                    self.content_changed = true;
                 }
             }
             MountItem::Events { id, events } => {
                 if let Some(view) = &self.get(*id) {
+                    let was = view.state().events.contains(nsh_core::EventKind::TextInput);
                     view.state_mut().events = *events;
                     crate::input::events_changed(surface, view);
                     crate::file_drop::events_changed(surface, view);
                     crate::access::events_changed(view);
+                    crate::native::events_changed(surface, view);
+                    if was != events.contains(nsh_core::EventKind::TextInput) {
+                        crate::text_input::update_ime(surface);
+                    }
+                    self.content_changed = true;
                 }
             }
             MountItem::Image {
@@ -423,22 +601,29 @@ impl Mounter {
                         *replaced,
                         *mirrored,
                     );
+                    self.content_changed = true;
                 }
             }
             MountItem::ScrollContent { id, size } => {
                 if let Some(view) = &self.get(*id) {
                     crate::scroll::content(surface, view, *size);
+                    self.content_changed = true;
                 }
             }
             MountItem::ScrollBy { id, dx, dy } => {
                 if let Some(view) = &self.get(*id) {
                     crate::scroll::scroll_by(surface, view, dx.0, dy.0);
+                    self.content_changed = true;
                 }
             }
-            MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
+            MountItem::LayoutDirection { rtl } => {
+                self.rtl = *rtl;
+                self.content_changed = true;
+            }
             MountItem::Overflow { id, extent } => {
                 if let Some(view) = &self.get(*id) {
                     view.state_mut().overflow = *extent;
+                    self.content_changed = true;
                 }
             }
             MountItem::Appearance { appearance } => {
@@ -451,10 +636,11 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
-                if let Some(view) = &self.get(*id)
-                    && crate::scroll::sticky(surface, view, cells.clone())
-                {
-                    self.dirty_sticky.insert(*id);
+                if let Some(view) = &self.get(*id) {
+                    if crate::scroll::sticky(surface, view, cells.clone()) {
+                        self.dirty_sticky.insert(*id);
+                    }
+                    self.content_changed = true;
                 }
             }
             MountItem::ScrollBehavior { id, behavior } => {
@@ -504,6 +690,12 @@ impl Mounter {
             MountItem::ViewProps { id, props } => {
                 let Some(view) = &self.get(*id) else { return };
                 let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
+                if old.selectable_view != props.selectable_view
+                    || old.continues_text != props.continues_text
+                    || old.selection_document != props.selection_document
+                {
+                    self.mark_selection_dirty(surface);
+                }
                 crate::input::props_changed(surface, view);
                 crate::access::props_changed(view);
 
@@ -515,6 +707,7 @@ impl Mounter {
                         return;
                     }
                 }
+                self.content_changed = true;
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
             MountItem::Input { id, config } => {
@@ -537,22 +730,26 @@ impl Mounter {
             MountItem::ScreenConfig { id, config } => {
                 if let Some(view) = &self.get(*id) {
                     crate::navigation::screen_config(surface, view, config);
+                    self.content_changed = true;
                 }
             }
             MountItem::ModalConfig { id, .. } if self.terminal_windows.contains(id) => {}
             MountItem::ModalConfig { id, config } => {
                 if let Some(view) = &self.get(*id) {
                     crate::navigation::modal_config(surface, view, config);
+                    self.content_changed = true;
                 }
             }
             MountItem::NativeProps { id, props } => {
                 if let Some(view) = &self.get(*id) {
                     crate::native::props(surface, view, props);
+                    self.content_changed = true;
                 }
             }
             MountItem::Component { id, name } => {
                 if let Some(view) = &self.get(*id) {
                     crate::native::component(surface, view, name);
+                    self.content_changed = true;
                 }
             }
             MountItem::ComponentProps { id, props } => {
@@ -586,7 +783,14 @@ impl Mounter {
                     }
                 }
             }
-            MountItem::Command { id, command } => self.command(surface, *id, command),
+            MountItem::Command { id, command } => {
+                // Before the focus it may give one of them again.
+                self.report_moved_blurs(surface);
+                self.command(surface, *id, command);
+                if command_moves_content(command) {
+                    self.content_changed = true;
+                }
+            }
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }
@@ -617,6 +821,10 @@ impl Mounter {
     /// `Remove` / `Delete` items, flushing immediately for modals, headers, and
     /// navigation stacks whose handlers inspect sibling order right away.
     fn detach_batched(&mut self, surface: &Rc<Surface>, view: &NshView) {
+        if view.kind() == ViewKind::Modal {
+            // Before the focus its dismissal gives back.
+            self.report_moved_blurs(surface);
+        }
         if !self.in_batch {
             self.detach(surface, view);
             return;
@@ -670,7 +878,9 @@ impl Mounter {
                 _ => {}
             },
             Command::FocusInPlace => match view {
-                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.kind() == ViewKind::Input => {
+                    crate::text_input::focus_in_place(view)
+                }
                 Some(view) if view.id() != ROOT_ID => {
                     crate::keyboard::focus_pointer(surface, view);
                 }
@@ -690,6 +900,11 @@ impl Mounter {
                     && !self.stale_values.contains(&id)
                 {
                     crate::text_input::set_selection(view, *start, *end);
+                }
+            }
+            Command::SetSelectionAt(at) => {
+                if let Some(view) = view {
+                    crate::text_input::place_caret(view, *at);
                 }
             }
             Command::ClearSelection => {
@@ -727,7 +942,7 @@ impl Mounter {
             // mounter again while a batch is applied.
             Command::AccessibilityFocus => {
                 if let Some(view) = view {
-                    crate::access::focus(surface, view);
+                    crate::access::focus(surface, view, crate::access::FocusedBy::App);
                 }
             }
             Command::OpenEditMenu { bounds, actions } => {
@@ -842,8 +1057,10 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::NavShader { .. }
         // `Frame` and `ViewStyle` call `moved()` or `moved_translation_only()`
         // themselves so pure 2D translations keep `content_changes` intact;
-        // `FrameContent` only holds for the `Frame` that follows it.
+        // `FrameContent` and `FrameFrom` only hold for the `Frame` that
+        // follows them.
         | MountItem::FrameContent { .. }
+        | MountItem::FrameFrom { .. }
         | MountItem::Frame { .. }
         | MountItem::ViewStyle { .. } => Redraw::Nothing,
         MountItem::Text { id, .. }

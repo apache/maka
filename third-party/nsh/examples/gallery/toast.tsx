@@ -250,7 +250,7 @@ function Item(props: { entry: ToastEntry }) {
               style={{
                 height: 4,
                 borderRadius: 2,
-                backgroundColor: kind() === "success" ? colors.up : colors.accentFill,
+                backgroundColor: kind() === "success" ? colors.up : colors.light,
                 transformOrigin: "left",
                 transform: [{ scaleX: progress() }],
                 transitionProperty: "transform, background-color",

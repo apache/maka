@@ -977,16 +977,34 @@ impl Host {
                         .map_err(|error| error.to_string())?;
                 wire::write(&mut output, &Response::ComputerPermissionRequested(result)).await
             }
-            Request::RemoteAccessStatus { invite_id } => {
+            Request::CanManageHost => {
+                let allowed = self.can_manage_host(&authority).await?;
+                wire::write(&mut output, &Response::CanManageHost(allowed)).await
+            }
+            Request::SetHostAdmin {
+                roster_id,
+                peer_id,
+                enabled,
+            } => {
                 authority.local()?;
+                let peer = PeerId::new(peer_id).map_err(|error| error.to_string())?;
+                let result = self.set_host_admin(roster_id, peer, enabled).await;
+                wire::write(&mut output, &Response::ServerDeviceAccessSet(result)).await
+            }
+            Request::RemoteAccessStatus { invite_id } => {
+                self.require_host_management(&authority).await?;
                 wire::write(
                     &mut output,
-                    &Response::RemoteAccessStatus(self.remote_access_status(invite_id).await),
+                    &Response::RemoteAccessStatus(
+                        self.remote_access_status(invite_id, matches!(authority, Authority::Local))
+                            .await
+                            .map(Box::new),
+                    ),
                 )
                 .await
             }
             Request::UpdateRemoteAccess(update) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self
                     .request_remote_access_update(update)
                     .await
@@ -994,7 +1012,7 @@ impl Host {
                 wire::write(&mut output, &Response::RemoteAccessUpdated(result)).await
             }
             Request::UpdateRemoteAccessWithReceipt(update) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 wire::write(
                     &mut output,
                     &Response::RemoteAccessUpdatedReceipt(
@@ -1004,22 +1022,22 @@ impl Host {
                 .await
             }
             Request::JoinServer(request) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.request_server_join(request).await;
                 wire::write(&mut output, &Response::ServerJoined(result)).await
             }
             Request::LeaveServer => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.request_server_leave().await.map(|_| ());
                 wire::write(&mut output, &Response::ServerLeft(result)).await
             }
             Request::LeaveServerWithReceipt => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.request_server_leave().await;
                 wire::write(&mut output, &Response::ServerLeftReceipt(result)).await
             }
             Request::BuiltinServerStatus => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 wire::write(
                     &mut output,
                     &Response::BuiltinServerStatus(self.builtin_server_status().await),
@@ -1027,27 +1045,27 @@ impl Host {
                 .await
             }
             Request::UpdateBuiltinServer(config) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.request_builtin_server_update(config).await;
                 wire::write(&mut output, &Response::BuiltinServerUpdated(result)).await
             }
             Request::BuiltinServerInvite(request) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.request_builtin_server_invite(request).await;
                 wire::write(&mut output, &Response::BuiltinServerInvited(result)).await
             }
             Request::PreparePeerPairing(options) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.prepare_peer_pairing(options).await;
                 wire::write(&mut output, &Response::PeerPairingInvite(result)).await
             }
             Request::ListPeerPairings => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.list_peer_pairings().await;
                 wire::write(&mut output, &Response::PeerAccess(result)).await
             }
             Request::ListPeerAccess => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.list_peer_access().await;
                 wire::write(&mut output, &Response::PeerAccess(result)).await
             }
@@ -1056,7 +1074,7 @@ impl Host {
                 wire::write(&mut output, &Response::HostUpdate(result)).await
             }
             Request::RevokePeerAccess { peer_id } => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let peer_id = PeerId::new(peer_id).map_err(|error| error.to_string())?;
                 let result = self.revoke_peer_access(peer_id).await;
                 wire::write(&mut output, &Response::Revoked(result)).await
@@ -1066,7 +1084,7 @@ impl Host {
                 peer_id,
                 allowed,
             } => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let peer = PeerId::new(peer_id).map_err(|error| error.to_string())?;
                 let result = self
                     .set_server_device_access(roster_id, peer, allowed)

@@ -55,6 +55,7 @@ import { createMemorySettings } from '../../../products/maka/workbench/app/memor
 import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
 import { createPermissionSettings } from '../../../products/maka/workbench/app/permissionSettingsState';
 import { RemoteAccessSettings } from '../../../products/maka/workbench/app/RemoteAccessSettings';
+import type { ApplicationHost } from 'maka/host';
 import { createRemoteAccessSettings } from '../../../products/maka/workbench/app/remoteAccessSettingsState';
 import { NetworkSettings } from '../../../products/maka/workbench/app/NetworkSettings';
 import { StorageSettings } from '../../../products/maka/workbench/app/StorageSettings';
@@ -261,7 +262,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const memory = createMemorySettings(host, operations, active('memory'));
   const webSearch = createWebSearchSettings(host, operations, active('web-search'));
   const permissions = createPermissionSettings(host);
-  const remoteAccess = createRemoteAccessSettings();
+  const target = context.host as unknown as ApplicationHost;
+  const remoteAccess = createRemoteAccessSettings(target);
   const network = createNetworkSettings(host, operations, active('network'), restored?.network);
   const storage = createStorageSettings(host, operations, active('storage'), (revision) => {
     decisionModel.syncPreferencesRevision(revision);
@@ -379,9 +381,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     mounted.set(id, (mounted.get(id) ?? 0) + 1);
     const nextOwners = (mountedOwners.get(owner) ?? 0) + 1;
     mountedOwners.set(owner, nextOwners);
-    if (nextOwners === 1) owner.activate();
+    if (nextOwners === 1) untracked(() => owner.activate());
     const parent = (props.input as SettingsPageInput | undefined)?.settings;
-    if (parent) cleanup(parent.attach(navigation));
+    if (parent) cleanup(untracked(() => parent.attach(navigation)));
     let foreground = untracked(lifecycle) === 'active';
     effect(() => {
       const now = lifecycle() === 'active';
@@ -545,6 +547,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             <HostProvider value={host}>
               <If when={input.opened()}>
                 <ModelSettings
+                  canManageHost={() => target.canManageHost()}
                   context={context}
                   input={input}
                   route={route}

@@ -522,35 +522,30 @@ impl Owner {
         } else {
             None
         };
-        let prompt_tools: Option<Vec<String>> = allowed_tools.as_ref().map(|tools| {
-            if automatic_memory_epoch.is_some() {
-                tools.clone()
-            } else {
-                let excluded: Vec<&str> = self.memory_extraction_tool_names().collect();
-                tools
-                    .iter()
-                    .filter(|name| !excluded.contains(&name.as_str()))
-                    .cloned()
-                    .collect()
-            }
-        });
+        let core = if is_bot {
+            bot::bot_prompt(
+                language,
+                allowed_tools.as_deref().unwrap_or_default(),
+                input_modalities,
+            )
+        } else {
+            bot::ordinary_prompt(
+                language,
+                &self.settings,
+                allowed_tools.as_deref(),
+                self.settings.bot && self.inherits_bot_history(id).await?,
+            )
+        };
         let behavior = self
-            .bot_behavior(
-                id,
-                self.capture_behavior(
-                    (!host_bridge).then_some(&session.configuration.workspace),
-                    Some(&session.configuration.workspace),
-                    &snapshot,
-                    language,
-                    session.configuration.applied_role.as_ref(),
-                    session.configuration.system_prompt.as_deref(),
-                    advertise_roles,
-                )
-                .await?,
+            .capture_behavior(
+                core,
+                (!host_bridge).then_some(&session.configuration.workspace),
+                Some(&session.configuration.workspace),
                 &snapshot,
                 language,
-                prompt_tools.as_deref(),
-                input_modalities,
+                session.configuration.applied_role.as_ref(),
+                session.configuration.system_prompt.as_deref(),
+                advertise_roles,
             )
             .await?;
         let memory = match pinned {
@@ -634,10 +629,7 @@ impl Owner {
             return Err("agent_room_message_required".into());
         }
         let key = self.send_key(operation, &input.session_id);
-        match self
-            .prepare_user_send(input, &key, operation, parent)
-            .await?
-        {
+        match box_future(|| self.prepare_user_send(input, &key, operation, parent)).await? {
             PreparedSend::Returned(value) => Ok(NativeMutation::Returned(value)),
             PreparedSend::Ready { value, statement } => {
                 let revision = statement
@@ -679,15 +671,17 @@ impl Owner {
         message.stage_context = input.stage_context.take();
         let copy_prefix = format!("{}_send_att", self.operation_id(operation));
         let artifacts = self.durable.artifacts();
-        let (attachments, _, copies) = Box::pin(self.prepare_message_attachments(
-            &input.session_id,
-            std::mem::take(&mut input.attachments),
-            parent,
-            &copy_prefix,
-            now(),
-            &artifacts,
-            false,
-        ))
+        let (attachments, _, copies) = box_future(|| {
+            self.prepare_message_attachments(
+                &input.session_id,
+                std::mem::take(&mut input.attachments),
+                parent,
+                &copy_prefix,
+                now(),
+                &artifacts,
+                false,
+            )
+        })
         .await?;
         message.attachments = attachments;
         let prepared_copies = if copies.is_empty() {
@@ -707,7 +701,7 @@ impl Owner {
             None => None,
         };
         let mut prepared =
-            Box::pin(self.prepare_agent_send(input, message, origin, key, operation, parent))
+            box_future(|| self.prepare_agent_send(input, message, origin, key, operation, parent))
                 .await?;
         if let PreparedSend::Ready { statement, .. } = &mut prepared {
             statement.copies = prepared_copies;
@@ -749,12 +743,16 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let delivery = if matches!(
-            origin,
-            Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
-        ) && self.bot.is(&id)
-        {
-            SendDelivery::Queue
+        let delivery = if self.bot.is(&id) {
+            match origin {
+                Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }) => {
+                    SendDelivery::Queue
+                }
+                Some(MessageOrigin::Session { .. }) if self.settings.bot => {
+                    delivery.unwrap_or(SendDelivery::Queue)
+                }
+                _ => delivery.unwrap_or(SendDelivery::Steer),
+            }
         } else {
             delivery.unwrap_or(SendDelivery::Steer)
         };
@@ -849,9 +847,10 @@ impl Owner {
         } else {
             PinCapture::NewRun
         };
-        let mut basis = match self
-            .capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
-            .await
+        let mut basis = match box_future(|| {
+            self.capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
+        })
+        .await
         {
             Ok(basis) => basis,
             Err(error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable)) => {

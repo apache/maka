@@ -35,13 +35,14 @@
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
   `window`), the icon as `AppIcon.icns` (`sips`) or `Assets.car` and an `.icns` (`actool`), any `macos.extensions` in `Contents/PlugIns/`, signed only
   with `--sign` (`-` ad hoc; an identity adds `--options runtime --timestamp`, Hardened Runtime) and then verified with
-  `codesign --verify --deep --strict`. Without `--sign` it stays unsigned (the linker's ad hoc signature on the
+  `codesign --verify --deep --strict`. The assets' extended attributes are cleared first (`codesign` refuses Finder
+  information), then the code among them is signed (`app_assets.rs`). Without `--sign` it stays unsigned (the linker's ad hoc signature on the
   executable still runs it on the Mac that built it), its entitlements written next to it and no update archive made;
   `--run` opens it. `--profile <file.provisionprofile>` embeds the
   app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
   from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
-  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes
-  cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
+  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, the extended attributes of
+  all of it cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
   Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
@@ -102,6 +103,11 @@
   keeps the whole package rather than a list that a new JNI lookup would have to extend, including the
   package-private `NshView.handle` field custom Rust hosts read. Hosts packaging the Java sources or `classes.jar`
   themselves include the same consumer rule, plus rules keeping their own JNI bridge names.
+- The AARs carry `baseline-prof.txt` (`AAR_BASELINE_PROFILE` in `crates/xtask/src/android.rs`), the runtime's Java code
+  as a baseline profile. An app's Gradle build merges it into the profile it packages. A store that installs apps with
+  their profile, as Google Play does, then has the code compiled at the install instead of interpreted until the
+  device next optimizes apps while idle; installed otherwise, `androidx.profileinstaller` has that optimization
+  compile all of it. Hosts packaging `classes.jar` themselves add the two rules to their own profile.
 - Fonts the host ships: `NshView.registerFont(byte[])` and `NshAppView.registerFont(_:)` register a TrueType, OpenType, WOFF or WOFF2 file with the view, before a load or while an app runs. Apps then set `fontFamily` to the family name in the file and do not import it, so the file is not packed into each bundle. The same file registered again is kept once.
 - Embedding: iOS apps link `NativeShell.xcframework` and `import NativeShell` (Swift: `NshAppView`, a `UIView`;
   `NshTrust`, `NshPackage`, `NshLimits`, `NshError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
@@ -112,6 +118,9 @@
   engines serve, serialized as `HostProfile` is, so no model of it is kept in Swift or Java. Rust desktop apps use the platform
   crate itself: `nsh_platform_linux::AppView` (a GTK widget), `nsh_platform_macos::AppView` (an `NSView`) or
   `nsh_platform_windows::AppView` (a child window of the app's `HWND`, run by the app's message loop; `windows.md`).
+  Rust in an Android app embeds with `nsh::AppView` (`nsh-platform-android` `view.rs`), which makes an `NshView` and
+  hands its `SurfaceOptions` to the `Host` that view creates (`Native.create`'s `making`). Its device test is
+  `python3 crates/nsh-platform-android/tests/app-view/run.py`.
   An embedded macOS view draws no window background of its own: to show what is behind the window (a
   `macos={{ backdrop }}` with `behindWindow`, a translucent panel), the embedding app makes its `NSWindow`
   nonopaque with a clear `backgroundColor` itself. `AppOptions::transparent` supplies a custom `run_app` host's
@@ -328,6 +337,13 @@
 - **The host's own recognizer** (`nsh-extra`'s `speech::SpeechBackend`): an embedding app that recognizes speech
   its own way gives the module its recognizer with `nsh_extra::speech::set_backend`, process-wide; the apps'
   `Speech` sessions then reach it instead of the platform's recognizer, after the module's capability check.
+- **The host's share sheet.** `nsh_extra::share::set_backend` installs a process-wide `ShareBackend`. The module
+  checks grants and content before calling the host. The host returns a `ShareFuture` that resolves when the sheet
+  closes. A later share on the same engine dismisses the pending share and drops its future.
+- **The host's location service.** `nsh_extra::location::set_backend` installs a process-wide `LocationBackend`.
+  The host handles authorization and reports fixes or errors through a `LocationSink`. Each call to `start` returns
+  a `LocationControl` for that stream. The module stops it after the first result for `current`, or when the app
+  stops or drops the watch. Both setters take `None` to restore the platform default for new requests.
 - **The host's locale and text size** (`nsh_core::platform::HostEnvironment`): an embedding app that lets its users
   pick a language or a text size of its own gives them to its views in place of the system's: Rust `AppView::set_locale(Option<Locale>)`
   / `set_font_scale(Option<f32>)` (GPUI, AppKit, GTK, Win32; GPUI's take `cx`), Swift `NshAppView.locale` / `fontScale`
@@ -404,16 +420,16 @@
   `theme`, `light` and `dark` sections, values as CSS writes them; `components.md` "The theme"); it is parsed on the
   calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets, and a file that does not
   parse is an error (Swift throws `NshError`, Java an `IllegalArgumentException`, C returns it) that changes nothing.
-  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the
-  app's theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the
-  same names, per appearance, the app's colors derived from them (`ring: var(--primary)`) follow them, a `var()`
-  they name and do not set is the app's token, the app's others stay, and classes naming the changed tokens
-  (`bg-primary`, `rounded-(--radius)`) are resolved again at once, as are Rust components reading `theme()`. Each
-  platform keeps them on its surface and starts every engine with them (`Engine::start_with`), so they are in the
-  first frame of every app loaded later, a development reload included; `None` / `nil` / `null` gives the app its
-  own theme back. One the file gives only in `light` (or `theme`) is that color in dark mode too, as in a theme
-  file, so an override that differs in dark mode names it in `dark`; one it gives only in `dark` keeps the app's
-  light color. GPUI's `AppView::set_theme` /
+  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the app's
+  theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the same
+  names, per appearance, the app's colors and numbers derived from them (`ring: var(--primary)`,
+  `radius-sm: calc(var(--radius) - 4px)`) follow them, a `var()` they name and do not set is the app's token (in
+  `calc()` too), the app's others stay, and classes naming the changed tokens (`bg-primary`, `rounded-(--radius)`) are
+  resolved again at once, as are Rust components reading `theme()`. Each platform keeps them on its surface and starts
+  every engine with them (`Engine::start_with`), so they are in the first frame of every app loaded later, a
+  development reload included; `None` / `nil` / `null` gives the app its own theme back. One the file gives only in
+  `light` (or `theme`) is that color in dark mode too, as in a theme file, so an override that differs in dark mode
+  names it in `dark`; one it gives only in `dark` keeps the app's light color. GPUI's `AppView::set_theme` /
   `set_theme_json` (below) give a whole theme instead, the default's where the file is silent; GPUI's surface keeps
   the two apart and sends the overrides over the theme (`Tokens::over`), so each stays when the other changes.
 - **The iOS SDK** (`crates/xtask/src/ios.rs`): per platform slice (device, simulator, Catalyst) a static
@@ -429,7 +445,8 @@
   `-dead_strip` the linker only warns and keeps one of them, which the other runtime then unwinds with).
   Hiding the symbols is not always enough: an image's compact unwind table encodes at most three personality routines,
   and an app that already has the Objective-C and C++ ones plus another Rust library's (`rust_eh_personality`, which
-  NSH's local copy then adds to) fails to link with "Too many personality routines for compact unwind". `--dynamic`
+  NSH's local copy then adds to) fails to link with "Too many personality routines for compact unwind". NSH uses the
+  Objective-C one too (`nsh-platform-apple/src/sound_calls.m`), so it counts even when the app has none. `--dynamic`
   builds dynamic frameworks instead (the Swift module and the runtime object linked with `swiftc -emit-library`,
   `-dead_strip`, installed at `@rpath/NativeShell.framework/NativeShell`), which the app embeds: the runtime gets an
   image, and an unwind table, of its own.
@@ -541,7 +558,8 @@ NSH draws (`src/layers.rs`).
   (`nsh_engine::support_dir()`) on the desktops, where `AppOptions::data_dir` names one app's directory instead (the
   release runners set it from `nsh.json` `dataDir`, the development hosts from `--data-dir`), `Application Support/nsh` on iOS,
   `filesDir/nsh` on Android. `AppOptions::storage`, `NshAppView.storageDirectory` and `NshView.setStorageDirectory`
-  override one app's place from the next load. `nsh_core::prelude::data_dir()` reads the same engine data
+  override one app's place from the next load. A `StorageBackend` of the host's own whose `write` returns before the
+  change is kept implements `flush` as well: TS promises wait for it. `nsh_core::prelude::data_dir()` reads the same engine data
   directory as `process.dataDir` from the reactive runtime.
 - **Native extension files.** The engine resolves `nsh_core::data_dir()` and `nsh_core::cache_dir()` before
   evaluating app code and carries them in the per-engine context. The data path agrees with

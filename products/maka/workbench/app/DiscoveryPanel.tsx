@@ -66,6 +66,7 @@ import { SettingsEditor } from './SettingsField';
 import {
   SettingsButton,
   SettingsInlineInput,
+  settingsSegmentStyle,
   SettingsSelect,
   SettingsSwitchControl,
 } from './SettingsPage';
@@ -81,8 +82,7 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
-  ink,
-  PILL,
+  lineWidth,
   quietFocusStyle,
   radius,
   selectedRowStyle,
@@ -90,7 +90,8 @@ import {
   textTooltip,
   headerControlStyle,
   fontWeights,
-  fontSizes,
+  ViewSegmentGroup,
+  ViewSegment,
 } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
 import { settingsValue } from './settingsOperations';
@@ -842,52 +843,30 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     />
   );
   return (
-    <ModalDialog
-      size="form"
-      dismissOnBackdrop={browsing()}
-      onCancel={cancel}
-      style={
-        editing() && platform.idiom !== 'terminal'
-          ? { maxWidth: 552, paddingHorizontal: 24, paddingVertical: 20, gap: 16 }
-          : {}
-      }
-    >
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-        }}
-      >
-        <If when={editing()} else={<DialogHeader title={tr('Proactive discovery')} />}>
-          <Text
-            role="header"
-            style={{
-              color: C.text,
-              fontSize: platform.idiom === 'terminal' ? 14 : fontSizes.title,
-              lineHeight: platform.idiom === 'terminal' ? 16 : 28,
-              fontWeight: fontWeights.semibold,
-            }}
-          >
-            {tr(editingPlan() ? 'Edit discovery plan title' : 'New discovery plan title')}
-          </Text>
-        </If>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <If when={!editing() && tasks().length > 0}>
-            <SettingsButton
-              label={tr('New discovery plan')}
-              icon="plus"
-              tone="quiet"
-              disabled={busy()}
-              onPress={() => void edit(true)}
-            />
-          </If>
-          <If when={browsing()}>
-            <DialogClose disabled={busy()} onPress={props.close} />
-          </If>
-        </View>
-      </View>
+    <ModalDialog size="form" dismissOnBackdrop={browsing()} onCancel={cancel}>
+      <DialogHeader
+        title={
+          editing()
+            ? tr(editingPlan() ? 'Edit discovery plan title' : 'New discovery plan title')
+            : tr('Proactive discovery')
+        }
+        trailing={
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <If when={!editing() && tasks().length > 0}>
+              <SettingsButton
+                label={tr('New discovery plan')}
+                icon="plus"
+                tone="quiet"
+                disabled={busy()}
+                onPress={() => void edit(true)}
+              />
+            </If>
+            <If when={browsing()}>
+              <DialogClose disabled={busy()} onPress={props.close} />
+            </If>
+          </View>
+        }
+      />
       <Scroll style={{ minHeight: 0, flexShrink: 1 }} contentStyle={{ gap: 12, paddingRight: 4 }}>
         <If when={showLoading()}>
           <LoadingIndicator label={tr('Loading…')} color={C.muted} />
@@ -994,7 +973,14 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         <If when={!editing() && detail() !== null}>
           <View
             style={[
-              { padding: 10, borderRadius: radius(8), backgroundColor: C.background, gap: 6 },
+              {
+                padding: 12,
+                borderRadius: radius(10),
+                backgroundColor: C.card,
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                gap: 6,
+              },
               { pointerEvents: stale() ? 'none' : 'auto' },
             ]}
           >
@@ -1158,31 +1144,24 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           <View style={formDivider()}>
             <View style={{ ...formRow, flexWrap: 'wrap' }}>
               <Text style={formLabel()}>{tr('Discovery permissions')}</Text>
-              <View
-                style={{
-                  flexDirection: 'row',
-                  gap: 2,
-                  padding: 2,
-                  backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-                  borderRadius: radius(PILL),
-                }}
-              >
-                <Each of={['read_only', 'session'] as const}>
+              <ViewSegmentGroup accessibilityLabel={tr('Discovery permissions')}>
+                <Each of={['read_only', 'session'] as const} key={(profile) => profile}>
                   {(profile) => (
-                    <SettingsButton
+                    <ViewSegment
                       label={tr(
                         profile() === 'read_only'
                           ? 'Use read-only investigation tools'
                           : 'Use standard Session tools',
                       )}
+                      style={settingsSegmentStyle()}
+                      textStyle={captionTextStyle}
                       selected={workerTools() === profile()}
-                      tone={workerTools() === profile() ? undefined : 'quiet'}
                       disabled={busy() || !basis()}
                       onPress={() => changeWorkerTools(profile())}
                     />
                   )}
                 </Each>
-              </View>
+              </ViewSegmentGroup>
             </View>
             <If when={toolPreview() !== null}>
               <DiscoveryToolPicker
@@ -1229,7 +1208,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         </Text>
       </If>
       <If when={editing() && platform.idiom !== 'terminal'}>
-        <View style={{ height: 1, marginHorizontal: -24, backgroundColor: C.lineSoft }} />
+        <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
       </If>
       <If when={!browsing() || !watching()}>
         <DialogFooter>
@@ -1251,6 +1230,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             </Text>
             <SettingsButton
               label={tr('Cancel')}
+              tone="quiet"
               disabled={busy()}
               onPress={() => deleting.set(false)}
             />
@@ -1264,7 +1244,12 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           <If when={!deleting()}>
             <If when={!watching()}>{action('Refresh', () => void watch())}</If>
             <If when={editing()}>
-              <SettingsButton label={tr('Cancel')} onPress={cancel} disabled={busy()} />
+              <SettingsButton
+                label={tr('Cancel')}
+                tone="quiet"
+                onPress={cancel}
+                disabled={busy()}
+              />
               <SettingsButton
                 label={tr(
                   reapproving() && (editingPlan()?.approved || needsRenewedApproval(editingPlan()))

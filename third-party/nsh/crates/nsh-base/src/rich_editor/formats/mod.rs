@@ -11,6 +11,7 @@
 //! tells whether a schema survives a round trip and
 //! [`MarkdownFormat::losses`] lists what a given document would lose.
 
+mod block_image;
 mod html;
 mod html_out;
 mod json;
@@ -19,7 +20,10 @@ mod text;
 
 use std::fmt;
 
-pub(crate) use self::text::slice_from_text_with_marks;
+pub(crate) use self::{
+    block_image::{split_fragment, split_inside},
+    text::slice_from_text_with_marks,
+};
 pub use self::{
     html::{DomParser, ParseOptions},
     html_out::{DomSerializer, HtmlFormat, doc_to_html, fragment_to_html},

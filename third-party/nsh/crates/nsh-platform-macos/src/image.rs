@@ -668,7 +668,6 @@ impl Picture {
         matches!(self.backing, PictureBacking::Surface(_))
     }
 
-    #[cfg(test)]
     fn frame_count(&self) -> usize {
         match &self.backing {
             PictureBacking::Surface(_) => 1,
@@ -1651,6 +1650,28 @@ pub(crate) fn load_icon(
     )
 }
 
+/// Loads a notification's icon, at most `longest` pixels on its longer side,
+/// off the main thread; `done` runs on the main thread with its (first)
+/// frame, before this returns when it is in memory.
+pub(crate) fn load_notification_icon(
+    surface: &Surface,
+    source: &ImageSource,
+    longest: u32,
+    done: impl FnOnce(Result<CFRetained<CGImage>, String>) + 'static,
+) {
+    let side = nsh_core::geometry::Points(longest as f32);
+    let want = Want {
+        size: size(side, side),
+        scale: 1.0,
+        mode: ResizeMode::Contain,
+    };
+    let done = move |icon: Result<MenuIcon, String>| done(icon.map(|i| i.image));
+    // The notification waits for it, not a view: the load runs to its end.
+    if let Some(load) = load_icon(surface, source, want, done) {
+        load.detach();
+    }
+}
+
 /// The first frame of `picture`, loaded from `uri`; an SVG is rasterized
 /// by the shared SVG renderer, so its frame is a bitmap here too.
 fn bitmap(_uri: &str, picture: Picture) -> Result<CanvasBitmap, String> {
@@ -1751,11 +1772,16 @@ pub(crate) struct ImageState {
     lease: DisplayLease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// The longest side the last larger size was asked for with (0 after it
+    /// failed): the decoder may give less, and is not asked for it again.
+    asked: u32,
     /// The placeholder's lease and load, until the image shows.
     placeholder_lease: DisplayLease,
     placeholder_load: Option<Load>,
     /// Waiting for a size to decode at.
     pending: bool,
+    /// The surface holds a [`SizeWait`] for this view: at most one.
+    waits: bool,
     /// The surface's key ([`Surface::with_key`]).
     surface: u64,
 }
@@ -1792,6 +1818,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = DisplayLease::none();
             image.load = None;
+            image.asked = 0;
             image.placeholder_lease = DisplayLease::none();
             image.placeholder_load = None;
             image.source = source.cloned();
@@ -1822,6 +1849,7 @@ pub(crate) fn filters_changed(view: &NshView) {
         }
         image.generation += 1;
         image.load = None;
+        image.asked = 0;
         image.pending = true;
     }
     resume(view);
@@ -1829,7 +1857,7 @@ pub(crate) fn filters_changed(view: &NshView) {
 
 /// Starts the view's pending loads once it has a size, or loads a larger
 /// size when it grew past the one shown (called whenever its decoration
-/// is applied).
+/// is applied, and when its window's density changes).
 pub(crate) fn resume(view: &NshView) {
     let (key, pending, sized) = {
         let s = view.state();
@@ -1850,19 +1878,93 @@ pub(crate) fn resume(view: &NshView) {
 /// Loads at the natural size if the view still has no size by the next
 /// display frame.
 fn wait_for_frame(surface: &Rc<Surface>, view: &NshView) {
-    let pending = view.state().image.as_ref().is_some_and(|i| i.pending);
-    if !pending {
-        return;
+    {
+        let mut state = view.state_mut();
+        let Some(image) = state.image.as_mut() else {
+            return;
+        };
+        // One wait a view: a source or filters that change while it waits
+        // are what the frame then loads ([`start`] reads them then).
+        if !image.pending || image.waits {
+            return;
+        }
+        image.waits = true;
     }
-    let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
-    surface.add_draw_callback(move |surface, _| {
-        if let Some(view) = weak.load().and_then(|v| NshView::from_ns(&v))
-            && view.state().image.as_ref().is_some_and(|i| i.pending)
+    let view = Weak::from_retained(&Retained::from(&**view as &ViewObj));
+    surface.add_size_wait(SizeWait(view));
+}
+
+/// The view was deleted: it no longer waits for a size.
+pub(crate) fn deleted(view: &NshView) {
+    if let Some(image) = view.state_mut().image.as_mut() {
+        image.pending = false;
+    }
+}
+
+/// An image view waiting for the next display frame to load at its
+/// natural size ([`wait_for_frame`]). It counts as a frame callback only
+/// while the view still waits ([`SizeWait::waiting`]): the wait of a view
+/// whose load started when the batch that made it gave it its size, or
+/// that was deleted or is gone, ends at once, not at the next display
+/// frame, which does not come while none of the surface's windows shows.
+/// A view that still waits loads what it shows by then: a source or
+/// filters changed meanwhile.
+pub(crate) struct SizeWait(Weak<ViewObj>);
+
+impl SizeWait {
+    fn view(&self) -> Option<NshView> {
+        self.0.load().and_then(|v| NshView::from_ns(&v))
+    }
+
+    /// Whether the view still waits for a size. A view whose state is
+    /// being changed right now (what asks may run under that change)
+    /// still counts: the next ask or the frame settles it. A wait that
+    /// ended lets go of its view, which may wait again later.
+    pub(crate) fn waiting(&self) -> bool {
+        let Some(view) = self.view() else {
+            return false;
+        };
+        match view
+            .try_state()
+            .map(|s| s.image.as_ref().map(|i| i.pending))
         {
-            start(surface, &view);
+            None | Some(Some(true)) => return true,
+            Some(None) => return false,
+            Some(Some(false)) => {}
+        }
+        let Some(mut state) = view.try_state_mut() else {
+            return true;
+        };
+        if let Some(image) = state.image.as_mut() {
+            image.waits = false;
         }
         false
-    });
+    }
+
+    /// The display frame came: the view loads at its natural size if it
+    /// still waits.
+    pub(crate) fn due(self, surface: &Rc<Surface>) {
+        let Some(view) = self.view() else {
+            return;
+        };
+        // The state is let go before the load starts, which changes it.
+        let pending = view.state_mut().image.as_mut().is_some_and(|image| {
+            image.waits = false;
+            image.pending
+        });
+        if pending {
+            start(surface, &view);
+        }
+    }
+}
+
+/// Whether the view still waits to start its load, and whether a load of
+/// what it shows now started (it runs, or its picture shows).
+#[cfg(test)]
+pub(crate) fn load_state(view: &NshView) -> (bool, bool) {
+    let state = view.state();
+    let image = state.image.as_ref().expect("an image view");
+    (image.pending, image.load.is_some() || image.image.is_some())
 }
 
 /// The size `view` shows its image at, and the look its filters give it.
@@ -2031,12 +2133,70 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// The larger decode `image` needs at `want`, if it needs one.
+/// Whether a zoom decodes `source` again: its bytes are in memory, in the
+/// app or on the device. One from the network keeps its pixels, a zoom being
+/// no reason to download it again.
+fn zooms_in(source: &ImageSource) -> bool {
+    let scheme = source.uri.get(..4);
+    source.data.is_some() || !scheme.is_some_and(|s| s.eq_ignore_ascii_case("http"))
+}
+
+/// A zoom of a scroll view, or a pan of a zoomable one, came to rest: the
+/// images in sight in `view`'s subtree now shown larger than they were
+/// decoded load the larger size.
+pub(crate) fn sharpen_in(view: &NshView) {
+    for child in view.child_views() {
+        if child.state().image.is_some() && child.shown() {
+            resume(&child);
+        }
+        sharpen_in(&child);
+    }
+}
+
+/// How many bytes a zoom may decode an image to, as on iOS.
+const ZOOMED_BYTES: f64 = (64 << 20) as f64;
+
+/// `want`, whose scale includes the zooms of the scroll views around `image`,
+/// at the scale the image decodes again for: one that keeps its pixels within
+/// [`ZOOMED_BYTES`], and no less than its scale `unzoomed`. One from the
+/// network, and an animated one, which would start over, stay at that.
+fn zoomed_want(image: &ImageState, want: Want, unzoomed: f32, density: f32) -> Want {
+    let at = |scale: f32| Want { scale, ..want };
+    let (Some(picture), Some(source)) = (&image.image, &image.source) else {
+        return at(unzoomed);
+    };
+    if !zooms_in(source) || picture.frame_count() > 1 {
+        return at(unzoomed);
+    }
+    let (w, h) = match picture.natural {
+        Natural::Pixels(w, h) => (w as f32, h as f32),
+        Natural::Vector(size) => (size.width.0, size.height.0),
+    };
+    let ratio = f64::from(w.min(h) / w.max(h).max(f32::MIN_POSITIVE));
+    let pixel = match &picture.backing {
+        PictureBacking::Surface(_) => 4.0,
+        // Up to 16 bits a channel, and Core Animation's copy.
+        PictureBacking::Images(_) => 16.0,
+    };
+    let bytes = |want: Want| {
+        let longest = want.longest(picture.natural, density, source.size);
+        f64::from(longest).powi(2) * ratio * pixel
+    };
+    let mut scale = want.scale.min(f32::MAX);
+    while scale > unzoomed && bytes(at(scale)) > ZOOMED_BYTES {
+        // The next smaller size images are decoded at.
+        scale /= std::f32::consts::SQRT_2;
+    }
+    at(scale.max(unzoomed))
+}
+
+/// The larger decode `image` needs at `want`, if it needs one, and its
+/// longest side.
 fn resize_upgrade(
     image: &ImageState,
     want: Want,
     density: impl FnOnce(&ImageSource) -> f32,
-) -> Option<(u64, ImageSource)> {
+) -> Option<(u64, ImageSource, u32)> {
     let (Some(picture), Some(source)) = (&image.image, &image.source) else {
         return None;
     };
@@ -2049,26 +2209,39 @@ fn resize_upgrade(
         return None;
     }
     let longest = want.longest(picture.natural, density(source), source.size);
-    (longest > picture.pixel_longest()).then(|| (image.generation, source.clone()))
+    (longest > picture.pixel_longest().max(image.asked))
+        .then(|| (image.generation, source.clone(), longest))
 }
 
-/// `view`'s frame changed: an image now shown larger than it was decoded
-/// loads the larger size, showing the smaller one meanwhile.
+/// `view`'s frame changed, or the scroll views around it zoomed: an image
+/// now shown larger than it was decoded loads the larger size, showing the
+/// smaller one meanwhile.
 fn resized(surface: &Surface, view: &NshView) {
-    let (want, look) = want(view);
+    let (mut want, mut look) = want(view);
+    // AppKit's scale includes it.
+    let zoom = crate::scroll::zoom_around(view);
+    let unzoomed = (crate::view::backing_scale_of(view.ns()) / zoom) as f32;
     let (generation, source) = {
-        let s = view.state();
-        let Some(image) = s.image.as_ref() else {
+        let mut guard = view.state_mut();
+        let Some(image) = guard.image.as_mut() else {
             return;
         };
-        let Some(upgrade) = resize_upgrade(image, want, |source| {
+        let density = |source: &ImageSource| {
             context(surface, &source.uri)
                 .locate(source)
                 .map_or(1.0, |l| l.density())
-        }) else {
+        };
+        if zoom > 1.0 {
+            let density = image.source.as_ref().map_or(1.0, density);
+            let zoomed = zoomed_want(image, want, unzoomed, density);
+            look.blur *= CGFloat::from(zoomed.scale / want.scale);
+            want = zoomed;
+        }
+        let Some((generation, source, longest)) = resize_upgrade(image, want, density) else {
             return;
         };
-        upgrade
+        image.asked = longest;
+        (generation, source)
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
@@ -2082,7 +2255,11 @@ fn resized(surface: &Surface, view: &NshView) {
                 return;
             };
             image.load = None;
-            let Ok((picture, lease)) = result else { return };
+            let Ok((picture, lease)) = result else {
+                // A smaller size, or a later try, may work.
+                image.asked = 0;
+                return;
+            };
             // The same image, larger: no new load events.
             let natural = natural(picture.natural, image.source.as_ref());
             image.image = Some(picture.clone());
@@ -2090,6 +2267,10 @@ fn resized(surface: &Surface, view: &NshView) {
             quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
         }
         view.changed();
+        // It may show larger still by now.
+        if view.shown() {
+            resume(&view);
+        }
     };
     let load = fetch(
         surface,
@@ -2177,7 +2358,7 @@ fn loaded(
 /// from the image views and canvases shown in them. Views out of sight
 /// (hidden, a screen under the top one, clipped away) are left out. A
 /// test's screenshot waits for none to be left ([`crate::agent`]).
-#[cfg(any(feature = "dev", test))]
+#[cfg(feature = "dev")]
 pub(crate) fn loading(
     surface: &Surface,
     windows: &[Retained<objc2_app_kit::NSWindow>],
@@ -2715,7 +2896,7 @@ mod tests {
             "the original box reuses its original bucket"
         );
         let large = want_at(800.0, 800.0, 2.0);
-        let Some((generation, source)) = resize_upgrade(&image, large, |_| 1.0) else {
+        let Some((generation, source, _)) = resize_upgrade(&image, large, |_| 1.0) else {
             panic!("a genuinely larger box upgrades");
         };
         assert_eq!(generation, 17);
@@ -2758,6 +2939,64 @@ mod tests {
         assert_eq!(image.image.as_ref().unwrap().pixel_longest(), 256);
         assert!(image.load.is_none() && !image.pending);
         assert_eq!(image.generation, 23, "the first load ended only once");
+    }
+
+    #[test]
+    fn a_zoom_decodes_a_larger_size_within_its_bytes() {
+        let (picture, natural) = small_photo();
+        let mut image = ImageState {
+            source: Some(photo_source()),
+            image: Some(picture),
+            ..Default::default()
+        };
+        let boxed = |image: &ImageState, side: f32, zoom: f32| {
+            let want = zoomed_want(image, want_at(side, side, 2.0 * zoom), 2.0, 1.0);
+            want.longest(image.image.as_ref().unwrap().natural, 1.0, None)
+        };
+        let longest = |image: &ImageState, zoom: f32| boxed(image, 120.0, zoom);
+        assert_eq!(longest(&image, 4.0), 1024);
+        assert_eq!(longest(&image, 12.0), 2048, "all its pixels");
+
+        // 432 MB whole: the largest size within 64 MiB.
+        image.image.as_mut().unwrap().natural = Natural::Pixels(12_000, 9_000);
+        assert_eq!(longest(&image, 100.0), 4096);
+        let icon = Natural::Vector(Size::new(Points(24.0), Points(24.0)));
+        image.image.as_mut().unwrap().natural = icon;
+        assert_eq!(longest(&image, 100.0), 4096);
+        // Never below what it needs unzoomed.
+        image.image.as_mut().unwrap().natural = Natural::Pixels(12_000, 9_000);
+        assert_eq!(boxed(&image, 6000.0, 2.0), 12_000);
+        // A size whose pixels round up to the next one stays within them too.
+        image.image.as_mut().unwrap().natural = Natural::Pixels(8192, 8192);
+        assert_eq!(boxed(&image, 625.0, 6.5536), 4096);
+        assert_eq!(boxed(&image, 2048.0, 1.0005), 4096);
+        assert_eq!(boxed(&image, 2048.0, f32::INFINITY), 4096);
+
+        // One from the network is not downloaded again.
+        image.image.as_mut().unwrap().natural = natural;
+        for uri in ["https://example.com/a.png", "HTTP://example.com/a.png"] {
+            image.source.as_mut().unwrap().uri = uri.into();
+            assert_eq!(longest(&image, 12.0), 256);
+        }
+        image.source.as_mut().unwrap().uri = "asset:/a.png".into();
+        assert_eq!(longest(&image, 12.0), 2048);
+    }
+
+    #[test]
+    fn a_larger_size_is_asked_for_once() {
+        let (picture, _) = small_photo();
+        let mut image = ImageState {
+            source: Some(photo_source()),
+            image: Some(picture),
+            ..Default::default()
+        };
+        let large = want_at(300.0, 300.0, 2.0);
+        let (_, _, longest) = resize_upgrade(&image, large, |_| 1.0).unwrap();
+        // The decoder gave less than that.
+        image.asked = longest;
+        assert!(resize_upgrade(&image, large, |_| 1.0).is_none());
+        let larger = want_at(900.0, 900.0, 2.0);
+        assert!(resize_upgrade(&image, larger, |_| 1.0).is_some());
     }
 
     #[test]

@@ -2254,7 +2254,10 @@ pub(crate) fn format_available_roles_prompt(roles: &[RoleSummary], language: Lan
     let mut out = String::from(maka_agent_facts::i18n::assistant::available_roles_heading(
         language,
     ));
-    for role in roles {
+    for (index, role) in roles.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
         let mut attrs = Vec::new();
         if role.scope == RoleScope::Project {
             attrs.push("project".to_owned());
@@ -2296,7 +2299,6 @@ pub(crate) fn format_available_roles_prompt(roles: &[RoleSummary], language: Lan
             out.push_str(": ");
             out.push_str(&role.description);
         }
-        out.push('\n');
     }
     out
 }

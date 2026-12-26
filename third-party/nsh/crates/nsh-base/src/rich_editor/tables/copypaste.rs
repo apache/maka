@@ -163,7 +163,8 @@ pub(crate) fn clip_cells(area: Area, new_width: usize, new_height: usize) -> Are
                     let mut cell = frag.child(i % frag.child_count()).clone();
                     let span = colspan(&cell);
                     if col + span > new_width {
-                        let attrs = remove_col_span(cell.attrs(), span, col + span - new_width);
+                        let attrs =
+                            remove_col_span(cell.attrs(), new_width - col, col + span - new_width);
                         cell = with_attrs(&cell, attrs);
                     }
                     let span = colspan(&cell);
@@ -192,10 +193,7 @@ pub(crate) fn clip_cells(area: Area, new_width: usize, new_height: usize) -> Are
                 let span = rowspan(&cell);
                 if row + span > new_height {
                     let mut attrs = cell.attrs().clone();
-                    attrs.insert(
-                        "rowspan".into(),
-                        Value::from(new_height.saturating_sub(span).max(1)),
-                    );
+                    attrs.insert("rowspan".into(), Value::from(new_height - row));
                     cell = with_attrs(&cell, attrs);
                 }
                 cells.push(cell);
@@ -464,13 +462,18 @@ pub(crate) fn insert_cells(
     table = table_of(tr.doc())?;
     map = TableMap::get(&table);
     let doc = tr.doc().clone();
-    let anchor = doc
-        .resolve(table_start + map.position_at(top, left, &table))
-        .ok()?;
-    let head = doc
-        .resolve(table_start + map.position_at(bottom - 1, right - 1, &table))
-        .ok()?;
-    if let Some(selection) = CellSelection::new(anchor, head) {
+    if cells.width > 0
+        && cells.height > 0
+        && let Some(&anchor_pos) = map.map.get(top * map.width + left)
+        && let Some(&head_pos) = map.map.get((bottom - 1) * map.width + right - 1)
+        && anchor_pos > 0
+        && head_pos > 0
+        && let (Ok(anchor), Ok(head)) = (
+            doc.resolve(table_start + anchor_pos),
+            doc.resolve(table_start + head_pos),
+        )
+        && let Some(selection) = CellSelection::new(anchor, head)
+    {
         tr.set_selection(selection.into());
     }
     Some(tr)
@@ -571,5 +574,149 @@ mod tests {
         assert!(paste_in_table(&state, &slice).is_none());
         let outside = state_with(d.clone(), TextSelection::create(&d, 1, None), vec![]);
         assert!(paste_in_table(&outside, &slice).is_none());
+    }
+
+    #[test]
+    fn pasting_rowspan_table_into_smaller_selection_clips_and_undoes() {
+        use crate::rich_editor::{
+            extensions::history::{HistoryOptions, history, undo},
+            tables::{TableEditingOptions, fix_tables_plugin, table_editing},
+        };
+
+        let source = doc(vec![table(vec![
+            tr(vec![tds("L", 1, 3), td("r1")]),
+            tr(vec![td("r2")]),
+            tr(vec![td("r3")]),
+        ])]);
+        let target = doc(vec![grid(&[&["x", "y"], &["z", "w"]])]);
+        let selection = CellSelection::create(
+            &target,
+            cell_pos(&target, "x"),
+            Some(cell_pos(&target, "w")),
+        )
+        .unwrap();
+        let editing = table_editing(TableEditingOptions::default());
+        let state = state_with(
+            target.clone(),
+            selection,
+            vec![
+                history(HistoryOptions::default()),
+                editing.clone(),
+                fix_tables_plugin(),
+            ],
+        );
+
+        let slice = copied(&source, "L", "r3", &state);
+        let mut pasted_tr = None;
+        assert!(editing.handle_paste(&state, &slice, &mut |tr| pasted_tr = Some(tr)));
+        let after_paste = state.apply(pasted_tr.expect("paste transaction")).unwrap();
+        let pasted_table = first_table(after_paste.doc());
+        assert_eq!(shape(&pasted_table), "L(1,2)|r1/r2");
+        assert!(TableMap::get(&pasted_table).problems.is_empty());
+
+        let sel = after_paste
+            .selection()
+            .as_custom::<CellSelection>()
+            .expect("cell selection after paste");
+        let sel_texts: Vec<String> = sel
+            .cell_positions()
+            .into_iter()
+            .map(|pos| after_paste.doc().node_at(pos).unwrap().text_content())
+            .collect();
+        assert_eq!(sel_texts, vec!["L", "r1", "r2"]);
+
+        let mut undo_tr = None;
+        assert!(undo(&after_paste, Some(&mut |tr| undo_tr = Some(tr))));
+        let after_undo = after_paste
+            .apply(undo_tr.expect("undo transaction"))
+            .unwrap();
+        assert_eq!(shape(&first_table(after_undo.doc())), "x|y/z|w");
+        assert_eq!(after_undo.doc(), &target);
+    }
+
+    #[test]
+    fn clipping_rowspan_from_later_row_and_right_column_preserves_spans_and_selection() {
+        // Non-zero starting row: rowspan clipped to new_height - row (3 - 1 = 2).
+        let source = doc(vec![table(vec![
+            tr(vec![td("a"), td("b")]),
+            tr(vec![tds("m", 1, 3), td("c")]),
+            tr(vec![td("d")]),
+            tr(vec![td("e")]),
+        ])]);
+        let target = doc(vec![grid(&[&["1", "2"], &["3", "4"], &["5", "6"]])]);
+        let selection = CellSelection::create(
+            &target,
+            cell_pos(&target, "1"),
+            Some(cell_pos(&target, "6")),
+        )
+        .unwrap();
+        let state = state_with(target, selection, vec![]);
+        let slice = copied(&source, "a", "e", &state);
+        let after_paste = state
+            .apply(paste_in_table(&state, &slice).expect("pasted as cells"))
+            .unwrap();
+        let pasted_table = first_table(after_paste.doc());
+        assert_eq!(shape(&pasted_table), "a|b/m(1,2)|c/d");
+        assert!(TableMap::get(&pasted_table).problems.is_empty());
+
+        // Right-column rowspan: bottom-right slot is covered by the cell starting in row 0.
+        let source = doc(vec![table(vec![
+            tr(vec![td("l1"), tds("R", 1, 3)]),
+            tr(vec![td("l2")]),
+            tr(vec![td("l3")]),
+        ])]);
+        let target = doc(vec![grid(&[&["x", "y"], &["z", "w"]])]);
+        let selection = CellSelection::create(
+            &target,
+            cell_pos(&target, "x"),
+            Some(cell_pos(&target, "w")),
+        )
+        .unwrap();
+        let state = state_with(target, selection, vec![]);
+        let slice = copied(&source, "R", "l3", &state);
+        let after_paste = state
+            .apply(paste_in_table(&state, &slice).expect("pasted as cells"))
+            .unwrap();
+        let pasted_table = first_table(after_paste.doc());
+        assert_eq!(shape(&pasted_table), "l1|R(1,2)/l2");
+        assert!(TableMap::get(&pasted_table).problems.is_empty());
+        let sel = after_paste
+            .selection()
+            .as_custom::<CellSelection>()
+            .expect("cell selection after paste");
+        assert_eq!(sel.cell_positions().len(), 3);
+    }
+
+    #[test]
+    fn clipping_colspan_trims_colwidth_to_new_width() {
+        let mut attrs = Attrs::new();
+        attrs.insert("colspan".into(), Value::from(3));
+        attrs.insert("colwidth".into(), serde_json::json!([100, 150, 200]));
+        let wide = schema()
+            .node(
+                "tableCell",
+                Some(attrs),
+                Fragment::from(vec![p("w")]),
+                vec![],
+            )
+            .unwrap();
+        let source = doc(vec![table(vec![tr(vec![wide])])]);
+        let target = doc(vec![grid(&[&["a", "b", "c"]])]);
+        let selection = CellSelection::create(
+            &target,
+            cell_pos(&target, "a"),
+            Some(cell_pos(&target, "b")),
+        )
+        .unwrap();
+        let state = state_with(target, selection, vec![]);
+        let slice = copied(&source, "w", "w", &state);
+        let after_paste = state
+            .apply(paste_in_table(&state, &slice).expect("pasted as cells"))
+            .unwrap();
+        let pasted_table = first_table(after_paste.doc());
+        assert!(TableMap::get(&pasted_table).problems.is_empty());
+        let cell = pasted_table.child(0).child(0);
+        assert_eq!(colspan(cell), 2);
+        assert_eq!(cell.attrs()["colwidth"], serde_json::json!([100, 150]));
     }
 }

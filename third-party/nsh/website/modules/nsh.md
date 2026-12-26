@@ -1259,7 +1259,7 @@ effect(move || {
 const network: Accessor<NetworkState>;
 ```
 
-How the device reaches the network now: `online` (false only while the system knows there is no route), the `kind` of link the route takes (`"wifi"`, `"cellular"`, `"wired"`, `"other"`, `"none"` offline, `"unknown"` where the platform does not say, which counts as online), whether that link is `expensive` or `constrained` (Low Data Mode, Data Saver), and on iOS whether the user lets the app use cellular data (`cellularData`: `"unknown"` until the user decides, `"restricted"`, `"notRestricted"`). Reactive: an effect that reads it runs again when the route changes, where a request that failed offline tries again. iOS and macOS follow the system's path monitor, Android its default network, the web `navigator.onLine` and `navigator.connection`; Windows, Linux, GPUI and terminals report `"unknown"` ([The network](../docs/device-and-environment.md#the-network)). Rust: `network() -> Network` (`network().online()`, `.kind`, `.expensive`, `.constrained`, `.cellular_data`).
+How the device reaches the network now: `online` (false only while the system knows there is no route), the `kind` of link the route takes (`"wifi"`, `"cellular"`, `"wired"`, `"other"`, `"none"` offline, `"unknown"` where the platform does not say, which counts as online), whether that link is `expensive` or `constrained` (Low Data Mode, Data Saver), and on iOS whether the user lets the app use cellular data (`cellularData`: `"unknown"` until the user decides, `"restricted"`, `"notRestricted"`). Reactive: an effect that reads it runs again when the route changes, where a request that failed offline tries again. iOS and macOS follow the system's path monitor, Android its default network, Windows its active internet connection profile, the web `navigator.onLine` and `navigator.connection`; Linux, GPUI and terminals report `"unknown"` ([The network](../docs/device-and-environment.md#the-network)). Rust: `network() -> Network` (`network().online()`, `.kind`, `.expensive`, `.constrained`, `.cellular_data`).
 
 ```tsx tabs
 effect(() => {
@@ -1729,7 +1729,7 @@ For a pan the platform recognizes, `TouchClaim::on_pan(PanActivation::horizontal
 
 ## Clipboard
 
-The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst. Rust code calls the functions of `nsh_core::prelude` (`set_clipboard_text`, `clipboard_text`, ...); TSX imports `Clipboard` from `nsh`.
+The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, Android, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst (on Android, the files an app put on the clipboard). Rust code calls the functions of `nsh_core::prelude` (`set_clipboard_text`, `clipboard_text`, ...); TSX imports `Clipboard` from `nsh`.
 
 ```tsx tabs
 import { Clipboard } from "nsh";
@@ -1778,9 +1778,9 @@ interface ClipboardImage {
 
 The Rust reads return answers to await in a task (`spawn`, or an `async` module function); `ClipboardImage` is `nsh_core::element::ClipboardImage`, with `url` and `size` (a `Size<DevicePixels>`).
 
-Images go through the clipboard on iOS, the desktops and the web. On Android the clipboard carries text: `writeImage` and
-`readImage` reject with an `Error` whose `code` is `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`, and `hasImage` resolves
-`false`. In Rust, `set_clipboard_image` leaves the clipboard as it is there and `clipboard_image` answers `None`.
+Images go through the clipboard on iOS, Android, the desktops and the web. Android's clipboard holds an image as a
+`content:` URI: `writeImage` keeps the image in the app's cache and puts the app's URI of it on the clipboard, and
+`readImage` reads the first image the clip's URIs hold, as long as the app that put it there still serves it.
 
 The user can also copy from a [selectable text](../elements/text.md) themselves; the clipboard API is for copying from code, such as a Copy button.
 
@@ -1797,6 +1797,8 @@ It resolves to what became of the write: `"written"` when the system clipboard t
 platform does not say (iOS, Android, Linux, a GPUI host, a terminal). NSH never reads the clipboard back to find out.
 Show "Copied" only for `"written"`, and keep a way to copy by hand for `"failed"`. In Rust the answer is a
 `ClipboardWrite`; drop it when the result does not matter, the write happens either way.
+
+Android's clipboard takes a text of up to about 1 MB; a larger one leaves it as it was.
 
 ```tsx tabs
 import { signal, Text, View } from "nsh";
@@ -2010,7 +2012,7 @@ hasImage(): Promise<boolean>;
 ```
 
 Resolves with whether the clipboard holds an image, without reading it: no paste notice on iOS. Rust:
-`clipboard_has_image()`. On Android it resolves `false`.
+`clipboard_has_image()`.
 
 ### Clipboard.writeImage
 
@@ -2019,11 +2021,12 @@ writeImage(src: string): Promise<void>;
 ```
 
 Puts the image of `src`, a base64 `data:` URL or the `url` `readImage` gave, on the clipboard, replacing what it holds.
-Rust: `set_clipboard_image(src)`. On Windows it takes a PNG, the format browsers, Office and the Snipping Tool read. On
+Rust: `set_clipboard_image(src)`. On Windows the image goes on the clipboard as PNG and a bitmap (`CF_DIB`), which
+browsers, Office, the Snipping Tool and legacy Win32 apps read; non-PNG images are converted to PNG. On
 the web the image goes on the clipboard as a PNG, the image format browsers write; an image of another format also goes
 on as it is, as HTML (`<img>`, in a paste's `html`) and, in Chromium browsers, as the original `readImage` returns, so a
-GIF keeps its frames. On Android it rejects with
-`"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`.
+GIF keeps its frames. On Android the image goes on the clipboard as a `content:` URI the app serves from its cache, and
+the next `writeImage` replaces it there: an image written earlier no longer pastes.
 
 ```tsx tabs
 await Clipboard.writeImage(image.url);
@@ -2041,7 +2044,8 @@ readFiles(): Promise<string[]>;
 
 Resolves with the `file:` URLs of the files and folders copied in a file manager (Finder, Explorer, Files), in their
 order, or `[]`: the same URLs a [file drop](../elements/view.md#desktop-file-drops) gives. Rust: `clipboard_files()`.
-Parse a URL to get its path.
+Parse a URL to get its path. On Android they are the files an app put on the clipboard as `content:` URIs (the image
+`writeImage` put there among them), copied into the app's cache.
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
@@ -2159,7 +2163,7 @@ The images come ready to send:
 - **What it shows.** `size` is the image's size in pixels as it shows, its camera orientation applied. An image NSH
   encodes again carries no metadata (no location); one that comes as it is keeps its own.
 
-On Windows, Linux and in GPUI windows, the dialog offers the formats the request takes (with `"compatible"`: JPEG, PNG,
+On Linux and in GPUI windows, the dialog offers the formats the request takes (with `"compatible"`: JPEG, PNG,
 GIF and WebP) and the files come as they are stored, at their own size.
 
 A chat composer attaches a photo, shows it while the message is written, and uploads it when it is sent:
@@ -2360,6 +2364,77 @@ import ding from "./sounds/message.caf";
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
 ```
 
+`icon` shows an image beside the text, such as the sender's photo, so the user sees who or what a notification is
+about: an imported image, a file path, a `blob:` or `data:` URL, or one from the network, which the app needs the
+[`network`](../docs/sandbox-and-capabilities.md#network) capability for as an `Image` does. Rust passes the same to
+`Notification::icon`.
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you coming?", icon: room.avatar });
+```
+
+| Platform | Where the icon shows |
+| --- | --- |
+| macOS, iOS | A thumbnail beside the text, larger once the user expands the notification. The app's icon stays |
+| Android | The large icon |
+| Windows | A square before the text |
+| Linux | Up to the desktop: some show it in place of the app's icon, some show none |
+| Web | Beside the text in Chrome, Edge and Firefox. Safari shows none |
+
+The notification waits for its icon, so one from the network shows it later: pass a file or a `blob:` URL the app has
+already to show it at once. When the icon does not load, the notification shows without it. The image shows as it is;
+for a round portrait, pass a round one.
+
+`actions` adds buttons to the notification, each with the `id` the app knows it by and the `label` it says. `press`
+reports the one pressed as its `action`. Pressing a button brings the app to the front and removes the
+notification. As with a press of the notification itself, it starts an app that has ended, except on Linux.
+
+```tsx
+await Notifications.show({
+  id: "chat:42",
+  title: "Ada",
+  body: "Are you coming?",
+  actions: [
+    { id: "reply", label: "Reply" },
+    { id: "mute", label: "Mute" },
+  ],
+});
+
+Notifications.on("press", ({ id, action }) => {
+  if (action === "reply") openReply(id);
+  else if (action === "mute") mute(id);
+  else openChat(id);
+});
+```
+
+```rust
+use nsh_core::{notifications::Notification, prelude::*};
+
+let notification = Notification::new("chat:42", "Ada", "Are you coming?")
+    .action("reply", "Reply")
+    .action("mute", "Mute");
+show_notification(notification).await;
+
+let press = next_notification_press().await;
+match press.action.as_deref() {
+    Some("reply") => open_reply(&press.id),
+    Some("mute") => mute(&press.id),
+    _ => open_chat(&press.id),
+}
+```
+
+| Platform | Buttons |
+| --- | --- |
+| macOS | On the notification, or in its menu when there are several |
+| iOS | Once the user expands the notification |
+| Android | Up to three, under the text |
+| Windows | Up to five, under the text |
+| Linux | Where the desktop's notification daemon shows them (its `actions` capability) |
+| Web | None: browsers show them only for a service worker's notifications |
+
+Put the important ones first. The notification shows either way, so let pressing the notification itself lead to what
+the buttons do.
+
 ### Notifications.closeAll
 
 `closeAll()` removes every notification the app showed, shown or waiting to show. Call it when the user signs out, so
@@ -2376,7 +2451,8 @@ async function signOut() {
 
 ### Notifications.on
 
-`press` reports the `id` of the notification the user pressed. A press can start the app: it waits for the first
+`press` reports the `id` of the notification the user pressed, and the `action` of the button they pressed on it, `null`
+for the notification itself. A press can start the app: it waits for the first
 listener, so listen when the app starts, and keep what the press opens in the `id`. On Android an embedding app's
 activity passes its intents to `NshView.handleNotificationIntent`, in `onCreate` and `onNewIntent`; presses of the
 notifications other code showed (a push service's SDK's) go to the handler Rust code sets with
@@ -2389,7 +2465,12 @@ notifications and those other native code scheduled go to the handler Rust code 
 only the running app: one left on screen after the app exits does nothing.
 
 On Windows, pressing a notification brings a focusable app window to the foreground, preferring an unminimized window and restoring a minimized one if none is open on screen.
-Hidden windows stay hidden, and the app still receives `press` when there is no window to activate.
+Hidden windows stay hidden, and the app still receives `press` when there is no window to activate: the window it then shows, as an app the press started does, comes to the front.
+
+On Linux, a press runs the standalone app's [`Application.on("reopen")`](./nsh-desktop.md#application) listeners before `press`: focus the app's window there, as for a second launch. Without a listener, no window comes to the front.
+
+On Android, an embedding app's activity passes its intent in `onCreate` only when `savedInstanceState` is `null`: an
+activity made again has the intent of a press reported before, and the app would get it twice.
 
 ### Notifications.permission
 
@@ -2585,6 +2666,8 @@ An app that embeds NSH owns its schemes and hands a URL to its view: `AppView.op
 (Swift), `NshView.openUrl` or `NshView.handleUrlSchemeIntent` (Android). A Universal Link reaches the embedding app's
 `scene(_:continue:)` as an activity: hand its `webpageURL` to `NshAppView.openURL` too, which checks it against the
 links the app claims.
+On Android, the activity hands over its intent in `onNewIntent`, and in `onCreate` only when `savedInstanceState` is
+`null`: an activity made again has the intent of a link opened before.
 
 ### UrlScheme.url
 
@@ -2611,6 +2694,8 @@ A URL that is not a string, longer than 16 KiB or with whitespace is a `TypeErro
 the whole page, is one that is not a URL of the page's origin. The app keeps one address, which Rust reads too, and `url()` reads it as it is: a link,
 Rust's `set_app_url` and `setUrl` show at once. On the platforms
 above, the link that launched the app is there before its code runs, so the first `url()` reads it, and it also comes as the first `open`
+(on macOS the app's code starts while the system is still launching it, so that link can come after the first `url()`:
+the first `open` always brings it)
 (on the web the page's address is there from the start). Every page pushed
 on a shown stack keeps its own history entry on the web, so the browser's back goes back in the app: the stack's pages
 go back and the address becomes the entry's, with no `open`, as for any page the app pops (a page the app keeps, with
@@ -2715,6 +2800,9 @@ audio element (sound starts after the user's first gesture on the page). Check `
 and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_player` of `nsh_core::prelude`; TSX
 imports `Sound` and `AudioPlayer` from `nsh`.
 
+On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
+`"paused"`, and `play()` goes on.
+
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
 ```
@@ -2771,7 +2859,7 @@ type AudioErrorCode =
 ### Sound.load
 
 Loads a sound from an imported audio file (`import click from "./sounds/click.wav"`: the import is the file's
-`asset:/` URL, and the file ships with the app), a `file:` URL, a `data:` URI, an `http(s)` URL
+`asset:/` URL, and the file ships with the app), a `file:` URL, a `data:` URI, a `blob:` URL, an `http(s)` URL
 the app's `network` capability grants or, on Android, a MediaStore item (`content://media/…`, granted by
 `mediaLibrary`), or from a sound file's bytes (a `Uint8Array` the app made or downloaded; in
 Rust also bytes it embeds, `load_sound(include_bytes!("tick.wav"))`), and decodes it into memory. The bytes' format
@@ -2800,7 +2888,8 @@ function Key(props: { label: string }) {
 
 ### AudioPlayer
 
-A player loads nothing until `play()` or `preload()`. Its `state` and `currentTime` follow the platform's reports:
+A player takes an asset, a `file:` URL, a `data:` URI, a `blob:` URL (it can be revoked from `load` on) or an
+`http(s)` URL `network` grants. It loads nothing until `play()` or `preload()`. Its `state` and `currentTime` follow the platform's reports:
 `load` comes once it knows its duration (`Infinity` for a live stream), `progress` about four times a second while it
 plays and after a seek, `buffer` when it waits for data, `end` when it played to its end (a player that loops starts
 again instead). `play()` resolves once it plays and rejects as `error` reports a failure. A player stops with
@@ -2887,7 +2976,9 @@ const Storage: {
 
 The Rust functions are synchronous, as the entries are in memory: call them where components run (their bodies, handlers and tasks).
 
-Each app has a storage of its own, up to 5 MB of keys and values. Calls run in the order the app makes them, so a `getItem` after a `setItem` sees the new value without waiting for the write. Reads come from memory; writes reach the disk in the background, a few at a time.
+Each app has a storage of its own, up to 5 MB of keys and values. Calls run in the order the app makes them, so a `getItem` after a `setItem` sees the new value without waiting for the write. Reads come from memory; writes go to the disk in the background, a few at a time.
+
+In TSX, the promise of `setItem`, `removeItem` and `clear` resolves once the change is on the disk, so what you awaited is still there after a crash. It rejects when the disk cannot be written (it is full, or the directory is read-only), with the I/O error's `code` (`"ENOSPC"`, `"EACCES"`): the change then stays in memory for as long as the app runs, and the next change tries to write both. Each `await` waits for the disk, usually a few milliseconds: to save many keys, start the calls together and wait for them all with `Promise.all`, which writes them at once. The Rust functions return before the write, and an error writing the disk is logged.
 
 | Platform | Where the data is kept |
 |---|---|
@@ -2900,7 +2991,7 @@ Each app has a storage of its own, up to 5 MB of keys and values. Calls run in t
 
 Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it and when the app quits. Back up or move both together.
 
-A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced.
+A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced, and their promises reject.
 
 On the web, the app's other tabs share its storage: what one of them sets, removes or clears, the others read from then on, and hear as [`change`](#storageon). Windows of a desktop app share it the same way. A value the browser refuses to keep (its own quota, or site data the user blocked) is refused as one past 5 MB is.
 
@@ -2928,7 +3019,7 @@ let theme = Storage::get_item("theme").unwrap_or_else(|| "system".into());
 setItem(key: string, value: string): Promise<void>;
 ```
 
-Sets `key` to `value`, replacing what it held. Rejects with an `Error` whose `code` is `"ERR_NSH_QUOTA_EXCEEDED"` when the storage would grow past 5 MB, or when the browser refuses to keep the value on the web; the value is not kept then. Rust: `Storage::set_item(key, value)`, which returns `Err(StorageFull)` then. Values are strings: keep structured data as JSON (`serde_json::to_string` in Rust, `JSON.stringify` in TSX) and read it back (`serde_json::from_str`, `JSON.parse`).
+Sets `key` to `value`, replacing what it held. Rejects with an `Error` whose `code` is `"ERR_NSH_QUOTA_EXCEEDED"` when the storage would grow past 5 MB, or when the browser refuses to keep the value on the web; the value is not kept then. Rust: `Storage::set_item(key, value)`, which returns `Err(StorageFull)` then. In TSX it also rejects when [the disk cannot be written](#storage), with the I/O error's `code`. Values are strings: keep structured data as JSON (`serde_json::to_string` in Rust, `JSON.stringify` in TSX) and read it back (`serde_json::from_str`, `JSON.parse`).
 
 ```tsx tabs
 Storage.setItem("draft", JSON.stringify({ title: title(), body: body() }));
@@ -3773,7 +3864,11 @@ type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
 
 `name` is a renderer your app's Rust crate registers; `spec` lists its props and events as [`nativeComponent`](#nativecomponent)'s does. Each prop is sent to the renderer when it changes, and a prop bound to an animated value moves it on every frame without JS. Children are drawn over the renderer's frame.
 
+In `prepare`, a renderer can borrow the original wgpu adapter and instance with `cx.adapter()` and `cx.instance()`. Use them with `cx.device()` and `cx.queue()` to initialize an external renderer on the same GPU device. Both return `None` if the runtime supplies only a device and queue.
+
 The renderer implements `GpuRenderer` from the `nsh-gpu` crate, which re-exports `wgpu`. It builds its pipelines once in `prepare`, takes its props in `set_prop`, and encodes a frame into `frame.target()` in `render`. A frame is rendered when a prop, the view's size or its scale changed, and on every display frame while `animating()` returns `true`. `frame.emit(name, data)` sends an event: `pick` reaches `onPick`.
+
+On native platforms, a panic in a renderer is logged and stops that renderer alone: its view usually keeps the last frame until it is mounted again, and the other GPU views keep drawing.
 
 ```tsx tabs
 import { gpuView } from "nsh";
@@ -3833,7 +3928,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
 
-The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
 
 ## Accessibility
 

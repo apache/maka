@@ -382,6 +382,7 @@ pub struct TransitionShader(NavShaderSpec);
 impl TransitionShader {
     /// Runs `shader`, with no uniforms, for 350 ms.
     pub fn new(shader: Shader) -> Self {
+        link_compiler();
         Self(NavShaderSpec {
             source: shader.source().into(),
             uniforms: ShaderUniforms::default(),
@@ -428,6 +429,18 @@ pub const USE_MARKER: &str = "note_use";
 #[inline(never)]
 pub(crate) fn note_use() {
     std::hint::black_box(note_use as fn());
+}
+
+/// Gives this WebAssembly module its compiler ([`set_compile`]) before the
+/// core compiles a source for Rust code: a transition's own, or the default
+/// cross-fade. The page loads a Rust app's shader gate only once it is sent
+/// a layer, and these have none until their source compiles, so the
+/// compiler cannot come with the gate. A no-op elsewhere.
+pub(crate) fn link_compiler() {
+    // `black_box`: as in the gate, or LTO calls the compiler directly
+    // wherever a source compiles and links naga into every web runtime.
+    #[cfg(all(target_arch = "wasm32", feature = "shader"))]
+    set_compile(std::hint::black_box(Shader::compile as Compile));
 }
 
 /// The transitions' default program: a cross-fade from `sample_from` to
@@ -552,8 +565,9 @@ pub struct GlslProgram {
     pub vertex: String,
     /// The fragment shader.
     pub fragment: String,
-    /// The name of the uniform block of the built-ins in `fragment`, when
-    /// it reads them (bind it to 0).
+    /// The name of the uniform block of the built-ins in `fragment`, or in
+    /// `vertex` when `fragment` does not read them. Bind it to 0, WebGL's
+    /// default for a block: when both stages read them, each has its own.
     pub builtins_block: Option<String>,
     /// The name of the uniform block of `struct Uniforms`, when it reads it
     /// (bind it to 1).
@@ -627,9 +641,9 @@ crate::pooled_thread_local! {
 }
 
 /// Sets the compiler of this WebAssembly module's shader sources: the web
-/// runtime's gate for shaders sets it, so naga is linked only into the
-/// runtimes of apps that use shaders. The native backends always have
-/// [`Shader::compile`].
+/// runtime's gate for shaders sets it, and so do the constructors that compile
+/// a source themselves, so naga is linked only into the runtimes of apps that
+/// use shaders. The native backends always have [`Shader::compile`].
 #[cfg(target_arch = "wasm32")]
 pub fn set_compile(compile: Compile) {
     COMPILE.with(|c| c.set(Some(compile)));
@@ -642,8 +656,9 @@ pub(crate) fn compile_source(source: &str) -> Result<Shader, ShaderError> {
         match COMPILE.with(|c| c.get()) {
             Some(compile) => compile(source),
             None => Err(ShaderError::new(
-                "this web runtime has no shader compiler (it was linked for an app that \
-                 imports no `Shader`)",
+                "this web runtime has no shader compiler: `nsh` links it when the app's code \
+                 names a shader. Import `Shader`, or write the key `transitionShader` out in \
+                 the code that sets it",
             )),
         }
     }
@@ -1066,9 +1081,9 @@ fn glsl_es(module: &Module, info: &ModuleInfo) -> Result<GlslProgram, ShaderErro
             .map_err(|e| ShaderError::new(format!("GLSL ES: {e}")))?;
         Ok::<_, ShaderError>((out, reflection))
     };
-    let (vertex, _) = write(naga::ShaderStage::Vertex, "nsh_vertex")?;
+    let (vertex, vertex_reflection) = write(naga::ShaderStage::Vertex, "nsh_vertex")?;
     let (fragment, reflection) = write(naga::ShaderStage::Fragment, "nsh_fragment")?;
-    let block = |name: &str| {
+    let block = |reflection: &glsl::ReflectionInfo, name: &str| {
         reflection.uniforms.iter().find_map(|(handle, block)| {
             (module.global_variables[*handle].name.as_deref() == Some(name)).then(|| block.clone())
         })
@@ -1085,8 +1100,10 @@ fn glsl_es(module: &Module, info: &ModuleInfo) -> Result<GlslProgram, ShaderErro
         })
         .collect();
     Ok(GlslProgram {
-        builtins_block: block("nsh"),
-        uniforms_block: block("uniforms"),
+        // naga names a stage's blocks for that stage. The vertex stage reads
+        // the built-ins even when `shade` does not.
+        builtins_block: block(&reflection, "nsh").or_else(|| block(&vertex_reflection, "nsh")),
+        uniforms_block: block(&reflection, "uniforms"),
         pictures,
         vertex,
         fragment,
@@ -1704,5 +1721,19 @@ fn shade(uv: vec2f) -> vec4f {
         assert!(glsl.fragment.contains("uniform"), "{}", glsl.fragment);
         assert!(glsl.builtins_block.is_some());
         assert!(glsl.uniforms_block.is_some());
+    }
+
+    /// The vertex stage reads the built-ins whatever `shade` reads, so a
+    /// renderer always has a block to give them.
+    #[cfg(feature = "glsl")]
+    #[test]
+    fn a_shader_that_reads_no_builtins_still_names_their_block() {
+        let shader =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }")
+                .unwrap();
+        let glsl = shader.glsl_es().expect("translates");
+        let block = glsl.builtins_block.as_deref().expect("the vertex block");
+        assert!(glsl.vertex.contains(block), "{}", glsl.vertex);
+        assert_eq!(glsl.uniforms_block, None);
     }
 }

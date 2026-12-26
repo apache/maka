@@ -216,7 +216,8 @@ pub struct DiffLineRange {
 
 /// The app's content under a line of a [`DiffView`] (a review comment, a
 /// thread), drawn by `renderAnnotation` across the line's side, as tall as
-/// it lays out. It shows while its line does.
+/// it lays out. It is made the first time its line comes in view or near it,
+/// and stays made while its line shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
 #[non_exhaustive]
 pub struct DiffAnnotation {

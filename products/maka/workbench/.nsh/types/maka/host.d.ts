@@ -2,6 +2,10 @@
 
 import type { Bounds, ComponentHostProps, JSX, Modifiers, Size, StyleProp, TextStyle, ViewRef } from "../nsh/types";
 
+export type AttachmentDialogStaged = { kind: 'unsupported' } | { kind: 'cancelled' } | { kind: 'files'; files: StagedFile[] };
+
+export type AttachmentDialogUpload = { kind: 'unsupported' } | { kind: 'cancelled' } | { kind: 'intake'; intake: UploadIntake };
+
 export interface Choice {
   id: string;
 }
@@ -18,14 +22,6 @@ export interface ClipboardEntry {
   thumbnail?: string | null;
   preview?: string | null;
   dimensions?: string | null;
-}
-
-export interface CommunityRoomSpace {
-  id: string;
-  displayName: string;
-  description: string;
-  defaultCompanionSpaces: (string)[];
-  capabilities: (string)[];
 }
 
 export interface ComposerChange {
@@ -51,6 +47,11 @@ export interface ComposerPastedFiles {
   text: string;
   html: string;
   fallbackText?: string | null;
+}
+
+export interface ComposerReference {
+  name: string;
+  session?: ComposerSessionReference | null;
 }
 
 export interface ComposerReplacement {
@@ -83,14 +84,6 @@ export interface ConnectRoot {
   clientInstance?: string | null;
 }
 
-/** Normalized USD-based exchange rates snapshot returned to the calculator UI. */
-export interface ExchangeRates {
-  base: string;
-  date: string;
-  fetchedAt: number;
-  rates: Record<string, number>;
-}
-
 /** One original source line, including its original line ending. */
 export interface FileLine {
   /** Byte offset in the verified UTF-8 source. */
@@ -112,43 +105,9 @@ export interface InstalledApplication {
   removable: boolean;
 }
 
-export interface LiveImageError {
-  message: string;
-}
-
-export interface LiveImageFrame {
-  mimeType: string;
-  dataBase64: string;
-  width: number;
-  height: number;
-}
-
-export interface LiveImageLoad {
-  width: number;
-  height: number;
-}
-
-export type MarkdownLink = { kind: 'disk'; pathBytes: string; line: number | null; endLine: number | null; column: number | null } | { kind: 'remote'; uri: string } | { kind: 'attachment'; id: string };
-
-export interface Page {
-  repositories: (Repository)[];
-  more: boolean;
-}
-
 export interface Preview {
   id: string;
   preview: string;
-}
-
-export interface Repository {
-  name: string;
-  id?: string | null;
-  description: string;
-  installable: boolean;
-  category: string;
-  title: string;
-  version?: string | null;
-  roomSpaces: (CommunityRoomSpace)[];
 }
 
 /** A file pasted into a `RichEditor` with its bytes (an image, a screenshot). */
@@ -346,6 +305,7 @@ export interface AttachmentPickerProps extends ComponentHostProps {
   uploadingLabel: string;
   textStyle: StyleProp<TextStyle>;
   borderColor: string;
+  buttonRadius?: number | null;
   visible?: boolean;
   disabled?: boolean;
   onStatus?: (event: unknown) => void;
@@ -365,18 +325,16 @@ export interface ComposerInputRef {
   replaceRange(request: ComposerReplacement): Promise<boolean>;
 }
 
-export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "accessibilityLabel"> {
+export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "accessibilityLabel" | "onCompositionChange"> {
   ref?: ComposerInputRef | ((ref: ComposerInputRef) => void);
   value: string;
   valueCount?: number;
   readOnly?: boolean;
-  openSessionReferences?: boolean;
   pasteFiles?: boolean;
   placeholder?: string;
   accessibilityLabel?: string;
-  tokenColor: string;
-  tokenBackgroundColor: string;
-  tokenIcon: string;
+  linkColor: string;
+  renderReference?: (value: ComposerReference) => JSX.Element;
   captureKeys?: (ComposerKeyCapture)[];
   styles?: RichEditorStyles;
   sourceId?: string | null;
@@ -387,22 +345,12 @@ export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "ac
   onCompositionChange?: (event: { composing: boolean }) => void;
   onSubmit?: (event: ComposerSubmit) => void;
   onKey?: (event: ComposerKey) => void;
-  onOpenSessionReference?: (event: ComposerSessionReference) => void;
   onFocus?: () => void;
   onBlur?: () => void;
   onPasteFiles?: (event: ComposerPastedFiles) => void;
 }
 
 export declare const ComposerInput: ((props: ComposerInputProps) => JSX.Element);
-
-export interface LiveImageProps extends ComponentHostProps {
-  frame?: LiveImageFrame | null;
-  onLoad?: (event: LiveImageLoad) => void;
-  onError?: (event: LiveImageError) => void;
-}
-
-/** Setting `frame` to null clears the preview; unmounting disposes it. This is a JPEG/PNG live image preview, not a video decoder. */
-export declare const LiveImage: ((props: LiveImageProps) => JSX.Element);
 
 export interface MarkdownFileEditorProps extends Omit<ComponentHostProps, "accessibilityLabel"> {
   initialValue: string;
@@ -509,9 +457,11 @@ export declare class ApplicationHost {
   rootMutate(rootId: string, operationId: string, endpoint: string, method: string, input: unknown): Promise<unknown>;
   rootSubscribe(rootId: string, endpoint: string, method: string, input: unknown): Promise<RootSubscription>;
   normalizeRemoteRelayUrl(url: string): string | null;
+  canManageHost(): Promise<boolean>;
+  setHostAdmin(rosterId: string, peerId: string, enabled: boolean): Promise<unknown>;
   remoteAccessStatus(inviteId?: string | null): Promise<unknown>;
   updateRemoteAccess(config: unknown, tokens: (string | null)[]): Promise<unknown>;
-  prepareDevicePairing(): Promise<unknown>;
+  prepareDevicePairing(hostName: string): Promise<unknown>;
   listPairedDevices(): Promise<unknown>;
   revokePairedDevice(peerId: string): Promise<unknown>;
   setServerDeviceAccess(rosterId: string, peerId: string, allowed: boolean): Promise<unknown>;
@@ -519,12 +469,8 @@ export declare class ApplicationHost {
   builtinServerInvite(request: unknown): Promise<unknown>;
   joinMakaServer(input: unknown): Promise<void>;
   leaveMakaServer(role: string): Promise<void>;
-  communityPlugins(query: string, page: number, locale: string): Promise<Page>;
-  communityRoomPlugins(query: string, page: number, locale: string): Promise<Page>;
   registerSpaceWebAssets(spaceId: string, entryPath: string, files: unknown): string;
   unregisterSpaceWebAssets(mountId: string): void;
-  communityPlugin(repo: string, locale: string): Promise<Repository>;
-  exchangeRates(): Promise<ExchangeRates>;
   installedApplications(): Promise<(InstalledApplication)[]>;
   applicationIcon(id: string): Promise<string>;
   startMenuApplications(): Promise<(StartMenuApplication)[]>;
@@ -555,14 +501,15 @@ export declare class ApplicationHost {
   setRecentModel(model: unknown): Promise<unknown>;
   /** Capture attachment input before a session exists. */
   stageIntake(input: ComposerIntake): Promise<StagedIntake>;
+  /** Open the native OS file picker and stage selected files before a session exists. */
+  pickStagedAttachments(): Promise<AttachmentDialogStaged>;
   assetUri(uri: string): string;
   get restored(): unknown;
   beginUiReload(): Promise<void>;
   cancelUiReload(): void;
   reloadUi(state: unknown): void;
-  markdownLink(target: string): MarkdownLink;
   /** Convert diagram labels to paths locally; NSH keeps its existing SVG loader. */
-  diagramImage(svg: string): Promise<string>;
+  diagramImage(svg: string, rejectOmittedImages?: boolean | null): Promise<string>;
   revealWorkspaceFile(sessionId: string, path: unknown): Promise<void>;
   openWorkspaceFile(sessionId: string, path: unknown): Promise<void>;
   openBrowser(target: string): Promise<void>;
@@ -748,6 +695,8 @@ export declare class ScopedHost {
   saveDraft(expectedRevision: number, edit: unknown): Promise<unknown>;
   /** Admit attachment input under this editor's session owner. */
   beginIntake(input: ComposerIntake): UploadIntake;
+  /** Open the native OS file picker and begin uploading selected files under this session. */
+  pickAttachments(): Promise<AttachmentDialogUpload>;
   /** Upload a file that was selected before the session was created. */
   beginStagedUpload(file: StagedFile): UploadIntake;
   /** Observe original upload receipts, including work admitted by an older view. */

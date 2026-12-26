@@ -75,10 +75,11 @@ define_class!(
 
     impl TouchTracker {
         #[unsafe(method(touchesBegan:withEvent:))]
-        fn touches_began(&self, touches: &NSSet<UITouch>, _event: &UIEvent) {
+        fn touches_began(&self, touches: &NSSet<UITouch>, event: &UIEvent) {
             self.ivars()
                 .target
                 .input_with(nsh_core::platform::InputModality::Pointer);
+            interrupt_other_swipes(touches, event);
             let mut began = Vec::new();
             for touch in touches.iter() {
                 let Some(view) = touch.view() else { continue };
@@ -319,7 +320,16 @@ define_class!(
 
     impl PanGate {
         #[unsafe(method(touchesBegan:withEvent:))]
-        fn touches_began(&self, touches: &NSSet<UITouch>, _event: &UIEvent) {
+        fn touches_began(&self, touches: &NSSet<UITouch>, event: &UIEvent) {
+            if !admits_swipe(
+                self.ivars().activation.get(),
+                self.view().as_deref(),
+                touches,
+                event,
+            ) {
+                reject_swipe(self);
+                return;
+            }
             if self.ivars().finger.borrow().is_some() {
                 return;
             }
@@ -340,7 +350,11 @@ define_class!(
         }
 
         #[unsafe(method(touchesMoved:withEvent:))]
-        fn touches_moved(&self, _touches: &NSSet<UITouch>, _event: &UIEvent) {
+        fn touches_moved(&self, _touches: &NSSet<UITouch>, event: &UIEvent) {
+            if self.ivars().activation.get().swipe_x.is_some() && touch_count(event) != 1 {
+                reject_swipe(self);
+                return;
+            }
             let state = self.state();
             if state == UIGestureRecognizerState::Began || state == UIGestureRecognizerState::Changed {
                 self.set_state(UIGestureRecognizerState::Changed);
@@ -527,6 +541,68 @@ fn starts_at(activation: &PanActivation, touch: &UITouch, at: CGPoint) -> bool {
     )
 }
 
+// A stationary finger on a sibling gets neither a new start nor a move.
+fn interrupt_other_swipes(began: &NSSet<UITouch>, event: &UIEvent) {
+    let Some(all) = event.allTouches() else {
+        return;
+    };
+    if all.count() == began.count() {
+        return;
+    }
+    for touch in all.iter().filter(|t| !began.containsObject(t)) {
+        let Some(recognizers) = touch.gestureRecognizers() else {
+            continue;
+        };
+        for r in recognizers.iter() {
+            if r.downcast_ref::<PanGate>()
+                .is_some_and(|gate| gate.ivars().activation.get().swipe_x.is_some())
+                || r.downcast_ref::<ActivatedPan>()
+                    .is_some_and(|pan| pan.ivars().activation.get().swipe_x.is_some())
+            {
+                reject_swipe(&r);
+            }
+        }
+    }
+}
+
+fn touch_count(event: &UIEvent) -> usize {
+    event.allTouches().map_or(0, |touches| touches.count())
+}
+
+fn reject_swipe(recognizer: &UIGestureRecognizer) {
+    let state = match recognizer.state() {
+        UIGestureRecognizerState::Possible => UIGestureRecognizerState::Failed,
+        UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed => {
+            UIGestureRecognizerState::Cancelled
+        }
+        _ => return,
+    };
+    // SAFETY: only PanGate and ActivatedPan use this subclass API.
+    let _: () = unsafe { msg_send![recognizer, setState: state] };
+}
+
+fn admits_swipe(
+    activation: PanActivation,
+    view: Option<&UIView>,
+    touches: &NSSet<UITouch>,
+    event: &UIEvent,
+) -> bool {
+    let Some(swipe) = activation.swipe_x else {
+        return true;
+    };
+    let Some(view) = view else { return false };
+    let Some(touch) = touches.iter().next() else {
+        return false;
+    };
+    let bounds = view.bounds();
+    let x = touch.locationInView(Some(view)).x - bounds.origin.x;
+    swipe.admits(
+        Points(x as f32),
+        Points(bounds.size.width as f32),
+        touch_count(event),
+    )
+}
+
 pub(crate) struct ActivatedPanIvars {
     activation: Cell<PanActivation>,
     /// The finger the activation follows and where it went down (window
@@ -553,6 +629,15 @@ define_class!(
     impl ActivatedPan {
         #[unsafe(method(touchesBegan:withEvent:))]
         fn touches_began(&self, touches: &NSSet<UITouch>, event: &UIEvent) {
+            if !admits_swipe(
+                self.ivars().activation.get(),
+                self.view().as_deref(),
+                touches,
+                event,
+            ) {
+                reject_swipe(self);
+                return;
+            }
             if self.ivars().finger.borrow().is_none()
                 && let Some(touch) = touches.iter().next()
             {
@@ -571,6 +656,10 @@ define_class!(
 
         #[unsafe(method(touchesMoved:withEvent:))]
         fn touches_moved(&self, touches: &NSSet<UITouch>, event: &UIEvent) {
+            if self.ivars().activation.get().swipe_x.is_some() && touch_count(event) != 1 {
+                reject_swipe(self);
+                return;
+            }
             if !self.ivars().active.get() {
                 let Some((touch, start)) = self.ivars().finger.borrow().clone() else {
                     return;

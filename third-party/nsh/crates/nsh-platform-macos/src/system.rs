@@ -1024,7 +1024,12 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             crate::audio::command(&surface.audio, c, command, base.as_ref())
         }),
         Command::Notification(command) => {
-            surface.control(|c| crate::notifications::command(c, command))
+            use crate::notifications::{self, ICON_PIXELS};
+            surface.control(|c| {
+                notifications::command(c, command, |source, done| {
+                    crate::image::load_notification_icon(surface, source, ICON_PIXELS, done);
+                })
+            })
         }
         Command::MediaSession(command) => {
             surface.control(|c| crate::media_session::command(&surface.media_session, c, command))
@@ -2169,7 +2174,7 @@ mod tests {
             if expect_image {
                 assert!(event.uris.is_empty());
                 assert_eq!(event.files.len(), 1);
-                assert_eq!(event.files[0].data, bytes);
+                assert_eq!(event.files[0].data.bytes(), bytes);
             } else {
                 assert_eq!(event.uris, [uri.unwrap()]);
                 assert!(event.files.is_empty());
@@ -2272,7 +2277,7 @@ mod tests {
         ]));
         assert!(fallback.uris.is_empty());
         assert_eq!(fallback.files.len(), 1);
-        assert_eq!(fallback.files[0].data, b"inline");
+        assert_eq!(fallback.files[0].data.bytes(), b"inline");
 
         let icon_only = pasted(&board_of(&[
             ("public.file-url", missing_uri.as_bytes()),

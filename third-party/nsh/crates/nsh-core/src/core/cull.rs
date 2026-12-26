@@ -1461,8 +1461,8 @@ impl<M: TextEngine> Core<M> {
         changed
     }
 
-    /// How `parent` lays out the children rendered in it that are not
-    /// placeholders: the average size of those in its flow, or that all
+    /// How `parent` lays out the visible children rendered in it that are
+    /// not placeholders: the average size of those in its flow, or that all
     /// of them are placed absolutely; `None` without any.
     fn rendered_size(&self, parent: Key) -> Option<Rendered> {
         let (mut width, mut height, mut count) = (0.0f32, 0.0f32, 0u32);
@@ -1470,7 +1470,10 @@ impl<M: TextEngine> Core<M> {
         for &child in &self.nodes[parent as usize].children {
             let node = &self.nodes[child as usize];
             let Some(layout) = node.layout else { continue };
+            // An invisible child is no row to take a size from: a windowed
+            // list's spacer stands for all the rows it leaves out.
             if node.placeholder
+                || node.view_style.hidden
                 || node.is_layout_root()
                 || node.is_overlay()
                 || self.layout.displays_none(layout)

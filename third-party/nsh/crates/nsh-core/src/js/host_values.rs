@@ -414,7 +414,25 @@ impl HostValue for PanActivation {
             return None;
         }
         let offset = |key| points(input, key).map(Points::abs);
+        let swipe_x = match input.field("swipeX") {
+            Some(value) if !value.is_nullish() => {
+                let min = points(&value, "min")?;
+                let max = points(&value, "max")?;
+                let inset = points(&value, "inset")?;
+                if !min.0.is_finite()
+                    || !max.0.is_finite()
+                    || !inset.0.is_finite()
+                    || min.0 > max.0
+                    || inset.0 < 0.0
+                {
+                    return None;
+                }
+                Some(crate::SwipeX { min, max, inset })
+            }
+            _ => None,
+        };
         Some(PanActivation {
+            swipe_x,
             active_offset_x: offset("activeOffsetX"),
             active_offset_y: offset("activeOffsetY"),
             fail_offset_x: offset("failOffsetX"),
@@ -442,7 +460,9 @@ impl HostValue for PanActivation {
                  direction?: {direction};\n  \
                  /** Only a finger that goes down within 20 points of this edge of the screen (the\n   \
                  * window on desktops, the page on the web) starts it, moving away from the edge. */\n  \
-                 edge?: {edge};\n}}"
+                 edge?: {edge};\n  \
+                 /** iOS only: single finger; inset excludes both view edges, and min/max bound the value (points). */\n  \
+                 swipeX?: {{ min: number; max: number; inset: number }};\n}}"
             )
         })
     }
@@ -824,21 +844,23 @@ fn menu_role(name: &str) -> Option<crate::desktop::MenuRole> {
 
 // --- Whole variants ---------------------------------------------------------
 
-/// `selectionMenu`: `nsh/desktop`'s `MenuItem` items. Handlers (`onSelect`)
-/// are taken by the JS runtime when it sets the prop; this decode leaves
-/// their ids at 0.
-pub(crate) fn selection_menu<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+/// `contextMenu`: `nsh/desktop`'s `MenuItem` items that replace the
+/// selection menu of a selectable view. Handlers (`onSelect`) are taken by
+/// the JS runtime when it sets the prop; this decode leaves their ids at 0.
+/// Nullish is unset: the platform's own menu. An array, even empty, replaces
+/// it.
+pub(crate) fn context_menu<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
     if input.is_nullish() {
-        return Some(Prop::SelectionMenu(Vec::new()));
+        return Some(Prop::ContextMenu(None));
     }
     input.as_list()?;
-    Some(Prop::SelectionMenu(
+    Some(Prop::ContextMenu(Some(
         input
             .items()
             .iter()
             .filter_map(|item| decode_menu_item(item, cx))
             .collect(),
-    ))
+    )))
 }
 
 /// `slot`: a recycling slot (a number) or a role.

@@ -19,7 +19,7 @@
 
 import { cleanup, computed, effect, Image, Scroll, signal, Text, token, View } from 'nsh';
 import { ContextMenu, MenuButton, type MenuButtonItem } from 'nsh/base';
-import { Markdown } from '../../CodeBlockModal';
+import { ChatMarkdown } from '../../CodeBlockModal';
 import {
   formatGuestAgentName,
   resolveGuestAgentOwner,
@@ -565,7 +565,7 @@ export function RoomTranscriptItem(
                       <If
                         when={!sender()}
                         else={
-                          <Markdown
+                          <ChatMarkdown
                             selectable
                             markdown={props.message.content.text}
                             styles={{ paragraph: { ...type.body, color: token('foreground') } }}

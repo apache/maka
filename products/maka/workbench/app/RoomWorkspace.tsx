@@ -37,6 +37,7 @@ import {
   type InputRef,
   type JSX,
   type ScrollRef,
+  type ViewRef,
 } from 'nsh';
 import { Checkbox, Menu, MenuItem, Presence } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
@@ -89,9 +90,12 @@ import {
   dropdownMotionProps,
   floatingStyle,
   Header,
+  inspectorLayoutTransition,
+  inspectorPanelMotionProps,
   inputBorderRadius,
   inputTextStyle,
   isTouchIdiom,
+  layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -101,8 +105,9 @@ import {
   radius,
   SearchClearButton,
   sectionHeaderTextStyle,
-  selectedRowStyle,
-  SidebarTitleRow,
+  sidebarLabelStyle,
+  sidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
   stateLayer,
   SubtleNumber,
   textTooltip,
@@ -110,9 +115,16 @@ import {
   fontWeights,
   fontSizes,
 } from './ui';
-import { inlineTitleBar, topChromeBar } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
+import {
+  PANEL_INSET,
+  sidebarIconSize,
+  sidebarRowHeight,
+  TITLE_BAR_HEIGHT,
+  windowDrag,
+} from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
-import { ContextMenu, Input } from './Workbench';
+import { ContextMenu, Input, inlineSidebarTitle, sidebarTopInset } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
@@ -815,11 +827,7 @@ export function createRoomWorkspace(options: {
   );
 
   let navigationScrollY = 0;
-  const navigationView = (
-    modeSwitch: JSX.Element,
-    pin?: () => void,
-    hover?: (entered: boolean, unmounted?: boolean) => void,
-  ) => {
+  const navigationView = (modeSwitch: JSX.Element) => {
     const searchHovered = signal(false);
     const searchFocused = signal(false);
     const listDockHeight = signal<number | null>(null);
@@ -832,13 +840,14 @@ export function createRoomWorkspace(options: {
             flex: 1,
             minHeight: 0,
             backgroundColor: C.chrome,
-            padding: 12,
-            paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
+            padding: platform.idiom === 'terminal' ? 12 : 16,
+            paddingTop: sidebarTopInset(),
+            paddingBottom: platform.idiom === 'terminal' ? 12 : PANEL_INSET,
             gap: 8,
           }}
         >
-          <If when={inlineTitleBar && (options.browser().navigationDocked || Boolean(pin))}>
-            <SidebarTitleRow toggle={options.browser().toggle} pin={pin} hover={hover} />
+          <If when={inlineSidebarTitle()}>
+            <View desktop={windowDrag} style={{ height: TITLE_BAR_HEIGHT, flexShrink: 0 }} />
           </If>
           {modeSwitch}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -856,8 +865,8 @@ export function createRoomWorkspace(options: {
                 alignItems: 'center',
                 gap: 7,
                 paddingHorizontal: 8,
-                height: 30,
-                borderRadius: radius(6),
+                height: sidebarRowHeight(),
+                borderRadius: radius(CONTROL_RADIUS),
                 borderWidth: 1,
                 ...(searchFocused() || searchQuery()
                   ? { borderColor: C.line, backgroundColor: C.sheet }
@@ -867,7 +876,7 @@ export function createRoomWorkspace(options: {
                     }),
               }}
             >
-              <Icon name="search" size={13} color={C.muted} />
+              <Icon name="search" size={sidebarIconSize()} color={C.muted} />
               <Input
                 ref={(node) => {
                   searchInput = node;
@@ -903,16 +912,16 @@ export function createRoomWorkspace(options: {
                   accessibilityLabel={tr('New room')}
                   tooltip={textTooltip(() => tr('New room'))}
                   style={{
-                    width: isTouchIdiom() ? 36 : 30,
-                    height: isTouchIdiom() ? 36 : 30,
-                    borderRadius: radius(6),
+                    width: sidebarRowHeight(),
+                    height: sidebarRowHeight(),
+                    borderRadius: radius(CONTROL_RADIUS),
                     alignItems: 'center',
                     justifyContent: 'center',
                     flexShrink: 0,
                   }}
                   focusStyle={quietFocusStyle()}
                 >
-                  <Icon name="plus" size={15} color={C.secondary} />
+                  <Icon name="plus" size={sidebarIconSize()} color={C.secondary} />
                 </Button>
               }
             >
@@ -935,14 +944,14 @@ export function createRoomWorkspace(options: {
                 alignItems: 'center',
                 gap: 8,
                 paddingHorizontal: 8,
-                height: 32,
-                borderRadius: radius(8),
+                height: sidebarRowHeight(),
+                borderRadius: radius(CONTROL_RADIUS),
               }}
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="back" color={C.secondary} />
-              <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>
+              <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+              <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
                 {tr('Back to active rooms')}
               </Text>
             </Button>
@@ -1004,6 +1013,7 @@ export function createRoomWorkspace(options: {
                         <Button
                           accessibilityLabel={session().title}
                           selected={isActive()}
+                          accessibilityState={{ current: isActive() ? 'page' : undefined }}
                           onPress={() => void open(session().id)}
                           style={{
                             flexDirection: 'row',
@@ -1011,19 +1021,28 @@ export function createRoomWorkspace(options: {
                             gap: 9,
                             paddingHorizontal: 8,
                             paddingVertical: 6,
-                            minHeight: isRemote() ? 42 : 36,
-                            borderRadius: radius(6),
+                            minHeight: isRemote()
+                              ? Math.max(42, sidebarRowHeight())
+                              : sidebarRowHeight(),
+                            borderRadius: radius(CONTROL_RADIUS),
                             backgroundColor: 'transparent',
-                            ...(isActive() ? selectedRowStyle() : {}),
+                            ...(isActive() ? sidebarSelectedRowStyle() : {}),
                           }}
                           hoverStyle={{
                             backgroundColor: isActive()
                               ? platform.idiom === 'terminal'
                                 ? C.raised
-                                : stateLayer('selected')
+                                : sidebarSelectedUsesSheet()
+                                  ? layered(C.sheet, 'hover')
+                                  : stateLayer('selected')
                               : stateLayer('quiet'),
                           }}
-                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          activeStyle={{
+                            backgroundColor:
+                              isActive() && sidebarSelectedUsesSheet()
+                                ? layered(C.sheet, 'press')
+                                : stateLayer('press'),
+                          }}
                           focusStyle={quietFocusStyle()}
                         >
                           <View
@@ -1054,7 +1073,7 @@ export function createRoomWorkspace(options: {
                             <Text
                               style={[
                                 {
-                                  fontSize: fontSizes.secondary,
+                                  ...sidebarLabelStyle,
                                   fontWeight: isActive() ? fontWeights.medium : fontWeights.regular,
                                   color: isActive() ? C.text : C.secondary,
                                 },
@@ -1176,7 +1195,7 @@ export function createRoomWorkspace(options: {
               </If>
             </Scroll>
             <WhatsNewSidebarCard
-              eligible={() => options.browser().navigationDocked && !pin && options.visible()}
+              eligible={() => options.browser().navigationDocked && options.visible()}
               availableHeight={listDockHeight}
               availableWidth={listDockWidth}
             />
@@ -1190,20 +1209,22 @@ export function createRoomWorkspace(options: {
               }}
               style={{
                 ...controlStyle(),
+                minHeight: sidebarRowHeight(),
+                height: sidebarRowHeight(),
+                paddingVertical: 0,
                 flex: 1,
                 flexDirection: 'row',
                 justifyContent: 'flex-start',
                 alignItems: 'center',
                 gap: 8,
                 paddingHorizontal: 8,
+                borderRadius: radius(CONTROL_RADIUS),
               }}
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="settings" size={14} color={C.muted} />
-              <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>
-                {tr('Settings')}
-              </Text>
+              <Icon name="settings" size={sidebarIconSize()} color={C.muted} />
+              <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>{tr('Settings')}</Text>
             </Button>
             <If when={roomFilter() === 'all'}>
               <Button
@@ -1212,9 +1233,9 @@ export function createRoomWorkspace(options: {
                 tooltip={textTooltip(() => tr('Archived rooms'))}
                 onPress={() => roomFilter.set('archived')}
                 style={{
-                  width: isTouchIdiom() ? 36 : 30,
-                  height: isTouchIdiom() ? 36 : 30,
-                  borderRadius: radius(6),
+                  width: sidebarRowHeight(),
+                  height: sidebarRowHeight(),
+                  borderRadius: radius(CONTROL_RADIUS),
                   alignItems: 'center',
                   justifyContent: 'center',
                   flexShrink: 0,
@@ -1222,7 +1243,7 @@ export function createRoomWorkspace(options: {
                 surface="subtle"
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="archive" size={14} color={C.muted} />
+                <Icon name="archive" size={sidebarIconSize()} color={C.muted} />
               </Button>
             </If>
             <SidebarUpdateButton />
@@ -1737,6 +1758,7 @@ export function RoomTimeline(props: {
   const inspectorOpen = signal(platform.idiom !== 'terminal' && windowSize().width >= 1100);
   const inspectorTab = signal<'members' | 'pinned' | 'connection'>('members');
   const canDockInspector = () =>
+    Boolean(props.browser) &&
     platform.idiom !== 'terminal' &&
     !isTouchIdiom() &&
     !props.inspecting?.() &&
@@ -2792,6 +2814,40 @@ export function RoomTimeline(props: {
     </>
   );
 
+  const ROOM_INSPECTOR_WIDTH = 264;
+  const roomInspectorMotion = inspectorPanelMotionProps('docked');
+  const inspectorEntryAnimated = signal(false);
+  const setInspectorOpen = (next: boolean) => {
+    inspectorEntryAnimated.set(true);
+    inspectorOpen.set(next);
+  };
+  let inspectorSlot: ViewRef | undefined;
+  let lastInspectorLayout = untracked(() => ({
+    dockable: canDockInspector() && !pluginSpaceActive(),
+    shown: showInspector(),
+  }));
+  effect(() => {
+    const next = {
+      dockable: canDockInspector() && !pluginSpaceActive(),
+      shown: showInspector(),
+    };
+    const prev = lastInspectorLayout;
+    lastInspectorLayout = next;
+    if (prev.dockable !== next.dockable) {
+      inspectorEntryAnimated.set(false);
+      return;
+    }
+    if (
+      prev.shown === next.shown ||
+      platform.idiom === 'terminal' ||
+      reduceMotion() ||
+      !untracked(props.visible)
+    ) {
+      return;
+    }
+    inspectorSlot?.animateLayout(inspectorLayoutTransition(next.shown));
+  });
+
   return (
     <View
       onFocusIn={() => focused.set(true)}
@@ -2820,14 +2876,14 @@ export function RoomTimeline(props: {
               inspectorOpen={showInspector}
               onToggleInspector={
                 canDockInspector() && !pluginSpaceActive()
-                  ? () => inspectorOpen.set(!inspectorOpen())
+                  ? () => setInspectorOpen(!inspectorOpen())
                   : undefined
               }
               onOpenConnection={
                 canDockInspector() && !pluginSpaceActive()
                   ? () => {
                       inspectorTab.set('connection');
-                      inspectorOpen.set(true);
+                      setInspectorOpen(true);
                     }
                   : undefined
               }
@@ -2856,7 +2912,7 @@ export function RoomTimeline(props: {
         style={{
           flex: 1,
           minHeight: 0,
-          flexDirection: pluginSpaceActive() || showInspector() ? 'row' : 'column',
+          flexDirection: 'row',
         }}
       >
         <If when={pluginSpaceActive()}>
@@ -3398,26 +3454,64 @@ export function RoomTimeline(props: {
           />
         </View>
 
-        <If when={showInspector()}>
-          <RoomInspectorPane
-            guest={Boolean(guest)}
-            hostName={guest?.hostName}
-            link={guest ? guestLink : undefined}
-            reconnecting={() =>
-              Boolean(guest) && (streamBroken() || (connecting() && !guestLink()))
-            }
-            tab={inspectorTab}
-            onSelectTab={(next) => inspectorTab.set(next)}
-            sessionId={props.sessionId}
-            members={members}
-            pinned={pinnedMessages}
-            inspecting={() => props.inspecting?.() ?? null}
-            name={name}
-            onOpenAgent={openAgent}
-            onOpenMembers={() => membersOpen.set(true)}
-            onJump={(id) => void focusMessage(id)}
-            onUnpin={(id) => togglePin(id, false)}
-          />
+        <If when={platform.idiom !== 'terminal'}>
+          <View
+            ref={(node) => {
+              inspectorSlot = node;
+            }}
+            disabled={!showInspector()}
+            accessibilityElementsHidden={!showInspector()}
+            style={[
+              {
+                position: 'relative',
+                width: showInspector() ? ROOM_INSPECTOR_WIDTH : 0,
+                flexShrink: 0,
+                minHeight: 0,
+                overflow: 'hidden',
+              },
+              { pointerEvents: showInspector() ? 'auto' : 'none' },
+            ]}
+          >
+            <Presence
+              when={showInspector()}
+              class={roomInspectorMotion.class}
+              startingClass={
+                inspectorEntryAnimated() ? roomInspectorMotion.startingClass : undefined
+              }
+              endingClass={roomInspectorMotion.endingClass}
+              style={[
+                {
+                  position: 'absolute',
+                  top: 0,
+                  bottom: 0,
+                  left: 0,
+                  width: ROOM_INSPECTOR_WIDTH,
+                  flexDirection: 'row',
+                },
+                { pointerEvents: showInspector() ? 'auto' : 'none' },
+              ]}
+            >
+              <RoomInspectorPane
+                guest={Boolean(guest)}
+                hostName={guest?.hostName}
+                link={guest ? guestLink : undefined}
+                reconnecting={() =>
+                  Boolean(guest) && (streamBroken() || (connecting() && !guestLink()))
+                }
+                tab={inspectorTab}
+                onSelectTab={(next) => inspectorTab.set(next)}
+                sessionId={props.sessionId}
+                members={members}
+                pinned={pinnedMessages}
+                inspecting={() => props.inspecting?.() ?? null}
+                name={name}
+                onOpenAgent={openAgent}
+                onOpenMembers={() => membersOpen.set(true)}
+                onJump={(id) => void focusMessage(id)}
+                onUnpin={(id) => togglePin(id, false)}
+              />
+            </Presence>
+          </View>
         </If>
       </View>
 

@@ -262,6 +262,15 @@ impl TrustStore {
     /// its signature, every file's hash, its build against the builds
     /// accepted before, and the runtime it needs. Bytecode is kept only when
     /// it was compiled for `bytecode_version` (the runtime's).
+    ///
+    /// A compressed package's signature is over what it decompresses to, so
+    /// a file not verified yet is decompressed and hashed first, in bounded
+    /// memory: its cost is bounded by the size its header declares (at most
+    /// a few hundred MiB), not by the file's. A download offered by an update
+    /// manifest is pinned by the manifest's hash before it gets here; verify
+    /// files of other origins knowing that. Installing a package in its raw
+    /// encoding ([`crate::decompress`]) leaves its later verifications a
+    /// single hash.
     pub fn verify(&self, bytes: &[u8], bytecode_version: &str) -> Result<VerifiedPackage, Error> {
         let revoked = self.revocations().unwrap_or_default();
         let package = crate::package::open(bytes, &self.roots, &revoked.keys, bytecode_version)?;

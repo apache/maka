@@ -3,13 +3,33 @@ import { ContextMenu, createNavStack, Dialog, MenuButton, NavPage, NavStack } fr
 
 /** What UIKit draws for the app outside its views: header bar buttons (one
  * pressed, one with a menu), a menu button's and a context menu's menus,
- * and a page sheet holding a stack of its own. */
+ * one of each whose filters keep the menu open (a filter shows its check in
+ * its label too, which the tests read), and a page sheet holding a stack of its own. */
 function App() {
   const nav = createNavStack<string>(["Root"]);
   const pages = createNavStack<string>(["Sheet root"]);
   const presses = signal(0);
   const last = signal("none");
   const sheet = signal(false);
+  const on = signal<string[]>([]);
+  const filter = (id: string) => ({
+    id,
+    label: `${id} ${on().includes(id) ? "on" : "off"}`,
+    checked: on().includes(id),
+    closeOnSelect: false,
+  });
+  // "Clear" comes and goes above the others, which move while the menu is open.
+  const filters = () => [
+    ...(on().length > 0 ? [{ id: "clear", label: "Clear" }] : []),
+    filter("unread"),
+    filter("starred"),
+    { id: "", label: "People", items: [filter("ann"), filter("bob")] },
+  ];
+  const chose = (id: string) => {
+    if (id === "clear") on.set([]);
+    else on.set(on().includes(id) ? on().filter((f) => f !== id) : [...on(), id]);
+    last.set(`filter:${id}`);
+  };
   return (
     <NavStack state={nav} style={{ flex: 1 }}>
       {(route) => (
@@ -56,6 +76,27 @@ function App() {
               trigger={
                 <View testID="note" accessibilityLabel="Note" style={{ padding: 16, borderWidth: 1, borderRadius: 12 }}>
                   <Text>Hold for actions</Text>
+                </View>
+              }
+            />
+            <Text>{`on:${on().join(",")}`}</Text>
+            <MenuButton
+              testID="filter-button"
+              accessibilityLabel="Filter"
+              items={filters()}
+              onSelect={({ id }) => chose(id)}
+            >
+              <View style={{ padding: 12 }}>
+                <Text>Filter</Text>
+              </View>
+            </MenuButton>
+            <ContextMenu
+              items={filters()}
+              onSelect={({ id }) => chose(id)}
+              onClose={() => last.set("closed")}
+              trigger={
+                <View testID="inbox" accessibilityLabel="Inbox" style={{ padding: 16, borderWidth: 1, borderRadius: 12 }}>
+                  <Text>Hold to filter</Text>
                 </View>
               }
             />

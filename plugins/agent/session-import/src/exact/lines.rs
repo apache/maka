@@ -98,7 +98,10 @@ fn emit(
         &bytes
     };
     let mut incomplete = false;
-    let value = if json.iter().all(u8::is_ascii_whitespace) {
+    let value = if json
+        .iter()
+        .all(|byte| *byte == 0 || byte.is_ascii_whitespace())
+    {
         None
     } else {
         match serde_json::from_slice(json) {

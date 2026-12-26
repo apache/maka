@@ -130,6 +130,9 @@ pub struct TextViewProps {
     /// by its language either way.
     #[prop(default = true)]
     pub code_block_language_label: Prop<bool>,
+    /// Give each built-in code block a shared element key for its action's zoom transition.
+    #[prop(default)]
+    pub code_block_zoom: Prop<bool>,
     /// Whether tables show the scroll indicator of their horizontal scroll
     /// view (default true).
     #[prop(default = true)]
@@ -790,6 +793,8 @@ pub struct TextViewCodeActionEvent {
     pub id: SharedString,
     /// The code block.
     pub code: CodeBlock,
+    /// The presenting block's shared element key when codeBlockZoom is enabled.
+    pub zoom_source: Option<SharedString>,
 }
 
 /// A document of Markdown, HTML or the app's own blocks (`markdown`,
@@ -947,367 +952,301 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             .context_menu
             .with(|items| items.iter().any(|item| item.visible_for(None)))
     });
-    dynamic(move || {
-        parsed.track_source();
-        let _ = has_link_menu.get();
-        let text_menu = has_text_menu
-            .get()
-            .then(|| context_menu_handler(props.context_menu, None, cx, TextViewLinks::Report));
-        // User choices belong to the source, not to a recycled list cell.
-        // Signals and event owners are still made under each logical row.
-        let choices = BlockChoices::new(source_document);
-        let prune = choices.clone();
-        effect(move || source_document.with(|document| prune.retain(document)));
-        let visible = computed(move || {
-            let terminal = is_terminal();
-            document.with(|d| {
-                d.blocks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| !terminal || !blank_in_terminal(b))
-                    .map(|(i, _)| i)
-                    .collect::<Vec<_>>()
-            })
-        });
-        // Virtualize in parent-viewport mode only when source-addressed reading
-        // or explicit list content styling is active; plain TextViews keep
-        // regular flex-column layout so they size naturally inside shrink-to-fit
-        // (e.g. `align-items: flex-start`) containers as upstream does.
-        let virtualized =
-            props.source_id.with(Option::is_some) || props.content_style.with(Option::is_some);
-        let block_offsets = computed(move || {
-            document.with(|d| {
-                let mut out = Vec::with_capacity(d.blocks.len() + 1);
-                let mut acc = 0usize;
-                out.push(0);
-                for b in &d.blocks {
-                    acc += super::stream::block_char_count(b);
-                    out.push(acc);
-                }
-                out
-            })
-        });
-        effect({
-            let stream = stream.clone();
-            move || {
-                source_document.with(|_| ());
-                let total = block_offsets.with(|o| o.last().copied().unwrap_or(0));
-                let pending = parsed.pending.get();
-                stream.sync_document(total, pending);
-            }
-        });
-
-        let first_active_block = computed({
-            let stream = stream.clone();
-            move || {
-                stream.frame.get()?;
-                let settled = stream.settled_before();
-                block_offsets.with(|offsets| {
-                    let count = offsets.len().saturating_sub(1);
-                    if count == 0 {
-                        return None;
-                    }
-                    let idx = offsets[1..].partition_point(|&end| end <= settled);
-                    (idx < count).then_some(idx)
+    view()
+        .flex_col()
+        .text_size(px(BODY_SIZE))
+        .line_height(px(BODY_SIZE * BODY_LINE))
+        .text_color(move || theme().foreground)
+        .child(dynamic(move || {
+            parsed.track_source();
+            let _ = has_link_menu.get();
+            let text_menu = has_text_menu
+                .get()
+                .then(|| context_menu_handler(props.context_menu, None, cx, TextViewLinks::Report));
+            // User choices belong to the source, not to a recycled list cell.
+            // Signals and event owners are still made under each logical row.
+            let choices = BlockChoices::new(source_document);
+            let prune = choices.clone();
+            effect(move || source_document.with(|document| prune.retain(document)));
+            let visible = computed(move || {
+                let terminal = is_terminal();
+                document.with(|d| {
+                    d.blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| !terminal || !blank_in_terminal(b))
+                        .map(|(i, _)| i)
+                        .collect::<Vec<_>>()
                 })
-            }
-        });
-        let row_stream = stream.clone();
-        let render_row = move |item: ReadSignal<DocumentRow>,
-                               plugins: Rc<MarkdownPlugins>,
-                               choices: BlockChoices,
-                               found: Found,
-                               blocks: Rows| {
-            let mut cx = Cx::read(
-                &props,
-                cx,
-                plugins,
-                parsed,
-                choices,
-                math_loaded,
-                found,
-                row_stream.clone(),
-            );
-            match item.get_untracked() {
-                DocumentRow::Block(_, index, initial) => {
-                    let heading = !virtualized && matches!(*initial, Block::Heading { .. });
-                    let root = element_ref();
-                    blocks.borrow_mut().insert(
-                        index,
-                        MountedRow {
-                            root,
-                            heading_y: None,
-                        },
-                    );
-                    let rows = blocks.clone();
-                    cleanup(move || {
-                        let mut blocks = rows.borrow_mut();
-                        if blocks.get(&index).is_some_and(|row| row.root == root) {
-                            blocks.remove(&index);
-                        }
-                    });
-                    cx.stream_active = Some(computed(move || {
-                        first_active_block.get().is_some_and(|first| index >= first)
-                    }));
-                    cx.stream_block_start = Some(computed(move || {
-                        block_offsets.with(|offsets| offsets.get(index).copied().unwrap_or(0))
-                    }));
-                    let last = computed(move || visible.with(|v| v.last() == Some(&index)));
-                    let before = computed(move || {
-                        let prev = visible.with(|v| {
-                            v.binary_search(&index)
-                                .ok()
-                                .and_then(|pos| pos.checked_sub(1))
-                                .and_then(|p| v.get(p).copied())
-                        });
-                        document.with(|d| Before::of(prev.and_then(|i| d.blocks.get(i))))
-                    });
-                    let block = computed(move || match item.get() {
-                        DocumentRow::Block(_, _, block) => *block,
-                        DocumentRow::Footnotes => unreachable!(),
-                    });
-                    view()
-                        .__pass_position(true)
-                        .element_ref(&root)
-                        .when(heading, |v| {
-                            v.on_layout(move |frame: &Bounds<Points>| {
-                                if let Some(row) = blocks.borrow_mut().get_mut(&index)
-                                    && row.root == root
-                                {
-                                    row.heading_y = Some(frame.origin.y);
-                                }
-                            })
-                        })
-                        .child(cx.block(block, index.to_string(), last, before))
-                        .into_element()
-                }
-                DocumentRow::Footnotes => {
-                    cx.footnotes(computed(move || document.with(|d| d.footnotes.clone())))
-                }
-            }
-        };
-        let row_gap = || {
-            if is_terminal() {
-                nsh_core::element::cell_size()
-                    .map_or_else(crate::terminal::cell_height, |c| c.height)
-            } else {
-                px(BLOCK_GAP)
-            }
-        };
-        let row_plugins = plugins.clone();
-        let row_found = row_found.clone();
-        let row_blocks = row_blocks.clone();
-        let reported = reported.clone();
-        if virtualized {
-            let count = computed(move || {
-                visible.with(Vec::len) + document.with(|d| usize::from(!d.footnotes.is_empty()))
             });
-            list(count, move |at| {
-                let rows = computed(move || {
-                    let slot = at.index();
+            // Virtualize in parent-viewport mode only when source-addressed reading
+            // or explicit list content styling is active; plain TextViews keep
+            // regular flex-column layout so they size naturally inside shrink-to-fit
+            // (e.g. `align-items: flex-start`) containers as upstream does.
+            let virtualized =
+                props.source_id.with(Option::is_some) || props.content_style.with(Option::is_some);
+            let block_offsets = computed(move || {
+                document.with(|d| {
+                    let mut out = Vec::with_capacity(d.blocks.len() + 1);
+                    let mut acc = 0usize;
+                    out.push(0);
+                    for b in &d.blocks {
+                        acc += super::stream::block_char_count(b);
+                        out.push(acc);
+                    }
+                    out
+                })
+            });
+            effect({
+                let stream = stream.clone();
+                move || {
+                    source_document.with(|_| ());
+                    let total = block_offsets.with(|o| o.last().copied().unwrap_or(0));
+                    let pending = parsed.pending.get();
+                    stream.sync_document(total, pending);
+                }
+            });
+
+            let first_active_block = computed({
+                let stream = stream.clone();
+                move || {
+                    stream.frame.get()?;
+                    let settled = stream.settled_before();
+                    block_offsets.with(|offsets| {
+                        let count = offsets.len().saturating_sub(1);
+                        if count == 0 {
+                            return None;
+                        }
+                        let idx = offsets[1..].partition_point(|&end| end <= settled);
+                        (idx < count).then_some(idx)
+                    })
+                }
+            });
+            let row_stream = stream.clone();
+            let render_row = move |item: ReadSignal<DocumentRow>,
+                                   plugins: Rc<MarkdownPlugins>,
+                                   choices: BlockChoices,
+                                   found: Found,
+                                   blocks: Rows| {
+                let mut cx = Cx::read(
+                    &props,
+                    cx,
+                    plugins,
+                    parsed,
+                    choices,
+                    math_loaded,
+                    found,
+                    row_stream.clone(),
+                );
+                match item.get_untracked() {
+                    DocumentRow::Block(_, index, initial) => {
+                        let heading = !virtualized && matches!(*initial, Block::Heading { .. });
+                        let root = element_ref();
+                        blocks.borrow_mut().insert(
+                            index,
+                            MountedRow {
+                                root,
+                                heading_y: None,
+                            },
+                        );
+                        let rows = blocks.clone();
+                        cleanup(move || {
+                            let mut blocks = rows.borrow_mut();
+                            if blocks.get(&index).is_some_and(|row| row.root == root) {
+                                blocks.remove(&index);
+                            }
+                        });
+                        cx.stream_active = Some(computed(move || {
+                            first_active_block.get().is_some_and(|first| index >= first)
+                        }));
+                        cx.stream_block_start = Some(computed(move || {
+                            block_offsets.with(|offsets| offsets.get(index).copied().unwrap_or(0))
+                        }));
+                        let last = computed(move || visible.with(|v| v.last() == Some(&index)));
+                        let before = computed(move || {
+                            let prev = visible.with(|v| {
+                                v.binary_search(&index)
+                                    .ok()
+                                    .and_then(|pos| pos.checked_sub(1))
+                                    .and_then(|p| v.get(p).copied())
+                            });
+                            document.with(|d| Before::of(prev.and_then(|i| d.blocks.get(i))))
+                        });
+                        let block = computed(move || match item.get() {
+                            DocumentRow::Block(_, _, block) => *block,
+                            DocumentRow::Footnotes => unreachable!(),
+                        });
+                        view()
+                            .__pass_position(true)
+                            .element_ref(&root)
+                            .when(heading, |v| {
+                                v.on_layout(move |frame: &Bounds<Points>| {
+                                    if let Some(row) = blocks.borrow_mut().get_mut(&index)
+                                        && row.root == root
+                                    {
+                                        row.heading_y = Some(frame.origin.y);
+                                    }
+                                })
+                            })
+                            .child(cx.block(block, index.to_string(), last, before))
+                            .into_element()
+                    }
+                    DocumentRow::Footnotes => {
+                        cx.footnotes(computed(move || document.with(|d| d.footnotes.clone())))
+                    }
+                }
+            };
+            let row_gap = || {
+                if is_terminal() {
+                    nsh_core::element::cell_size()
+                        .map_or_else(crate::terminal::cell_height, |c| c.height)
+                } else {
+                    px(BLOCK_GAP)
+                }
+            };
+            let row_plugins = plugins.clone();
+            let row_found = row_found.clone();
+            let row_blocks = row_blocks.clone();
+            let reported = reported.clone();
+            if virtualized {
+                let count = computed(move || {
+                    visible.with(Vec::len) + document.with(|d| usize::from(!d.footnotes.is_empty()))
+                });
+                list(count, move |at| {
+                    let rows = computed(move || {
+                        let slot = at.index();
+                        let indices = visible.get();
+                        document.with(|d| {
+                            indices
+                                .get(slot)
+                                .and_then(|&index| {
+                                    d.blocks.get(index).cloned().map(|block| {
+                                        DocumentRow::Block(d.kind, index, Box::new(block))
+                                    })
+                                })
+                                .or_else(|| {
+                                    (slot == indices.len() && !d.footnotes.is_empty())
+                                        .then_some(DocumentRow::Footnotes)
+                                })
+                                .into_iter()
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                    let plugins = row_plugins.clone();
+                    let choices = choices.clone();
+                    let found = row_found.clone();
+                    let blocks = row_blocks.clone();
+                    let render_row = render_row.clone();
+                    each(rows, DocumentRow::key, move |item, _| {
+                        // A cell follows Position. This owner instead follows the
+                        // logical block, so its old callbacks cannot address a row
+                        // that the cell starts showing later.
+                        view().__pass_position(true).child(render_row(
+                            item,
+                            plugins.clone(),
+                            choices.clone(),
+                            found.clone(),
+                            blocks.clone(),
+                        ))
+                    })
+                })
+                .element_ref(&list_ref)
+                .viewport(ListViewport::Parent)
+                .on_viewable_items_change({
+                    let last_visible = Cell::new(None::<TextViewVisibleBlocksEvent>);
+                    move |v: &ViewableItems| {
+                        let event = visible.with_untracked(|indices| {
+                            let (first_block, last_block) = match v.viewable {
+                                Some((first, last)) if first < indices.len() => {
+                                    let hi = last.min(indices.len() - 1);
+                                    (Some(indices[first] as u32), Some(indices[hi] as u32))
+                                }
+                                _ => (None, None),
+                            };
+                            TextViewVisibleBlocksEvent {
+                                first_block,
+                                last_block,
+                            }
+                        });
+                        if last_visible.get() != Some(event) {
+                            last_visible.set(Some(event));
+                            cx.emit(TextViewEvent::VisibleBlocksChange(event));
+                        }
+                    }
+                })
+                .source_rows(move || {
+                    // The live domain may be longer than this worker publication.
+                    // Neither the repaired parser input nor an admitted old prefix
+                    // may claim the current source's complete byte coverage.
+                    let source = props.markdown.get()?;
+                    let id = props.source_id.get()?;
+                    let offset = props.source_offset.get();
+                    let indices = visible.get();
+                    document.with(|projection| {
+                        let mut rows = ListSourceRows::default();
+                        rows.id = Arc::from(id.as_str());
+                        rows.source_len = offset.saturating_add(source.len() as u64);
+                        rows.projection_len = offset.saturating_add(projection.raw_len);
+                        rows.provisional =
+                            parsed.pending.get() || rows.projection_len < rows.source_len;
+                        if indices.len() == projection.blocks.len() {
+                            rows.rows = projection.rows.clone();
+                        } else {
+                            let mut mapped = Vec::with_capacity(
+                                indices.len() + usize::from(!projection.footnotes.is_empty()),
+                            );
+                            for index in indices {
+                                mapped
+                                    .push(projection.rows.get(index).cloned().unwrap_or_default());
+                            }
+                            if !projection.footnotes.is_empty() {
+                                mapped.push(projection.rows.last().cloned().unwrap_or_default());
+                            }
+                            rows.rows = mapped.into();
+                        }
+                        if offset != 0 {
+                            for ranges in Arc::make_mut(&mut rows.rows) {
+                                for range in ranges {
+                                    range.start = range.start.saturating_add(offset);
+                                    range.end = range.end.saturating_add(offset);
+                                }
+                            }
+                        }
+                        Some(Arc::new(rows))
+                    })
+                })
+                .content_style(move || {
+                    props
+                        .content_style
+                        .get()
+                        .unwrap_or_else(|| ListContentStyle {
+                            row_gap: row_gap(),
+                            ..ListContentStyle::default()
+                        })
+                })
+                .when_some(text_menu.clone(), |v, menu| v.on_context_menu(menu))
+                .flex_col()
+                .keys(move || {
                     let indices = visible.get();
                     document.with(|d| {
                         indices
-                            .get(slot)
-                            .and_then(|&index| {
+                            .into_iter()
+                            .filter_map(|index| {
                                 d.blocks
                                     .get(index)
-                                    .cloned()
-                                    .map(|block| DocumentRow::Block(d.kind, index, Box::new(block)))
+                                    .map(|block| DocumentRowKey::block(d.kind, index, block))
                             })
-                            .or_else(|| {
-                                (slot == indices.len() && !d.footnotes.is_empty())
-                                    .then_some(DocumentRow::Footnotes)
-                            })
-                            .into_iter()
+                            .chain((!d.footnotes.is_empty()).then_some(DocumentRowKey::Footnotes))
                             .collect::<Vec<_>>()
                     })
-                });
-                let plugins = row_plugins.clone();
-                let choices = choices.clone();
-                let found = row_found.clone();
-                let blocks = row_blocks.clone();
-                let render_row = render_row.clone();
-                each(rows, DocumentRow::key, move |item, _| {
-                    // A cell follows Position. This owner instead follows the
-                    // logical block, so its old callbacks cannot address a row
-                    // that the cell starts showing later.
-                    view().__pass_position(true).child(render_row(
-                        item,
-                        plugins.clone(),
-                        choices.clone(),
-                        found.clone(),
-                        blocks.clone(),
-                    ))
                 })
-            })
-            .element_ref(&list_ref)
-            .viewport(ListViewport::Parent)
-            .on_viewable_items_change({
-                let last_visible = Cell::new(None::<TextViewVisibleBlocksEvent>);
-                move |v: &ViewableItems| {
-                    let event = visible.with_untracked(|indices| {
-                        let (first_block, last_block) = match v.viewable {
-                            Some((first, last)) if first < indices.len() => {
-                                let hi = last.min(indices.len() - 1);
-                                (Some(indices[first] as u32), Some(indices[hi] as u32))
-                            }
-                            _ => (None, None),
-                        };
-                        TextViewVisibleBlocksEvent {
-                            first_block,
-                            last_block,
-                        }
-                    });
-                    if last_visible.get() != Some(event) {
-                        last_visible.set(Some(event));
-                        cx.emit(TextViewEvent::VisibleBlocksChange(event));
-                    }
-                }
-            })
-            .source_rows(move || {
-                // The live domain may be longer than this worker publication.
-                // Neither the repaired parser input nor an admitted old prefix
-                // may claim the current source's complete byte coverage.
-                let source = props.markdown.get()?;
-                let id = props.source_id.get()?;
-                let offset = props.source_offset.get();
-                let indices = visible.get();
-                document.with(|projection| {
-                    let mut rows = ListSourceRows::default();
-                    rows.id = Arc::from(id.as_str());
-                    rows.source_len = offset.saturating_add(source.len() as u64);
-                    rows.projection_len = offset.saturating_add(projection.raw_len);
-                    rows.provisional =
-                        parsed.pending.get() || rows.projection_len < rows.source_len;
-                    if indices.len() == projection.blocks.len() {
-                        rows.rows = projection.rows.clone();
-                    } else {
-                        let mut mapped = Vec::with_capacity(
-                            indices.len() + usize::from(!projection.footnotes.is_empty()),
-                        );
-                        for index in indices {
-                            mapped.push(projection.rows.get(index).cloned().unwrap_or_default());
-                        }
-                        if !projection.footnotes.is_empty() {
-                            mapped.push(projection.rows.last().cloned().unwrap_or_default());
-                        }
-                        rows.rows = mapped.into();
-                    }
-                    if offset != 0 {
-                        for ranges in Arc::make_mut(&mut rows.rows) {
-                            for range in ranges {
-                                range.start = range.start.saturating_add(offset);
-                                range.end = range.end.saturating_add(offset);
-                            }
-                        }
-                    }
-                    Some(Arc::new(rows))
-                })
-            })
-            .content_style(move || {
-                props
-                    .content_style
-                    .get()
-                    .unwrap_or_else(|| ListContentStyle {
-                        row_gap: row_gap(),
-                        ..ListContentStyle::default()
-                    })
-            })
-            .when_some(text_menu.clone(), |v, menu| v.on_context_menu(menu))
-            .flex_col()
-            .keys(move || {
-                let indices = visible.get();
-                document.with(|d| {
-                    indices
-                        .into_iter()
-                        .filter_map(|index| {
-                            d.blocks
-                                .get(index)
-                                .map(|block| DocumentRowKey::block(d.kind, index, block))
-                        })
-                        .chain((!d.footnotes.is_empty()).then_some(DocumentRowKey::Footnotes))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .text_size(px(BODY_SIZE))
-            .line_height(px(BODY_SIZE * BODY_LINE))
-            .text_color(move || theme().foreground)
-            // Parent mode contributes these mounted texts to the surrounding
-            // reader and selection area; it owns no independent scroll offset.
-            .accessibility_state({
-                let busy = stream.busy;
-                move || AccessibilityState {
-                    busy: busy.get(),
-                    ..AccessibilityState::default()
-                }
-            })
-            .selectable(props.selectable)
-            .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
-                *reported.borrow_mut() = Reported {
-                    text: e.text.clone(),
-                    start: e.start,
-                };
-                cx.emit(TextViewEvent::SelectionChange(TextViewSelectionEvent {
-                    text: e.text.clone().into(),
-                    start: e.start,
-                    bounds: e.bounds,
-                    page_bounds: e.page_bounds,
-                    dragging: e.dragging,
-                }));
-            })
-            .map(|mut el| {
-                if let Some(parts) = use_context::<TextViewParts>() {
-                    let style = std::mem::take(el.style());
-                    *el.style() = parts.refine(Part::Root, style);
-                }
-                el
-            })
-            .app_class(move || props.classes.with(|c| c.root.clone()))
-            .inline_style(move || {
-                props
-                    .styles
-                    .with(|s| s.root.as_ref().map(|s| s.0.clone()).unwrap_or_default())
-            })
-            .into_element()
-        } else {
-            let rows = computed(move || {
-                let indices = visible.get();
-                document.with(|d| {
-                    indices
-                        .into_iter()
-                        .filter_map(|index| {
-                            d.blocks
-                                .get(index)
-                                .cloned()
-                                .map(|block| DocumentRow::Block(d.kind, index, Box::new(block)))
-                        })
-                        .chain((!d.footnotes.is_empty()).then_some(DocumentRow::Footnotes))
-                        .collect::<Vec<_>>()
-                })
-            });
-            view()
-                .when_some(text_menu.clone(), |v, menu| v.on_context_menu(menu))
-                .flex_col()
-                .gap(move || Length::from(row_gap()))
-                .text_size(px(BODY_SIZE))
-                .line_height(px(BODY_SIZE * BODY_LINE))
-                .text_color(move || theme().foreground)
+                // Parent mode contributes these mounted texts to the surrounding
+                // reader and selection area; it owns no independent scroll offset.
                 .accessibility_state({
                     let busy = stream.busy;
                     move || AccessibilityState {
                         busy: busy.get(),
                         ..AccessibilityState::default()
-                    }
-                })
-                .accessibility_live_region({
-                    let announced = stream.announced;
-                    move || {
-                        if announced.get() {
-                            nsh_core::LiveRegion::Polite
-                        } else {
-                            nsh_core::LiveRegion::None
-                        }
                     }
                 })
                 .selectable(props.selectable)
@@ -1337,22 +1276,87 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         .styles
                         .with(|s| s.root.as_ref().map(|s| s.0.clone()).unwrap_or_default())
                 })
-                .child(each(rows, DocumentRow::key, {
-                    let found = row_found.clone();
-                    let blocks = row_blocks.clone();
-                    move |item, _| {
-                        render_row(
-                            item,
-                            row_plugins.clone(),
-                            choices.clone(),
-                            found.clone(),
-                            blocks.clone(),
-                        )
-                    }
-                }))
                 .into_element()
-        }
-    })
+            } else {
+                let rows = computed(move || {
+                    let indices = visible.get();
+                    document.with(|d| {
+                        indices
+                            .into_iter()
+                            .filter_map(|index| {
+                                d.blocks
+                                    .get(index)
+                                    .cloned()
+                                    .map(|block| DocumentRow::Block(d.kind, index, Box::new(block)))
+                            })
+                            .chain((!d.footnotes.is_empty()).then_some(DocumentRow::Footnotes))
+                            .collect::<Vec<_>>()
+                    })
+                });
+                view()
+                    .when_some(text_menu.clone(), |v, menu| v.on_context_menu(menu))
+                    .flex_col()
+                    .gap(move || Length::from(row_gap()))
+                    .accessibility_state({
+                        let busy = stream.busy;
+                        move || AccessibilityState {
+                            busy: busy.get(),
+                            ..AccessibilityState::default()
+                        }
+                    })
+                    .accessibility_live_region({
+                        let announced = stream.announced;
+                        move || {
+                            if announced.get() {
+                                nsh_core::LiveRegion::Polite
+                            } else {
+                                nsh_core::LiveRegion::None
+                            }
+                        }
+                    })
+                    .selectable(props.selectable)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        *reported.borrow_mut() = Reported {
+                            text: e.text.clone(),
+                            start: e.start,
+                        };
+                        cx.emit(TextViewEvent::SelectionChange(TextViewSelectionEvent {
+                            text: e.text.clone().into(),
+                            start: e.start,
+                            bounds: e.bounds,
+                            page_bounds: e.page_bounds,
+                            dragging: e.dragging,
+                        }));
+                    })
+                    .map(|mut el| {
+                        if let Some(parts) = use_context::<TextViewParts>() {
+                            let style = std::mem::take(el.style());
+                            *el.style() = parts.refine(Part::Root, style);
+                        }
+                        el
+                    })
+                    .app_class(move || props.classes.with(|c| c.root.clone()))
+                    .inline_style(move || {
+                        props
+                            .styles
+                            .with(|s| s.root.as_ref().map(|s| s.0.clone()).unwrap_or_default())
+                    })
+                    .child(each(rows, DocumentRow::key, {
+                        let found = row_found.clone();
+                        let blocks = row_blocks.clone();
+                        move |item, _| {
+                            render_row(
+                                item,
+                                row_plugins.clone(),
+                                choices.clone(),
+                                found.clone(),
+                                blocks.clone(),
+                            )
+                        }
+                    }))
+                    .into_element()
+            }
+        }))
 }
 
 #[derive(Clone, PartialEq)]
@@ -1745,11 +1749,11 @@ impl Cx {
     }
 
     /// `tex` typeset, when it can be now.
-    fn formula(&self, tex: &str, display: bool, size: f32) -> Option<AnyElement> {
+    fn formula(&self, tex: &str, display: bool) -> Option<AnyElement> {
         if !super::formula::ready(self.math_loaded) {
             return None;
         }
-        super::formula::formula(tex, display, size)
+        super::formula::formula(tex, display)
     }
 
     /// What a press on a link to `url` does: reported, and opened outside
@@ -2434,16 +2438,14 @@ impl Cx {
         &self,
         (ordered, start, loose, indent): (bool, u32, bool, ListIndent),
         item: &ListItem,
-        i: usize,
-        total: usize,
-        depth: u8,
+        (i, total, depth): (usize, usize, u8),
         item_key: &str,
         last: bool,
     ) -> View {
         let task = item.checked.is_some();
         let done = item.checked == Some(true);
         let address = task.then(|| self.choices.address(item_key));
-        let marker = self.list_marker(ordered, start, total, i, item, address.as_ref(), depth);
+        let marker = self.list_marker((ordered, start, total, i), item, address.as_ref(), depth);
         let (before, inside) = if task {
             (Some(marker), None)
         } else {
@@ -2552,9 +2554,7 @@ impl Cx {
                 self.list_static_item(
                     (ordered, start, loose, indent),
                     &items[i],
-                    i,
-                    total,
-                    depth,
+                    (i, total, depth),
                     &format!("{key}.{i}"),
                     tail && i + 1 == total,
                 )
@@ -2666,9 +2666,7 @@ impl Cx {
                         let el = item_cx.list_static_item(
                             (shape.0, shape.1, shape.2, ListIndent::Reactive(indent)),
                             &r.item,
-                            r.index,
-                            r.index + 1,
-                            depth,
+                            (r.index, r.index + 1, depth),
                             &format!("{key}.{}", r.index),
                             r.tail,
                         );
@@ -2875,10 +2873,7 @@ impl Cx {
                             _ => unreachable!(),
                         };
                         marker_cx.list_marker(
-                            ordered,
-                            start,
-                            total,
-                            index.get(),
+                            (ordered, start, total, index.get()),
                             &item.get().1,
                             address.as_ref(),
                             depth,
@@ -2944,10 +2939,7 @@ impl Cx {
 
     fn list_marker(
         &self,
-        ordered: bool,
-        start: u32,
-        total: usize,
-        index: usize,
+        (ordered, start, total, index): (bool, u32, usize, usize),
         item: &ListItem,
         address: Option<&ChoiceAddress>,
         depth: u8,
@@ -3237,23 +3229,37 @@ impl Cx {
                 // the view. In a text, as the one thing in its line, so a
                 // selection takes it in as it does an inline formula
                 // (#2121).
-                None if let Some(formula) = self.formula(tex, true, BODY_SIZE * 1.1) => self
-                    .attachment(
-                        self.part(
-                            scroll().horizontal().scrollbar(false).child(
+                None if let Some(formula) = self.formula(tex, true) => {
+                    let formula_box = view()
+                        .flex_row()
+                        .align_middle()
+                        .label(tex.clone())
+                        .child(formula);
+                    let line = if source.is_empty() {
+                        text("")
+                            .when(self.selectable, |t| t.select_text())
+                            .child(formula_box)
+                            .into_element()
+                    } else {
+                        self.attachment(formula_box.into_element(), source)
+                    };
+                    self.part(
+                        scroll()
+                            .horizontal()
+                            .scrollbar(false)
+                            .text_size(relative(1.1))
+                            .child(
                                 view()
                                     .flex_row()
                                     .justify_center()
                                     .min_w(relative(1.0))
                                     .py(px(BODY_SIZE * 0.25))
-                                    .label(tex.clone())
-                                    .child(formula),
+                                    .child(line),
                             ),
-                            Part::MathBlock,
-                        )
-                        .into_element(),
-                        source,
-                    ),
+                        Part::MathBlock,
+                    )
+                    .into_element()
+                }
                 // TeX it cannot read: in a box as a code block's, as gpui-kit
                 // shows a formula it has no renderer for.
                 None => self
@@ -3381,6 +3387,17 @@ impl Cx {
                 .any(|a| a.id.as_ref() == "wrap"),
         );
         let props = self.props;
+        let zoom_id = {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+        let zoom_source = computed(move || {
+            props
+                .code_block_zoom
+                .get()
+                .then(|| Arc::<str>::from(format!("nsh-code-{zoom_id}")))
+        });
         let actions = computed(move || props.code_block_actions.get());
         let action_cx = self.clone();
         let action_key = key.to_owned();
@@ -3407,7 +3424,14 @@ impl Cx {
                 move |action, _| {
                     let action = computed(move || action.get());
                     let key = format!("{action_key}.{}", action.get_untracked().id);
-                    action_cx.code_action_live(action, code, wrapped, &key, &action_key)
+                    action_cx.code_action_live(
+                        action,
+                        code,
+                        wrapped,
+                        &key,
+                        &action_key,
+                        zoom_source,
+                    )
                 },
             ));
         let app_highlighter = self.highlighter.is_some();
@@ -3441,6 +3465,7 @@ impl Cx {
         let cx = self.clone();
         self.part(
             view()
+                .shared_element(move || zoom_source.get())
                 .flex_col()
                 .direction(LayoutDirection::Ltr)
                 .rounded(px(8.0))
@@ -3713,6 +3738,7 @@ impl Cx {
         wrapped: Signal<bool>,
         key: &str,
         choice_key: &str,
+        zoom_source: Memo<Option<Arc<str>>>,
     ) -> AnyElement {
         let scope = self.scope;
         let owner = Owner::current();
@@ -3794,6 +3820,7 @@ impl Cx {
                 scope.emit(TextViewEvent::CodeBlockAction(TextViewCodeActionEvent {
                     id: id.clone(),
                     code,
+                    zoom_source: zoom_source.get_untracked().map(SharedString::from),
                 }));
             })
             .child(icon)
@@ -4050,9 +4077,11 @@ impl Cx {
             }
             None => {
                 let t = self.paragraph(content, key, end);
+                // A stretched paragraph typesets at the final width before its animated
+                // frame gets there, clipping the last glyphs. Move the text box instead.
                 match align {
-                    ColumnAlign::Center => t.text_center(),
-                    ColumnAlign::Right => t.text_right(),
+                    ColumnAlign::Center => t.text_center().mx(auto()),
+                    ColumnAlign::Right => t.text_right().ml(auto()),
                     ColumnAlign::Left => t.text_left(),
                     ColumnAlign::None => t,
                 }
@@ -4393,7 +4422,7 @@ impl Cx {
                         .into_element(),
                     // Typeset in the line, its middle on the text's; a copy
                     // of the text keeps its source in place.
-                    None => match self.formula(tex, false, BODY_SIZE) {
+                    None => match self.formula(tex, false) {
                         Some(formula) => self
                             .part(
                                 view()

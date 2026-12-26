@@ -60,7 +60,25 @@ import type { SettingsOperations } from './settingsOperations';
 import { contributionTitle } from './plugins/context';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { inlineTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
+import {
+  inlineTitleBar,
+  PANEL_INSET,
+  panelTopInset,
+  sidebarIconSize,
+  sidebarRowHeight,
+  TITLE_BAR_HEIGHT,
+  topChromeBar,
+  usableWidth,
+  windowDrag,
+} from './chrome';
+import {
+  BROWSER_MAX,
+  BROWSER_MIN,
+  CONTROL_RADIUS,
+  DEFAULT_SIDEBAR_WIDTH,
+  insetLayout,
+  PAGE_RADIUS,
+} from './sideCardLayout';
 import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
@@ -75,7 +93,9 @@ import {
   isChannelSettingsContribution,
 } from './channelSettingsCore';
 import { parseImportSettingsPage } from './importConversationCore';
+import { groupSettingsPages, type SettingsSectionGroupId } from './settingsPageOrder';
 import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
+import { hasSystemPermissionsPage } from './systemPermissionsCore';
 import {
   SettingsSearch,
   SettingsButton,
@@ -84,7 +104,7 @@ import {
   settingsColumnStyle,
   settingsColumnWidth,
   settingsGutter,
-  settingsInset,
+  settingsHeaderInset,
   settingsWideColumnWidth,
 } from './SettingsPage';
 import {
@@ -94,15 +114,30 @@ import {
   captionTextStyle,
   controlStyle,
   controlDisabledStyle,
+  layered,
+  lineWidth,
   motion,
-  quietActiveStyle,
   radius,
-  selectedRowStyle,
+  sectionHeaderTextStyle,
+  sidebarLabelStyle,
+  sidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
   stateLayer,
   textTooltip,
   fontWeights,
   pageTitleTextStyle,
 } from './ui';
+
+const sectionGroupLabel = (id: SettingsSectionGroupId) => {
+  switch (id) {
+    case 'application':
+      return tr('Application');
+    case 'agent':
+      return tr('Agent');
+    case 'connections':
+      return tr('Connections');
+  }
+};
 
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
@@ -189,13 +224,14 @@ export function ModelSettings(props: {
   route: Signal<SettingsRoute | null>;
   defaultRoute: SettingsRoute;
   operations: SettingsOperations;
+  canManageHost(): Promise<boolean>;
 }) {
   const runtime = props.context.runtime;
   const operations = props.operations;
   const navigation = signal<Registration | null>(null);
   const rail = () => windowSize().width >= 880 && !compact();
   // A quick tool's own page sits under Quick tools, beside its commands, as in the launcher; Quick
-  // tools comes last, after Maka's own pages.
+  // tools sits in the Application group right after General.
   const quickTool = (item: UiContributionRef) =>
     runtime
       .contributions()
@@ -205,7 +241,38 @@ export function ModelSettings(props: {
           tool.declaration.contract === quickToolView.id &&
           sameValue(tool.instance.instance, item.instance.instance),
       );
-  const pages = computed(() => {
+  const management = signal<boolean | null>(null);
+  effect(() => {
+    management.set(null);
+    if (!runtime.ready()) return;
+    if (
+      !runtime
+        .settings()
+        .some(
+          (item) =>
+            item.id === 'remote-access' &&
+            sameValue(item.instance.instance, props.context.instance),
+        )
+    ) {
+      management.set(false);
+      return;
+    }
+    let current = true;
+    void props.canManageHost().then(
+      (allowed) => {
+        if (current) management.set(allowed);
+      },
+      (error) => {
+        if (!current) return;
+        management.set(false);
+        console.warn('Could not check Host management permission:', error);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  });
+  const groupedPages = computed(() => {
     const localTarget = props.input.isLocalTarget?.() ?? true;
     const shown = runtime
       .settings()
@@ -213,23 +280,22 @@ export function ModelSettings(props: {
         (item) =>
           !quickTool(item) &&
           !isChannelSettingsContribution(item) &&
+          (item.id !== 'remote-access' ||
+            management() ||
+            !sameValue(item.instance.instance, props.context.instance)) &&
           (localTarget ||
-            (item.id !== 'remote-access' &&
-              item.id !== 'system-permissions' &&
-              item.id !== 'dictation') ||
+            (item.id !== 'system-permissions' && item.id !== 'dictation') ||
             !sameValue(item.instance.instance, props.context.instance)) &&
           (item.id !== 'dictation' ||
             !sameValue(item.instance.instance, props.context.instance) ||
             supportsDictation()) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
-            (platform.os === 'macos' && platform.idiom !== 'terminal')),
+            hasSystemPermissionsPage(platform)),
       );
-    return [
-      ...shown.filter((item) => item.id !== quickToolsSettings),
-      ...shown.filter((item) => item.id === quickToolsSettings),
-    ];
+    return groupSettingsPages(shown, props.context.instance, quickToolsSettings);
   });
+  const pages = computed(() => groupedPages().flatMap((group) => group.items));
   const contributed = computed(() => pages().find((item) => matches(item, props.route())));
   const page = () => {
     const registered = navigation();
@@ -244,6 +310,7 @@ export function ModelSettings(props: {
   effect(() => {
     if (!runtime.ready() || contributed()) return;
     const requested = props.route();
+    if (requested?.id === 'remote-access' && management() === null) return;
     const channelMatch = requested
       ? runtime
           .settings()
@@ -400,9 +467,31 @@ export function ModelSettings(props: {
       cleanup(keymap.bind(key, () => move(delta), { when: 'always', repeat: true }));
     cleanup(keymap.bind('escape', clearSearch, { when: 'always' }));
   });
+  const railPadding = () => (terminal ? 8 : 16);
+  const railWidth = () => {
+    const raw = props.input.sidebarWidth?.();
+    const requested = raw !== undefined && Number.isFinite(raw) ? raw : DEFAULT_SIDEBAR_WIDTH;
+    if (terminal) return Math.min(BROWSER_MAX, Math.max(BROWSER_MIN, requested));
+    const layout = insetLayout(usableWidth(), requested, 0, false);
+    return Math.min(BROWSER_MAX, Math.max(BROWSER_MIN, layout.navigationWidth));
+  };
+  const sidebarRowHover = (selected: boolean) => ({
+    backgroundColor: selected
+      ? terminal
+        ? C.raised
+        : sidebarSelectedUsesSheet()
+          ? layered(C.sheet, 'hover')
+          : stateLayer('selected')
+      : stateLayer('quiet'),
+  });
+  const sidebarRowActive = (selected: boolean) => ({
+    backgroundColor:
+      selected && sidebarSelectedUsesSheet() ? layered(C.sheet, 'press') : stateLayer('press'),
+  });
   const searchBox = () => (
-    <View style={{ paddingHorizontal: terminal || !rail() ? 8 : 12, gap: 4 }}>
+    <View style={{ paddingHorizontal: !rail() ? 8 : railPadding(), gap: 4 }}>
       <SettingsSearch
+        sidebar={!terminal}
         label={tr('Search settings')}
         composing={composing.set}
         onFocus={() => searchFocused.set(true)}
@@ -421,33 +510,41 @@ export function ModelSettings(props: {
           contentStyle={{ gap: terminal ? 0 : 2, paddingTop: terminal ? 0 : 2 }}
         >
           <Each of={results()} key={resultKey}>
-            {(row) => (
-              <Button
-                ref={(node) => {
-                  const key = resultKey(row());
-                  resultNodes.set(key, node);
-                  cleanup(() => resultNodes.delete(key));
-                }}
-                surface="subtle"
-                selected={activeResult() === row()}
-                selectedStyle={selectedRowStyle()}
-                onPress={() => jump(row())}
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 6,
-                  borderRadius: terminal ? 0 : radius(8),
-                }}
-              >
-                <Text
-                  style={[
-                    { ...captionTextStyle, color: C.text },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
+            {(row) => {
+              const selected = () => activeResult() === row();
+              return (
+                <Button
+                  ref={(node) => {
+                    const key = resultKey(row());
+                    resultNodes.set(key, node);
+                    cleanup(() => resultNodes.delete(key));
+                  }}
+                  selected={selected()}
+                  onPress={() => jump(row())}
+                  style={{
+                    minHeight: terminal ? 16 : sidebarRowHeight(),
+                    justifyContent: 'center',
+                    paddingHorizontal: 8,
+                    paddingVertical: terminal ? 0 : 4,
+                    borderRadius: terminal ? 0 : radius(CONTROL_RADIUS),
+                    ...(selected()
+                      ? sidebarSelectedRowStyle()
+                      : { backgroundColor: 'transparent' }),
+                  }}
+                  hoverStyle={sidebarRowHover(selected())}
+                  activeStyle={sidebarRowActive(selected())}
                 >
-                  {[row().group, row().title].filter(Boolean).join(' › ')}
-                </Text>
-              </Button>
-            )}
+                  <Text
+                    style={[
+                      { ...sidebarLabelStyle, color: C.text },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {[row().group, row().title].filter(Boolean).join(' › ')}
+                  </Text>
+                </Button>
+              );
+            }}
           </Each>
           <If when={!results().length}>
             <Text
@@ -611,7 +708,13 @@ export function ModelSettings(props: {
         ...controlStyle(),
         ...(terminal
           ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
-          : { paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius(8) }),
+          : {
+              minHeight: sidebarRowHeight(),
+              height: sidebarRowHeight(),
+              paddingHorizontal: 8,
+              paddingVertical: 0,
+              borderRadius: radius(CONTROL_RADIUS),
+            }),
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'flex-start',
@@ -620,11 +723,11 @@ export function ModelSettings(props: {
       }}
       disabledStyle={controlDisabledStyle}
     >
-      <Icon name="back" color={C.secondary} />
+      <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
       <Text
         style={[
           {
-            ...captionTextStyle,
+            ...sidebarLabelStyle,
             color: C.secondary,
             ...(fullWidth ? { flex: 1, minWidth: 0 } : {}),
           },
@@ -635,61 +738,86 @@ export function ModelSettings(props: {
       </Text>
     </Button>
   );
+  const renderSectionButton = (item: () => UiContributionRef) => {
+    const selected = () => contributed()?.key === item().key;
+    return (
+      <Button
+        accessibilityLabel={tr('Settings section {section}', {
+          section: contributionTitle(item()),
+        })}
+        disabled={busy()}
+        selected={selected()}
+        onPress={inputAction(choose, {
+          from: contributed()?.key ?? null,
+          to: item().key,
+        })}
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'flex-start',
+          gap: 8,
+          ...(terminal
+            ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
+            : {
+                minHeight: sidebarRowHeight(),
+                height: sidebarRowHeight(),
+                paddingHorizontal: rail() ? 8 : 12,
+                paddingVertical: 0,
+                borderRadius: radius(CONTROL_RADIUS),
+              }),
+          ...(selected() ? sidebarSelectedRowStyle() : { backgroundColor: 'transparent' }),
+        }}
+        hoverStyle={sidebarRowHover(selected())}
+        activeStyle={sidebarRowActive(selected())}
+        disabledStyle={controlDisabledStyle}
+      >
+        <Icon
+          name={Object.hasOwn(sectionIcons, item().id) ? sectionIcons[item().id]! : 'settings'}
+          size={sidebarIconSize()}
+          color={selected() ? C.text : C.secondary}
+          filled={selected()}
+        />
+        <Text
+          style={[
+            {
+              minWidth: 0,
+              flexShrink: 1,
+              ...sidebarLabelStyle,
+              fontWeight: selected() ? fontWeights.medium : undefined,
+              color: selected() ? C.text : C.secondary,
+            },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
+        >
+          {contributionTitle(item())}
+        </Text>
+      </Button>
+    );
+  };
   const sectionButtons = () => (
     <Each of={pages()} key={(item) => item.key}>
-      {(item) => (
-        <Button
-          accessibilityLabel={tr('Settings section {section}', {
-            section: contributionTitle(item()),
-          })}
-          disabled={busy()}
-          selected={contributed()?.key === item().key}
-          onPress={inputAction(choose, {
-            from: contributed()?.key ?? null,
-            to: item().key,
-          })}
-          style={{
-            ...controlStyle(),
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'flex-start',
-            gap: 8,
-            ...(terminal
-              ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
-              : {
-                  paddingHorizontal: rail() ? 8 : 12,
-                  paddingVertical: 6,
-                  borderRadius: radius(8),
-                }),
-          }}
-          selectedStyle={selectedRowStyle()}
-          hoverStyle={{
-            backgroundColor: stateLayer(contributed()?.key === item().key ? 'selected' : 'quiet'),
-          }}
-          activeStyle={quietActiveStyle()}
-          disabledStyle={controlDisabledStyle}
-        >
-          <Icon
-            name={Object.hasOwn(sectionIcons, item().id) ? sectionIcons[item().id]! : 'settings'}
-            size={16}
-            color={contributed()?.key === item().key ? C.text : C.secondary}
-            filled={contributed()?.key === item().key}
-          />
-          <Text
-            style={[
-              {
-                minWidth: 0,
-                flexShrink: 1,
-                ...captionTextStyle,
-                fontWeight: contributed()?.key === item().key ? fontWeights.medium : undefined,
-                color: contributed()?.key === item().key ? C.text : C.secondary,
-              },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
-          >
-            {contributionTitle(item())}
-          </Text>
-        </Button>
+      {renderSectionButton}
+    </Each>
+  );
+  const groupedSectionButtons = () => (
+    <Each of={groupedPages()} key={(group) => group.id}>
+      {(group, index) => (
+        <View style={{ gap: terminal ? 0 : 2, paddingTop: terminal ? 0 : index() === 0 ? 2 : 10 }}>
+          <If when={!terminal}>
+            <Text
+              style={{
+                ...sectionHeaderTextStyle(),
+                paddingHorizontal: 8,
+                paddingBottom: 2,
+              }}
+            >
+              {sectionGroupLabel(group().id)}
+            </Text>
+          </If>
+          <Each of={group().items} key={(item) => item.key}>
+            {renderSectionButton}
+          </Each>
+        </View>
       )}
     </Each>
   );
@@ -794,10 +922,16 @@ export function ModelSettings(props: {
       >
         <View
           style={{
-            width: 224,
+            width: railWidth(),
             flexShrink: 0,
             backgroundColor: terminal ? C.background : C.chrome,
-            paddingTop: terminal ? 0 : useInlineTitleBar() ? 0 : hasOuterTopChrome() ? 4 : 12,
+            paddingTop: terminal
+              ? 0
+              : useInlineTitleBar() || topChromeBar
+                ? 0
+                : Boolean(props.input.topChrome?.())
+                  ? PANEL_INSET
+                  : panelTopInset(),
             gap: terminal ? 0 : 8,
             ...(terminal ? { borderRightWidth: 1, borderRightColor: C.line } : {}),
           }}
@@ -809,7 +943,7 @@ export function ModelSettings(props: {
           </If>
           <View
             style={{
-              paddingHorizontal: terminal ? 8 : 12,
+              paddingHorizontal: railPadding(),
               ...(terminal ? { paddingBottom: 16 } : {}),
             }}
           >
@@ -819,12 +953,12 @@ export function ModelSettings(props: {
           <Scroll
             style={{ flex: 1, minHeight: 0 }}
             contentStyle={{
-              paddingHorizontal: terminal ? 8 : 12,
-              paddingBottom: terminal ? 16 : 12,
+              paddingHorizontal: railPadding(),
+              paddingBottom: terminal ? 16 : PANEL_INSET,
               gap: terminal ? 0 : 2,
             }}
           >
-            {sectionButtons()}
+            {groupedSectionButtons()}
           </Scroll>
         </View>
       </If>
@@ -834,11 +968,24 @@ export function ModelSettings(props: {
           minWidth: 0,
           minHeight: 0,
           margin: terminal ? 0 : PANEL_INSET,
-          marginLeft: terminal || rail() ? 0 : PANEL_INSET,
-          marginTop: terminal ? 0 : hasOuterTopChrome() ? 0 : rail() ? PANEL_INSET : 0,
+          marginStart: terminal || rail() ? 0 : PANEL_INSET,
+          marginTop:
+            terminal || !rail()
+              ? 0
+              : topChromeBar
+                ? 0
+                : Boolean(props.input.topChrome?.())
+                  ? PANEL_INSET
+                  : panelTopInset(),
           ...(terminal && rail() ? { paddingLeft: 16 } : {}),
-          backgroundColor: terminal ? undefined : C.panel,
-          borderRadius: terminal ? 0 : radius(12),
+          ...(terminal
+            ? {}
+            : {
+                backgroundColor: C.panel,
+                borderRadius: radius(PAGE_RADIUS),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+              }),
           overflow: 'hidden',
         }}
       >
@@ -850,9 +997,11 @@ export function ModelSettings(props: {
               flexDirection: 'row',
               alignItems: 'center',
               gap: 8,
-              minHeight: terminal ? 16 : rail() ? 56 : 52,
-              paddingLeft: headerGutter() + settingsInset,
-              paddingRight: headerGutter(),
+              minHeight: terminal ? 16 : rail() ? 48 : 44,
+              paddingTop: terminal ? 0 : 18,
+              paddingBottom: terminal ? 0 : 8,
+              paddingStart: headerGutter() + settingsHeaderInset,
+              paddingEnd: headerGutter(),
             }}
           >
             <If when={page()?.nested() ?? false}>
@@ -863,7 +1012,7 @@ export function ModelSettings(props: {
                 onPress={inputAction(back, backAction())}
                 style={{
                   ...iconButton(),
-                  marginLeft: terminal ? 0 : -8,
+                  marginStart: terminal ? 0 : -8,
                 }}
               >
                 <Icon name="back" color={C.secondary} />
@@ -923,7 +1072,11 @@ export function ModelSettings(props: {
           </View>
         </If>
         <SettingsPageTransition
-          routeKey={() => `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`}
+          routeKey={() =>
+            page()?.nested()
+              ? `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`
+              : (contributed()?.key ?? '')
+          }
           nested={() => Boolean(page()?.nested())}
         >
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
@@ -932,7 +1085,12 @@ export function ModelSettings(props: {
                 <SettingsAnchorProvider value={() => anchor()}>
                   <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
                     <SettingsDraftFocusProvider value={{}}>
-                      {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                      {(() => {
+                        const current = item();
+                        return untracked(() =>
+                          runtime.render(current, { sessionId: null, input: input(current) }),
+                        );
+                      })()}
                     </SettingsDraftFocusProvider>
                   </SettingsAnchorHighlightProvider>
                 </SettingsAnchorProvider>

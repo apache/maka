@@ -273,15 +273,47 @@ pub(crate) fn area_reports(area: &UIView) -> bool {
         .is_some_and(|view| view.keyboard_target().is_some())
 }
 
+/// Hardware key presses arriving on a focused custom view's hidden
+/// [`crate::input::CustomImeField`] while not composing: runs keymap with
+/// `editing = true`, lets typing keys fall through to `UITextField` (so they
+/// arrive as `onTextInput`), and delivers non-typing keys to `owner`.
+pub(crate) fn custom_ime_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    let Some(target) = view.keyboard_target() else {
+        return false;
+    };
+    if crate::keymap::began(&target, presses, true, false) {
+        return true;
+    }
+    let mtm = view.mtm();
+    let typing = presses.iter().any(|press| {
+        press.key(mtm).is_some_and(|key| {
+            let mods = key.modifierFlags();
+            if mods.intersects(UIKeyModifierFlags::Command | UIKeyModifierFlags::Control) {
+                return false;
+            }
+            let chars = key.characters().to_string();
+            !chars.is_empty() && !chars.chars().all(char::is_control)
+        })
+    });
+    if typing {
+        return false;
+    }
+    reported_began_inner(view, presses, true)
+}
+
 /// [`began`] on `view`, which holds the keyboard (as the first responder,
 /// or through its selectable view's responder).
 fn reported_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    reported_began_inner(view, presses, false)
+}
+
+fn reported_began_inner(view: &NshView, presses: &NSSet<UIPress>, editing: bool) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
     // The app's shortcuts keep their precedence: a press they consume is no
     // raw notification, and a pass-through one is reported and goes on.
-    if crate::keymap::began(&target, presses, false, view.takes_presses()) {
+    if !editing && crate::keymap::began(&target, presses, false, view.takes_presses()) {
         return true;
     }
     let mtm = view.mtm();
@@ -347,7 +379,7 @@ pub(crate) fn ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     view.isFirstResponder() && reported_ended(view, presses)
 }
 
-fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+pub(crate) fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
@@ -388,7 +420,7 @@ pub(crate) fn cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     view.isFirstResponder() && reported_cancelled(view, presses)
 }
 
-fn reported_cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+pub(crate) fn reported_cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };

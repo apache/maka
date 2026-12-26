@@ -136,6 +136,7 @@ desktop::window_state::Display.refresh_rate                     # a refresh rate
 desktop::window_state::Display.scale_factor                     # device pixels per point, a ratio
 desktop::window_state::WindowState.scale_factor                 # device pixels per point, a ratio
 effects::ClipInset::lerp(t)                                      # transition progress (easing curve coordinates, unit square)
+effects::ClipPath::lerp(t)                                       # transition progress (easing curve coordinates, unit square)
 effects::Gradient::lerp(t)                                       # transition progress (easing curve coordinates, unit square)
 effects::Filter::Brightness.0                                    # a filter amount (1 leaves the image as it is)
 effects::Filter::Contrast.0                                      # a filter amount (1 leaves the image as it is)
@@ -173,6 +174,9 @@ input::Pinch::at ->                                              # a scale facto
 input::Press.long_delay                                          # time (milliseconds)
 input::Press::new(long_delay)                                    # time (milliseconds)
 input::TOUCHPAD_IDLE                                             # time (milliseconds)
+input::TapCounter::press(interval)                               # time (milliseconds)
+input::TapCounter::press(time)                                   # time (milliseconds)
+input::TapCounter::tapped(time)                                  # time (milliseconds)
 input::VELOCITY_WINDOW                                           # time (milliseconds)
 input::VelocityTracker::add(time)                                # time (milliseconds)
 input::VelocityTracker::velocity ->                              # a rate or a physical constant of an animation
@@ -190,6 +194,9 @@ input::zoom_factor(notches)                                      # a count of wh
 js::host::Clamped::clamped(max)                                  # a generic number (a JS value, a recorded slot)
 js::host::Clamped::clamped(min)                                  # a generic number (a JS value, a recorded slot)
 js::host::HostInput::as_number ->                                # a generic number (a JS value, a recorded slot)
+mount::FrameCarry.rates                                          # ratios of two lengths
+mount::FrameCarry::carry ->                                      # lengths, or lengths per ms
+mount::FrameCarry::carry(by)                                     # lengths, or lengths per ms
 mount::ImageOptions.fade_ms                                      # time
 mount::ScrollBehavior.deceleration                               # a rate or a physical constant of an animation
 mount::ScrollBehavior.max_zoom                                   # a zoom scale factor
@@ -329,6 +336,7 @@ shader::ShaderLayer::with_render_scale(scale)                    # a fraction of
 ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
 shape::SMOOTHING                                                 # a corner smoothing factor
 style::Color::to_f64 ->                                          # color components
+style::FontVariationSettings::axes ->                             # axis values, in the units each axis defines
 style::LineHeight::Em.0                                          # a multiple of the element's font size
 style::LineHeight::Multiple.0                                    # a multiple of the font size
 style::PropertyValue::Easing.0                                   # easing curve coordinates (unit square)
@@ -550,6 +558,8 @@ element::tokens::Tokens::number ->                                    # a design
 element::tokens::Tokens::numbers ->                                   # a design token: a generic number (a radius, a size, a ratio)
 element::tokens::Tokens::set_number(value)                            # a design token: a generic number (a radius, a size, a ratio)
 element::tokens::Token::Number.0                                      # a design token: a generic number (a radius, a size, a ratio)
+element::tokens::number::TokenNumber.value                            # a design token: a generic number (a radius, a size, a ratio)
+element::tokens::number::TokenNumber::new(value)                      # a design token: a generic number (a radius, a size, a ratio)
 element::virtual_list::List::load_more_at_start_threshold(viewports)  # in viewport lengths (a ratio)
 element::virtual_list::List::load_more_threshold(viewports)  # in viewport lengths (a ratio)
 animation::animator::Animator::value ->                          # a generic animated value (any prop: opacity, a color channel, a length)

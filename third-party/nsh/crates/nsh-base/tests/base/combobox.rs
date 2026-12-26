@@ -61,6 +61,8 @@ struct HarnessProps {
     empty_items: bool,
     /// Custom items; defaults to [`tags`].
     items: Option<Vec<SelectItem>>,
+    /// A 40-point `header` that says `Choose tags`.
+    header: bool,
 }
 
 fn props() -> HarnessProps {
@@ -82,6 +84,7 @@ fn props() -> HarnessProps {
         loading: false,
         empty_items: false,
         items: None,
+        header: false,
     }
 }
 
@@ -202,6 +205,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     }
     if let Some(q) = props.default_query.clone() {
         el = el.default_query(SharedString::from(q));
+    }
+    if props.header {
+        el = el.header(
+            view()
+                .test_id("header")
+                .h(px(40.0))
+                .child(text("Choose tags")),
+        );
     }
     if controlled_open {
         el = el.open(move || Some(open.get()));
@@ -496,6 +507,68 @@ fn the_query_is_the_apps_when_it_sets_one() {
     assert_eq!(app.screen().count("role:option").unwrap(), 2);
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct AnsweredLaterProps {
+    multiple: bool,
+}
+
+/// A combobox whose app answers what the user typed on a key: F7 makes it
+/// the query, F8 sets the query it has again.
+#[component]
+fn AnsweredLater(props: AnsweredLaterProps) -> impl IntoElement {
+    let query = signal(SharedString::default());
+    let heard = signal(SharedString::default());
+    on_key("f7", move |_| query.set(heard.get_untracked()));
+    on_key("f8", move |_| query.set(query.get_untracked()));
+    combobox()
+        .items(tags())
+        .multiple(props.multiple)
+        .query(move || Some(query.get()))
+        .on_query_change(move |q: &SharedString| heard.set(q.clone()))
+        .input_test_id("tags-input")
+        .trigger_button(text("Pick"))
+        .w(px(200.0))
+}
+
+#[test]
+fn the_input_keeps_what_was_typed_until_the_app_sets_the_query() {
+    fn shows(app: &mut Headless, text: &str) {
+        app.wait_until(
+            &format!("the input showing `{text}`"),
+            Duration::from_secs(5),
+            |s| s.input_field_text("id:tags-input") == Ok(Some(text)),
+        )
+        .unwrap();
+    }
+    for multiple in [false, true] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<AnsweredLater>(
+                move || AnsweredLaterProps { multiple },
+            ))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        // The first letter, which opens the list, and those after it.
+        for (typed, text) in [("r", "r"), ("u", "ru"), ("x", "rux")] {
+            app.type_text("id:tags-input", typed).unwrap();
+            app.wait(Duration::from_millis(50)).unwrap();
+            shows(&mut app, text);
+        }
+        app.press_key("f7").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        shows(&mut app, "rux");
+        app.type_text("id:tags-input", "y").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        shows(&mut app, "ruxy");
+        // The query it had, set again: the letter is not taken.
+        app.press_key("f8").unwrap();
+        shows(&mut app, "rux");
+    }
+}
+
 #[test]
 fn each_opening_starts_from_the_default_query() {
     let mut app = start(HarnessProps {
@@ -520,6 +593,36 @@ fn the_footer_shows_below_the_rows() {
     assert!(!app.shows("Done"));
     app.open_list();
     app.see("Done");
+}
+
+/// The header is the popup's or sheet's first child, outside the rows'
+/// scroll view, and stays while choices toggle.
+#[test]
+fn the_header_shows_above_the_rows() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = start_on(
+            os,
+            idiom,
+            HarnessProps {
+                header: true,
+                ..multiple()
+            },
+        );
+        assert!(!app.shows("Choose tags"));
+        app.open_list();
+        app.see("Choose tags");
+        app.wait(Duration::from_millis(400)).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let bounds = |selector: &str| {
+            let id = app.screen().id(selector).unwrap();
+            nodes.iter().find(|n| n.id == id).unwrap().bounds
+        };
+        let (header, list) = (bounds("id:header"), bounds("role:listbox"));
+        assert_eq!(header.bottom(), list.origin.y, "{os:?}");
+        app.press("role:option[Rust]").unwrap();
+        app.see("Choose tags");
+        app.see_row("Rust ✓");
+    }
 }
 
 #[test]
@@ -1642,6 +1745,270 @@ fn empty_shows_while_nothing_matches_but_not_while_loading() {
     app.key("f7");
     app.see("Zig");
     assert!(!app.shows("No results"));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ComboboxWidthProps {
+    items: Vec<SelectItem>,
+    field_width: f32,
+    popup_class: Option<String>,
+}
+
+#[component]
+fn ComboboxWidthHarness(props: ComboboxWidthProps) -> impl IntoElement {
+    let mut el = combobox()
+        .items(props.items.clone())
+        .default_open(true)
+        .accessibility_label("Model")
+        .w(px(props.field_width))
+        .h(px(30.0));
+    if let Some(class) = props.popup_class.clone() {
+        el = el.popup_class(SharedString::from(class));
+    }
+    view().pt(px(100.0)).pl(px(40.0)).child(el)
+}
+
+fn combobox_popup_width(
+    props: ComboboxWidthProps,
+    viewport: Size<Points>,
+    wait_for: &str,
+) -> Bounds<Points> {
+    let frames = Arc::new(Mutex::new(std::collections::HashMap::<
+        NodeId,
+        Bounds<Points>,
+    >::new()));
+    let parents = Arc::new(Mutex::new(
+        std::collections::HashMap::<NodeId, NodeId>::new(),
+    ));
+    let mut config = EngineConfig {
+        viewport,
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ComboboxWidthHarness>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let (into_frames, into_parents) = (frames.clone(), parents.clone());
+    app.observe(move |_, batch| {
+        let mut f = into_frames.lock().unwrap();
+        let mut p = into_parents.lock().unwrap();
+        for item in &batch.items {
+            match *item {
+                MountItem::Frame { id, frame } => {
+                    f.insert(id, frame);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    p.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for(wait_for).unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    let list = app.screen().id("role:listbox").unwrap();
+    let popup = parents.lock().unwrap()[&list];
+    frames.lock().unwrap()[&popup]
+}
+
+#[test]
+fn desktop_popup_is_at_least_field_width_and_expands_for_wider_items() {
+    let viewport = Size::new(px(800.0), px(600.0));
+
+    // Wide field with short items stays at the field's width.
+    let short_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("rust", "Rust"),
+                SelectItem::new("zig", "Zig"),
+            ],
+            field_width: 200.0,
+            popup_class: None,
+        },
+        viewport,
+        "role:option[Zig]",
+    );
+    assert_eq!(
+        short_popup.size.width,
+        px(200.0),
+        "short items keep the field's width: {short_popup:?}"
+    );
+
+    // Narrow field with long model IDs expands to fit items.
+    let long_title = "anthropic/claude-sonnet-4-5-20250929";
+    let wide_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("claude", long_title),
+                SelectItem::new("gpt", "openai/gpt-5.4"),
+            ],
+            field_width: 80.0,
+            popup_class: None,
+        },
+        viewport,
+        &format!("role:option[{long_title}]"),
+    );
+    assert!(
+        wide_popup.size.width > px(150.0),
+        "combobox popup expands beyond a narrow field to fit wider items: {wide_popup:?}"
+    );
+
+    // Explicit `popupClass` `max-w-*` bounds expansion.
+    let capped_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("claude", long_title),
+                SelectItem::new("gpt", "openai/gpt-5.4"),
+            ],
+            field_width: 80.0,
+            popup_class: Some("max-w-[140px]".into()),
+        },
+        viewport,
+        &format!("role:option[{long_title}]"),
+    );
+    assert_eq!(
+        capped_popup.size.width,
+        px(140.0),
+        "explicit popupClass max-w-* caps combobox popup width: {capped_popup:?}"
+    );
+}
+
+#[component]
+fn DynamicComboboxWidthHarness() -> impl IntoElement {
+    let items = signal(vec![
+        SelectItem::new("claude", "anthropic/claude-sonnet-4-5-20250929"),
+        SelectItem::new("zig", "Zig"),
+    ]);
+    on_key("f5", move |_| {
+        items.set(vec![SelectItem::new("claude", "Hi")]);
+    });
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        combobox()
+            .items(move || items.get())
+            .default_open(true)
+            .accessibility_label("Model")
+            .w(px(80.0))
+            .h(px(30.0))
+            .popup_class("p-1 border")
+            .header(text(
+                "A header longer than the widest of the titles in the list below",
+            ))
+            .empty(text(
+                "No model of this name was found in the whole catalog of models",
+            ))
+            .footer_class("mx-1")
+            .footer(text(
+                "A footer longer than the widest of the titles in the list above",
+            )),
+    )
+}
+
+#[test]
+fn filtering_keeps_the_popup_width_and_replacing_items_resizes_it() {
+    let frames = Arc::new(Mutex::new(std::collections::HashMap::<
+        NodeId,
+        Bounds<Points>,
+    >::new()));
+    let parents = Arc::new(Mutex::new(
+        std::collections::HashMap::<NodeId, NodeId>::new(),
+    ));
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DynamicComboboxWidthHarness>())
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let (into_frames, into_parents) = (frames.clone(), parents.clone());
+    app.observe(move |_, batch| {
+        let mut f = into_frames.lock().unwrap();
+        let mut p = into_parents.lock().unwrap();
+        for item in &batch.items {
+            match *item {
+                MountItem::Frame { id, frame } => {
+                    f.insert(id, frame);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    p.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("role:option[anthropic/claude-sonnet-4-5-20250929]")
+        .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+
+    let list = app.screen().id("role:listbox").unwrap();
+    let popup_id = parents.lock().unwrap()[&list];
+    let popup_width = || frames.lock().unwrap()[&popup_id].size.width;
+
+    // Initial open expands to fit the wide model ID.
+    let wide = popup_width();
+    assert!(
+        wide > px(150.0),
+        "initial combobox popup expands for wide item: {wide:?}"
+    );
+    // The footer's text is longer than the title and wraps in the popup.
+    let footer = app
+        .screen()
+        .layout("text:A footer longer than the widest of the titles in the list above")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        footer.size.width > wide - px(30.0)
+            && footer.size.width < wide
+            && footer.size.height > px(30.0),
+        "the footer wraps in the popup's width: {footer:?} in {wide:?}"
+    );
+    // So does the header's: it does not widen the popup either.
+    let header = app
+        .screen()
+        .layout("text:A header longer than the widest of the titles in the list below")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        header.size.width > wide - px(30.0)
+            && header.size.width < wide
+            && header.size.height > px(30.0),
+        "the header wraps in the popup's width: {header:?} in {wide:?}"
+    );
+
+    // Filtering down to "Zig", then to nothing: the popup does not jump
+    // under the typing.
+    app.type_text("role:combobox", "zig").unwrap();
+    app.wait_for("role:option[Zig]").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:option").unwrap(), 1);
+    assert_eq!(popup_width(), wide, "one match");
+    app.type_text("role:combobox", "zzz").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:option").unwrap(), 0);
+    assert_eq!(popup_width(), wide, "no match");
+
+    // Clearing the filter brings the wide item back into the same popup.
+    for _ in 0..6 {
+        app.press_key("backspace").unwrap();
+    }
+    app.wait_for("role:option[anthropic/claude-sonnet-4-5-20250929]")
+        .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(popup_width(), wide, "the filter cleared");
+
+    // Replacing `items` with shorter titles (even with the same key) shrinks the popup.
+    app.press_key("f5").unwrap();
+    app.wait_for("role:option[Hi]").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        popup_width(),
+        px(80.0),
+        "replacing items with a short title shrinks popup width"
+    );
 }
 
 #[derive(Clone, PartialEq, Props)]

@@ -32,7 +32,10 @@ use std::sync::{Arc, LazyLock};
 use nsh_core::{
     Color, FamilyName, JsonValue,
     color::Hsla,
-    element::{AdaptiveColor, FONT_MONO, FONT_SANS, SharedString, Tokens},
+    element::{
+        AdaptiveColor, FONT_MONO, FONT_SANS, MAX_EXPR_DEPTH, NumberKind, SharedString, TokenNumber,
+        Tokens, find_var_open, parse_var_call, resolve_number_vars,
+    },
     geometry::{Points, px},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -41,9 +44,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub const DEFAULT_THEME: &str = include_str!("default-theme.json");
 
 static DEFAULT: LazyLock<Theme> = LazyLock::new(|| Theme::of(Arc::new(DEFAULT_TOKENS.clone())));
-
-/// Points per `rem`, as Tailwind's theme has them.
-const REM: f32 = 16.0;
 
 /// A theme file that does not parse.
 #[derive(Debug, Clone, PartialEq)]
@@ -321,10 +321,6 @@ fn color(value: &str) -> Option<Hsla> {
     Color::parse(value).map(Hsla::from)
 }
 
-/// Maximum combined nesting depth of variable lookups, `var()` fallbacks,
-/// `calc()`, and parenthesized sub-expressions.
-const MAX_EXPR_DEPTH: usize = 64;
-
 /// Whether `c` is a CSS identifier character (matching CSS Syntax Level 3).
 fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
@@ -441,116 +437,6 @@ fn qualify_error(owner: &str, err: ThemeError) -> ThemeError {
     }
 }
 
-/// Finds the first ASCII case-insensitive standalone `var(` in `s` (not
-/// preceded by an identifier character or backslash, so `foo-var(...)` stays
-/// untouched).
-fn find_var_open(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    for (i, w) in bytes.windows(4).enumerate() {
-        if w.eq_ignore_ascii_case(b"var(")
-            && !s[..i]
-                .chars()
-                .next_back()
-                .is_some_and(|c| is_ident_char(c) || c == '\\')
-        {
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// Splits a `var(...)` call starting right after `var(` into the variable name
-/// without `--`, its optional fallback text, and the byte length consumed
-/// including the closing `)`.
-fn parse_var_call<'a>(
-    name: &str,
-    after_open: &'a str,
-) -> Result<(&'a str, Option<&'a str>, usize), ThemeError> {
-    let mut depth = 1usize;
-    let end = after_open
-        .char_indices()
-        .find(|&(_, c)| {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                _ => {}
-            }
-            depth == 0
-        })
-        .map(|(i, _)| i)
-        .ok_or_else(|| ThemeError(format!("`{name}`: unclosed var()")))?;
-    let args = &after_open[..end];
-    let (raw_var, fallback) = match args.split_once(',') {
-        Some((v, f)) => (v.trim(), Some(f.trim())),
-        None => (args.trim(), None),
-    };
-    let Some(var) = raw_var
-        .strip_prefix("--")
-        .filter(|v| !v.is_empty() && v.chars().all(is_ident_char))
-    else {
-        return Err(ThemeError(format!(
-            "`{name}`: var() names no `--` variable"
-        )));
-    };
-    Ok((var, fallback, end + 1))
-}
-
-/// What a number token is: a length (written in `px` or `rem`), a unitless
-/// number (`1.4286`), or, when its parts mix them as CSS would refuse
-/// (`calc(4px + 1)`), unknown, which is kept as a length, as every number
-/// was before tokens had kinds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
-    Length,
-    Unitless,
-    Unknown,
-}
-
-impl Kind {
-    /// The kind of `a + b`, `a - b` and of a comparison's arguments: the
-    /// same kind in, that kind out.
-    fn same(self, other: Kind) -> Kind {
-        if self == other { self } else { Kind::Unknown }
-    }
-
-    /// The kind of `a * b`, or of `a / b` (`divide`), as CSS's typed
-    /// arithmetic has it: a length scaled by a number stays a length, a
-    /// length divided by one is a number.
-    fn times(self, other: Kind, divide: bool) -> Kind {
-        match (self, other) {
-            (Kind::Unitless, Kind::Unitless) => Kind::Unitless,
-            (Kind::Length, Kind::Unitless) => Kind::Length,
-            (Kind::Unitless, Kind::Length) if !divide => Kind::Length,
-            (Kind::Length, Kind::Length) if divide => Kind::Unitless,
-            _ => Kind::Unknown,
-        }
-    }
-}
-
-/// A number token's value in points (or bare, when unitless), and its kind.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Number {
-    value: f32,
-    kind: Kind,
-}
-
-impl Number {
-    fn new(value: f32, kind: Kind) -> Self {
-        Self { value, kind }
-    }
-
-    /// `base`'s number `name`: unitless when it was written so, else a
-    /// length (a Rust host's `set_number`).
-    fn of(base: &Tokens, name: &str) -> Option<Self> {
-        let kind = if base.is_unitless(name) {
-            Kind::Unitless
-        } else {
-            Kind::Length
-        };
-        base.number(name).map(|n| Self::new(n, kind))
-    }
-}
-
 /// The number `name` is in `vars`, with `var(--x[, fallback])` and `calc()`
 /// (`+ - * /` over `px`, `rem`, and unitless numbers) resolved in points: the
 /// file's, else `base`'s, with what kind it is (a `var()` the kind of what it
@@ -560,14 +446,14 @@ fn resolve_number(
     name: &str,
     vars: &FxHashMap<String, String>,
     base: &Tokens,
-) -> Result<Option<Number>, ThemeError> {
+) -> Result<Option<TokenNumber>, ThemeError> {
     let mut seen = FxHashSet::default();
     let mut cache = FxHashMap::default();
     resolve_number_inner(name, vars, base, &mut seen, &mut cache, 0)
         .map(|v| {
-            v.map(|n| Number {
-                value: if n.value == 0.0 { 0.0 } else { n.value },
-                ..n
+            v.map(|n| {
+                let value = if n.value == 0.0 { 0.0 } else { n.value };
+                TokenNumber::new(value, n.kind)
             })
         })
         .map_err(|e| qualify_error(name, e))
@@ -578,14 +464,14 @@ fn resolve_number_inner(
     vars: &FxHashMap<String, String>,
     base: &Tokens,
     seen: &mut FxHashSet<String>,
-    cache: &mut FxHashMap<String, Number>,
+    cache: &mut FxHashMap<String, TokenNumber>,
     depth: usize,
-) -> Result<Option<Number>, ThemeError> {
+) -> Result<Option<TokenNumber>, ThemeError> {
     if let Some(&cached) = cache.get(name) {
         return Ok(Some(cached));
     }
     let Some(value) = vars.get(name) else {
-        return Ok(Number::of(base, name));
+        return Ok(TokenNumber::of(base, name));
     };
     if is_font_family_name(name) {
         return Ok(None);
@@ -597,17 +483,21 @@ fn resolve_number_inner(
         seen.remove(name);
         return Ok(None);
     }
-    let result = NumberParser {
-        name,
-        input: value,
-        pos: 0,
-        vars,
-        base,
-        seen,
-        cache,
-        depth: depth + 1,
-    }
-    .parse_value();
+    // A `var()` names the file's token, else `base`'s; only a name
+    // neither has takes the fallback.
+    let result = resolve_number_vars(name, value, depth + 1, |var, depth| {
+        if vars.contains_key(var) {
+            return resolve_number_inner(var, vars, base, seen, cache, depth)
+                .map(Some)
+                .map_err(|e| e.0);
+        }
+        if let Some(n) = TokenNumber::of(base, var) {
+            return Ok(Some(Some(n)));
+        }
+        let named = base.color(var).is_some() || base.font(var).is_some();
+        Ok(named.then_some(None))
+    })
+    .map_err(ThemeError);
     seen.remove(name);
     let value = result?;
     if depth > 0
@@ -616,363 +506,6 @@ fn resolve_number_inner(
         cache.insert(name.to_owned(), n);
     }
     Ok(value)
-}
-
-/// A CSS comparison function a number token may use.
-#[derive(Clone, Copy)]
-enum Comparison {
-    Min,
-    Max,
-    Clamp,
-}
-
-impl Comparison {
-    fn open_len(self) -> usize {
-        match self {
-            Self::Min | Self::Max => "min(".len(),
-            Self::Clamp => "clamp(".len(),
-        }
-    }
-}
-
-struct NumberParser<'a> {
-    name: &'a str,
-    input: &'a str,
-    pos: usize,
-    vars: &'a FxHashMap<String, String>,
-    base: &'a Tokens,
-    seen: &'a mut FxHashSet<String>,
-    cache: &'a mut FxHashMap<String, Number>,
-    depth: usize,
-}
-
-impl<'a> NumberParser<'a> {
-    fn rest(&self) -> &'a str {
-        &self.input[self.pos..]
-    }
-
-    fn skip_ws(&mut self) {
-        let rest = self.rest();
-        let trimmed = rest.trim_start();
-        self.pos += rest.len() - trimmed.len();
-    }
-
-    fn starts_with_ci(&self, prefix: &str) -> bool {
-        self.rest()
-            .get(..prefix.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-    }
-
-    fn peek_byte(&self) -> Option<u8> {
-        self.input.as_bytes().get(self.pos).copied()
-    }
-
-    /// Parses a standalone number token value: a literal length/number,
-    /// `var(--x[, fallback])`, `calc(...)`, or `min()`, `max()` or
-    /// `clamp()`.
-    fn parse_value(&mut self) -> Result<Option<Number>, ThemeError> {
-        self.skip_ws();
-        let value = if self.starts_with_ci("calc(") {
-            self.parse_group("calc(".len())?
-        } else if let Some(function) = self.comparison_function() {
-            self.parse_comparison(function)?
-        } else if self.starts_with_ci("var(") {
-            self.parse_var()?
-        } else {
-            self.parse_signed_literal()
-        };
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        self.skip_ws();
-        Ok((self.pos == self.input.len()).then_some(value))
-    }
-
-    fn parse_group(&mut self, open_len: usize) -> Result<Option<Number>, ThemeError> {
-        if self.depth >= MAX_EXPR_DEPTH {
-            return Ok(None);
-        }
-        self.pos += open_len;
-        self.depth += 1;
-        let inner = self.parse_add_sub();
-        self.depth -= 1;
-        let Some(value) = inner? else {
-            return Ok(None);
-        };
-        self.skip_ws();
-        if self.peek_byte() != Some(b')') {
-            return Ok(None);
-        }
-        self.pos += 1;
-        Ok(Some(value))
-    }
-
-    fn parse_add_sub(&mut self) -> Result<Option<Number>, ThemeError> {
-        let Some(mut acc) = self.parse_mul_div()? else {
-            return Ok(None);
-        };
-        loop {
-            let before_ws = self.pos;
-            self.skip_ws();
-            let Some(op @ (b'+' | b'-')) = self.peek_byte() else {
-                self.pos = before_ws;
-                break;
-            };
-            // CSS `calc()` requires whitespace on both sides of binary `+` and `-`.
-            if self.pos == before_ws {
-                return Ok(None);
-            }
-            self.pos += 1;
-            let after_op = self.pos;
-            self.skip_ws();
-            if self.pos == after_op {
-                return Ok(None);
-            }
-            let Some(rhs) = self.parse_mul_div()? else {
-                return Ok(None);
-            };
-            let next = if op == b'+' {
-                acc.value + rhs.value
-            } else {
-                acc.value - rhs.value
-            };
-            if !next.is_finite() {
-                return Ok(None);
-            }
-            acc = Number::new(next, acc.kind.same(rhs.kind));
-        }
-        Ok(Some(acc))
-    }
-
-    fn parse_mul_div(&mut self) -> Result<Option<Number>, ThemeError> {
-        let Some(mut acc) = self.parse_primary()? else {
-            return Ok(None);
-        };
-        loop {
-            let saved = self.pos;
-            self.skip_ws();
-            let Some(op @ (b'*' | b'/')) = self.peek_byte() else {
-                self.pos = saved;
-                break;
-            };
-            self.pos += 1;
-            let Some(rhs) = self.parse_primary()? else {
-                return Ok(None);
-            };
-            if op == b'/' && rhs.value == 0.0 {
-                return Ok(None);
-            }
-            let next = if op == b'*' {
-                acc.value * rhs.value
-            } else {
-                acc.value / rhs.value
-            };
-            if !next.is_finite() {
-                return Ok(None);
-            }
-            acc = Number::new(next, acc.kind.times(rhs.kind, op == b'/'));
-        }
-        Ok(Some(acc))
-    }
-
-    fn parse_primary(&mut self) -> Result<Option<Number>, ThemeError> {
-        self.skip_ws();
-        if self.starts_with_ci("calc(") {
-            return self.parse_group("calc(".len());
-        }
-        if let Some(function) = self.comparison_function() {
-            return self.parse_comparison(function);
-        }
-        if self.starts_with_ci("var(") {
-            return self.parse_var();
-        }
-        if self.peek_byte() == Some(b'(') {
-            return self.parse_group(1);
-        }
-        Ok(self.parse_signed_literal())
-    }
-
-    /// The CSS comparison function (`min(`, `max(`, `clamp(`) at the
-    /// cursor, if any.
-    fn comparison_function(&self) -> Option<Comparison> {
-        [
-            ("min(", Comparison::Min),
-            ("max(", Comparison::Max),
-            ("clamp(", Comparison::Clamp),
-        ]
-        .into_iter()
-        .find_map(|(open, function)| self.starts_with_ci(open).then_some(function))
-    }
-
-    /// `min(a, ...)`, `max(a, ...)` (one argument or more) or
-    /// `clamp(min, value, max)`, each argument a `calc()` sum.
-    fn parse_comparison(&mut self, function: Comparison) -> Result<Option<Number>, ThemeError> {
-        if self.depth >= MAX_EXPR_DEPTH {
-            return Ok(None);
-        }
-        self.pos += function.open_len();
-        self.depth += 1;
-        let args = self.parse_arguments();
-        self.depth -= 1;
-        let Some(args) = args? else {
-            return Ok(None);
-        };
-        let Some(kind) = args.iter().map(|a| a.kind).reduce(Kind::same) else {
-            return Ok(None);
-        };
-        let args: Vec<f32> = args.iter().map(|a| a.value).collect();
-        Ok(match (function, args.as_slice()) {
-            (Comparison::Min, [first, rest @ ..]) => {
-                Some(rest.iter().fold(*first, |a, b| a.min(*b)))
-            }
-            (Comparison::Max, [first, rest @ ..]) => {
-                Some(rest.iter().fold(*first, |a, b| a.max(*b)))
-            }
-            // CSS: the minimum wins over the maximum when they cross.
-            (Comparison::Clamp, [min, value, max]) => Some(min.max(value.min(*max))),
-            _ => None,
-        }
-        .map(|value| Number::new(value, kind)))
-    }
-
-    /// The comma-separated `calc()` sums up to and including the closing
-    /// `)`.
-    fn parse_arguments(&mut self) -> Result<Option<Vec<Number>>, ThemeError> {
-        let mut args = Vec::new();
-        loop {
-            let Some(arg) = self.parse_add_sub()? else {
-                return Ok(None);
-            };
-            args.push(arg);
-            self.skip_ws();
-            match self.peek_byte() {
-                Some(b',') => self.pos += 1,
-                Some(b')') => {
-                    self.pos += 1;
-                    return Ok(Some(args));
-                }
-                _ => return Ok(None),
-            }
-        }
-    }
-
-    fn parse_var(&mut self) -> Result<Option<Number>, ThemeError> {
-        self.pos += "var(".len();
-        let (var, fallback, consumed) = parse_var_call(self.name, self.rest())?;
-        self.pos += consumed;
-        if self.vars.contains_key(var) {
-            return resolve_number_inner(
-                var, self.vars, self.base, self.seen, self.cache, self.depth,
-            );
-        }
-        if let Some(value) = Number::of(self.base, var) {
-            return Ok(Some(value));
-        }
-        if self.base.color(var).is_some() || self.base.font(var).is_some() {
-            return Ok(None);
-        }
-        let Some(fallback) = fallback else {
-            return Ok(None);
-        };
-        if self.depth >= MAX_EXPR_DEPTH {
-            return Ok(None);
-        }
-        NumberParser {
-            name: self.name,
-            input: fallback,
-            pos: 0,
-            vars: self.vars,
-            base: self.base,
-            seen: self.seen,
-            cache: self.cache,
-            depth: self.depth + 1,
-        }
-        .parse_value()
-    }
-
-    fn parse_signed_literal(&mut self) -> Option<Number> {
-        let neg = match self.peek_byte() {
-            Some(b'+') => {
-                self.pos += 1;
-                false
-            }
-            Some(b'-') => {
-                self.pos += 1;
-                true
-            }
-            _ => false,
-        };
-        let n = self.parse_unsigned_literal()?;
-        Some(if neg {
-            Number::new(-n.value, n.kind)
-        } else {
-            n
-        })
-    }
-
-    fn parse_unsigned_literal(&mut self) -> Option<Number> {
-        let bytes = self.input.as_bytes();
-        let start = self.pos;
-        let mut i = start;
-        let mut has_digits = false;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            has_digits = true;
-            i += 1;
-        }
-        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            has_digits = true;
-            i += 1;
-            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                i += 1;
-            }
-        }
-        if !has_digits {
-            return None;
-        }
-        // Only consume an exponent when followed by digits, so units starting
-        // with `e` (`10em`) stay part of the unit suffix.
-        if matches!(bytes.get(i), Some(b'e' | b'E')) {
-            let mut exp = i + 1;
-            if matches!(bytes.get(exp), Some(b'+' | b'-')) {
-                exp += 1;
-            }
-            if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
-                i = exp + 1;
-                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                    i += 1;
-                }
-            }
-        }
-        let number: f32 = self.input[start..i].parse().ok()?;
-        let unit_start = i;
-        if self.input[i..].starts_with('%') {
-            i += 1;
-        } else {
-            for (offset, c) in self.input[i..].char_indices() {
-                if is_ident_char(c) {
-                    i = unit_start + offset + c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-        }
-        let unit = &self.input[unit_start..i];
-        let (scale, kind) = if unit.is_empty() {
-            (1.0, Kind::Unitless)
-        } else if unit.eq_ignore_ascii_case("px") {
-            (1.0, Kind::Length)
-        } else if unit.eq_ignore_ascii_case("rem") {
-            (REM, Kind::Length)
-        } else {
-            return None;
-        };
-        let value = number * scale;
-        if !value.is_finite() {
-            return None;
-        }
-        self.pos = i;
-        Some(Number::new(value, kind))
-    }
 }
 
 /// Whether a theme file's `name` is a font family: a `font-*` name, as
@@ -1004,10 +537,11 @@ fn font_family(value: &str) -> Option<&str> {
 /// Laid over the app's tokens ([`Tokens::over`]), the overrides go over
 /// its theme as written, and what derives from them follows, as CSS custom
 /// properties cascade: the app's `ring: var(--primary)` is the overrides'
-/// `primary` when they set one, a color they name (`var(--brand)`) and do
-/// not set is the app's, and one they give only in `dark` keeps the app's
-/// light color. Read alone, what they leave to the app is the default
-/// theme's, or none when the default has no such token.
+/// `primary` when they set one, its `radius-sm: calc(var(--radius) - 4px)`
+/// follows their `radius`, a color or number they name (`var(--brand)`)
+/// and do not set is the app's, and a color they give only in `dark` keeps
+/// the app's light color. Read alone, what they leave to the app is the
+/// default theme's, or none when the default has no such token.
 pub fn theme_overrides(json: &str) -> Result<Tokens, ThemeError> {
     let mut tokens = Tokens::default();
     for what in apply_onto(&mut tokens, &DEFAULT_TOKENS, json, Layer::Overrides)? {
@@ -1121,7 +655,8 @@ fn syntax_vars(
 /// to that color; both are listed in `ignored`. A color naming others, or an
 /// override's given in `dark` only, keeps how it was written
 /// ([`Tokens::set_color_source`]), so it follows the tokens laid over or
-/// under these, per appearance.
+/// under these, per appearance; so does a number naming others
+/// ([`Tokens::set_number_source`]).
 fn apply_css_vars(
     tokens: &mut Tokens,
     base: &Tokens,
@@ -1193,6 +728,16 @@ fn apply_css_vars(
                 && !names_a_non_color(v, base)
         };
         let reported = |v: &str| !deferred(v);
+        // So may an override's number naming one neither it nor `base`
+        // has.
+        let deferred_number = |v: &str| {
+            layer == Layer::Overrides
+                && matches!(
+                    unreadable_reason(v),
+                    Some("is no number" | "is no color or number")
+                )
+                && names_an_unknown_token(v, &dark_vars, base)
+        };
         let mut is_number = false;
         match (light_color, dark_color) {
             (Some(l), Some(d)) => tokens.set_color(name, AdaptiveColor { light: l, dark: d }),
@@ -1234,10 +779,27 @@ fn apply_css_vars(
                     // Unitless where a length or a factor may go (a
                     // `text-<step>--line-height`) is a factor; a kind the
                     // parts leave unknown stays a length.
-                    if n.kind == Kind::Unitless {
+                    if n.kind == NumberKind::Unitless {
                         tokens.mark_unitless(name);
                     }
                     is_number = true;
+                    // Written with others, it is worked out again from the
+                    // tokens laid over or under these, as CSS custom
+                    // properties cascade. So is one of a kind its parts
+                    // leave unknown, so what names it reads that kind as
+                    // it does here.
+                    let raw = if dark_num.is_some() {
+                        dark_raw
+                    } else {
+                        light_raw
+                    };
+                    if let Some(v) =
+                        raw.filter(|v| find_var_open(v).is_some() || n.kind == NumberKind::Unknown)
+                    {
+                        tokens.set_number_source(name, v);
+                    }
+                } else if let Some(v) = dark_raw.or(light_raw).filter(|v| deferred_number(v)) {
+                    tokens.set_number_source(name, v);
                 }
                 let mut last_reported: Option<&str> = None;
                 for (appearance, raw, resolved) in [
@@ -1252,7 +814,7 @@ fn apply_css_vars(
                         continue;
                     }
                     last_reported = Some(v);
-                    if !reported(v) {
+                    if !reported(v) || deferred_number(v) {
                         continue;
                     }
                     if let Some(reason) = unreadable_reason(v) {
@@ -1288,6 +850,23 @@ fn apply_css_vars(
             tokens.set_color_source(name, light_value.as_deref(), dark_value.map(String::as_str));
         }
     }
+}
+
+/// Whether CSS value `value` names a token neither `vars` nor `base` has
+/// (in a `var()`, not in a fallback).
+fn names_an_unknown_token(value: &str, vars: &FxHashMap<String, String>, base: &Tokens) -> bool {
+    let mut rest = value;
+    while let Some(start) = find_var_open(rest) {
+        let after_open = &rest[start + "var(".len()..];
+        let Ok((var, _, consumed)) = parse_var_call("", after_open) else {
+            return false;
+        };
+        if !vars.contains_key(var) && base.get(var).is_none() {
+            return true;
+        }
+        rest = &after_open[consumed..];
+    }
+    false
 }
 
 /// Whether CSS value `value` names a token of `base` that is no color (a
@@ -1392,7 +971,8 @@ impl ColorResolver<'_> {
         while let Some(start) = find_var_open(rest) {
             out.push_str(&rest[..start]);
             let after_open = &rest[start + "var(".len()..];
-            let (var, fallback, consumed) = parse_var_call(current, after_open)?;
+            let (var, fallback, consumed) =
+                parse_var_call(current, after_open).map_err(ThemeError)?;
             match self.resolve(var, depth)? {
                 Some(c) => out.push_str(&format!("#{:08x}", Color::from(c).0)),
                 None => {
@@ -2476,8 +2056,10 @@ mod tests {
         assert_eq!(tokens.number("radius-card"), Some(10.0));
         assert_eq!(tokens.color("radius-card"), None);
         assert_eq!(tokens.over(&app).color("radius-card"), None);
-        // Overrides naming a font or an unreadable `calc()` are reported and
-        // keep no color source.
+        // Overrides naming a font are reported and keep no color source; a
+        // `calc()` naming a token only the app may have keeps no color
+        // source either, and is worked out as a number when laid over the
+        // app.
         let mut base = DEFAULT_TOKENS.clone();
         base.set_font("font-sans", "Inter");
         let mut tokens = Tokens::default();
@@ -2493,12 +2075,16 @@ mod tests {
         .unwrap();
         assert_eq!(
             ignored,
-            [
-                "`from-calc`: calc(var(--brand) + 4px) is no number",
-                "`from-font`: var(--font-sans) is no color or number",
-            ]
+            ["`from-font`: var(--font-sans) is no color or number"]
         );
-        assert!(tokens.is_empty());
+        assert_eq!(tokens.colors().count(), 0);
+        assert_eq!(tokens.numbers().count(), 0);
+        let over_app = tokens.over(&app);
+        assert_eq!(over_app.color("from-calc"), None);
+        assert_eq!(over_app.number("from-calc"), None);
+        let mut numbered = app.clone();
+        numbered.set_number("brand", 2.0);
+        assert_eq!(tokens.over(&numbered).number("from-calc"), Some(6.0));
     }
 
     /// A whole theme's color given in `dark` only keeps its light (the
@@ -2531,5 +2117,178 @@ mod tests {
             .unwrap();
         assert_eq!(hex(ring.light), hex(default_ring.light));
         assert_eq!(hex(ring.dark), 0x00ff00);
+    }
+
+    /// Overrides go over the app's numbers as written too: what the app
+    /// derives from a number they set follows them, through chains and
+    /// `calc()`, `min()`, `max()` and `clamp()`, as CSS custom properties
+    /// cascade.
+    #[test]
+    fn number_overrides_go_over_the_apps_theme_as_written() {
+        let app = Theme::from_json(
+            r##"{ "cssVars": { "theme": {
+                "radius": "10px",
+                "radius-sm": "calc(var(--radius) - 4px)",
+                "button-radius": "var(--radius-sm)",
+                "radius-lg": "calc(var(--button-radius) * 2)",
+                "radius-min": "min(var(--radius), 8px)",
+                "radius-max": "max(var(--radius-sm), 4px)",
+                "radius-clamp": "clamp(4px, var(--radius) * 2, 16px)",
+                "radius-fallback": "var(--radius-missing, var(--radius))",
+                "gap": "4px"
+            } } }"##,
+        )
+        .unwrap()
+        .into_tokens();
+        assert_eq!(app.number("radius-sm"), Some(6.0));
+        let host = theme_overrides(r##"{ "cssVars": { "theme": { "radius": "6px" } } }"##).unwrap();
+        let combined = host.over(&app);
+        assert_eq!(combined.number("radius"), Some(6.0));
+        assert_eq!(combined.number("radius-sm"), Some(2.0));
+        assert_eq!(combined.number("button-radius"), Some(2.0));
+        assert_eq!(combined.number("radius-lg"), Some(4.0));
+        assert_eq!(combined.number("radius-min"), Some(6.0));
+        assert_eq!(combined.number("radius-max"), Some(4.0));
+        assert_eq!(combined.number("radius-clamp"), Some(12.0));
+        assert_eq!(combined.number("radius-fallback"), Some(6.0));
+        assert_eq!(combined.number("gap"), Some(4.0));
+        // Laid under other overrides again, they still follow.
+        let again = theme_overrides(r##"{ "cssVars": { "theme": { "radius": "20px" } } }"##)
+            .unwrap()
+            .over(&combined);
+        assert_eq!(again.number("button-radius"), Some(16.0));
+        // Overrides that leave what it derives from alone leave it.
+        let other = theme_overrides(r##"{ "cssVars": { "theme": { "gap": "8px" } } }"##)
+            .unwrap()
+            .over(&app);
+        assert_eq!(other.number("radius-sm"), Some(6.0));
+        assert_eq!(other.number("gap"), Some(8.0));
+    }
+
+    /// A number the overrides set by name wins over the app's derivation
+    /// of it; one they write with `var()` names the app's numbers, and
+    /// one they derive from a number they do not set is worked out from
+    /// the app's.
+    #[test]
+    fn number_overrides_win_by_name_and_name_the_apps_numbers() {
+        let app = Theme::from_json(
+            r##"{ "cssVars": { "theme": {
+                "radius": "10px",
+                "radius-sm": "calc(var(--radius) - 4px)",
+                "button-radius": "var(--radius-sm)",
+                "app-gap": "12px"
+            } } }"##,
+        )
+        .unwrap()
+        .into_tokens();
+        let host = theme_overrides(
+            r##"{ "cssVars": { "theme": {
+                "radius": "6px",
+                "radius-sm": "3px",
+                "card-gap": "var(--app-gap)",
+                "panel-gap": "calc(var(--app-gap) / 2)",
+                "radius-xl": "calc(var(--radius) * 3)"
+            } } }"##,
+        )
+        .unwrap();
+        // Read alone, the ones naming numbers only the app has are left
+        // to it, unreported.
+        let mut tokens = Tokens::default();
+        let ignored = apply_onto(
+            &mut tokens,
+            &DEFAULT_TOKENS,
+            r##"{ "cssVars": { "theme": { "card-gap": "var(--app-gap)", "panel-gap": "calc(var(--app-gap) / 2)" } } }"##,
+            Layer::Overrides,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(tokens.number("card-gap"), None);
+        let combined = host.over(&app);
+        assert_eq!(combined.number("radius-sm"), Some(3.0));
+        assert_eq!(combined.number("button-radius"), Some(3.0));
+        assert_eq!(combined.number("card-gap"), Some(12.0));
+        assert_eq!(combined.number("panel-gap"), Some(6.0));
+        // The overrides' own derivation is worked out from what they are
+        // laid over: their `radius`, here.
+        assert_eq!(combined.number("radius-xl"), Some(18.0));
+        // Over an app whose `radius` they do not set, the app's.
+        let derived_only = theme_overrides(
+            r##"{ "cssVars": { "theme": { "radius-xl": "calc(var(--radius) * 3)" } } }"##,
+        )
+        .unwrap();
+        let mut large = app.clone();
+        large.set_number("radius", 20.0);
+        assert_eq!(derived_only.over(&large).number("radius-xl"), Some(60.0));
+        // Naming nothing anywhere, the override leaves the app's.
+        let nothing = theme_overrides(
+            r##"{ "cssVars": { "theme": { "radius-sm": "calc(var(--nothing) + 1px)" } } }"##,
+        )
+        .unwrap();
+        assert_eq!(nothing.over(&app).number("radius-sm"), Some(6.0));
+    }
+
+    /// Whether a number is unitless follows what it is worked out from
+    /// again: a factor stays a factor, a length a length.
+    #[test]
+    fn number_overrides_keep_numbers_kinds() {
+        let app = Theme::from_json(
+            r##"{ "cssVars": { "theme": {
+                "text-sm": "14px",
+                "leading": "1.25",
+                "text-sm--line-height": "calc(var(--leading) / 0.875)",
+                "space": "calc(var(--text-sm) * 2)",
+                "ratio": "calc(var(--text-sm) / 7px)",
+                "odd": "calc(4px + 1)",
+                "odd-ratio": "calc(var(--odd) / 5px)"
+            } } }"##,
+        )
+        .unwrap()
+        .into_tokens();
+        assert!(app.is_unitless("text-sm--line-height"));
+        let host = theme_overrides(
+            r##"{ "cssVars": { "theme": { "leading": "1.5", "text-sm": "21px" } } }"##,
+        )
+        .unwrap();
+        let combined = host.over(&app);
+        let line_height = combined.number("text-sm--line-height").unwrap();
+        assert!((line_height - 1.5 / 0.875).abs() < 1e-5, "{line_height}");
+        assert!(combined.is_unitless("text-sm--line-height"));
+        assert_eq!(combined.number("space"), Some(42.0));
+        assert!(!combined.is_unitless("space"));
+        assert_eq!(combined.number("ratio"), Some(3.0));
+        assert!(combined.is_unitless("ratio"));
+        // A kind the parts leave unknown stays unknown for what names it,
+        // as when read from the file: a length.
+        assert!(!app.is_unitless("odd-ratio"));
+        assert!(!combined.is_unitless("odd-ratio"));
+        // A host's `set_number` is a length: what derives from it too.
+        let mut host = Tokens::default();
+        host.set_number("leading", 2.0);
+        let combined = host.over(&app);
+        assert_eq!(combined.number("text-sm--line-height"), Some(2.0 / 0.875));
+        assert!(!combined.is_unitless("text-sm--line-height"));
+    }
+
+    /// Numbers naming each other across layers keep the numbers they had,
+    /// and what names them reads those; nothing panics.
+    #[test]
+    fn numbers_naming_each_other_across_layers_keep_theirs() {
+        let app = Theme::from_json(
+            r##"{ "cssVars": { "theme": {
+                "radius": "10px",
+                "radius-sm": "calc(var(--radius) - 4px)",
+                "button-radius": "var(--radius-sm)"
+            } } }"##,
+        )
+        .unwrap()
+        .into_tokens();
+        let host = theme_overrides(
+            r##"{ "cssVars": { "theme": { "radius": "calc(var(--radius-sm) + 4px)" } } }"##,
+        )
+        .unwrap();
+        let combined = host.over(&app);
+        assert_eq!(combined.number("radius"), Some(10.0));
+        assert_eq!(combined.number("radius-sm"), Some(6.0));
+        assert_eq!(combined.number("button-radius"), Some(6.0));
     }
 }

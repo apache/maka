@@ -25,6 +25,22 @@
 //! closing them all removes only the marked ones: on iOS the center is the
 //! embedding app's too, and its own notifications stay.
 //!
+//! A notification's icon ([`Notification::icon`]) is an attachment, which
+//! the system shows as a thumbnail; the app's icon stays. The backend's
+//! image pipeline loads it, and it goes to the framework as a PNG file, the
+//! only way the framework takes one: written off the main thread to the
+//! temporary directory, from where the framework moves it to its own store.
+//! The framework refuses a whole notification for an attachment it cannot
+//! read, so a refused one is asked for again without it.
+//!
+//! Buttons ([`Notification::action`]) are a category of the center's, which a
+//! notification names. The center holds one set of categories for the whole
+//! app, read and replaced asynchronously, so a notification with buttons
+//! waits for its category ([`register_buttons`]) and the commands behind it
+//! wait in turn ([`in_order`]): closing it right after still closes it. A
+//! category is named after its buttons, so notifications with the same ones
+//! share it, and those of other code stay.
+//!
 //! The notifications NSH did not show (remote ones, or ones other code of
 //! the app scheduled, such as a third-party push SDK) are not the app's
 //! `press` events: they go to the handler native code registers with
@@ -35,16 +51,25 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashSet, VecDeque},
     ffi::CStr,
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use block2::{DynBlock, RcBlock};
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
-    EventKind, EventPayload, JsonValue, PayloadValue, ROOT_ID,
-    notifications::{Notification, NotificationCommand, NotificationEvent, NotificationPermission},
+    EventKind, EventPayload, ImageSource, JsonValue, PayloadValue, ROOT_ID,
+    canvas::render::ImageFormat,
+    notifications::{
+        Notification, NotificationAction, NotificationCommand, NotificationEvent,
+        NotificationPermission, NotificationPress, WaitingIcons,
+    },
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -54,8 +79,11 @@ use objc2::{
     rc::Retained,
     runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol},
 };
-use objc2_core_foundation::{CFBoolean, CFType};
-use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSString};
+use objc2_core_foundation::{CFBoolean, CFRetained, CFType};
+use objc2_core_graphics::CGImage;
+use objc2_foundation::{
+    NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSSet, NSString, NSURL,
+};
 
 /// `UNAuthorizationOptionBadge | Sound | Alert`.
 const AUTHORIZATION: usize = 1 | 2 | 4;
@@ -66,12 +94,65 @@ const MARKER: &str = "nsh";
 /// `UNNotificationDefaultActionIdentifier`: the user pressed the
 /// notification itself, not one of its actions or its dismissal.
 const DEFAULT_ACTION: &str = "com.apple.UNNotificationDefaultActionIdentifier";
+/// `UNNotificationDismissActionIdentifier`: the user dismissed it.
+const DISMISS_ACTION: &str = "com.apple.UNNotificationDismissActionIdentifier";
+/// What the identifiers of NSH's categories start with, their buttons after
+/// it ([`category_name`]).
+const CATEGORY: &str = "nsh.actions:";
+/// `UNNotificationActionOptionForeground`: the button brings the app to the
+/// front.
+const FOREGROUND: usize = 1 << 2;
+
+/// The longest side in pixels the backends load an icon at. The system
+/// shows it at about 40 points, and as wide as the notification once the
+/// user expands it.
+#[doc(hidden)]
+pub const ICON_PIXELS: u32 = 512;
+
+/// Takes a notification's icon once it is loaded, on the main thread.
+#[doc(hidden)]
+pub type IconLoaded = Box<dyn FnOnce(Result<CFRetained<CGImage>, String>)>;
+
+/// Callback returning a notification category identifier and optional one-shot delay in seconds.
+pub type LocalNotificationOptionsFn =
+    fn(&str) -> Option<(&'static str, Option<std::num::NonZeroU32>)>;
+
+/// Native configuration for local notifications, registered before app launch.
+pub struct LocalNotifications {
+    /// Registered category identifier and optional one-shot delay in seconds.
+    pub options: LocalNotificationOptionsFn,
+    /// Map a custom response to a press identifier, or ignore it.
+    pub action: fn(String, &str) -> Option<String>,
+}
+
+static LOCAL: OnceLock<LocalNotifications> = OnceLock::new();
+
+/// Install the app's local category and action hooks before launch.
+///
+/// # Panics
+/// Panics if the app has already installed its hooks.
+pub fn set_local_notifications(local: LocalNotifications) {
+    assert!(
+        LOCAL.set(local).is_ok(),
+        "local notifications already configured"
+    );
+}
 
 thread_local! {
+    /// The notifications waiting for their icons.
+    static WAITING: RefCell<WaitingIcons> = RefCell::default();
     /// The engine that listens to presses, once the app does.
     static LISTENER: RefCell<Option<EngineControl>> = const { RefCell::new(None) };
     /// Presses before the app listens.
-    static PRESSES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static PRESSES: RefCell<Vec<NotificationPress>> = const { RefCell::new(Vec::new()) };
+    /// The commands behind a notification waiting for its buttons
+    /// ([`in_order`]).
+    static QUEUE: RefCell<Queue> = const {
+        RefCell::new(Queue {
+            registering: false,
+            waiting: VecDeque::new(),
+        })
+    };
     /// The handler of the notifications NSH did not show
     /// ([`set_foreign_handler`]).
     static FOREIGN: RefCell<Option<Rc<dyn ForeignNotificationHandler>>> =
@@ -243,22 +324,26 @@ impl Received {
         })
     }
 
-    /// What the user's response `action` to it reports: NSH's own
-    /// notifications report every response, as before; another's only a press
-    /// of the notification itself, not its category's actions or dismissal.
-    fn respond(self, action: &str) -> Option<Self> {
+    /// What the user's response `action` to it reports, if anything: a
+    /// press of the notification itself, or of a button of NSH's own. The
+    /// actions of another's category, and a dismissal, report nothing.
+    fn respond(self, action: &str) -> Option<Press> {
         match self {
-            Self::Foreign(_) if action != DEFAULT_ACTION => None,
-            received => Some(received),
-        }
-    }
-
-    /// Reports a press of it: NSH's own to the app's `press` listeners,
-    /// another to the handler. On the main thread.
-    fn press(self) {
-        match self {
-            Self::Own(id) => pressed(id),
-            Self::Foreign(notification) => foreign_pressed(notification),
+            Self::Own(id) if action == DEFAULT_ACTION => {
+                Some(Press::Own(NotificationPress::new(id, None)))
+            }
+            Self::Own(id) if action != DISMISS_ACTION => {
+                if let Some(local) = LOCAL.get() {
+                    (local.action)(id, action)
+                        .map(|id| Press::Own(NotificationPress::new(id, None)))
+                } else {
+                    Some(Press::Own(NotificationPress::new(id, Some(action.into()))))
+                }
+            }
+            Self::Foreign(notification) if action == DEFAULT_ACTION => {
+                Some(Press::Foreign(notification))
+            }
+            _ => None,
         }
     }
 
@@ -280,6 +365,24 @@ impl Received {
             )
         };
         Self::new(id, thread.to_string(), info.as_deref())
+    }
+}
+
+/// A press of a notification the delegate heard of.
+#[derive(Debug, PartialEq)]
+enum Press {
+    Own(NotificationPress),
+    Foreign(ForeignNotification),
+}
+
+impl Press {
+    /// Reports it: NSH's own to the app's `press` listeners, another to the
+    /// handler. On the main thread.
+    fn report(self) {
+        match self {
+            Self::Own(press) => pressed(press),
+            Self::Foreign(notification) => foreign_pressed(notification),
+        }
     }
 }
 
@@ -414,15 +517,20 @@ define_class!(
                 (notification, action)
             };
             if let Some(press) = Received::of(&notification).respond(&action.to_string()) {
-                main(move || press.press());
+                main(move || press.report());
             }
             done.call(());
         }
     }
 );
 
-/// Applies `command`, reporting through `control`. On the main thread.
-pub fn command(control: &EngineControl, command: &NotificationCommand) {
+/// Applies `command`, reporting through `control`; `load_icon` loads a
+/// notification's icon, at most [`ICON_PIXELS`] long. On the main thread.
+pub fn command(
+    control: &EngineControl,
+    command: &NotificationCommand,
+    load_icon: impl FnOnce(&ImageSource, IconLoaded),
+) {
     if !ENABLED.get() {
         match command {
             NotificationCommand::Permission { id, .. } => {
@@ -440,33 +548,245 @@ pub fn command(control: &EngineControl, command: &NotificationCommand) {
             Some(center) => report_permission(&center, control.clone(), *id),
             None => answer_permission(control, *id, NotificationPermission::Unavailable),
         },
-        NotificationCommand::Show { id, notification } => match center() {
-            Some(center) => show(&center, control.clone(), *id, notification),
-            None => answer_shown(control, *id, false),
-        },
-        NotificationCommand::Close(id) => {
-            let Some(center) = center() else { return };
-            let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
-            // SAFETY: documented methods taking an array of identifiers.
-            let () = unsafe {
-                msg_send![&*center, removePendingNotificationRequestsWithIdentifiers: &*ids]
+        NotificationCommand::Show { id, .. } if center().is_none() => {
+            answer_shown(control, *id, false);
+        }
+        NotificationCommand::Show { id, notification } => {
+            let show = Show {
+                control: control.clone(),
+                request: *id,
+                notification: notification.clone(),
             };
-            let () =
-                unsafe { msg_send![&*center, removeDeliveredNotificationsWithIdentifiers: &*ids] };
+            match &notification.icon {
+                Some(source) => {
+                    let load = WAITING.with_borrow_mut(|w| w.wait(&notification.id));
+                    load_icon(source, Box::new(move |icon| show.icon_loaded(load, icon)));
+                }
+                None => {
+                    WAITING.with_borrow_mut(|w| w.forget(&notification.id));
+                    show.now(None);
+                }
+            }
+        }
+        NotificationCommand::Close(id) => {
+            WAITING.with_borrow_mut(|w| w.forget(id));
+            let id = id.clone();
+            in_order(move || close(&id));
         }
         NotificationCommand::CloseAll => {
-            let Some(center) = center() else { return };
-            close_all(&center);
+            WAITING.with_borrow_mut(WaitingIcons::clear);
+            in_order(|| {
+                let Some(center) = center() else { return };
+                close_all(&center);
+            });
         }
         NotificationCommand::Listen => {
             install();
             LISTENER.with(|l| *l.borrow_mut() = Some(control.clone()));
-            for id in PRESSES.with(|p| std::mem::take(&mut *p.borrow_mut())) {
-                pressed(id);
+            for press in PRESSES.with(|p| std::mem::take(&mut *p.borrow_mut())) {
+                pressed(press);
             }
         }
         _ => {}
     }
+}
+
+/// The commands behind a notification waiting for its buttons, in the app's
+/// order. On the main thread.
+struct Queue {
+    /// The first of `waiting` waits for its category.
+    registering: bool,
+    waiting: VecDeque<Box<dyn FnOnce()>>,
+}
+
+/// Runs `command` now, or after those before it while one of them waits for
+/// its buttons.
+fn in_order(command: impl FnOnce() + 'static) {
+    let now = QUEUE.with_borrow_mut(|queue| {
+        if queue.registering {
+            queue.waiting.push_back(Box::new(command));
+            return None;
+        }
+        Some(command)
+    });
+    if let Some(command) = now {
+        command();
+    }
+}
+
+/// Holds `show`, and the commands behind it, until [`buttons_registered`].
+fn wait_for_buttons(show: impl FnOnce() + 'static) {
+    QUEUE.with_borrow_mut(|queue| {
+        queue.registering = true;
+        queue.waiting.push_front(Box::new(show));
+    });
+}
+
+/// The center has the category waited for: runs what waited, up to the next
+/// notification that waits for its own.
+fn buttons_registered() {
+    QUEUE.with_borrow_mut(|queue| queue.registering = false);
+    while let Some(command) = QUEUE.with_borrow_mut(|queue| {
+        if queue.registering {
+            return None;
+        }
+        queue.waiting.pop_front()
+    }) {
+        command();
+    }
+}
+
+/// The identifier of the category that holds `actions`.
+fn category_name(actions: &[NotificationAction]) -> String {
+    let actions: Vec<_> = actions.iter().map(|a| (&a.id, &a.label)).collect();
+    format!("{CATEGORY}{}", serde_json::json!(actions))
+}
+
+/// The category that holds `actions`.
+fn category(buttons: &[NotificationAction]) -> Option<Retained<AnyObject>> {
+    let action = AnyClass::get(c"UNNotificationAction")?;
+    let category = AnyClass::get(c"UNNotificationCategory")?;
+    // SAFETY: documented factory methods.
+    unsafe {
+        let actions: Vec<Retained<AnyObject>> = buttons
+            .iter()
+            .map(|a| {
+                msg_send![
+                    action,
+                    actionWithIdentifier: &*NSString::from_str(&a.id),
+                    title: &*NSString::from_str(&a.label),
+                    options: FOREGROUND
+                ]
+            })
+            .collect();
+        let intents = NSArray::<NSString>::new();
+        Some(msg_send![
+            category,
+            categoryWithIdentifier: &*NSString::from_str(&category_name(buttons)),
+            actions: &*NSArray::from_retained_slice(&actions),
+            intentIdentifiers: &*intents,
+            options: 0usize
+        ])
+    }
+}
+
+/// Has the center hold the category of `actions`, among those it has, then
+/// runs what waits for it ([`buttons_registered`]) on the main thread.
+///
+/// The first of a run also drops the categories NSH left for notifications
+/// that are gone, as labels may differ from one notification to the next
+/// (`Reply to Ada`).
+fn register_buttons(actions: &[NotificationAction]) {
+    /// This run dropped them.
+    static CLEANED: AtomicBool = AtomicBool::new(false);
+    let (Some(center), Some(category)) = (center(), category(actions)) else {
+        return main(buttons_registered);
+    };
+    let name = category_name(actions);
+    if CLEANED.swap(true, Ordering::Relaxed) {
+        return add_category(&center, category, name, None);
+    }
+    add_category_and_clean(&center, category, name);
+}
+
+/// Adds `category`, called `name`, to the center's. With `used`, NSH's
+/// others that are not in it go.
+fn add_category(
+    center: &Retained<AnyObject>,
+    category: Retained<AnyObject>,
+    name: String,
+    used: Option<HashSet<String>>,
+) {
+    let again = center.clone();
+    let read = RcBlock::new(move |held: *mut NSSet<AnyObject>| {
+        // SAFETY: the set the framework passes, or nil.
+        let held = unsafe { held.as_ref() }.map(|held| held.to_vec());
+        let held = held.unwrap_or_default();
+        let count = held.len();
+        let mut kept: Vec<_> = held
+            .into_iter()
+            .filter(|c| {
+                // SAFETY: a category's documented property.
+                let id: Retained<NSString> = unsafe { msg_send![&**c, identifier] };
+                keeps(&id.to_string(), &name, used.as_ref())
+            })
+            .collect();
+        let has = kept.iter().any(|c| {
+            // SAFETY: as above.
+            let id: Retained<NSString> = unsafe { msg_send![&**c, identifier] };
+            id.to_string() == name
+        });
+        if has && kept.len() == count {
+            return main(buttons_registered);
+        }
+        if !has {
+            kept.push(category.clone());
+        }
+        let kept = NSSet::from_retained_slice(&kept);
+        // The center takes them asynchronously and does not say when; it
+        // answers a read after them once it has.
+        let done = RcBlock::new(|_: *mut NSSet<AnyObject>| main(buttons_registered));
+        // SAFETY: documented methods and the block's signature.
+        unsafe {
+            let () = msg_send![&*again, setNotificationCategories: &*kept];
+            let () = msg_send![&*again, getNotificationCategoriesWithCompletionHandler: &*done];
+        }
+    });
+    // SAFETY: a documented method and its block's signature.
+    let () =
+        unsafe { msg_send![&**center, getNotificationCategoriesWithCompletionHandler: &*read] };
+}
+
+/// Whether the category `id` stays as the one called `name` is added: other
+/// code's always, NSH's when it is that one or a notification uses it.
+fn keeps(id: &str, name: &str, used: Option<&HashSet<String>>) -> bool {
+    !id.starts_with(CATEGORY) || id == name || used.is_none_or(|used| used.contains(id))
+}
+
+/// [`add_category`], dropping NSH's categories that none of the app's
+/// notifications, pending and delivered, names.
+fn add_category_and_clean(
+    center: &Retained<AnyObject>,
+    category: Retained<AnyObject>,
+    name: String,
+) {
+    /// The category of `request`.
+    fn of(request: &AnyObject) -> String {
+        // SAFETY: documented properties of a request and its content.
+        let id: Retained<NSString> = unsafe {
+            let content: Retained<AnyObject> = msg_send![request, content];
+            msg_send![&*content, categoryIdentifier]
+        };
+        id.to_string()
+    }
+    let again = center.clone();
+    let pending = RcBlock::new(move |requests: *mut NSArray<AnyObject>| {
+        // SAFETY: the array the framework passes, or nil.
+        let pending: HashSet<String> = unsafe { requests.as_ref() }
+            .map(|requests| requests.iter().map(|r| of(&r)).collect())
+            .unwrap_or_default();
+        let (center, category, name) = (again.clone(), category.clone(), name.clone());
+        let delivered = RcBlock::new(move |notifications: *mut NSArray<AnyObject>| {
+            let mut used = pending.clone();
+            // SAFETY: the array the framework passes, or nil, and a
+            // delivered notification's documented request.
+            if let Some(notifications) = unsafe { notifications.as_ref() } {
+                used.extend(notifications.iter().map(|n| {
+                    let request: Retained<AnyObject> = unsafe { msg_send![&*n, request] };
+                    of(&request)
+                }));
+            }
+            add_category(&center, category.clone(), name.clone(), Some(used));
+        });
+        // SAFETY: a documented method and its block's signature.
+        let () = unsafe {
+            msg_send![&*again, getDeliveredNotificationsWithCompletionHandler: &*delivered]
+        };
+    });
+    // SAFETY: a documented method and its block's signature.
+    let () = unsafe {
+        msg_send![&**center, getPendingNotificationRequestsWithCompletionHandler: &*pending]
+    };
 }
 
 /// Becomes the notification center's delegate unless the app has one (or
@@ -539,16 +859,180 @@ fn report_permission(center: &AnyObject, control: EngineControl, id: u32) {
     let () = unsafe { msg_send![center, getNotificationSettingsWithCompletionHandler: &*done] };
 }
 
-fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Notification) {
+/// A notification to show, and the request it answers.
+#[derive(Clone)]
+struct Show {
+    control: EngineControl,
+    request: u32,
+    notification: Notification,
+}
+
+/// A notification's icon written for the framework.
+#[derive(Clone)]
+struct IconFile {
+    path: PathBuf,
+    /// What it waited as ([`WaitingIcons`]).
+    load: u64,
+}
+
+impl Show {
+    fn answer(&self, shown: bool) {
+        answer_shown(&self.control, self.request, shown);
+    }
+
+    /// Whether `load` still shows it. One the app has shown again or closed
+    /// since is not shown: it counts as shown and replaced.
+    fn still_waits(&self, load: u64) -> bool {
+        let waits = WAITING.with_borrow(|w| w.is_waiting(&self.notification.id, load));
+        if !waits {
+            self.answer(true);
+        }
+        waits
+    }
+
+    /// Its icon arrived, or failed: writes it, off the main thread, and
+    /// shows the notification. On the main thread.
+    fn icon_loaded(self, load: u64, icon: Result<CFRetained<CGImage>, String>) {
+        if !self.still_waits(load) {
+            return;
+        }
+        match icon {
+            Ok(icon) => {
+                let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+                    DispatchQueueGlobalPriority::Default,
+                ));
+                queue.exec_async(move || {
+                    let file = write_icon(&icon, load);
+                    main(move || self.icon_written(load, file));
+                });
+            }
+            Err(e) => self.without_icon(load, &e),
+        }
+    }
+
+    fn icon_written(self, load: u64, file: Result<PathBuf, String>) {
+        match file {
+            Ok(path) if self.still_waits(load) => self.now(Some(IconFile { path, load })),
+            Ok(path) => remove_icon(&path),
+            Err(e) => self.without_icon(load, &e),
+        }
+    }
+
+    /// Shows it without the icon, which failed with `error`.
+    fn without_icon(self, load: u64, error: &str) {
+        if !self.still_waits(load) {
+            return;
+        }
+        let name = &self.notification.id;
+        WAITING.with_borrow_mut(|w| w.forget(name));
+        log::warn!("notifications: {name} shows without its icon: {error}");
+        self.now(None);
+    }
+
+    /// Shows it with `icon`, after the commands before it and once the center
+    /// has its buttons ([`in_order`]). On the main thread.
+    fn now(self, icon: Option<IconFile>) {
+        in_order(move || {
+            let Some(center) = center() else {
+                self.answer(false);
+                return;
+            };
+            if self.notification.actions.is_empty() {
+                return self.add(&center, icon);
+            }
+            let actions = self.notification.actions.clone();
+            wait_for_buttons(move || self.add(&center, icon));
+            register_buttons(&actions);
+        });
+    }
+
+    /// Hands it to the framework, with `icon`.
+    fn add(self, center: &AnyObject, icon: Option<IconFile>) {
+        let notification = self.notification.clone();
+        let file = icon.clone();
+        let done = move |error: Option<String>| {
+            let show = self.clone();
+            let Some(IconFile { path, load }) = file.clone() else {
+                if let Some(error) = &error {
+                    log::warn!("notifications: not shown: {error}");
+                }
+                show.answer(error.is_none());
+                return;
+            };
+            main(move || {
+                // Moved away by the framework, unless it refused it.
+                remove_icon(&path);
+                match error {
+                    Some(error) => show.without_icon(load, &error),
+                    None => {
+                        WAITING.with_borrow_mut(|w| w.take(&show.notification.id, load));
+                        show.answer(true);
+                    }
+                }
+            });
+        };
+        add(center, &notification, icon.as_ref().map(|i| &*i.path), done);
+    }
+}
+
+/// `icon` as a PNG file of its own in the temporary directory.
+fn write_icon(icon: &CGImage, load: u64) -> Result<PathBuf, String> {
+    let png = crate::canvas_image::encode(icon, ImageFormat::Png).map_err(|e| format!("{e:?}"))?;
+    let name = format!("nsh-notification-{}-{load}.png", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn remove_icon(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::debug!("notifications: {}: {e}", path.display());
+    }
+}
+
+/// The attachment showing the image file `path`.
+fn attachment(path: &Path) -> Result<Retained<AnyObject>, String> {
+    let class = AnyClass::get(c"UNNotificationAttachment").ok_or("no attachments here")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let options: Option<&NSDictionary> = None;
+    // SAFETY: a documented factory method; an empty identifier has the
+    // framework make one.
+    let made: Result<Retained<AnyObject>, Retained<NSError>> = unsafe {
+        msg_send![
+            class,
+            attachmentWithIdentifier: &*NSString::from_str(""),
+            URL: &*url,
+            options: options,
+            error: _
+        ]
+    };
+    made.map_err(|e| e.localizedDescription().to_string())
+}
+
+/// Asks the framework to show `notification` with the image file `icon`;
+/// `done` hears why it did not, on a queue of the framework's.
+fn add(
+    center: &AnyObject,
+    notification: &Notification,
+    icon: Option<&Path>,
+    done: impl Fn(Option<String>) + 'static,
+) {
     install();
     let (Some(content), Some(request), Some(sound)) = (
         AnyClass::get(c"UNMutableNotificationContent"),
         AnyClass::get(c"UNNotificationRequest"),
         AnyClass::get(c"UNNotificationSound"),
     ) else {
-        answer_shown(&control, id, false);
+        done(Some("the framework has no notifications".to_owned()));
         return;
     };
+    let attachment = icon.and_then(|path| {
+        attachment(path)
+            .inspect_err(|e| log::warn!("notifications: the icon is not attached: {e}"))
+            .ok()
+    });
     // SAFETY: documented classes, properties and factory methods; a nil
     // trigger shows the notification now.
     unsafe {
@@ -559,6 +1043,10 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
         let yes = NSNumber::new_bool(true);
         let info = NSDictionary::<NSString, AnyObject>::from_slices(&[&*marker], &[yes.as_ref()]);
         let () = msg_send![&*content, setUserInfo: &*info];
+        if !notification.actions.is_empty() {
+            let category = NSString::from_str(&category_name(&notification.actions));
+            let () = msg_send![&*content, setCategoryIdentifier: &*category];
+        }
         // A content without a sound plays none (nor vibrates an iPhone),
         // though the presentation in front (`Presentation::default`) lets
         // sounds play.
@@ -572,6 +1060,10 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
         } else if !notification.silent {
             let sound: Retained<AnyObject> = msg_send![sound, defaultSound];
             let () = msg_send![&*content, setSound: &*sound];
+        }
+        if let Some(attachment) = attachment {
+            let attachments = NSArray::from_retained_slice(&[attachment]);
+            let () = msg_send![&*content, setAttachments: &*attachments];
         }
         #[cfg(target_os = "macos")]
         if crate::headless::is_enabled() {
@@ -587,26 +1079,42 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
             }
             let () = msg_send![&*content, setSound: None::<&AnyObject>];
         }
-        let trigger: Option<&AnyObject> = None;
+        let trigger: Option<Retained<AnyObject>> = LOCAL.get()
+            .and_then(|local| (local.options)(&notification.id))
+            .and_then(|(category, delay)| {
+                let () = msg_send![&*content, setCategoryIdentifier: &*NSString::from_str(category)];
+                delay.map(|seconds| {
+                    let class = AnyClass::get(c"UNTimeIntervalNotificationTrigger")
+                        .expect("UserNotifications loaded");
+                    msg_send![class, triggerWithTimeInterval: f64::from(seconds.get()), repeats: false]
+                })
+            });
         let request: Retained<AnyObject> = msg_send![
             request,
             requestWithIdentifier: &*NSString::from_str(&notification.id),
             content: &*content,
-            trigger: trigger
+            trigger: trigger.as_deref()
         ];
         let done = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: an error of the call or nil.
-            let error = error.as_ref();
-            if let Some(error) = error {
-                log::warn!("notifications: not shown: {}", error.localizedDescription());
-            }
-            answer_shown(&control, id, error.is_none());
+            done(error.as_ref().map(|e| e.localizedDescription().to_string()));
         });
         let () = msg_send![
             center,
             addNotificationRequest: &*request,
             withCompletionHandler: &*done
         ];
+    }
+}
+
+/// Removes the notification called `id`, pending and delivered.
+fn close(id: &str) {
+    let Some(center) = center() else { return };
+    let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
+    // SAFETY: documented methods taking an array of identifiers.
+    unsafe {
+        let () = msg_send![&*center, removePendingNotificationRequestsWithIdentifiers: &*ids];
+        let () = msg_send![&*center, removeDeliveredNotificationsWithIdentifiers: &*ids];
     }
 }
 
@@ -720,15 +1228,13 @@ fn set_badge(count: u32) {
 }
 
 /// Reports a press to the app, or keeps it until the app listens.
-fn pressed(id: String) {
+fn pressed(press: NotificationPress) {
     let listener = LISTENER.with(|l| l.borrow().clone());
     match listener {
-        Some(control) => control.dispatch_event(
-            ROOT_ID,
-            EventKind::Notification,
-            EventPayload::Map(vec![(NotificationEvent::PRESSED, PayloadValue::Str(id))]),
-        ),
-        None => PRESSES.with(|p| p.borrow_mut().push(id)),
+        Some(control) => {
+            control.dispatch_event(ROOT_ID, EventKind::Notification, press.into_payload())
+        }
+        None => PRESSES.with(|p| p.borrow_mut().push(press)),
     }
 }
 
@@ -791,6 +1297,24 @@ mod tests {
         let dictionary = NSDictionary::<NSString, AnyObject>::from_slices(&keys, values);
         // SAFETY: a dictionary of string keys is a dictionary of objects.
         unsafe { Retained::cast_unchecked(dictionary) }
+    }
+
+    #[test]
+    fn an_icon_is_written_as_a_file_of_its_own() {
+        // SAFETY: the bitmap allocates and owns its buffer.
+        let bitmap = crate::canvas_image::bitmap_context(3, 2).expect("a bitmap");
+        let image = objc2_core_graphics::CGBitmapContextCreateImage(Some(&bitmap)).expect("image");
+        let (first, second) = (
+            write_icon(&image, 1).unwrap(),
+            write_icon(&image, 2).unwrap(),
+        );
+        assert_ne!(first, second);
+        assert!(std::fs::read(&first).unwrap().starts_with(b"\x89PNG"));
+        remove_icon(&first);
+        // The framework may have moved it away.
+        remove_icon(&first);
+        assert!(!first.exists() && second.exists());
+        remove_icon(&second);
     }
 
     #[test]
@@ -880,7 +1404,7 @@ mod tests {
 
     /// The presses that reached the app's `press` listeners (none listen in
     /// a test, so they wait).
-    fn app_presses() -> Vec<String> {
+    fn app_presses() -> Vec<NotificationPress> {
         PRESSES.with(|p| p.borrow().clone())
     }
 
@@ -908,9 +1432,104 @@ mod tests {
         let own = dictionary(&[MARKER], &[yes.as_ref()]);
         let received = Received::new("chat:42".into(), String::new(), Some(&own));
         assert_eq!(received, Received::Own("chat:42".into()));
-        received.respond(DEFAULT_ACTION).unwrap().press();
-        assert_eq!(app_presses(), ["chat:42"]);
+        received.respond(DEFAULT_ACTION).unwrap().report();
+        assert_eq!(app_presses(), [NotificationPress::new("chat:42", None)]);
         assert!(pressed.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_press_of_a_button_names_it_and_a_dismissal_is_no_press() {
+        let own = || Received::Own("chat:42".into());
+        own().respond("reply").unwrap().report();
+        assert_eq!(
+            app_presses(),
+            [NotificationPress::new("chat:42", Some("reply".into()))]
+        );
+        assert_eq!(own().respond(DISMISS_ACTION), None);
+    }
+
+    #[test]
+    fn a_category_is_named_after_its_buttons() {
+        let actions = |reply: &str| {
+            Notification::new("a", "T", "")
+                .action("reply", reply)
+                .action("mute", "Mute")
+                .actions
+        };
+        let name = category_name(&actions("Reply"));
+        assert_eq!(name, r#"nsh.actions:[["reply","Reply"],["mute","Mute"]]"#);
+        assert_eq!(name, category_name(&actions("Reply")));
+        assert_ne!(name, category_name(&actions("Answer")));
+    }
+
+    #[test]
+    fn the_center_holds_a_category_with_its_buttons() {
+        assert!(framework());
+        let notification = Notification::new("a", "T", "")
+            .action("reply", "Reply")
+            .action("mute", "Mute");
+        let category = category(&notification.actions).expect("a category");
+        // SAFETY: documented properties of a category and its actions.
+        unsafe {
+            let id: Retained<NSString> = msg_send![&*category, identifier];
+            assert_eq!(id.to_string(), category_name(&notification.actions));
+            let actions: Retained<NSArray<AnyObject>> = msg_send![&*category, actions];
+            let actions: Vec<(String, String, usize)> = actions
+                .iter()
+                .map(|a| {
+                    let id: Retained<NSString> = msg_send![&*a, identifier];
+                    let title: Retained<NSString> = msg_send![&*a, title];
+                    (id.to_string(), title.to_string(), msg_send![&*a, options])
+                })
+                .collect();
+            assert_eq!(
+                actions,
+                [
+                    ("reply".into(), "Reply".into(), FOREGROUND),
+                    ("mute".into(), "Mute".into(), FOREGROUND)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn cleaning_drops_only_categories_of_nsh_that_nothing_uses() {
+        let used = HashSet::from(["nsh.actions:used".to_owned()]);
+        let keeps = |id| keeps(id, "nsh.actions:new", Some(&used));
+        assert!(keeps("a third-party SDK's"));
+        assert!(keeps("nsh.actions:used"));
+        assert!(keeps("nsh.actions:new"));
+        assert!(!keeps("nsh.actions:gone"));
+        assert!(super::keeps("nsh.actions:gone", "nsh.actions:new", None));
+    }
+
+    #[test]
+    fn commands_behind_a_notification_wait_for_its_buttons() {
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let run = |name: &'static str| {
+            let ran = ran.clone();
+            move || ran.borrow_mut().push(name)
+        };
+        in_order(run("before"));
+        assert_eq!(*ran.borrow(), ["before"]);
+        in_order({
+            let show = run("show");
+            move || wait_for_buttons(show)
+        });
+        in_order(run("close"));
+        in_order({
+            let show = run("show again");
+            move || wait_for_buttons(show)
+        });
+        in_order(run("last"));
+        assert_eq!(*ran.borrow(), ["before"]);
+        buttons_registered();
+        assert_eq!(*ran.borrow(), ["before", "show", "close"]);
+        buttons_registered();
+        assert_eq!(
+            *ran.borrow(),
+            ["before", "show", "close", "show again", "last"]
+        );
     }
 
     #[test]
@@ -925,7 +1544,7 @@ mod tests {
                 user_info: json!({ "aps": { "alert": "Hi" }, "chat": "42" }),
             })
         );
-        received.respond(DEFAULT_ACTION).unwrap().press();
+        received.respond(DEFAULT_ACTION).unwrap().report();
         assert_eq!(*pressed.borrow(), ["4F1C"]);
         assert!(app_presses().is_empty());
     }
@@ -934,8 +1553,7 @@ mod tests {
     fn dismissing_another_notification_reaches_no_one() {
         let pressed = record();
         let received = Received::new("4F1C".into(), String::new(), Some(&remote()));
-        let dismiss = "com.apple.UNNotificationDismissActionIdentifier";
-        assert_eq!(received.respond(dismiss), None);
+        assert_eq!(received.respond(DISMISS_ACTION), None);
         let received = Received::new("4F1C".into(), String::new(), Some(&remote()));
         assert_eq!(received.respond("reply"), None);
         assert!(pressed.borrow().is_empty());

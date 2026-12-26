@@ -55,9 +55,9 @@ export function Tape(props: { market: Market; stock: Stock }) {
       </If>
       <If when={!terminal}>
         <View style={{ flexDirection: "row", gap: 10, paddingHorizontal: 8 }}>
-          <Head label="TIME" width={80} />
-          <Head label="PRICE" flex={1} />
-          <Head label="SIZE" align="right" />
+          <Head label="Time" width={80} />
+          <Head label="Price" flex={1} />
+          <Head label="Size" align="right" />
         </View>
         <Canvas
           style={{ height: SHOWN * ROW }}
@@ -103,7 +103,7 @@ export function Tape(props: { market: Market; stock: Stock }) {
               cx.fillText(compact(t.size), width - 8, y);
               if (block) {
                 cx.font = "600 10px system-ui";
-                cx.fillText("BLOCK", width - 70, y);
+                cx.fillText("Block", width - 70, y);
               }
             });
             cx.restore();
@@ -122,9 +122,9 @@ function TerminalTape(props: { stock: Stock; trades: Trade[] }) {
   return (
     <View style={{ marginTop: TERMINAL_ROW }}>
       <View style={{ flexDirection: "row", gap: TERMINAL_GAP }}>
-        <Head label="TIME" width={8 * TERMINAL_COLUMN} />
-        <Head label="PRICE" flex={1} />
-        <Head label="SIZE" width={8 * TERMINAL_COLUMN} align="right" />
+        <Head label="Time" width={8 * TERMINAL_COLUMN} />
+        <Head label="Price" flex={1} />
+        <Head label="Size" width={8 * TERMINAL_COLUMN} align="right" />
       </View>
       <Each of={props.trades.slice(0, SHOWN)}>
         {(trade) => {
@@ -134,7 +134,7 @@ function TerminalTape(props: { stock: Stock; trades: Trade[] }) {
               <Text style={{ width: 8 * TERMINAL_COLUMN, fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{time(trade().t)}</Text>
               <Text style={{ flex: 1, fontSize: 14, color: trade().side > 0 ? colors.up : colors.down, fontVariant: ["tabular-nums"] }}>{price(trade().price, props.stock)}</Text>
               <If when={block}>
-                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.accent }}>BLOCK</Text>
+                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.accent }}>Block</Text>
               </If>
               <Text style={[size, { fontWeight: block ? "600" : "400", color: block ? colors.accent : colors.text }]}>{compact(trade().size)}</Text>
             </View>

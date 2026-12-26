@@ -724,6 +724,54 @@ fn an_asset_s_query_and_fragment_name_the_same_file() {
 }
 
 #[test]
+fn asset_file_resolves_confined_files_and_rejects_everything_else() {
+    let root = TempDir::new("asset-file");
+    let app = root.0.join("app");
+    let host = root.0.join("host");
+    std::fs::create_dir_all(app.join("fonts")).unwrap();
+    std::fs::create_dir_all(host.join("fonts")).unwrap();
+    let app_font = app.join("fonts/Script.ttf");
+    let host_only = host.join("fonts/HostOnly.ttf");
+    std::fs::write(&app_font, b"app").unwrap();
+    std::fs::write(host.join("fonts/Script.ttf"), b"host").unwrap();
+    std::fs::write(&host_only, b"host-only").unwrap();
+    std::fs::write(root.0.join("outside.ttf"), b"outside").unwrap();
+
+    let single = AssetBase::Directory(app.clone());
+    assert_eq!(
+        single.asset_file("asset:/fonts/Script.ttf"),
+        Some(app_font.clone())
+    );
+    assert_eq!(
+        single.asset_file("asset:/fonts/Script.ttf?v=1"),
+        Some(app_font.clone())
+    );
+    assert_eq!(
+        single.asset_file("asset:///fonts/Script.ttf?v=1#frag"),
+        Some(app_font.clone())
+    );
+    assert_eq!(single.asset_file("asset:/fonts/missing.ttf"), None);
+    assert_eq!(single.asset_file("asset:/fonts"), None);
+    assert_eq!(single.asset_file("asset:/../outside.ttf"), None);
+    assert_eq!(
+        single.asset_file("https://example.com/fonts/Script.ttf"),
+        None
+    );
+    assert_eq!(single.asset_file("fonts/Script.ttf"), None);
+
+    let multi = AssetBase::Directories(vec![app, host]);
+    assert_eq!(multi.asset_file("asset:/fonts/Script.ttf"), Some(app_font));
+    assert_eq!(
+        multi.asset_file("asset:/fonts/HostOnly.ttf"),
+        Some(host_only)
+    );
+    assert_eq!(multi.asset_file("asset:/../outside.ttf"), None);
+
+    let http = AssetBase::Http("http://127.0.0.1:8080/assets/".into());
+    assert_eq!(http.asset_file("asset:/fonts/Script.ttf"), None);
+}
+
+#[test]
 fn density_ignores_remote_query_and_fragment() {
     assert_eq!(density("https://example.com/logo@2x.png?v=1.2"), 2.0);
     assert_eq!(

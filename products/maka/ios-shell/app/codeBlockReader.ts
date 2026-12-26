@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import type { Clipboard } from 'nsh';
+
 type CodeBlock = { readonly code: string; readonly language?: string };
 
 export function codeBlockReader({ code, language }: CodeBlock) {
@@ -29,4 +31,10 @@ export function codeBlockReader({ code, language }: CodeBlock) {
     language: !name || /^(text|txt|plaintext)$/i.test(name) ? null : name,
     lineCount,
   };
+}
+
+export function copyFeedback(result: Awaited<ReturnType<typeof Clipboard.writeText>>) {
+  return result === 'failed'
+    ? ({ message: 'Copy failed', impact: null } as const)
+    : ({ message: 'Copied', impact: 'light' } as const);
 }
