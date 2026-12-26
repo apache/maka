@@ -102,7 +102,7 @@ export function findLiteralRanges(text: string, query: string): FindTextRange[] 
   const needle = query.toLowerCase();
   const haystack = text.toLowerCase();
   if (haystack.length !== text.length) {
-    return findCaseInsensitiveFallback(text, needle);
+    return findCaseInsensitiveFallback(text, haystack, needle);
   }
   const ranges: FindTextRange[] = [];
   let at = haystack.indexOf(needle, 0);
@@ -173,9 +173,13 @@ export function findQueryRanges(
  * Preserves original UTF-16 code-point boundaries when `toLowerCase()` changes
  * code-unit length (for example U+0130 Turkish dotted capital I -> "i\u0307").
  */
-function findCaseInsensitiveFallback(text: string, lowerNeedle: string): FindTextRange[] {
+function findCaseInsensitiveFallback(
+  text: string,
+  haystack: string,
+  lowerNeedle: string,
+): FindTextRange[] {
   if (!lowerNeedle) return [];
-  let lower = '';
+  let perCodePointLower = '';
   const unitStartToOriginal: number[] = [];
   const unitEndToOriginal: number[] = [];
   for (let i = 0; i < text.length; ) {
@@ -186,13 +190,16 @@ function findCaseInsensitiveFallback(text: string, lowerNeedle: string): FindTex
       unitStartToOriginal.push(i);
       unitEndToOriginal.push(i + width);
     }
-    lower += folded;
+    perCodePointLower += folded;
     i += width;
   }
 
+  const searchTarget =
+    haystack.length === unitStartToOriginal.length ? haystack : perCodePointLower;
+
   const ranges: FindTextRange[] = [];
   let lastOriginalEnd = 0;
-  let at = lower.indexOf(lowerNeedle, 0);
+  let at = searchTarget.indexOf(lowerNeedle, 0);
   while (at >= 0) {
     const endAt = at + lowerNeedle.length;
     const start = unitStartToOriginal[at]!;
@@ -201,7 +208,7 @@ function findCaseInsensitiveFallback(text: string, lowerNeedle: string): FindTex
       ranges.push({ start, end });
       lastOriginalEnd = end;
     }
-    at = lower.indexOf(lowerNeedle, endAt);
+    at = searchTarget.indexOf(lowerNeedle, endAt);
   }
   return ranges;
 }
@@ -378,6 +385,41 @@ export function stepFindMatchIndex(current: number, total: number, delta: -1 | 1
   if (total <= 0) return -1;
   if (current < 0 || current >= total) return delta > 0 ? 0 : total - 1;
   return (current + delta + total) % total;
+}
+
+export function shouldLoadMoreOnStep(
+  current: number,
+  total: number,
+  delta: -1 | 1,
+  hasMore: boolean,
+): boolean {
+  if (!hasMore) return false;
+  if (total <= 0) return true;
+  if (current < 0 || current >= total) return false;
+  return delta < 0 ? current === 0 : current === total - 1;
+}
+
+export function resolveStepAfterLoadMore<TTarget>(options: {
+  items: readonly UnifiedFindItem<TTarget>[];
+  previousRemoteKeys: ReadonlySet<string>;
+  fallbackIndex: number;
+  delta: -1 | 1;
+}): number {
+  const { items, previousRemoteKeys, fallbackIndex, delta } = options;
+  if (items.length === 0) return -1;
+  let firstAdded = -1;
+  let lastAdded = -1;
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx]!;
+    if (item.kind === 'remote' && !previousRemoteKeys.has(item.remote.key)) {
+      if (firstAdded === -1) firstAdded = idx;
+      lastAdded = idx;
+    }
+  }
+  if (firstAdded >= 0) {
+    return delta > 0 ? firstAdded : lastAdded;
+  }
+  return stepFindMatchIndex(fallbackIndex, items.length, delta);
 }
 
 export function resolveActiveFindIndex<TTarget>(options: {

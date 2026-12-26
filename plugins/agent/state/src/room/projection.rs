@@ -308,8 +308,10 @@ impl Query for Project {
                     session: room.clone(),
                     query,
                     limit: limit.min(100) as u32,
+                    before_sequence: None,
                 }
                 .execute(db)?
+                .items
                 .into_iter()
                 .map(|hit| hit.message)
                 .collect();

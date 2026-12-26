@@ -42,6 +42,8 @@ mod recall_head_divergence;
 mod replay_plan_differential;
 #[path = "state_integration/retirement_migration.rs"]
 mod retirement_migration;
+#[path = "state_integration/room_search.rs"]
+mod room_search;
 #[path = "state_integration/run_steering_refs.rs"]
 mod run_steering_refs;
 #[path = "state_integration/session_activity.rs"]

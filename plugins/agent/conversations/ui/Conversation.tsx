@@ -8171,6 +8171,8 @@ export function Conversation(props: ConversationProps) {
   const durableHasMore = signal(false);
   let durableSearchSeq = 0;
   let durableSearchKey: string | null = null;
+  let durableSearchQuery: string | null = null;
+  let durableNextAfter: HistoryRowAddress | null = null;
   let durableSearchTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => {
     durableSearchSeq += 1;
@@ -8485,9 +8487,29 @@ export function Conversation(props: ConversationProps) {
       if (!entryKey) return null;
       return { entryKey, rowId: stableRowId(row) };
     },
+    loadMoreRemote: async () => {
+      const through = durableSearchThrough();
+      if (
+        !alive ||
+        !durableSearchQuery ||
+        through <= 0 ||
+        durableNextAfter === null ||
+        durableSearching()
+      ) {
+        return false;
+      }
+      return fetchDurablePages(
+        durableSearchSeq,
+        durableSearchQuery,
+        through,
+        DURABLE_FIND_MAX_PAGES,
+      );
+    },
     onClose: (restoreFocus) => {
       durableSearchSeq += 1;
       durableSearchKey = null;
+      durableSearchQuery = null;
+      durableNextAfter = null;
       if (durableSearchTimer !== undefined) {
         clearTimeout(durableSearchTimer);
         durableSearchTimer = undefined;
@@ -8506,6 +8528,67 @@ export function Conversation(props: ConversationProps) {
   // history pages are discovered and stepped to seamlessly without leaving Cmd+F.
   const DURABLE_FIND_DEBOUNCE_MS = 140;
   const DURABLE_FIND_MAX_PAGES = 6;
+  const fetchDurablePages = async (
+    seq: number,
+    query: string,
+    through: number,
+    maxPages: number,
+  ): Promise<boolean> => {
+    const collected = [...durableSearchHits()];
+    let after = durableNextAfter;
+    let addedDisplayable = false;
+    durableSearching.set(true);
+    try {
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+        if (!alive || seq !== durableSearchSeq) return false;
+        const page: AgentHistorySearchPage = await host.query('agent', 'search', {
+          sessionId,
+          through,
+          after,
+          query,
+          caseSensitive: false,
+          wholeWord: false,
+          includeInternal: false,
+        });
+        if (!alive || seq !== durableSearchSeq) return false;
+        const loadedRows = rows();
+        for (const hit of page.matches) {
+          collected.push(hit);
+          if (
+            !addedDisplayable &&
+            (hit.field === 'body' || hit.field === 'thinking' || hit.field === 'failure_message') &&
+            !loadedRows.some((row) => {
+              if (!row.position || !sameHistoryRow(row.position, hit.position)) return false;
+              if (hit.field === 'thinking')
+                return row.field === 'thinking' || row.role === 'thinking';
+              if (hit.field === 'failure_message') return row.role === 'failure';
+              return row.field === 'body';
+            })
+          ) {
+            addedDisplayable = true;
+          }
+        }
+        after = page.nextAfter;
+        if (after === null) break;
+      }
+      if (!alive || seq !== durableSearchSeq) return false;
+      durableNextAfter = after;
+      batch(() => {
+        durableSearchHits.set(collected);
+        durableSearchThrough.set(through);
+        durableHasMore.set(after !== null);
+        durableSearching.set(false);
+      });
+      return addedDisplayable;
+    } catch {
+      if (!alive || seq !== durableSearchSeq) return false;
+      batch(() => {
+        durableSearching.set(false);
+        durableHasMore.set(false);
+      });
+      return false;
+    }
+  };
   effect(() => {
     const isActive = find.active();
     const trimmed = find.query().trim();
@@ -8523,6 +8606,8 @@ export function Conversation(props: ConversationProps) {
       }
       durableSearchSeq += 1;
       durableSearchKey = null;
+      durableSearchQuery = null;
+      durableNextAfter = null;
       untracked(() => {
         durableSearchHits.set([]);
         durableSearchThrough.set(0);
@@ -8542,6 +8627,8 @@ export function Conversation(props: ConversationProps) {
       }
       durableSearchSeq += 1;
       durableSearchKey = null;
+      durableSearchQuery = null;
+      durableNextAfter = null;
       untracked(() => {
         durableSearchHits.set([]);
         durableSearchThrough.set(0);
@@ -8556,6 +8643,8 @@ export function Conversation(props: ConversationProps) {
     }
     const seq = ++durableSearchSeq;
     durableSearchKey = nextKey;
+    durableSearchQuery = trimmed;
+    durableNextAfter = null;
     untracked(() => {
       durableSearchHits.set([]);
       durableSearchThrough.set(through);
@@ -8564,46 +8653,7 @@ export function Conversation(props: ConversationProps) {
     });
     durableSearchTimer = setTimeout(() => {
       durableSearchTimer = undefined;
-      void (async () => {
-        const collected: AgentHistoryMatch[] = [];
-        let after: HistoryRowAddress | null = null;
-        let more = false;
-        try {
-          for (let pageIndex = 0; pageIndex < DURABLE_FIND_MAX_PAGES; pageIndex += 1) {
-            if (!alive || seq !== durableSearchSeq) return;
-            const page: AgentHistorySearchPage = await host.query('agent', 'search', {
-              sessionId,
-              through,
-              after,
-              query: trimmed,
-              caseSensitive: false,
-              wholeWord: false,
-              includeInternal: false,
-            });
-            if (!alive || seq !== durableSearchSeq) return;
-            collected.push(...page.matches);
-            after = page.nextAfter;
-            if (after === null) {
-              more = false;
-              break;
-            }
-            more = true;
-          }
-          if (!alive || seq !== durableSearchSeq) return;
-          batch(() => {
-            durableSearchHits.set(collected);
-            durableSearchThrough.set(through);
-            durableHasMore.set(more);
-            durableSearching.set(false);
-          });
-        } catch {
-          if (!alive || seq !== durableSearchSeq) return;
-          batch(() => {
-            durableSearching.set(false);
-            durableHasMore.set(false);
-          });
-        }
-      })();
+      void fetchDurablePages(seq, trimmed, through, DURABLE_FIND_MAX_PAGES);
     }, DURABLE_FIND_DEBOUNCE_MS);
   });
 

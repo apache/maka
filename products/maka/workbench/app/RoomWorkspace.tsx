@@ -2445,12 +2445,13 @@ export function RoomTimeline(props: {
     });
   };
 
-  type RoomRemoteHit = { id: string; at: number };
+  type RoomRemoteHit = { id: string; sequence: number };
   const roomRemoteHits = signal<readonly RoomRemoteHit[]>([]);
   const roomRemoteSearching = signal(false);
   const roomRemoteHasMore = signal(false);
   let roomRemoteSeq = 0;
   let roomRemoteQuery: string | null = null;
+  let roomRemoteCursor: number | null = null;
   let roomRemoteTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => {
     roomRemoteSeq += 1;
@@ -2494,18 +2495,74 @@ export function RoomTimeline(props: {
     const hits = roomRemoteHits();
     if (hits.length === 0) return [];
     const loadedMap = map();
-    const firstAt = messages()[0]?.at ?? Number.MAX_SAFE_INTEGER;
+    const firstSequence = messages()[0]?.sequence ?? Number.MAX_SAFE_INTEGER;
     const out: RemoteFindMatch<string>[] = [];
     for (const hit of hits) {
       if (loadedMap.has(hit.id)) continue;
       out.push({
         key: hit.id,
-        placement: hit.at < firstAt ? 'before' : 'after',
+        placement: hit.sequence < firstSequence ? 'before' : 'after',
         target: hit.id,
       });
     }
     return out;
   });
+
+  const ROOM_FIND_PAGE_LIMIT = 50;
+  const ROOM_FIND_INITIAL_MAX_PAGES = 4;
+  const ROOM_FIND_LOAD_MORE_MAX_PAGES = 8;
+
+  const fetchRoomRemotePages = async (
+    seq: number,
+    query: string,
+    maxPages: number,
+  ): Promise<boolean> => {
+    const byId = new Map<string, RoomRemoteHit>();
+    for (const hit of roomRemoteHits()) byId.set(hit.id, hit);
+    let cursor = roomRemoteCursor;
+    let addedUnloaded = false;
+    let pages = 0;
+    roomRemoteSearching.set(true);
+    try {
+      while (pages < maxPages) {
+        if (!alive || seq !== roomRemoteSeq) return false;
+        const res = await props.host.query('agent', 'roomSearch', {
+          sessionId: props.sessionId,
+          query,
+          limit: ROOM_FIND_PAGE_LIMIT,
+          beforeSequence: cursor ?? undefined,
+        });
+        if (!alive || seq !== roomRemoteSeq) return false;
+        pages += 1;
+        const loadedMap = map();
+        for (const item of res.items) {
+          const id = item.message.id;
+          if (!byId.has(id)) {
+            byId.set(id, { id, sequence: item.message.sequence });
+            if (!loadedMap.has(id)) addedUnloaded = true;
+          }
+        }
+        cursor = res.nextBeforeSequence ?? null;
+        if (cursor === null || addedUnloaded) break;
+      }
+      if (!alive || seq !== roomRemoteSeq) return false;
+      roomRemoteCursor = cursor;
+      const merged = Array.from(byId.values()).sort((a, b) => a.sequence - b.sequence);
+      batch(() => {
+        roomRemoteHits.set(merged);
+        roomRemoteHasMore.set(cursor !== null);
+        roomRemoteSearching.set(false);
+      });
+      return addedUnloaded;
+    } catch {
+      if (!alive || seq !== roomRemoteSeq) return false;
+      batch(() => {
+        roomRemoteSearching.set(false);
+        roomRemoteHasMore.set(false);
+      });
+      return false;
+    }
+  };
 
   const roomFind = createConversationFindController<string>({
     isAlive: () => alive,
@@ -2569,9 +2626,16 @@ export function RoomTimeline(props: {
       await focusMessage(messageId);
       return alive ? { entryKey: messageId } : null;
     },
+    loadMoreRemote: async () => {
+      if (!alive || !roomRemoteQuery || roomRemoteCursor === null || roomRemoteSearching()) {
+        return false;
+      }
+      return fetchRoomRemotePages(roomRemoteSeq, roomRemoteQuery, ROOM_FIND_LOAD_MORE_MAX_PAGES);
+    },
     onClose: (restoreFocus) => {
       roomRemoteSeq += 1;
       roomRemoteQuery = null;
+      roomRemoteCursor = null;
       if (roomRemoteTimer !== undefined) {
         clearTimeout(roomRemoteTimer);
         roomRemoteTimer = undefined;
@@ -2586,7 +2650,6 @@ export function RoomTimeline(props: {
   });
 
   // Search full durable Room history via roomSearch when the timeline has unloaded pages.
-  const ROOM_FIND_LIMIT = 25;
   effect(() => {
     const isActive = roomFind.active();
     const trimmed = roomFind.query().trim();
@@ -2598,6 +2661,7 @@ export function RoomTimeline(props: {
       }
       roomRemoteSeq += 1;
       roomRemoteQuery = null;
+      roomRemoteCursor = null;
       untracked(() => {
         roomRemoteHits.set([]);
         roomRemoteSearching.set(false);
@@ -2614,6 +2678,7 @@ export function RoomTimeline(props: {
       }
       roomRemoteSeq += 1;
       roomRemoteQuery = null;
+      roomRemoteCursor = null;
       untracked(() => {
         roomRemoteHits.set([]);
         roomRemoteSearching.set(false);
@@ -2627,6 +2692,7 @@ export function RoomTimeline(props: {
     }
     const seq = ++roomRemoteSeq;
     roomRemoteQuery = trimmed;
+    roomRemoteCursor = null;
     untracked(() => {
       roomRemoteHits.set([]);
       roomRemoteSearching.set(true);
@@ -2634,30 +2700,7 @@ export function RoomTimeline(props: {
     });
     roomRemoteTimer = setTimeout(() => {
       roomRemoteTimer = undefined;
-      void props.host
-        .query('agent', 'roomSearch', {
-          sessionId: props.sessionId,
-          query: trimmed,
-          limit: ROOM_FIND_LIMIT,
-        })
-        .then((res) => {
-          if (!alive || seq !== roomRemoteSeq) return;
-          const items = res.items
-            .map((item) => ({ id: item.message.id, at: item.message.at }))
-            .sort((a, b) => a.at - b.at);
-          batch(() => {
-            roomRemoteHits.set(items);
-            roomRemoteHasMore.set(res.items.length >= ROOM_FIND_LIMIT);
-            roomRemoteSearching.set(false);
-          });
-        })
-        .catch(() => {
-          if (!alive || seq !== roomRemoteSeq) return;
-          batch(() => {
-            roomRemoteSearching.set(false);
-            roomRemoteHasMore.set(false);
-          });
-        });
+      void fetchRoomRemotePages(seq, trimmed, ROOM_FIND_INITIAL_MAX_PAGES);
     }, 140);
   });
 

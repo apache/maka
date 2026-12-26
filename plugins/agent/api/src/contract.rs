@@ -2112,6 +2112,9 @@ pub struct RoomSearchRead {
     #[serde(default)]
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
+    pub before_sequence: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -2127,6 +2130,8 @@ pub struct RoomSearchMatchView {
 #[schemars(rename = "AgentRoomSearchResult")]
 pub struct RoomSearchResult {
     pub items: Vec<RoomSearchMatchView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_sequence: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]

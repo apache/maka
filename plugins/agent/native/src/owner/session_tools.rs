@@ -1067,8 +1067,8 @@ impl Owner {
         } else if is_room {
             let rooms = self.rooms()?;
             if let Some(query) = search_query {
-                let matches = rooms
-                    .search(&session_id, query, 32)
+                let page = rooms
+                    .search(&session_id, query, 32, None)
                     .await
                     .map_err(|e| humanize_agent_error(e.to_string()))?;
                 let names = participant_name_map(
@@ -1080,7 +1080,8 @@ impl Owner {
                         .as_ref()
                         .and_then(|s| s.owner_display_name.as_deref()),
                 );
-                let items = matches
+                let items = page
+                    .items
                     .into_iter()
                     .map(|m| fact_to_room_post_entry(m.message, &names))
                     .collect();

@@ -7584,9 +7584,11 @@ export interface ServiceMethods {
         sessionId: string;
         query: string;
         limit?: number | null;
+        beforeSequence?: number | null;
       };
       output: {
         items: AgentRoomSearchOutput_AgentRoomSearchMatch[];
+        nextBeforeSequence?: number | null;
       };
     };
     roomSpaceAct: {

@@ -29,7 +29,7 @@ use maka_agent_facts::{
     room::{
         PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomDeliveryState, RoomMember,
         RoomMessage, RoomPage, RoomParticipantActivity, RoomPosition, RoomReaction,
-        RoomSearchMatch, RoomState, is_valid_room_avatar_id,
+        RoomSearchMatch, RoomSearchPage, RoomState, is_valid_room_avatar_id,
     },
 };
 use maka_event_log::{
@@ -342,13 +342,15 @@ impl RoomStore {
         session: &str,
         query: String,
         limit: u32,
-    ) -> Result<Vec<RoomSearchMatch>, StoreError> {
+        before_sequence: Option<u64>,
+    ) -> Result<RoomSearchPage, StoreError> {
         self.data
             .query(SearchQuery {
                 owner: self.owner.clone(),
                 session: session.to_owned(),
                 query,
                 limit,
+                before_sequence,
             })
             .await
     }
@@ -1639,19 +1641,34 @@ struct SearchQuery {
     session: String,
     query: String,
     limit: u32,
+    before_sequence: Option<u64>,
 }
 
 impl Query for SearchQuery {
-    type Output = Vec<RoomSearchMatch>;
+    type Output = RoomSearchPage;
 
-    fn execute(self, c: &Connection) -> Result<Vec<RoomSearchMatch>, StoreError> {
+    fn execute(self, c: &Connection) -> Result<RoomSearchPage, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         core::require_chat(c, &owner, &self.session)?;
         let needle = self.query.trim();
         if needle.is_empty() {
-            return Ok(Vec::new());
+            return Ok(RoomSearchPage {
+                items: Vec::new(),
+                next_before_sequence: None,
+            });
         }
+        let max_sequence = match self.before_sequence {
+            Some(seq) if seq <= 1 => {
+                return Ok(RoomSearchPage {
+                    items: Vec::new(),
+                    next_before_sequence: None,
+                });
+            }
+            Some(seq) => integer(seq - 1)?,
+            None => i64::MAX,
+        };
         let limit = self.limit.clamp(1, 100);
+        let fetch_limit = limit + 1;
         let mut messages: Vec<RoomMessage> = if needle.chars().count() >= 3 {
             let escaped = format!(r#""{}""#, needle.replace('"', r#""""#));
             c.prepare_cached(
@@ -1659,30 +1676,47 @@ impl Query for SearchQuery {
                  FROM agent_room_search s
                  JOIN agent_room_search_docs d ON d.doc_id=s.rowid
                  JOIN agent_room_messages m ON m.owner=d.owner AND m.session=d.session AND m.message=d.message
-                 WHERE d.owner=?1 AND d.session=?2 AND m.deleted_at IS NULL AND agent_room_search MATCH ?3
-                 ORDER BY m.sequence DESC LIMIT ?4",
+                 WHERE d.owner=?1 AND d.session=?2 AND m.deleted_at IS NULL AND m.sequence<=?3
+                   AND agent_room_search MATCH ?4
+                 ORDER BY m.sequence DESC LIMIT ?5",
             )?
-            .query_map(params![owner, self.session, escaped, limit], decode_row)?
+            .query_map(
+                params![owner, self.session, max_sequence, escaped, fetch_limit],
+                decode_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?
         } else {
             c.prepare_cached(
                 "SELECT body_json, edited_at, deleted_at
                  FROM agent_room_messages
-                 WHERE owner=?1 AND session=?2 AND deleted_at IS NULL
-                   AND instr(lower(COALESCE(json_extract(body_json, '$.content.text'), '')), lower(?3)) > 0
-                 ORDER BY sequence DESC LIMIT ?4",
+                 WHERE owner=?1 AND session=?2 AND deleted_at IS NULL AND sequence<=?3
+                   AND instr(lower(COALESCE(json_extract(body_json, '$.content.text'), '')), lower(?4)) > 0
+                 ORDER BY sequence DESC LIMIT ?5",
             )?
-            .query_map(params![owner, self.session, needle, limit], decode_row)?
+            .query_map(
+                params![owner, self.session, max_sequence, needle, fetch_limit],
+                decode_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?
         };
+        let has_more = messages.len() > limit as usize;
+        if has_more {
+            messages.truncate(limit as usize);
+        }
+        let next_before_sequence = has_more
+            .then(|| messages.last().map(|message| message.sequence))
+            .flatten();
         enrich_messages(c, &owner, &self.session, &mut messages)?;
-        Ok(messages
-            .into_iter()
-            .map(|message| {
-                let snippet = build_snippet(&message.content.text, needle);
-                RoomSearchMatch { message, snippet }
-            })
-            .collect())
+        Ok(RoomSearchPage {
+            items: messages
+                .into_iter()
+                .map(|message| {
+                    let snippet = build_snippet(&message.content.text, needle);
+                    RoomSearchMatch { message, snippet }
+                })
+                .collect(),
+            next_before_sequence,
+        })
     }
 }
 

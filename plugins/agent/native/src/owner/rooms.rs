@@ -92,19 +92,26 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
     ) -> Result<RoomSearchResult, String> {
         self.scoped_session(scope, &input.session_id).await?;
-        let matches = self
+        let page = self
             .rooms()?
-            .search(&input.session_id, input.query, input.limit.unwrap_or(32))
+            .search(
+                &input.session_id,
+                input.query,
+                input.limit.unwrap_or(32),
+                input.before_sequence,
+            )
             .await
             .map_err(|error| error.to_string())?;
         Ok(RoomSearchResult {
-            items: matches
+            items: page
+                .items
                 .into_iter()
                 .map(|m| RoomSearchMatchView {
                     message: m.message.into(),
                     snippet: m.snippet,
                 })
                 .collect(),
+            next_before_sequence: page.next_before_sequence,
         })
     }
 

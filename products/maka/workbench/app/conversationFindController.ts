@@ -27,7 +27,9 @@ import {
   highlightForPart,
   rangesForPart,
   resolveActiveFindIndex,
+  resolveStepAfterLoadMore,
   searchPartKey,
+  shouldLoadMoreOnStep,
   stepFindMatchIndex,
   type BindSearchHighlight,
   type ConversationFindIndex,
@@ -64,6 +66,8 @@ export interface ConversationFindControllerOptions<TRemote> {
     target: TRemote,
     direction: -1 | 1,
   ): Promise<{ entryKey?: string; rowId?: string } | null>;
+  /** Loads another page of remote matches when stepping past the current range while remoteHasMore() is true. */
+  loadMoreRemote?(direction: -1 | 1): Promise<boolean>;
   onOpen?(): void;
   onClose?(restoreFocus: boolean): void;
 }
@@ -113,6 +117,7 @@ export function createConversationFindController<TRemote = never>(
   let preferLastInPreferred = false;
   let previousMatch: ConversationFindMatch | null = null;
   let remoteRequestSeq = 0;
+  let activeLoadMoreSeq: number | null = null;
 
   const plainTextCache = new BoundedPlainTextCache(512);
   const textViewRefs = new Map<string, { revealRange(range: FindTextRange): void }>();
@@ -120,6 +125,7 @@ export function createConversationFindController<TRemote = never>(
 
   cleanup(() => {
     remoteRequestSeq += 1;
+    activeLoadMoreSeq = null;
     plainTextCache.clear();
     textViewRefs.clear();
     pendingReveal = null;
@@ -283,6 +289,7 @@ export function createConversationFindController<TRemote = never>(
 
   const setQuery = (value: string) => {
     remoteRequestSeq += 1;
+    activeLoadMoreSeq = null;
     remoteLoading.set(false);
     previousMatch = null;
     preferredEntryKey = null;
@@ -298,13 +305,62 @@ export function createConversationFindController<TRemote = never>(
 
   const step = (delta: -1 | 1) => {
     const items = unifiedItems();
+    const current = findActiveIndex();
+    if (
+      options.loadMoreRemote &&
+      shouldLoadMoreOnStep(current, items.length, delta, Boolean(options.remoteHasMore?.()))
+    ) {
+      if (activeLoadMoreSeq !== null) return;
+      const previousRemoteKeys = new Set<string>();
+      for (const item of items) {
+        if (item.kind === 'remote') previousRemoteKeys.add(item.remote.key);
+      }
+      const req = ++remoteRequestSeq;
+      activeLoadMoreSeq = req;
+      remoteLoading.set(true);
+      void options
+        .loadMoreRemote(delta)
+        .then(() => {
+          if (!options.isAlive() || req !== remoteRequestSeq || !findOpen()) return;
+          const afterItems = unifiedItems();
+          if (afterItems.length === 0) return;
+          const fallbackIndex = resolveActiveFindIndex({
+            items: afterItems,
+            previous: previousMatch,
+          });
+          const next = resolveStepAfterLoadMore({
+            items: afterItems,
+            previousRemoteKeys,
+            fallbackIndex,
+            delta,
+          });
+          const item = afterItems[next] ?? null;
+          findActiveIndex.set(next);
+          if (!item) return;
+          if (item.kind === 'loaded') {
+            previousMatch = item.match;
+            revealLoadedMatch(item.match);
+          } else {
+            navigateToRemote(item.remote, delta);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (activeLoadMoreSeq === req) activeLoadMoreSeq = null;
+          if (options.isAlive() && req === remoteRequestSeq) {
+            remoteLoading.set(false);
+          }
+        });
+      return;
+    }
     if (items.length === 0) return;
-    const next = stepFindMatchIndex(findActiveIndex(), items.length, delta);
+    const next = stepFindMatchIndex(current, items.length, delta);
     const item = items[next] ?? null;
     findActiveIndex.set(next);
     if (!item) return;
     if (item.kind === 'loaded') {
       remoteRequestSeq += 1;
+      activeLoadMoreSeq = null;
       remoteLoading.set(false);
       previousMatch = item.match;
       revealLoadedMatch(item.match);
@@ -315,6 +371,7 @@ export function createConversationFindController<TRemote = never>(
 
   const close = (restoreFocus = false) => {
     remoteRequestSeq += 1;
+    activeLoadMoreSeq = null;
     plainTextCache.clear();
     pendingReveal = null;
     previousMatch = null;
