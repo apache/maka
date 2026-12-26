@@ -219,6 +219,12 @@ function formatQuickToolsValue(
     const raw = String(value);
     return { text: formatShortcut ? formatShortcut(raw) : raw };
   }
+  if (field === 'defaultInputSource') {
+    if (value === 'keep') return { text: translate('Keep current') };
+    if (value === 'english') return { text: translate('English (ASCII)') };
+    if (value === 'chinese') return { text: translate('Chinese') };
+    return { text: String(value) };
+  }
   if (field === 'screenshot.color') {
     const hex = String(value);
     const colorKey = SCREENSHOT_COLOR_NAMES[hex];
@@ -242,6 +248,8 @@ function formatQuickToolsFieldLabel(field: string, formatters: QuickToolsDiffFor
       return translate('Quick tools');
     case 'launcherShortcut':
       return translate('Quick launcher shortcut');
+    case 'defaultInputSource':
+      return translate('Default input method');
     case 'clipboardHistoryLimit':
       return translate('Clipboard history limit');
     case 'quickQaSyncQuestions':

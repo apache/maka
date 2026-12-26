@@ -26,6 +26,7 @@ mod diagrams;
 mod dictation;
 mod file_search;
 mod files;
+mod input_source;
 mod links;
 mod media_viewer;
 mod message_export;
@@ -1646,6 +1647,14 @@ impl ApplicationHost {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, quick_tools::frontmost_application()).await
+    }
+
+    pub async fn apply_input_source_event(
+        this: Instance<Self>,
+        event: input_source::InputSourceEventInput,
+    ) {
+        drop(this);
+        input_source::apply_event(event).await;
     }
 
     pub async fn clipboard_text_change(

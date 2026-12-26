@@ -5202,5 +5202,10 @@
   "Original message is unavailable": "A mensagem original não está disponível",
   "Return to previous position": "Voltar à posição anterior",
   "Clear search to clear finished automations": "Limpe a busca para remover as automações concluídas",
-  "Could not copy to the clipboard. Select the link manually.": "Não foi possível copiar para a área de transferência. Selecione o link manualmente."
+  "Could not copy to the clipboard. Select the link manually.": "Não foi possível copiar para a área de transferência. Selecione o link manualmente.",
+  "Default input method": "Método de entrada padrão",
+  "English (ASCII)": "Inglês (ASCII)",
+  "Chinese": "Chinês",
+  "Switch input method automatically when Maka gains focus.": "Alterna automaticamente o método de entrada quando o Maka recebe foco.",
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "Alterna o método de entrada ao abrir o iniciador rápido e restaura o anterior ao fechar."
 }

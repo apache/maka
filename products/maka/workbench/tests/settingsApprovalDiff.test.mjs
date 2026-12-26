@@ -198,4 +198,17 @@ test('parses QuickTools ServiceApproval binding clientId and formatted diff rows
     },
   ]);
   assert.equal(parseQuickToolsApprovalRows('invalid', { translate: (k) => k }), null);
+
+  const imeRows = formatQuickToolsApprovalRows(
+    [{ field: 'defaultInputSource', before: 'keep', after: 'english' }],
+    { translate: (k) => k },
+  );
+  assert.deepEqual(imeRows, [
+    {
+      field: 'defaultInputSource',
+      label: 'Default input method',
+      before: 'Keep current',
+      after: 'English (ASCII)',
+    },
+  ]);
 });

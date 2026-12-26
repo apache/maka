@@ -171,6 +171,7 @@ test('read/write preserves unknown screenshot fields, folder, and unmentioned co
     expectedRevision: 2,
     expectedBefore: before,
     changes: [
+      { field: 'defaultInputSource', before: 'keep', after: 'english' },
       { field: 'clipboardHistoryLimit', before: 50, after: 100 },
       { field: 'quickQaSyncQuestions', before: false, after: true },
       { field: 'screenshot.color', before: '#FF3B30', after: '#2A8FFF' },
@@ -182,6 +183,8 @@ test('read/write preserves unknown screenshot fields, folder, and unmentioned co
 
   assert.equal(result.status, 'applied');
   assert.equal(result.revision, 3);
+  assert.equal(result.settings.defaultInputSource, 'english');
+  assert.equal(storage.map.get(QUICK_TOOLS_STORAGE_KEYS.defaultInputSource), 'english');
   assert.equal(result.settings.clipboardHistoryLimit, 100);
   assert.equal(result.settings.quickQaSyncQuestions, true);
   assert.deepEqual(result.settings.screenshot, {

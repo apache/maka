@@ -20,6 +20,7 @@
 import type {
   AgentQuickToolsApplyResultInput_ClipboardHistoryLimit as ClipboardHistoryLimit,
   AgentQuickToolsApplyResultInput_QuickCommandChoice as QuickCommandChoice,
+  AgentQuickToolsApplyResultInput_QuickToolsInputSourceMode as QuickToolsInputSourceMode,
   AgentQuickToolsApplyResultInput_QuickToolsPreferenceChange as QuickToolsPreferenceChange,
   AgentQuickToolsApplyResultInput_QuickToolsPreferences as QuickToolsPreferences,
   AgentQuickToolsApplyResultInput_QuickToolsScreenshotPreferences as QuickToolsScreenshotPreferences,
@@ -35,6 +36,7 @@ export type {
   ClipboardHistoryLimit,
   QuickCommandChoice,
   QuickToolCommandInfo,
+  QuickToolsInputSourceMode,
   QuickToolsPlatform,
   QuickToolsPreferenceChange,
   QuickToolsPreferences,
@@ -48,6 +50,7 @@ export type {
 export type QuickToolsLocalField =
   | 'toolsEnabled'
   | 'launcherShortcut'
+  | 'defaultInputSource'
   | 'commands'
   | 'clipboardHistoryLimit'
   | 'quickQaSyncQuestions'

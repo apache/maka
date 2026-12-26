@@ -111,12 +111,18 @@ import {
   SettingsProblem,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
   SettingsSwitchControl,
   settingsColumnStyle,
   settingsInset,
 } from './SettingsPage';
 import { ActionPending, errorText, renderText, UiError } from './text';
+import {
+  inputSourceChoices,
+  inputSourcePreferences,
+  type InputSourceMode,
+} from './inputSourcePreferences';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
@@ -843,6 +849,27 @@ export function quickSettingsItems(quick: QuickTools): SettingsSearchItem[] {
       title: tr('Quick launcher'),
       keywords: [...searchLabels('Quick launcher'), 'shortcut', 'hotkey', '启动快捷键', '快捷键'],
     },
+    ...(inputSourcePreferences.supported
+      ? [
+          {
+            id: 'default-input-method',
+            title: tr('Default input method'),
+            keywords: [
+              ...searchLabels('Default input method'),
+              'input method',
+              'ime',
+              'keyboard',
+              'english',
+              'chinese',
+              '输入法',
+              '中英文',
+              '英文',
+              '中文',
+              '默认输入法',
+            ],
+          },
+        ]
+      : []),
     {
       id: 'fallbacks',
       title: tr('Fallback commands'),
@@ -1229,7 +1256,13 @@ export function QuickToolsSettings(props: {
           }),
         revealTarget(id) {
           tool.recording.set(null);
-          if (id === 'enabled' || id === 'shortcut' || id === 'fallbacks' || !quick.enabled()) {
+          if (
+            id === 'enabled' ||
+            id === 'shortcut' ||
+            id === 'default-input-method' ||
+            id === 'fallbacks' ||
+            !quick.enabled()
+          ) {
             batch(() => {
               selectedId.set(null);
               selectedGroup.set(null);
@@ -1403,6 +1436,21 @@ export function QuickToolsSettings(props: {
                 recording={tool.recording}
               />
             </SettingsAnchor>
+            <If when={inputSourcePreferences.supported}>
+              <SettingsAnchor id="default-input-method">
+                <SettingsSelect
+                  label={tr('Default input method')}
+                  description={tr(
+                    'Switch input method when opening the quick launcher, and restore the previous one on close.',
+                  )}
+                  value={inputSourcePreferences.quickLauncher()}
+                  choices={inputSourceChoices()}
+                  change={(value) => {
+                    void inputSourcePreferences.setQuickLauncher(value as InputSourceMode);
+                  }}
+                />
+              </SettingsAnchor>
+            </If>
           </If>
         </SettingsSection>
         <If when={problemMessage() !== ''}>
