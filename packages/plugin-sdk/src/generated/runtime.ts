@@ -3314,6 +3314,7 @@ export type AgentImportsPage =
   | {
       kind: 'catalog';
       source: AgentImportSourceRef;
+      archiveStatusUnknown?: boolean;
       /**
        * @maxItems 16
        */
@@ -3650,6 +3651,10 @@ export type AgentImportLocation =
     }
   | {
       kind: 'antigravity';
+      path: string;
+    }
+  | {
+      kind: 'deepseek_harness';
       path: string;
     };
 export type AgentImportRecordKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'note';
@@ -8828,6 +8833,7 @@ export interface AgentImportPreview {
   records: number;
   bytes: number;
   incompleteTail: boolean;
+  attachmentsUnavailable?: boolean;
   /**
    * @maxItems 8
    */
