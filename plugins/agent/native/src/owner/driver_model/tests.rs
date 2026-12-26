@@ -2831,3 +2831,118 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let count = turns.clone();
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            assert_eq!(req.protocol, maka_mock_ai::Protocol::OpenaiResponsesHttp);
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                TurnPlan::new()
+                    .push_text("accepted prefix")
+                    .push_flush()
+                    .push(maka_mock_ai::TurnEvent::Stall)
+            } else {
+                TurnPlan::text("continued after restart")
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let ws_path = workspace.path();
+    let dir = tempfile::tempdir().unwrap();
+    let conn_ids = setup_protocol_connections(
+        dir.path(),
+        &mock.base_url(),
+        &[ProtocolConnectionSpec {
+            slug: "openai-responses",
+            provider: "openai-responses-compatible",
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({
+                    "contextWindow": 128_000,
+                    "codeMode": false,
+                    "apiProtocol": "openai-responses",
+                }),
+            )],
+        }],
+    )
+    .await;
+    let conn_id = conn_ids[0].clone();
+
+    let (opened, deployment) = open_host(dir.path(), ws_path, None).await;
+    let created = mutate(
+        &opened.services,
+        "create",
+        json!({
+            "title": "Recover interrupted text",
+            "automaticTitle": false,
+            "labels": [],
+            "tools": [],
+            "workspace": { "kind": "directory", "path": ws_path.to_string_lossy() },
+            "backend": {
+                "kind": "model",
+                "connectionId": conn_id,
+                "modelId": "fixture-default"
+            }
+        }),
+    )
+    .await;
+    let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+
+    let sent = mutate(
+        &opened.services,
+        "send",
+        json!({"sessionId": session_id, "message": "continue this"}),
+    )
+    .await;
+    let read_state = |opened: &OpenedHost| {
+        let data = opened.store.data_writer().unwrap();
+        Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap()
+    };
+    let state = read_state(&opened);
+    let (run, attempt) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(run) = state.latest_run(session_id.clone()).await.unwrap()
+                && let Some(view) = state.find_run(run).await.unwrap()
+                && let Some((id, _)) = view.attempts.iter().find(|(_, a)| a.observed > 0)
+            {
+                return (run, *id);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a completed text part must be durable before shutdown");
+    drop(state);
+    close_opened_host(opened).await;
+    let (reopened, _) = open_host(dir.path(), ws_path, Some(deployment)).await;
+    let state = read_state(&reopened);
+    let view = state.find_run(run).await.unwrap().unwrap();
+    assert!(!matches!(
+        view.attempts[&attempt].recovery,
+        Some(AttemptRecovery::Blocked { .. })
+    ));
+    wait_run(
+        &reopened.services,
+        &session_id,
+        sent["messageId"].as_str().unwrap(),
+    )
+    .await;
+    let view = state.find_run(run).await.unwrap().unwrap();
+    assert!(matches!(
+        view.attempts[&attempt].recovery,
+        Some(AttemptRecovery::ProjectPrefixSafe { .. })
+    ));
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+    drop(state);
+    close_opened_host(reopened).await;
+}
