@@ -125,7 +125,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   active keymap resolves both menu items and dispatch against editor focus.
   Programmatic Input selection leaves marked text and its caret alone, just
   like insertion. Multiline replacements use UIKit’s own undo manager.
-- **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
+- **iOS accessibility:** The optional `ios.largeContentSymbol` enables UIKit’s Large Content Viewer with an SF Symbol and the current accessibility label. Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.

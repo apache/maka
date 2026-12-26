@@ -1144,6 +1144,8 @@ export interface HostProps {
 export interface IOSHostProps {
   /** The system material of a backdrop blur (iOS, default `ultraThin`). */
   backdropMaterial?: BackdropMaterial;
+  /** SF Symbol for the iOS Large Content Viewer, with the accessibility label as its title. */
+  largeContentSymbol?: string;
   /** The scroll view the view floats over and the edge of it the view sits at (iOS 26: that scroll view's edge effect takes its shape from the view); `None`: none. */
   scrollEdgeElement?: ScrollEdgeElement;
 }

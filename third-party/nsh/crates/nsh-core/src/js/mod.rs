@@ -282,6 +282,7 @@ mod tests {
             ("HostProps", "  onLayout?: (e: { bounds: Bounds }) => void;"),
             ("AndroidHostProps", "  elevation?: number;"),
             ("IOSHostProps", "  backdropMaterial?: BackdropMaterial;"),
+            ("IOSHostProps", "  largeContentSymbol?: string;"),
             ("IOSHostProps", "  scrollEdgeElement?: ScrollEdgeElement;"),
             ("MacOSHostProps", "  backdrop?: MacOsBackdrop;"),
             ("WindowsHostProps", "  backdrop?: WindowsBackdrop;"),

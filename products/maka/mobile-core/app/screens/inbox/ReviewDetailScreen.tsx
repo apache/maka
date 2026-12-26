@@ -46,7 +46,7 @@ import {
   type AgentDeliveryPage,
   type AgentInteractionRecord,
 } from '../../bridge';
-import { ApprovalActions, ApprovalOutcome } from '../../ui/ApprovalCard';
+import { ApprovalActions, ApprovalOutcome, stackApprovalActions } from '../../ui/ApprovalCard';
 import { QuestionFields, questionDraft } from '../../ui/QuestionForm';
 import { tr } from '../../locale';
 import { activeHostInfo, hostById } from '../../state/hostPool';
@@ -197,6 +197,22 @@ export function ReviewDetailScreen(props: {
   function ReviewContent() {
     const insets = safeAreaInsets();
     const detailsRef = signal<ScrollRef | undefined>(undefined);
+    const inlineActions = () => stackApprovalActions() && !questions();
+    const decisions = () => (
+      <ApprovalActions
+        floating={!inlineActions()}
+        allowLabel={controls().primary?.label}
+        denyLabel={tr('Deny')}
+        busy={busy()}
+        onAllow={
+          controls().primary ? () => void submitAnswer(controls().primary!.answer) : undefined
+        }
+        onDeny={controls().deny ? () => void submitAnswer(controls().deny!) : undefined}
+        onAllowSession={
+          controls().session ? () => void submitAnswer(controls().session!) : undefined
+        }
+      />
+    );
     const actionsHeight = signal(0);
     const keyboardHeight = () => keyboardFrame().height;
     const bottom = () => (keyboardHeight() || insets().bottom) + 8;
@@ -211,7 +227,8 @@ export function ReviewDetailScreen(props: {
             paddingTop: insets().top + 16,
             paddingLeft: Math.max(0, insets().left - spacing.pageX),
             paddingRight: Math.max(0, insets().right - spacing.pageX),
-            paddingBottom: bottom() + (showActions() ? actionsHeight() + 8 : 12),
+            paddingBottom:
+              bottom() + (showActions() && !inlineActions() ? actionsHeight() + 8 : 12),
           }}
         >
           {/* Authoritative Remote Resolution Banner */}
@@ -336,8 +353,16 @@ export function ReviewDetailScreen(props: {
               }
             />
           </View>
+          <If when={showActions() && inlineActions()}>
+            <View
+              testID="review-actions"
+              style={{ paddingHorizontal: spacing.pageX, marginTop: 14 }}
+            >
+              {decisions()}
+            </View>
+          </If>
         </Scroll>
-        <If when={showActions()}>
+        <If when={showActions() && !inlineActions()}>
           <View
             testID="review-actions"
             ios={{
@@ -356,26 +381,7 @@ export function ReviewDetailScreen(props: {
               padding: 6,
             }}
           >
-            <If
-              when={questions()}
-              else={
-                <ApprovalActions
-                  floating
-                  allowLabel={controls().primary?.label}
-                  denyLabel={tr('Deny')}
-                  busy={busy()}
-                  onAllow={
-                    controls().primary
-                      ? () => void submitAnswer(controls().primary!.answer)
-                      : undefined
-                  }
-                  onDeny={controls().deny ? () => void submitAnswer(controls().deny!) : undefined}
-                  onAllowSession={
-                    controls().session ? () => void submitAnswer(controls().session!) : undefined
-                  }
-                />
-              }
-            >
+            <If when={questions()} else={decisions()}>
               <ActionButton
                 title={tr('Submit Answer')}
                 variant="glassPrimary"
