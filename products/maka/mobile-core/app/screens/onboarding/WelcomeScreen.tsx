@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { safeAreaInsets, Text, View, token } from 'nsh';
+import { platform, safeAreaInsets, Text, View, token } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { isAvailable } from 'nsh/mobile';
 import { tr } from '../../locale';
@@ -33,6 +33,7 @@ export function WelcomeScreen(props: {
   onCloseModal?: () => void;
 }) {
   const insets = safeAreaInsets();
+  const introduceBaka = platform.os === 'ios' && !props.onCloseModal;
 
   const closeButton = () =>
     props.onCloseModal ? (
@@ -101,13 +102,23 @@ export function WelcomeScreen(props: {
               marginBottom: 6,
             }}
           >
-            <Icon name="maka" color={token('primary')} size={34} strokeWidth={2.1} />
+            <Icon
+              name={introduceBaka ? 'baka' : 'maka'}
+              color={token('primary')}
+              size={34}
+              strokeWidth={2.1}
+            />
           </View>
 
           <If when={!props.onCloseModal}>
             <Text style={{ ...type.title2, color: token('foreground'), textAlign: 'center' }}>
-              {tr('Add Computer')}
+              {introduceBaka ? 'Baka' : tr('Add Computer')}
             </Text>
+            <If when={introduceBaka}>
+              <Text style={{ ...type.body, textAlign: 'center', color: token('muted-foreground') }}>
+                {tr('Connect your computer to chat with Baka and follow tasks on your phone.')}
+              </Text>
+            </If>
           </If>
         </View>
 

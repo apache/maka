@@ -61,6 +61,7 @@ import { canCompose, ChatListScreen } from './screens/chats/ChatListScreen';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
+import { BakaHome } from './screens/chats/BakaHome';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -168,6 +169,8 @@ type OnboardingRoute =
   | { name: 'server'; invitation?: ServerInvite };
 type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
+  | { name: 'baka'; rootId?: string }
+  | InboxRoute
   | { name: 'list' }
   | { name: 'server'; invitation: ServerInvite }
   | { name: 'roomInvite'; uri: string }
@@ -178,7 +181,7 @@ type ChatsRoute =
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession; fileDragScope: () => string | undefined }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
-type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem; binding?: string };
+type InboxRoute = { name: 'pending' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'notifications' }
   | { name: 'serverSettings' }
@@ -315,12 +318,15 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 }
 
 function MainTabShell() {
+  const nativeTabs = isAvailable && platform.os === 'ios';
+  const chatsTab = nativeTabs ? 1 : 0;
+  const homeTab = nativeTabs ? 0 : 1;
   const activeTab = signal(0);
   const runningOpen = signal(false);
   const newChatOpen = signal(false);
   const choosingLinkHost = signal(0);
   const chatSelection = signal<Selection | null>(null);
-  const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
+  const selectingChats = () => activeTab() === chatsTab && chatSelection() !== null;
   let tabEpoch = 0;
   const selectTab = (index: number) => {
     if (index === untracked(activeTab)) return;
@@ -328,7 +334,25 @@ function MainTabShell() {
     activeTab.set(index);
   };
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
-  const inboxNav = createNavStack<InboxRoute>([{ name: 'list' }]);
+  const homeNav = createNavStack<ChatsRoute>([nativeTabs ? { name: 'baka' } : { name: 'pending' }]);
+  const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
+    const root = homeNav.routes()[0]!;
+    homeNav.setRoutes([
+      ...(nativeTabs ? [root] : []),
+      { name: 'pending' },
+      ...(review ? [review] : []),
+    ]);
+    selectTab(homeTab);
+  };
+  const switchComputer = (rootId: string) => {
+    homeNav.setRoutes([{ name: 'baka', rootId }]);
+    selectTab(homeTab);
+  };
+  effect(() => {
+    if (!nativeTabs) return;
+    const root = homeNav.routes()[0];
+    if (root?.name === 'chat' && !hostById(root.item.rootId)) homeNav.setRoutes([{ name: 'baka' }]);
+  });
   effect(() => {
     const review = requestedReview();
     if (!review) return;
@@ -337,25 +361,24 @@ function MainTabShell() {
       clearPendingDeepLink();
       closeCodeBlock();
       if (isPairingModalOpen()) closeAddComputerFlow();
-      inboxNav.setRoutes([{ name: 'list' }, { name: 'review', ...review }]);
-      selectTab(1);
+      showPending({ name: 'review', ...review });
     });
   });
   effect(() => {
-    const top = inboxNav.routes().at(-1);
+    const top = homeNav.routes().at(-1);
     if (
       top?.name === 'review' &&
       top.binding &&
       notificationBinding(hostById(top.item.rootId)) !== top.binding
     )
-      inboxNav.remove(top);
+      homeNav.remove(top);
   });
   effect(() => {
     const route =
-      activeTab() === 0
+      activeTab() === chatsTab
         ? chatsNav.routes().at(-1)
-        : activeTab() === 1
-          ? inboxNav.routes().at(-1)
+        : activeTab() === homeTab
+          ? homeNav.routes().at(-1)
           : undefined;
     if (lifecycle() !== 'active' || isPairingModalOpen()) return viewingSession();
     if (route?.name === 'chat')
@@ -384,34 +407,40 @@ function MainTabShell() {
   });
 
   const insets = safeAreaInsets();
-  const nativeTabs = isAvailable && platform.os === 'ios';
+
   // Large-title scroll views already adjust for the bar and its accessory.
   const rootBottomPadding = () =>
     nativeTabs ? 16 : insets().bottom + (selectingChats() ? 16 : spacing.tabBarClearance);
 
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
+    const chats = {
+      title: tr('Chats'),
+      icon: 'bubble.left.and.bubble.right',
+      selectedIcon: 'bubble.left.and.bubble.right.fill',
+    };
+    const badge = pending > 0 ? formatCount(pending) : undefined;
     return [
+      ...(nativeTabs
+        ? [{ title: 'Baka', icon: 'sparkles', badge }, chats]
+        : [
+            chats,
+            {
+              title: tr('Pending'),
+              icon: pending > 0 ? 'tray.full' : 'tray',
+              selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
+              badge,
+            },
+          ]),
       {
-        title: tr('Chats'),
-        icon: 'bubble.left.and.bubble.right',
-        selectedIcon: 'bubble.left.and.bubble.right.fill',
-      },
-      {
-        title: tr('Pending'),
-        icon: pending > 0 ? 'tray.full' : 'tray',
-        selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
-        badge: pending > 0 ? formatCount(pending) : undefined,
-      },
-      {
-        title: tr('Settings'),
-        icon: 'gearshape',
-        selectedIcon: 'gearshape.fill',
+        title: nativeTabs ? tr('Me') : tr('Settings'),
+        icon: nativeTabs ? 'person.crop.circle' : 'gearshape',
+        selectedIcon: nativeTabs ? 'person.crop.circle.fill' : 'gearshape.fill',
       },
     ];
   };
 
-  const stacks = [chatsNav, inboxNav, settingsNav];
+  const stacks = nativeTabs ? [homeNav, chatsNav, settingsNav] : [chatsNav, homeNav, settingsNav];
   const handleTabChange = (index: number) => {
     if (index === activeTab()) {
       const stack = stacks[index];
@@ -467,19 +496,27 @@ function MainTabShell() {
   ) => {
     if (!link && !replaceMirror) clearPendingDeepLink();
     const request = ++openRequest;
-    const routes = chatsNav.routes();
-    const inboxRoutes = pending ? inboxNav.routes() : undefined;
+    const inHome =
+      nativeTabs &&
+      activeTab() === homeTab &&
+      !pending &&
+      !fromCatalogRoot &&
+      (!link || link.sourceRoot !== undefined) &&
+      homeNav.routes().at(-1)?.name === 'chat';
+    const nav = inHome ? homeNav : chatsNav;
+    const routes = nav.routes();
+    const inboxRoutes = pending ? homeNav.routes() : undefined;
     const tab = tabEpoch;
     const generation = activeHostInfo(rootId)?.generation;
     const current = () =>
       request === openRequest &&
       (!stillSelected || stillSelected()) &&
       tab === tabEpoch &&
-      chatsNav.routes() === routes &&
+      nav.routes() === routes &&
       (!inboxRoutes ||
-        (activeTab() === 1 &&
+        (activeTab() === homeTab &&
           inboxRoutes.at(-1) === pending &&
-          inboxNav.routes() === inboxRoutes)) &&
+          homeNav.routes() === inboxRoutes)) &&
       activeHostInfo(rootId)?.generation === generation;
     if (!current()) return;
     void (async () => {
@@ -500,11 +537,11 @@ function MainTabShell() {
             : routes;
       if (generation == null && hasOfflineMirror(hostById(rootId))) {
         if (link) closeCodeBlock();
-        chatsNav.setRoutes([
+        nav.setRoutes([
           ...parentRoutes,
           { name: 'mirrorDetail', ref: { rootId, sessionId, kind: item.session.kind } },
         ]);
-        selectTab(0);
+        selectTab(inHome ? homeTab : chatsTab);
         return;
       }
       let main: ScopedSession | undefined;
@@ -521,14 +558,14 @@ function MainTabShell() {
       if (!current()) return;
       if (link) closeCodeBlock();
       const destination: ChatsRoute = { name: 'chat', item, main };
-      if (parentRoutes === routes && !main) chatsNav.push(destination);
+      if (parentRoutes === routes && !main) nav.push(destination);
       else
-        chatsNav.setRoutes([
+        nav.setRoutes([
           ...parentRoutes,
           ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
           destination,
         ]);
-      selectTab(0);
+      selectTab(inHome ? homeTab : chatsTab);
     })()
       .catch((cause) => {
         if (current())
@@ -561,7 +598,7 @@ function MainTabShell() {
     if (!paired.length || isPairingModalOpen()) return fail();
     const tab = tabEpoch;
     const chats = chatsNav.routes();
-    const inbox = inboxNav.routes();
+    const inbox = homeNav.routes();
     const settings = settingsNav.routes();
     let disposed = false;
     const unchanged = () =>
@@ -569,7 +606,7 @@ function MainTabShell() {
       !isPairingModalOpen() &&
       tabEpoch === tab &&
       chatsNav.routes() === chats &&
-      inboxNav.routes() === inbox &&
+      homeNav.routes() === inbox &&
       settingsNav.routes() === settings;
     const implicit = !link.rootId && hosts.length === 1;
     const selected = signal(implicit ? paired[0]!.rootId : link.rootId);
@@ -649,12 +686,10 @@ function MainTabShell() {
       if (isPairingModalOpen() && !isPairingBusy() && !currentPendingTicket()) {
         closeAddComputerFlow();
       }
-      const pending = target === 'pending';
-      const nav = pending ? inboxNav : chatsNav;
-      if (nav.routes().length > 1) nav.popToRoot();
-      selectTab(pending ? 1 : 0);
       chatSelection.set(null);
-      if (pending) return;
+      if (target === 'pending') return showPending();
+      if (chatsNav.routes().length > 1) chatsNav.popToRoot();
+      selectTab(chatsTab);
       const compose = target === 'newChat';
       const open = compose && canCompose();
       newChatOpen.set(open);
@@ -672,7 +707,7 @@ function MainTabShell() {
         const tab = tabEpoch;
         const initialTab = activeTab();
         const chats = chatsNav.routes();
-        const inbox = inboxNav.routes();
+        const inbox = homeNav.routes();
         const settings = settingsNav.routes();
         const pairing = isPairingModalOpen();
         const sheet = newChatOpen();
@@ -687,7 +722,7 @@ function MainTabShell() {
             tabEpoch === tab &&
             activeTab() === initialTab &&
             chatsNav.routes() === chats &&
-            inboxNav.routes() === inbox &&
+            homeNav.routes() === inbox &&
             settingsNav.routes() === settings &&
             (!isPairingModalOpen() || pairing) &&
             (!newChatOpen() || sheet) &&
@@ -714,7 +749,7 @@ function MainTabShell() {
             : ({ name: 'roomInvite', uri: link.uri } as const);
         if (chatsNav.routes().at(-1)?.name === link.target) chatsNav.replace(confirmation);
         else chatsNav.push(confirmation);
-        selectTab(0);
+        selectTab(chatsTab);
       });
     } else if (link.target === 'activity' || link.target === 'chats' || link.target === 'pending')
       openRootLink(link.target);
@@ -771,22 +806,39 @@ function MainTabShell() {
       onCreated={openFromCatalog}
     />
   );
-  const chatsPage = (route: ChatsRoute) => {
+  const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
+    const home = nav === homeNav;
+    if (route.name === 'pending' || route.name === 'review') return inboxPage(route);
+    if (route.name === 'baka')
+      return (
+        <BakaHome
+          rootId={route.rootId}
+          active={() =>
+            activeTab() === homeTab &&
+            homeNav.routes().at(-1) === route &&
+            !chatsCovered() &&
+            !currentDeepLink()
+          }
+          choose={switchComputer}
+          pending={() => showPending()}
+          open={(item) => homeNav.replace({ name: 'chat', item })}
+        />
+      );
     if (route.name === 'roomInvite') {
       return (
         <RoomInviteScreen
           uri={route.uri}
-          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
-          back={() => chatsNav.pop()}
+          active={() => activeTab() === tab && nav.routes().at(-1) === route}
+          back={() => nav.pop()}
           open={(room) => {
-            const previous = chatsNav.routes().at(-2);
+            const previous = nav.routes().at(-2);
             if (
               previous?.name === 'joinedRoom' &&
               previous.room.rootId === room.rootId &&
               previous.room.membershipId === room.membershipId
             )
-              chatsNav.pop();
-            else chatsNav.replace({ name: 'joinedRoom', room });
+              nav.pop();
+            else nav.replace({ name: 'joinedRoom', room });
           }}
         />
       );
@@ -795,8 +847,8 @@ function MainTabShell() {
       return (
         <JoinedRoomScreen
           room={route.room}
-          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
-          back={() => chatsNav.remove(route)}
+          active={() => activeTab() === tab && nav.routes().at(-1) === route}
+          back={() => nav.remove(route)}
         />
       );
     }
@@ -805,7 +857,7 @@ function MainTabShell() {
         <ServerEnrollmentScreen
           invitation={route.invitation}
           backLabel={tr('Chats')}
-          close={() => chatsNav.remove(route)}
+          close={() => nav.remove(route)}
         />
       );
     }
@@ -814,25 +866,25 @@ function MainTabShell() {
       return (
         <ChatScreen
           item={request.main}
-          active={() => chatsNav.routes().at(-1) === route}
-          onBack={() => chatsNav.pop()}
+          active={() => nav.routes().at(-1) === route}
+          onBack={() => nav.pop()}
           pendingSide={{
             request,
-            onConnectionChanged: () => chatsNav.remove(route),
+            onConnectionChanged: () => nav.remove(route),
             onForked: (session, question, quotes, observed) => {
               const { rootId } = request.main;
               seedSideDraft(rootId, session.id, question, quotes);
               if (activeHostInfo(rootId)?.generation !== request.generation) return;
               // Only the accepted fork receipt submits the first question, never route mount.
               const side = wireSide({ ...request.main, session: observed.session }, session);
-              if (chatsNav.routes().at(-1) === route) chatsNav.replace(side);
+              if (nav.routes().at(-1) === route) nav.replace(side);
               void sendDraft(
                 rootId,
                 session.id,
                 observed.session.backend ?? observed.rememberedBackend ?? null,
                 () =>
-                  activeTab() === 0 &&
-                  chatsNav.routes().at(-1) === side &&
+                  activeTab() === tab &&
+                  nav.routes().at(-1) === side &&
                   activeHostInfo(rootId)?.generation === request.generation,
               );
             },
@@ -845,8 +897,8 @@ function MainTabShell() {
         <MirrorPage
           ref={route.name === 'mirrorDetail' ? route.ref : undefined}
           rootId={route.name === 'mirrorDetail' ? route.ref.rootId : route.rootId}
-          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
-          back={() => chatsNav.pop()}
+          active={() => activeTab() === tab && nav.routes().at(-1) === route}
+          back={() => nav.pop()}
           open={openMirrorSession}
           live={(ref) => {
             if (route.name === 'mirrorDetail') openMirrorSession(ref, route);
@@ -859,36 +911,41 @@ function MainTabShell() {
         <ChatScreen
           covered={chatsCovered()}
           onNewChat={compose}
-          onShowChats={() => chatsNav.popToRoot()}
+          onShowChats={() => openRootLink('chats')}
+          bakaHome={
+            home && nav.routes()[0] === route
+              ? { switchComputer, pending: () => showPending() }
+              : undefined
+          }
           onStepChat={(step) => {
             if (!visibleRows) return;
             const next = adjacentChat(visibleRows(), route.item.key, step);
             if (next) openFromCatalog(next);
           }}
           item={route.item}
-          backToChat={chatsNav.routes().indexOf(route) > 1}
+          backToChat={nav.routes().indexOf(route) > 1}
           mainChat={route.main}
           zoomSource={route.zoomSource}
-          onBack={() => chatsNav.pop()}
-          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
-          onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
-          onBotRestarted={(item) => chatsNav.replace({ name: 'chat', item })}
+          onBack={() => nav.pop()}
+          active={() => activeTab() === tab && nav.routes().at(-1) === route}
+          onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
+          onBotRestarted={(item) => nav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent')
               openConversation(rootId, target.id, hostName, findScopedSession(rootId, target.id));
             else
-              chatsNav.push({
+              nav.push({
                 name: 'chat',
                 item: scoped(rootId, hostName, target.session),
                 zoomSource,
               });
           }}
           onOpenSideQuestion={(main, session, zoomSource) =>
-            chatsNav.push(wireSide(main, session, zoomSource))
+            nav.push(wireSide(main, session, zoomSource))
           }
           onOpenProjectFiles={(item, fileDragScope) =>
-            chatsNav.push({ name: 'files', item, fileDragScope })
+            nav.push({ name: 'files', item, fileDragScope })
           }
         />
       );
@@ -898,10 +955,10 @@ function MainTabShell() {
         <ProjectFilesScreen
           fileDragScope={route.fileDragScope}
           active={() => {
-            const routes = chatsNav.routes();
+            const routes = nav.routes();
             const chat = routes.at(-2);
             return (
-              activeTab() === 0 &&
+              activeTab() === tab &&
               routes.at(-1) === route &&
               chat?.name === 'chat' &&
               chat.item.rootId === route.item.rootId &&
@@ -909,33 +966,45 @@ function MainTabShell() {
             );
           }}
           item={route.item}
-          onBack={() => chatsNav.pop()}
+          onBack={() => nav.pop()}
           onOpenDiff={(file, zoomSource) =>
-            chatsNav.push({ name: 'diff', item: route.item, file, zoomSource })
+            nav.push({ name: 'diff', item: route.item, file, zoomSource })
           }
-          onQuotedBackToChat={() => chatsNav.pop()}
+          onQuotedBackToChat={() => nav.pop()}
         />
       );
     }
     if (route.name === 'diff') {
       return (
         <DiffScreen
-          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+          active={() => activeTab() === tab && nav.routes().at(-1) === route}
           rootId={route.item.rootId}
           sessionId={route.item.session.id}
           canQuote={route.item.session.kind !== 'room'}
           file={route.file}
           zoomSource={route.zoomSource}
-          onBack={() => chatsNav.pop()}
-          onQuotedBackToChat={() => chatsNav.pop(2)}
+          onBack={() => nav.pop()}
+          onQuotedBackToChat={() => nav.pop(2)}
         />
       );
     }
     return (
       <ChatListScreen
-        active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+        active={() => activeTab() === tab && nav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
+        onPending={nativeTabs ? () => showPending() : undefined}
+        onBaka={
+          nativeTabs
+            ? (rootId) => {
+                const root = homeNav.routes()[0];
+                if (root?.name === 'chat' && root.item.rootId === rootId) {
+                  homeNav.popToRoot();
+                  selectTab(homeTab);
+                } else switchComputer(rootId);
+              }
+            : undefined
+        }
         covered={chatsCovered()}
         onNewChat={compose}
         registerRows={(rows) => {
@@ -944,8 +1013,8 @@ function MainTabShell() {
             if (visibleRows === rows) visibleRows = undefined;
           };
         }}
-        onOpenJoinedRoom={(room) => chatsNav.push({ name: 'joinedRoom', room })}
-        onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
+        onOpenJoinedRoom={(room) => nav.push({ name: 'joinedRoom', room })}
+        onOpenMirror={(rootId) => nav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>
           openConversation(item.rootId, item.session.id, item.hostName, item, {
             stillSelected,
@@ -955,13 +1024,15 @@ function MainTabShell() {
     );
   };
 
+  const chatsPage = (route: ChatsRoute) => conversationPage(route, chatsNav, chatsTab);
+  const homePage = (route: ChatsRoute) => conversationPage(route, homeNav, homeTab);
   const inboxPage = (route: InboxRoute) => {
     if (route.name === 'review') {
       return (
         <ReviewDetailScreen
-          active={() => activeTab() === 1 && inboxNav.routes().at(-1) === route}
+          active={() => activeTab() === homeTab && homeNav.routes().at(-1) === route}
           item={route.item}
-          onBack={() => inboxNav.remove(route)}
+          onBack={() => homeNav.remove(route)}
           onOpenConversation={(rootId, sessionId, hostName) =>
             openConversation(rootId, sessionId, hostName, findScopedSession(rootId, sessionId), {
               pending: route,
@@ -972,9 +1043,9 @@ function MainTabShell() {
     }
     return (
       <InboxScreen
-        active={() => activeTab() === 1 && inboxNav.routes().at(-1) === route}
+        active={() => activeTab() === homeTab && homeNav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
-        onOpenItem={(item) => inboxNav.push({ name: 'review', item })}
+        onOpenItem={(item) => homeNav.push({ name: 'review', item })}
       />
     );
   };
@@ -1307,11 +1378,11 @@ function MainTabShell() {
           }
           onAccessoryPlacementChange={({ placement: next }) => placement.set(next)}
         >
+          <NavStack state={homeNav} style={{ flex: 1 }}>
+            {homePage}
+          </NavStack>
           <NavStack state={chatsNav} style={{ flex: 1 }}>
             {chatsPage}
-          </NavStack>
-          <NavStack state={inboxNav} style={{ flex: 1 }}>
-            {inboxPage}
           </NavStack>
           <NavStack state={settingsNav} style={{ flex: 1 }}>
             {settingsPage}
@@ -1348,8 +1419,8 @@ function MainTabShell() {
       <NavStack state={chatsNav} style={tabStyle(0)}>
         {chatsPage}
       </NavStack>
-      <NavStack state={inboxNav} style={tabStyle(1)}>
-        {inboxPage}
+      <NavStack state={homeNav} style={tabStyle(1)}>
+        {homePage}
       </NavStack>
       <NavStack state={settingsNav} style={tabStyle(2)}>
         {settingsPage}
