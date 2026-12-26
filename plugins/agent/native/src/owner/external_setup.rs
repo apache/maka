@@ -210,24 +210,24 @@ impl Owner {
     ) -> Result<crate::executor::external::AcpProbeOutcome, String> {
         let waiter = {
             let mut slot = self.acp_probe.lock().await;
-            match slot.as_ref() {
-                Some(probe) if !probe.is_cancelled() => {
-                    crate::executor::external::AcpProbeWaiter::join(probe.clone())
-                }
-                _ => {
-                    let generation = self
-                        .acp_probe_next
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                        + 1;
-                    let probe = crate::executor::external::start_acp_probe(
-                        &self.acp_probe,
-                        generation,
-                        cwd,
-                        self.stop.child_token(),
-                    );
-                    *slot = Some(probe.clone());
-                    crate::executor::external::AcpProbeWaiter::join(probe)
-                }
+            let existing = slot.as_ref().and_then(|probe| {
+                crate::executor::external::AcpProbeWaiter::try_join(probe.clone())
+            });
+            if let Some(waiter) = existing {
+                waiter
+            } else {
+                let generation = self
+                    .acp_probe_next
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                let (probe, waiter) = crate::executor::external::start_acp_probe(
+                    &self.acp_probe,
+                    generation,
+                    cwd,
+                    self.stop.child_token(),
+                );
+                *slot = Some(probe);
+                waiter
             }
         };
         waiter.wait(&cancellation).await
