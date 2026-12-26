@@ -196,6 +196,7 @@ import {
   mergeHistoryPage,
   type ConversationHistoryPage,
   openingUserMessage,
+  userAuthored,
   replayStartCursor,
   groupStepsFollowCursor,
   senderSession,
@@ -771,6 +772,10 @@ export function Conversation(props: ConversationProps) {
         return openingUserMessage(turn, turnId, null);
     }
     return openingUserMessage(turn, turnId, historyWindow()?.before);
+  };
+  const originalRequest = (turnKey: string | undefined) => {
+    const request = loadedOpening(turnKey);
+    return request && userAuthored(request) && hasCompleteBody(request) ? request.text : undefined;
   };
   const reading = signal<'chat' | 'trajectory'>('chat');
   const overlay = new TranscriptOverlay();
@@ -6648,6 +6653,7 @@ export function Conversation(props: ConversationProps) {
     return 'sent';
   };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
+  const canRepairSpec = () => ready() && connected() && !archived();
   effect(() => {
     const check = connected() && !archived() && !!workspace();
     workspaceUnavailable.set(false);
@@ -9862,6 +9868,8 @@ export function Conversation(props: ConversationProps) {
             };
             return (
               <BotReply
+                canRepairSpec={canRepairSpec}
+                originalRequest={() => originalRequest(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => displayTitle() ?? undefined}
                 multiSelect={batchExport.selection}
@@ -10051,6 +10059,8 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
+              canRepairSpec={canRepairSpec}
+              originalRequest={() => originalRequest(historyTurnKey(row()))}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
               fillingPrefix={pendingPrefixFill}
               conversationTitle={() => displayTitle() ?? undefined}

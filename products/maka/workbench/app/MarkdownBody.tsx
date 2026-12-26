@@ -33,6 +33,7 @@ import { MessageTextView } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
+import { repairContext } from './spec/repair.ts';
 import { splitSpecMarkdown } from './spec/session.ts';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
@@ -177,6 +178,8 @@ export function chatMarkdownStyles(options: {
 
 export function MarkdownBody(props: {
   row: () => Row;
+  canRepairSpec?(): boolean;
+  originalRequest?(): string | undefined;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
   sourceId: string;
@@ -373,6 +376,8 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
+              const context = (source?: string) =>
+                repairContext(segments(), segKey, props.originalRequest?.(), source);
               let sawStreaming = isStreaming();
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
@@ -440,6 +445,8 @@ export function MarkdownBody(props: {
                           return <ThemeCard source={() => node.text ?? ''} />;
                         return node.name === 'spec' ? (
                           <SpecView
+                            canRepairSpec={props.canRepairSpec}
+                            repairContext={() => context(node.text)}
                             source={() => node.text ?? ''}
                             streaming={isStreaming}
                             sessionId={props.sessionId}
@@ -508,6 +515,8 @@ export function MarkdownBody(props: {
                 >
                   <View>
                     <SpecView
+                      canRepairSpec={props.canRepairSpec}
+                      repairContext={context}
                       source={() => {
                         const current = seg();
                         return current.kind === 'spec' ? current.source : '';
