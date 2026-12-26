@@ -60,7 +60,9 @@ pub(crate) use candidates::{
     AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
 };
 pub(crate) use history::{HistoryDelivery, Inputs};
-pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
+pub(crate) use tools::{
+    HostEffects, HostToolReturn, HostTools, RemoteToolProxy, Tools as HostBoundTools,
+};
 
 /// Observation addresses from the original runtime acknowledgement. None is a
 /// permission to submit another prompt or reconstruct a lost process owner.

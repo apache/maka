@@ -183,9 +183,11 @@ async function rpc(method, params, id) {
     return;
   }
   let answer;
-  if (response.headers.get('content-type')?.includes('application/json'))
-    answer = await response.json();
-  else {
+  let rawFrame = '';
+  if (response.headers.get('content-type')?.includes('application/json')) {
+    rawFrame = await response.text();
+    answer = JSON.parse(rawFrame);
+  } else {
     const reader = response.body.getReader(),
       decoder = new TextDecoder();
     let pending = '';
@@ -207,6 +209,7 @@ async function rpc(method, params, id) {
           if (data) {
             const parsed = JSON.parse(data);
             if (parsed.id === id) {
+              rawFrame = data;
               answer = parsed;
               break read;
             }
@@ -218,6 +221,7 @@ async function rpc(method, params, id) {
       await reader.cancel();
     }
   }
+  lastRpcFrameBytes = Buffer.byteLength(rawFrame, 'utf8');
   if (answer?.id !== id || answer.error || !answer.result) throw Error('Invalid MCP result');
   if (method === 'initialize') {
     protocol = answer.result.protocolVersion;
@@ -226,6 +230,7 @@ async function rpc(method, params, id) {
   return answer.result;
 }
 let callId = 104;
+let lastRpcFrameBytes = 0;
 async function callTool(name, args) {
   const result = await rpc('tools/call', { name, arguments: args }, callId++);
   if (result.isError) throw Error(diagnosticText(JSON.stringify(result.content), 1500));
@@ -248,23 +253,53 @@ async function codeResult(code) {
     result = await callTool('wait', { cell_id: summary.cell_id });
   }
 }
-async function readArchivedResult() {
+async function readArchivedResult({ maxFrameBytes = null } = {}) {
   const tail = 'end of archived output';
+  const payload = maxFrameBytes ? '中文🦀"\\\n'.repeat(1200) + tail : 'x'.repeat(12000) + tail;
   const result = await callTool('exec', {
-    code: `text('x'.repeat(12000) + ${JSON.stringify(tail)});`,
+    code: `text(${JSON.stringify(payload)});`,
     yield_time_ms: 10000,
-    max_output_tokens: 1000,
+    ...(maxFrameBytes ? {} : { max_output_tokens: 1000 }),
   });
+  if (maxFrameBytes && lastRpcFrameBytes > maxFrameBytes)
+    throw Error(`Initial archived MCP frame exceeded ${maxFrameBytes} bytes: ${lastRpcFrameBytes}`);
+  const wireText = result.content[0]?.text ?? '';
   let archived;
   try {
-    archived = JSON.parse(result.content[0].text);
+    archived = JSON.parse(wireText);
   } catch {
-    throw Error(
-      `Expected archived tool result JSON, got: ${diagnosticText(result.content[0]?.text, 256)}`,
-    );
+    throw Error(`Expected archived tool result JSON, got: ${diagnosticText(wireText, 256)}`);
   }
   if (archived.kind !== 'maka.archived_tool_result' || !archived.page.next)
     throw Error('Expected a continuation for the large tool result');
+  if (maxFrameBytes) {
+    const contentPos = wireText.indexOf('"content":');
+    for (const key of ['"resourceRef":', '"isError":', '"cellStatus":', '"next":']) {
+      const pos = wireText.indexOf(key);
+      if (pos < 0 || pos >= contentPos)
+        throw Error(`Expected ${key} before "content": in archived wire payload`);
+    }
+    let joined = archived.page.content;
+    let request = archived.page.next;
+    while (request) {
+      const page = await codeResult(`
+        const res = await tools.Read(${JSON.stringify(request)});
+        if (res.kind !== 'completed') throw Error(res.message);
+        text(res.value);
+      `);
+      if (lastRpcFrameBytes > maxFrameBytes)
+        throw Error(`Continuation MCP frame exceeded ${maxFrameBytes} bytes: ${lastRpcFrameBytes}`);
+      joined += page.content;
+      request = page.next;
+    }
+    const nl = joined.indexOf('\n');
+    const reconstructed = nl >= 0 ? joined.slice(nl + 1) : joined;
+    if (reconstructed !== payload)
+      throw Error(
+        `Archive continuation mismatch: got ${reconstructed.length} chars vs expected ${payload.length}`,
+      );
+    return;
+  }
   const suffix = await codeResult(`
     let request = ${JSON.stringify(archived.page.next)};
     let content = '';
@@ -574,7 +609,7 @@ async function acp(id, method, params) {
       return reply(id, { stopReason: 'end_turn' });
     }
     if (job.label === 'ACP-followup') {
-      await readArchivedResult();
+      await readArchivedResult({ maxFrameBytes: 8000 });
       const png =
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3XcAAAAASUVORK5CYII=';
       await writeFile('read-fixture.png', Buffer.from(png, 'base64'));
@@ -588,6 +623,15 @@ async function acp(id, method, params) {
         )
       )
         throw Error('Read did not return the original PNG as MCP image content');
+      const mixed = await callTool('exec', {
+        code: "text('m'.repeat(12000)); image(await tools.Read({ path: 'read-fixture.png' }));",
+        yield_time_ms: 10000,
+      });
+      if (lastRpcFrameBytes > 8000)
+        throw Error(`Mixed media MCP frame exceeded 8000 bytes: ${lastRpcFrameBytes}`);
+      const mixedArchived = JSON.parse(mixed.content[0]?.text ?? '');
+      if (mixedArchived.kind !== 'maka.archived_tool_result' || !mixedArchived.page.next)
+        throw Error('Expected archived continuation for oversized mixed text + image output');
       await event('session/update', {
         sessionId: thread,
         update: {

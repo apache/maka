@@ -603,3 +603,95 @@ fn bound_mixed_content_parts(
     bounded.push(ProjectionPart::Text { text: notice });
     Ok(bounded)
 }
+
+enum CompactSource<'a> {
+    Text(&'a str),
+    Encoded(String),
+}
+
+pub struct CompactArchive<'a> {
+    header: CanonicalHeader<'a>,
+    source: CompactSource<'a>,
+    display_chars: usize,
+    is_error: bool,
+    cell_status: Option<CellStatus>,
+}
+
+impl<'a> CompactArchive<'a> {
+    pub fn prepare(
+        event_id: &str,
+        tool_name: &'a str,
+        projection: &'a DurableToolProjection,
+        display_chars: usize,
+        is_error: bool,
+        cell_status: Option<CellStatus>,
+    ) -> Result<Self, &'static str> {
+        let (source, original_bytes) = match projection {
+            DurableToolProjection::Text { text } => (
+                CompactSource::Text(text.as_str()),
+                encoding::encoded_text_len(text)?,
+            ),
+            _ => {
+                let encoded = String::from_utf8(encode_projection(projection)?)
+                    .map_err(|_| "invalid archive text")?;
+                let bytes = encoded.len() as u64;
+                (CompactSource::Encoded(encoded), bytes)
+            }
+        };
+        let header = canonical_resource_header(
+            tool_name,
+            ToolResultAddress::short_event_ref(event_id)?,
+            original_bytes,
+        );
+        Ok(Self {
+            header,
+            source,
+            display_chars: display_chars.min(MAX_PAGE_CHARS),
+            is_error,
+            cell_status,
+        })
+    }
+
+    pub fn body_text(&self) -> &str {
+        match &self.source {
+            CompactSource::Text(text) => text,
+            CompactSource::Encoded(text) => text,
+        }
+    }
+
+    pub fn render(&self, max_body_bytes: usize) -> Result<String, &'static str> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Compact<'a> {
+            #[serde(flatten)]
+            header: &'a CanonicalHeader<'a>,
+            is_error: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cell_status: Option<&'a CellStatus>,
+            page: crate::read::page::CompactPage<'a>,
+        }
+        let request = ReadInput {
+            path: self.header.resource_ref.clone(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .map(|request| request.compact_with_body_bytes(max_body_bytes))
+        .map_err(|_| "invalid archive address")?;
+        let budget = PageBudget::DisplayBody(self.display_chars);
+        let (page, _) = match &self.source {
+            CompactSource::Text(text) => request.page_with_page_budget(text, budget, 0),
+            CompactSource::Encoded(text) => {
+                request.tool_result_page_with_budget(self.header.tool_name, text, budget, 0)
+            }
+        }
+        .map_err(|_| "invalid archive page")?;
+        serde_json::to_string(&Compact {
+            header: &self.header,
+            is_error: self.is_error,
+            cell_status: self.cell_status.as_ref(),
+            page: crate::read::page::CompactPage(&page),
+        })
+        .map_err(|_| "invalid compact archive")
+    }
+}
