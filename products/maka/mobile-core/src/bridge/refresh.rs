@@ -18,13 +18,7 @@
  */
 
 use super::*;
-#[cfg(any(target_os = "ios", test))]
 use std::sync::atomic::AtomicBool;
-
-#[cfg(target_os = "ios")]
-mod ios;
-#[cfg(target_os = "ios")]
-pub(crate) use ios::install;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Binding {
@@ -110,7 +104,6 @@ impl State {
         )
     }
 
-    #[cfg(any(target_os = "ios", test))]
     pub(super) fn refresh_targets(&mut self) -> Vec<Binding> {
         let mut targets: Vec<_> = self
             .profiles
@@ -129,17 +122,15 @@ impl State {
         targets
     }
 
-    #[cfg(target_os = "ios")]
-    fn has_refresh_target(&self) -> bool {
+    pub(super) fn has_refresh_target(&self) -> bool {
         self.profiles
             .values()
             .any(|p| self.refresh_binding(p).is_some())
     }
 }
 
-#[cfg(any(target_os = "ios", test))]
 impl Bridge {
-    pub(super) async fn refresh_all(self: &Arc<Self>, cancel: &CancellationToken) -> bool {
+    pub async fn refresh_all(self: &Arc<Self>, cancel: &CancellationToken) -> bool {
         let any = Arc::new(AtomicBool::new(false));
         let completed = any.clone();
         let mut tasks = tokio::task::JoinSet::new();

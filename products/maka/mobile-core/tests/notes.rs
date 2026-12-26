@@ -17,9 +17,9 @@
  * under the License.
  */
 
-#![cfg(not(target_os = "ios"))]
+#![cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 
-use maka_ios_shell::engine_config;
+use maka_mobile_core::engine_config;
 use nsh_engine::HostChannel;
 use nsh_testing::Headless;
 use serde_json::{Value, json};

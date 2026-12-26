@@ -15359,6 +15359,9 @@ export const contracts: {
                   configured: {
                     type: 'boolean',
                   },
+                  configuredId: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['name', 'executable', 'args', 'configured'],
@@ -22751,6 +22754,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
+                  },
                 ],
               },
               HistoryCompaction: {
@@ -25124,6 +25144,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -26172,6 +26209,21 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'path'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
                 ],
               },
               QuickTurn: {
@@ -26556,6 +26608,21 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'antigravity',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
                       },
                       path: {
                         type: 'string',
@@ -27584,6 +27651,9 @@ export const contracts: {
                   source: {
                     $ref: '#/$defs/AgentImportSourceRef',
                   },
+                  archiveStatusUnknown: {
+                    type: 'boolean',
+                  },
                   entries: {
                     type: 'array',
                     items: {
@@ -27762,6 +27832,21 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'path'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
                 ],
               },
               AgentImportSourceRef: {
@@ -27842,6 +27927,9 @@ export const contracts: {
                     minimum: 0,
                   },
                   incompleteTail: {
+                    type: 'boolean',
+                  },
+                  attachmentsUnavailable: {
                     type: 'boolean',
                   },
                   items: {
@@ -34163,6 +34251,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
+                  },
                 ],
               },
               HistoryCompaction: {
@@ -35534,6 +35639,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -44082,6 +44204,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -73433,6 +73572,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -75908,6 +76064,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -91179,7 +91352,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               BotChoiceAutoExpire: {
                 type: 'string',
@@ -94438,7 +94617,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               SettingsDictationChoice: {
                 type: 'object',
@@ -98403,6 +98588,11 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  databaseCoreBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   databaseWalBytes: {
                     type: 'integer',
                     format: 'uint64',
@@ -98495,6 +98685,7 @@ export const contracts: {
                   'memoryBytes',
                   'memoryEntryCount',
                   'databaseBytes',
+                  'databaseCoreBytes',
                   'databaseWalBytes',
                   'databaseFreelistBytes',
                   'pendingContentReleases',
@@ -98889,7 +99080,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
             },
           },
@@ -99918,7 +100115,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               BotChoiceAutoExpire: {
                 type: 'string',
@@ -103398,7 +103601,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               BotChoiceAutoExpire: {
                 type: 'string',

@@ -30,6 +30,7 @@ import {
   List,
   nativeComponent,
   network,
+  platform,
   reduceMotion,
   safeAreaInsets,
   screenReaderEnabled,
@@ -1813,6 +1814,7 @@ export function ChatScreen(
   const inlineAvailable = () => chatUnobstructed() && network().online && !searching();
   const deckAvailable = () => inlineAvailable() && !computer() && !queueEditor();
   const previewRun = () =>
+    platform.os === 'ios' &&
     inlineAvailable() &&
     !hasInteractions() &&
     activeHostInfo(rootId)?.endpoints.includes('computer')
@@ -4955,6 +4957,51 @@ export function ChatScreen(
               <If when={dictation.recording()}>
                 {(current) => <DictationStatus recording={current()} />}
               </If>
+              <If
+                when={
+                  platform.os !== 'ios' &&
+                  !sideDraft &&
+                  !selection.active() &&
+                  !ctrl.isRoom() &&
+                  ctrl.models().length > 0
+                }
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 4 }}>
+                  <MenuButton
+                    testID="chat-android-model"
+                    accessibilityLabel={tr('Select model') + ', ' + currentModelLabel()}
+                    disabled={modelLocked()}
+                    title={tr('Model')}
+                    items={modelMenuItems()}
+                    onSelect={({ id }) => handleSelectModel(id)}
+                    style={{ maxWidth: 220, flexShrink: 1 }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                        paddingVertical: 2,
+                      }}
+                    >
+                      <Icon name="sparkles" color={token('glass-muted')} size={13} />
+                      <Text
+                        style={{
+                          ...type.caption,
+                          fontWeight: '600',
+                          color: token('glass-muted'),
+                          minWidth: 0,
+                          flexShrink: 1,
+                          numberOfLines: 1,
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {currentModelLabel()}
+                      </Text>
+                    </View>
+                  </MenuButton>
+                </View>
+              </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
                 <If when={!showContext()}>
                   <View
@@ -5041,7 +5088,7 @@ export function ChatScreen(
           </View>
         </BottomDock>
 
-        <If when={!sideDraft && !selection.active()}>
+        <If when={platform.os === 'ios' && !sideDraft && !selection.active()}>
           <InputAccessoryView nativeID={accessoryId} style={{ backgroundColor: 'transparent' }}>
             <View
               style={{

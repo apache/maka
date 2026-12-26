@@ -62,10 +62,15 @@ pub struct TextViewMarksMatchEvent {
 struct Piece {
     plain_start: usize,
     plain_end: usize,
-    /// `Some(leaf_id)` for markable prose leaves; `None` for inline code,
-    /// links, math, and other non-markable inline runs whose visible text
-    /// still participates in matching surrounding prose.
+    /// `Some(leaf_id)` for markable text leaves (prose, link text, and inline
+    /// code); `None` for keyboard, math, and other non-markable inline runs
+    /// whose visible text still participates in matching surrounding prose.
     leaf_id: Option<usize>,
+    /// Whether this leaf sits inside an [`Inline::Link`].
+    in_link: bool,
+    /// Whether this leaf is an [`Inline::Code`] pill, which must be marked
+    /// atomically rather than sliced into separate rounded pills.
+    is_code: bool,
 }
 
 struct Container {
@@ -83,7 +88,7 @@ impl Container {
         }
     }
 
-    fn push(&mut self, text: &str, leaf_id: Option<usize>) {
+    fn push(&mut self, text: &str, leaf_id: Option<usize>, in_link: bool, is_code: bool) {
         if text.is_empty() {
             return;
         }
@@ -94,6 +99,8 @@ impl Container {
             plain_start,
             plain_end,
             leaf_id,
+            in_link,
+            is_code,
         });
     }
 
@@ -104,14 +111,20 @@ impl Container {
     }
 }
 
-fn collect_inlines(inlines: &[Inline], container: &mut Container, next_leaf: &mut usize) {
+fn collect_inlines(
+    inlines: &[Inline],
+    container: &mut Container,
+    next_leaf: &mut usize,
+    in_link: bool,
+) {
     for inline in inlines {
         match inline {
             Inline::Text { text } => {
                 let id = *next_leaf;
                 *next_leaf += 1;
-                container.push(text, Some(id));
+                container.push(text, Some(id), in_link, false);
             }
+            Inline::Link { content, .. } => collect_inlines(content, container, next_leaf, true),
             Inline::Source { content, .. }
             | Inline::Strong { content }
             | Inline::Emphasis { content }
@@ -122,16 +135,20 @@ fn collect_inlines(inlines: &[Inline], container: &mut Container, next_leaf: &mu
             | Inline::TextStyle { content, .. }
             | Inline::Superscript { content }
             | Inline::Subscript { content }
-            | Inline::Small { content } => collect_inlines(content, container, next_leaf),
-            Inline::Code { code } => container.push(code, None),
-            Inline::Keyboard { text } => container.push(text, None),
-            Inline::Math { tex } => container.push(tex, None),
-            Inline::Link { content, .. } | Inline::Mark { content, .. } => {
+            | Inline::Small { content } => collect_inlines(content, container, next_leaf, in_link),
+            Inline::Code { code } => {
+                let id = *next_leaf;
+                *next_leaf += 1;
+                container.push(code, Some(id), in_link, true);
+            }
+            Inline::Keyboard { text } => container.push(text, None, in_link, false),
+            Inline::Math { tex } => container.push(tex, None, in_link, false),
+            Inline::Mark { content, .. } => {
                 let mut text = String::new();
                 inline_text(content, &mut text);
-                container.push(&text, None);
+                container.push(&text, None, in_link, false);
             }
-            Inline::Break => container.push("\n", None),
+            Inline::Break => container.push("\n", None, in_link, false),
             Inline::Image(_) | Inline::FootnoteReference { .. } | Inline::Custom(_) => {}
         }
     }
@@ -142,7 +159,7 @@ fn collect_blocks(blocks: &[Block], containers: &mut Vec<Container>, next_leaf: 
         match block {
             Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                 let mut container = Container::new();
-                collect_inlines(content, &mut container, next_leaf);
+                collect_inlines(content, &mut container, next_leaf, false);
                 if !container.plain.is_empty() {
                     containers.push(container);
                 }
@@ -157,7 +174,7 @@ fn collect_blocks(blocks: &[Block], containers: &mut Vec<Container>, next_leaf: 
                 for row in std::iter::once(&table.head).chain(table.rows.iter()) {
                     for cell in row {
                         let mut container = Container::new();
-                        collect_inlines(&cell.content, &mut container, next_leaf);
+                        collect_inlines(&cell.content, &mut container, next_leaf, false);
                         if !container.plain.is_empty() {
                             containers.push(container);
                         }
@@ -168,7 +185,7 @@ fn collect_blocks(blocks: &[Block], containers: &mut Vec<Container>, next_leaf: 
                 summary, children, ..
             } => {
                 let mut container = Container::new();
-                collect_inlines(summary, &mut container, next_leaf);
+                collect_inlines(summary, &mut container, next_leaf, false);
                 if !container.plain.is_empty() {
                     containers.push(container);
                 }
@@ -331,6 +348,39 @@ fn rewrite_inlines(
                     push_inline(&mut out, Inline::Text { text });
                 }
             }
+            Inline::Code { code } => {
+                let id = *next_leaf;
+                *next_leaf += 1;
+                if let Some(&(_, mark_idx)) = leaf_marks.get(&id).and_then(|s| s.first()) {
+                    let mark = &marks[mark_idx];
+                    push_inline(
+                        &mut out,
+                        Inline::Mark {
+                            id: mark.id.to_string(),
+                            title: mark.title.as_ref().map(ToString::to_string),
+                            active: mark.active.unwrap_or(false),
+                            content: vec![Inline::Code { code }],
+                        },
+                    );
+                } else {
+                    push_inline(&mut out, Inline::Code { code });
+                }
+            }
+            Inline::Link {
+                url,
+                title,
+                mut content,
+            } => {
+                rewrite_inlines(&mut content, next_leaf, leaf_marks, marks);
+                push_inline(
+                    &mut out,
+                    Inline::Link {
+                        url,
+                        title,
+                        content,
+                    },
+                );
+            }
             Inline::Source {
                 mut content,
                 segments,
@@ -476,7 +526,9 @@ fn rewrite_blocks(
 }
 
 /// Overlays `marks` onto `document` in place and returns the ids of marks
-/// that matched at least one prose passage, in input order.
+/// that have at least one clickable non-link prose hit, in input order.
+/// Purely link-scoped matches are still highlighted inside `Inline::Link` so
+/// callers can fall back to an external click target without losing highlights.
 pub(super) fn apply(document: &mut Document, marks: &[TextViewMark]) -> Vec<SharedString> {
     if marks.is_empty() {
         return Vec::new();
@@ -492,7 +544,7 @@ pub(super) fn apply(document: &mut Document, marks: &[TextViewMark]) -> Vec<Shar
     }
 
     let mut leaf_marks: HashMap<usize, Vec<(Range<usize>, usize)>> = HashMap::new();
-    let mut matched = vec![false; marks.len()];
+    let mut has_prose_hit = vec![false; marks.len()];
 
     for (mark_idx, mark) in marks.iter().enumerate() {
         for quote in &mark.quotes {
@@ -518,24 +570,36 @@ pub(super) fn apply(document: &mut Document, marks: &[TextViewMark]) -> Vec<Shar
                             let Some(leaf_id) = piece.leaf_id else {
                                 continue;
                             };
-                            let overlap = start.max(piece.plain_start)..end.min(piece.plain_end);
+                            let overlap = if piece.is_code {
+                                piece.plain_start..piece.plain_end
+                            } else {
+                                start.max(piece.plain_start)..end.min(piece.plain_end)
+                            };
                             if container.overlaps_taken(&overlap) {
                                 blocked = true;
                                 break;
                             }
                             let local = (overlap.start - piece.plain_start)
                                 ..(overlap.end - piece.plain_start);
-                            hits.push((leaf_id, overlap, local));
+                            hits.push((leaf_id, overlap, local, piece.in_link));
                         }
                         if !blocked && !hits.is_empty() {
-                            for (leaf_id, overlap, local) in hits {
+                            let quote_has_prose = hits.iter().any(|(_, overlap, _, in_link)| {
+                                !*in_link && !container.plain[overlap.clone()].trim().is_empty()
+                            });
+                            if quote_has_prose {
+                                has_prose_hit[mark_idx] = true;
+                            }
+                            for (leaf_id, overlap, local, in_link) in hits {
+                                if !quote_has_prose && !in_link {
+                                    continue;
+                                }
                                 container.taken.push(overlap);
                                 leaf_marks
                                     .entry(leaf_id)
                                     .or_default()
                                     .push((local, mark_idx));
                             }
-                            matched[mark_idx] = true;
                             break 'containers;
                         }
                         let step = container.plain[start..]
@@ -570,7 +634,7 @@ pub(super) fn apply(document: &mut Document, marks: &[TextViewMark]) -> Vec<Shar
     marks
         .iter()
         .enumerate()
-        .filter(|(i, _)| matched[*i])
+        .filter(|(i, _)| has_prose_hit[*i])
         .map(|(_, mark)| mark.id.clone())
         .collect()
 }
@@ -695,14 +759,14 @@ mod tests {
     }
 
     #[test]
-    fn skips_inline_code_and_links_while_matching_surrounding_prose() {
+    fn marks_inline_code_and_links_continuously_without_breaking_link_nodes() {
         let mut doc = Parser::new().markdown(
-            "Set **mode** to `side_questions` here. See [the docs](https://example.com) for details.",
+            "Set **mode** to `side_questions` here. Also `ttl_ms`. See [the docs](https://example.com) for details.",
         );
         let ids = apply(
             &mut doc,
             &[
-                mark("code_only", &["side_questions"], false),
+                mark("code_only", &["ttl_ms"], false),
                 mark("span_code", &["mode to side_questions here"], false),
                 mark("span_link", &["the docs for details"], false),
             ],
@@ -710,6 +774,7 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                SharedString::from("code_only"),
                 SharedString::from("span_code"),
                 SharedString::from("span_link")
             ]
@@ -717,10 +782,65 @@ mod tests {
         assert_eq!(
             all_marked(&doc),
             vec![
-                ("span_code".into(), "mode to ".into(), false),
-                ("span_code".into(), " here".into(), false),
+                (
+                    "span_code".into(),
+                    "mode to side_questions here".into(),
+                    false
+                ),
+                ("code_only".into(), "ttl_ms".into(), false),
+                ("span_link".into(), "the docs".into(), false),
                 ("span_link".into(), " for details".into(), false),
             ]
+        );
+    }
+
+    #[test]
+    fn link_only_mark_highlights_inside_link_without_reporting_prose_hit() {
+        let mut doc = Parser::new().markdown(
+            "Read [upgrade_compat.rs](https://example.com/compat) and [other](https://example.com/other).",
+        );
+        let ids = apply(
+            &mut doc,
+            &[
+                mark("link_only", &["upgrade_compat.rs"], true),
+                mark("multi", &["other", "Read"], false),
+            ],
+        );
+        assert_eq!(ids, vec![SharedString::from("multi")]);
+        assert_eq!(doc.plain_text(), "Read upgrade_compat.rs and other.");
+        assert_eq!(
+            all_marked(&doc),
+            vec![
+                ("multi".into(), "Read".into(), false),
+                ("link_only".into(), "upgrade_compat.rs".into(), true),
+                ("multi".into(), "other".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn adjacent_links_separated_by_whitespace_do_not_count_as_prose_hit() {
+        let mut doc =
+            Parser::new().markdown("[API](https://example.com/1) [Docs](https://example.com/2)");
+        let ids = apply(&mut doc, &[mark("pair", &["API Docs"], false)]);
+        assert!(ids.is_empty());
+        assert_eq!(
+            all_marked(&doc),
+            vec![
+                ("pair".into(), "API".into(), false),
+                ("pair".into(), "Docs".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_inline_code_match_marks_pill_atomically_without_splitting() {
+        let mut doc = Parser::new().markdown("Check `side_questions` before merge.");
+        let ids = apply(&mut doc, &[mark("partial", &["Check side"], false)]);
+        assert_eq!(ids, vec![SharedString::from("partial")]);
+        assert_eq!(
+            all_marked(&doc),
+            vec![("partial".into(), "Check side_questions".into(), false)]
         );
     }
 

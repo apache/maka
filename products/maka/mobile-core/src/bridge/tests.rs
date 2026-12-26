@@ -1562,7 +1562,7 @@ async fn dictation_checks_live_directory_grants_even_when_health_is_down() {
     attached.close().await.unwrap();
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 #[tokio::test]
 async fn dictation_rejects_a_directory_rejoin_even_if_the_phone_missed_revocation() {
     use maka_remote_transport::maka_server::{
@@ -1962,7 +1962,7 @@ async fn ios_enroll_server_accepts_private_relay_profile_upgrades_grant_and_clea
             HostBridge::attach(HostChannel::new(), support_dir.clone(), Handle::current())
                 .await
                 .unwrap();
-        let ios_identity = crate::identity::load(&support_dir).unwrap();
+        let ios_identity = crate::platform::load_file_identity(&support_dir).unwrap();
 
         // Payload matches parseServerInviteLink output from ScanScreen / deep link / ServerEnrollmentForm.
         let enrolled = attached

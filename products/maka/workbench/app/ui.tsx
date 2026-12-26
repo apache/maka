@@ -65,6 +65,7 @@ import {
   lookTokens,
   mix,
   PILL,
+  sideMarkPalette,
   presetLooks,
   shapeValue,
   type Look,
@@ -689,6 +690,64 @@ export const readingTextStyle = () => {
   const spacing = letterSpacing();
   const body = chatBodyTextStyle();
   return spacing ? { ...body, letterSpacing: spacing } : body;
+};
+type SideMarkPartStyles = {
+  mark: {
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'dashed';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+  activeMark: {
+    color: string;
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'solid';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+};
+let sideMarkStylesCache: { key: string; value: SideMarkPartStyles } | null = null;
+/** Shared TextView part styles for side-question and draft-quote inline passage marks. */
+export const sideMarkStyles = (): SideMarkPartStyles => {
+  const background = C.background;
+  const foreground = C.text;
+  const primary = C.accent;
+  const look = appearance.look();
+  const high = highContrast();
+  const markRadius = radius(3);
+  const key = [platform.idiom, background, foreground, primary, high ? 1 : 0, markRadius].join('|');
+  if (sideMarkStylesCache?.key === key) return sideMarkStylesCache.value;
+  const palette = sideMarkPalette({ background, foreground, primary }, look);
+  const value: SideMarkPartStyles =
+    platform.idiom === 'terminal'
+      ? {
+          mark: { textDecorationColor: palette.activeUnderline },
+          activeMark: {
+            color: palette.activeUnderline,
+            textDecorationColor: palette.activeUnderline,
+          },
+        }
+      : {
+          mark: {
+            backgroundColor: palette.tint,
+            borderRadius: markRadius,
+            textDecorationStyle: 'dashed' as const,
+            textDecorationColor: palette.underline,
+            textDecorationThickness: 1.5,
+          },
+          activeMark: {
+            color: foreground,
+            backgroundColor: palette.activeTint,
+            borderRadius: markRadius,
+            textDecorationStyle: 'solid' as const,
+            textDecorationColor: palette.activeUnderline,
+            textDecorationThickness: 2,
+          },
+        };
+  sideMarkStylesCache = { key, value };
+  return value;
 };
 export const secondaryTextStyle = {
   fontSize: fontSizes.secondary,

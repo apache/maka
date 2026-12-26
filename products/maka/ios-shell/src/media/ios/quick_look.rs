@@ -260,11 +260,7 @@ fn start(
     present(mtm, &top, path, editable, closed, shown).map(Start::Presented)
 }
 
-pub(in crate::media) async fn show(
-    path: &Path,
-    editable: bool,
-    cancel: CancellationToken,
-) -> EditedCopy {
+pub(crate) async fn show(path: &Path, editable: bool, cancel: CancellationToken) -> EditedCopy {
     let (mut shown, presented) = oneshot::channel();
     let (mut closed, mut dismissed) = oneshot::channel();
     let presentation = loop {

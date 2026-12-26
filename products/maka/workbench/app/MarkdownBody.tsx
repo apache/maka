@@ -47,6 +47,7 @@ import {
   radius,
   readingTextStyle,
   secondaryTextStyle,
+  sideMarkStyles,
   fontWeights,
   fontSizes,
 } from './ui';
@@ -118,8 +119,7 @@ export function chatMarkdownStyles(options: {
         }),
     blockquote: { borderLeftColor: C.line, color: C.secondary },
     link: { color: C.accentText, textDecorationColor: C.accentText },
-    mark: { textDecorationColor: C.accentText },
-    activeMark: { color: C.accentText, textDecorationColor: C.accentText },
+    ...sideMarkStyles(),
     code: {
       color,
       ...(terminal

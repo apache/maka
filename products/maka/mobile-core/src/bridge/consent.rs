@@ -102,7 +102,6 @@ impl State {
             .map(|grant| &grant.basis)
     }
 
-    #[cfg(any(target_os = "ios", test))]
     pub(super) fn dictation_target(
         &self,
         root: &str,
@@ -175,7 +174,6 @@ impl Bridge {
         Ok(snapshot)
     }
 
-    #[cfg(any(target_os = "ios", test))]
     pub(super) async fn verify_dictation(
         &self,
         root: &str,

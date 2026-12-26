@@ -1182,7 +1182,9 @@ export function RecallSearch(props: {
               <Button
                 testID="recall-import-conversation"
                 surface="subtle"
-                accessibilityLabel={tr('Import from Claude Code, Codex, OpenCode, or Antigravity…')}
+                accessibilityLabel={tr(
+                  'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…',
+                )}
                 disabled={opening()}
                 onPress={() => props.onImport?.()}
                 style={{
@@ -1203,7 +1205,9 @@ export function RecallSearch(props: {
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >
-                  {tr('Import from Claude Code, Codex, OpenCode, or Antigravity…')}
+                  {tr(
+                    'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…',
+                  )}
                 </Text>
               </Button>
             </If>

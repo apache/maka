@@ -88,19 +88,7 @@ export type AcpDiscoveryState = {
   query: string;
 };
 
-export function filterAcpCandidates(
-  candidates: readonly AgentExternalAcpCandidate[],
-  query: string,
-): AgentExternalAcpCandidate[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [...candidates];
-  return candidates.filter(
-    (candidate) =>
-      candidate.name.toLowerCase().includes(needle) ||
-      candidate.executable.toLowerCase().includes(needle) ||
-      candidate.args.some((arg) => arg.toLowerCase().includes(needle)),
-  );
-}
+export { filterAcpCandidates, resolveConfiguredAcpCandidateId } from './externalAgentCore';
 
 const RESERVED_RUNTIME_IDS = new Set(['antigravity', 'codex', 'claude']);
 

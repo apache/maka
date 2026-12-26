@@ -166,59 +166,6 @@ impl ProductHost {
     }
 }
 
-/// launchd starts Dock apps with a soft limit of 256 descriptors, which an idle
-/// Host nearly fills; a store that then fails to open a file stops the Host.
-#[cfg(unix)]
-fn raise_open_file_limit() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid rlimit for the duration of the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        eprintln!(
-            "open file limit unchanged: {}",
-            std::io::Error::last_os_error()
-        );
-        return;
-    }
-    let wanted = limit.rlim_max;
-    #[cfg(target_os = "macos")]
-    let wanted = {
-        let mut maximum: libc::c_int = 0;
-        let mut size = std::mem::size_of_val(&maximum);
-        // SAFETY: the named sysctl writes one c_int into `maximum`; no new value is supplied.
-        if unsafe {
-            libc::sysctlbyname(
-                c"kern.maxfilesperproc".as_ptr(),
-                (&raw mut maximum).cast(),
-                &raw mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
-            eprintln!(
-                "open file limit unchanged: cannot read kern.maxfilesperproc: {}",
-                std::io::Error::last_os_error()
-            );
-            return;
-        }
-        wanted.min(maximum as libc::rlim_t)
-    };
-    if wanted <= limit.rlim_cur {
-        return;
-    }
-    limit.rlim_cur = wanted;
-    // SAFETY: `limit` is a valid rlimit; its hard limit is unchanged.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        eprintln!(
-            "open file limit unchanged: cannot raise to {wanted}: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-}
-
 pub(crate) async fn open_host(
     owner: RootOwner,
     options: Options,
@@ -226,7 +173,7 @@ pub(crate) async fn open_host(
     router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
 ) -> Result<ProductHost, HostError> {
     #[cfg(unix)]
-    raise_open_file_limit();
+    maka_host_runtime::ipc::raise_open_file_limit();
     let open_store_started = tokio::time::Instant::now();
     let store = Arc::new(
         maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
@@ -353,7 +300,7 @@ pub(crate) async fn open_activation_host(
     mut resources: maka_agent_native::Resources,
 ) -> Result<ProductHost, maka_host_runtime::application::host::StartupFailure> {
     #[cfg(unix)]
-    raise_open_file_limit();
+    maka_host_runtime::ipc::raise_open_file_limit();
     let mut catalog = None;
     let mut cleanup = Ok(());
     let result: Result<_, HostError> = async {

@@ -1174,7 +1174,6 @@ function App(
     checkConnections,
     {
       excludeCatalogRootId: () => (platform.os === 'web' ? null : localRootId),
-      selectedRef: scopedSelection,
     },
   );
   checkConnections();
@@ -1204,11 +1203,19 @@ function App(
     parent: string | null;
     /** Optional vertical page coordinate (px) where the side chat was triggered. */
     anchorTop?: number;
+    /** Passages quoted by this card while its first question is still being composed. */
+    quotes?: readonly QuoteRef[];
     /** Its conversation, once the question is asked. */
     pane: Signal<SidePane | null>;
     render(): JSX.Element;
   };
   const sideCard = signal<SideCard | null>(null);
+  const pendingSideQuotes = (): readonly QuoteRef[] => {
+    const card = sideCard();
+    return card !== null && card.pane() === null && card.parent === selected()
+      ? (card.quotes ?? [])
+      : [];
+  };
   const previewShown = () => preview()?.shown() ?? false;
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
@@ -1372,6 +1379,7 @@ function App(
       const card: SideCard = {
         parent: selected(),
         anchorTop: request.anchorTop,
+        quotes: request.quotes,
         pane: signal<SidePane | null>(null),
         // The card stays as its question becomes a conversation.
         render: () => (
@@ -2433,6 +2441,7 @@ function App(
           askBeside,
           openSideQuestion,
           sideQuestionId: () => sideCard()?.pane()?.id() ?? null,
+          pendingSideQuotes,
         }),
     flushSessionDraft,
     sessionRemoved,
@@ -3188,6 +3197,7 @@ function App(
           openSideQuestion: (sessionId, parent) =>
             isLocal() ? openSideQuestion(sessionId, parent) : openSessionOn(localRootId, sessionId),
           sideQuestionId: () => (isLocal() ? (sideCard()?.pane()?.id() ?? null) : null),
+          pendingSideQuotes: () => (isLocal() ? pendingSideQuotes() : []),
         }),
   };
   const webEmptyFilter = signal<'all' | 'archived' | 'needs_you'>('all');
