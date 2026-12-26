@@ -38,6 +38,8 @@ import {
 } from '../../../../../../plugins/shared/makaServer';
 import { tr } from '../../locale';
 import {
+  cancelActivePairing,
+  currentPendingTicket,
   currentPairingError,
   isPairingBusy,
   isAdvancedSheetOpen,
@@ -92,12 +94,15 @@ export function ScanScreen(props: {
   const reticleSize = () => (short() ? 148 : Math.min(244, windowSize().width - 64));
   const status = signal<ScannerState>(platform.os === 'ios' ? 'initializing' : 'unavailable');
   const torch = signal(false);
-  const paused = signal(false);
+  const active = () =>
+    !isAdvancedSheetOpen() && !currentPendingTicket() && lifecycle() === 'active';
+  const settingsError = signal<string | null>(null);
   const scanError = signal<string | null>(null);
   const canOpenSettings = signal(false);
   const serverMode = () => props.mode === 'server';
   const pasteLabel = () => (serverMode() ? tr('Paste invitation link') : tr('Paste pairing link'));
   const openPaste = () => {
+    if (isPairingBusy()) return;
     if (serverMode()) {
       if (props.onPasteInvitation) props.onPasteInvitation();
       else props.onBack();
@@ -108,13 +113,27 @@ export function ScanScreen(props: {
 
   void AppSettings.available().then(
     (available) => canOpenSettings.set(available),
-    () => canOpenSettings.set(false),
+    (cause) => console.warn('Could not check settings availability', cause),
   );
 
+  const openSettings = async () => {
+    settingsError.set(null);
+    try {
+      if ((await AppSettings.open()).opened) return;
+    } catch (cause) {
+      console.warn('Could not open settings', cause);
+    }
+    settingsError.set(tr('Could not read or update settings.'));
+  };
+  const leave = () => {
+    if (isPairingBusy() || currentPairingError()) void cancelActivePairing();
+  };
+  const back = () => {
+    leave();
+    props.onBack();
+  };
   const handleScan = async (raw: string) => {
-    if (paused() || isPairingBusy()) return;
-    paused.set(true);
-    scanError.set(null);
+    if (!active() || scanError() || isPairingBusy()) return;
     if (raw.trim().startsWith('maka://server/')) {
       let invitation: ServerInvite;
       try {
@@ -125,7 +144,6 @@ export function ScanScreen(props: {
         return;
       }
       hapticNotification('success');
-      restart();
       props.onServerInvite(invitation);
       return;
     }
@@ -150,16 +168,17 @@ export function ScanScreen(props: {
   const restart = () => {
     status.set(platform.os === 'ios' ? 'initializing' : 'unavailable');
     scanError.set(null);
-    paused.set(false);
+    settingsError.set(null);
   };
+  const isDenied = () => status() === 'denied' || status() === 'restricted';
   let resumed = lifecycle() === 'active';
   effect(() => {
     const foreground = lifecycle() === 'active';
-    if (foreground && !resumed) restart();
+    if (foreground && !resumed && (isDenied() || status() === 'error')) restart();
     resumed = foreground;
   });
   const isUnavailable = () => status() === 'unavailable';
-  const isDenied = () => status() === 'denied' || status() === 'restricted';
+  const offerSettings = () => status() === 'denied' && canOpenSettings();
   const showCamera = () => !isUnavailable() && !isDenied();
   const cameraMounted = () => showCamera() && status() !== 'error';
 
@@ -168,12 +187,13 @@ export function ScanScreen(props: {
       style={{ flex: 1 }}
       title={tr('Scan QR Code')}
       hidesBottomBarWhenPushed
+      onDismiss={leave}
       headerVisible={!showCamera()}
       headerShadowVisible={false}
       statusBar={showCamera() ? { foreground: 'light' } : undefined}
       header={
         showCamera() ? undefined : (
-          <ScreenHeader title={tr('Scan QR Code')} backLabel={tr('Back')} onBack={props.onBack} />
+          <ScreenHeader title={tr('Scan QR Code')} backLabel={tr('Back')} onBack={back} />
         )
       }
     >
@@ -185,14 +205,14 @@ export function ScanScreen(props: {
       >
         <If when={cameraMounted()}>
           <CodeScanner
-            active={!isAdvancedSheetOpen() && lifecycle() === 'active'}
+            active={active()}
             torch={torch()}
-            paused={paused()}
+            paused={!!scanError() || isPairingBusy()}
             onScan={({ value }) => {
               void handleScan(value);
             }}
             onStatus={({ state }) => {
-              status.set(state);
+              if (state === 'initializing' || state === 'ready') status.set(state);
             }}
             onError={({ code, message }) => {
               if (code === 'unavailable') status.set('unavailable');
@@ -223,7 +243,7 @@ export function ScanScreen(props: {
                 flexGrow: 1,
                 alignItems: 'center',
                 justifyContent: 'center',
-                paddingTop: insets().top + 12,
+                paddingTop: 16,
                 paddingBottom: Math.max(insets().bottom, 12),
                 paddingLeft: Math.max(spacing.pageX, insets().left),
                 paddingRight: Math.max(spacing.pageX, insets().right),
@@ -263,43 +283,48 @@ export function ScanScreen(props: {
                     ? tr('Camera unavailable on this device')
                     : tr('Camera access required')}
                 </Text>
-                <Text
-                  style={{
-                    ...type.subheadline,
-                    color: token('muted-foreground'),
-                    textAlign: 'center',
-                  }}
-                >
-                  {serverMode()
-                    ? isUnavailable()
-                      ? tr(
-                          'This device or simulator has no camera. Paste a Maka Server invitation link instead.',
-                        )
-                      : tr(
-                          'Allow Maka to use the camera in iOS Settings to scan a Maka Server QR code, or paste an invitation link.',
-                        )
-                    : isUnavailable()
-                      ? tr(
-                          'This device or simulator has no camera. Paste a pairing link copied from Maka on your computer instead.',
-                        )
-                      : tr(
-                          'Allow Maka to use the camera in iOS Settings to scan your computer’s QR code, or paste a pairing link.',
-                        )}
-                </Text>
+                <If when={status() !== 'restricted'}>
+                  <Text
+                    style={{
+                      ...type.subheadline,
+                      color: token('muted-foreground'),
+                      textAlign: 'center',
+                    }}
+                  >
+                    {serverMode()
+                      ? isUnavailable()
+                        ? tr(
+                            'This device or simulator has no camera. Paste a Maka Server invitation link instead.',
+                          )
+                        : tr(
+                            'Allow Maka to use the camera in iOS Settings to scan a Maka Server QR code, or paste an invitation link.',
+                          )
+                      : isUnavailable()
+                        ? tr(
+                            'This device or simulator has no camera. Paste a pairing link copied from Maka on your computer instead.',
+                          )
+                        : tr(
+                            'Allow Maka to use the camera in iOS Settings to scan your computer’s QR code, or paste a pairing link.',
+                          )}
+                  </Text>
+                </If>
                 <View style={{ width: '100%', gap: 8, marginTop: 6 }}>
-                  <If when={isDenied() && canOpenSettings()}>
+                  <If when={settingsError()}>
+                    <Text style={{ ...type.footnote, color: token('destructive') }}>
+                      {settingsError()}
+                    </Text>
+                  </If>
+                  <If when={offerSettings()}>
                     <ActionButton
                       title={tr('Open Settings')}
                       variant="glassPrimary"
-                      onPress={() => {
-                        void AppSettings.open().catch(() => {});
-                      }}
+                      onPress={() => void openSettings()}
                     />
                   </If>
                   <ActionButton
                     title={pasteLabel()}
                     icon={isUnavailable() ? 'link' : undefined}
-                    variant={isDenied() && canOpenSettings() ? 'glassSecondary' : 'glassPrimary'}
+                    variant={offerSettings() ? 'glassSecondary' : 'glassPrimary'}
                     onPress={openPaste}
                   />
                 </View>
@@ -326,7 +351,11 @@ export function ScanScreen(props: {
                 pointerEvents: 'box-none',
               }}
             >
-              <ScannerButton icon="chevronLeft" label={tr('Back')} onPress={props.onBack} />
+              <ScannerButton
+                icon="chevronLeft"
+                label={isPairingBusy() ? tr('Cancel') : tr('Back')}
+                onPress={back}
+              />
               <If when={status() === 'ready'}>
                 <ScannerButton
                   icon="torch"
@@ -402,7 +431,13 @@ export function ScanScreen(props: {
                       >
                         {isPairingBusy()
                           ? tr('Checking pairing invite…')
-                          : tr('Open Maka Settings on your computer to show the pairing QR code.')}
+                          : status() === 'initializing'
+                            ? tr('Loading…')
+                            : serverMode()
+                              ? tr('Maka Server') + ' · ' + tr('Scan QR Code')
+                              : tr(
+                                  'Open Maka Settings on your computer to show the pairing QR code.',
+                                )}
                       </Text>
                     </View>
                   </>
@@ -434,7 +469,6 @@ export function ScanScreen(props: {
                     onPress={() => {
                       if (status() === 'ready') {
                         scanError.set(null);
-                        paused.set(false);
                       } else restart();
                     }}
                   />
@@ -442,17 +476,19 @@ export function ScanScreen(props: {
               </If>
             </Scroll>
 
-            <View style={{ alignItems: 'center', pointerEvents: 'box-none' }}>
-              <ScannerButton
-                icon="link"
-                label={pasteLabel()}
-                showLabel
-                onPress={() => {
-                  hapticSelection();
-                  openPaste();
-                }}
-              />
-            </View>
+            <If when={!isPairingBusy()}>
+              <View style={{ alignItems: 'center', pointerEvents: 'box-none' }}>
+                <ScannerButton
+                  icon="link"
+                  label={pasteLabel()}
+                  showLabel
+                  onPress={() => {
+                    hapticSelection();
+                    openPaste();
+                  }}
+                />
+              </View>
+            </If>
           </View>
         </If>
       </View>
