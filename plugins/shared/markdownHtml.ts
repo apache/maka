@@ -78,23 +78,7 @@ export function sanitizeExportImgSrc(
 export const ASTERISK_EMPHASIS_RE = /(?<!\*)\*(?![*\s])(.+?)(?<![*\s])\*(?!\*)/g;
 
 export function formatTextEmphases(raw: string, paragraph = false): string {
-  let open = '\uE000';
-  let close = '\uE001';
-  while (raw.includes(open) || raw.includes(close)) {
-    open += '\uE000';
-    close += '\uE001';
-  }
-  const escaped: string[] = [];
-  const source = raw.replace(
-    /(?<!\\)\\+(?=\[)|\\([!"#$%&'()*+,\-./:;<=>?@\[\]^_`{|}~])/g,
-    (token, ch: string | undefined) => {
-      if (ch === undefined) return '\\'.repeat(Math.floor(token.length / 2));
-      const idx = escaped.length;
-      escaped.push(ch);
-      return `${open}${idx}${close}`;
-    },
-  );
-  let out = escHtml(source);
+  let out = escHtml(raw);
   if (paragraph) {
     out = out.replace(/(?<! ) {2,}\n|(?<!\\)((?:\\\\)*)\\\n/g, '$1<br />').replaceAll('\n', ' ');
   }
@@ -104,10 +88,6 @@ export function formatTextEmphases(raw: string, paragraph = false): string {
   out = out.replace(/~~(.+?)~~/g, '<del>$1</del>');
   out = out.replace(ASTERISK_EMPHASIS_RE, '<em>$1</em>');
   out = out.replace(/(?<![\w\\])_(?!_)(.+?)(?<!_)_(?!\w)/g, '<em>$1</em>');
-  if (escaped.length > 0) {
-    const restoreRe = new RegExp(`${open}(\\d+)${close}`, 'g');
-    out = out.replace(restoreRe, (_m, index: string) => escHtml(escaped[Number(index)] ?? ''));
-  }
   return out;
 }
 
@@ -147,39 +127,24 @@ export function renderInlineMarkdown(
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
   // and script/data URL schemes are rejected before emitting anchor or image tags.
   const tokenRe =
-    /(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(?<!\\)(?:\\\\)*(?:(\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[\[([^\]]+)\]\]))|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)|(?<codeEscape>(?<!\\)\\+(?=`))|(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/g;
+    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
   let out = '';
   let lastIdx = 0;
-  for (let match = tokenRe.exec(raw); match; match = tokenRe.exec(raw)) {
-    if (match[0] === '\\') {
-      tokenRe.lastIndex += 1;
-      continue;
+  let match: RegExpExecArray | null = tokenRe.exec(raw);
+  while (match !== null) {
+    if (match.index > lastIdx) {
+      out += formatTextEmphases(raw.slice(lastIdx, match.index), paragraph);
     }
-    const ticks = match.groups?.ticks;
-    let prefix = raw.slice(lastIdx, match.index);
-    const strong = ticks && /(?:^|\n)\*\*$/.test(prefix) && raw.startsWith('**', tokenRe.lastIndex);
-    if (strong) prefix = prefix.slice(0, -2);
-    if (prefix) out += formatTextEmphases(prefix, paragraph);
-    const link = match[4] ?? match[7];
-    if (link) out += '\\'.repeat((match[0].length - link.length) / 2);
-    if (match.groups?.codeEscape) {
-      const count = match[0].length;
-      out += '\\'.repeat(Math.floor(count / 2));
-      if (count % 2) {
-        out += '`';
-        tokenRe.lastIndex += 1;
-      }
-    } else if (ticks) {
-      let code = match[0].slice(ticks.length, -ticks.length).replaceAll('\n', ' ');
+    if (match[1]) {
+      const delim = match[1].length;
+      let code = match[0].slice(delim, match[0].length - delim).replaceAll('\n', ' ');
       if (code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) {
         code = code.slice(1, -1);
       }
-      const codeHtml = `<code>${escHtml(code)}</code>`;
-      out += strong ? `<strong>${codeHtml}</strong>` : codeHtml;
-      if (strong) tokenRe.lastIndex += 2;
-    } else if (match[1]) {
-      const alt = match[2] ?? '';
-      const rawUrl = readMarkdownDestination(match[3] ?? '');
+      out += `<code>${escHtml(code)}</code>`;
+    } else if (match[2]) {
+      const alt = match[3] ?? '';
+      const rawUrl = readMarkdownDestination(match[4] ?? '');
       if (rawUrl.startsWith('note-asset://')) options.onImageAssetUri?.(rawUrl);
       const resolved = assets.get(rawUrl) ?? rawUrl;
       const safeSrc = sanitizeExportImgSrc(resolved, {
@@ -191,26 +156,26 @@ export function renderInlineMarkdown(
       } else {
         out += escHtml(alt || rawUrl);
       }
-    } else if (match[4]) {
-      const label = match[5] ?? '';
-      const rawUrl = readMarkdownDestination(match[6] ?? '');
+    } else if (match[5]) {
+      const label = match[6] ?? '';
+      const rawUrl = readMarkdownDestination(match[7] ?? '');
       const safeHref = sanitizeExportHref(rawUrl);
       if (safeHref) {
         out += `<a href="${escHtml(safeHref)}">${formatTextEmphases(label)}</a>`;
       } else {
         out += formatTextEmphases(label);
       }
-    } else if (match[7]) {
+    } else if (match[8]) {
       if (enableWikilinks) {
-        const target = match[8] ?? '';
+        const target = match[9] ?? '';
         const label = target.split('|').at(-1)?.trim() ?? target;
         out += `<span class="wikilink">${escHtml(label)}</span>`;
       } else {
-        out += formatTextEmphases(match[7]);
+        out += formatTextEmphases(match[8]);
       }
-    } else if (match[9]) {
+    } else if (match[10]) {
       // Unescape CommonMark punctuation escapes while preserving TeX commands like \alpha.
-      const rawTex = match[10] ?? '';
+      const rawTex = match[11] ?? '';
       const tex = rawTex.replace(
         /\\([\\*_`\[\]~<>|])|\\&(?=[A-Za-z0-9#])|\\!(?=\[)/g,
         (m, ch: string | undefined) => ch ?? m[1]!,
@@ -219,10 +184,11 @@ export function renderInlineMarkdown(
       if (svg) {
         out += `<span class="inline-math">${svg}</span>`;
       } else {
-        out += `<code>${escHtml(match[9])}</code>`;
+        out += `<code>${escHtml(match[10])}</code>`;
       }
     }
-    lastIdx = tokenRe.lastIndex;
+    lastIdx = match.index + match[0].length;
+    match = tokenRe.exec(raw);
   }
   if (lastIdx < raw.length) {
     out += formatTextEmphases(raw.slice(lastIdx), paragraph);
