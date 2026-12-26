@@ -23,6 +23,7 @@ import {
   effect,
   computed,
   Keyboard,
+  platform,
   safeArea,
   signal,
   Text,
@@ -347,29 +348,31 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                 onChange={editBudget}
               />
             </If>
-            <InputAccessoryView
-              nativeID={goalAccessory}
-              style={{
-                backgroundColor: token('grouped-bg'),
-                alignItems: 'flex-end',
-                paddingRight: Math.max(spacing.pageX, safeArea().right),
-              }}
-            >
-              <Button
-                testID="goal-dismiss-keyboard"
-                accessibilityLabel={tr('Dismiss keyboard')}
-                onPress={() => Keyboard.dismiss()}
+            <If when={platform.os === 'ios'}>
+              <InputAccessoryView
+                nativeID={goalAccessory}
                 style={{
-                  width: spacing.rowMinHeight,
-                  height: spacing.rowMinHeight,
-                  borderRadius: spacing.controlRadius,
-                  alignItems: 'center',
-                  justifyContent: 'center',
+                  backgroundColor: token('grouped-bg'),
+                  alignItems: 'flex-end',
+                  paddingRight: Math.max(spacing.pageX, safeArea().right),
                 }}
               >
-                <Icon name="keyboardDown" color={token('foreground')} size={18} />
-              </Button>
-            </InputAccessoryView>
+                <Button
+                  testID="goal-dismiss-keyboard"
+                  accessibilityLabel={tr('Dismiss keyboard')}
+                  onPress={() => Keyboard.dismiss()}
+                  style={{
+                    width: spacing.rowMinHeight,
+                    height: spacing.rowMinHeight,
+                    borderRadius: spacing.controlRadius,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="keyboardDown" color={token('foreground')} size={18} />
+                </Button>
+              </InputAccessoryView>
+            </If>
             <If
               when={
                 !editingObjective() &&

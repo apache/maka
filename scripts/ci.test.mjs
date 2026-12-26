@@ -1726,7 +1726,7 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
 test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const app = 'products/maka/ios-shell/tests/chat.test.ts';
+  const app = 'products/maka/mobile-core/tests/chat.test.ts';
   for (const file of [app, iosValidation.scriptTest]) {
     mkdirSync(dirname(join(dir, file)), { recursive: true });
     writeFileSync(join(dir, file), '');
@@ -1754,8 +1754,8 @@ test('an iOS app-only change runs the TypeScript contracts suite', () => {
     manifest_path: join(root, 'products/maka/ios-shell/Cargo.toml'),
   };
   for (const input of [
-    'products/maka/ios-shell/app/Entry.tsx',
-    'products/maka/ios-shell/locales/en.json',
+    'products/maka/mobile-core/app/Entry.tsx',
+    'products/maka/mobile-core/locales/en.json',
   ]) {
     const plan = createPlan({
       root,

@@ -35,8 +35,8 @@ const USAGE: &str = "usage: cargo run -p maka-workbench --example ui_types -- (-
   --check     Verify checked-in workbench UI declarations match current Rust bindings\n\
   OUTPUT_DIR  Write a fresh standalone project to a non-existent directory";
 const SOURCES: &[&str] = &[
-    "products/maka/ios-shell/app/Entry.tsx",
-    "products/maka/ios-shell/app/native.d.ts",
+    "products/maka/mobile-core/app/Entry.tsx",
+    "products/maka/mobile-core/app/native.d.ts",
     "products/maka/web-nsh/App.tsx",
     "products/maka/workbench/app/Bootstrap.tsx",
     "products/maka/workbench/app/ComputerPermissionSetupEntry.tsx",

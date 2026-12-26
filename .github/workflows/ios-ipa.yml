@@ -32,6 +32,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "products/maka/mobile-core/**"
       - "products/maka/ios-shell/**"
       - "plugins/agent/conversations/navigationTriggers.ts"
       - "plugins/agent/composer/ui/composerCompletionSyntax.ts"
@@ -77,6 +78,7 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - "products/maka/mobile-core/**"
       - "products/maka/ios-shell/**"
       - "plugins/agent/conversations/navigationTriggers.ts"
       - "plugins/agent/composer/ui/composerCompletionSyntax.ts"

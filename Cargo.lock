@@ -7090,6 +7090,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "maka-android-shell"
+version = "0.4.0"
+dependencies = [
+ "log",
+ "maka-mobile-core",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-extra",
+ "nsh-platform-android",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "maka-app-client"
 version = "0.4.0"
 dependencies = [
@@ -7783,31 +7798,12 @@ version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "block2",
- "bytes",
  "cc",
  "core-foundation",
  "dispatch2",
- "futures-util",
- "hex",
- "libc",
  "log",
- "maka-agent-api",
- "maka-agent-facts",
- "maka-agent-native",
- "maka-agent-state",
- "maka-event-log",
- "maka-host-runtime",
- "maka-operation-id",
- "maka-packages",
- "maka-plugin-core",
- "maka-providers",
+ "maka-mobile-core",
  "maka-remote-client",
- "maka-remote-pairing",
- "maka-remote-transport",
- "maka-ui-build",
- "maka-web",
- "maka-web-api",
- "nsh-base",
  "nsh-core",
  "nsh-engine",
  "nsh-extra",
@@ -7821,17 +7817,12 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "objc2-ui-kit",
- "rusqlite",
  "security-framework",
  "security-framework-sys",
  "serde",
  "serde_json",
- "sha2",
- "tempfile",
  "tokio",
- "tokio-tungstenite 0.30.0",
  "tokio-util",
- "uuid",
  "zeroize",
 ]
 
@@ -7872,6 +7863,49 @@ dependencies = [
  "tokio",
  "tokio-util",
  "which 8.0.7",
+]
+
+[[package]]
+name = "maka-mobile-core"
+version = "0.4.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "hex",
+ "libc",
+ "log",
+ "maka-agent-api",
+ "maka-agent-facts",
+ "maka-agent-native",
+ "maka-agent-state",
+ "maka-event-log",
+ "maka-host-runtime",
+ "maka-operation-id",
+ "maka-packages",
+ "maka-plugin-core",
+ "maka-providers",
+ "maka-remote-client",
+ "maka-remote-pairing",
+ "maka-remote-transport",
+ "maka-ui-build",
+ "maka-web",
+ "maka-web-api",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-extra",
+ "nsh-system-controls",
+ "nsh-testing",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -9895,6 +9929,7 @@ name = "nsh-platform-android"
 version = "0.11.0"
 dependencies = [
  "jni 0.21.1",
+ "jni 0.22.4",
  "libc",
  "log",
  "ndk-context",
@@ -9902,6 +9937,7 @@ dependencies = [
  "nsh-core",
  "nsh-engine",
  "rustc-hash 2.1.3",
+ "rustls-platform-verifier",
  "serde_json",
  "skrifa 0.50.0",
  "tokio",

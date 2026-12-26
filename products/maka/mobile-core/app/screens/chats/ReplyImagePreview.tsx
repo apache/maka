@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import { cleanup, platform, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
@@ -187,13 +187,15 @@ export function ReplyImagePreview(props: {
             disabled={!ready()}
             onPress={() => void share()}
           />
-          <ActionButton
-            variant="secondary"
-            title={tr('Copy image')}
-            icon="copy"
-            disabled={!ready()}
-            onPress={() => void copy()}
-          />
+          <If when={platform.os === 'ios'}>
+            <ActionButton
+              variant="secondary"
+              title={tr('Copy image')}
+              icon="copy"
+              disabled={!ready()}
+              onPress={() => void copy()}
+            />
+          </If>
         </View>
       </View>
     </Dialog>

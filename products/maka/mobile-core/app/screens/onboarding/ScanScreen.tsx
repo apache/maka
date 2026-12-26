@@ -20,6 +20,7 @@
 import {
   effect,
   lifecycle,
+  platform,
   safeAreaInsets,
   Scroll,
   signal,
@@ -89,7 +90,7 @@ export function ScanScreen(props: {
   const insets = safeAreaInsets();
   const short = () => windowSize().height <= 430;
   const reticleSize = () => (short() ? 148 : Math.min(244, windowSize().width - 64));
-  const status = signal<ScannerState>('initializing');
+  const status = signal<ScannerState>(platform.os === 'ios' ? 'initializing' : 'unavailable');
   const torch = signal(false);
   const paused = signal(false);
   const scanError = signal<string | null>(null);
@@ -147,7 +148,7 @@ export function ScanScreen(props: {
   };
 
   const restart = () => {
-    status.set('initializing');
+    status.set(platform.os === 'ios' ? 'initializing' : 'unavailable');
     scanError.set(null);
     paused.set(false);
   };

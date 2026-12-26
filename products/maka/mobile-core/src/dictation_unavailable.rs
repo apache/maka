@@ -36,7 +36,7 @@ impl IosDictation {
     }
 }
 
-pub(crate) fn registry() -> Registry {
+pub fn registry() -> Registry {
     let mut registry = Registry::ui_set("maka/ios");
     registry.value("iosDictation", || Instance::new(IosDictation));
     registry
