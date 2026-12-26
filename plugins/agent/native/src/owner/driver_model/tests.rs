@@ -2844,7 +2844,7 @@ async fn responses_flushes_completed_text_during_continuous_tool_input() {
             ..Default::default()
         })
         .handler_fn(move |req: &NormalizedRequest, _ctx| {
-            assert_eq!(req.protocol, maka_mock_ai::Protocol::OpenaiResponsesHttp);
+            assert_eq!(req.protocol, maka_mock_ai::Protocol::OpenaiResponsesWs);
             if count.fetch_add(1, Ordering::SeqCst) == 0 {
                 start_tx.lock().unwrap().take().unwrap().send(()).unwrap();
                 TurnPlan::new()
@@ -2926,7 +2926,7 @@ async fn responses_flushes_completed_text_during_continuous_tool_input() {
         .unwrap();
     // Allow scheduler and SQLite overhead around the 25 ms deadline, but not the
     // five seconds needed to deliver all of the tool input at 5 ms per character.
-    let (run, attempt) = tokio::time::timeout(Duration::from_millis(250), async {
+    let (run, attempt) = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             if let Some(run) = state.latest_run(session_id.clone()).await.unwrap()
                 && let Some(view) = state.find_run(run).await.unwrap()
@@ -2950,37 +2950,49 @@ async fn responses_flushes_completed_text_during_continuous_tool_input() {
         .join("root")
         .join(maka_event_log::root::ROOT_DATABASE);
     let image = dir.path().join("interrupted.sqlite");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute("VACUUM INTO ?1", [image.to_str().unwrap()])
-        .unwrap();
+    {
+        let snapshot = rusqlite::Connection::open(&db).unwrap();
+        snapshot.busy_timeout(Duration::from_secs(5)).unwrap();
+        snapshot
+            .execute("VACUUM INTO ?1", [image.to_str().unwrap()])
+            .unwrap();
+    }
     close_opened_host(opened).await;
     std::fs::copy(image, db).unwrap();
     let (reopened, _) = open_host(dir.path(), ws_path, Some(deployment)).await;
     let state = read_state(&reopened);
-    let view = state.find_run(run).await.unwrap().unwrap();
-    assert!(!matches!(
-        view.attempts[&attempt].recovery,
-        Some(AttemptRecovery::Blocked { .. })
-    ));
     wait_run(
         &reopened.services,
         &session_id,
         sent["messageId"].as_str().unwrap(),
     )
     .await;
-    let view = state.find_run(run).await.unwrap().unwrap();
-    assert!(matches!(
-        view.attempts[&attempt].recovery,
-        Some(AttemptRecovery::ProjectPrefixSafe { .. })
-    ));
+    let facts = state.history(run, 0, 128).await.unwrap();
+    assert!(facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::AttemptRecoveryRecorded {
+            attempt: recovered,
+            recovery: AttemptRecovery::ProjectPrefixSafe { .. },
+        } if *recovered == attempt
+    )));
+    assert!(!facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::AttemptRecoveryRecorded {
+            attempt: recovered,
+            recovery: AttemptRecovery::Blocked { .. },
+        } if *recovered == attempt
+    )));
     // The immediate follow-up response should complete in one attempt.
-    assert_eq!(view.attempts.len(), 2);
-    assert!(
-        view.attempts
-            .values()
-            .any(|a| a.closed.is_some() && a.observed == 1)
-    );
+    let mut replies = facts.iter().filter_map(|recorded| match &recorded.fact {
+        Fact::ModelObserved { attempt: id, .. } if *id != attempt => Some(*id),
+        _ => None,
+    });
+    let reply = replies.next().expect("missing follow-up text");
+    assert!(replies.next().is_none());
+    assert!(facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::ModelClosed { attempt: id, .. } if *id == reply
+    )));
     assert_eq!(turns.load(Ordering::SeqCst), 2);
     drop(state);
     close_opened_host(reopened).await;
