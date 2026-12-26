@@ -129,7 +129,7 @@ import { createChatProjects, type ProjectDisclosure } from '../../state/chatProj
 import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
-import { selectionStroke } from './selectionStroke';
+import { nearbyRows, scrollingSelectionStroke, type StrokeViewport } from './selectionStroke';
 import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
 import {
   adjacentChatKey,
@@ -446,6 +446,7 @@ const swipeThreshold = 12;
 
 function rowGestures(
   selection: ChatSelection,
+  viewport: () => StrokeViewport | undefined,
   visible: () => Iterable<ScopedSession>,
   begin: (keys: string[]) => void,
 ) {
@@ -457,22 +458,25 @@ function rowGestures(
   // A pointer press can trail the last touch; assistive activation has clickCount zero.
   let suppressPress = false;
   let firstDown: { timestamp: number; x: number } | undefined;
-  let stroke: ReturnType<typeof selectionStroke>;
+  let stroke: ReturnType<typeof scrollingSelectionStroke>;
   const cancelStroke = () => {
     if (mode() === 'starting' && selection.editing()) animateEditing();
+    stroke?.cancel();
     stroke = undefined;
     mode.set(null);
   };
   const reset = () => {
+    stroke?.cancel();
     stroke = undefined;
     mode.set(null);
     suppressPress = false;
     firstDown = undefined;
     rows.dismiss();
   };
-  const apply = () => {
-    const keys = stroke?.crossed();
-    if (!keys?.length || selection.busy()) return;
+  effect(() => {
+    if (!selection.editing() || selection.busy()) untracked(reset);
+  });
+  const apply = (keys: string[]) => {
     if (!selection.editing()) return begin(keys);
     for (const key of keys) {
       if (selection.selectable(key) && !selection.checked(key)) selection.toggle(key);
@@ -484,6 +488,7 @@ function rowGestures(
     editingLayout,
     multi: () => mode() !== null,
     resetGestures: reset,
+    scroll: () => stroke?.scroll(),
     cancelStroke,
     suppressPress: ({ clickCount, pagePosition }: PressEvent) =>
       clickCount > 0 &&
@@ -506,42 +511,45 @@ function rowGestures(
         return false;
       firstDown = undefined;
       const size = windowSize();
-      const next = selectionStroke(touches, size.width);
-      if (!next || selection.busy()) return false;
-      // Bound measurement to the possible viewport, even for a deep catalog.
+      const target = viewport();
+      if (touches.length !== 2 || !target || selection.busy()) return false;
       const radius = Math.ceil(size.height / rowMinHeight) + 1;
+      const items = visible()[Symbol.iterator]();
       const keys: string[] = [];
-      let at = -1;
-      for (const item of visible()) {
-        if (item.key === key) at = keys.length;
-        keys.push(item.key);
-        if (at >= 0 && keys.length > at + radius) break;
+      function keyAt(index: number) {
+        while (index >= keys.length) {
+          const item = items.next();
+          if (item.done) return;
+          keys.push(item.value.key);
+        }
+        return keys[index];
       }
-      if (at < 0) return false;
+      let at = 0;
+      while (keyAt(at) !== key) {
+        if (at === keys.length) return false;
+        at++;
+      }
+      const nearby = nearbyRows(at, radius, (index) => {
+        const key = keyAt(index);
+        const view = key === undefined ? undefined : refs.get(key);
+        if (view) return { key, view };
+      });
+      const next = scrollingSelectionStroke(
+        touches,
+        size.width,
+        target,
+        nearby,
+        () => !selection.busy(),
+        apply,
+      );
+      if (!next) return false;
+      stroke?.cancel();
       mode.set(selection.editing() ? 'extending' : 'starting');
       stroke = next;
-      const nearby = keys.slice(Math.max(0, at - radius));
-      void Promise.all(
-        nearby.map(async (key) => {
-          const frame = await refs.get(key)?.measure();
-          return (
-            frame && {
-              key,
-              top: frame.pagePosition.y,
-              bottom: frame.pagePosition.y + frame.bounds.size.height,
-            }
-          );
-        }),
-      ).then((frames) => {
-        if (stroke !== next) return;
-        next.layout(frames.filter((frame) => !!frame));
-        apply();
-      });
       return true;
     },
     move({ touches }: GestureResponderEvent) {
       stroke?.move(touches);
-      apply();
     },
   };
 }
@@ -1310,7 +1318,7 @@ export function ChatListScreen(props: {
     !props.covered &&
     !renamingItem() &&
     !confirmingDelete();
-  const bottomPadding = () =>
+  const bottomPadding = (): number =>
     selection.editingLayout()
       ? selectionBarBottom() + barHeight() + spacing.pageX
       : props.active() && searchAvailable()
@@ -1389,7 +1397,20 @@ export function ChatListScreen(props: {
   const begin = (keys?: string[]) => {
     if (batch.begin(keys)) selectionEpoch++;
   };
-  const selection = { ...batch, ...rowGestures(batch, visibleRows, begin) };
+  const selection = {
+    ...batch,
+    ...rowGestures(
+      batch,
+      () =>
+        catalog && {
+          ref: catalog,
+          offset: () => positions.get(category()) ?? -insets().top,
+          insets: () => ({ top: insets().top, bottom: bottomPadding() }),
+        },
+      visibleRows,
+      begin,
+    ),
+  };
   cleanup(selection.resetGestures);
   effect(() => {
     catalogScope();
@@ -1807,11 +1828,13 @@ export function ChatListScreen(props: {
           style={{ flex: 1 }}
           onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
           onScrollDragStart={(event) => {
+            selection.cancelStroke();
             selection.dismiss();
             pager.start(event);
           }}
           onScroll={(event) => {
             positions.set(category(), event.offset.y);
+            selection.scroll();
             setCatalogBrowsing(event.offset.y > 1);
             pager.scroll(event);
           }}

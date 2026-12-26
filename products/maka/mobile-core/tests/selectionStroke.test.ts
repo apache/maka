@@ -1,0 +1,144 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { strokeModel, type Frame } from '../app/screens/chats/selectionStrokeModel.ts';
+
+const pair = (y: number, x = 100) =>
+  [1, 2].map((identifier) => ({
+    identifier,
+    pageY: y,
+    pageX: x + identifier * 40,
+    pointerType: 'touch' as const,
+  }));
+const inset = { top: 30, bottom: 30 };
+const row = (index: number): Frame => ({
+  key: index === 14 ? undefined : String(index),
+  top: 40 + 50 * index,
+  bottom: 90 + 50 * index,
+});
+const catalog = Array.from({ length: 35 }, (_, i) => row(i));
+
+function sweep(y = 190, offset = 400) {
+  const model = strokeModel(pair(y), 360)!;
+  model.initialize(offset);
+  return model;
+}
+
+test('edge sweep accumulates visible rows once, skips unavailable entries, and reverses direction', () => {
+  const model = sweep();
+  assert.equal(model.move(pair(306)), 'move');
+  assert.deepEqual(model.select(catalog, 40, 340, inset).keys, ['11', '12', '13']);
+  const selected = ['11', '12', '13'];
+  for (let i = 0; i < 36; i++) {
+    const dy = model.step(40, 340, inset);
+    assert.ok(dy > 0);
+    assert.equal(model.scroll(model.offset + dy), true);
+    selected.push(...model.select(catalog, 40, 340, inset).keys);
+  }
+  assert.deepEqual(selected, ['11', '12', '13', '15', '16', '17', '18', '19', '20', '21']);
+  assert.equal(model.move(pair(75)), 'move');
+  assert.ok(model.step(40, 340, inset) < 0);
+  assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
+  model.cancel();
+  assert.equal(model.scroll(model.offset - 12), false);
+  assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
+});
+
+test('center movement stops, an edge reverses, and losing a finger cancels', () => {
+  const model = sweep();
+  assert.equal(model.move(pair(78)), 'move');
+  assert.ok(model.step(40, 340, inset) < 0);
+  assert.equal(model.scroll(model.offset + model.step(40, 340, inset)), true);
+  assert.equal(model.move(pair(210)), 'move');
+  assert.equal(model.step(40, 340, inset), 0);
+  assert.equal(model.next(model.step(40, 340, inset), true), 'stop');
+  assert.equal(model.move(pair(78)), 'move');
+  assert.notEqual(model.step(40, 340, inset), 0);
+  assert.equal(model.move(pair(78).slice(1)), 'cancel');
+  assert.equal(model.move(pair(300)), 'cancel');
+  assert.equal(model.scroll(model.offset + 12), false);
+});
+
+test('termination before measured frames cannot select or advance', () => {
+  const model = sweep();
+  assert.equal(model.move(pair(78)), 'move');
+  model.cancel();
+  assert.equal(model.next(model.step(40, 340, inset), true), 'stop');
+  assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
+  assert.equal(model.scroll(model.offset - 12), false);
+});
+
+test('dragging beyond the dock only covers visible rows and the quota can stop further work', () => {
+  const model = sweep();
+  assert.equal(model.move(pair(480)), 'move');
+  const selected = model.select(catalog, 40, 340, inset).keys;
+  assert.deepEqual(selected, ['11', '12', '13']);
+  assert.equal(selected.length, 3);
+  const dy = model.step(40, 340, inset);
+  assert.ok(dy > 0);
+  assert.equal(model.next(dy, selected.length < 3), 'stop');
+  assert.equal(model.next(dy, true), 'scroll');
+});
+
+test('recycled frames continue the sweep until the native offset clamps', () => {
+  const model = sweep();
+  const selected: string[] = [];
+  assert.equal(model.move(pair(305)), 'move');
+  for (let i = 0; i < 60 && !selected.includes('20'); i++) {
+    const start = Math.floor(model.offset / 50);
+    const frames = Array.from({ length: 8 }, (_, index) => row(start + index));
+    selected.push(...model.select(frames, 40, 340, inset).keys);
+    assert.ok(model.step(40, 340, inset) > 0);
+    assert.equal(model.scroll(model.offset + model.step(40, 340, inset)), true);
+  }
+  assert.deepEqual(selected, ['11', '12', '13', '15', '16', '17', '18', '19', '20']);
+  assert.equal(model.scroll(model.offset), false);
+});
+
+test('vertical sweep waits for another row, covers skipped rows and never toggles on reversal', () => {
+  const rows = [
+    { key: 'a', top: 0, bottom: 70 },
+    { key: 'b', top: 70, bottom: 152 },
+    { key: 'c', top: 190, bottom: 260 },
+    { key: 'd', top: 260, bottom: 330 },
+  ];
+  const model = sweep(104, 0);
+  const none = { top: 0, bottom: 0 };
+  assert.equal(model.move(pair(136)), 'move');
+  assert.deepEqual(model.select(rows, -60, 460, none).keys, []);
+  assert.equal(model.move(pair(310).reverse()), 'move');
+  assert.deepEqual(model.select(rows, -60, 460, none).keys, ['b', 'c', 'd']);
+  assert.equal(model.move(pair(20)), 'move');
+  assert.deepEqual(model.select(rows, -60, 460, none).keys, ['a']);
+  assert.equal(model.move(pair(300)), 'move');
+  assert.deepEqual(model.select(rows, -60, 460, none).keys, []);
+});
+
+test('one finger, edge gestures, horizontal movement, pinch and third touches do not select', () => {
+  assert.equal(strokeModel(pair(40).slice(1), 360), undefined);
+  assert.equal(strokeModel(pair(40, -28), 360), undefined);
+  for (const points of [pair(45, 200), [pair(40)[0], pair(180)[1]], [...pair(120), pair(140)[0]]]) {
+    const model = sweep(40, 0);
+    assert.equal(model.move(points), 'cancel');
+    assert.equal(model.move(pair(220)), 'cancel');
+    assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
+  }
+});
