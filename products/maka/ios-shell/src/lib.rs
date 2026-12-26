@@ -24,6 +24,7 @@ mod bridge;
 #[cfg(target_os = "ios")]
 mod catalog_search;
 mod identity;
+pub mod intents;
 #[cfg(target_os = "ios")]
 mod launch;
 mod media;
@@ -44,6 +45,9 @@ pub use maka_mobile_core::{
 };
 
 #[cfg(target_os = "ios")]
+pub(crate) use ios_platform::merge_deferred_live_activity;
+
+#[cfg(target_os = "ios")]
 pub(crate) fn ui_sets(
     bridge: Option<&maka_mobile_core::bridge::HostBridge>,
 ) -> Vec<nsh_core::element::Registry> {
@@ -52,6 +56,7 @@ pub(crate) fn ui_sets(
 
 #[cfg(target_os = "ios")]
 mod ios_platform {
+    use crate::intents::LiveActivitySnapshot;
     use crate::{attachments, identity, media, notification_actions};
     use maka_mobile_core::{
         attachments::MAX_BYTES,
@@ -65,8 +70,14 @@ mod ios_platform {
         ImageData,
         element::{Callback, JsError, NodeRef, blocking},
     };
-    use std::{path::Path, sync::Arc};
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex},
+        time::{SystemTime, UNIX_EPOCH},
+    };
     use tokio_util::sync::CancellationToken;
+
+    static LAST_LIVE_ACTIVITY: Mutex<Option<LiveActivitySnapshot>> = Mutex::new(None);
 
     unsafe extern "C" {
         fn maka_activity_update(
@@ -78,6 +89,29 @@ mod ios_platform {
         );
         fn maka_activity_available() -> bool;
         fn maka_activity_control(clear: bool);
+    }
+
+    pub(crate) fn merge_deferred_live_activity(waiting_for_user: bool) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let merged = {
+            let mut guard = LAST_LIVE_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+            let next = crate::intents::merge_deferred_live_activity(*guard, now, waiting_for_user);
+            *guard = Some(next);
+            next
+        };
+        // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
+        unsafe {
+            maka_activity_update(
+                merged.running,
+                merged.waiting,
+                merged.observed_at,
+                true,
+                merged.offline_waiting,
+            );
+        }
     }
 
     pub(crate) struct IosPlatform;
@@ -100,6 +134,15 @@ mod ios_platform {
             partial: bool,
             offline_waiting: bool,
         ) -> Result<(), String> {
+            {
+                let mut guard = LAST_LIVE_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(LiveActivitySnapshot {
+                    running,
+                    waiting,
+                    observed_at,
+                    offline_waiting,
+                });
+            }
             // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
             unsafe {
                 maka_activity_update(running, waiting, observed_at, partial, offline_waiting);
@@ -108,6 +151,9 @@ mod ios_platform {
         }
 
         fn live_activity_control(&self, clear: bool) -> Result<(), String> {
+            if clear {
+                *LAST_LIVE_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             // SAFETY: The native bridge dispatches control updates safely on the main queue.
             unsafe { maka_activity_control(clear) };
             Ok(())

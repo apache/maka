@@ -2513,6 +2513,43 @@ impl Bridge {
     pub async fn check_active_generation(&self, root: &str, generation: u64) -> Result<(), String> {
         self.check_active(root, generation).await
     }
+
+    pub async fn intent_hosts_snapshot(&self) -> (bool, Vec<ConnectedHostInfo>) {
+        let state = self.state.lock().await;
+        let has_profiles = !state.profiles.is_empty();
+        let connected = state
+            .connections
+            .iter()
+            .filter_map(|(root, active)| {
+                let profile = state.profiles.get(root)?;
+                let has_agent = active.info["endpoints"]
+                    .as_array()
+                    .is_some_and(|endpoints| endpoints.iter().any(|ep| ep == "agent"));
+                Some(ConnectedHostInfo {
+                    root_id: root.clone(),
+                    host_name: profile.host_name().to_owned(),
+                    connection_id: active.id,
+                    has_agent,
+                })
+            })
+            .collect();
+        (has_profiles, connected)
+    }
+
+    pub fn remote_calls_for_root(
+        &self,
+        root_id: &RootId,
+    ) -> Result<RemoteCallHandle, RemoteClientError> {
+        self.fleet.remote_calls(root_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedHostInfo {
+    pub root_id: String,
+    pub host_name: String,
+    pub connection_id: u64,
+    pub has_agent: bool,
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
