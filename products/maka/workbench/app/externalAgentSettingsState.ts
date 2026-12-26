@@ -647,7 +647,12 @@ export function createExternalAgentSettings(
       });
     });
     try {
-      const result = await host.query('agent', 'externalAcpCandidates', { probe });
+      // Released Hosts reject unknown request fields, so passive discovery must omit `probe`.
+      const result = await host.query(
+        'agent',
+        'externalAcpCandidates',
+        probe ? { probe: true } : {},
+      );
       if (!alive || !active() || token !== discoveryRead || editor()?.mode !== 'add') return;
       discovery.set({
         loading: false,

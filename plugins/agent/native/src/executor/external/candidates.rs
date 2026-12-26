@@ -166,13 +166,13 @@ async fn wait_probe_result(
     }
 }
 
-struct AcpProbeWaiter {
+pub(crate) struct AcpProbeWaiter {
     probe: Arc<AcpProbe>,
     waiting: bool,
 }
 
 impl AcpProbeWaiter {
-    fn join(probe: Arc<AcpProbe>) -> Self {
+    pub(crate) fn join(probe: Arc<AcpProbe>) -> Self {
         probe.waiters.fetch_add(1, Ordering::AcqRel);
         Self {
             probe,
@@ -192,7 +192,10 @@ impl AcpProbeWaiter {
         false
     }
 
-    async fn wait(mut self, cancellation: &CancellationToken) -> Result<AcpProbeOutcome, String> {
+    pub(crate) async fn wait(
+        mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<AcpProbeOutcome, String> {
         let mut result = self.probe.result.clone();
         tokio::select! {
             biased;
@@ -221,8 +224,12 @@ impl Drop for AcpProbeWaiter {
 
 /// The task clears its own slot on completion so a dropped waiter cannot
 /// leave a stale flight behind.
-pub(crate) fn start_acp_probe(slot: &AcpProbeSlot, generation: u64, cwd: String) -> Arc<AcpProbe> {
-    let cancellation = CancellationToken::new();
+pub(crate) fn start_acp_probe(
+    slot: &AcpProbeSlot,
+    generation: u64,
+    cwd: String,
+    cancellation: CancellationToken,
+) -> Arc<AcpProbe> {
     let (sender, result) = watch::channel::<Option<AcpProbeOutcome>>(None);
     let probe = Arc::new(AcpProbe {
         generation,
@@ -245,13 +252,6 @@ pub(crate) fn start_acp_probe(slot: &AcpProbeSlot, generation: u64, cwd: String)
         let _ = sender.send(Some(outcome));
     });
     probe
-}
-
-pub(crate) async fn wait_acp_probe(
-    probe: Arc<AcpProbe>,
-    cancellation: &CancellationToken,
-) -> Result<AcpProbeOutcome, String> {
-    AcpProbeWaiter::join(probe).wait(cancellation).await
 }
 
 pub(crate) async fn acp_candidates(
@@ -669,12 +669,12 @@ mod tests {
         let first = {
             let probe = probe.clone();
             let cancellation = first_cancel.clone();
-            tokio::spawn(async move { wait_acp_probe(probe, &cancellation).await })
+            tokio::spawn(async move { AcpProbeWaiter::join(probe).wait(&cancellation).await })
         };
         let second = {
             let probe = probe.clone();
             let cancellation = second_cancel.clone();
-            tokio::spawn(async move { wait_acp_probe(probe, &cancellation).await })
+            tokio::spawn(async move { AcpProbeWaiter::join(probe).wait(&cancellation).await })
         };
         while probe.waiters.load(Ordering::Acquire) < 2 {
             tokio::task::yield_now().await;
@@ -705,7 +705,7 @@ mod tests {
         let handle = {
             let probe = probe.clone();
             let cancellation = cancel.clone();
-            tokio::spawn(async move { wait_acp_probe(probe, &cancellation).await })
+            tokio::spawn(async move { AcpProbeWaiter::join(probe).wait(&cancellation).await })
         };
         while probe.waiters.load(Ordering::Acquire) < 1 {
             tokio::task::yield_now().await;
@@ -722,6 +722,25 @@ mod tests {
             .expect("send outcome");
         let outcome = handle.await.expect("joined").expect("outcome");
         assert!(outcome.cleanup_unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn cancelled_owner_token_stops_the_shared_probe_and_clears_its_slot() {
+        let slot: AcpProbeSlot = Arc::new(Mutex::new(None));
+        let owner = CancellationToken::new();
+        owner.cancel();
+        let probe = start_acp_probe(
+            &slot,
+            1,
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            owner,
+        );
+        let outcome = AcpProbeWaiter::join(probe)
+            .wait(&CancellationToken::new())
+            .await
+            .expect("outcome");
+        assert!(outcome.error.is_some());
+        assert!(slot.lock().await.is_none());
     }
 
     #[test]

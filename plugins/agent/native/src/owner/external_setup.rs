@@ -208,10 +208,12 @@ impl Owner {
         cwd: String,
         cancellation: CancellationToken,
     ) -> Result<crate::executor::external::AcpProbeOutcome, String> {
-        let probe = {
+        let waiter = {
             let mut slot = self.acp_probe.lock().await;
             match slot.as_ref() {
-                Some(probe) if !probe.is_cancelled() => probe.clone(),
+                Some(probe) if !probe.is_cancelled() => {
+                    crate::executor::external::AcpProbeWaiter::join(probe.clone())
+                }
                 _ => {
                     let generation = self
                         .acp_probe_next
@@ -221,12 +223,13 @@ impl Owner {
                         &self.acp_probe,
                         generation,
                         cwd,
+                        self.stop.child_token(),
                     );
                     *slot = Some(probe.clone());
-                    probe
+                    crate::executor::external::AcpProbeWaiter::join(probe)
                 }
             }
         };
-        crate::executor::external::wait_acp_probe(probe, &cancellation).await
+        waiter.wait(&cancellation).await
     }
 }
