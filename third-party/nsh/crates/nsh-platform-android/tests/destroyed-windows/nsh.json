@@ -1,0 +1,5 @@
+{
+  "name": "Destroyed windows",
+  "id": "com.longbridge.nsh.destroyedwindows",
+  "capabilities": { "host": ["platform"] }
+}

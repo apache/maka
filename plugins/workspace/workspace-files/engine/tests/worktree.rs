@@ -768,6 +768,10 @@ fn remove_clears_readonly_files_without_traversing_junctions() {
     // Restore write permission so tempdir cleanup succeeds on Windows.
     for path in [&outside_file, &outside_hardlink] {
         let mut perms = fs::metadata(path).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY, no POSIX mode bits"
+        )]
         perms.set_readonly(false);
         fs::set_permissions(path, perms).unwrap();
     }

@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value};
 
-use super::{DocFormat, FormatError};
+use super::{DocFormat, FormatError, block_image};
 use crate::rich_editor::model::{Node, Schema};
 
 /// Documents as ProseMirror JSON: lossless for every schema.
@@ -131,12 +131,13 @@ fn rewrite(
         return Vec::new();
     }
     // Blocks cannot go in a paragraph: they take the unknown node's place.
+    // An image that is a block splits the paragraph when it is read.
     let holds_blocks = content.iter().any(|child| {
         child
             .get("type")
             .and_then(Value::as_str)
             .and_then(|n| schema.node_type(n))
-            .is_some_and(|t| t.is_block())
+            .is_some_and(|t| t.is_block() && !block_image::is_block_image_type(&t))
     });
     if holds_blocks {
         return std::mem::take(content);
@@ -146,7 +147,9 @@ fn rewrite(
 }
 
 fn read(schema: &Schema, value: &Value) -> Result<Node, FormatError> {
-    let doc = Node::from_json(schema, value).map_err(|e| FormatError::Json(e.to_string()))?;
+    let doc = schema
+        .node_from_json(value)
+        .map_err(|e| FormatError::Json(e.to_string()))?;
     // `from_json` builds nodes one by one; the whole tree is only
     // known valid once checked against the schema's content rules.
     doc.check()

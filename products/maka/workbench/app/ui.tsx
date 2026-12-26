@@ -18,8 +18,8 @@
  */
 
 import { tr, isRtlLayout } from './locale';
-import { Text, View } from 'nsh';
-import type { JSX, TextStyle, ViewRef, ViewStyle } from 'nsh';
+import { Overlay, Text, View } from 'nsh';
+import type { JSX, OverlayProps, TextStyle, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, Presence, Tab, Tabs, Tooltip } from 'nsh/base';
 import {
   cleanup,
@@ -65,6 +65,7 @@ import {
   lookTokens,
   mix,
   PILL,
+  sideMarkPalette,
   presetLooks,
   shapeValue,
   type Look,
@@ -378,6 +379,8 @@ export const motion = {
 
   overlayEnter: 250,
   overlayExit: 150,
+  panelEnter: 300,
+  panelExit: 200,
   sheetEnter: 400,
   sheetExit: 250,
   toastEnter: 350,
@@ -461,10 +464,17 @@ function dropdownEnterOffset(placement: DropdownPlacement): string {
   return `-translate-y-[${px}px]`;
 }
 
-/**
- * Shared enter/exit motion props for Popover, Menu, ContextMenu, Select, and HoverCard.
- * Enters from the trigger side (250ms, scale 0.97 + 4px offset); exits quietly (150ms, scale 0.99).
- */
+function dropdownMotion(
+  placement: DropdownPlacement,
+  align: DropdownAlign,
+): { base: string; starting: string; ending: string } {
+  return {
+    base: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+    starting: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
+    ending: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+  };
+}
+
 export function dropdownMotionProps(
   placement: DropdownPlacement = 'bottom',
   align: DropdownAlign = 'start',
@@ -474,11 +484,131 @@ export function dropdownMotionProps(
   popupEndingClass?: string;
 } {
   if (platform.idiom === 'terminal') return {};
+  const m = dropdownMotion(placement, align);
   return {
-    popupClass: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
-    popupStartingClass: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
-    popupEndingClass: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    popupClass: m.base,
+    popupStartingClass: m.starting,
+    popupEndingClass: m.ending,
   };
+}
+
+export function overlayMotionProps(
+  placement: DropdownPlacement = 'bottom',
+  align: DropdownAlign = 'start',
+): {
+  class?: string;
+  startingClass?: string;
+  endingClass?: string;
+} {
+  if (platform.idiom === 'terminal') return {};
+  const m = dropdownMotion(placement, align);
+  return {
+    class: m.base,
+    startingClass: m.starting,
+    endingClass: m.ending,
+  };
+}
+
+/** Keeps an anchored `Overlay` mounted on its last valid anchor through exit, freezing input while closing. */
+export function AnimatedOverlay(props: {
+  open: boolean;
+  anchor: OverlayProps['anchor'] | null | undefined;
+  placement?: DropdownPlacement;
+  align?: DropdownAlign;
+  offset?: number;
+  margin?: number;
+  onPosition?: OverlayProps['onPosition'];
+  onPressOutside?: OverlayProps['onPressOutside'];
+  onCancel?: OverlayProps['onCancel'];
+  onClosed?: () => void;
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+  children: JSX.Element;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  if (terminal) {
+    let wasOpen = false;
+    effect(() => {
+      const nowOpen = props.open && props.anchor != null;
+      if (wasOpen && !nowOpen) props.onClosed?.();
+      wasOpen = nowOpen;
+    });
+    return (
+      <If when={props.open && props.anchor != null}>
+        <Overlay
+          anchor={props.anchor!}
+          placement={props.placement}
+          align={props.align}
+          offset={props.offset}
+          margin={props.margin}
+          onPosition={props.onPosition}
+          onPressOutside={props.onPressOutside}
+          onCancel={props.onCancel}
+          accessibilityLabel={props.accessibilityLabel}
+          style={props.style}
+        >
+          {props.children}
+        </Overlay>
+      </If>
+    );
+  }
+  const phase = signal<'open' | 'closing' | 'closed'>('closed');
+  const lastAnchor = signal<OverlayProps['anchor'] | null>(null);
+  effect(() => {
+    if (props.open && props.anchor != null) {
+      lastAnchor.set(props.anchor);
+      phase.set('open');
+    } else if (untracked(phase) === 'open') {
+      phase.set('closing');
+    }
+  });
+  const anim = () => overlayMotionProps(props.placement ?? 'bottom', props.align ?? 'start');
+  return (
+    <If when={phase() !== 'closed' && lastAnchor() != null}>
+      <Overlay
+        anchor={props.anchor ?? lastAnchor()!}
+        closing={phase() === 'closing'}
+        placement={props.placement}
+        align={props.align}
+        offset={props.offset}
+        margin={props.margin}
+        onPosition={props.onPosition}
+        onPressOutside={
+          props.onPressOutside
+            ? (event) => {
+                if (untracked(phase) === 'open') props.onPressOutside?.(event);
+              }
+            : undefined
+        }
+        onCancel={
+          props.onCancel
+            ? () => {
+                if (untracked(phase) === 'open') props.onCancel?.();
+              }
+            : undefined
+        }
+        accessibilityLabel={props.accessibilityLabel}
+        style={{ backgroundColor: 'transparent', pointerEvents: 'box-none' }}
+      >
+        <Presence
+          when={phase() === 'open'}
+          class={anim().class}
+          startingClass={anim().startingClass}
+          endingClass={anim().endingClass}
+          style={[props.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
+          onClose={() => {
+            if (untracked(phase) === 'closing') {
+              phase.set('closed');
+              lastAnchor.set(null);
+              props.onClosed?.();
+            }
+          }}
+        >
+          {props.children}
+        </Presence>
+      </Overlay>
+    </If>
+  );
 }
 
 function tooltipOrigin(placement: TooltipPlacement): string {
@@ -501,6 +631,34 @@ export function tooltipMotionProps(placement: TooltipPlacement = 'top'): {
     delay: motion.tooltipDelay,
     class: `${tooltipOrigin(placement)} transition-[opacity,transform] duration-${motion.tooltipEnter} ease-out`,
     startingClass: `opacity-0 scale-[${motion.scaleTooltip}]`,
+  };
+}
+
+export function inspectorPanelMotionProps(variant: 'docked' | 'floating' = 'docked'): {
+  class?: string;
+  startingClass?: string;
+  endingClass?: string;
+} {
+  if (platform.idiom === 'terminal') return {};
+  if (variant === 'floating') {
+    return {
+      class: `transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+      startingClass: `opacity-0 translate-x-[16px] scale-[${motion.scaleTooltip}]`,
+      endingClass: `opacity-0 translate-x-[10px] scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    };
+  }
+  return {
+    class: `transition-[opacity,transform] duration-${motion.panelEnter} ${EASE_TW}`,
+    startingClass: 'opacity-0 translate-x-[12px]',
+    endingClass: `opacity-0 translate-x-[8px] duration-${motion.panelExit}`,
+  };
+}
+
+export function inspectorLayoutTransition(opening: boolean) {
+  return {
+    type: 'bezier' as const,
+    bezier: [...motion.easeCurve] as [number, number, number, number],
+    duration: opening ? motion.panelEnter : motion.panelExit,
   };
 }
 
@@ -533,6 +691,64 @@ export const readingTextStyle = () => {
   const body = chatBodyTextStyle();
   return spacing ? { ...body, letterSpacing: spacing } : body;
 };
+type SideMarkPartStyles = {
+  mark: {
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'dashed';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+  activeMark: {
+    color: string;
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'solid';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+};
+let sideMarkStylesCache: { key: string; value: SideMarkPartStyles } | null = null;
+/** Shared TextView part styles for side-question and draft-quote inline passage marks. */
+export const sideMarkStyles = (): SideMarkPartStyles => {
+  const background = C.background;
+  const foreground = C.text;
+  const primary = C.accent;
+  const look = appearance.look();
+  const high = highContrast();
+  const markRadius = radius(3);
+  const key = [platform.idiom, background, foreground, primary, high ? 1 : 0, markRadius].join('|');
+  if (sideMarkStylesCache?.key === key) return sideMarkStylesCache.value;
+  const palette = sideMarkPalette({ background, foreground, primary }, look);
+  const value: SideMarkPartStyles =
+    platform.idiom === 'terminal'
+      ? {
+          mark: { textDecorationColor: palette.activeUnderline },
+          activeMark: {
+            color: palette.activeUnderline,
+            textDecorationColor: palette.activeUnderline,
+          },
+        }
+      : {
+          mark: {
+            backgroundColor: palette.tint,
+            borderRadius: markRadius,
+            textDecorationStyle: 'dashed' as const,
+            textDecorationColor: palette.underline,
+            textDecorationThickness: 1.5,
+          },
+          activeMark: {
+            color: foreground,
+            backgroundColor: palette.activeTint,
+            borderRadius: markRadius,
+            textDecorationStyle: 'solid' as const,
+            textDecorationColor: palette.activeUnderline,
+            textDecorationThickness: 2,
+          },
+        };
+  sideMarkStylesCache = { key, value };
+  return value;
+};
 export const secondaryTextStyle = {
   fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
@@ -547,8 +763,19 @@ export const captionTextStyle = {
   fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
+/** Optical text style for single-line sidebar row labels. */
+export const sidebarLabelStyle: TextStyle =
+  platform.idiom === 'terminal'
+    ? { fontSize: fontSizes.secondary, lineHeight: 16 }
+    : {
+        fontSize: fontSizes.secondary,
+        lineHeight: 18,
+        transform: [{ translateY: -0.5 }],
+      };
 /** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
 export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+/** Prevents lone trailing words on static multi-line descriptions; omitted on terminal cells. */
+export const prettyTextClass = platform.idiom === 'terminal' ? undefined : 'text-pretty';
 export const codeTextStyle = {
   fontFamily: 'monospace',
   fontSize: fontSizes.secondary,
@@ -649,7 +876,7 @@ const alphaHex = (alpha: number) =>
     .toString(16)
     .padStart(2, '0');
 /** Whether the look in effect draws its states, lines and focus strongly. */
-const highContrast = () => {
+export const highContrast = () => {
   const value = platform.idiom === 'terminal' ? null : appearance.look();
   return !!value && lookChoice(value, 'contrast') === 'high';
 };
@@ -1195,6 +1422,9 @@ export function ActionButton(props: {
   icon?: Parameters<typeof Icon>[0]['name'];
   /** Shows only the icon; the label still names the button. */
   iconOnly?: boolean;
+  /** Optional base fill for `tone="default"` so hover/active layers match an overridden background. */
+  fill?: string;
+  tooltip?: JSX.Element;
   autoFocus?: boolean;
   style?: ViewStyle;
 }) {
@@ -1228,10 +1458,12 @@ export function ActionButton(props: {
         if (props.autoFocus) node.focus();
       }}
       surface={segment() ? 'bare' : primary() ? 'action' : quiet() ? 'quiet' : 'filled'}
+      fill={props.fill}
       pressScale={segment() ? 'none' : props.iconOnly ? 'icon' : 'default'}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       tooltip={
-        props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined
+        props.tooltip ??
+        (props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined)
       }
       disabled={props.disabled}
       busy={Boolean(props.loading)}
@@ -1264,7 +1496,11 @@ export function ActionButton(props: {
         justifyContent: 'center',
         flexShrink: 0,
         ...(props.loading && !terminal ? { cursor: 'progress' as const } : {}),
-        backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
+        backgroundColor: primaryFill()
+          ? C.action
+          : quiet()
+            ? undefined
+            : (props.fill ?? C.cardRaised),
         ...(primaryFill() ? controlShadow() : {}),
         // A segment's selected choice: the white key of a segmented control.
         ...(segment() ? raisedControlStyle() : {}),
@@ -1666,7 +1902,6 @@ export function Disclosure(props: {
         }}
         hoverStyle={quietHoverStyle()}
         activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
       >
         <If when={leading() !== 'none'}>
           <View
@@ -1796,7 +2031,7 @@ export function SidebarToggle(props: {
         platform.idiom === 'terminal' ? { backgroundColor: C.surface } : controlHoverStyle()
       }
       activeStyle={quietActiveStyle()}
-      focusStyle={platform.idiom === 'terminal' ? { backgroundColor: C.raised } : quietFocusStyle()}
+      focusStyle={platform.idiom === 'terminal' ? { backgroundColor: C.raised } : undefined}
     >
       <View
         accessibilityElementsHidden
@@ -2093,7 +2328,7 @@ export function Header(props: {
             desktop ? { backgroundColor: layered(C.card, 'hover') } : { backgroundColor: C.surface }
           }
           activeStyle={desktop ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
-          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
+          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
         >
           <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
           <Text
@@ -2129,7 +2364,7 @@ export function Header(props: {
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           activeStyle={quietActiveStyle()}
-          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
+          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
         >
           <Icon name="bot" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
           <Text
@@ -2179,7 +2414,6 @@ export function Header(props: {
                   style={iconStyle()}
                   hoverStyle={quietHoverStyle()}
                   activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
                 >
                   <Icon name="more" size={16} color={C.secondary} />
                 </Button>
@@ -2251,7 +2485,6 @@ export function Header(props: {
                   ? { backgroundColor: layered(C.card, 'press') }
                   : quietActiveStyle()
               }
-              focusStyle={quietFocusStyle()}
             >
               <Icon
                 name="inspector"
@@ -2289,7 +2522,6 @@ export function Header(props: {
           activeStyle={
             props.stage!.open ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()
           }
-          focusStyle={quietFocusStyle()}
         >
           <View
             accessibilityElementsHidden
@@ -2328,7 +2560,7 @@ export function Header(props: {
           style={iconStyle(isTouchIdiom() ? 36 : 32)}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           activeStyle={quietActiveStyle()}
-          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
+          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
         >
           <Icon name="close" color={desktop ? C.muted : C.secondary} />
         </Button>

@@ -18,9 +18,9 @@
  */
 
 use super::{error, file_url, root_presenter};
-use crate::media::{DocumentGallery, StagedFile, stage_document};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
+use maka_mobile_core::media::{DocumentGallery, StagedFile};
 use nsh_core::element::{JsError, blocking};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send,
@@ -316,7 +316,17 @@ fn start(
     present(mtm, &top, path, editable, count, selected, closed, shown).map(Start::Presented)
 }
 
-pub(in crate::media) async fn show(
+pub(crate) async fn stage_document(
+    name: String,
+    blob: nsh_core::ImageData,
+) -> Result<StagedFile, JsError> {
+    if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
+        return Err(error("Invalid document size"));
+    }
+    StagedFile::write(name, blob).await
+}
+
+pub(crate) async fn show(
     path: &Path,
     editable: bool,
     cancel: CancellationToken,
@@ -411,7 +421,7 @@ async fn install(
         return Ok(());
     }
     let file = stage_document(name, blob).await?;
-    let path = file.path.clone();
+    let path = file.path().to_owned();
     // Keep at most three staged files. Never evict a page the user swiped back to during staging.
     let remove = (files.len() == 3).then(|| files[0].0);
     let pending = presentation.clone();
@@ -441,7 +451,7 @@ async fn install(
         Some(file)
     };
     if let Some(file) = retired {
-        blocking(move || file._directory.close())
+        blocking(move || file.close())
             .await
             .map_err(error)?
             .map_err(error)?;

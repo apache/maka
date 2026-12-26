@@ -17,6 +17,13 @@
  * under the License.
  */
 
+mod transcribers;
+
+pub use transcribers::{
+    DASHSCOPE_MAX_WAV_BYTES, DEEPGRAM_MAX_WAV_BYTES, PreparedBody, PreparedHttpRequest,
+    SpeechTranscriber, TranscriberCapabilities, VOLCENGINE_MAX_WAV_BYTES, transcriber_for,
+};
+
 use crate::contract::{
     DictationChoice, DictationConnection, DictationInput, DictationResolved, DictationStatus,
 };
@@ -138,22 +145,19 @@ pub struct BatchAudio {
 }
 
 impl BatchAudio {
-    pub const fn max_base64_len(protocol: DictationProtocol) -> usize {
-        let max_bytes = match protocol {
-            DictationProtocol::DeepseekToolsAsr => DEEPSEEK_MAX_WAV_BYTES,
-            DictationProtocol::OpenaiAudioTranscriptions => OPENAI_MAX_WAV_BYTES,
-        };
-        max_bytes.div_ceil(3) * 4
+    pub fn max_wav_bytes(protocol: DictationProtocol) -> usize {
+        transcriber_for(protocol).capabilities().max_wav_bytes
+    }
+
+    pub fn max_base64_len(protocol: DictationProtocol) -> usize {
+        Self::max_wav_bytes(protocol).div_ceil(3) * 4
     }
 
     pub fn from_base64_wav(
         encoded: &str,
         protocol: DictationProtocol,
     ) -> Result<Self, TranscriptionError> {
-        let max_bytes = match protocol {
-            DictationProtocol::DeepseekToolsAsr => DEEPSEEK_MAX_WAV_BYTES,
-            DictationProtocol::OpenaiAudioTranscriptions => OPENAI_MAX_WAV_BYTES,
-        };
+        let max_bytes = Self::max_wav_bytes(protocol);
         let max_encoded_len = Self::max_base64_len(protocol);
         // Reject oversized payloads before decoding so base64 allocation stays strictly bounded.
         if encoded.is_empty() || encoded.len() > max_encoded_len {
@@ -247,45 +251,20 @@ pub fn build_multipart_spec(
     endpoint: &ResolvedEndpoint,
     hints: &TranscriptionHints,
 ) -> Result<MultipartPayloadSpec, TranscriptionError> {
-    match endpoint.protocol {
-        DictationProtocol::DeepseekToolsAsr => Ok(MultipartPayloadSpec {
-            file_field: "file",
+    let prepared = transcriber_for(endpoint.protocol).build_request(
+        BatchAudio {
+            bytes: Vec::new(),
             file_name: audio.file_name,
             mime_type: audio.mime_type,
-            text_fields: Vec::new(),
-        }),
-        DictationProtocol::OpenaiAudioTranscriptions => {
-            let model = endpoint
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or(TranscriptionError::MissingModel)?
-                .to_owned();
-            let mut text_fields = vec![("model", model), ("response_format", "json".to_owned())];
-            if let Some(language) = hints
-                .language
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                text_fields.push(("language", language.to_owned()));
-            }
-            if let Some(prompt) = hints
-                .prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                text_fields.push(("prompt", prompt.to_owned()));
-            }
-            Ok(MultipartPayloadSpec {
-                file_field: "file",
-                file_name: audio.file_name,
-                mime_type: audio.mime_type,
-                text_fields,
-            })
-        }
+        },
+        endpoint,
+        hints,
+    )?;
+    match prepared.body {
+        PreparedBody::Multipart { spec, .. } => Ok(spec),
+        _ => Err(TranscriptionError::ConnectionNotEligible(
+            "Selected protocol does not use multipart uploads".into(),
+        )),
     }
 }
 
@@ -309,35 +288,102 @@ pub fn build_http_client(
         .map_err(|_| TranscriptionError::NetworkConfig("Invalid network configuration".into()))
 }
 
+enum EncodedBody {
+    Multipart {
+        spec: MultipartPayloadSpec,
+        audio_bytes: Vec<u8>,
+    },
+    RawBytes {
+        content_type: &'static str,
+        bytes: Vec<u8>,
+    },
+}
+
+struct EncodedHttpRequest {
+    url: Url,
+    headers: Vec<(&'static str, String)>,
+    body: EncodedBody,
+}
+
+fn encode_prepared_request(
+    prepared: PreparedHttpRequest,
+) -> Result<EncodedHttpRequest, TranscriptionError> {
+    let body = match prepared.body {
+        PreparedBody::Multipart { spec, audio_bytes } => {
+            EncodedBody::Multipart { spec, audio_bytes }
+        }
+        PreparedBody::RawBytes {
+            content_type,
+            bytes,
+        } => EncodedBody::RawBytes {
+            content_type,
+            bytes,
+        },
+        PreparedBody::Json(payload) => {
+            let bytes = serde_json::to_vec(&payload).map_err(|_| {
+                TranscriptionError::InvalidInput("Invalid transcription payload".into())
+            })?;
+            EncodedBody::RawBytes {
+                content_type: "application/json",
+                bytes,
+            }
+        }
+    };
+    Ok(EncodedHttpRequest {
+        url: prepared.url,
+        headers: prepared.headers,
+        body,
+    })
+}
+
 pub async fn execute_transcription(
     request: TranscriptionRequest,
 ) -> Result<String, TranscriptionError> {
-    let spec = build_multipart_spec(&request.audio, &request.endpoint, &request.hints)?;
-    execute_multipart_request(request, spec).await
+    let TranscriptionRequest {
+        audio,
+        endpoint,
+        hints,
+        network_policy,
+    } = request;
+    let is_loopback = endpoint.is_loopback;
+    let transcriber = transcriber_for(endpoint.protocol);
+    // Base64 encoding and JSON serialization of up to 25 MiB WAVs stay off Tokio worker threads.
+    let encoded = tokio::task::spawn_blocking(move || {
+        let prepared = transcriber.build_request(audio, &endpoint, &hints)?;
+        encode_prepared_request(prepared)
+    })
+    .await
+    .map_err(|_| TranscriptionError::InvalidInput("Invalid transcription payload".into()))??;
+    execute_encoded_request(transcriber, encoded, is_loopback, &network_policy).await
 }
 
-async fn execute_multipart_request(
-    request: TranscriptionRequest,
-    spec: MultipartPayloadSpec,
+async fn execute_encoded_request(
+    transcriber: &'static dyn SpeechTranscriber,
+    encoded: EncodedHttpRequest,
+    is_loopback: bool,
+    network_policy: &maka_network::Policy,
 ) -> Result<String, TranscriptionError> {
-    let client = build_http_client(request.endpoint.is_loopback, &request.network_policy)?;
-    let form = spec.into_form(request.audio.bytes)?;
-    let mut builder = client.post(request.endpoint.url.clone()).multipart(form);
-    if let Some(api_key) = request
-        .endpoint
-        .api_key
-        .as_deref()
-        .filter(|secret| !secret.is_empty())
-    {
-        builder = builder.bearer_auth(api_key);
+    let client = build_http_client(is_loopback, network_policy)?;
+    let mut builder = client.post(encoded.url);
+    for (name, value) in encoded.headers {
+        builder = builder.header(name, value);
     }
+    builder = match encoded.body {
+        EncodedBody::Multipart { spec, audio_bytes } => {
+            builder.multipart(spec.into_form(audio_bytes)?)
+        }
+        EncodedBody::RawBytes {
+            content_type,
+            bytes,
+        } => builder.header("Content-Type", content_type).body(bytes),
+    };
     let response = builder.send().await.map_err(|error| {
         if error.is_timeout() {
             TranscriptionError::Transport {
                 code: "dictation_timeout",
                 message: "Transcription request timed out".into(),
             }
-        } else if request.endpoint.is_loopback && error.is_connect() {
+        } else if is_loopback && error.is_connect() {
             TranscriptionError::Transport {
                 code: "dictation_loopback_unreachable",
                 message: "Could not connect to the local loopback transcription service".into(),
@@ -350,11 +396,9 @@ async fn execute_multipart_request(
         }
     })?;
     let status = response.status();
+    let headers = response.headers().clone();
     let body = read_bounded_response_body(response, MAX_TRANSCRIPTION_RESPONSE_BYTES).await?;
-    if !status.is_success() {
-        return Err(map_http_error(status, &body));
-    }
-    parse_transcript_response(&body)
+    transcriber.parse_response(status, &headers, &body)
 }
 
 async fn read_bounded_response_body(
@@ -433,7 +477,8 @@ fn extract_error_detail(body: &[u8]) -> Option<String> {
                 .and_then(|err| err.get("type"))
                 .and_then(Value::as_str)
         })
-        .or_else(|| value.get("code").and_then(Value::as_str))?;
+        .or_else(|| value.get("code").and_then(Value::as_str))
+        .or_else(|| value.get("err_code").and_then(Value::as_str))?;
     sanitize_error_code(candidate)
 }
 
@@ -550,50 +595,7 @@ pub fn resolve_transcription_url(
     protocol: DictationProtocol,
     allow_loopback: bool,
 ) -> Result<(Url, bool, DictationAudioDestination), TranscriptionError> {
-    let mut parsed = parse_trusted_base_url(base_url)?;
-    match protocol {
-        DictationProtocol::DeepseekToolsAsr => {
-            let trimmed_path = parsed.path().trim_end_matches('/');
-            if parsed.scheme() != "https"
-                || parsed.host_str() != Some("api.deepseek.com")
-                || parsed.port().is_some()
-                || !matches!(trimmed_path, "" | "/v1")
-            {
-                return Err(TranscriptionError::UntrustedEndpoint(
-                    "DeepSeek ASR requires an official DeepSeek connection".into(),
-                ));
-            }
-            let url = Url::parse(DEEPSEEK_ASR_URL).expect("static DeepSeek ASR URL");
-            Ok((url, false, DictationAudioDestination::RemoteEndpoint))
-        }
-        DictationProtocol::OpenaiAudioTranscriptions => {
-            let loopback = is_loopback_url(&parsed);
-            if loopback {
-                if !allow_loopback {
-                    return Err(TranscriptionError::LoopbackNotAuthorized);
-                }
-            } else if parsed.scheme() != "https" {
-                return Err(TranscriptionError::UntrustedEndpoint(
-                    "Remote transcription endpoints must use HTTPS".into(),
-                ));
-            }
-            let trimmed_path = parsed.path().trim_end_matches('/');
-            let target_path = if trimmed_path.ends_with("/audio/transcriptions") {
-                trimmed_path.to_owned()
-            } else if trimmed_path.is_empty() {
-                "/v1/audio/transcriptions".to_owned()
-            } else {
-                format!("{trimmed_path}/audio/transcriptions")
-            };
-            parsed.set_path(&target_path);
-            let destination = if loopback {
-                DictationAudioDestination::HostLoopback
-            } else {
-                DictationAudioDestination::RemoteEndpoint
-            };
-            Ok((parsed, loopback, destination))
-        }
-    }
+    transcriber_for(protocol).resolve_url(base_url, allow_loopback)
 }
 
 #[derive(Clone, Debug)]
@@ -620,12 +622,12 @@ fn classify_connection(row: &ConnectionCatalogEntry) -> Option<ClassifiedConnect
     let parsed = parse_trusted_base_url(base_url).ok()?;
     let endpoint_host = endpoint_host_display(base_url);
 
-    match info.protocol {
+    let protocol = match info.protocol {
         AudioTranscriptionProtocol::DeepseekToolsAsr => {
             if !official_deepseek(row) {
                 return None;
             }
-            Some(ClassifiedConnection {
+            return Some(ClassifiedConnection {
                 supported_protocols: vec![DictationProtocol::DeepseekToolsAsr],
                 default_protocol: DictationProtocol::DeepseekToolsAsr,
                 default_model: None,
@@ -633,28 +635,33 @@ fn classify_connection(row: &ConnectionCatalogEntry) -> Option<ClassifiedConnect
                 is_loopback: false,
                 endpoint_host,
                 api_key_required: true,
-            })
+            });
         }
         AudioTranscriptionProtocol::OpenaiAudioTranscriptions => {
-            let is_loopback = is_loopback_url(&parsed);
-            if !is_loopback && parsed.scheme() != "https" {
-                return None;
-            }
-            Some(ClassifiedConnection {
-                supported_protocols: vec![DictationProtocol::OpenaiAudioTranscriptions],
-                default_protocol: DictationProtocol::OpenaiAudioTranscriptions,
-                default_model: info.default_model.map(str::to_owned),
-                audio_destination: if is_loopback {
-                    DictationAudioDestination::HostLoopback
-                } else {
-                    DictationAudioDestination::RemoteEndpoint
-                },
-                is_loopback,
-                endpoint_host,
-                api_key_required: !is_loopback && info.api_key_required,
-            })
+            DictationProtocol::OpenaiAudioTranscriptions
         }
+        AudioTranscriptionProtocol::DeepgramListenV1 => DictationProtocol::DeepgramListenV1,
+        AudioTranscriptionProtocol::DashscopeAsr => DictationProtocol::DashscopeAsr,
+        AudioTranscriptionProtocol::VolcengineAsrFlash => DictationProtocol::VolcengineAsrFlash,
+    };
+
+    let is_loopback = is_loopback_url(&parsed);
+    if !is_loopback && parsed.scheme() != "https" {
+        return None;
     }
+    Some(ClassifiedConnection {
+        supported_protocols: vec![protocol],
+        default_protocol: protocol,
+        default_model: info.default_model.map(str::to_owned),
+        audio_destination: if is_loopback {
+            DictationAudioDestination::HostLoopback
+        } else {
+            DictationAudioDestination::RemoteEndpoint
+        },
+        is_loopback,
+        endpoint_host,
+        api_key_required: !is_loopback && info.api_key_required,
+    })
 }
 
 fn choice_blocked_reason(
@@ -746,11 +753,13 @@ pub(crate) async fn dictation_status_json(store: &ConfigurationStore) -> Result<
 }
 
 fn choice_auto_runnable(choice: &DictationChoice) -> bool {
+    let transcriber = transcriber_for(choice.default_protocol);
     choice.ready
-        && match choice.default_protocol {
-            DictationProtocol::DeepseekToolsAsr => true,
-            DictationProtocol::OpenaiAudioTranscriptions => choice.default_model.is_some(),
-        }
+        && (!transcriber.capabilities().requires_model
+            || choice
+                .default_model
+                .as_deref()
+                .is_some_and(|model| transcriber.supports_batch_model(model)))
 }
 
 fn resolve_policy_choice(
@@ -764,32 +773,35 @@ fn resolve_policy_choice(
         model,
     }) = &policy.target
     {
-        let requested_model = match protocol {
-            DictationProtocol::DeepseekToolsAsr => None,
-            DictationProtocol::OpenaiAudioTranscriptions => model
+        let requires_model = transcriber_for(*protocol).capabilities().requires_model;
+        let requested_model = if requires_model {
+            model
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
-                .map(str::to_owned),
+                .map(str::to_owned)
+        } else {
+            None
         };
         if let Some(choice) = choices
             .iter()
             .find(|item| item.basis.connection_id == *connection_id)
         {
-            let effective_model = match protocol {
-                DictationProtocol::DeepseekToolsAsr => None,
-                DictationProtocol::OpenaiAudioTranscriptions => {
-                    requested_model.or_else(|| choice.default_model.clone())
-                }
+            let effective_model = if requires_model {
+                requested_model.or_else(|| choice.default_model.clone())
+            } else {
+                None
             };
             let blocked_reason = if !choice.supported_protocols.contains(protocol) {
                 Some("unsupported_protocol".into())
             } else if choice.blocked_reason.is_some() {
                 choice.blocked_reason.clone()
-            } else if *protocol == DictationProtocol::OpenaiAudioTranscriptions
-                && effective_model.is_none()
-            {
+            } else if requires_model && effective_model.is_none() {
                 Some("missing_model".into())
+            } else if let Some(model_name) = effective_model.as_deref()
+                && !transcriber_for(*protocol).supports_batch_model(model_name)
+            {
+                Some("incompatible_model".into())
             } else {
                 None
             };
@@ -900,11 +912,13 @@ pub(crate) async fn dictation_connections(store: &ConfigurationStore) -> Result<
     crate::connections::encode(options)
 }
 
+type ValidatedRequestHints = (Option<String>, Option<String>, Option<String>);
+
 fn validate_request_hints(
     model: Option<String>,
     language: Option<String>,
     prompt: Option<String>,
-) -> Result<(Option<String>, Option<String>, Option<String>), TranscriptionError> {
+) -> Result<ValidatedRequestHints, TranscriptionError> {
     let model = normalize_dictation_optional_value("model", model, MAX_DICTATION_MODEL_CHARS)
         .map_err(TranscriptionError::InvalidInput)?;
     let language =
@@ -998,14 +1012,21 @@ pub async fn transcribe_inner(
         policy.prompt,
     )?;
 
-    let model = match protocol {
-        DictationProtocol::DeepseekToolsAsr => None,
-        DictationProtocol::OpenaiAudioTranscriptions => {
-            input_model.or(policy_model).or(classified.default_model)
-        }
+    let requires_model = transcriber_for(protocol).capabilities().requires_model;
+    let model = if requires_model {
+        input_model.or(policy_model).or(classified.default_model)
+    } else {
+        None
     };
-    if protocol == DictationProtocol::OpenaiAudioTranscriptions && model.is_none() {
+    if requires_model && model.is_none() {
         return Err(TranscriptionError::MissingModel);
+    }
+    if let Some(model_name) = model.as_deref()
+        && !transcriber_for(protocol).supports_batch_model(model_name)
+    {
+        return Err(TranscriptionError::InvalidInput(
+            "Selected model is not supported for batch dictation".into(),
+        ));
     }
 
     let hints = TranscriptionHints {
@@ -1423,6 +1444,31 @@ mod tests {
             "A".repeat(BatchAudio::max_base64_len(DictationProtocol::DeepseekToolsAsr) + 4);
         assert!(matches!(
             BatchAudio::from_base64_wav(&over_deepseek, DictationProtocol::DeepseekToolsAsr),
+            Err(TranscriptionError::InvalidAudio(_))
+        ));
+
+        // DashScope inline Data URI stays within the 10 MB ceiling after Base64 expansion.
+        assert_eq!(
+            BatchAudio::max_wav_bytes(DictationProtocol::DashscopeAsr),
+            DASHSCOPE_MAX_WAV_BYTES
+        );
+        assert_eq!(DASHSCOPE_MAX_WAV_BYTES, 7 * 1024 * 1024);
+        let dashscope_max_b64 = BatchAudio::max_base64_len(DictationProtocol::DashscopeAsr);
+        assert!("data:audio/wav;base64,".len() + dashscope_max_b64 <= 10_000_000);
+
+        let mut full_dashscope_wav = vec![0u8; DASHSCOPE_MAX_WAV_BYTES];
+        full_dashscope_wav[0..4].copy_from_slice(b"RIFF");
+        full_dashscope_wav[8..12].copy_from_slice(b"WAVE");
+        let full_dashscope_b64 = STANDARD.encode(&full_dashscope_wav);
+        assert_eq!(full_dashscope_b64.len(), dashscope_max_b64);
+        let decoded_dashscope =
+            BatchAudio::from_base64_wav(&full_dashscope_b64, DictationProtocol::DashscopeAsr)
+                .expect("exact 7 MiB WAV must be accepted for DashScope");
+        assert_eq!(decoded_dashscope.bytes.len(), DASHSCOPE_MAX_WAV_BYTES);
+
+        let over_dashscope = "A".repeat(dashscope_max_b64 + 4);
+        assert!(matches!(
+            BatchAudio::from_base64_wav(&over_dashscope, DictationProtocol::DashscopeAsr),
             Err(TranscriptionError::InvalidAudio(_))
         ));
     }
@@ -2124,5 +2170,789 @@ mod tests {
         let status = dictation_status(&store).await.unwrap();
         assert!(status.choices.is_empty());
         assert!(status.resolved.is_none());
+    }
+
+    #[test]
+    fn proprietary_transcriber_wire_codecs_and_secret_redaction() {
+        let wav =
+            BatchAudio::from_base64_wav(&sample_wav_b64(), DictationProtocol::DeepgramListenV1)
+                .expect("valid wav");
+        let hints = TranscriptionHints {
+            language: Some("en".into()),
+            prompt: Some("Maka, Antigravity,  Maka ".into()),
+        };
+
+        // Deepgram: URL normalization, Token auth, keyterm for nova-3, redaction in Debug
+        let (dg_url, dg_loopback, dg_dest) = resolve_transcription_url(
+            "https://api.deepgram.com/v1",
+            DictationProtocol::DeepgramListenV1,
+            false,
+        )
+        .expect("deepgram url");
+        assert_eq!(dg_url.as_str(), "https://api.deepgram.com/v1/listen");
+        assert!(!dg_loopback);
+        assert_eq!(dg_dest, DictationAudioDestination::RemoteEndpoint);
+        let dg_ep = ResolvedEndpoint {
+            url: dg_url,
+            protocol: DictationProtocol::DeepgramListenV1,
+            model: Some("nova-3".into()),
+            api_key: Some("dg-secret-token-xyz".into()),
+            is_loopback: false,
+            audio_destination: dg_dest,
+        };
+        let dg_req = transcriber_for(DictationProtocol::DeepgramListenV1)
+            .build_request(wav.clone(), &dg_ep, &hints)
+            .expect("deepgram request");
+        let dg_query: Vec<(String, String)> = dg_req
+            .url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            dg_query,
+            vec![
+                ("model".into(), "nova-3".into()),
+                ("smart_format".into(), "true".into()),
+                ("language".into(), "en".into()),
+                ("keyterm".into(), "Maka".into()),
+                ("keyterm".into(), "Antigravity".into()),
+            ]
+        );
+        assert!(
+            dg_req
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Authorization" && v == "Token dg-secret-token-xyz")
+        );
+        let dg_debug = format!("{dg_req:?}");
+        assert!(!dg_debug.contains("dg-secret-token-xyz"));
+        assert!(dg_debug.contains("[REDACTED]"));
+
+        // Deepgram nova-2 uses keywords query parameter and detect_language when language omitted
+        let dg_legacy_ep = ResolvedEndpoint {
+            model: Some("nova-2".into()),
+            ..dg_ep.clone()
+        };
+        let dg_legacy_req = transcriber_for(DictationProtocol::DeepgramListenV1)
+            .build_request(
+                wav.clone(),
+                &dg_legacy_ep,
+                &TranscriptionHints {
+                    language: None,
+                    prompt: Some("SenseVoice".into()),
+                },
+            )
+            .expect("deepgram nova-2 request");
+        let dg_legacy_q: Vec<(String, String)> = dg_legacy_req
+            .url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(dg_legacy_q.contains(&("detect_language".into(), "true".into())));
+        assert!(dg_legacy_q.contains(&("keywords".into(), "SenseVoice".into())));
+
+        // Deepgram response parsing and safe err_code extraction
+        let empty_headers = reqwest::header::HeaderMap::new();
+        let dg_text = transcriber_for(DictationProtocol::DeepgramListenV1)
+            .parse_response(
+                reqwest::StatusCode::OK,
+                &empty_headers,
+                br#"{"results":{"channels":[{"alternatives":[{"transcript":"hello deepgram"}]}]}}"#,
+            )
+            .expect("deepgram transcript");
+        assert_eq!(dg_text, "hello deepgram");
+        let dg_err = transcriber_for(DictationProtocol::DeepgramListenV1)
+            .parse_response(
+                reqwest::StatusCode::UNAUTHORIZED,
+                &empty_headers,
+                br#"{"err_code":"INVALID_AUTH","err_msg":"secret-token-leak"}"#,
+            )
+            .unwrap_err();
+        assert_eq!(dg_err.code(), "dictation_auth_failed");
+        assert!(dg_err.to_string().contains("INVALID_AUTH"));
+        assert!(!dg_err.to_string().contains("secret-token-leak"));
+
+        // Alibaba DashScope: Beijing & Intl compatible-mode URL normalization + JSON payload
+        let (ds_cn_url, _, _) = resolve_transcription_url(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            DictationProtocol::DashscopeAsr,
+            false,
+        )
+        .expect("dashscope cn url");
+        assert_eq!(
+            ds_cn_url.as_str(),
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+        );
+        let (ds_intl_url, _, _) = resolve_transcription_url(
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            DictationProtocol::DashscopeAsr,
+            false,
+        )
+        .expect("dashscope intl url");
+        assert_eq!(
+            ds_intl_url.as_str(),
+            "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+        );
+        let ds_ep = ResolvedEndpoint {
+            url: ds_cn_url,
+            protocol: DictationProtocol::DashscopeAsr,
+            model: Some("qwen3-asr-flash".into()),
+            api_key: Some("sk-dashscope-secret".into()),
+            is_loopback: false,
+            audio_destination: DictationAudioDestination::RemoteEndpoint,
+        };
+        let ds_req = transcriber_for(DictationProtocol::DashscopeAsr)
+            .build_request(wav.clone(), &ds_ep, &hints)
+            .expect("dashscope request");
+        assert!(
+            ds_req
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Authorization" && v == "Bearer sk-dashscope-secret")
+        );
+        assert!(!format!("{ds_req:?}").contains("sk-dashscope-secret"));
+        let PreparedBody::Json(ds_json) = &ds_req.body else {
+            panic!("expected json body for dashscope");
+        };
+        assert_eq!(ds_json["model"], "qwen3-asr-flash");
+        assert_eq!(ds_json["parameters"]["asr_options"]["language"], "en");
+        assert_eq!(ds_json["parameters"]["asr_options"]["enable_itn"], true);
+        assert_eq!(ds_json["input"]["messages"][0]["role"], "system");
+        assert!(
+            ds_json["input"]["messages"][1]["content"][0]["audio"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:audio/wav;base64,")
+        );
+        let ds_text = transcriber_for(DictationProtocol::DashscopeAsr)
+            .parse_response(
+                reqwest::StatusCode::OK,
+                &empty_headers,
+                r#"{"output":{"choices":[{"message":{"content":[{"text":"你好百炼"}]}}]}}"#
+                    .as_bytes(),
+            )
+            .expect("dashscope transcript");
+        assert_eq!(ds_text, "你好百炼");
+
+        // DashScope VAD returns empty content array on silent audio
+        assert_eq!(
+            transcriber_for(DictationProtocol::DashscopeAsr)
+                .parse_response(
+                    reqwest::StatusCode::OK,
+                    &empty_headers,
+                    br#"{"output":{"choices":[{"message":{"content":[]}}]}}"#,
+                )
+                .expect("dashscope silent audio"),
+            ""
+        );
+
+        // Volcengine Doubao Flash: URL normalization, single key vs dual app_id:token, body layout, status headers
+        let (vc_url, _, _) = resolve_transcription_url(
+            "https://openspeech.bytedance.com/api/v3",
+            DictationProtocol::VolcengineAsrFlash,
+            false,
+        )
+        .expect("volcengine url");
+        assert_eq!(
+            vc_url.as_str(),
+            "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"
+        );
+        let vc_single_ep = ResolvedEndpoint {
+            url: vc_url,
+            protocol: DictationProtocol::VolcengineAsrFlash,
+            model: Some("volc.bigasr.auc_turbo".into()),
+            api_key: Some("volc-single-secret-key".into()),
+            is_loopback: false,
+            audio_destination: DictationAudioDestination::RemoteEndpoint,
+        };
+        let vc_hints = TranscriptionHints {
+            language: Some("zh-CN".into()),
+            prompt: hints.prompt.clone(),
+        };
+        let vc_single_req = transcriber_for(DictationProtocol::VolcengineAsrFlash)
+            .build_request(wav.clone(), &vc_single_ep, &vc_hints)
+            .expect("volc single request");
+        assert!(
+            vc_single_req
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "X-Api-Key" && v == "volc-single-secret-key")
+        );
+        assert!(
+            vc_single_req
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "X-Api-Resource-Id" && v == "volc.bigasr.auc_turbo")
+        );
+        let PreparedBody::Json(ref vc_json) = vc_single_req.body else {
+            panic!("expected Volcengine JSON body");
+        };
+        assert_eq!(vc_json["user"]["uid"], "maka");
+        assert!(
+            vc_json["audio"]["data"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(vc_json["audio"]["language"], "zh-CN");
+        assert!(vc_json["request"].get("language").is_none());
+        assert_eq!(vc_json["request"]["model_name"], "bigmodel");
+        assert_eq!(vc_json["request"]["enable_itn"], true);
+        assert_eq!(vc_json["request"]["enable_punc"], true);
+        let vc_context: serde_json::Value = serde_json::from_str(
+            vc_json["request"]["corpus"]["context"]
+                .as_str()
+                .expect("volc corpus context string"),
+        )
+        .expect("valid corpus context json");
+        assert_eq!(
+            vc_context["hotwords"],
+            serde_json::json!([{ "word": "Maka" }, { "word": "Antigravity" }])
+        );
+        assert!(!format!("{vc_single_req:?}").contains("volc-single-secret-key"));
+
+        let vc_dual_ep = ResolvedEndpoint {
+            api_key: Some("12345678:dual-access-secret".into()),
+            ..vc_single_ep
+        };
+        let vc_dual_req = transcriber_for(DictationProtocol::VolcengineAsrFlash)
+            .build_request(wav, &vc_dual_ep, &TranscriptionHints::default())
+            .expect("volc dual request");
+        let PreparedBody::Json(ref vc_dual_json) = vc_dual_req.body else {
+            panic!("expected Volcengine JSON body");
+        };
+        assert!(vc_dual_json["audio"].get("language").is_none());
+        assert!(vc_dual_json["request"].get("language").is_none());
+        assert!(vc_dual_json["request"].get("corpus").is_none());
+        assert!(
+            vc_dual_req
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "X-Api-App-Key" && v == "12345678")
+        );
+        assert!(
+            vc_dual_req
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "X-Api-Access-Key" && v == "dual-access-secret")
+        );
+        let vc_dual_debug = format!("{vc_dual_req:?}");
+        assert!(!vc_dual_debug.contains("12345678"));
+        assert!(!vc_dual_debug.contains("dual-access-secret"));
+
+        // DashScope HTTP 200 business error returns sanitized code rather than Missing transcript
+        let ds_biz_err = transcriber_for(DictationProtocol::DashscopeAsr)
+            .parse_response(
+                reqwest::StatusCode::OK,
+                &empty_headers,
+                br#"{"code":"InvalidApiKey","message":"secret-dashscope-detail"}"#,
+            )
+            .unwrap_err();
+        assert_eq!(ds_biz_err.code(), "dictation_auth_failed");
+        assert!(ds_biz_err.to_string().contains("InvalidApiKey"));
+        assert!(!ds_biz_err.to_string().contains("secret-dashscope-detail"));
+
+        let mut ok_headers = reqwest::header::HeaderMap::new();
+        ok_headers.insert("x-api-status-code", "20000000".parse().unwrap());
+        let vc_text = transcriber_for(DictationProtocol::VolcengineAsrFlash)
+            .parse_response(
+                reqwest::StatusCode::OK,
+                &ok_headers,
+                r#"{"result":{"text":"火山豆包识别成功"}}"#.as_bytes(),
+            )
+            .expect("volc transcript");
+        assert_eq!(vc_text, "火山豆包识别成功");
+
+        let mut silent_headers = reqwest::header::HeaderMap::new();
+        silent_headers.insert("x-api-status-code", "20000003".parse().unwrap());
+        assert_eq!(
+            transcriber_for(DictationProtocol::VolcengineAsrFlash)
+                .parse_response(reqwest::StatusCode::OK, &silent_headers, br#"{}"#)
+                .expect("silent audio"),
+            ""
+        );
+
+        let mut rate_headers = reqwest::header::HeaderMap::new();
+        rate_headers.insert("x-api-status-code", "55000031".parse().unwrap());
+        rate_headers.insert("x-api-message", "internal secret detail".parse().unwrap());
+        let vc_err = transcriber_for(DictationProtocol::VolcengineAsrFlash)
+            .parse_response(reqwest::StatusCode::OK, &rate_headers, br#"{}"#)
+            .unwrap_err();
+        assert_eq!(vc_err.code(), "dictation_rate_limited");
+        assert!(vc_err.to_string().contains("55000031"));
+        assert!(!vc_err.to_string().contains("internal secret detail"));
+    }
+
+    #[tokio::test]
+    async fn loopback_boundary_executes_deepgram_dashscope_volcengine_and_enforces_limits() {
+        async fn spawn_stub(
+            response_head: String,
+            response_body: Vec<u8>,
+        ) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = tx.send(req_str);
+                let _ = stream.write_all(response_head.as_bytes()).await;
+                let _ = stream.write_all(&response_body).await;
+                let _ = stream.shutdown().await;
+            });
+            (addr, rx)
+        }
+
+        let wav =
+            BatchAudio::from_base64_wav(&sample_wav_b64(), DictationProtocol::DeepgramListenV1)
+                .unwrap();
+
+        // Deepgram over loopback
+        let dg_body =
+            br#"{"results":{"channels":[{"alternatives":[{"transcript":"loopback deepgram"}]}]}}"#;
+        let (dg_addr, dg_rx) = spawn_stub(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                dg_body.len()
+            ),
+            dg_body.to_vec(),
+        )
+        .await;
+        let (dg_url, is_lb, dest) = resolve_transcription_url(
+            &format!("http://{dg_addr}/v1"),
+            DictationProtocol::DeepgramListenV1,
+            true,
+        )
+        .unwrap();
+        let dg_out = execute_transcription(TranscriptionRequest {
+            audio: wav.clone(),
+            endpoint: ResolvedEndpoint {
+                url: dg_url,
+                protocol: DictationProtocol::DeepgramListenV1,
+                model: Some("nova-3".into()),
+                api_key: Some("dg-key-123".into()),
+                is_loopback: is_lb,
+                audio_destination: dest,
+            },
+            hints: TranscriptionHints {
+                language: Some("en".into()),
+                prompt: Some("Maka".into()),
+            },
+            network_policy: maka_network::Policy::default(),
+        })
+        .await
+        .expect("deepgram loopback ok");
+        assert_eq!(dg_out, "loopback deepgram");
+        let captured_dg = dg_rx.await.unwrap();
+        assert!(captured_dg.starts_with(
+            "POST /v1/listen?model=nova-3&smart_format=true&language=en&keyterm=Maka "
+        ));
+        assert!(
+            captured_dg
+                .to_ascii_lowercase()
+                .contains("authorization: token dg-key-123")
+        );
+        assert!(
+            captured_dg
+                .to_ascii_lowercase()
+                .contains("content-type: audio/wav")
+        );
+
+        // DashScope over loopback
+        let ds_body =
+            br#"{"output":{"choices":[{"message":{"content":[{"text":"loopback dashscope"}]}}]}}"#;
+        let (ds_addr, ds_rx) = spawn_stub(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                ds_body.len()
+            ),
+            ds_body.to_vec(),
+        )
+        .await;
+        let (ds_url, is_lb, dest) = resolve_transcription_url(
+            &format!("http://{ds_addr}/compatible-mode/v1"),
+            DictationProtocol::DashscopeAsr,
+            true,
+        )
+        .unwrap();
+        let ds_out = execute_transcription(TranscriptionRequest {
+            audio: wav.clone(),
+            endpoint: ResolvedEndpoint {
+                url: ds_url,
+                protocol: DictationProtocol::DashscopeAsr,
+                model: Some("qwen3-asr-flash".into()),
+                api_key: Some("ds-key-123".into()),
+                is_loopback: is_lb,
+                audio_destination: dest,
+            },
+            hints: TranscriptionHints::default(),
+            network_policy: maka_network::Policy::default(),
+        })
+        .await
+        .expect("dashscope loopback ok");
+        assert_eq!(ds_out, "loopback dashscope");
+        let captured_ds = ds_rx.await.unwrap();
+        assert!(
+            captured_ds.starts_with("POST /api/v1/services/aigc/multimodal-generation/generation ")
+        );
+        assert!(
+            captured_ds
+                .to_ascii_lowercase()
+                .contains("authorization: bearer ds-key-123")
+        );
+
+        // Volcengine Flash over loopback (dual auth)
+        let vc_body = br#"{"result":{"text":"loopback volcengine"}}"#;
+        let (vc_addr, vc_rx) = spawn_stub(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Api-Status-Code: 20000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                vc_body.len()
+            ),
+            vc_body.to_vec(),
+        )
+        .await;
+        let (vc_url, is_lb, dest) = resolve_transcription_url(
+            &format!("http://{vc_addr}/api/v3"),
+            DictationProtocol::VolcengineAsrFlash,
+            true,
+        )
+        .unwrap();
+        let vc_out = execute_transcription(TranscriptionRequest {
+            audio: wav.clone(),
+            endpoint: ResolvedEndpoint {
+                url: vc_url,
+                protocol: DictationProtocol::VolcengineAsrFlash,
+                model: Some("volc.bigasr.auc_turbo".into()),
+                api_key: Some("app99:tok88".into()),
+                is_loopback: is_lb,
+                audio_destination: dest,
+            },
+            hints: TranscriptionHints::default(),
+            network_policy: maka_network::Policy::default(),
+        })
+        .await
+        .expect("volc loopback ok");
+        assert_eq!(vc_out, "loopback volcengine");
+        let captured_vc = vc_rx.await.unwrap();
+        assert!(captured_vc.starts_with("POST /api/v3/auc/bigmodel/recognize/flash "));
+        assert!(
+            captured_vc
+                .to_ascii_lowercase()
+                .contains("x-api-app-key: app99")
+        );
+        assert!(
+            captured_vc
+                .to_ascii_lowercase()
+                .contains("x-api-access-key: tok88")
+        );
+        assert!(
+            captured_vc
+                .to_ascii_lowercase()
+                .contains("x-api-resource-id: volc.bigasr.auc_turbo")
+        );
+
+        // Redirect rejection
+        let (redir_addr, _rx) = spawn_stub(
+            "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+            Vec::new(),
+        )
+        .await;
+        let (redir_url, is_lb, dest) = resolve_transcription_url(
+            &format!("http://{redir_addr}/v1"),
+            DictationProtocol::DeepgramListenV1,
+            true,
+        )
+        .unwrap();
+        let redir_err = execute_transcription(TranscriptionRequest {
+            audio: wav.clone(),
+            endpoint: ResolvedEndpoint {
+                url: redir_url,
+                protocol: DictationProtocol::DeepgramListenV1,
+                model: Some("nova-3".into()),
+                api_key: Some("dg-secret".into()),
+                is_loopback: is_lb,
+                audio_destination: dest,
+            },
+            hints: TranscriptionHints::default(),
+            network_policy: maka_network::Policy::default(),
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            redir_err,
+            TranscriptionError::HttpStatus { status: 302, .. }
+        ));
+
+        // 2 MiB response size cap enforcement
+        let oversized = vec![b'a'; MAX_TRANSCRIPTION_RESPONSE_BYTES + 64];
+        let (big_addr, _rx) = spawn_stub(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                oversized.len()
+            ),
+            oversized,
+        )
+        .await;
+        let (big_url, is_lb, dest) = resolve_transcription_url(
+            &format!("http://{big_addr}/v1"),
+            DictationProtocol::DeepgramListenV1,
+            true,
+        )
+        .unwrap();
+        let big_err = execute_transcription(TranscriptionRequest {
+            audio: wav,
+            endpoint: ResolvedEndpoint {
+                url: big_url,
+                protocol: DictationProtocol::DeepgramListenV1,
+                model: Some("nova-3".into()),
+                api_key: Some("dg-secret".into()),
+                is_loopback: is_lb,
+                audio_destination: dest,
+            },
+            hints: TranscriptionHints::default(),
+            network_policy: maka_network::Policy::default(),
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(big_err.code(), "dictation_invalid_response");
+    }
+
+    #[tokio::test]
+    async fn dictation_status_classifies_deepgram_dashscope_and_volcengine_fail_closed() {
+        let (_dir, store) = test_store().await;
+        let _dg = add_api_connection(
+            &store,
+            "Deepgram Prod",
+            "deepgram",
+            "https://api.deepgram.com/v1",
+            Some("dg-key"),
+        )
+        .await;
+        let _ali = add_api_connection(
+            &store,
+            "Alibaba CN",
+            "alibaba-cn",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Some("ali-key"),
+        )
+        .await;
+        let _volc = add_api_connection(
+            &store,
+            "Doubao Speech",
+            "volcengine-speech",
+            "https://openspeech.bytedance.com/api/v3",
+            None,
+        )
+        .await;
+
+        let status = dictation_status(&store).await.unwrap();
+        assert_eq!(status.choices.len(), 3);
+
+        let dg_choice = status
+            .choices
+            .iter()
+            .find(|c| c.provider_name == "deepgram")
+            .unwrap();
+        assert_eq!(
+            dg_choice.default_protocol,
+            DictationProtocol::DeepgramListenV1
+        );
+        assert_eq!(dg_choice.default_model.as_deref(), Some("nova-3"));
+        assert!(dg_choice.ready);
+
+        let ali_choice = status
+            .choices
+            .iter()
+            .find(|c| c.provider_name == "alibaba-cn")
+            .unwrap();
+        assert_eq!(ali_choice.default_protocol, DictationProtocol::DashscopeAsr);
+        assert_eq!(ali_choice.default_model.as_deref(), Some("qwen3-asr-flash"));
+        assert!(ali_choice.ready);
+
+        let volc_choice = status
+            .choices
+            .iter()
+            .find(|c| c.provider_name == "volcengine-speech")
+            .unwrap();
+        assert_eq!(
+            volc_choice.default_protocol,
+            DictationProtocol::VolcengineAsrFlash
+        );
+        assert_eq!(
+            volc_choice.default_model.as_deref(),
+            Some("volc.bigasr.auc_turbo")
+        );
+        assert!(!volc_choice.ready);
+        assert_eq!(
+            volc_choice.blocked_reason.as_deref(),
+            Some("missing_credential")
+        );
+    }
+
+    #[tokio::test]
+    async fn dictation_status_and_transcribe_reject_streaming_only_models_for_batch_adapters() {
+        let (_dir, store) = test_store().await;
+        let dg = add_api_connection(
+            &store,
+            "Deepgram Prod",
+            "deepgram",
+            "https://api.deepgram.com/v1",
+            Some("dg-key"),
+        )
+        .await;
+        let ali = add_api_connection(
+            &store,
+            "Alibaba CN",
+            "alibaba-cn",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Some("ali-key"),
+        )
+        .await;
+        let volc = add_api_connection(
+            &store,
+            "Doubao Speech",
+            "volcengine-speech",
+            "https://openspeech.bytedance.com/api/v3",
+            Some("volc-key"),
+        )
+        .await;
+
+        let wav = BatchAudio::from_base64_wav(
+            &sample_wav_b64(),
+            DictationProtocol::OpenaiAudioTranscriptions,
+        )
+        .unwrap();
+        let cases = [
+            (
+                dg.clone(),
+                DictationProtocol::DeepgramListenV1,
+                "flux-general-en",
+                "nova-3-medical",
+                "https://api.deepgram.com/v1/listen",
+            ),
+            (
+                ali.clone(),
+                DictationProtocol::DashscopeAsr,
+                "paraformer-realtime-v2",
+                "qwen3-asr-flash-2025-09-08",
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+            ),
+            (
+                ali.clone(),
+                DictationProtocol::DashscopeAsr,
+                "qwen3-asr-flash-realtime",
+                "qwen3-asr-flash",
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+            ),
+            (
+                ali.clone(),
+                DictationProtocol::DashscopeAsr,
+                "qwen3-asr-flash-filetrans",
+                "qwen3-asr-flash",
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+            ),
+            (
+                volc.clone(),
+                DictationProtocol::VolcengineAsrFlash,
+                "volc.bigasr.sauc.duration",
+                "volc.bigasr.auc_turbo",
+                "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
+            ),
+        ];
+
+        let mut revision = 0_u64;
+        for (basis, protocol, bad_model, good_model, endpoint_url) in cases {
+            store
+                .set_dictation(
+                    revision,
+                    DictationPolicy {
+                        target: Some(DictationTarget::Connection {
+                            connection_id: basis.connection_id.clone(),
+                            protocol,
+                            model: Some(bad_model.into()),
+                        }),
+                        allow_loopback: false,
+                        language: None,
+                        prompt: None,
+                    },
+                )
+                .await
+                .unwrap();
+            revision += 1;
+
+            let status = dictation_status(&store).await.unwrap();
+            let resolved = status.resolved.expect("resolved target");
+            assert!(
+                !resolved.ready,
+                "{bad_model} on {protocol:?} must not be ready"
+            );
+            assert_eq!(
+                resolved.blocked_reason.as_deref(),
+                Some("incompatible_model"),
+                "{bad_model} on {protocol:?} must report incompatible_model"
+            );
+
+            // Wire codec rejects incompatible models directly as well.
+            let codec_err = transcriber_for(protocol)
+                .build_request(
+                    wav.clone(),
+                    &ResolvedEndpoint {
+                        url: Url::parse(endpoint_url).unwrap(),
+                        protocol,
+                        model: Some(bad_model.into()),
+                        api_key: Some("secret".into()),
+                        is_loopback: false,
+                        audio_destination: DictationAudioDestination::RemoteEndpoint,
+                    },
+                    &TranscriptionHints::default(),
+                )
+                .unwrap_err();
+            assert_eq!(codec_err.code(), "dictation_invalid_input");
+
+            // transcribe() fails closed before decoding audio or issuing any network request.
+            let err = transcribe_inner(
+                &store,
+                DictationInput {
+                    connection: resolved.basis.clone().expect("resolved basis"),
+                    audio: sample_wav_b64(),
+                    protocol: Some(protocol),
+                    model: None,
+                    language: None,
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "dictation_invalid_input");
+
+            // Switching to a batch-compatible model restores ready status.
+            store
+                .set_dictation(
+                    revision,
+                    DictationPolicy {
+                        target: Some(DictationTarget::Connection {
+                            connection_id: basis.connection_id.clone(),
+                            protocol,
+                            model: Some(good_model.into()),
+                        }),
+                        allow_loopback: false,
+                        language: None,
+                        prompt: None,
+                    },
+                )
+                .await
+                .unwrap();
+            revision += 1;
+
+            let ready_status = dictation_status(&store).await.unwrap();
+            let ready_resolved = ready_status.resolved.expect("resolved target");
+            assert!(
+                ready_resolved.ready,
+                "{good_model} on {protocol:?} should be ready"
+            );
+            assert_eq!(ready_resolved.blocked_reason, None);
+        }
     }
 }

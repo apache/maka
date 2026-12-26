@@ -133,9 +133,10 @@ pub struct DataTableColumn {
     /// a column the user or the app resizes keeps that width instead.
     #[prop(skip_none)]
     pub grow: Option<f32>,
-    /// Fits it to its widest text and title, as the ref's `fitColumn` does,
-    /// once the table first holds rows with text in it (default false). Later data
-    /// leaves the width as it is; it grows from the fitted width.
+    /// Fits it once to its widest text and title, as the ref's `fitColumn`
+    /// does (default false). If the sample is empty, it tries again when
+    /// text scrolls into view or new data arrives. The column grows from
+    /// the fitted width.
     #[prop(default)]
     pub auto_fit: bool,
     /// Whether a drag of its edge resizes it (default the table's
@@ -151,6 +152,11 @@ pub struct DataTableColumn {
     /// A row or a rectangle spanning the column still includes it.
     #[prop(skip_none)]
     pub selectable: Option<bool>,
+    /// The cells of the column drawn by the app, in place of the table's
+    /// `renderCell` (a badge, a button). Without either, its cells show
+    /// their text natively.
+    #[prop(skip_none)]
+    pub render_cell: Option<Renderer<DataTableCell>>,
     /// It is not shown (default false): no title, cells or width, and no
     /// part in selection. Its `key`, width and place stay, so showing it
     /// again restores them. Group `span`s count the columns shown, so hide
@@ -368,9 +374,9 @@ pub struct DataTableColumnMove {
     pub key: SharedString,
     /// Where it was among the columns shown, from 0.
     pub from: u32,
-    /// Where it is now.
+    /// Where it is now among the columns shown, from 0.
     pub to: u32,
-    /// The `key`s of all the columns, in the order shown now.
+    /// The `key`s of all columns in their current order, including hidden ones.
     pub order: Vec<SharedString>,
 }
 
@@ -437,7 +443,8 @@ pub struct DataTableDump {
 #[derive(Clone, Copy, PartialEq, Props)]
 #[props(generic)]
 pub struct DataTableProps {
-    /// The columns, left to right. Fixed ones lead.
+    /// The columns, left to right within each fixed zone. Changing the key
+    /// sequence reorders them; other edits preserve the user's moves.
     #[prop(default)]
     pub columns: Prop<Vec<DataTableColumn>>,
     /// The rows: objects whose fields the columns' `key`s name, or arrays
@@ -505,7 +512,8 @@ pub struct DataTableProps {
     #[prop(default = true)]
     pub select_on_modifier_press: Prop<bool>,
     /// What is selected, when the app sets it (a user's selection is
-    /// reported by `onSelectionChange` either way). A selection of a kind
+    /// reported by `onSelectionChange` either way). Going from a selection
+    /// to `null` clears the table's. A selection of a kind
     /// that does not select (a column when `columnSelectable` is false, ...)
     /// is cleared.
     pub selection: Prop<Option<DataTableSelection>>,
@@ -559,7 +567,7 @@ pub struct DataTableProps {
     /// The cells of the app's own, drawn by `renderCell` where a column's
     /// cells are not just text (a badge, a button). It is called for the
     /// cells in view only, with the cell's text; the app looks up its own
-    /// data by `row`.
+    /// data by `row`. A column's own `renderCell` draws its cells instead.
     pub render_cell: Prop<Option<Renderer<DataTableCell>>>,
     /// A title drawn by the app, across its cell.
     pub render_header_cell: Prop<Option<Renderer<DataTableHeaderCell>>>,
@@ -627,9 +635,14 @@ pub enum DataTableEvent {
     #[args(range)]
     VisibleColumnsChange(DataTableRange),
     /// The rows in view came within `loadMoreThreshold` of the last while
-    /// `hasMore` and not `loading`: load more (once for each number of
-    /// rows).
+    /// `hasMore` and not `loading`: load more (once until the
+    /// number of rows changes).
     LoadMore,
+    /// The scrolling body after layout and whenever its offset, content
+    /// size or viewport changes. All three are in logical points, excluding
+    /// headers and fixed columns, even when the scroll bars are scaled.
+    #[args(offset, content_size, size)]
+    Scroll(Point<Points>, Size<Points>, Size<Points>),
 }
 
 /// The methods of a [`DataTable`]'s ref.
@@ -639,6 +652,16 @@ pub struct DataTableApi {
 
 #[methods]
 impl DataTableApi {
+    /// The scrolling body's current offset in logical points.
+    pub fn scroll_offset(&self) -> Point<Points> {
+        untracked(|| self.dt.geo().scroll_offset())
+    }
+
+    /// Scrolls to a logical offset in points, clamped to the body's range.
+    pub fn scroll_to_offset(&self, offset: Point<Points>, animated: Option<bool>) {
+        self.dt.scroll_to_offset(offset, animated.unwrap_or(false));
+    }
+
     /// Scrolls row `row` into view.
     pub fn scroll_to_row(&self, row: u32, animated: Option<bool>) {
         self.dt

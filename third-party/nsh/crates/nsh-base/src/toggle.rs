@@ -141,20 +141,30 @@ pub struct ToggleGroupProps {
 #[component]
 pub fn ToggleGroup(props: ToggleGroupProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
-    let (bar, role, orientation) = match bar() {
+    let (root, bar, role, orientation) = match bar() {
         Some(outer) => (
+            None,
             nested_bar(outer, props.disabled),
             AccessibilityRole::Group,
             None,
         ),
-        None => (
-            Bar::new(Roving::new(Pattern::Toggles(axis)), props.disabled, None),
-            AccessibilityRole::Toolbar,
-            axis,
-        ),
+        None => {
+            let root = (axis != Some(Axis::Vertical)).then(element_ref);
+            (
+                root,
+                Bar::new(
+                    Roving::new(Pattern::Toggles(axis), root),
+                    props.disabled,
+                    None,
+                ),
+                AccessibilityRole::Toolbar,
+                axis,
+            )
+        }
     };
     provide_bar(bar);
     view()
+        .when_some(root, |v, r| v.element_ref(&r))
         .role(role)
         .when_some(orientation, |v, axis| {
             v.accessibility_orientation(Some(axis))

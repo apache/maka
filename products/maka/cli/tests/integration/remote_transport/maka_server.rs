@@ -1089,7 +1089,7 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         )
         .await
         .unwrap();
-        assert_eq!(pair_invite.relays, [shared_route.clone()]);
+        assert_eq!(pair_invite.relays, std::slice::from_ref(&shared_route));
         let pair_ticket =
             maka_remote_pairing::SignedPairingTicket::parse_and_verify_uri(&pair_invite.uri, 0)
                 .unwrap();

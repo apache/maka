@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.boldtextchecks">
+  <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
+  <uses-permission android:name="android.permission.INTERNET" />
+  <application android:debuggable="true" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <activity android:name="com.longbridge.nsh.BoldTextRegression$HostActivity" android:exported="true" android:configChanges="fontWeightAdjustment" />
+  </application>
+  <instrumentation android:name="com.longbridge.nsh.BoldTextRegression" android:targetPackage="com.longbridge.nsh.boldtextchecks" />
+</manifest>

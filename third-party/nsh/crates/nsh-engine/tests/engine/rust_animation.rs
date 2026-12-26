@@ -124,6 +124,7 @@ impl Platform {
             data_dir: None,
         };
         let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+        crate::wait_until(|| !rx.is_empty());
         let mut platform = Self {
             engine,
             rx,
@@ -313,6 +314,7 @@ fn a_release_moves_on_with_the_drags_velocity() {
         ChannelSink(tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     // The drivers of the animations started after the batches that came.
     let started = |rx: &Receiver<MountBatch>| {
         let mut drivers = Vec::new();

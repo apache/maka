@@ -279,7 +279,14 @@ impl Value {
     /// A decimal string (`"-1234.5"`, `"1e21"`, a BigInt's digits); `None`
     /// when it is not one.
     pub(crate) fn parse(text: &str) -> Option<Value> {
-        let text = text.trim();
+        let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if text.is_empty() {
+            return Some(Value::Finite(Decimal {
+                negative: false,
+                digits: Vec::new(),
+                point: 0,
+            }));
+        }
         let (negative, rest) = match text.as_bytes().first() {
             Some(b'-') => (true, &text[1..]),
             Some(b'+') => (false, &text[1..]),
@@ -291,7 +298,7 @@ impl Value {
             _ => {}
         }
         let (mantissa, exponent) = match rest.find(['e', 'E']) {
-            Some(i) => (&rest[..i], rest[i + 1..].parse::<i32>().ok()?),
+            Some(i) => (&rest[..i], parse_exponent(&rest[i + 1..])?),
             None => (rest, 0),
         };
         let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -300,14 +307,49 @@ impl Value {
         {
             return None;
         }
+        let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).collect();
+        let lead = digits.iter().take_while(|&&d| d == b'0').count();
+        digits.drain(..lead);
+        let point = (int.len() as i64 - lead as i64).saturating_add(exponent);
+        let max = MAX_POINT.max(text.len() as i64);
+        if digits.is_empty() || point < -max {
+            return Some(Value::Finite(Decimal {
+                negative,
+                ..Decimal::default()
+            }));
+        }
+        if point > max {
+            return Some(Value::Infinite { negative });
+        }
         let mut d = Decimal {
             negative,
-            digits: int.bytes().chain(frac.bytes()).collect(),
-            point: int.len() as i32 + exponent,
+            digits,
+            point: point as i32,
         };
         d.normalize();
         Some(Value::Finite(d))
     }
+}
+
+/// The most integer digits, or zeros after the point, a decimal string is
+/// written out with; its own length where that is more (a BigInt's digits).
+/// `1e999999999` is eleven bytes asking for a billion digits. Past it a
+/// number is ∞ or 0, which ECMA-402 (`ToIntlMathematicalValue`) makes of any
+/// string outside a double's range.
+const MAX_POINT: i64 = 10_000;
+
+/// A decimal exponent; one past `i64` as far as that goes.
+fn parse_exponent(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let limit = if text.starts_with('-') {
+        i64::MIN
+    } else {
+        i64::MAX
+    };
+    Some(text.parse().unwrap_or(limit))
 }
 
 impl Decimal {
@@ -1737,7 +1779,48 @@ mod tests {
         );
         assert_eq!(text(parse("-1.5e3")), "-1,500");
         assert_eq!(text(parse(".5")), "0.5");
+        assert_eq!(text(parse("")), "0");
+        assert_eq!(text(parse("  \t\n\u{feff} ")), "0");
         assert!(Value::parse("12a").is_none());
+        assert!(Value::parse("+").is_none());
+        assert!(Value::parse("-").is_none());
+        assert!(Value::parse(".").is_none());
+    }
+
+    /// An exponent of any size is read without wrapping, and no short
+    /// string is written out past [`MAX_POINT`] digits.
+    #[test]
+    fn decimal_strings_with_huge_exponents_are_infinite_or_zero() {
+        let locale = resolve(&[], "en-US");
+        let text = |s: &str, f: &Format| -> String {
+            format(&Value::parse(s).unwrap(), f, &locale.numbers)
+                .into_iter()
+                .map(|p| p.value)
+                .collect()
+        };
+        let d = Format::DEFAULT;
+        let one = with(|f| f.rounding = Rounding::Significant { min: 1, max: 1 });
+        for f in [&d, &one] {
+            assert_eq!(text("1e2147483647", f), "∞");
+            assert_eq!(text("-1e1000000000", f), "-∞");
+            assert_eq!(text("1e99999999999999999999", f), "∞");
+            assert_eq!(text("1e-2147483648", f), "0");
+            assert_eq!(text("-1e-99999999999999999999", f), "-0");
+            assert_eq!(text("0e2147483647", f), "0");
+        }
+        // Past a double's range, in full up to the limit.
+        assert_eq!(text("1e1000", &d), format!("10{}", ",000".repeat(333)));
+        assert!(matches!(Value::parse("1e9999"), Some(Value::Finite(_))));
+        assert!(matches!(
+            Value::parse("1e10000"),
+            Some(Value::Infinite { negative: false })
+        ));
+        // A number as long as its own text is no expansion of it.
+        let long = "7".repeat(20_000);
+        assert!(matches!(Value::parse(&long), Some(Value::Finite(d)) if d.digits.len() == 20_000));
+        for wrong in ["1e", "1e+", "1ex", "1e99999999999999999999x", "1e+-1"] {
+            assert!(Value::parse(wrong).is_none(), "{wrong}");
+        }
     }
 
     /// Significant-digit rounding magnitude follows ECMA-402 `ToRawPrecision`:

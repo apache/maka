@@ -1,28 +1,149 @@
-# NSH applications and UI contributions
+# UI Plugins (Shared NSH Client VM)
 
-Terminal and desktop mount the root UI selected by the connected deployment. Maka's bundled workbench is an ordinary UI package, `maka.workbench`, selected through the same mechanism as a custom application. Installed UI code runs in the shared NSH client VM and can use its full NSH and `maka/host` capabilities.
+Both the terminal and desktop shells mount the root UI selected by the connected deployment. Maka's default workbench (`maka.workbench`) is an ordinary UI package selected the same way as any custom application.
 
-A UI entry names a bundled JavaScript module, its configuration schema and its contributions:
+Installed UI modules run as trusted code inside the shared NSH client VM alongside `nsh`, `nsh/base`, and client capabilities. Import bindings route business calls cleanly; they are not a separate UI sandbox.
+
+## Declaring a UI Entry
+
+Declare `application.ui` in `maka.extension.json`:
 
 ```json
 {
   "application": {
     "ui": {
       "module": "ui.js",
-      "configuration": { "type": "object", "additionalProperties": false },
+      "configuration": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "imports": {},
+      "desktopCapabilities": [],
       "contributions": {
-        "root": { "kind": "root" },
-        "counter": { "kind": "panel", "title": { "fallback": "Counter" } },
-        "openCounter": { "kind": "command", "title": { "fallback": "Open counter" } }
+        "counter": {
+          "kind": "stage",
+          "title": { "fallback": "Counter" },
+          "icon": "sparkles",
+          "shortcut": "shift+mod+k",
+          "order": 20,
+          "singleton": true,
+          "launchpad": true,
+          "schemes": ["counter"],
+          "extensions": [".cnt"]
+        },
+        "openCounter": {
+          "kind": "command",
+          "title": { "fallback": "Open counter" }
+        }
       }
     }
   }
 }
 ```
 
-## Select the application root
+## Contribution Kinds
 
-A composition selects one contribution as the client entrypoint:
+The UI module exports synchronous `activate(context: UiContext): UiActivation`. Every key in `exports` must match a declared contribution ID and `kind`.
+
+| Kind | Declaration fields | Implementation & props |
+| --- | --- | --- |
+| `stage` | `title`, optional `icon`, `shortcut`, `order`, `singleton`, `launchpad`, `schemes`, `extensions` | `{ kind: 'stage', render(props: StageViewProps), search?(query, ctx) }` |
+| `view` | `contract` (shared string ID) | `{ kind: 'view', contract, render(props: UiEmbeddedViewProps<Input>) }` |
+| `command` | `title`, optional `description`, `shortcut`, `order`, `trigger`, `takesArgument`, `hint` | `{ kind: 'command', enabled?(ctx), run(ctx: UiCommandContext) }` |
+| `settings` | `title`, optional `section: 'channels'` | `{ kind: 'settings', search?(), render(props: UiViewProps) }` |
+| `tool_renderer` | `presentation` (e.g. `maka.notes.Notes@1/read`), optional `title`, `icon` | `{ kind: 'tool_renderer', render(props: UiToolProps) }` |
+| `root` | none | `{ kind: 'root', render(props: UiRootProps) }` |
+
+See `references/sdk/stage.ts` and `references/sdk/workbench.ts` for full TypeScript definitions.
+
+## Stages: `StageViewProps` and `StageHandle`
+
+Stages are workbench tabs (opened from Launchpad, commands, `schemes` URIs, or claimed workspace file `extensions`). A Stage's `render(props)` receives `StageViewProps`:
+
+- `context`, `runtime`, `sessionId`, `tabKey`
+- Reactive getters: `workspaceDirectory()`, `workspaceAvailable?()`, `params()`, `active()`, `docked()`, `fullscreen()`
+- `stage: StageHandle`:
+  - `setTabMeta({ title, workspaceFile?, icon?, dirty?, badge? })`
+  - `open(target: StageRoute | string)` and `openRawFile?(fileTarget)`
+  - `close()`
+  - `prompt({ text?, quotes?, files?, mode: 'insert' | 'send' })` to insert into or send from the active chat composer
+  - `openOverlay(render: (close) => Element)`
+  - `publishActiveContext(ctx: StageActiveContext | null)` so the Agent knows what is open in the active tab without dumping full content
+
+Opening and handling stages:
+
+- From inside the same UI instance: `context.openStage('counter', { tabKey?, params?, sessionId? })`
+- Across instances: `context.runtime.openStage({ path: ['my-ui'], id: 'counter' }, options)`
+- By URI scheme: `context.runtime.openStageUri('note://...', sessionId)`
+- Custom root apps register how stages open with `const dispose = runtime.handleStages((contribution, options) => { ... })` and render them via `runtime.renderStage(contribution, stageProps)`.
+
+## Minimal Stage & Command Example
+
+```tsx
+import { effect, signal, Text, View } from 'nsh';
+import { Button } from 'nsh/base';
+import type { StageViewProps, UiContext } from '@maka-agent/plugin-sdk';
+
+export function activate(context: UiContext) {
+  const restored = context.restored;
+  if (restored !== null && typeof restored !== 'number') {
+    throw Error('Invalid counter state');
+  }
+  const count = signal(restored ?? 0);
+
+  function CounterStage(props: StageViewProps) {
+    effect(() => {
+      props.stage.setTabMeta({ title: `Count: ${count()}` });
+    });
+    return (
+      <View style={{ padding: 16, gap: 12 }}>
+        <Text>Count {count()}</Text>
+        <Button onPress={() => count.set(count() + 1)}>
+          <Text>Increment</Text>
+        </Button>
+      </View>
+    );
+  }
+
+  return {
+    exports: {
+      counter: { kind: 'stage', render: CounterStage },
+      openCounter: {
+        kind: 'command',
+        run() {
+          context.openStage('counter');
+        },
+      },
+    },
+    async prepareReload() {
+      return count();
+    },
+  };
+}
+```
+
+## Embedded Views (`kind: "view"`)
+
+Share a typed contract ID between consumer and provider using `defineUiViewContract`:
+
+```ts
+import { defineUiViewContract } from '@maka-agent/plugin-sdk';
+
+export interface CounterViewInput {
+  value(): number;
+  increment(): void;
+}
+
+export const counterView = defineUiViewContract<CounterViewInput>('example.counter');
+```
+
+The provider declares `{ "kind": "view", "contract": "example.counter" }` and renders from `props.input`. The consumer renders it via `runtime.renderView(target, counterView, input, { loading? })`, where `target` is a configured `{ path, id }` `UiTarget`. Keep controllers and reload state in the owning instance's `UiActivation`; embedded views receive presentation inputs and actions from their consumer.
+
+## Selecting a Custom Application Root
+
+A deployment chooses its single root entrypoint in its `ui` field:
 
 ```json
 {
@@ -30,106 +151,28 @@ A composition selects one contribution as the client entrypoint:
 }
 ```
 
-`path` identifies an enabled `usePackage: "ui"` instance; `id` identifies its declared `root` contribution. That root renders the complete NSH application and owns its navigation, composition and presentation of other contributions. Selecting a custom root displays that application rather than wrapping it in the Maka workbench. Root selection is explicit; a missing or failing selection is reported instead of substituting Maka's UI.
+The default product selects `{ "path": ["workbench-ui"], "id": "root" }` (`maka.workbench`). Changing `ui` replaces the entire application with your root — Maka does not silently fall back if a custom root fails to activate. Only change `ui` when you intend to replace the whole shell.
 
-The default product selects `{ "path": ["workbench-ui"], "id": "root" }`, whose package is `maka.workbench`. A package can export a root together with panels, commands, settings or tool renderers. Installing additional UI contributions does not change the selected root; update the composition's `ui` selector when changing the application itself.
+## `UiContext`: Theme, Desktop Capabilities, Services, and Assets
 
-## Implement contributions
+`UiContext` gives every UI instance:
 
-The module exports synchronous `activate(context): UiActivation`. Its `exports` map uses the declaration's local IDs and matching kinds. State shared by the instance's contributions belongs to this activation:
-
-```tsx
-import { signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
-import type { UiContext } from '@maka-agent/plugin-sdk';
-
-export function activate(context: UiContext) {
-  const restored = context.restored;
-  if (restored !== null && typeof restored !== 'number') throw Error('Invalid counter state');
-  const count = signal(restored ?? 0);
-  function Counter() {
-    return <View><Text>{count()}</Text>
-      <Button onPress={() => count.set(count() + 1)}><Text>Increment</Text></Button>
-    </View>;
-  }
-  return {
-    exports: {
-      root: { kind: 'root', render: Counter },
-      counter: { kind: 'panel', render: Counter },
-      openCounter: { kind: 'command', run() { context.openPanel('counter'); } },
-    },
-    async prepareReload() { return count(); },
-  };
-}
-```
-
-Root `render(props: UiRootProps)` receives `{ context, runtime }`. The shared `runtime` exposes contribution discovery, rendering and command invocation; the root chooses their layout and navigation. Panels and settings receive `{ context, runtime, sessionId, input }`. A tool renderer declares an exact `presentation` key and receives the already-read `arguments` or `result` value plus tool metadata; the workbench owns the tool card's status, disclosure and original-source access.
-
-`UiContext` supplies the instance, package, source, configuration, bound `application` client and `services`, full trusted client `host`, operation recovery, shared `runtime`, instance `restored` state, `locale()`, `asset(path)` and local `openPanel(id, input?)`. Use `asset(path)` for resources relative to the declared UI module: with `module: "ui/index.js"`, `asset("logo.png")` reads `ui/logo.png` in this package. Use `UiText`'s `fallback` and `translations` for contribution labels, and `context.locale()` for rendered content. Read `references/sdk/workbench.ts` for exact props.
-
-## Embed another plugin's view
-
-An embedded contribution declares `{ "kind": "view", "contract": "example.counter" }` and returns the same kind and contract from its implementation. Define the input contract once in a module shared by the provider and consumer:
-
-```ts
-import { defineUiViewContract } from '@maka-agent/plugin-sdk';
-export const counterView = defineUiViewContract<{ label: string }>('example.counter');
-```
-
-The provider exports `{ kind: 'view', contract: counterView.id, render({ input }) { ... } }`. The consumer selects its deployment target and passes the typed input:
-
-```tsx
-const target = { path: ['counter-ui'], id: 'counter' };
-return context.runtime.renderView(target, counterView, { label: 'Items' });
-```
-
-`runtime.view(target, contract)` resolves a contribution without rendering it. Both methods reject a missing target, the wrong contribution kind or a different contract. Pass `{ loading: false }` as the fourth argument to `runtime.renderView` when mounting a dialog-only view so its loading placeholder takes no layout height while keeping activation errors visible. `UiTarget` uses the same `{ path, id }` shape as root selection; keep replaceable targets in the consuming package's configuration. The contract name is checked at runtime, while TypeScript checks the input shape. Inputs can carry reactive accessors and callbacks between trusted UI modules; they are not Host wire messages.
-
-The SDK's `workbench-views.ts`, `composer-view.ts` and `workspace-view.ts` define the current workbench contracts. Maka composes conversation navigation, sessions, previews, settings and the composer through ordinary contributions. `assets/composer-ui/` supplies a standalone replacement using the composer contract and resident session controller. The contract also exposes typed completion and checklist sources. The sample needs no Host imports or bindings. Its README explains building it and selecting its target.
-
-For a panel in another instance, call `context.runtime.openPanel({ path, id }, input)`. The selected root registers its presentation with `runtime.handlePanels(handler)`.
-
-## Commands
-
-Commands expose `run({ sessionId, argument? })` and may provide synchronous `enabled(context)`. Returning `false` from `run` declines the invocation. Use `runtime.commandEnabled` for availability and `runtime.invoke` to execute; invocation rechecks availability after loading the provider.
-
-The declaration can include localized `description` and `hint`, `shortcut`, `order`, `trigger` and `takesArgument` alongside its title. `takesArgument: true` requires a trigger. A command consumer such as the composer uses this metadata for discovery, ordering and argument entry; the provider owns its execution behavior.
-
-## Preserve activation state on reload
-
-Every active instance may provide `prepareReload(): Promise<unknown>` on its returned activation. The client pauses input and awaits all active instances before replacing the shared VM. Persist owned drafts and return JSON for transient UI state. On reactivation that JSON is available as `context.restored` when the instance UUID identity and package ID match, including a new revision or configuration of that package. Other instances receive `null`; restoration is independent of the selected root.
-
-If any preparation rejects before replacement, the current UI and bindings remain and input resumes. A new activation failure is reported after replacement. Await durable saves during preparation; NSH cleanup releases subscriptions and resources when the old owner is destroyed.
-
-UI reload reuses the Client, operation journal and Host. Accepted Host work continues with its original operations and receipts. Recover those operations after reload instead of replaying mutations. View unmounting only removes a presentation; activation-owned controllers and drafts can remain alive for its next mount.
-
-## Calling the plugin's Host services
-
-A package may include a Host service and UI that consumes it. Declare the service contract in `application.ui.imports`, then select the actual provider in the UI instance's composition `bindings`. Imports may also select services from other packages. For example, an `echo` import with cardinality `one` is bound to a Host instance's `Echo` export:
-
-```json
-{
-  "bindings": {
-    "echo": [{ "kind": "instance", "path": ["echo-backend"], "export": "Echo" }]
-  }
-}
-```
-
-Place these bindings on `instances.counter`. Every import maps to an array of targets, including cardinality `one`. The source contains separate `echo-backend` and `counter` instances with `usePackage: "host"` and `usePackage: "ui"`; both can select the same immutable package. The import's `contract` is the same declared service contract as the provider's export. Read the Host service example for the contract shape.
-
-The UI uses its declared import name and provider index:
+- **Theme, icons, and toasts (`context.ui`)**: When running inside the workbench, `context.ui` provides `theme` (`isDark()`, reactive semantic `colors`, `radius(n)`, `lineWidth()`), `icon(name, props?)`, and `toast({ tone?, title?, message, durationMs? })`.
+- **Desktop capabilities (`context.desktop`)**: On desktop hosts, `context.desktop` exposes optional `statusItems` (menu-bar items), `systemMetrics`, `leases`, and `keyMapping`. Privileged cross-app features require declaring `application.ui.desktopCapabilities` (`"menuBarItems"` and/or `"keyMapping"`) in `maka.extension.json` and acquiring a lease via `context.desktop.leases.request(...)`.
+- **Assets & localization**: `context.asset(path)` resolves files relative to `application.ui.module` (with `module: "ui/index.js"`, `asset("logo.png")` reads `ui/logo.png`). Use `UiText` (`{ fallback, translations }`) for manifest labels and `context.locale()` for rendered copy.
+- **Calling Host services**: Declare required or optional service contracts in `application.ui.imports` and bind them on the UI instance in the deployment (every import maps to an array of targets, even for `cardinality: { kind: "one" }`):
 
 ```ts
 const echo = context.services.echo[0];
 const message = await echo.query('echo', 'Hello');
 ```
 
-Each service supports `query`, `subscribe`, `mutation` and `beginMutation` according to the bound contract. `context.services[importName][providerIndex]` selects one provider, including imports with cardinality `many`. `context.application` provides the `UiHost` application client using this instance's declared service bindings. Both retain the actual UI consumer's identity, selected providers and original mutation receipts. Trusted code also has the full `context.host` client and `maka/host` capabilities in the shared NSH environment; import bindings establish business routing rather than a sandbox.
+Each `UiService` supports `query`, `subscribe`, `mutation`, and `beginMutation`. `context.application` exposes the `UiHost` client scoped to this instance's bindings, and `context.host` provides the full trusted client.
 
-Bundled business UI creates its internal adapter once with `createHost(context.application)`, passes that Host explicitly to controllers and installs a local `HostProvider` for each package's views. External packages use public SDK methods or typed view inputs directly. These adapters share the native Client, journal and original receipts; they create no replacement mutation owner.
+## Mutation Recovery, Lifecycle, and Cleanup
 
-`mutation` returns `{ operationId, reply }`, including the original `OperationReply`. Use `beginMutation` when progress or cancellation is needed; consume its `next()` events through `finished`. `context.operations.pending()` lists unresolved operations for this UI instance. Recover an existing ID with `context.operations.recover(id)` rather than issuing the mutation again after a disconnect. `abandon(id)` is for an attempt that has not prepared; it does not undo a confirmed effect. See [State and authority](state-and-authority.md).
-
-The client loads the selected root and lazily loads other modules when their contributions are used, calling `activate` under that instance's NSH owner. Register subscriptions and timers with `nsh.cleanup`. Disabling, removing or changing an active instance's package, configuration or service bindings prepares the active instances and refreshes the shared VM. An unrelated deployment revision preserves existing activations. Keep I/O asynchronous and avoid rereading or reparsing an entire conversation during rendering.
-
-`assets/starter/ui.tsx` is the complete root/counter example. Build it with the CLI's NSH bundler. Common NSH components work across terminal pixels, Unicode and desktop; platform-native components need the corresponding backend implementation.
+- `mutation(...)` returns `{ operationId, reply }`; use `beginMutation(...)` when you need progress events or cancellation, consuming `next()` until `null` and handling `{ kind: 'progress', value }`, `{ kind: 'not_dispatched' }`, and `{ kind: 'finished', reply, cleanupError }` (inspect `cleanupError` independently of `reply`).
+- After a disconnect, inspect `context.operations.pending()` and call `context.operations.recover(id)` instead of re-sending the mutation. `abandon(id)` only fences an attempt that never prepared — it never undoes a confirmed effect. See [State, authority & settlement](state-and-authority.md).
+- Register subscriptions and timers with `nsh.cleanup`.
+- The client loads the root immediately and lazily activates other UI instances when their contributions are used. Updating a non-root instance's package, config, or bindings performs an **in-place hot swap** (calling `prepareReload()` only on the affected instance and passing its JSON back via `context.restored`, without resetting the whole VM). A **full shared-VM reload** runs when the selected `root` changes or retired modules reach the VM reload threshold, calling `prepareReload()` on every active instance. Unrelated deployment revisions keep existing activations alive.
+- Keep I/O asynchronous; never reread or reparse full conversation history during render.

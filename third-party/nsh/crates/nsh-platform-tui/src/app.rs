@@ -432,6 +432,7 @@ impl AppView {
     }
 
     fn load_app(&mut self, app: App) -> io::Result<()> {
+        self.environment.color_scheme = self.color_scheme();
         let mut config = EngineConfig::new(app);
         config.viewport = self.size();
         config.environment = self.environment;
@@ -748,8 +749,6 @@ impl AppView {
     pub fn focused_node(&self) -> Option<nsh_core::NodeId> {
         self.keyboard.focused
     }
-
-    /// Current native focus ancestry from focused leaf to `ROOT_ID`.
 
     /// Current terminal cursor position for the active minibuffer or focused editable input.
     pub fn cursor_position(&self) -> Option<Position> {
@@ -1068,6 +1067,31 @@ impl AppView {
         }
         self.appearance_changed = true;
         self.surface.wake.notify();
+    }
+
+    /// The app set its appearance: the engine resolves it itself, over the
+    /// terminal's background.
+    fn app_set_appearance(&mut self, appearance: Appearance) {
+        let background = self.options.capabilities.background;
+        if self.environment.color_scheme != background {
+            self.environment.color_scheme = background;
+            if let Some(control) = self.surface.control() {
+                control.set_environment(self.environment);
+            }
+        }
+        if self.options.appearance != appearance {
+            self.options.appearance = appearance;
+            self.appearance_changed = true;
+            self.surface.wake.notify();
+        }
+    }
+
+    /// Light or dark as shown: the app's or the host's appearance, else the
+    /// terminal's background.
+    fn color_scheme(&self) -> nsh_core::platform::ColorScheme {
+        self.options
+            .appearance
+            .resolve(self.environment.color_scheme)
     }
 
     /// Gives or removes the surface's keyboard focus.
@@ -1806,15 +1830,14 @@ impl AppView {
         };
         if handled == Handled::Ignored
             && let Some(stroke) = stroke
+            && let Some(crate::key_scheme::Action::Quit) = crate::key_scheme::terminal(stroke)
         {
-            if let Some(crate::key_scheme::Action::Quit) = crate::key_scheme::terminal(stroke) {
-                handled = self.keyboard.action(
-                    crate::key_scheme::Action::Quit,
-                    &mut self.tree,
-                    &self.geometry,
-                    &control,
-                );
-            }
+            handled = self.keyboard.action(
+                crate::key_scheme::Action::Quit,
+                &mut self.tree,
+                &self.geometry,
+                &control,
+            );
         }
         if handled == Handled::Yes || (selecting && !self.selection.is_active()) {
             self.surface.wake.notify();
@@ -2555,7 +2578,7 @@ impl AppView {
             }
         }
         if let Some(appearance) = self.tree.appearance.take() {
-            self.set_appearance(appearance);
+            self.app_set_appearance(appearance);
         }
         if self.appearance_changed {
             self.appearance_changed = false;
@@ -2591,9 +2614,8 @@ impl AppView {
                 }
                 now
             });
-            let page =
-                crate::palette::Ground::page(self.environment.color_scheme, capabilities.colors)
-                    .with_ramp(ramp);
+            let page = crate::palette::Ground::page(self.color_scheme(), capabilities.colors)
+                .with_ramp(ramp);
             let bands = crate::palette::Bands::new(capabilities.colors);
             let look = render::Look {
                 cells: self.options.cells,
@@ -2607,8 +2629,7 @@ impl AppView {
                 buffer,
                 area,
                 look,
-                &mut self.hits,
-                &mut self.geometry,
+                (&mut self.hits, &mut self.geometry),
             );
             let scene = crate::selection::Scene {
                 area,
@@ -2729,7 +2750,7 @@ impl AppView {
         if self.options.capabilities.colors == ColorDepth::Monochrome {
             crate::palette::strip_colors(buffer, drawn);
         } else if self.options.capabilities.colors == ColorDepth::TrueColor {
-            crate::palette::brand_accent(buffer, drawn, self.environment.color_scheme);
+            crate::palette::brand_accent(buffer, drawn, self.color_scheme());
         }
         if let (Some(drawing), Some(perf)) = (drawing, &mut self.perf) {
             perf.pending.draw = drawing.elapsed();
@@ -2860,11 +2881,13 @@ mod tests {
 
     fn test_surface() -> (AppView, crossbeam_channel::Receiver<()>) {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let mut options = AppOptions::default();
-        options.wake = Some(Arc::new(move || {
-            let _ = tx.send(());
-        }));
-        options.cache = nsh_engine::CacheOptions::off();
+        let options = AppOptions {
+            wake: Some(Arc::new(move || {
+                let _ = tx.send(());
+            })),
+            cache: nsh_engine::CacheOptions::off(),
+            ..AppOptions::default()
+        };
         (AppView::new(options), rx)
     }
 
@@ -3013,5 +3036,26 @@ mod tests {
         );
         draw_until(&mut view, &mut terminal, &rx, "editable:true focus:enable");
         assert!(view.input_context().is_none());
+    }
+
+    use nsh_core::platform::{Appearance, ColorScheme};
+
+    /// The engine hears the terminal's background, not the appearance the
+    /// app forces over it, which it resolves itself.
+    #[test]
+    fn the_environment_keeps_the_terminals_scheme_under_the_apps() {
+        let mut view = AppView::default();
+        view.options.capabilities.background = ColorScheme::Dark;
+        for (appearance, shown) in [
+            (Appearance::Light, ColorScheme::Light),
+            (Appearance::System, ColorScheme::Dark),
+        ] {
+            view.app_set_appearance(appearance);
+            assert_eq!(view.environment.color_scheme, ColorScheme::Dark);
+            assert_eq!(view.color_scheme(), shown);
+        }
+        // The host's own, which the engine is not told of otherwise.
+        view.set_appearance(Appearance::Light);
+        assert_eq!(view.environment.color_scheme, ColorScheme::Light);
     }
 }

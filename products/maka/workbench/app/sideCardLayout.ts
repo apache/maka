@@ -176,3 +176,208 @@ export function computeFloatingSideCardFrame(
     maxHeight: Math.max(0, containerHeight - top - inset),
   };
 }
+
+export interface FloatingSideCardPosition {
+  left: number;
+  top: number;
+}
+
+export interface FloatingSideCardPlacementInput extends FloatingSideCardFrameInput {
+  containerWidth: number;
+  defaultAnchorWidth?: number;
+  rtl?: boolean;
+  cardWidth: number;
+  position?: FloatingSideCardPosition | null;
+}
+
+export interface FloatingSideCardPlacement extends FloatingSideCardFrame {
+  left: number | null;
+  custom: boolean;
+}
+
+export function computeFloatingSideCardPlacement(
+  input: FloatingSideCardPlacementInput,
+): FloatingSideCardPlacement {
+  const inset = Math.max(0, input.inset ?? SIDE_CARD_EDGE_INSET);
+  const topFloor = Math.max(
+    inset,
+    input.minTop !== undefined && Number.isFinite(input.minTop) ? input.minTop : inset,
+  );
+  const minHeight = Math.max(0, input.minHeight ?? SIDE_CARD_MIN_HEIGHT);
+  const containerWidth =
+    Number.isFinite(input.containerWidth) && input.containerWidth > 0 ? input.containerWidth : 0;
+  const containerHeight =
+    Number.isFinite(input.containerHeight) && input.containerHeight > 0 ? input.containerHeight : 0;
+  const cardWidth = Number.isFinite(input.cardWidth) && input.cardWidth > 0 ? input.cardWidth : 0;
+  const maxLeft = containerWidth > 0 ? Math.max(inset, containerWidth - cardWidth - inset) : 0;
+
+  const customPos =
+    input.position != null &&
+    Number.isFinite(input.position.left) &&
+    Number.isFinite(input.position.top)
+      ? input.position
+      : null;
+
+  if (!customPos) {
+    const frame = computeFloatingSideCardFrame(input);
+    const anchorWidth =
+      input.defaultAnchorWidth !== undefined &&
+      Number.isFinite(input.defaultAnchorWidth) &&
+      input.defaultAnchorWidth > 0
+        ? containerWidth > 0
+          ? Math.min(input.defaultAnchorWidth, containerWidth)
+          : input.defaultAnchorWidth
+        : containerWidth;
+    const rawDefaultLeft = input.rtl
+      ? Math.round(containerWidth - anchorWidth + inset)
+      : Math.round(anchorWidth - cardWidth - inset);
+    const left =
+      containerWidth > 0 && anchorWidth > 0
+        ? Math.min(maxLeft, Math.max(inset, rawDefaultLeft))
+        : null;
+    return { ...frame, left, custom: false };
+  }
+
+  const left =
+    containerWidth > 0 ? Math.min(maxLeft, Math.max(inset, Math.round(customPos.left))) : null;
+
+  if (containerHeight <= 0) {
+    return { left, top: topFloor, bottom: inset, maxHeight: 0, custom: true };
+  }
+
+  const usableHeight = Math.max(0, containerHeight - topFloor - inset);
+  const effectiveMinHeight = Math.min(minHeight, usableHeight);
+  const maxTop = Math.max(topFloor, containerHeight - inset - effectiveMinHeight);
+  const top = Math.min(maxTop, Math.max(topFloor, Math.round(customPos.top)));
+
+  return {
+    left,
+    top,
+    bottom: inset,
+    maxHeight: Math.max(0, containerHeight - top - inset),
+    custom: true,
+  };
+}
+
+export function moveFloatingSideCard(
+  origin: FloatingSideCardPosition,
+  deltaX: number,
+  deltaY: number,
+  bounds: Omit<FloatingSideCardPlacementInput, 'position'>,
+): FloatingSideCardPosition {
+  const next = computeFloatingSideCardPlacement({
+    ...bounds,
+    position: {
+      left: origin.left + deltaX,
+      top: origin.top + deltaY,
+    },
+  });
+  return {
+    left: next.left ?? origin.left,
+    top: next.top,
+  };
+}
+
+export const SIDE_CARD_DRAG_SLOP = 4;
+export const SIDE_CARD_RESET_CLICK_MS = 350;
+export const SIDE_CARD_RESET_CLICK_DISTANCE = 8;
+
+export interface SideCardDragPoint {
+  pageX: number;
+  pageY: number;
+}
+
+export interface SideCardDragControllerOptions {
+  canDrag(): boolean;
+  getPlacement(): FloatingSideCardPlacement;
+  getBounds(): Omit<FloatingSideCardPlacementInput, 'position'>;
+  getCustomPosition(): FloatingSideCardPosition | null;
+  setCustomPosition(position: FloatingSideCardPosition | null): void;
+  setDragging(active: boolean): void;
+  now?(): number;
+}
+
+export function createSideCardDragController(options: SideCardDragControllerOptions) {
+  const now = options.now ?? Date.now;
+  let active: {
+    startPos: FloatingSideCardPosition;
+    startPageX: number;
+    startPageY: number;
+    previousCustom: FloatingSideCardPosition | null;
+    moved: boolean;
+  } | null = null;
+  let lastTap: { time: number; pageX: number; pageY: number } | null = null;
+
+  return {
+    start(point: SideCardDragPoint) {
+      if (!options.canDrag()) return false;
+      const current = options.getPlacement();
+      if (current.left === null) return false;
+      active = {
+        startPos: { left: current.left, top: current.top },
+        startPageX: point.pageX,
+        startPageY: point.pageY,
+        previousCustom: options.getCustomPosition(),
+        moved: false,
+      };
+      options.setDragging(true);
+      return true;
+    },
+    move(point: SideCardDragPoint) {
+      if (!active) return;
+      const dx = point.pageX - active.startPageX;
+      const dy = point.pageY - active.startPageY;
+      if (!active.moved && Math.hypot(dx, dy) > SIDE_CARD_DRAG_SLOP) {
+        active.moved = true;
+        lastTap = null;
+      }
+      if (!active.moved) return;
+      options.setCustomPosition(moveFloatingSideCard(active.startPos, dx, dy, options.getBounds()));
+    },
+    release(point: SideCardDragPoint) {
+      if (!active) return;
+      const finished = active;
+      active = null;
+      options.setDragging(false);
+      if (finished.moved) {
+        const dx = point.pageX - finished.startPageX;
+        const dy = point.pageY - finished.startPageY;
+        options.setCustomPosition(
+          moveFloatingSideCard(finished.startPos, dx, dy, options.getBounds()),
+        );
+        lastTap = null;
+        return;
+      }
+      const time = now();
+      if (
+        finished.previousCustom !== null &&
+        lastTap !== null &&
+        time - lastTap.time <= SIDE_CARD_RESET_CLICK_MS &&
+        Math.hypot(point.pageX - lastTap.pageX, point.pageY - lastTap.pageY) <=
+          SIDE_CARD_RESET_CLICK_DISTANCE
+      ) {
+        options.setCustomPosition(null);
+        lastTap = null;
+      } else {
+        lastTap = { time, pageX: point.pageX, pageY: point.pageY };
+      }
+    },
+    cancel() {
+      if (!active) return;
+      const cancelled = active;
+      active = null;
+      options.setDragging(false);
+      options.setCustomPosition(cancelled.previousCustom);
+    },
+    terminate() {
+      if (!active) return;
+      active = null;
+      options.setDragging(false);
+    },
+    dispose() {
+      active = null;
+      lastTap = null;
+      options.setDragging(false);
+    },
+  };
+}

@@ -32,7 +32,7 @@ import {
   WebView,
   type WebViewRef,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from '../WorkbenchInput';
 import { InlineCallout } from '../Feedback';
 import type { FileView } from '../host';
 import { Icon } from '../Icon';

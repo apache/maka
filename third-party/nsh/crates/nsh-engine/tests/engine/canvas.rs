@@ -729,3 +729,45 @@ fn an_offscreen_canvas_is_refused_where_the_platform_renders_none() {
             .any(|b| crate::components::shows(b, "refused ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"))
     );
 }
+
+#[test]
+fn draw_image_accepts_long_concatenated_rope_strings() {
+    let app = r#"import { Canvas, Path2D, mount } from "nsh";
+
+const payload = "A".repeat(600);
+const prefix = "data:image/png;base64,";
+const tail = "L1 1 ".repeat(120);
+
+mount(() => (
+  <Canvas
+    style={{ width: 64, height: 64 }}
+    draw={(cx) => {
+      // Both template literals and `+` over 512 chars produce QuickJS rope strings.
+      cx.drawImage(`${prefix}${payload}`, 0, 0, 64, 64);
+      cx.drawImage(prefix + payload, 0, 0, 64, 64);
+      cx.fill(new Path2D(`M0 0 ${tail}Z`));
+    }}
+  />
+));
+"#;
+    let (_engine, rx) = start(app);
+    let drawing = drawings(&rx, 1).pop().expect("a drawing");
+    let expected = format!("data:image/png;base64,{}", "A".repeat(600));
+    let uris: Vec<&str> = drawing
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            CanvasOp::DrawImage { image, .. } => Some(image.uri.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uris, [expected.as_str(), expected.as_str()]);
+    assert!(
+        drawing
+            .ops
+            .iter()
+            .any(|op| matches!(op, CanvasOp::Fill(Some(path), _) if !path.is_empty())),
+        "Path2D constructed from a rope string must record its path ops: {:?}",
+        drawing.ops
+    );
+}

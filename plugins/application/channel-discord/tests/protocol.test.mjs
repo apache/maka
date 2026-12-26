@@ -248,3 +248,24 @@ test('fatal Gateway close codes 4004 and 4014 are recognized with readable diagn
   assert.match(protocol.describeFatalGatewayCloseCode(4004), /4004.*Authentication failed/i);
   assert.match(protocol.describeFatalGatewayCloseCode(4014), /4014.*Disallowed intent/i);
 });
+
+test('buildAddReactionRequest and buildRemoveOwnReactionRequest target %F0%9F%91%80/@me', () => {
+  const target = { channelId: '123456', guildId: null, messageId: '987654' };
+  const add = protocol.buildAddReactionRequest('https://discord.com/api/v10', 'tok', target);
+  assert.equal(add.method, 'PUT');
+  assert.equal(
+    add.url,
+    'https://discord.com/api/v10/channels/123456/messages/987654/reactions/%F0%9F%91%80/@me',
+  );
+  const del = protocol.buildRemoveOwnReactionRequest('https://discord.com/api/v10', 'tok', target);
+  assert.equal(del.method, 'DELETE');
+  assert.equal(del.url, add.url);
+  assert.equal(
+    protocol.buildAddReactionRequest('https://discord.com/api/v10', 'tok', {
+      channelId: '123456',
+      guildId: null,
+      messageId: null,
+    }),
+    null,
+  );
+});

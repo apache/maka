@@ -191,8 +191,11 @@ impl Engine {
                 diagnostic: Some(diagnostic.clone()),
             });
             let published = match self.publish(Some(claim), &view, facts, vec![], at).await {
-                Err(RunError::PublicationUncertain { publication, .. }) => {
-                    publication.reconcile(&self.store).await?;
+                Err(RunError::PublicationUncertain {
+                    publication,
+                    source,
+                }) => {
+                    super::witness::settle_result(&self.store, &publication, Err(source)).await?;
                     false
                 }
                 result => result?,
@@ -292,8 +295,11 @@ impl Engine {
                 diagnostic,
             });
             let published = match self.publish(Some(claim), &view, facts, vec![], at).await {
-                Err(RunError::PublicationUncertain { publication, .. }) => {
-                    publication.reconcile(&self.store).await?;
+                Err(RunError::PublicationUncertain {
+                    publication,
+                    source,
+                }) => {
+                    super::witness::settle_result(&self.store, &publication, Err(source)).await?;
                     false
                 }
                 result => result?,

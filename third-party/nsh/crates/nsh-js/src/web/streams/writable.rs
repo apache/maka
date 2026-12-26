@@ -74,7 +74,7 @@ impl Object for CloseSentinel {}
 pub(crate) struct Controller {
     stream: V,
     queue: SizedQueue,
-    signal_controller: V,
+    signal: V,
     started: bool,
     hwm: f64,
     size: V,
@@ -86,7 +86,7 @@ pub(crate) struct Controller {
 trace!(Controller {
     stream,
     queue,
-    signal_controller,
+    signal,
     size,
     write,
     close,
@@ -183,20 +183,19 @@ fn new_stream(cx: Ctx, new_target: Raw) -> R<V> {
 
 /// WritableStreamAbort.
 pub(crate) fn abort_stream(cx: Ctx, s: Raw, reason: Raw) -> R<V> {
-    let (state, signal_controller) = {
+    let (state, signal) = {
         let st = stream(cx, s)?;
         let c = st.controller.clone_ref();
         drop(st);
         (
             state_of(cx, s)?,
-            controller(cx, c.raw())?.signal_controller.clone_ref(),
+            controller(cx, c.raw())?.signal.clone_ref(),
         )
     };
     if matches!(state, WState::Closed | WState::Errored) {
         return js::resolved(cx, js::UNDEFINED);
     }
     // Signal the sink's abort first (it may change the state).
-    let signal = js::get(cx, signal_controller.raw(), "signal")?;
     crate::web::event::abort(cx, signal.raw(), reason)?;
     let state = state_of(cx, s)?;
     if matches!(state, WState::Closed | WState::Errored) {
@@ -835,9 +834,7 @@ fn setup_controller(cx: Ctx, s: Raw, sink: Sink, hwm: f64, size: V) -> R<V> {
         close,
         abort,
     } = sink;
-    let g = js::global(cx);
-    let ac = js::get(cx, g.raw(), "AbortController")?;
-    let signal_controller = js::construct(cx, ac.raw(), &[])?;
+    let signal = crate::web::event::new_signal(cx)?;
     let c = instance(
         cx,
         js::UNDEFINED,
@@ -845,7 +842,7 @@ fn setup_controller(cx: Ctx, s: Raw, sink: Sink, hwm: f64, size: V) -> R<V> {
         Controller {
             stream: V::dup(cx, s),
             queue: SizedQueue::default(),
-            signal_controller,
+            signal,
             started: false,
             hwm,
             size,
@@ -889,8 +886,7 @@ pub(crate) fn new_writable_stream(cx: Ctx, sink: Sink, hwm: f64, size: V) -> R<(
 
 native!(
     fn controller_signal(cx, this, args) {
-        let ac = controller(cx, this)?.signal_controller.clone_ref();
-        js::get(cx, ac.raw(), "signal")
+        Ok(controller(cx, this)?.signal.clone_ref())
     }
 );
 

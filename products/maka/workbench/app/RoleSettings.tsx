@@ -53,8 +53,9 @@ import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import { effortLabel } from './modelSelection';
 import {
-  cardRaisedActiveStyle,
-  cardRaisedHoverStyle,
+  settingsControlActiveStyle,
+  settingsControlHoverStyle,
+  settingsControlSurfaceStyle,
   settingsInset,
   SettingsBody,
   SettingsButton,
@@ -625,17 +626,18 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                 accessibilityLabel={tr('Choose skills')}
                 disabled={props.disabled}
                 style={{
+                  ...settingsControlSurfaceStyle(),
                   minHeight: terminal ? 16 : 28,
+                  ...(terminal ? {} : { height: 28 }),
                   paddingLeft: terminal ? 0 : 10,
-                  paddingRight: terminal ? 0 : 6,
+                  paddingRight: terminal ? 0 : 8,
                   borderRadius: terminal ? radius(8) : radius(PILL),
-                  backgroundColor: terminal ? undefined : C.cardRaised,
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 6,
                 }}
-                hoverStyle={cardRaisedHoverStyle()}
-                activeStyle={cardRaisedActiveStyle()}
+                hoverStyle={settingsControlHoverStyle()}
+                activeStyle={settingsControlActiveStyle()}
                 focusStyle={quietFocusStyle()}
                 disabledStyle={controlDisabledStyle}
               >

@@ -1264,6 +1264,27 @@ fn a_clip_path_hides_its_cells_and_passes_their_clicks_through() {
 }
 
 #[test]
+fn a_polygon_clip_path_shows_the_cells_of_the_rectangle_around_it() {
+    let code = nsh_bundler::compile_module("App.tsx", r#"
+        import { mount, View, Text } from "nsh";
+        mount(() => <View>
+            <View style={{ width: 160, height: 32, clipPath: "polygon(50% 0, 100% 0, 100% 100%, calc(50% + 8px) 100%)" }}>
+                <Text>abcdefghij0123456789</Text>
+            </View>
+            <Text>shown</Text>
+        </View>);
+    "#, &[]).unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "shown");
+    let row: String = (0..20)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_owned())
+        .collect();
+    assert_eq!(row.trim_start(), "0123456789", "{row:?}");
+}
+
+#[test]
 fn right_click_on_inline_link_and_linked_image_opens_link_context_menu() {
     use std::sync::Arc;
 

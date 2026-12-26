@@ -694,6 +694,72 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
 }
 
 #[tokio::test]
+async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(
+        initial.policy.bot_choice_auto_expire,
+        BotChoiceAutoExpire::Off
+    );
+
+    for (rev, value) in [
+        (0, BotChoiceAutoExpire::After24h),
+        (1, BotChoiceAutoExpire::After3d),
+        (2, BotChoiceAutoExpire::After7d),
+    ] {
+        assert_eq!(
+            store.set_bot_choice_auto_expire(rev, value).await.unwrap(),
+            RuntimePolicyMutationResult::Committed { revision: rev + 1 }
+        );
+        assert_eq!(
+            store
+                .runtime_policy()
+                .await
+                .unwrap()
+                .policy
+                .bot_choice_auto_expire,
+            value
+        );
+    }
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .bot_choice_auto_expire,
+        BotChoiceAutoExpire::After7d
+    );
+    assert_eq!(
+        reopened
+            .set_bot_choice_auto_expire(3, BotChoiceAutoExpire::Off)
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 4 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(doc["policy"].get("botChoiceAutoExpire").is_none());
+}
+
+#[tokio::test]
 async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage() {
     use maka_agent_facts::configuration::policy::{
         DictationPolicy, DictationProtocol, DictationTarget,
