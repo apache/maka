@@ -30,7 +30,7 @@ import { specComponentRegistry } from './spec/components.tsx';
 import { SpecRenderer } from './spec/runtime.tsx';
 import { SpecSession } from './spec/session.ts';
 import { SpecProblem } from './spec/SpecProblem';
-import { repairSpec } from './spec/repair.ts';
+import { repairSpec, validateRepair, type RepairContext } from './spec/repair.ts';
 import { errorMessage } from './text-value';
 import {
   ActionButton,
@@ -109,6 +109,7 @@ function FailedSpec(props: {
   source: string;
   reason: string;
   sessionId?: string;
+  repairContext?(): RepairContext;
   apply(source: string): void;
 }) {
   const host = useOptionalHost();
@@ -138,6 +139,7 @@ function FailedSpec(props: {
         props.sessionId,
         props.source,
         props.reason,
+        props.repairContext?.(),
         controller.signal,
       );
       if (!controller.signal.aborted) props.apply(result);
@@ -183,9 +185,10 @@ export function SpecView(props: {
   source(): string;
   streaming?(): boolean;
   sessionId?: string;
+  repairContext?(): RepairContext;
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
 }) {
-  const session = new SpecSession();
+  let session = new SpecSession();
   const source = computed(() => props.source());
   const streaming = computed(() => props.streaming?.() ?? false);
   const card = linkedSignal(() => {
@@ -221,9 +224,14 @@ export function SpecView(props: {
           source={card().text}
           reason={reason()}
           sessionId={card().sessionId}
+          repairContext={props.repairContext}
           apply={(text) => {
-            const frame = session.ingest(text, false);
+            const candidate = new SpecSession();
+            const frame = candidate.ingest(text, false);
             if (frame.kind === 'error') throw new Error(frame.reason);
+            if (frame.kind !== 'ready') throw new Error('Incomplete repair');
+            validateRepair(frame.spec);
+            session = candidate;
             card.set({ text, sessionId: props.sessionId, frame });
           }}
         />

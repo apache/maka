@@ -60,6 +60,7 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
 export { BotWorking } from './BotWorking';
+import { repairContext } from './spec/repair.ts';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
@@ -107,6 +108,7 @@ import {
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
 export function BotReply(props: {
   messages: () => BotTranscriptMessage[];
+  originalRequest?(): string | undefined;
   bindToc?: BindTextViewToc;
   sessionId?: string;
   imageSession?(target: string): string;
@@ -273,6 +275,8 @@ export function BotReply(props: {
                     {(seg) => {
                       const initialSeg = seg();
                       const segKey = initialSeg.key;
+                      const context = () =>
+                        repairContext(segments(), segKey, props.originalRequest?.());
                       const matchKey = `${message().sequence}:${segKey}`;
                       cleanup(() => {
                         if (segmentMatches.delete(matchKey)) reportMatches();
@@ -342,6 +346,7 @@ export function BotReply(props: {
                                         <ThemeCard source={() => node.text ?? ''} />
                                       ) : node.name === 'spec' ? (
                                         <SpecView
+                                          repairContext={context}
                                           source={() => node.text ?? ''}
                                           sessionId={props.sessionId}
                                           openLink={props.openLink}
@@ -503,6 +508,7 @@ export function BotReply(props: {
                             trigger={
                               <View>
                                 <SpecView
+                                  repairContext={context}
                                   source={() => {
                                     const current = seg();
                                     return current.kind === 'spec' ? current.source : '';
