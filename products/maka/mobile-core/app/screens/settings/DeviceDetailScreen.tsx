@@ -120,7 +120,8 @@ export function DeviceDetailScreen(props: {
   const handleConnect = (withRelayToken = false) =>
     run('connection', async () => {
       if (hostConnectionProgress(props.rootId)) return;
-      if (!withRelayToken && host()?.mirrored && !conn()) return retryDisconnectedHosts(props.rootId);
+      if (!withRelayToken && host()?.mirrored && !conn())
+        return retryDisconnectedHosts(props.rootId);
       const resolvedRelayUrl = relayUrl().trim() || relays()[0]?.url || '';
       const ok = await connectSavedHost(
         props.rootId,
