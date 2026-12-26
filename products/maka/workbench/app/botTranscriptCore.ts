@@ -66,6 +66,8 @@ export type BotTranscriptMessage = {
   turnId?: string;
   /** Structured worker session id when this message reports a background worker. */
   workerSessionId?: string | null;
+  /** Optional user message id in this Bot session that this message explicitly replies to. */
+  replyToMessageId?: string | null;
 };
 
 export const botPartPrefix = (sequence: number) => `${sequence}:`;
@@ -89,6 +91,60 @@ export function botTurnReply(messages: readonly BotTranscriptMessage[]): string 
   return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
 }
 
+const REPLY_EXCERPT_MAX_CHARS = 120;
+
+export function parseBotMessageSequence(sourceMessageId?: string | null): number | null {
+  if (!sourceMessageId) return null;
+  const match = /^bot\/(\d+)$/.exec(sourceMessageId.trim());
+  if (!match) return null;
+  const sequence = Number(match[1]);
+  return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
+}
+
+/** Produce a compact single-line summary for reply excerpts (avoids re-rendering full code blocks). */
+export function summarizeTextExcerpt(raw: string, maxChars = REPLY_EXCERPT_MAX_CHARS): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const lines = trimmed.split(/\r\n|\r|\n/);
+  const firstNonEmptyIdx = lines.findIndex((line) => line.trim().length > 0);
+  if (firstNonEmptyIdx < 0) return '';
+  const firstLine = lines[firstNonEmptyIdx]!.trim();
+  const fenceMatch = /^(`{3,}|~{3,})\s*([^\s`~]*)/.exec(firstLine);
+  if (fenceMatch) {
+    const lang = fenceMatch[2]?.trim() || 'code';
+    const nextCodeLine =
+      lines
+        .slice(firstNonEmptyIdx + 1)
+        .find((line) => line.trim().length > 0 && !/^(`{3,}|~{3,})\s*$/.test(line.trim()))
+        ?.trim() ?? '';
+    const summary = nextCodeLine ? `${lang}: ${nextCodeLine}` : `[${lang}]`;
+    return summary.length > maxChars ? `${summary.slice(0, maxChars - 1).trimEnd()}…` : summary;
+  }
+  const cleaned = firstLine
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^>\s?/, '')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const candidate = cleaned || firstLine.replace(/\s+/g, ' ').trim();
+  return candidate.length > maxChars ? `${candidate.slice(0, maxChars - 1).trimEnd()}…` : candidate;
+}
+
+export function summarizeBotReplyExcerpt(message: BotTranscriptMessage): string {
+  const textSummary = summarizeTextExcerpt(message.text);
+  if (textSummary) return textSummary;
+  if (message.choices?.prompt?.trim()) {
+    return summarizeTextExcerpt(message.choices.prompt);
+  }
+  const atts = message.attachments;
+  if (atts && atts.length > 0) {
+    return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
+  }
+  return '';
+}
+
 export function quoteBotMessage(
   message: BotTranscriptMessage,
   sessionId: string,
@@ -102,6 +158,32 @@ export function quoteBotMessage(
     sourceMessageId: `bot/${message.sequence}`,
     sourceTurnId: message.turnId,
     source: { sessionId, sessionName: name, capturedAt: at, truncated: false },
+  };
+}
+
+export function replyToBotMessage(
+  message: BotTranscriptMessage,
+  sessionId: string,
+  name: string,
+  at: number,
+  workerTitle?: string,
+): QuoteRef | null {
+  const excerpt = summarizeBotReplyExcerpt(message);
+  if (!excerpt) return null;
+  const fullText = message.text.trim() || excerpt;
+  const label = workerTitle?.trim() ? `${name} · ${workerTitle.trim()}` : name;
+  return {
+    text: excerpt,
+    label,
+    sourceMessageId: `bot/${message.sequence}`,
+    sourceTurnId: message.turnId,
+    isReply: true,
+    source: {
+      sessionId,
+      sessionName: name,
+      capturedAt: at,
+      truncated: excerpt !== fullText,
+    },
   };
 }
 

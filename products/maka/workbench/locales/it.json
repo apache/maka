@@ -5197,5 +5197,8 @@
   "This revokes both direct pairing and server access for this device immediately. To reconnect, pair or invite it again.": "Questo revoca immediatamente sia l'abbinamento diretto sia l'accesso al server per questo dispositivo. Per riconnetterlo, abbinalo o invitalo di nuovo.",
   "Running · Same-network QR, web console, and computer invitations": "Attivo · QR sulla stessa rete, console web e inviti per computer",
   "Stopped · Turn on to accept connections on your local network": "Fermo · Attivalo per accettare connessioni sulla rete locale",
-  "Remote Access is connecting…": "Connessione accesso remoto…"
+  "Remote Access is connecting…": "Connessione accesso remoto…",
+  "Original message": "Original message",
+  "Original message is unavailable": "Original message is unavailable",
+  "Return to previous position": "Return to previous position"
 }

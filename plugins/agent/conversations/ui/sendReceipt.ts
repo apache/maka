@@ -180,12 +180,30 @@ export function reloadedDraftQuotes(previous: QuoteRef[], current: QuoteRef[], s
 export function sameQuoteSource(left: QuoteRef, right: QuoteRef): boolean {
   if (left.transcript || right.transcript) return left.transcript?.id === right.transcript?.id;
   return (
+    Boolean(left.isReply) === Boolean(right.isReply) &&
     left.text === right.text &&
     (left.label ?? '') === (right.label ?? '') &&
     (left.sourceMessageId ?? '') === (right.sourceMessageId ?? '') &&
     (left.sourceTurnId ?? '') === (right.sourceTurnId ?? '') &&
     (left.source?.sessionId ?? '') === (right.source?.sessionId ?? '')
   );
+}
+
+/**
+ * Set or replace the single active reply target without disturbing ordinary quotes,
+ * draft text, or attachments. Places the reply at index 0.
+ */
+export function setDraftReplyQuote(
+  current: QuoteRef[],
+  reply: QuoteRef,
+  restoring: readonly QuoteRef[],
+): { quotes: QuoteRef[]; index: number } | null {
+  const normalized: QuoteRef = { ...reply, isReply: true };
+  const others = current.filter((item) => !item.isReply);
+  const next = [normalized, ...others];
+  return draftQuoteLimit(restoredDraftQuotes(next, restoring)) === null
+    ? { quotes: next, index: 0 }
+    : null;
 }
 
 /**

@@ -25,8 +25,12 @@ import {
   createBotTranscriptCore,
   describeBotReplyMessages,
   groupBotReplyMessages,
+  parseBotMessageSequence,
+  replyToBotMessage,
   shouldAcknowledgeBotReply,
+  summarizeBotReplyExcerpt,
 } from '../app/botTranscriptCore.ts';
+import { setDraftReplyQuote } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import {
   bakaUserMessagePreviewLines,
   hasHardLineOverflow,
@@ -796,4 +800,72 @@ test('native onTextLayout overflow helper handles proportional CJK, wide Latin, 
     normalizeUserMessagePreviewText('See [release notes](https://example.com/a/very/long/url)'),
     'See release notes',
   );
+});
+
+test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuote replaces only the reply target', () => {
+  assert.equal(parseBotMessageSequence('bot/42'), 42);
+  assert.equal(parseBotMessageSequence('bot/0'), null);
+  assert.equal(parseBotMessageSequence('msg-42'), null);
+
+  const codeMsg = {
+    sequence: 4,
+    messageId: 'm4',
+    index: 0,
+    text: '```ts\nconst ok = true;\nconsole.log(ok);\n```',
+    at: 1000,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(codeMsg), 'ts: const ok = true;');
+
+  const attMsg = {
+    sequence: 5,
+    messageId: 'm5',
+    index: 0,
+    text: '',
+    attachments: [
+      { id: 'a1', name: 'report.pdf', mimeType: 'application/pdf', bytes: 10, kind: 'file' },
+    ],
+    at: 1001,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(attMsg), '[report.pdf]');
+
+  const choiceMsg = {
+    sequence: 6,
+    messageId: 'm6',
+    index: 0,
+    text: '',
+    choices: {
+      id: 'c1',
+      prompt: '确认发布到生产环境吗？',
+      mode: 'single',
+      options: [],
+      allowOther: false,
+    },
+    at: 1002,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(choiceMsg), '确认发布到生产环境吗？');
+
+  const reply1 = replyToBotMessage(codeMsg, 'bot-session', 'Baka', 2000, '检查运行环境');
+  assert.ok(reply1);
+  assert.equal(reply1.isReply, true);
+  assert.equal(reply1.sourceMessageId, 'bot/4');
+  assert.equal(reply1.label, 'Baka · 检查运行环境');
+
+  const ordinaryQuote = { text: 'ordinary passage', label: 'Doc', note: 'keep this note' };
+  const afterFirst = setDraftReplyQuote([ordinaryQuote], reply1, []);
+  assert.ok(afterFirst);
+  assert.equal(afterFirst.quotes.length, 2);
+  assert.equal(afterFirst.quotes[0].sourceMessageId, 'bot/4');
+  assert.equal(afterFirst.quotes[1].note, 'keep this note');
+
+  // Switching reply target replaces only the reply entry and keeps ordinary quotes intact.
+  const reply2 = replyToBotMessage(choiceMsg, 'bot-session', 'Baka', 2001);
+  assert.ok(reply2);
+  const afterSecond = setDraftReplyQuote(afterFirst.quotes, reply2, []);
+  assert.ok(afterSecond);
+  assert.equal(afterSecond.quotes.length, 2);
+  assert.equal(afterSecond.quotes[0].sourceMessageId, 'bot/6');
+  assert.equal(afterSecond.quotes[1].text, 'ordinary passage');
 });

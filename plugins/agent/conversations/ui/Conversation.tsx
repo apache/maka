@@ -30,6 +30,7 @@ import type { ForwardDestinations, ForwardTarget } from './forwardMessages';
 import {
   draftQuoteLimit,
   appendDistinctDraftQuotes,
+  setDraftReplyQuote,
   updateDraftQuoteNote,
   upsertDraftQuote,
   confirmAfterProjectMcp,
@@ -164,6 +165,7 @@ import {
   type SendOperation,
   type ScopedHost,
 } from '../../../../products/maka/workbench/app/host';
+import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
   Button,
   animateDisclosure,
@@ -171,8 +173,13 @@ import {
   IconButton,
   C,
   Header,
+  floatingStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
   ViewSegment,
   ViewSegmentGroup,
   captionTextStyle,
@@ -350,11 +357,18 @@ import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app
 import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
   botOutlineSources,
+  parseBotMessageSequence,
   quoteBotMessage,
+  replyToBotMessage,
   reportedImageSession,
   shouldAcknowledgeBotReply,
+  summarizeTextExcerpt,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
-import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  HistoryQuote,
+  QuoteRef,
+  StageActiveContext,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { buildStageContextPayload } from '../../../../products/maka/workbench/app/stage/resources';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
@@ -1100,6 +1114,12 @@ export function Conversation(props: ConversationProps) {
   let historyLayoutMeasured = false;
   let historyScrollInput: 'idle' | 'pending' | 'dragging' = 'idle';
   const highlightedAnchor = signal<string | null>(null);
+  const highlightedBotSequence = signal<number | null>(null);
+  let botSequenceHighlight: ReturnType<typeof setTimeout> | undefined;
+  const returnJumpOffset = signal<number | null>(null);
+  cleanup(() => {
+    clearTimeout(botSequenceHighlight);
+  });
   let anchorHighlight: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(anchorHighlight));
   const innerReader = signal<string | null>(null);
@@ -5494,6 +5514,128 @@ export function Conversation(props: ConversationProps) {
     props.focusComposer();
     return true;
   };
+  const replyBotMessage = (
+    turnId: string,
+    message: BotTranscriptMessage,
+    workerTitle?: string,
+  ): boolean => {
+    if (!canEditDraft()) return false;
+    const built = replyToBotMessage(message, sessionId, tr('Baka'), Date.now(), workerTitle);
+    if (!built) return false;
+    const replyQuote = built.sourceTurnId ? built : { ...built, sourceTurnId: turnId };
+    const result = setDraftReplyQuote(quotes(), replyQuote, restoringQuotes);
+    if (!result) {
+      notice.set(tr('Too many quotes'));
+      return false;
+    }
+    quotes.set(result.quotes);
+    changeDraft(draft());
+    props.focusComposer();
+    return true;
+  };
+  const resolveUserReplyTarget = (messageId: string) => {
+    const found = rows().find((row) => row.role === 'user' && row.messageId === messageId);
+    if (!found) {
+      return {
+        label: tr('You'),
+        excerpt: tr('Original message'),
+        available: false,
+      };
+    }
+    const textExcerpt = summarizeTextExcerpt(found.text);
+    const attachmentFallback =
+      found.attachments && found.attachments.length > 0
+        ? found.attachments.length === 1
+          ? `[${found.attachments[0]!.name}]`
+          : `[${found.attachments[0]!.name} +${found.attachments.length - 1}]`
+        : '';
+    return {
+      label: tr('You'),
+      excerpt: textExcerpt || attachmentFallback || tr('Original message'),
+      available: true,
+    };
+  };
+  const findLoadedBotSequence = (sequence: number): string | null => {
+    for (const [turnId, list] of bot.turns()) {
+      if (list.some((item) => item.sequence === sequence)) return turnId;
+    }
+    return null;
+  };
+  const jumpToUserMessageById = async (messageId: string) => {
+    if (!alive || !messageId) return;
+    const savedOffset = historyOffset;
+    const findUserKey = () => {
+      const row = rows().find((item) => item.role === 'user' && item.messageId === messageId);
+      if (!row || !row.position) return null;
+      const key = historyRowKey(row.position);
+      return displayKeys().includes(key) ? key : null;
+    };
+    let targetKey = findUserKey();
+    for (let page = 0; !targetKey && alive && page < 30; page++) {
+      if (!historyWindow()?.before) break;
+      const loaded = await loadOlder();
+      if (!loaded) break;
+      targetKey = findUserKey();
+    }
+    if (!alive) return;
+    if (!targetKey || !showAnchor(targetKey, true)) {
+      notice.set(tr('Original message is unavailable'));
+      return;
+    }
+    returnJumpOffset.set(savedOffset);
+  };
+  const jumpToQuoteTarget = async (quote: QuoteRef | HistoryQuote) => {
+    if (!alive) return;
+    const sourceSessionId =
+      'source' in quote ? quote.source?.sessionId : (quote as HistoryQuote).sourceSessionId;
+    if (sourceSessionId && sourceSessionId !== sessionId) {
+      notice.set(tr('Original message is unavailable'));
+      return;
+    }
+    const sourceMessageId = quote.sourceMessageId;
+    const seq = parseBotMessageSequence(sourceMessageId);
+    if (seq !== null) {
+      const savedOffset = historyOffset;
+      let targetTurnId = findLoadedBotSequence(seq);
+      for (let page = 0; !targetTurnId && alive && page < 30; page++) {
+        if (!bot.hasMoreBefore()) break;
+        const loaded = await bot.loadOlder();
+        if (!loaded) break;
+        targetTurnId = findLoadedBotSequence(seq);
+      }
+      if (!alive) return;
+      if (!targetTurnId) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      // Verify the exact sequence exists in that turn (never jump to a sibling message).
+      const exactExists = bot.forTurn(targetTurnId).some((item) => item.sequence === seq);
+      if (!exactExists) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      const turnAnchor = `bot/${targetTurnId}`;
+      for (let page = 0; !displayKeys().includes(turnAnchor) && alive && page < 30; page++) {
+        if (!historyWindow()?.before) break;
+        const loaded = await loadOlder();
+        if (!loaded) break;
+      }
+      if (!alive || !showAnchor(turnAnchor, false)) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      clearTimeout(botSequenceHighlight);
+      highlightedBotSequence.set(seq);
+      botSequenceHighlight = setTimeout(() => {
+        if (alive) highlightedBotSequence.set(null);
+      }, 1800);
+      returnJumpOffset.set(savedOffset);
+      return;
+    }
+    if (sourceMessageId) {
+      await jumpToUserMessageById(sourceMessageId);
+    }
+  };
   const commentDraft = (quote: QuoteRef) => {
     if (!canEditDraft() || !quote.text.trim()) return false;
     const result = upsertDraftQuote(quotes(), quote, restoringQuotes);
@@ -8699,6 +8841,7 @@ export function Conversation(props: ConversationProps) {
     setQuoteNote,
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
+    jumpToQuote: (quote) => void jumpToQuoteTarget(quote),
     selectionAskMode,
     selectingMessages: exportSelectionActive,
     canReceiveForward,
@@ -10125,6 +10268,12 @@ export function Conversation(props: ConversationProps) {
                     : undefined
                 }
                 quote={(message, text) => quoteDraft(buildBotQuote(initial.turnId, message, text))}
+                reply={(message, workerTitle) =>
+                  replyBotMessage(initial.turnId, message, workerTitle)
+                }
+                highlightedSequence={highlightedBotSequence}
+                resolveReplyTarget={resolveUserReplyTarget}
+                onJumpToUserMessage={(messageId) => void jumpToUserMessageById(messageId)}
                 comment={(message, text) =>
                   commentDraft(buildBotQuote(initial.turnId, message, text))
                 }
@@ -10167,6 +10316,7 @@ export function Conversation(props: ConversationProps) {
                     .map((quote, index) => ({ quote, index }))
                     .filter(
                       ({ quote }) =>
+                        !quote.isReply &&
                         quoteFromSession(quote, sessionId) &&
                         (quote.sourceMessageId
                           ? quote.sourceMessageId === messageId
@@ -10362,6 +10512,7 @@ export function Conversation(props: ConversationProps) {
                   .map((quote, index) => ({ quote, index }))
                   .filter(
                     ({ quote }) =>
+                      !quote.isReply &&
                       quoteFromSession(quote, sessionId) &&
                       (quote.sourceMessageId
                         ? row.messageId === quote.sourceMessageId
@@ -10393,6 +10544,7 @@ export function Conversation(props: ConversationProps) {
               }}
               quoteMessage={quoteDraft}
               commentMessage={commentDraft}
+              onJumpToQuote={(quote) => void jumpToQuoteTarget(quote)}
               askSelection={
                 sideActions
                   ? (row, passage, anchorTop) => sideActions.ask(row, passage, anchorTop)
@@ -11184,6 +11336,47 @@ export function Conversation(props: ConversationProps) {
                 { pointerEvents: 'box-none' },
               ]}
             >
+              <If when={returnJumpOffset() !== null && platform.idiom !== 'terminal'}>
+                <View
+                  style={[
+                    {
+                      position: 'absolute',
+                      right: 16,
+                      bottom: 12,
+                      zIndex: 25,
+                    },
+                    { pointerEvents: 'box-none' },
+                  ]}
+                >
+                  <Button
+                    accessibilityLabel={tr('Return to previous position')}
+                    onPress={() => {
+                      const target = returnJumpOffset();
+                      returnJumpOffset.set(null);
+                      if (target !== null) {
+                        list?.scrollToOffset({ offset: target, animated: !reduceMotion() });
+                      }
+                    }}
+                    style={{
+                      ...floatingStyle(),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      paddingHorizontal: 10,
+                      paddingVertical: 5,
+                      borderRadius: radius(999),
+                    }}
+                    hoverStyle={quietHoverStyle()}
+                    activeStyle={quietActiveStyle()}
+                    focusStyle={quietFocusStyle()}
+                  >
+                    <Icon name="undo" size={13} color={C.secondary} />
+                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                      {tr('Return to previous position')}
+                    </Text>
+                  </Button>
+                </View>
+              </If>
               <ReturnToLatest
                 visible={
                   awayFromLatest() ||
@@ -11191,6 +11384,7 @@ export function Conversation(props: ConversationProps) {
                 }
                 paused={pausedAtEnd()}
                 activate={inputAction(() => {
+                  returnJumpOffset.set(null);
                   turnToc.cancelPendingJump();
                   ownHandle.jumpLatest(null);
                 }, null)}

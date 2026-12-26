@@ -10085,6 +10085,11 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
    * from structured attribution (never guessed from text, title, or ordering).
    */
   workerSessionId?: string | null;
+  /**
+   * Optional user message ID in this Bot session that this message explicitly replies to.
+   * Host-validated at publish time; omitted for ordinary adjacent Q&A.
+   */
+  replyToMessageId?: string | null;
 }
 /**
  * One attachment delivered by the Bot inside a `SendUser` message.
@@ -11320,6 +11325,11 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
    * from structured attribution (never guessed from text, title, or ordering).
    */
   workerSessionId?: string | null;
+  /**
+   * Optional user message ID in this Bot session that this message explicitly replies to.
+   * Host-validated at publish time; omitted for ordinary adjacent Q&A.
+   */
+  replyToMessageId?: string | null;
 }
 /**
  * One attachment delivered by the Bot inside a `SendUser` message.
@@ -12764,6 +12774,11 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
    * from structured attribution (never guessed from text, title, or ordering).
    */
   workerSessionId?: string | null;
+  /**
+   * Optional user message ID in this Bot session that this message explicitly replies to.
+   * Host-validated at publish time; omitted for ordinary adjacent Q&A.
+   */
+  replyToMessageId?: string | null;
 }
 /**
  * One attachment delivered by the Bot inside a `SendUser` message.

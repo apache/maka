@@ -71,6 +71,10 @@ pub struct QuoteRef {
     pub note: Option<QuoteNote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<Box<super::ForwardedTranscript>>,
+    /// True when this quote represents a single-target direct reply to a specific message
+    /// (distinct from ordinary multi-passage quotes and comments).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_reply: bool,
 }
 
 /// Display provenance of an immutable excerpt, never authority to read its source.

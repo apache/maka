@@ -29,9 +29,15 @@ import {
   C,
   captionTextStyle,
   IconButton,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
   radius,
+  singleLineText,
   fontSizes,
+  fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
+import { Icon } from '../../../../products/maka/workbench/app/Icon';
 
 const quoteLabel = (quote: QuoteRef) => quote.label || quote.source?.sessionName || '';
 const quoteKey = (quote: QuoteRef) =>
@@ -249,46 +255,147 @@ function DraftQuoteItem(props: {
 export function DraftQuotes(props: {
   owner: Pick<
     ComposerSession,
-    'quotes' | 'editable' | 'removeQuote' | 'setQuoteNote' | 'focusedQuote' | 'focusQuote'
+    | 'quotes'
+    | 'editable'
+    | 'removeQuote'
+    | 'setQuoteNote'
+    | 'focusedQuote'
+    | 'focusQuote'
+    | 'jumpToQuote'
   >;
   focusEditor(): void;
   send?(): void;
 }) {
+  const replyEntry = () => {
+    const list = props.owner.quotes();
+    const index = list.findIndex((quote) => Boolean(quote.isReply));
+    return index >= 0 ? { index, quote: list[index]! } : null;
+  };
+  const regularEntries = () => {
+    const counts = new Map<string, number>();
+    const items: { key: string; quote: QuoteRef; index: number }[] = [];
+    props.owner.quotes().forEach((quote, index) => {
+      if (quote.isReply) return;
+      const base = quoteKey(quote);
+      const ord = counts.get(base) ?? 0;
+      counts.set(base, ord + 1);
+      items.push({ key: `${base}#${ord}`, quote, index });
+    });
+    return items;
+  };
   return (
     <If when={props.owner.quotes().length > 0}>
-      <Scroll style={{ maxHeight: 220, flexGrow: 0 }}>
-        <View style={{ gap: 6 }}>
-          <Each
-            of={(() => {
-              const counts = new Map<string, number>();
-              return props.owner.quotes().map((quote) => {
-                const base = quoteKey(quote);
-                const ord = counts.get(base) ?? 0;
-                counts.set(base, ord + 1);
-                return { key: `${base}#${ord}`, quote };
-              });
-            })()}
-            key={(entry) => entry.key}
-          >
-            {(entry, index) => (
-              <DraftQuoteItem
-                quote={() => entry().quote}
-                index={index}
-                editable={props.owner.editable}
-                focused={() => props.owner.focusedQuote?.() === index()}
-                onRequestFocus={() => props.owner.focusQuote?.(index())}
-                onClearFocus={() => {
-                  if (props.owner.focusedQuote?.() === index()) props.owner.focusQuote?.(null);
+      <View style={{ gap: 6 }}>
+        <If when={replyEntry() !== null}>
+          {() => {
+            const current = () => replyEntry()!;
+            const label = () => quoteLabel(current().quote);
+            return (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  paddingLeft: 8,
+                  paddingRight: 2,
+                  paddingVertical: 3,
+                  borderLeftWidth: 2,
+                  borderLeftColor: C.accent,
+                  borderRadius: radius(6),
                 }}
-                onNoteChange={(note) => props.owner.setQuoteNote(index(), note)}
-                onRemove={() => props.owner.removeQuote(index())}
-                focusEditor={props.focusEditor}
-                send={props.send}
-              />
-            )}
-          </Each>
-        </View>
-      </Scroll>
+              >
+                <Button
+                  accessibilityLabel={
+                    label()
+                      ? `${tr('Reply')} ${label()}: ${current().quote.text}`
+                      : `${tr('Reply')}: ${current().quote.text}`
+                  }
+                  onPress={() => props.owner.jumpToQuote?.(current().quote)}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingVertical: 1,
+                    paddingHorizontal: 2,
+                    borderRadius: radius(4),
+                  }}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="reply" size={13} color={C.secondary} />
+                  <Text
+                    style={[
+                      {
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        fontWeight: fontWeights.medium,
+                        color: C.secondary,
+                        flexShrink: 0,
+                      },
+                      singleLineText,
+                    ]}
+                  >
+                    {label() ? `${tr('Reply')} ${label()}` : tr('Reply')}
+                  </Text>
+                  <Text
+                    style={[
+                      {
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        color: C.muted,
+                        flex: 1,
+                        minWidth: 0,
+                      },
+                      singleLineText,
+                    ]}
+                  >
+                    {current().quote.text}
+                  </Text>
+                </Button>
+                <IconButton
+                  compact
+                  label={tr('Cancel reply')}
+                  icon="close"
+                  disabled={!props.owner.editable()}
+                  onPress={() => {
+                    const entry = replyEntry();
+                    if (entry) props.owner.removeQuote(entry.index);
+                    props.focusEditor();
+                  }}
+                />
+              </View>
+            );
+          }}
+        </If>
+        <If when={regularEntries().length > 0}>
+          <Scroll style={{ maxHeight: 220, flexGrow: 0 }}>
+            <View style={{ gap: 6 }}>
+              <Each of={regularEntries()} key={(entry) => entry.key}>
+                {(entry) => (
+                  <DraftQuoteItem
+                    quote={() => entry().quote}
+                    index={() => entry().index}
+                    editable={props.owner.editable}
+                    focused={() => props.owner.focusedQuote?.() === entry().index}
+                    onRequestFocus={() => props.owner.focusQuote?.(entry().index)}
+                    onClearFocus={() => {
+                      if (props.owner.focusedQuote?.() === entry().index)
+                        props.owner.focusQuote?.(null);
+                    }}
+                    onNoteChange={(note) => props.owner.setQuoteNote(entry().index, note)}
+                    onRemove={() => props.owner.removeQuote(entry().index)}
+                    focusEditor={props.focusEditor}
+                    send={props.send}
+                  />
+                )}
+              </Each>
+            </View>
+          </Scroll>
+        </If>
+      </View>
     </If>
   );
 }

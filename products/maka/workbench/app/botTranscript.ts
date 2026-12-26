@@ -28,8 +28,12 @@ export {
   botTurnActivity,
   botTurnEnding,
   botTurnStartTimestamps,
+  parseBotMessageSequence,
+  replyToBotMessage,
   reportedWorker,
   rowStartTimestamp,
+  summarizeBotReplyExcerpt,
+  summarizeTextExcerpt,
 } from './botTranscriptCore';
 export type { ActiveWorker } from './botTranscriptCore';
 

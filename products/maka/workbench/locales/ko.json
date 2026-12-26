@@ -5197,5 +5197,8 @@
   "This revokes both direct pairing and server access for this device immediately. To reconnect, pair or invite it again.": "이 기기의 직접 페어링과 서버 접근 권한이 모두 즉시 취소됩니다. 다시 연결하려면 페어링하거나 새로 초대하세요.",
   "Running · Same-network QR, web console, and computer invitations": "실행 중 · 같은 네트워크 QR, 웹 콘솔 및 컴퓨터 초대 지원",
   "Stopped · Turn on to accept connections on your local network": "중지됨 · 켜면 같은 네트워크에서의 연결을 허용합니다",
-  "Remote Access is connecting…": "원격 연결 중…"
+  "Remote Access is connecting…": "원격 연결 중…",
+  "Original message": "Original message",
+  "Original message is unavailable": "Original message is unavailable",
+  "Return to previous position": "Return to previous position"
 }

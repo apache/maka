@@ -120,10 +120,20 @@ impl Owner {
                 }
             },
         };
+        let generated_message_id = maka_operation_id::message_id(key);
+        let mut message = message;
+        if origin.is_none() && self.is_bot_session(session).await.unwrap_or(false) {
+            message
+                .display_text
+                .get_or_insert_with(|| message.text.clone());
+            message
+                .text
+                .insert_str(0, &format!("[userMessageId: {generated_message_id}]\n"));
+        }
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin,
-                message_id: maka_operation_id::message_id(key),
+                message_id: generated_message_id,
                 submitted_content_digest: unprepared
                     .content_digest()
                     .map_err(|_| "agent_message_invalid")?,

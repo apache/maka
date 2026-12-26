@@ -1299,6 +1299,7 @@ impl Owner {
             source_turn_id: message.turn_id.clone(),
             source: None,
             note: None,
+            is_reply: false,
         };
 
         let send_input = Send {
@@ -2581,6 +2582,7 @@ mod tests {
             at: 1700000000001,
             turn_id: Some("turn-1".into()),
             worker_session_id: None,
+            reply_to_message_id: None,
         };
         assert_eq!(preview_message(&choice_only), "Deploy to production?");
     }
