@@ -80,8 +80,6 @@ export function DiffScreen(props: {
       title={fileName()}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
-      headerTransparent
-      headerBackgroundOnScroll
       header={<ScreenHeader title={fileName()} backLabel={tr('Changes')} onBack={props.onBack} />}
     >
       <DiffContent />
@@ -195,11 +193,9 @@ export function DiffScreen(props: {
       <View style={{ flex: 1, backgroundColor: token('canvas') }}>
         <View
           style={{
-            paddingHorizontal: 12,
-            minHeight: 20,
-            marginTop: insets().top,
-            marginLeft: insets().left,
-            marginRight: insets().right,
+            paddingVertical: 8,
+            paddingLeft: insets().left + 12,
+            paddingRight: insets().right + 12,
             backgroundColor: token('grouped-bg'),
             borderBottomWidth: spacing.hairline,
             borderBottomColor: token('separator'),
