@@ -3509,6 +3509,9 @@ mod tests {
             if !latest.contains(&format!(r#""kind":"{kind}""#)) {
                 continue;
             }
+            if latest.contains(r#""view":"status_only""#) {
+                return tool_call(format!("sleep-attention-{n}"), "sleep", json!({}));
+            }
             let steered = request.messages.iter().any(|message| {
                 message.role == NormalizedRole::User
                     && message.text.contains("worker steered computed")
