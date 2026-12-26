@@ -186,6 +186,7 @@ export function ConnectionFormScreen(
       if (result.kind !== 'committed' || !result.connection)
         throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
       connectionId = result.connection.connectionId;
+      provider.set(null);
       props.onChanged();
       await load();
     });
@@ -321,7 +322,7 @@ export function ConnectionFormScreen(
       work={work}
       ready={!!provider()}
       reload={reload}
-      dirty={dirtyDetails() || key() || usageSecret() ? true : undefined}
+      dirty={dirtyDetails() || key() || usageId() || usageSecret() || team() ? true : undefined}
       save={provider() && (!detail() || dirtyDetails()) ? save : undefined}
     >
       <InsetGroup header={tr('Connection')}>
@@ -486,7 +487,7 @@ export function ConnectionFormScreen(
           </If>
         </InsetGroup>
       </If>
-      <If when={detail()}>
+      <If when={detail() && (provider()?.descriptor.discovery || models().length)}>
         <InsetGroup header={tr('Models')}>
           <If when={provider()?.descriptor.discovery}>
             <GroupRow
@@ -509,6 +510,8 @@ export function ConnectionFormScreen(
             )}
           </Each>
         </InsetGroup>
+      </If>
+      <If when={detail()}>
         <InsetGroup>
           <GroupRow
             title={tr('Remove connection')}

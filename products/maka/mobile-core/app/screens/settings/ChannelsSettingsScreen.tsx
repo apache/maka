@@ -33,6 +33,7 @@ import {
 import { AlertDialog, NavPage } from 'nsh/base';
 import { resolveDisplayText } from '../../../../../../packages/plugin-sdk/src/index.js';
 import { currentLocale, formatCount, tr } from '../../locale';
+import { ComputerTitle, OfflineComputer } from './ComputerContext';
 import { activeHostInfo, hostById } from '../../state/hostPool';
 import {
   type BotChat,
@@ -138,11 +139,17 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
   return (
     <NavPage
       title={tr('Channels')}
+      headerTitle={<ComputerTitle rootId={rootId} title={tr('Channels')} />}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
       ios={{
         headerRightItems: [
-          { key: 'refresh', label: tr('Refresh'), disabled: work.busy(), onPress: reload },
+          {
+            key: 'refresh',
+            label: tr('Refresh'),
+            disabled: !activeHostInfo(rootId) || work.busy(),
+            onPress: reload,
+          },
         ],
       }}
       header={
@@ -151,18 +158,8 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
       style={{ flex: 1 }}
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg'), paddingTop: 16 }}>
-        <Text
-          style={{
-            ...type.footnote,
-            color: token('muted-foreground'),
-            paddingHorizontal: spacing.pageX + 16,
-            marginBottom: 8,
-          }}
-        >
-          {tr('Computer: {name}', { name: identity(computer()) })}
-        </Text>
         <If when={!activeHostInfo(rootId)}>
-          <BannerNotice title={tr('Computer is offline')} />
+          <OfflineComputer rootId={rootId} />
         </If>
         <If when={activeHostInfo(rootId) && !work.busy() && (work.error() || !visible())}>
           <BannerNotice

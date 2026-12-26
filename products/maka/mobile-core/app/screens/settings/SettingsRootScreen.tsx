@@ -28,7 +28,6 @@ import {
   hostStatusText,
   openAddComputerFlow,
   savedHosts,
-  isHostConnected,
 } from '../../state/hostPool';
 import {
   appearancePreference,
@@ -73,8 +72,8 @@ function appearanceLabel(pref: AppearancePreference): string {
 }
 
 const DOMAIN_ORDER = [
-  { domain: 'general', badgeToken: 'offline' },
   { domain: 'models', badgeToken: 'primary' },
+  { domain: 'general', badgeToken: 'offline' },
   { domain: 'roles', badgeToken: 'indigo' },
   { domain: 'channels', badgeToken: 'teal' },
   { domain: 'plugins', badgeToken: 'purple' },
@@ -103,12 +102,12 @@ export function SettingsRootScreen(props: {
   effect(() => {
     props.modelSettingsRevision;
     const targets = JSON.parse(connectionKey()) as Array<[string, number]>;
+    defaultModels.set({});
     if (savedHosts().length < 2) return;
     let alive = true;
     cleanup(() => {
       alive = false;
     });
-    defaultModels.set({});
     for (const [rootId] of targets) {
       const rpc = settingsRpc(rootId);
       void connectionCatalog(rpc)
@@ -169,10 +168,6 @@ export function SettingsRootScreen(props: {
             <BannerNotice tone="destructive" title={languagePreferenceError()!} />
           </If>
 
-          {/* Section 1: Paired Computers */}
-          <InsetGroup>
-            <GroupRow title={tr('Maka Server')} chevron onPress={props.onOpenServer} />
-          </InsetGroup>
           <InsetGroup header={tr('Paired Computers')}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (
@@ -205,7 +200,10 @@ export function SettingsRootScreen(props: {
             />
           </InsetGroup>
 
-          {/* Section 2: This iPhone (Local Preferences) */}
+          <InsetGroup>
+            <GroupRow title={tr('Maka Server')} chevron onPress={props.onOpenServer} />
+          </InsetGroup>
+
           <InsetGroup header={tr('This iPhone')}>
             <MenuButton
               accessibilityLabel={tr('Language')}
@@ -286,37 +284,40 @@ export function HostSettingsRows(props: {
   rootId: string;
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
+  const available = computed(() => {
+    const endpoints = activeHostInfo(props.rootId)?.endpoints;
+    return DOMAIN_ORDER.filter(({ domain }) => {
+      if (!endpoints?.includes(HOST_SETTING_DOMAINS[domain].endpoint)) return false;
+      if (domain === 'general') return endpoints.includes('agent');
+      if (domain === 'channels') return endpoints.includes('management');
+      return true;
+    });
+  });
   return (
-    <InsetGroup
-      header={tr('Computer Settings')}
-      footer={
-        !isHostConnected(props.rootId)
-          ? tr('Reconnect this computer to read and edit its settings.')
-          : undefined
-      }
-    >
-      <Each of={DOMAIN_ORDER} key={(entry) => entry.domain}>
-        {(entry, index) => {
-          const meta = () => HOST_SETTING_DOMAINS[entry().domain];
-          return (
-            <GroupRow
-              leading={
-                <IconBadge
-                  name={meta().icon}
-                  background={token(entry().badgeToken)}
-                  size={28}
-                  iconSize={15}
-                />
-              }
-              title={meta().title()}
-              chevron
-              disabled={!isHostConnected(props.rootId)}
-              divider={index() < DOMAIN_ORDER.length - 1}
-              onPress={() => props.onOpen(entry().domain, props.rootId)}
-            />
-          );
-        }}
-      </Each>
-    </InsetGroup>
+    <If when={available().length}>
+      <InsetGroup header={tr('Computer Settings')}>
+        <Each of={available()} key={(entry) => entry.domain}>
+          {(entry, index) => {
+            const meta = () => HOST_SETTING_DOMAINS[entry().domain];
+            return (
+              <GroupRow
+                leading={
+                  <IconBadge
+                    name={meta().icon}
+                    background={token(entry().badgeToken)}
+                    size={28}
+                    iconSize={15}
+                  />
+                }
+                title={meta().title()}
+                chevron
+                divider={index() < available().length - 1}
+                onPress={() => props.onOpen(entry().domain, props.rootId)}
+              />
+            );
+          }}
+        </Each>
+      </InsetGroup>
+    </If>
   );
 }

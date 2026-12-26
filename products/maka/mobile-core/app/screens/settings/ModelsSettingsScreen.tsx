@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { effect, signal, untracked } from 'nsh';
+import { computed, effect, signal, untracked } from 'nsh';
 import { AlertDialog } from 'nsh/base';
 import { activeHostInfo } from '../../state/hostPool';
 import type {
@@ -25,7 +25,7 @@ import type {
   SettingsConnectionSummary,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { formatCount, thinkingLevelLabel, tr } from '../../locale';
-import { GroupRow, InsetGroup } from '../../ui';
+import { GroupRow, InsetGroup, SearchField, BannerNotice } from '../../ui';
 import {
   connectionCatalog,
   type ConnectionCatalog,
@@ -40,7 +40,6 @@ import {
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import {
   SettingChoice,
-  SettingField,
   SettingSwitch,
   SettingStatus,
   SettingsForm,
@@ -64,7 +63,10 @@ export function ModelsSettingsScreen(
     models: Awaited<ReturnType<typeof modelChoices>>;
     external: Awaited<ReturnType<typeof loadExternal>>;
   } | null>(null);
-  const loadExternal = () => rpc.query('agent', 'externalAgents', {});
+  const loadExternal = () =>
+    activeHostInfo(props.rootId)?.endpoints.includes('agent')
+      ? rpc.query('agent', 'externalAgents', {})
+      : null;
   const generation = () => activeHostInfo(props.rootId)?.generation;
   const load = async () => {
     const started = generation();
@@ -145,7 +147,7 @@ export function ModelsSettingsScreen(
     ];
   };
   const externalStatus = () => {
-    switch (data()?.external.state.kind) {
+    switch (data()?.external?.state.kind) {
       case 'ready':
         return { label: tr('Ready'), tone: 'success' } as const;
       case 'enabled':
@@ -170,62 +172,66 @@ export function ModelsSettingsScreen(
       initialList={!data()}
       reload={reload}
     >
-      <InsetGroup>
-        <SettingChoice
-          title={tr('Default model')}
-          divider={!!currentModel()?.thinkingLevels.length}
-          value={selected()}
-          options={modelOptions()}
-          disabled={work.busy()}
-          change={(id) =>
-            void work.run(async () => {
-              const target = data()!.models.find(
-                (row) => modelId(row.selection.connectionId, row.selection.modelId) === id,
-              )?.selection;
-              const result = await rpc.mutate('settings', 'setDefault', {
-                expectedCatalogRevision: data()!.catalog.revision,
-                target: target
-                  ? { connectionId: target.connectionId, modelId: target.modelId }
-                  : null,
-              });
-              if (result.kind !== 'committed')
-                throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
-              props.onChanged();
-            })
-          }
-        />
-        <If when={currentModel()?.thinkingLevels.length}>
+      <If when={data()?.models.length || selected()}>
+        <InsetGroup>
           <SettingChoice
-            title={tr('Default thinking level')}
-            value={currentModel()?.defaultThinkingLevel ?? ''}
-            options={currentModel()!.thinkingLevels.map((id) => ({
-              id,
-              label: thinkingLevelLabel(id),
-            }))}
+            title={tr('Default model')}
+            divider={!!currentModel()?.thinkingLevels.length}
+            value={selected()}
+            options={modelOptions()}
             disabled={work.busy()}
-            change={(level) =>
+            change={(id) =>
               void work.run(async () => {
-                const target = currentModel()!.selection;
-                const detail = await readConnection(rpc, target.connectionId);
-                const modelOverrides = {
-                  ...detail.editing.modelOverrides,
-                  [target.modelId]: {
-                    ...detail.editing.modelOverrides?.[target.modelId],
-                    defaultThinkingLevel: level || undefined,
-                  },
-                };
-                const result = await rpc.mutate('settings', 'update', {
-                  expected: connectionBasis(detail.target),
-                  changes: { modelOverrides },
+                const target = data()!.models.find(
+                  (row) => modelId(row.selection.connectionId, row.selection.modelId) === id,
+                )?.selection;
+                const result = await rpc.mutate('settings', 'setDefault', {
+                  expectedCatalogRevision: data()!.catalog.revision,
+                  target: target
+                    ? { connectionId: target.connectionId, modelId: target.modelId }
+                    : null,
                 });
                 if (result.kind !== 'committed')
                   throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
-                await load();
+                props.onChanged();
               })
             }
           />
-        </If>
-      </InsetGroup>
+          <If when={currentModel()?.thinkingLevels.length}>
+            <SettingChoice
+              title={tr('Default thinking level')}
+              value={currentModel()?.defaultThinkingLevel ?? ''}
+              options={currentModel()!.thinkingLevels.map((id) => ({
+                id,
+                label: thinkingLevelLabel(id),
+              }))}
+              disabled={work.busy()}
+              change={(level) =>
+                void work.run(async () => {
+                  const target = currentModel()!.selection;
+                  const detail = await readConnection(rpc, target.connectionId);
+                  const modelOverrides = {
+                    ...detail.editing.modelOverrides,
+                    [target.modelId]: {
+                      ...detail.editing.modelOverrides?.[target.modelId],
+                      defaultThinkingLevel: level || undefined,
+                    },
+                  };
+                  const result = await rpc.mutate('settings', 'update', {
+                    expected: connectionBasis(detail.target),
+                    changes: { modelOverrides },
+                  });
+                  if (result.kind !== 'committed')
+                    throw new Error(tr('Could not read or update settings.'), {
+                      cause: result.kind,
+                    });
+                  await load();
+                })
+              }
+            />
+          </If>
+        </InsetGroup>
+      </If>
       <InsetGroup header={tr('Connections')}>
         <Each of={data()?.catalog.rows ?? []} key={(row) => row.basis.connectionId}>
           {(row) => (
@@ -248,29 +254,31 @@ export function ModelsSettingsScreen(
           onPress={() => props.openProviders(currentCatalog)}
         />
       </InsetGroup>
-      <InsetGroup header={tr('External Agents')}>
-        <Each of={data()?.external.runtimes ?? []} key={(row) => row.id}>
-          {(row) => (
-            <SettingSwitch
-              title={row().name}
-              checked={row().enabled}
-              divider
-              disabled={
-                work.busy() || !activeHostInfo(props.rootId)?.endpoints.includes('management')
+      <If when={data()?.external}>
+        <InsetGroup header={tr('External Agents')}>
+          <Each of={data()?.external?.runtimes ?? []} key={(row) => row.id}>
+            {(row) => (
+              <SettingSwitch
+                title={row().name}
+                checked={row().enabled}
+                divider
+                disabled={
+                  work.busy() || !activeHostInfo(props.rootId)?.endpoints.includes('management')
+                }
+                change={(enabled) => void changeRuntime(row().id, enabled)}
+              />
+            )}
+          </Each>
+          <If when={externalStatus()}>
+            <GroupRow
+              title={tr('Status')}
+              trailing={
+                <SettingStatus label={externalStatus()!.label} tone={externalStatus()!.tone} />
               }
-              change={(enabled) => void changeRuntime(row().id, enabled)}
             />
-          )}
-        </Each>
-        <If when={externalStatus()}>
-          <GroupRow
-            title={tr('Status')}
-            trailing={
-              <SettingStatus label={externalStatus()!.label} tone={externalStatus()!.tone} />
-            }
-          />
-        </If>
-      </InsetGroup>
+          </If>
+        </InsetGroup>
+      </If>
     </SettingsForm>
   );
 }
@@ -285,10 +293,11 @@ export function ProviderPicker(
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
   const providers = signal<Awaited<ReturnType<typeof providerCatalog>> | null>(null);
   const search = signal('');
-  const matches = () =>
+  const matches = computed(() =>
     (providers() ?? []).filter((row) =>
       row.label.toLowerCase().includes(search().trim().toLowerCase()),
-    );
+    ),
+  );
   const reload = () => void work.run(async () => providers.set(await providerCatalog(rpc)));
   reload();
   return (
@@ -302,28 +311,43 @@ export function ProviderPicker(
       ready={!!providers()}
       reload={reload}
     >
-      <InsetGroup>
-        <SettingField
-          label={tr('Search providers')}
-          value={search()}
-          edit={search.set}
-          divider={matches().length > 0}
-        />
-        <Each of={matches()} key={(row) => JSON.stringify(row.identity)}>
-          {(row, index) => (
+      <If
+        when={props.catalog()}
+        else={
+          <BannerNotice
+            title={tr('Refresh and try again.')}
+            actionLabel={tr('Back')}
+            onAction={props.onBack}
+          />
+        }
+      >
+        <SearchField placeholder={tr('Search providers')} value={search()} onChange={search.set} />
+        <InsetGroup>
+          <If when={!matches().length}>
+            <GroupRow title={search().trim() ? tr('No matches') : tr('Unavailable')} />
             <GroupRow
-              title={row().label}
-              chevron
-              divider={index() < matches().length - 1}
-              disabled={!props.catalog()}
-              onPress={() => {
-                const catalog = props.catalog();
-                if (catalog) props.onSelect(row().identity, catalog);
-              }}
+              title={search().trim() ? tr('Clear search') : tr('Retry')}
+              tone="primary"
+              disabled={work.busy()}
+              onPress={() => (search().trim() ? search.set('') : reload())}
             />
-          )}
-        </Each>
-      </InsetGroup>
+          </If>
+          <Each of={matches()} key={(row) => JSON.stringify(row.identity)}>
+            {(row, index) => (
+              <GroupRow
+                title={row().label}
+                chevron
+                divider={index() < matches().length - 1}
+                disabled={work.busy()}
+                onPress={() => {
+                  const catalog = props.catalog();
+                  if (catalog) props.onSelect(row().identity, catalog);
+                }}
+              />
+            )}
+          </Each>
+        </InsetGroup>
+      </If>
     </SettingsForm>
   );
 }
