@@ -29,8 +29,9 @@ import {
   untracked,
   View,
 } from 'nsh';
-import { Input, Presence } from 'nsh/base';
-import { draftFieldFocus } from './SettingsPage';
+import { Presence } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
+import { draftFieldFocus, settingsControlFill } from './SettingsPage';
 import {
   C,
   compact,
@@ -60,13 +61,27 @@ export const settingsFieldInputStyle = (disabled?: boolean) => ({
   borderWidth: lineWidth(),
   borderColor: C.line,
   borderRadius: inputBorderRadius(),
-  backgroundColor: C.background,
+  backgroundColor: settingsControlFill(),
   color: disabled ? C.muted : C.text,
   placeholderColor: C.muted,
-  paddingHorizontal: 12,
-  paddingVertical: 4,
+  paddingHorizontal: platform.idiom === 'terminal' ? 0 : 10,
+  paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
   ...inputTextStyle,
+  ...(platform.idiom === 'terminal' || platform.idiom === 'phone' || platform.idiom === 'pad'
+    ? {}
+    : { fontSize: fontSizes.secondary, lineHeight: 18 }),
   ...controlShadow(),
+});
+
+/** Single-line text input style for modal dialogs (28pt desktop, 36pt touch). */
+export const modalInputStyle = (disabled?: boolean) => ({
+  ...settingsFieldInputStyle(disabled),
+  height:
+    platform.idiom === 'terminal'
+      ? 16
+      : platform.idiom === 'phone' || platform.idiom === 'pad'
+        ? 36
+        : 28,
 });
 
 export function SettingsEditor(props: SettingsInputProps) {
@@ -147,13 +162,18 @@ export function SettingsField(
           onChange={({ value }) => props.change(value)}
           onCompositionChange={({ composing }) => props.composing?.(composing)}
           masked={props.masked}
+          holdToDictate={!props.masked}
           readonly={props.readonly || props.disabled}
           autoCapitalize="none"
           autoCorrect={false}
           style={{
             ...settingsFieldInputStyle(props.disabled),
             ...(props.error ? { borderColor: C.danger } : {}),
-            height: 32,
+            height: terminal
+              ? 16
+              : platform.idiom === 'phone' || platform.idiom === 'pad'
+                ? 36
+                : 28,
             ...(terminal
               ? {}
               : { transition: `border-color ${motion.indicatorIn}ms ${motion.easeOut}` }),

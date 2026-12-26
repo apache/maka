@@ -1,0 +1,5 @@
+{
+  "name": "fetch-redirects",
+  "id": "com.longbridge.nsh.fetchredirects",
+  "capabilities": { "network": { "hosts": ["127.0.0.1"] } }
+}

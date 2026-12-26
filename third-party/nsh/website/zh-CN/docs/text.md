@@ -174,7 +174,7 @@ text("Made with ")
 
 样式键 `verticalAlign` 决定行内元素在所在行中的位置，与 CSS 的 `vertical-align` 摆放图片的方式一致：`"baseline"`（默认）让元素底边落在基线上，`"text-top"` 和 `"text-bottom"` 让元素顶边或底边对齐文本字体的顶部或底部，`"middle"` 让元素中心位于基线上方半个 x 高度处。元素超出字体的部分会撑高所在行，设置了固定 `lineHeight` 时也是如此。段首图标若要像 Android 的 `ImageSpan` 那样与文字底部对齐，使用 `"text-bottom"`。对应的类是 `align-baseline`、`align-text-top`、`align-text-bottom` 和 `align-middle`；Rust 中是同名的 `.align_text_bottom()` 等方法。
 
-`"super"` 和 `"sub"` 抬高或降低基线本身，与 CSS 的 `vertical-align` 对 `<sup>` 和 `<sub>` 的作用一致：用在嵌套的 `<Text>` 上时移动其中的字符（周围字号的三分之一或五分之一，再加一点），长度则按该距离移动（`verticalAlign: 4`、`"0.25rem"`，负值向下；百分比相对于该片段的行高）。所在行会撑高以容纳移动后的字符。对应的类是 `align-super`、`align-sub` 和 `align-[4px]`；Rust 中是 `.align_super()` 和 `.align_sub()`。用在行内视图或图片上时，抬高或降低它所站的基线。macOS、iOS、Android 和 Web 会绘制移动后的字符；Linux、Windows 和 GPUI 目前仍把这些字符画在基线上，行内视图则会移动。
+`"super"` 和 `"sub"` 抬高或降低基线本身，与 CSS 的 `vertical-align` 对 `<sup>` 和 `<sub>` 的作用一致：用在嵌套的 `<Text>` 上时移动其中的字符（周围字号的三分之一或五分之一，再加一点），长度则按该距离移动（`verticalAlign: 4`、`"0.25rem"`，负值向下；百分比相对于该片段的行高）。所在行会撑高以容纳移动后的字符。对应的类是 `align-super`、`align-sub` 和 `align-[4px]`；Rust 中是 `.align_super()` 和 `.align_sub()`。用在行内视图或图片上时，抬高或降低它所站的基线。macOS、iOS、Windows、Android 和 Web 会绘制移动后的字符；Linux 和 GPUI 目前仍把这些字符画在基线上，行内视图则会移动。
 
 ```tsx
 <Text style={{ fontSize: 16 }}>
@@ -219,6 +219,7 @@ text("Made with ")
 | `textDecorationThickness`、`textUnderlineOffset` | 点或 `"auto"`（粗细还可以是 `"from-font"`） | `.text_decoration_thickness(px(..))`、`.underline_offset(px(..))` |
 | `textShadow` | CSS 的 `text-shadow`，字形后面的阴影：`"2px 2px 4px rgb(0 0 0 / 0.6)"`（偏移、模糊、颜色），或以数字写出的各层，`[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`；多层按最宽的一层绘制 | `.text_shadow([TextShadow { .. }])`、`.text_shadow_sm()` 等、`.text_shadow_color(..)` |
 | `fontVariant` | OpenType 特性：`["tabular-nums"]`、`"small-caps"`、`"oldstyle-nums"`、`"lining-nums"`、`"proportional-nums"` | `.tabular_nums()`、`.small_caps()`、`.oldstyle_nums()`、`.lining_nums()`、`.proportional_nums()` |
+| `fontFeatureSettings`、`fontVariationSettings` | CSS 文本：按标签设置 OpenType 特性（`"'liga' off"`），以及可变字体的轴（`"'GRAD' 150, 'wdth' 75"`）；见[字体](./fonts.md#可变字体) | `.font_feature_settings(..)`、`.font_variation_settings(..)` |
 | `writingDirection` | `"auto"`、`"ltr"`、`"rtl"`：段落的基础方向 | `.writing_direction(WritingDirection::Rtl)` |
 | `fontSmoothing` | 字形渲染方式，会继承。默认值 `"auto"` 使用平台原有的渲染方式。选用 `"antialiased"` 可在 macOS 上开启灰度抗锯齿，笔画看起来更轻。 | `.font_smoothing(FontSmoothing::Antialiased)` |
 
@@ -286,6 +287,8 @@ text(move || total.get())
 
 Tailwind 类 `line-clamp-*`、`text-ellipsis` 和 `text-clip` 设置同样的键，`truncate`（`.truncate()`）是单行并以省略号截断；作为样式键，它们也能用在状态样式和变体中。
 
+在桌面平台和桌面浏览器中，指针停在被截断的文字上时，会用提示显示它的全文；放得下的文字不显示。应用不需要添加或判断任何东西，AppKit 的 expansion tooltip 也是这样做的。提示使用主题的 popover 外观。文字本身或外层元素设置了 [`tooltip`](../elements/tooltip.md) 时显示应用自己的提示，链接则显示它的目标地址；设置了 `textOverflow: "clip"` 的文字不显示提示。
+
 宽度由内容决定的文本（绝对定位，或在列中靠一侧对齐而不是拉伸铺满）不会比它最长的单词更窄，与网页一致：空间不够时单词保持完整，文本取最长单词的宽度。给定了宽度的文本（设置了宽度、最大宽度，或拉伸铺满所在的列）保持这个宽度，比它更长的单词在字符之间断开。
 
 `whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行；加上 `overflow-hidden text-ellipsis` 时，这一行末尾显示省略号，与 `truncate` 相同。`text-pretty`（`.text_pretty()`）换行时不让末行只剩一两个字：末行短于宽度四分之一时，在不增加行数的前提下从上面几行挪字过来。同时设了 `line-clamp-*` 时，文本在行数上限内放得下就照样处理，超过上限被截断的保持原样。`whitespace-normal`（`.whitespace_normal()`）按常规换行。设在视图上时，它们会像 CSS 的 `white-space` 一样作用到其中的文本：
@@ -318,6 +321,8 @@ text("Tab label").max_font_size_multiplier(1.3).text_size(px(13.0))
 ```
 
 与其关闭缩放，不如限制缩放比例：大字号是很多人依赖的辅助功能设置。
+
+在 Android 12 及以上，文字、输入框和画布还会跟随系统的“粗体文字”设置：每种字重都会加粗，幅度和系统自带的文本视图相同。加粗后的文字可能更宽，请给它留出换行的空间。
 
 ## 选择
 
@@ -362,7 +367,7 @@ text(move || body.get()).on(EventKind::TextLayout, move |e: &EventPayload| {
 })
 ```
 
-每一行包含 `text`、`x`、`y`、`width`、`height`、`ascender`、`descender`、`capHeight` 和 `xHeight`（Rust 中为 `cap_height` 和 `x_height`）。可以用它在文字被截断时才显示“阅读更多”按钮，或让其他内容与基线对齐。
+每一行包含 `text`、`x`、`y`、`width`、`height`、`ascender`、`descender`、`capHeight` 和 `xHeight`（Rust 中为 `cap_height` 和 `x_height`）。可以用它让其他内容与基线对齐，或了解文字占了几行。`text` 是这一行对应的原文，包括被省略号代替的字符；被截断的文字会[自己显示全文](#截断)。
 
 ## 无障碍
 

@@ -87,13 +87,14 @@ impl Picker {
     }
 
     /// The user changed the color to `next`: the picker shows it and
-    /// reports it. Nothing when nothing changed.
-    fn set(self, next: Model) {
+    /// reports it. Returns whether the color changed.
+    fn set(self, next: Model) -> bool {
         if next == self.now() {
-            return;
+            return false;
         }
         self.model.set(next);
         self.emit(false);
+        true
     }
 
     /// The user's change ended (a drag released, a key, a swatch, a field
@@ -274,7 +275,7 @@ fn action(name: &str) -> AccessibilityActionDef {
 
 /// A grid of squares of `color` over its box, every other one: what shows
 /// through a translucent color.
-fn checkerboard(color: Prop<Option<Hsla>>, size: Prop<Points>) -> impl IntoElement {
+fn checkerboard(color: Prop<Option<Hsla>>, size: Prop<Points>, swatch: bool) -> impl IntoElement {
     when(
         move || color.get().is_some(),
         move || {
@@ -306,6 +307,7 @@ fn checkerboard(color: Prop<Option<Hsla>>, size: Prop<Points>) -> impl IntoEleme
             .absolute()
             .inset_0()
             .pointer_events(PointerEvents::None)
+            .when(swatch, |v| v.parent_corners().overflow_hidden())
             .on_layout(move |frame: &Bounds<Points>| area.set(frame.size))
         },
     )
@@ -340,6 +342,15 @@ pub struct ColorAreaProps {
     pub fill_thumb: Prop<bool>,
 }
 
+/// An in-flight pointer drag on a [`ColorArea`].
+#[derive(Clone, Copy)]
+pub(super) struct AreaDrag {
+    /// Where the press began in the area, in points.
+    pub(super) origin: (f64, f64),
+    /// Whether this drag has published a [`ColorPickerEvent::Change`].
+    pub(super) changed: bool,
+}
+
 /// The colors of a hue: HSB's saturation from left to right (from right to
 /// left in a right-to-left layout), its brightness from bottom to top, in
 /// a [`ColorPicker`]. A press or a drag anywhere on it picks the color
@@ -358,14 +369,15 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
         return tui::area(picker, disabled, props.accessibility_label);
     }
     let size = stored(Size::<Points>::default());
-    let drag = stored(None::<(f64, f64)>);
+    let drag = stored(None::<AreaDrag>);
     let focused = signal(false);
+    let thumb_ref = element_ref();
     // The saturation runs from the right in a right-to-left layout.
     let mirrored = computed(layout_rtl);
-    let place = move |x: f64, y: f64| {
+    let place = move |x: f64, y: f64| -> bool {
         let Size { width, height } = size.get();
         if width.0 <= 0.0 || height.0 <= 0.0 {
-            return;
+            return false;
         }
         let x = if mirrored.get_untracked() {
             f64::from(width.0) - x
@@ -376,7 +388,7 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
         let b = (1.0 - y / f64::from(height.0)).clamp(0.0, 1.0) * 100.0;
         let now = picker.now();
         let h = now.channel(ColorSpace::Hsb, ColorChannel::Hue);
-        picker.set(now.with_triple(ColorSpace::Hsb, [h, s.round(), b.round()]));
+        picker.set(now.with_triple(ColorSpace::Hsb, [h, s.round(), b.round()]))
     };
     let nudge = move |nudge: Nudge| {
         if untracked(disabled) {
@@ -401,8 +413,32 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
         ));
         picker.end();
     };
-    bind_while_directed(move || focused.get(), AREA_KEYS, nudge);
+    let cancel_drag = move || {
+        if let Some(active) = drag.replace(None)
+            && active.changed
+        {
+            picker.end();
+        }
+    };
+    // Disabling ends any active drag (emitting `ChangeEnd` if a `Change` was
+    // already published) and drops keyboard focus immediately.
+    effect(move || {
+        if disabled() {
+            untracked(|| {
+                cancel_drag();
+                if focused.get_untracked() {
+                    focused.set(false);
+                    thumb_ref.blur();
+                }
+            });
+        }
+    });
+    bind_while_directed(move || focused.get() && !disabled(), AREA_KEYS, nudge);
     let release = move || {
+        if untracked(disabled) {
+            cancel_drag();
+            return;
+        }
         if drag.replace(None).is_some() {
             picker.end();
         }
@@ -435,6 +471,7 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
                 .gradient_to(AdaptiveColor::from(black())),
         );
     let thumb = view()
+        .element_ref(&thumb_ref)
         .absolute()
         .translate_x(relative(-0.5))
         .translate_y(relative(-0.5))
@@ -474,7 +511,13 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
         // A press makes it a stop of the keyboard focus on the platforms
         // that move it between pressables; the drag is the area's.
         .on_press(|| {})
-        .on_focus(move || focused.set(true))
+        .on_focus(move || {
+            if untracked(disabled) {
+                thumb_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
         .on_blur(move || focused.set(false))
         .app_class(props.thumb_class)
         .inline_style(props.thumb_style);
@@ -490,14 +533,38 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
         }))
         .keep_touches(true)
         .on_responder_grant(move |e: &ResponderEvent| {
+            if untracked(disabled) {
+                return;
+            }
             let at = (f64::from(e.location.x.0), f64::from(e.location.y.0));
-            drag.replace(Some(at));
-            place(at.0, at.1);
+            drag.replace(Some(AreaDrag {
+                origin: at,
+                changed: false,
+            }));
+            if place(at.0, at.1)
+                && let Some(mut active) = drag.get()
+            {
+                active.changed = true;
+                drag.replace(Some(active));
+            }
         })
         .on_responder_move(move |e: &ResponderEvent| {
-            if let Some((x, y)) = drag.get() {
+            if untracked(disabled) {
+                cancel_drag();
+                return;
+            }
+            if let Some(mut active) = drag.get() {
                 let d = e.gesture.delta;
-                place(x + f64::from(d.x.0), y + f64::from(d.y.0));
+                if place(
+                    active.origin.0 + f64::from(d.x.0),
+                    active.origin.1 + f64::from(d.y.0),
+                ) && !active.changed
+                    && let Some(current) = drag.get()
+                {
+                    active = current;
+                    active.changed = true;
+                    drag.replace(Some(active));
+                }
             }
         })
         .on_responder_release(move |_: &ResponderEvent| release())
@@ -556,6 +623,15 @@ pub struct ColorSliderProps {
     pub checkerboard_size: Prop<Points>,
 }
 
+/// An in-flight pointer drag on a [`ColorSlider`].
+#[derive(Clone, Copy)]
+struct SliderDrag {
+    /// Where the drag started along the track, in points from its start.
+    from: f64,
+    /// Whether this drag has published a [`ColorPickerEvent::Change`].
+    changed: bool,
+}
+
 /// What a slider's parts and listeners share.
 #[derive(Clone, Copy)]
 struct SliderCtl {
@@ -569,8 +645,8 @@ struct SliderCtl {
     disabled: Prop<bool>,
     /// The track's frame in the slider.
     rail: Signal<Bounds<Points>>,
-    /// Where a drag started along the track, in points from its start.
-    drag: Stored<Option<f64>>,
+    /// The active pointer drag, if any.
+    drag: Stored<Option<SliderDrag>>,
 }
 
 impl SliderCtl {
@@ -599,11 +675,11 @@ impl SliderCtl {
         self.disabled.get() || self.picker.disabled()
     }
 
-    fn set(self, v: f64) {
+    fn set(self, v: f64) -> bool {
         let (space, channel) = untracked(|| self.pair());
         let v = untracked(|| self.spec()).snap(v);
         self.picker
-            .set(self.picker.now().with_channel(space, channel, v));
+            .set(self.picker.now().with_channel(space, channel, v))
     }
 
     fn length(self) -> f64 {
@@ -634,34 +710,77 @@ impl SliderCtl {
         })
     }
 
-    fn set_at(self, points: f64) {
+    fn set_at(self, points: f64) -> bool {
         let length = self.length();
         if length > 0.0 {
-            self.set(untracked(|| self.spec()).at(points / length));
+            self.set(untracked(|| self.spec()).at(points / length))
+        } else {
+            false
+        }
+    }
+
+    /// Ends any active drag when disabled, emitting `ChangeEnd` only if a
+    /// `Change` was already published.
+    fn cancel_drag(self) {
+        if let Some(drag) = self.drag.replace(None)
+            && drag.changed
+        {
+            self.picker.end();
         }
     }
 
     /// A press on the track: the value under the pointer, and a drag from
     /// there.
     fn press_track(self, e: &ResponderEvent) {
+        if untracked(|| self.disabled()) {
+            return;
+        }
         let at = self.along(e.location);
-        self.drag.replace(Some(at));
-        self.set_at(at);
+        self.drag.replace(Some(SliderDrag {
+            from: at,
+            changed: false,
+        }));
+        if self.set_at(at)
+            && let Some(mut drag) = self.drag.get()
+        {
+            drag.changed = true;
+            self.drag.replace(Some(drag));
+        }
     }
 
     /// A press on the thumb: a drag moves it by the pointer's offset.
     fn press_thumb(self) {
+        if untracked(|| self.disabled()) {
+            return;
+        }
         let from = untracked(|| self.fraction()) * self.length();
-        self.drag.replace(Some(from));
+        self.drag.replace(Some(SliderDrag {
+            from,
+            changed: false,
+        }));
     }
 
     fn drag_to(self, offset: f64) {
-        if let Some(from) = self.drag.get() {
-            self.set_at(from + offset);
+        if untracked(|| self.disabled()) {
+            self.cancel_drag();
+            return;
+        }
+        if let Some(mut drag) = self.drag.get()
+            && self.set_at(drag.from + offset)
+            && !drag.changed
+            && let Some(current) = self.drag.get()
+        {
+            drag = current;
+            drag.changed = true;
+            self.drag.replace(Some(drag));
         }
     }
 
     fn release(self) {
+        if untracked(|| self.disabled()) {
+            self.cancel_drag();
+            return;
+        }
         if self.drag.replace(None).is_some() {
             self.picker.end();
         }
@@ -715,18 +834,38 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
         }
     });
     let focused = signal(false);
+    let focus_ref = element_ref();
+    // Disabling ends any active drag (emitting `ChangeEnd` if a `Change` was
+    // already published) and drops keyboard focus immediately.
+    effect(move || {
+        if ctl.disabled() {
+            untracked(|| {
+                ctl.cancel_drag();
+                if focused.get_untracked() {
+                    focused.set(false);
+                    focus_ref.blur();
+                }
+            });
+        }
+    });
     let axis = ctl.axis;
     // A horizontal slider runs along the reading direction, a vertical one
     // keeps Right raising (WAI-ARIA's keys).
     match axis {
-        Axis::Horizontal => {
-            bind_while_directed(move || focused.get(), SLIDER_KEYS, move |n| ctl.nudge(n))
-        }
-        Axis::Vertical => bind_while(move || focused.get(), SLIDER_KEYS, move |n| ctl.nudge(n)),
+        Axis::Horizontal => bind_while_directed(
+            move || focused.get() && !ctl.disabled(),
+            SLIDER_KEYS,
+            move |n| ctl.nudge(n),
+        ),
+        Axis::Vertical => bind_while(
+            move || focused.get() && !ctl.disabled(),
+            SLIDER_KEYS,
+            move |n| ctl.nudge(n),
+        ),
     }
     // A terminal's slider: a row of the track's colors ([`tui::slider`]).
     if crate::terminal::is_terminal() {
-        return tui::slider(ctl, focused, props.accessibility_label);
+        return tui::slider(ctl, focused, focus_ref, props.accessibility_label);
     }
     // The track's colors from its start to its end, computed once per
     // change of the color; a segment restyles only when its two stops
@@ -785,9 +924,11 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
         .child(checkerboard(
             props.checkerboard_color,
             props.checkerboard_size,
+            false,
         ))
         .child(colors);
     let thumb = view()
+        .element_ref(&focus_ref)
         .absolute()
         .translate_x(relative(-0.5))
         .translate_y(relative(-0.5))
@@ -836,7 +977,13 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
             _ => {}
         })
         .on_press(|| {})
-        .on_focus(move || focused.set(true))
+        .on_focus(move || {
+            if untracked(|| ctl.disabled()) {
+                focus_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
         .on_blur(move || focused.set(false))
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
             if !untracked(|| ctl.disabled()) {
@@ -1108,12 +1255,17 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
                 .child(checkerboard(
                     props.checkerboard_color,
                     props.checkerboard_size,
+                    true,
                 ))
                 .child(
                     view()
                         .absolute()
                         .inset_0()
                         .pointer_events(PointerEvents::None)
+                        // The host clips to its outer corners. Its inset fill
+                        // needs the inner radius too, or a translucent border
+                        // reveals four flat chords on a circular swatch.
+                        .parent_corners()
                         .bg(move || AdaptiveColor::from(shown())),
                 ),
         })
@@ -1175,9 +1327,10 @@ pub fn ColorEyeDropper(
                 let Some(color) = color else {
                     return;
                 };
-                if let Some(picker) = picker
-                    && !untracked(|| picker.disabled())
-                {
+                if untracked(disabled) {
+                    return;
+                }
+                if let Some(picker) = picker {
                     picker.set(picker.now().follow(color));
                     picker.end();
                 }

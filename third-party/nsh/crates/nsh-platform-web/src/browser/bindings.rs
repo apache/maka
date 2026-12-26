@@ -38,6 +38,8 @@ pub(super) struct Bindings {
     own: Weak<Self>,
     frames: RefCell<Vec<Frame>>,
     pub(super) ops: RefCell<Vec<Op>>,
+    /// Where in `ops` each run of one component's props begins and ends.
+    pub(super) prop_runs: RefCell<nsh_core::PropRuns>,
     pub(super) posts: RefCell<Posts>,
     pub(super) system: RefCell<System>,
     pub(super) classes: RefCell<Vec<&'static ClassDef>>,
@@ -78,6 +80,7 @@ impl Bindings {
             own: own.clone(),
             frames: RefCell::default(),
             ops: RefCell::default(),
+            prop_runs: RefCell::default(),
             posts: RefCell::new(Posts::new()),
             system: RefCell::default(),
             classes: RefCell::default(),
@@ -168,6 +171,7 @@ impl Bindings {
         let instances = self.instances.take();
         let functions = self.functions.take();
         let ops = self.ops.take();
+        self.prop_runs.borrow_mut().forget();
         // Externally retained callbacks may outlive this app. Release their
         // arena handles now, before a later run installs a different arena.
         let callbacks = self.callbacks.take();
@@ -234,7 +238,14 @@ impl Bindings {
             callback.call(&Value(0), &args)
         };
         match result {
-            Err(error) => call.reply(Err(Exception::from(error.0))),
+            Err(error) => {
+                if call.wants_reply() && self.frames.borrow().is_empty() {
+                    // The reply has it, and no call from JS is around this
+                    // one: left pending, the next would throw it.
+                    drop(Value(invoke(27, 0, 0, 0, 0.0) as u32));
+                }
+                call.reply(Err(Exception::from(error.0)));
+            }
             Ok(result) if call.settles() => {
                 let id = self.call_id();
                 self.pending.borrow_mut().insert(id, call);

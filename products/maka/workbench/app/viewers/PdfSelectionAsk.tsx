@@ -87,9 +87,15 @@ export function createPdfAsk(
   });
   effect(() => {
     const s = q.snapshot();
-    if (s?.kind !== 'pdf' || !pin) return;
-    const { docId, seq } = pin;
-    post({ type: 'pin', docId, seq });
+    if (s?.kind !== 'pdf') return;
+    const doc = active();
+    if (!doc || s.page !== doc.pdf) return;
+    const { docId } = doc;
+    const seq = pin?.docId === docId ? pin.seq : 0;
+    if (seq) post({ type: 'pin', docId, seq });
+    else if (s.passage && s.passage.page <= doc.pageCount)
+      post({ type: 'restore', docId, seq: 0, ...s.passage, text: s.quote.text });
+    else return;
     cleanup(() => {
       pin = null;
       post({ type: 'release', docId, seq });
@@ -127,6 +133,7 @@ export function createPdfAsk(
     q.snapshot.set({
       kind: 'pdf',
       page: doc.pdf,
+      passage: passage.range && { page, range: passage.range },
       quote: buildPdfQuote(ask.source, pageLabel(page), text),
     });
   };

@@ -2,6 +2,7 @@
 //! `javac` + `d8` from the SDK. No Gradle.
 
 use std::{
+    cmp::Reverse,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -67,9 +68,15 @@ impl Sdk {
         })
     }
 
-    pub(crate) fn android_jar(&self) -> PathBuf {
-        self.root
-            .join(format!("platforms/android-{COMPILE_SDK}/android.jar"))
+    /// The `android.jar` the Java runtime compiles against: `COMPILE_SDK`
+    /// (`platforms/android-35` or `android-35.<minor>`) when installed, else
+    /// the lowest installed platform at or above `COMPILE_SDK` (such as
+    /// `platforms/android-36` or `platforms/android-36.1` on SDKs set up for
+    /// `nsh`'s default target SDK). Fails before compiling Rust when no
+    /// usable platform is installed instead of passing a missing classpath
+    /// entry to `javac`.
+    pub(crate) fn android_jar(&self) -> anyhow::Result<PathBuf> {
+        android_jar_in(&self.root.join("platforms"))
     }
 
     fn toolchain(&self) -> PathBuf {
@@ -82,6 +89,53 @@ impl Sdk {
             "linux-x86_64"
         };
         self.ndk.join("toolchains/llvm/prebuilt").join(host)
+    }
+}
+
+/// Resolves `android.jar` under `platforms` (`$ANDROID_HOME/platforms`) for
+/// [`COMPILE_SDK`] or the nearest newer installed platform.
+fn android_jar_in(platforms: &Path) -> anyhow::Result<PathBuf> {
+    let exact = platforms
+        .join(format!("android-{COMPILE_SDK}"))
+        .join("android.jar");
+    if exact.is_file() {
+        return Ok(exact);
+    }
+    let fallback = fs::read_dir(platforms)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (major, minor) = parse_platform_dir(name.to_str()?)?;
+            if major < COMPILE_SDK {
+                return None;
+            }
+            let jar = entry.path().join("android.jar");
+            jar.is_file()
+                .then_some(((major, minor.is_some(), Reverse(minor.unwrap_or(0))), jar))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, jar)| jar);
+    match fallback {
+        Some(jar) => Ok(jar),
+        None => bail!(
+            "{} missing (no Android SDK platform >= {COMPILE_SDK} found): \
+             install one with `sdkmanager \"platforms;android-{COMPILE_SDK}\"` \
+             (or `\"platforms;android-36\"`)",
+            exact.display()
+        ),
+    }
+}
+
+/// Parses `android-<major>` or `android-<major>.<minor>` directory names
+/// created by `sdkmanager` (ignoring preview names and `-extN` suffixes).
+fn parse_platform_dir(name: &str) -> Option<(u32, Option<u32>)> {
+    let rest = name.strip_prefix("android-")?;
+    match rest.split_once('.') {
+        None => Some((rest.parse().ok()?, None)),
+        Some((major, minor)) => Some((major.parse().ok()?, Some(minor.parse().ok()?))),
     }
 }
 
@@ -154,6 +208,7 @@ pub(crate) fn build(
     runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
     let sdk = Sdk::find()?;
+    let android_jar = sdk.android_jar()?;
     let profile = if release { "release" } else { "debug" };
     let variant = if dev {
         format!("{profile}-dev")
@@ -204,7 +259,7 @@ pub(crate) fn build(
     collect_dirs(&java_dir, &mut inputs)?;
     if !up_to_date(&out.join("classes.dex"), &inputs) || !out.join("classes.jar").exists() {
         let step = term::Step::start("compiling the Java runtime");
-        java(&sdk, &out, &sources)?;
+        java(&sdk, &android_jar, &out, &sources)?;
         step.done("compiled the Java runtime");
     }
     term::note(out.strip_prefix(root()).unwrap_or(&out).display());
@@ -446,7 +501,7 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
             "-p",
             "nsh-extra",
             "--features",
-            "nsh-extra/camera,nsh-extra/share,nsh-extra/speech",
+            "nsh-extra/camera,nsh-extra/location,nsh-extra/share,nsh-extra/speech",
             "--target",
             "aarch64-linux-android",
             "--all-targets",
@@ -520,7 +575,7 @@ fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
 }
 
 /// Compiles the Java runtime (`sources`) to `out/classes.dex`.
-fn java(sdk: &Sdk, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
+fn java(sdk: &Sdk, android_jar: &Path, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
     let classes = out.join("classes");
     if classes.exists() {
         fs::remove_dir_all(&classes)?;
@@ -537,7 +592,7 @@ fn java(sdk: &Sdk, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
                 "UTF-8",
                 "-classpath",
             ])
-            .arg(sdk.android_jar())
+            .arg(android_jar)
             .arg("-d")
             .arg(&classes)
             .args(sources),
@@ -560,7 +615,7 @@ fn java(sdk: &Sdk, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
             .join(if cfg!(windows) { "d8.bat" } else { "d8" }),
     );
     d8.args(["--min-api", &MIN_SDK.to_string(), "--lib"])
-        .arg(sdk.android_jar())
+        .arg(android_jar)
         .arg("--output")
         .arg(out)
         .arg(&jar);
@@ -692,8 +747,20 @@ const AAR_KEEP_RULES: &str = "\
 -keep class org.rustls.platformverifier.** { *; }
 ";
 
+/// The baseline profile the archive carries (`baseline-prof.txt`), which an
+/// app's Gradle build merges into its own: Android compiles the runtime's Java
+/// code when it installs the app. Otherwise it interprets it until the device
+/// next optimizes apps while idle, and the pages opened until then take the
+/// main thread longer. All of the runtime, as opening and scrolling a page runs
+/// most of it and a list of methods would have to follow every change.
+const AAR_BASELINE_PROFILE: &str = "\
+HSPLcom/longbridge/nsh/**->**(**)**
+Lcom/longbridge/nsh/**;
+";
+
 /// An Android library archive: the Java runtime and `libnsh.so` per ABI,
-/// with the R8 rules that keep the runtime ([`AAR_KEEP_RULES`]).
+/// with the R8 rules that keep the runtime ([`AAR_KEEP_RULES`]) and its
+/// baseline profile ([`AAR_BASELINE_PROFILE`]).
 ///
 /// The development library allows cleartext HTTP (merged into the app's
 /// manifest): it loads assets from the `nsh dev` server over plain HTTP.
@@ -736,6 +803,7 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
     )?;
     fs::write(work.join("R.txt"), "")?;
     fs::write(work.join("proguard.txt"), AAR_KEEP_RULES)?;
+    fs::write(work.join("baseline-prof.txt"), AAR_BASELINE_PROFILE)?;
     copy_file(&built.join("classes.jar"), &work.join("classes.jar"))?;
     // With their symbols: the app's Gradle build strips what it packages
     // and keeps them for its crash reports.
@@ -795,9 +863,105 @@ mod tests {
     use std::{fs, io::Read as _};
 
     use super::{
-        AAR_KEEP_RULES, LINK_ARGS, check_load_alignment, check_packed_relocations, make_aar,
-        missing_exports,
+        AAR_BASELINE_PROFILE, AAR_KEEP_RULES, LINK_ARGS, android_jar_in, check_load_alignment,
+        check_packed_relocations, make_aar, missing_exports,
     };
+
+    fn make_platforms(name: &str, dirs: &[(&str, bool)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("nsh-xtask-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let platforms = root.join("platforms");
+        fs::create_dir_all(&platforms).unwrap();
+        for &(dir, with_jar) in dirs {
+            let p = platforms.join(dir);
+            fs::create_dir_all(&p).unwrap();
+            if with_jar {
+                fs::write(p.join("android.jar"), b"").unwrap();
+            }
+        }
+        platforms
+    }
+
+    #[test]
+    fn android_jar_prefers_compile_sdk_and_falls_back_to_nearest_newer_platform() {
+        let platforms = make_platforms(
+            "exact",
+            &[
+                ("android-34", true),
+                ("android-35", true),
+                ("android-35.1", true),
+                ("android-36.1", true),
+            ],
+        );
+        assert_eq!(
+            android_jar_in(&platforms).unwrap(),
+            platforms.join("android-35/android.jar")
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+
+        let platforms = make_platforms(
+            "compile-minor",
+            &[
+                ("android-35.0", true),
+                ("android-35.2", true),
+                ("android-36", true),
+            ],
+        );
+        assert_eq!(
+            android_jar_in(&platforms).unwrap(),
+            platforms.join("android-35.2/android.jar")
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+
+        let platforms = make_platforms(
+            "newer-minor",
+            &[
+                ("android-34", true),
+                ("android-35-ext15", true),
+                ("android-Baklava", true),
+                ("android-36", false),
+                ("android-36.1", true),
+                ("android-37.0", true),
+                ("android-37.10", true),
+            ],
+        );
+        assert_eq!(
+            android_jar_in(&platforms).unwrap(),
+            platforms.join("android-36.1/android.jar")
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+
+        let platforms = make_platforms(
+            "newer-exact-over-minor",
+            &[
+                ("android-36", true),
+                ("android-36.1", true),
+                ("android-37.0", true),
+            ],
+        );
+        assert_eq!(
+            android_jar_in(&platforms).unwrap(),
+            platforms.join("android-36/android.jar")
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+
+        let platforms = make_platforms(
+            "too-old",
+            &[
+                ("android-34", true),
+                ("android-35-ext15", true),
+                ("android-36", false),
+            ],
+        );
+        let error = android_jar_in(&platforms).unwrap_err().to_string();
+        assert!(
+            error.contains("android-35")
+                && error.contains("android.jar")
+                && error.contains("platforms;android-35"),
+            "{error}"
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+    }
 
     /// A runtime crate's library is linked as the official one.
     #[test]
@@ -892,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn an_aar_carries_the_rules_that_keep_the_runtime() {
+    fn an_aar_carries_the_rules_that_keep_the_runtime_and_its_profile() {
         let dir = std::env::temp_dir().join(format!("nsh-aar-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let built = dir.join("built");
@@ -909,6 +1073,12 @@ mod tests {
             .unwrap();
         assert_eq!(rules, AAR_KEEP_RULES);
         assert!(rules.contains("-keep class com.longbridge.nsh.** { *; }"));
+        let mut profile = String::new();
+        zip.by_name("baseline-prof.txt")
+            .unwrap()
+            .read_to_string(&mut profile)
+            .unwrap();
+        assert_eq!(profile, AAR_BASELINE_PROFILE);
         fs::remove_dir_all(&dir).unwrap();
     }
 

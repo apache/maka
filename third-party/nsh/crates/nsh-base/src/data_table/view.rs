@@ -29,7 +29,8 @@ use std::{
 
 use nsh_core::{
     TouchEvent, TouchPhase,
-    element::{EventKind, EventPayload, Style},
+    element::{EventKind, EventPayload, Style, os},
+    platform::Os,
     prelude::*,
 };
 
@@ -233,7 +234,13 @@ fn column_parts<E: Element>(
 pub(crate) fn render(dt: Dt) -> impl IntoElement {
     let props = dt.props;
     let layout = dt.clone();
-    let custom_cell = computed(move || props.render_cell.with(Option::is_some));
+    // A table renderer or a column's own: cells may be drawn by the app.
+    let custom_cell = computed(move || {
+        props.render_cell.with(Option::is_some)
+            || props
+                .columns
+                .with(|columns| columns.iter().any(|c| c.render_cell.is_some()))
+    });
     let custom_head = computed(move || props.render_header_cell.with(Option::is_some));
     // Which of the desktops' horizontal bar and the table's horizontal
     // scroll view the user moves, shared so the other follows without
@@ -412,6 +419,10 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
     let (press, hover, menu) = (dt.clone(), dt.clone(), dt.clone());
     let indicator_dt = dt.clone();
     let wheel = dt.clone();
+    let scaled = {
+        let dt = dt.clone();
+        move || is_desktop() && !dt.web_desktop && dt.scaled()
+    };
     let (leave, focus, blur) = (dt.clone(), dt.clone(), dt.clone());
     scroll()
         .element_ref(&dt.vscroll)
@@ -517,6 +528,9 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .min_h(relative(1.0))
                                 .h(move || Length::from(px(strip_dt.geo().y.extent() as f32)))
                                 .element_ref(&hit_view)
+                                .when(rows_read_in_scroll() || voice_over(), |v| {
+                                    v.accessible(false)
+                                })
                                 // A custom cell's own cursor (#4971).
                                 .cursor({
                                     let cursor = dt.cell_cursor;
@@ -540,14 +554,20 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                     }
                                 })
                                 .on_mouse_leave(move |_: &MouseEvent| leave.hover_left())
-                                .when(is_desktop() && !dt.web_desktop, |v| {
-                                    v.on_wheel(move |e: &nsh_core::WheelEvent| {
-                                        wheel.pan_by_wheel(e)
-                                    })
-                                })
                                 .on_context_menu(move |e: &ContextMenuEvent| {
                                     menu.context_menu(e.position, e.page_position)
-                                }),
+                                })
+                                // The scroll views take the wheel, and pass it
+                                // on where the table cannot move. Those of a
+                                // desktop's scaled extent would take the
+                                // content several times as far as the fingers
+                                // (`axis.rs`): the table moves them there.
+                                .child(when(scaled, move || {
+                                    let wheel = wheel.clone();
+                                    view().absolute().inset_0().on_wheel(
+                                        move |e: &nsh_core::WheelEvent| wheel.pan_by_wheel(e),
+                                    )
+                                })),
                         ),
                 ),
         )
@@ -679,19 +699,18 @@ fn projected_vertical_bar(dt: Dt) -> impl IntoElement {
         },
         move || {
             let bar = element_ref();
-            let target = Rc::new(Cell::new(None::<Points>));
+            let targets = Rc::new(RefCell::new(BarTargets::default()));
             let sync_dt = dt.clone();
-            let sync_target = target.clone();
+            let sync_targets = targets.clone();
             effect(move || {
                 let g = sync_dt.geo();
                 let y = g.y.scroll_points(g.cy);
-                if sync_target.replace(Some(y)) == Some(y) {
-                    return;
+                if sync_targets.borrow_mut().issue(y) {
+                    bar.scroll_to(Point { x: Points::ZERO, y }, false);
                 }
-                bar.scroll_to(Point { x: Points::ZERO, y }, false);
             });
             let mount_dt = dt.clone();
-            let mount_target = target.clone();
+            let mount_targets = targets.clone();
             let layout_dt = dt.clone();
             let height_dt = dt.clone();
             let scroll_dt = dt.clone();
@@ -702,7 +721,7 @@ fn projected_vertical_bar(dt: Dt) -> impl IntoElement {
                 .on_layout(move |_: &Bounds<Points>| {
                     let g = untracked(|| mount_dt.geo());
                     let y = g.y.scroll_points(g.cy);
-                    mount_target.set(Some(y));
+                    mount_targets.borrow_mut().issue(y);
                     bar.scroll_to(Point { x: Points::ZERO, y }, false);
                 })
                 .absolute()
@@ -714,10 +733,7 @@ fn projected_vertical_bar(dt: Dt) -> impl IntoElement {
                 .on_scroll(move |e: &ScrollEvent| {
                     // Programmatic following must not feed rounding back into
                     // the document's position, including when the bar is hidden.
-                    if target
-                        .get()
-                        .is_some_and(|y| (e.offset.y - y).0.abs() <= 0.5)
-                    {
+                    if targets.borrow_mut().echoed(e.offset.y) {
                         return;
                     }
                     let g = untracked(|| scroll_dt.geo());
@@ -736,6 +752,42 @@ fn projected_vertical_bar(dt: Dt) -> impl IntoElement {
                 )
         },
     )
+}
+
+/// The offsets the projected bar was sent to and has not reported yet.
+/// Reports arrive in order but late: one of an earlier target can follow a
+/// newer `scroll_to`, and must not move the table back as if dragged.
+#[derive(Default)]
+struct BarTargets(std::collections::VecDeque<Points>);
+
+impl BarTargets {
+    /// Most targets a platform can leave unreported (it may coalesce them,
+    /// or clamp one so its report differs).
+    const MAX: usize = 8;
+
+    /// Records a target the bar is sent to; false when it is the last one.
+    fn issue(&mut self, y: Points) -> bool {
+        if self.0.back() == Some(&y) {
+            return false;
+        }
+        if self.0.len() == Self::MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back(y);
+        true
+    }
+
+    /// Whether a report at `y` is a target's: it and the targets before it
+    /// are done.
+    fn echoed(&mut self, y: Points) -> bool {
+        let Some(i) = self.0.iter().position(|t| (y - *t).0.abs() <= 0.5) else {
+            return false;
+        };
+        // The last target stays: its view may report it again.
+        let keep = i + 1 == self.0.len();
+        self.0.drain(..if keep { i } else { i + 1 });
+        true
+    }
 }
 
 // The body.
@@ -869,6 +921,17 @@ impl Dt {
     }
 }
 
+/// VoiceOver stops at the cells of a table one by one. It passes over all
+/// that is in a view without an area or out of sight, so the views the rows
+/// and titles are placed from cover them; a view that takes presses is one
+/// element, which hides the cells in a row and makes the hit layer a button
+/// without a name. Its double tap on a cell touches the hit layer there, as
+/// a finger does. The other platforms read rows by their role, which a view
+/// that is no element loses on some.
+fn voice_over() -> bool {
+    os() == Os::Ios
+}
+
 /// The width of region `which`, as a style.
 fn region_width<E: Element>(el: E, dt: Dt, which: Region) -> E {
     match which {
@@ -889,6 +952,24 @@ fn region_width<E: Element>(el: E, dt: Dt, which: Region) -> E {
     }
 }
 
+/// Android's screen readers scroll a scroll view to its end before they go
+/// on to what lies beside it: beside the hit layer, only the table's last
+/// rows would be read. The host reads a row group that takes no pointer as
+/// the content of the scroll view over it, and lets touch exploration
+/// through to its rows; the hit layer's box is then no element, a button
+/// without a name over all of them.
+fn rows_read_in_scroll() -> bool {
+    os() == Os::Android
+}
+
+/// The width of what region `which` scrolls, from its origin: its rows'.
+fn origin_width<E: Element>(el: E, dt: Dt, which: Region, w: Windows) -> E {
+    match which {
+        Region::Scroll => el.w(move || Length::from(px(w.span.get()))),
+        _ => region_width(el, dt, which),
+    }
+}
+
 fn body(dt: Dt, custom: bool) -> impl IntoElement {
     let props = dt.props;
     let w = windows(&dt);
@@ -906,6 +987,9 @@ fn body(dt: Dt, custom: bool) -> impl IntoElement {
         .top(move || Length::from(px(top_dt.geo().header)))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
+        .when(rows_read_in_scroll(), |v| {
+            v.role(AccessibilityRole::RowGroup)
+        })
         .child(region(scroll_dt, Region::Scroll, w, custom))
         .child(edge(dt.clone(), props, Region::Fixed, false))
         .child(edge(dt.clone(), props, Region::End, false))
@@ -922,24 +1006,34 @@ fn edge(dt: Dt, props: DataTableProps, which: Region, in_row: bool) -> impl Into
     let shown = move || dt.has_fixed(which) && part_styled(props, DataTablePart::FixedEdge);
     when(shown, move || {
         let dt = left_dt.clone();
-        part(
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(1.0))
-                .left(move || {
-                    let g = dt.geo();
-                    Length::from(px(match (which, in_row) {
-                        (Region::End, true) => 0.0,
-                        (Region::End, false) => dt.region_left(Region::End),
-                        (_, true) => g.fixed - 1.0,
-                        (_, false) => g.lead + g.fixed - 1.0,
-                    }))
-                }),
-            props,
-            DataTablePart::FixedEdge,
-        )
+        let top_dt = dt.clone();
+        let height_dt = dt.clone();
+        let el = view().absolute().w(px(1.0)).left(move || {
+            let g = dt.geo();
+            Length::from(px(match (which, in_row) {
+                (Region::End, true) => 0.0,
+                (Region::End, false) => dt.region_left(Region::End),
+                (_, true) => g.fixed - 1.0,
+                (_, false) => g.lead + g.fixed - 1.0,
+            }))
+        });
+        let el = if in_row {
+            el.top_0().bottom_0()
+        } else {
+            // Keep the body's edge to the rows' vertical span so it stops at
+            // the last row instead of running across empty space below it.
+            el.top(move || {
+                let g = top_dt.geo();
+                on_pixel((-g.cy).max(0.0))
+            })
+            .h(move || {
+                let g = height_dt.geo();
+                let top = (-g.cy).max(0.0);
+                let bottom = (g.y.total - g.cy).clamp(0.0, g.y.viewport);
+                Length::from(px((bottom - top).max(0.0) as f32))
+            })
+        };
+        part(el, props, DataTablePart::FixedEdge)
     })
 }
 
@@ -1013,6 +1107,7 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
         );
         let x_dt = content_dt.clone();
         let sel_dt = content_dt.clone();
+        let (size_dt, height_dt) = (content_dt.clone(), content_dt.clone());
         view()
             .absolute()
             .top_0()
@@ -1028,6 +1123,13 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
                 // cell's frame would be sent again at each scroll frame.
                 view()
                     .absolute()
+                    // The rows in view start in their chunk: at its size, the
+                    // origin meets the region wherever the table is scrolled,
+                    // and is not sized again as rows come and go.
+                    .when(voice_over(), move |v| {
+                        origin_width(v, size_dt.clone(), which, w)
+                            .h(move || Length::from(px(ROW_CHUNK as f32 * height_dt.row_height())))
+                    })
                     .top(move || {
                         let g = content_dt.geo();
                         let origin = w.row_origin.get() as f64 * g.row_height as f64;
@@ -1298,6 +1400,7 @@ fn body_row(
     let el = parts_with(
         view()
             .role(AccessibilityRole::Row)
+            .when(voice_over(), |v| v.accessible(false))
             .absolute()
             .left_0()
             .style_when(move || row.get().is_none(), |s| s.hidden())
@@ -1439,9 +1542,50 @@ fn next_cell_key() -> u64 {
     })
 }
 
-/// A cell of `row`: drawn by `renderCell` when it is given the hash of the
-/// row's fields (`body_row`), else its text.
+/// A cell of `row`, drawn by its column's `renderCell`, else the table's,
+/// else shown as native text. A recycled slot follows its current column.
+/// Tables without a renderer keep the native path without this binding.
 fn cell(
+    dt: Dt,
+    row: Memo<Option<usize>>,
+    def: Memo<Option<usize>>,
+    which: Region,
+    w: Windows,
+    row_hash: Option<Memo<u64>>,
+) -> impl IntoElement {
+    let Some(row_hash) = row_hash else {
+        return cell_content(dt, row, def, which, w, None).into_element();
+    };
+    let custom = {
+        let dt = dt.clone();
+        let props = dt.props;
+        computed(move || {
+            if props.render_cell.with(Option::is_some) {
+                return def.get().is_some();
+            }
+            dt.layout_rev.get();
+            def.get().is_some_and(|def| {
+                dt.st
+                    .borrow()
+                    .defs
+                    .get(def)
+                    .is_some_and(|column| column.render_cell.is_some())
+            })
+        })
+    };
+    let native_dt = dt.clone();
+    when(
+        move || custom.get(),
+        move || cell_content(dt.clone(), row, def, which, w, Some(row_hash)),
+    )
+    .otherwise(move || cell_content(native_dt.clone(), row, def, which, w, None))
+    .into_element()
+}
+
+/// A cell of `row`: drawn by `renderCell` when it is given the hash of the
+/// row's fields (`body_row`), else its native text. Only the custom path
+/// registers a view for forwarded presses and hovers.
+fn cell_content(
     dt: Dt,
     row: Memo<Option<usize>>,
     def: Memo<Option<usize>>,
@@ -1580,8 +1724,15 @@ fn cell(
         // row past that text.
         let key: SharedString = format!("cell:{}", next_cell_key()).into();
         Renderer::render_into(el, move || {
-            let render = props.render_cell.get()?;
             let (row, def) = (row.get()?, def.get()?);
+            render_dt.layout_rev.get();
+            let own = render_dt
+                .st
+                .borrow()
+                .defs
+                .get(def)
+                .and_then(|column| column.render_cell.clone());
+            let render = own.or_else(|| props.render_cell.get())?;
             let value = {
                 render_dt.data_rev.get();
                 let st = render_dt.st.borrow();
@@ -1605,7 +1756,7 @@ fn cell(
         let text_dt = dt;
         let line_dt = text_dt.clone();
         let label = text(move || match (row.get(), def.get()) {
-            (Some(row), Some(def)) => text_dt.cell_text(row, def),
+            (Some(row), Some(def)) => text_dt.display_cell_text(row, def),
             _ => SharedString::default(),
         })
         .number_of_lines(1)
@@ -1772,6 +1923,7 @@ fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoEl
             x_dt.clone(),
             row_dt.clone(),
         );
+        let size_dt = width_dt.clone();
         let list = match which {
             Region::Fixed => w.fixed_cols,
             Region::End => w.end_cols,
@@ -1787,6 +1939,7 @@ fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoEl
             .child(
                 view()
                     .absolute()
+                    .when(voice_over(), |v| origin_width(v, size_dt.clone(), which, w))
                     .top_0()
                     .bottom_0()
                     .left(move || match which {
@@ -1876,7 +2029,30 @@ fn header_row(
             each(
                 list,
                 |def: &usize| *def,
-                move |def, _| title(titles_dt.clone(), def.get_untracked(), which, w, custom),
+                move |def, _| {
+                    let def = def.get_untracked();
+                    // The same definition index can name a different column
+                    // after a columns update. The title and its controls
+                    // capture these fields when built, not on every layout.
+                    let dt = titles_dt.clone();
+                    let identity = computed(move || {
+                        dt.layout_rev.get();
+                        dt.st.borrow().defs.get(def).map(|c| {
+                            (
+                                c.key.clone(),
+                                c.title.clone(),
+                                c.align,
+                                c.sortable,
+                                c.resizable,
+                            )
+                        })
+                    });
+                    let dt = titles_dt.clone();
+                    dynamic(move || {
+                        identity.get()?;
+                        Some(title(dt.clone(), def, which, w, custom))
+                    })
+                },
             )
         }))
 }
@@ -2403,10 +2579,16 @@ fn overlays(dt: Dt) -> impl IntoElement {
                     // which scrolls the columns.
                     .pointer_events(PointerEvents::BoxNone)
                     // What the app put in it lies over the hit layer, not
-                    // in it: a wheel there moves the columns from here.
+                    // in it: a wheel there moves the columns from here, and
+                    // one along the rows, of which there are none, is the
+                    // page's around the table.
+                    .pan_activation(columns_pan())
                     .on_wheel({
                         let dt = wheel_dt.clone();
                         move |e: &nsh_core::WheelEvent| {
+                            if !along_columns(e) {
+                                return;
+                            }
                             let g = untracked(|| dt.geo());
                             let delta = super::controller::wheel_points(e, px(g.row_height));
                             let max = (g.x.extent() - g.x.viewport).max(0.0) as f32;
@@ -2426,11 +2608,37 @@ fn overlays(dt: Dt) -> impl IntoElement {
             .child(props.empty.place(|slot| slot))
         }))
         .child(when(loading, move || {
+            let wheel = dt.clone();
+            // Decided once: made again, what the app put here would start over.
+            let rows = untracked(|| dt.rows_axis());
+            let rows_scroll = rows.total > rows.viewport;
             view()
                 .absolute()
                 .inset_0()
+                // As over the empty state: the rows around what the app put
+                // in it stay the hit layer's, and a wheel over that moves
+                // the table from here, or the page around it where all the
+                // rows show.
+                .pointer_events(PointerEvents::BoxNone)
+                .when(!rows_scroll, |v| v.pan_activation(columns_pan()))
+                .on_wheel(move |e: &nsh_core::WheelEvent| {
+                    if rows_scroll || along_columns(e) {
+                        wheel.pan_by_wheel(e);
+                    }
+                })
                 .child(props.loading_view.place(|slot| slot))
         }))
+}
+
+/// Whether wheel `e` moves mostly along the columns.
+fn along_columns(e: &nsh_core::WheelEvent) -> bool {
+    let delta = super::controller::wheel_points(e, px(1.0));
+    delta.x.0.abs() > delta.y.0.abs()
+}
+
+/// Takes wheels along the columns only ([`nsh_core::input::wheel_along`]).
+fn columns_pan() -> PanActivation {
+    PanActivation::horizontal(nsh_core::input::PAN_SLOP, nsh_core::input::PAN_SLOP)
 }
 
 /// `points` on the nearest device pixel, as layout rounds frames

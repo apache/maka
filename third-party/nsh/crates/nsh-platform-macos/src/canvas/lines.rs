@@ -205,13 +205,22 @@ mod tests {
 
     #[test]
     fn the_same_text_and_font_reuse_one_line() {
-        let mut cache = TextCache::default();
-        let text: Arc<str> = "123.45".into();
-        let a = cache.line(&text, &font(12.0));
-        // Another string with the same characters, as a new drawing has.
-        let b = cache.line(&Arc::from("123.45"), &font(12.0));
-        assert!(std::ptr::eq(&*a.line, &*b.line));
-        assert_eq!(cache.len(), 1);
+        // A font registered by a test running beside this one empties the
+        // cache: tried again then.
+        loop {
+            let fonts = crate::text::fonts_registered();
+            let mut cache = TextCache::default();
+            let text: Arc<str> = "123.45".into();
+            let a = cache.line(&text, &font(12.0));
+            // Another string with the same characters, as a new drawing has.
+            let b = cache.line(&Arc::from("123.45"), &font(12.0));
+            if fonts != crate::text::fonts_registered() {
+                continue;
+            }
+            assert!(std::ptr::eq(&*a.line, &*b.line));
+            assert_eq!(cache.len(), 1);
+            break;
+        }
     }
 
     #[test]

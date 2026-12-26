@@ -32,3 +32,6 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile.workspace = true
+
+[build-dependencies]
+cc = "1"

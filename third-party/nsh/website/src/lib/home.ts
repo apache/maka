@@ -63,3 +63,17 @@ export function homeAlternates(): Record<string, string> {
   for (const { code } of machineLocales) if (homeCopy(code).translated) routes[code] = `/${code}`;
   return routes;
 }
+
+/** Ticker, company, price and the day's change, for the pictures of market apps: the close of 22 December 2026. */
+export type Stock = readonly [string, string, string, string];
+export const stocks: readonly Stock[] = [
+  ['NVDA', 'NVIDIA', '134.93', '−4.60%'],
+  ['TSLA', 'Tesla', '392.16', '+0.16%'],
+  ['SPCX', 'SpaceX', '150.35', '−0.94%'],
+  ['AAPL', 'Apple', '341.54', '−0.14%'],
+  ['META', 'Meta', '732.04', '+1.32%'],
+  ['AMZN', 'Amazon', '272.83', '+1.19%'],
+  ['MSFT', 'Microsoft', '458.91', '+0.03%'],
+  ['GOOGL', 'Alphabet', '289.92', '−0.08%'],
+  ['NFLX', 'Netflix', '63.20', '+0.21%'],
+];

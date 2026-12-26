@@ -5,9 +5,11 @@
 
 use nsh_base::rich_editor::{
     extensions::{Extension, ExtensionManager, kit},
+    state::Selection,
     tables::{CellSelection, commands::set_column_width},
     view::RichEditorTableMenu,
 };
+use nsh_core::{MountItem, element::JsEvent};
 use nsh_testing::{DragOptions, Screen};
 
 use super::*;
@@ -1126,4 +1128,213 @@ fn page_moves_from_a_cell_selection_use_the_head_cells_edges() {
         after_start,
         "page down should resolve to the text after the table: {down:?}"
     );
+}
+
+thread_local! {
+    /// The session [`CulledTables`] edits.
+    static CULLED: std::cell::RefCell<Option<EditorSession>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An editor, and a view whose press makes it read-only or editable again.
+#[component]
+fn CulledTables() -> impl IntoElement {
+    let session = CULLED.with_borrow(Clone::clone).expect("a session");
+    let editable = signal(true);
+    view()
+        .size_full()
+        .child(
+            view()
+                .test_id("editable")
+                .h(px(10.0))
+                .on_press(move || editable.update(|e| *e = !*e)),
+        )
+        .child(
+            rich_editor()
+                .editor(session)
+                .editable(editable)
+                .flex_1()
+                .min_h(px(0.0)),
+        )
+}
+
+/// `tables` tables of two rows, a paragraph before each, in an editor whose
+/// scroll view culls its content (as apps run, unlike [`Headless`]).
+struct Culled {
+    core: nsh_core::Core<nsh_core::ApproxTextEngine>,
+    /// The frames of the views made, in their parents.
+    frames: std::collections::HashMap<nsh_core::NodeId, Bounds<Points>>,
+    contents: std::collections::HashMap<nsh_core::NodeId, f32>,
+    /// The view that turns `editable` on and off.
+    toggle: Option<nsh_core::NodeId>,
+}
+
+impl Culled {
+    fn start(tables: usize, os: Os, idiom: Idiom) -> Self {
+        let mut content = Vec::new();
+        for i in 0..tables {
+            content.push(json!({"type": "paragraph", "content": [{"type": "text", "text": format!("p{i}")}]}));
+            content.push(table(&[&["a", "b"], &["c", "d"]]));
+        }
+        // The caret is in a table halfway down.
+        let session = session_with_content(Value::Array(content));
+        let mut tr = session.state().tr();
+        let half = session.state().doc().content().size() / 2;
+        let half = session.state().doc().resolve(half).unwrap();
+        tr.set_selection(Selection::near(&half, 1));
+        session.dispatch(tr).unwrap();
+        CULLED.set(Some(session));
+        let mut core =
+            nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.set_environment(Environment {
+            os,
+            idiom,
+            ..Default::default()
+        });
+        core.set_content_culling(true);
+        core.mount_root(&nsh_core::element::Root::of::<CulledTables>());
+        let mut app = Self {
+            core,
+            frames: Default::default(),
+            contents: Default::default(),
+            toggle: None,
+        };
+        app.settle();
+        app
+    }
+
+    /// Commits until nothing changes, handing the views' events (their
+    /// layouts, which the tables' controls are placed from) back as the
+    /// engine does.
+    fn settle(&mut self) {
+        let mut events = Vec::new();
+        for _ in 0..64 {
+            self.core.take_events(&mut events);
+            let answered = !events.is_empty();
+            for event in events.drain(..) {
+                match event {
+                    JsEvent::Event(id, kind, payload) => {
+                        self.core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        self.core.component_layout(host, id, &listener, frame);
+                    }
+                    _ => {}
+                }
+            }
+            match self.core.commit() {
+                Some(batch) => self.mount(&batch.items),
+                None if !answered => return,
+                None => {}
+            }
+        }
+        panic!("the editor does not settle");
+    }
+
+    fn mount(&mut self, items: &[MountItem]) {
+        for item in items {
+            match item {
+                MountItem::Frame { id, frame } => {
+                    if frame.size.height == px(10.0) && self.toggle.is_none() {
+                        self.toggle = Some(*id);
+                    }
+                    self.frames.insert(*id, *frame);
+                }
+                MountItem::ScrollContent { id, size } => {
+                    self.contents.insert(*id, size.height.0);
+                }
+                MountItem::Delete { id } => {
+                    self.frames.remove(id);
+                    self.contents.remove(id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The editor's scroll view and its content's height: the tallest (the
+    /// others are the tables' own).
+    fn content(&self) -> (nsh_core::NodeId, f32) {
+        self.contents
+            .iter()
+            .map(|(&id, &height)| (id, height))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a scroll view")
+    }
+
+    fn column_grips(&self) -> usize {
+        self.frames
+            .values()
+            .filter(|b| b.size == Size::new(px(24.0), px(12.0)))
+            .count()
+    }
+
+    fn toggle_editable(&mut self) {
+        let toggle = self.toggle.expect("the toggle");
+        assert!(self.core.component_event(
+            toggle,
+            nsh_core::EventKind::Press,
+            &nsh_core::EventPayload::None,
+        ));
+        self.settle();
+    }
+
+    /// Scrolls as a platform does: the offset, then the scroll view's event.
+    fn scroll_to(&mut self, y: f32) {
+        let (scroll, _) = self.content();
+        let offset = point(px(0.0), px(y));
+        self.core.set_scroll_offset(scroll, offset, u32::MAX);
+        self.core.component_event(
+            scroll,
+            nsh_core::EventKind::Scroll,
+            &nsh_core::EventPayload::Scroll(offset),
+        );
+        self.settle();
+    }
+}
+
+/// The controls over the tables take no room in the document, also those
+/// past the rows an `each` makes at once (32): the scroll bar of an editor
+/// that has not scrolled yet stands where it does once it has been to the
+/// end and back.
+#[test]
+fn tables_past_the_first_ones_add_only_their_own_height() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let per_table = Culled::start(32, os, idiom).content().1 / 32.0;
+        for tables in [33, 128] {
+            let mut app = Culled::start(tables, os, idiom);
+            let opened = app.content().1;
+            let wanted = per_table * tables as f32;
+            assert!(
+                (opened - wanted).abs() < wanted * 0.05,
+                "{os:?}: {tables} tables are {opened} high, not {wanted}"
+            );
+            app.scroll_to(opened);
+            app.scroll_to(0.0);
+            let back = app.content().1;
+            assert!(
+                (back - opened).abs() < opened * 0.05,
+                "{os:?}: {tables} tables, {opened} high as opened, {back} once scrolled"
+            );
+        }
+    }
+}
+
+/// The grips of a table past the rows an `each` makes at once show when the
+/// editor, scrolled to it, becomes editable: also where tables have no
+/// resize handles (a phone), so that the other tables have no controls.
+#[test]
+fn a_table_past_the_first_ones_shows_its_grips() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = Culled::start(256, os, idiom);
+        app.toggle_editable();
+        assert_eq!(app.column_grips(), 0, "{os:?}: read-only");
+        app.scroll_to(app.content().1 / 2.0 - 300.0);
+        app.toggle_editable();
+        assert_eq!(app.column_grips(), 1, "{os:?}: the caret's table");
+    }
 }

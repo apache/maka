@@ -402,6 +402,9 @@ export function createSessionScrollPositionStore(
     peek(sessionId: string): SessionReadingPosition | null {
       return cache.get(sessionId) ?? null;
     },
+    isKnown(sessionId: string): boolean {
+      return !storage || cache.has(sessionId);
+    },
     peekConversation(sessionId: string): ConversationReadingPosition | null {
       const value = cache.get(sessionId);
       return value?.kind === 'conversation' ? value : null;
@@ -438,6 +441,21 @@ export function createSessionScrollPositionStore(
       return true;
     },
   };
+}
+
+export function needsPrefixFillForRestore(
+  saved: ConversationReadingPosition,
+  lookup: {
+    indexOfEntryKey(entryKey: string): number;
+    fragmentOffsetAt(index: number): number | undefined;
+  },
+  hasOlderPage: boolean,
+): boolean {
+  if (!hasOlderPage || saved.entryKey === null) return false;
+  const exact = lookup.indexOfEntryKey(saved.entryKey);
+  if (exact < 0) return false;
+  const loadedFragmentOffset = lookup.fragmentOffsetAt(exact);
+  return loadedFragmentOffset !== undefined && loadedFragmentOffset > saved.fragmentOffset;
 }
 
 export function resolveConversationRestoreTarget(

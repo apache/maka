@@ -60,12 +60,338 @@ pub(crate) struct Keyboard {
     /// stands for: a key event's modifier mask comes from these, not from
     /// its pre-key state, so releasing one Shift keeps the other's.
     modifiers: RefCell<FxHashMap<u32, gdk::ModifierType>>,
+    /// The input method composition of a focused view listening with
+    /// `onTextInput`.
+    custom_ime: RefCell<CustomIme>,
 }
 
-/// The app stopped: forgets the keys held.
+/// A focused listening view's GTK input method context and explicit
+/// composition state.
+#[derive(Default)]
+struct CustomIme {
+    context: Option<gtk::IMContext>,
+    state: CustomImeState,
+}
+
+#[derive(Default)]
+enum CustomImeState {
+    #[default]
+    Idle,
+    Focused {
+        view: NshView,
+        window: gtk::Window,
+    },
+    Composing {
+        view: NshView,
+        window: gtk::Window,
+        text: String,
+    },
+}
+
+impl CustomImeState {
+    fn view(&self) -> Option<&NshView> {
+        match self {
+            Self::Idle => None,
+            Self::Focused { view, .. } | Self::Composing { view, .. } => Some(view),
+        }
+    }
+
+    fn window(&self) -> Option<&gtk::Window> {
+        match self {
+            Self::Idle => None,
+            Self::Focused { window, .. } | Self::Composing { window, .. } => Some(window),
+        }
+    }
+
+    fn is_composing(&self) -> bool {
+        matches!(self, Self::Composing { .. })
+    }
+}
+
+/// Whether `view` listens with `onTextInput` and is not an `Input`.
+pub(crate) fn custom_ime_listening(view: &NshView) -> bool {
+    let state = view.state();
+    state.kind != ViewKind::Input && state.events.contains(EventKind::TextInput)
+}
+
+fn place_ime_cursor(context: &gtk::IMContext, view: &NshView, window: &gtk::Window) {
+    if let Some(bounds) = view.compute_bounds(window) {
+        let rect = gdk::Rectangle::new(bounds.x().round() as i32, bounds.y().round() as i32, 0, 0);
+        context.set_cursor_location(&rect);
+    }
+}
+
+/// Keeps the GTK input method context on the listening custom view focused
+/// in `window` (or none), cancelling a composition of a view that lost the
+/// focus or the listener.
+///
+/// The surface's windows share the one context, which is the active
+/// window's: one in the background only lets go of it, and takes it when it
+/// becomes active.
+pub(crate) fn sync_ime(surface: &Surface, window: &gtk::Window) {
+    let focused = crate::key_focus::focused_stop_in(surface, window).filter(custom_ime_listening);
+    {
+        let ime = surface.keyboard.custom_ime.borrow();
+        if ime.state.view() == focused.as_ref() && ime.state.window().is_none_or(|w| w == window) {
+            if let (Some(context), Some(view)) = (&ime.context, focused.as_ref()) {
+                place_ime_cursor(context, view, window);
+            }
+            return;
+        }
+    }
+    if !window.is_active() {
+        cancel_ime_for_window(surface, window);
+        return;
+    }
+    cancel_ime(surface);
+    if let Some(view) = focused {
+        let key = surface.key();
+        let context = {
+            let mut ime = surface.keyboard.custom_ime.borrow_mut();
+            let context = ime
+                .context
+                .get_or_insert_with(|| {
+                    let context = gtk::IMMulticontext::new();
+                    let commit_key = key;
+                    context.connect_commit(move |_, text| {
+                        if let Some(surface) = Surface::by_key(commit_key) {
+                            ime_commit(&surface, text);
+                        }
+                    });
+                    let preedit_key = key;
+                    context.connect_preedit_changed(move |context| {
+                        if let Some(surface) = Surface::by_key(preedit_key) {
+                            let (text, _, _) = context.preedit_string();
+                            ime_preedit(&surface, &text);
+                        }
+                    });
+                    let end_key = key;
+                    context.connect_preedit_end(move |_| {
+                        if let Some(surface) = Surface::by_key(end_key) {
+                            ime_preedit(&surface, "");
+                        }
+                    });
+                    context.upcast()
+                })
+                .clone();
+            ime.state = CustomImeState::Focused {
+                view: view.clone(),
+                window: window.clone(),
+            };
+            context
+        };
+        // Call into GTK after dropping the RefCell borrow so synchronous
+        // signals from `focus_in` cannot re-enter with a live borrow.
+        context.set_client_widget(Some(window));
+        place_ime_cursor(&context, &view, window);
+        context.focus_in();
+    }
+}
+
+/// Cancels the custom composition on `surface`, if any: the context's
+/// composition ends and the end is reported exactly once.
+pub(crate) fn cancel_ime(surface: &Surface) {
+    let (context, ended_view) = {
+        let mut ime = surface.keyboard.custom_ime.borrow_mut();
+        let prev = std::mem::take(&mut ime.state);
+        let ended_view = match prev {
+            CustomImeState::Composing { view, .. } => Some(view),
+            CustomImeState::Idle | CustomImeState::Focused { .. } => None,
+        };
+        (ime.context.clone(), ended_view)
+    };
+    // Reset GTK outside the RefCell borrow: `reset()` / `focus_out()` may
+    // synchronously emit `preedit-changed` or `preedit-end`, which now see
+    // `CustomImeState::Idle` and stay silent.
+    if let Some(context) = context {
+        context.reset();
+        context.focus_out();
+    }
+    if let Some(view) = ended_view {
+        send_composition(surface, &view, false, "");
+    }
+}
+
+/// Cancels the custom composition if `window` is the window holding it.
+pub(crate) fn cancel_ime_for_window(surface: &Surface, window: &gtk::Window) {
+    let matches = surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .state
+        .window()
+        .is_some_and(|w| w == window);
+    if matches {
+        cancel_ime(surface);
+    }
+}
+
+/// Cancels the custom composition if `view` (or a descendant of it) owns it.
+pub(crate) fn ime_view_removed(surface: &Surface, view: &NshView) {
+    let matches = surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .state
+        .view()
+        .is_some_and(|stored| stored == view || stored.is_ancestor(view));
+    if matches {
+        cancel_ime(surface);
+    }
+}
+
+fn send_composition(surface: &Surface, view: &NshView, composing: bool, text: &str) {
+    if view.state().events.contains(EventKind::CompositionChange) {
+        surface.event(
+            view.id(),
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", nsh_core::PayloadValue::Bool(composing)),
+                ("text", nsh_core::PayloadValue::Str(text.to_owned())),
+            ]),
+        );
+    }
+}
+
+fn ime_preedit(surface: &Surface, text: &str) {
+    let transition = {
+        let mut ime = surface.keyboard.custom_ime.borrow_mut();
+        match &mut ime.state {
+            CustomImeState::Idle => None,
+            CustomImeState::Focused { view, window } => {
+                if text.is_empty() {
+                    None
+                } else {
+                    let view = view.clone();
+                    let window = window.clone();
+                    ime.state = CustomImeState::Composing {
+                        view: view.clone(),
+                        window,
+                        text: text.to_owned(),
+                    };
+                    Some((view, Some(text.to_owned())))
+                }
+            }
+            CustomImeState::Composing {
+                view,
+                window,
+                text: prev,
+            } => {
+                if text.is_empty() {
+                    let view = view.clone();
+                    let window = window.clone();
+                    ime.state = CustomImeState::Focused {
+                        view: view.clone(),
+                        window,
+                    };
+                    Some((view, None))
+                } else if prev == text {
+                    None
+                } else {
+                    *prev = text.to_owned();
+                    Some((view.clone(), Some(text.to_owned())))
+                }
+            }
+        }
+    };
+    if let Some((view, next)) = transition {
+        match next {
+            Some(text) => send_composition(surface, &view, true, &text),
+            None => send_composition(surface, &view, false, ""),
+        }
+    }
+}
+
+fn ime_commit(surface: &Surface, text: &str) {
+    let (view, was_composing) = {
+        let mut ime = surface.keyboard.custom_ime.borrow_mut();
+        match &ime.state {
+            CustomImeState::Idle => return,
+            CustomImeState::Focused { view, .. } => (view.clone(), false),
+            CustomImeState::Composing { view, window, .. } => {
+                let view = view.clone();
+                let window = window.clone();
+                ime.state = CustomImeState::Focused {
+                    view: view.clone(),
+                    window,
+                };
+                (view, true)
+            }
+        }
+    };
+    if !text.is_empty() {
+        surface.event(
+            view.id(),
+            EventKind::TextInput,
+            EventPayload::Map(vec![("text", nsh_core::PayloadValue::Str(text.to_owned()))]),
+        );
+    }
+    if was_composing {
+        send_composition(surface, &view, false, "");
+    }
+}
+
+/// The listening view that holds `surface`'s input method context.
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn ime_view(surface: &Surface) -> Option<NshView> {
+    surface.keyboard.custom_ime.borrow().state.view().cloned()
+}
+
+/// Whether the focused listening view is composing: the menu's shortcuts
+/// and raw keys stay the input method's.
+pub(crate) fn ime_composing(surface: &Surface) -> bool {
+    surface.keyboard.custom_ime.borrow().state.is_composing()
+}
+
+/// Hands `event` to the focused listening view's input method context. True
+/// when the input method consumed it.
+pub(crate) fn ime_filter_keypress(surface: &Surface, event: Option<&gdk::Event>) -> bool {
+    let Some(event) = event else {
+        return false;
+    };
+    let (context, view, window) = {
+        let ime = surface.keyboard.custom_ime.borrow();
+        let (Some(context), Some(view), Some(window)) = (
+            ime.context.clone(),
+            ime.state.view().cloned(),
+            ime.state.window().cloned(),
+        ) else {
+            return false;
+        };
+        (context, view, window)
+    };
+    place_ime_cursor(&context, &view, &window);
+    context.filter_keypress(event)
+}
+
+/// `view`'s mounted events changed: a stored view that stops listening
+/// cancels its composition; a focused view that starts listening takes the
+/// context.
+pub(crate) fn ime_events_changed(surface: &Surface, view: &NshView) {
+    let stored = surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .state
+        .view()
+        .is_some_and(|stored| stored == view);
+    if stored && !custom_ime_listening(view) {
+        cancel_ime(surface);
+        return;
+    }
+    if let Some(root) = view.root()
+        && let Some(window) = root.downcast_ref::<gtk::Window>()
+    {
+        sync_ime(surface, window);
+    }
+}
+
+/// The app stopped: forgets the keys held and releases the custom IME context.
 pub(crate) fn reset(surface: &Surface) {
     surface.keyboard.pressed.borrow_mut().clear();
     surface.keyboard.modifiers.borrow_mut().clear();
+    cancel_ime(surface);
+    surface.keyboard.custom_ime.borrow_mut().context = None;
 }
 
 /// `window` lost the OS focus (`is-active` off): its releases may never

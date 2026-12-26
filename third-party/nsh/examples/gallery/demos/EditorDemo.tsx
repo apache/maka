@@ -207,7 +207,7 @@ function Item(props: { label: string; onSelect: () => void; mark?: "check" | "do
       checked={props.mark ? !!props.checked : undefined}
       role={props.mark === "dot" ? "menuitemradio" : undefined}
       indicatorClass={menuIndicator}
-      indicator={props.mark ? <MenuMark kind={props.mark} size={menuItemSize.icon} tint={colors.accent} /> : <View style={{ width: menuItemSize.icon }} />}
+      indicator={props.mark ? <MenuMark kind={props.mark} size={menuItemSize.icon} tint={colors.text} /> : <View style={{ width: menuItemSize.icon }} />}
       {...menuItemLook()}
     >
       <Text style={menuItemLabel()}>{props.label}</Text>
@@ -770,7 +770,7 @@ export function EditorDemo() {
                 {tab.panel === "editor" ? fileOf(language()) : `Problems ${problems().length}`}
               </Text>
               <If when={tab.active}>
-                <View style={{ pointerEvents: "none" }} class="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-brand" />
+                <View style={{ pointerEvents: "none" }} class="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-foreground" />
               </If>
             </View>
           )}

@@ -346,7 +346,9 @@ fn prepared<T>(value: T, changed: bool, session: String) -> Prepared<T> {
         value,
         changed,
         notification: if changed {
-            Notification::METADATA.with_sessions([session])
+            Notification::METADATA
+                .with_sessions([session])
+                .with_topic(maka_event_log::CommitTopic::Interactions)
         } else {
             Notification::NONE
         },

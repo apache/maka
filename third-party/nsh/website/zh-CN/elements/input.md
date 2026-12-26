@@ -218,6 +218,7 @@ view()
 
 - 在 macOS 上，单行文字、提示文字和光标使用原生输入框一致的字体度量，在内容区域内一起垂直居中。
   `lineHeight` 参与布局；多行编辑器同时用它控制段落行高。
+- 在 iOS 和 Mac Catalyst 上，多行输入框按 `onContentSizeChange` 量出的高度排每一行（包括 `lineHeight`），所以高度跟随文字的输入框在文字放得下时不会滚动。字体自带行间距（如 Times New Roman）又设了 `lineHeight` 时，第一行之后的行距等于第一行的高度，比 `Text` 里约近 1 点。
 - [滚动视图](./scroll.md#键盘)中的输入框会在原生侧自动避开键盘。其他位置请使用 [`env(keyboard-inset-height)`](./keyboard.md) 作为底部内边距或外边距。
 - `disabled` 除了应用禁用样式，还会禁用输入框（不能获得焦点）；`readonly` 的输入框仍可获得焦点和选择文本。
 - `inputAccessoryViewID` 在 iOS 上生效，那里的键盘有附件栏。

@@ -36,9 +36,9 @@ import {
   type DiffFile,
   type DiffLineRange,
   type DiffViewRef,
-  Input,
   Popover,
 } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   GitArea,
   GitStatus,
@@ -1206,6 +1206,7 @@ export function ChangesStudio(props: {
                 ...menuDetailTextStyle,
                 color: C.success,
                 fontWeight: fontWeights.medium,
+                fontVariant: ['tabular-nums'],
               }}
             >
               {`+${formatCount(file.added)}`}
@@ -1215,6 +1216,7 @@ export function ChangesStudio(props: {
                 ...menuDetailTextStyle,
                 color: C.danger,
                 fontWeight: fontWeights.medium,
+                fontVariant: ['tabular-nums'],
                 marginRight: 4,
               }}
             >
@@ -1490,6 +1492,7 @@ export function ChangesStudio(props: {
                     ...menuDetailTextStyle,
                     color: C.success,
                     fontWeight: fontWeights.medium,
+                    fontVariant: ['tabular-nums'],
                   }}
                 >
                   {`+${formatCount(totalStats().added)}`}
@@ -1499,6 +1502,7 @@ export function ChangesStudio(props: {
                     ...menuDetailTextStyle,
                     color: C.danger,
                     fontWeight: fontWeights.medium,
+                    fontVariant: ['tabular-nums'],
                   }}
                 >
                   {`-${formatCount(totalStats().deleted)}`}
@@ -2208,7 +2212,13 @@ export function ChangesStudio(props: {
                     >
                       <Icon name="back" size={13} color={C.secondary} />
                     </Button>
-                    <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                    <Text
+                      style={{
+                        ...menuDetailTextStyle,
+                        color: C.secondary,
+                        fontVariant: ['tabular-nums'],
+                      }}
+                    >
                       {`${formatCount(clampedFileIndex() + 1)} / ${formatCount(filteredFileRows().length)}`}
                     </Text>
                     <Button
@@ -2338,7 +2348,13 @@ export function ChangesStudio(props: {
                 >
                   {tr('Changed files')}
                 </Text>
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                <Text
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.muted,
+                    fontVariant: ['tabular-nums'],
+                  }}
+                >
                   {viewedCount() > 0
                     ? `${formatCount(viewedCount())}/${formatCount(allFileRows().length)}`
                     : formatCount(allFileRows().length)}
@@ -2423,12 +2439,24 @@ export function ChangesStudio(props: {
                         <Icon name="check" size={12} color={C.success} />
                       </If>
                       <If when={(row()?.added ?? 0) > 0}>
-                        <Text style={{ fontSize: fontSizes.caption, color: C.success }}>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.caption,
+                            color: C.success,
+                            fontVariant: ['tabular-nums'],
+                          }}
+                        >
                           {`+${formatCount(row()?.added ?? 0)}`}
                         </Text>
                       </If>
                       <If when={(row()?.deleted ?? 0) > 0}>
-                        <Text style={{ fontSize: fontSizes.caption, color: C.danger }}>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.caption,
+                            color: C.danger,
+                            fontVariant: ['tabular-nums'],
+                          }}
+                        >
                           {`−${formatCount(row()?.deleted ?? 0)}`}
                         </Text>
                       </If>

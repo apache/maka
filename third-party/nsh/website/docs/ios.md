@@ -180,8 +180,8 @@ fn show(container: &UIView) -> AppView {
 The view resizes with its superview. `AppView::run` replaces whatever ran; `AppView::load` runs a TSX bundle instead
 (`Bundle::source`, or `unsafe { Bundle::bytecode(bytes) }` for a `bundle.nshc` in the app bundle). `SurfaceOptions`
 holds the limits, the granted capabilities, the data directory and the native components, as `NshAppView`'s members
-below do; `AppView::set_appearance`, `set_locale`, `set_font_scale`, `set_ui_scale` and `set_error_handler` match
-`appearance`, `locale`, `fontScale`, `uiScale` and `onError`.
+below do; `AppView::set_appearance`, `set_locale`, `set_font_scale`, `set_ui_scale`, `set_error_handler` and
+`on_app_error` match `appearance`, `locale`, `fontScale`, `uiScale`, `onError` and `onAppError`.
 `nsh package --target ios` builds this kind of app for you, with your root mounted.
 
 Without `set_ui_sets`, an `AppView` serves `nsh/base`'s core part (`Button`, `Checkbox`, `Switch`, `Tabs`, `Slider`,
@@ -307,7 +307,8 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | Member | Description |
 |---|---|
 | `init(frame: CGRect = .zero, trace: Bool = false)` | Creates the view. `trace` logs the time of every commit. `init?(coder:)` supports storyboards and nibs. |
-| `onError: ((String) -> Void)?` | Receives fatal app errors (a bundle that fails to load, uncaught JS exceptions, a VM stopped by a limit) on the main thread. Errors are always logged; development builds also show them over the app. |
+| `onError: ((String) -> Void)?` | Receives the app's errors as text (a bundle that fails to load, uncaught JS exceptions, a VM stopped by a limit) on the main thread. Errors are always logged; development builds also show them over the app. |
+| `onAppError: ((NshAppError) -> Void)?` | Receives the same errors with their parts: `kind` (`.load`, `.uncaught`, `.stopped`, `.hotUpdate`, `.asset`), `message`, `stack` (`nil` without one) and `isFatal`, true when the app did not start or was stopped. An app that threw an uncaught exception keeps running. Load another build from it: `app.onAppError = { error in if error.isFatal { showFallback() } }`. With `onError` set too, both are called. |
 | `limits: NshLimits` | The VM limits of the apps loaded from now on. |
 | `handoff: Bool` | Gives the address the apps loaded from now on set with [`UrlScheme.setUrl`](../modules/nsh.md#handoff) to the system, so Handoff continues it on the user's other devices. An address of the app's own scheme needs `<bundle id>.url` in your Info.plist's `NSUserActivityTypes`, and comes back to the other device's `scene(_:continue:)` with the URL in `userInfo["url"]`: pass it to `openURL(_:)`. Off by default. |
 | `grantCapabilities(_ json: String?) throws` | The most the apps loaded from now on may do, as JSON in the form of `nsh.json`'s `capabilities`; `nil` grants what each app declares. Throws `NshError` for invalid JSON. |
@@ -429,9 +430,9 @@ replaced or removed (`nil`). Desktop and web apps are not embedded, so they have
 
 One app embedded in several branded host apps takes each host's brand: the host gives the tokens its brand changes,
 as a theme file in the format of `nsh.json`'s `"theme"` (shadcn/ui's `cssVars`, values as CSS writes them). They win
-over the app's tokens of the same names; the app's other tokens stay. Colors the app's theme derives from the
-tokens you override (`"ring": "var(--primary)"`) follow them, and a `var()` in your overrides may name the app's own
-tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
+over the app's tokens of the same names; the app's other tokens stay. Colors and numbers the app's theme derives
+from the tokens you override (`"ring": "var(--primary)"`, `"radius-sm": "calc(var(--radius) - 4px)"`) follow them,
+and a `var()` in your overrides may name the app's own tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
 modes; one set only under `dark` keeps the app's light-mode value):
 
 ```swift

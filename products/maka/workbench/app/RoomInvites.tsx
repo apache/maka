@@ -29,7 +29,7 @@ import {
   View,
   type JSX,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { Host, Output } from './host';
 import { tr } from './locale';
 import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';

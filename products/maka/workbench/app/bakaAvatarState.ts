@@ -1,0 +1,306 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { ObservedState } from './botTranscriptCore';
+
+/**
+ * Five visual states for the sidebar Baka entry avatar, ordered by precedence:
+ * failed > waiting-for-you > thinking > has-news > idle.
+ */
+export type BakaAvatarState = 'idle' | 'thinking' | 'waiting-for-you' | 'has-news' | 'failed';
+
+export type BakaSessionSnapshot = {
+  readonly archived?: boolean;
+  readonly activity: 'idle' | 'working' | 'waiting';
+  readonly hasUnread?: boolean;
+  readonly hasActiveChildren?: boolean;
+  readonly lastRunTerminal?: 'completed' | 'failed' | 'cancelled' | null;
+};
+
+export type BakaRemoteRootInput = {
+  readonly rootId: string;
+  readonly connected: boolean;
+};
+
+export type BakaReceiptsInput =
+  | ReadonlyMap<string, ObservedState>
+  | Iterable<ObservedState>
+  | null
+  | undefined;
+
+export type BakaRemoteBotInput = {
+  /** Outbox unread flag (the sole source of truth for Bot unread notifications). */
+  readonly unread: boolean;
+  readonly openChoiceCount: number;
+  readonly session?: BakaSessionSnapshot | null;
+  /** Live active workers without sticky sidebar-retained snapshots; preferred when provided. */
+  readonly activeWorkers?: readonly BakaSessionSnapshot[];
+  readonly workers: readonly BakaSessionSnapshot[];
+  /** Live transient worker receipt states observed for this root's Bot workers. */
+  readonly workerReceipts?: BakaReceiptsInput;
+};
+
+export type DeriveBakaAvatarStateInput = {
+  /** Local Baka's own session snapshot (independent of sidebar archive filter). */
+  readonly localBotSession?: BakaSessionSnapshot | null;
+  /** Live active direct child workers of local Baka (excluding sticky retained snapshots). */
+  readonly localWorkers?: readonly BakaSessionSnapshot[];
+  /** Live transient worker receipt states observed for the currently mounted Bot host. */
+  readonly localReceipts?: BakaReceiptsInput;
+  /** Local unresolved choice cards + waiting workers count. */
+  readonly localOpenChoiceCount?: number;
+  /** Whether local Baka has unread outbox messages (ignoring active-selection exclusion). */
+  readonly localBotUnread?: boolean;
+  /** Multi-computer fleet scope; omitted in single-root mode. */
+  readonly fleet?: {
+    readonly localRootId: string | null;
+    /** Currently active/mounted root in the workbench (used when localRootId is null, e.g. Web). */
+    readonly activeRootId?: string | null;
+    readonly roots: readonly BakaRemoteRootInput[];
+    readonly botStates: ReadonlyMap<string, BakaRemoteBotInput>;
+    readonly computerFilter: string | null;
+    /** Root whose Baka view is currently open, suppressing only the `has-news` state. */
+    readonly excludeUnreadRootId?: string | null;
+  } | null;
+  /** Single-root shortcut: true when the local Baka view is currently open. */
+  readonly localBotSelected?: boolean;
+};
+
+function isLiveSession(
+  session: BakaSessionSnapshot | null | undefined,
+): session is BakaSessionSnapshot {
+  return Boolean(session && !session.archived);
+}
+
+/**
+ * Persistent failure applies only to Baka's own session when its latest run failed
+ * and remains unread (cleared automatically when the user opens Baka and marks it read).
+ */
+function isUnhandledBotFailure(session: BakaSessionSnapshot | null | undefined): boolean {
+  if (!isLiveSession(session)) return false;
+  return (
+    session.activity === 'idle' &&
+    session.lastRunTerminal === 'failed' &&
+    Boolean(session.hasUnread)
+  );
+}
+
+function isSessionWorking(session: BakaSessionSnapshot | null | undefined): boolean {
+  if (!isLiveSession(session)) return false;
+  return session.activity === 'working' || Boolean(session.hasActiveChildren);
+}
+
+function isSessionWaiting(session: BakaSessionSnapshot | null | undefined): boolean {
+  if (!isLiveSession(session)) return false;
+  return session.activity === 'waiting';
+}
+
+function isReceiptsMap(
+  receipts: ReadonlyMap<string, ObservedState> | Iterable<ObservedState>,
+): receipts is ReadonlyMap<string, ObservedState> {
+  return 'get' in receipts && 'values' in receipts && typeof receipts.values === 'function';
+}
+
+function iterReceipts(receipts: BakaReceiptsInput): Iterable<ObservedState> | null {
+  if (!receipts) return null;
+  return isReceiptsMap(receipts) ? receipts.values() : receipts;
+}
+
+/**
+ * Whether a local SessionSurface needs its own independent active_or_unread root subscription
+ * to preserve local Baka's live state across sidebar filter switches (e.g. Archived / Needs you).
+ */
+export function needsStandaloneBotSelfCatalog(input: {
+  readonly hasAppActiveOrUnread: boolean;
+  readonly hasBotSession: boolean;
+  readonly hasFleet: boolean;
+  readonly fleetLocalRootId: string | null;
+  readonly hostRootId: string;
+}): boolean {
+  if (input.hasAppActiveOrUnread || !input.hasBotSession) return false;
+  // Desktop/Terminal fleets exclude their own localRootId from rootCatalog, whereas
+  // Web fleets have localRootId === null and observe every root via rootCatalog.watchBotSelf.
+  return !input.hasFleet || input.fleetLocalRootId === input.hostRootId;
+}
+
+/**
+ * Single source of truth for deriving the sidebar Baka avatar state across
+ * single-computer and multi-computer (fleet) views.
+ *
+ * Precedence: failed > waiting-for-you > thinking > has-news > idle.
+ */
+export function deriveBakaAvatarState(input: DeriveBakaAvatarStateInput): BakaAvatarState {
+  let hasFailed = false;
+  let hasWaiting = false;
+  let hasThinking = false;
+  let hasNews = false;
+
+  const inspectReceipts = (receipts: BakaReceiptsInput) => {
+    const iterable = iterReceipts(receipts);
+    if (!iterable) return;
+    for (const receipt of iterable) {
+      if (receipt === 'failed') hasFailed = true;
+      else if (receipt === 'awaitingAccess' || receipt === 'blocked') hasWaiting = true;
+      else if (receipt === 'retrying') hasThinking = true;
+    }
+  };
+
+  const inspectRoot = (
+    botSelf: BakaSessionSnapshot | null | undefined,
+    activeWorkers: readonly BakaSessionSnapshot[],
+    receipts: BakaReceiptsInput,
+    openChoiceCount: number,
+    outboxUnread: boolean,
+    suppressNews: boolean,
+  ) => {
+    if (isUnhandledBotFailure(botSelf)) hasFailed = true;
+    for (const worker of activeWorkers) {
+      if (isSessionWaiting(worker)) hasWaiting = true;
+      if (isSessionWorking(worker)) hasThinking = true;
+    }
+    inspectReceipts(receipts);
+    if (openChoiceCount > 0 || isSessionWaiting(botSelf)) hasWaiting = true;
+    if (isSessionWorking(botSelf)) hasThinking = true;
+    // Bot notifies unread strictly through its outbox (see unread.ts); silent wakeups
+    // setting botSelf.hasUnread without outboxUnread must not trigger has-news.
+    if (!suppressNews && outboxUnread) {
+      hasNews = true;
+    }
+  };
+
+  const fleet = input.fleet ?? null;
+  if (!fleet) {
+    inspectRoot(
+      input.localBotSession ?? null,
+      input.localWorkers ?? [],
+      input.localReceipts ?? null,
+      Math.max(0, input.localOpenChoiceCount ?? 0),
+      Boolean(input.localBotUnread),
+      Boolean(input.localBotSelected),
+    );
+  } else {
+    const {
+      localRootId,
+      activeRootId = null,
+      roots,
+      botStates,
+      computerFilter,
+      excludeUnreadRootId = null,
+    } = fleet;
+    const includeLocal =
+      localRootId !== null && (computerFilter === null || computerFilter === localRootId);
+
+    if (includeLocal) {
+      const localRemoteFallback = botStates.get(localRootId);
+      const localSelf = input.localBotSession ?? localRemoteFallback?.session ?? null;
+      const localWorkers =
+        input.localWorkers ??
+        localRemoteFallback?.activeWorkers ??
+        localRemoteFallback?.workers ??
+        [];
+      const localOpenChoices =
+        input.localOpenChoiceCount ?? localRemoteFallback?.openChoiceCount ?? 0;
+      const localUnread =
+        input.localBotUnread !== undefined
+          ? input.localBotUnread
+          : Boolean(localRemoteFallback?.unread);
+      inspectRoot(
+        localSelf,
+        localWorkers,
+        input.localReceipts ?? localRemoteFallback?.workerReceipts ?? null,
+        Math.max(0, localOpenChoices),
+        localUnread,
+        excludeUnreadRootId === localRootId,
+      );
+    }
+
+    let consumedMountedReceipts = includeLocal;
+    for (const root of roots) {
+      if (!root.connected) continue;
+      if (localRootId !== null && root.rootId === localRootId) continue;
+      if (computerFilter !== null && root.rootId !== computerFilter) continue;
+      const state = botStates.get(root.rootId);
+      const isMountedActiveRoot =
+        localRootId === null && activeRootId !== null && root.rootId === activeRootId;
+      if (!state) {
+        if (isMountedActiveRoot && input.localReceipts) {
+          inspectReceipts(input.localReceipts);
+          consumedMountedReceipts = true;
+        }
+        continue;
+      }
+      inspectRoot(
+        state.session ?? null,
+        state.activeWorkers ?? state.workers,
+        state.workerReceipts ?? null,
+        Math.max(0, state.openChoiceCount),
+        Boolean(state.unread),
+        excludeUnreadRootId === root.rootId,
+      );
+      if (isMountedActiveRoot && input.localReceipts) {
+        inspectReceipts(input.localReceipts);
+        consumedMountedReceipts = true;
+      }
+    }
+
+    // Web single-host fallback: when localRootId is null and no activeRootId was specified,
+    // still honor localReceipts if the mounted host is not filtered out.
+    if (!consumedMountedReceipts && localRootId === null && input.localReceipts) {
+      const activeAllowed =
+        activeRootId !== null
+          ? (computerFilter === null || computerFilter === activeRootId) &&
+            roots.some((root) => root.rootId === activeRootId && root.connected)
+          : computerFilter === null && roots.some((root) => root.connected);
+      if (activeAllowed) {
+        inspectReceipts(input.localReceipts);
+      }
+    }
+  }
+
+  if (hasFailed) return 'failed';
+  if (hasWaiting) return 'waiting-for-you';
+  if (hasThinking) return 'thinking';
+  if (hasNews) return 'has-news';
+  return 'idle';
+}
+
+export type BakaAvatarStatusKey =
+  | 'Baka · Ready'
+  | 'Baka · Thinking'
+  | 'Baka · Waiting for you'
+  | 'Baka · New messages'
+  | 'Baka · Failed';
+
+/**
+ * Canonical i18n message key for each Baka avatar state (tooltip and aria-label).
+ */
+export function bakaAvatarStatusKey(state: BakaAvatarState): BakaAvatarStatusKey {
+  switch (state) {
+    case 'failed':
+      return 'Baka · Failed';
+    case 'waiting-for-you':
+      return 'Baka · Waiting for you';
+    case 'thinking':
+      return 'Baka · Thinking';
+    case 'has-news':
+      return 'Baka · New messages';
+    case 'idle':
+      return 'Baka · Ready';
+  }
+}

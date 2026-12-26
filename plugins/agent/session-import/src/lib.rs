@@ -24,6 +24,7 @@ pub mod antigravity;
 pub mod catalog;
 pub mod claude;
 pub mod codex;
+mod deepseek_harness;
 pub mod exact;
 mod jsonl;
 pub mod opencode;

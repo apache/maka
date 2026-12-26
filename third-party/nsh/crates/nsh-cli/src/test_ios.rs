@@ -386,6 +386,7 @@ mod tests {
                 &Default::default(),
                 false,
                 &Default::default(),
+                &[],
                 |app, _, _| {
                     signs.set(signs.get() + 1);
                     fs::create_dir_all(app.join("_CodeSignature"))?;

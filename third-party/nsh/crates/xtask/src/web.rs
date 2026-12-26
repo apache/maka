@@ -2,7 +2,10 @@
 //! with feature `browser`, the runtime `nsh package --target web` ships as
 //! `nsh-browser.wasm`) plus its JS runtime and player page, each demo of
 //! `website/demos/*.tsx` compiled by `nsh build` to an ES module the
-//! browser's JavaScript engine runs, and the gallery (`examples/gallery`)
+//! browser's JavaScript engine runs, the effects of the website's Effects pages
+//! (`effects/<id>/App.tsx` of `longbridge/nsh-effects`, checked out at
+//! `EFFECTS_DIR` or next to this repository) as the demos `fx-<id>`, and the
+//! gallery (`examples/gallery`)
 //! published with `nsh package --target web`, the website's showcase.
 //!
 //! ```text
@@ -153,6 +156,7 @@ pub(crate) fn build(out: &Path) -> anyhow::Result<()> {
         }
     }
     step.done(format!("bundled {demos_built} demos"));
+    build_effects(&root, &nsh, &tmp, &out.join("demos"))?;
 
     // The gallery, as apps are published: its own page and content-addressed
     // files, all relative, so it works under any base path of the site.
@@ -195,6 +199,60 @@ pub(crate) fn build(out: &Path) -> anyhow::Result<()> {
         copy(&file, &out.join(format!("nsh-{data}.bin")))?;
     }
     term::note(out.strip_prefix(&root).unwrap_or(&out).display());
+    Ok(())
+}
+
+/// Bundles each effect of the catalog as the demo `fx-<id>`. The catalog is a
+/// repository of its own, so an effect that does not build is named and left
+/// out, as the pages leave it out, and never stops the site's build.
+fn build_effects(root: &Path, nsh: &Path, tmp: &Path, demos: &Path) -> anyhow::Result<()> {
+    // An earlier build's: the pages show the effects that have a bundle.
+    for entry in fs::read_dir(demos)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("fx-"))
+        {
+            remove(&path)?;
+        }
+    }
+    let catalog = match std::env::var_os("EFFECTS_DIR") {
+        Some(dir) => root.join(dir),
+        None => root.join("../nsh-effects"),
+    }
+    .join("effects");
+    if !catalog.is_dir() {
+        return Ok(());
+    }
+    let step = term::Step::start("bundling the effects");
+    let mut built = 0;
+    let mut left_out = Vec::new();
+    for entry in fs::read_dir(&catalog)? {
+        let source = entry?.path().join("App.tsx");
+        let Some(id) = source.parent().and_then(Path::file_name) else {
+            continue;
+        };
+        if !source.is_file() {
+            continue;
+        }
+        let name = format!("fx-{}", id.to_string_lossy());
+        let dir = tmp.join(&name);
+        let result = run(std::process::Command::new(nsh)
+            .args(["build", "--release", "-o"])
+            .arg(&dir)
+            .arg(&source));
+        match result {
+            Ok(()) => {
+                copy(&dir.join("bundle.js"), &demos.join(format!("{name}.js")))?;
+                built += 1;
+            }
+            Err(error) => left_out.push(error.context(format!("left out {name}"))),
+        }
+    }
+    step.done(format!("bundled {built} effects"));
+    for error in &left_out {
+        term::report(error);
+    }
     Ok(())
 }
 
