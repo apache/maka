@@ -565,11 +565,22 @@ fn menu_only_exposes_verified_bytes_from_the_current_connection() {
     app.wait_for("text:cold").unwrap();
     assert!(reads.try_recv().is_err());
     app.press("role:button[Open]").unwrap();
+    app.wait_for("text:local ready").unwrap();
+    let query = |session: &str, source: serde_json::Value| {
+        json!({"rootId":"root","generation":1,"endpoint":"agent","method":"attachmentImage",
+            "input":{"sessionId":session,"source":source,"offset":0}})
+    };
+    let art = json!({"kind":"artifact","id":"art"});
+    assert_eq!(
+        reads.try_iter().collect::<Vec<_>>(),
+        [
+            query("chat", json!({"kind":"uploaded","id":"doc"})),
+            query("chat", art.clone()),
+        ]
+    );
+    app.press("role:button[Worker]").unwrap();
     app.wait_for("text:verified").unwrap();
-    assert_eq!(reads.try_iter().collect::<Vec<_>>(), [
-        json!({"kind":"uploaded","id":"doc"}), json!({"kind":"artifact","id":"art"})
-    ].map(|source| json!({"rootId":"root","generation":1,"endpoint":"agent","method":"attachmentImage",
-        "input":{"sessionId":"chat","source":source,"offset":0}})));
+    assert_eq!(reads.try_iter().collect::<Vec<_>>(), [query("worker", art)]);
 }
 
 #[cfg(all(test, not(target_os = "ios")))]
