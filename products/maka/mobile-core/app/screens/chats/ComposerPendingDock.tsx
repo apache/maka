@@ -277,13 +277,34 @@ export function ComposerPendingDock(props: {
       (edit && stale(edit) ? tr('The queue changed. Your edit is kept.') : null)
     );
   };
-  const rowPresent = (id: string) => ctrl.queuedMessages().some((row) => row.messageId === id);
+  const rowPresent = ctrl.editableMessage;
   const sameVersion = (message: QueuedMessage) =>
     message.generation === props.generation && message.revision === ctrl.queue()?.revision;
   const stale = (edit: QueueEdit) => !sameVersion(edit.base) || !rowPresent(edit.messageId);
   const startEdit = async (messageId: string) => {
+    props.onExpandedChange(true);
     const base = await ctrl.readQueuedMessage(messageId);
     if (base) editing.set({ messageId, base, text: base.message });
+  };
+  const steerItems = (messageId: string, text: string): MenuButtonItem[] => {
+    const key = ctrl.steerKeys().get(messageId);
+    const disabled = ctrl.queueBusy() || !!editing();
+    const items: MenuButtonItem[] = [
+      { id: 'detail', label: tr('Steer · Waiting for next step'), disabled: true },
+      { id: 'copy', label: tr('Copy'), icon: 'doc.on.doc', disabled: !text },
+    ];
+    if (key)
+      items.push(
+        { id: `edit:${key}`, label: tr('Edit'), icon: 'pencil', disabled },
+        { id: `delete:${key}`, label: tr('Delete'), icon: 'trash', destructive: true, disabled },
+      );
+    return items;
+  };
+  const selectSteer = (id: string, messageId: string) => {
+    const key = ctrl.steerKeys().get(messageId);
+    if (!key || ctrl.queueBusy() || editing()) return;
+    if (id === `edit:${key}`) void startEdit(messageId);
+    else if (id === `delete:${key}`) void ctrl.cancelQueuedMessage(messageId);
   };
   const reviewLatest = async () => {
     const edit = editing();
@@ -399,6 +420,9 @@ export function ComposerPendingDock(props: {
                             : tr('Steer · Waiting for next step');
                     };
                     const items = (): MenuButtonItem[] => {
+                      const current = send();
+                      if (current.state === 'queued' && current.delivery === 'steer')
+                        return steerItems(current.messageId, text());
                       const copyItem = {
                         id: 'copy',
                         label: tr('Copy'),
@@ -439,7 +463,9 @@ export function ComposerPendingDock(props: {
                       ];
                     };
                     const select = ({ id }: { id: string }) => {
+                      const current = send();
                       if (id === 'copy') void copy(text(), tr('Copied'));
+                      else if (current.state === 'queued') selectSteer(id, current.messageId);
                       else if (id === 'edit' && !props.dictating && ctrl.editPendingSend(send().id))
                         props.focusComposer();
                       else if (id === 'retry' && !props.dictating)
@@ -489,20 +515,11 @@ export function ComposerPendingDock(props: {
                       accessibilityLabel={
                         entry().preview + ' · ' + tr('Steer · Waiting for next step')
                       }
-                      items={[
-                        {
-                          id: 'detail',
-                          label: tr('Steer · Waiting for next step'),
-                          disabled: true,
-                        },
-                        {
-                          id: 'copy',
-                          label: tr('Copy'),
-                          icon: 'doc.on.doc',
-                          disabled: !entry().preview,
-                        },
-                      ]}
-                      onSelect={() => void copy(entry().preview, tr('Copied'))}
+                      items={steerItems(entry().messageId, entry().preview)}
+                      onSelect={({ id }) => {
+                        if (id === 'copy') void copy(entry().preview, tr('Copied'));
+                        else selectSteer(id, entry().messageId);
+                      }}
                     />
                   )}
                 </Each>
@@ -538,7 +555,9 @@ export function ComposerPendingDock(props: {
             >
               <Icon name="queue" color={token('glass-muted')} size={16} />
               <Text style={{ ...type.caption, color: token('glass-foreground') }}>
-                {tr('{count} queued', { count: ctrl.queuedMessages().length })}
+                {editing()
+                  ? tr('Edit queued message')
+                  : tr('{count} queued', { count: ctrl.queuedMessages().length })}
               </Text>
               <Text style={{ ...preview, flex: 1, color: token('glass-muted') }}>
                 {props.expanded ? '' : ctrl.queuedMessages()[0]?.preview}
