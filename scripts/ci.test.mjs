@@ -1541,7 +1541,7 @@ function parseYamlEventPaths(source, eventName) {
 }
 
 test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
-  const selectsIosPath = (path) => {
+  const rootFilter = (path) => {
     const plan = createPlan({
       root,
       changes: [path],
@@ -1549,9 +1549,10 @@ test('shared history and Room changes select iOS without selecting it for unrela
       revision: 'test',
       baseline: 'base',
     });
-    return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
+    return plan.suites.root?.filter ?? '';
   };
-  const selectsIos = (file) => selectsIosPath('products/maka/workbench/app/' + file);
+  const selectsIos = (file) =>
+    rootFilter('products/maka/workbench/app/' + file).includes('package(=maka-ios-shell)');
   assert.ok(selectsIos('agentLoader.ts'));
   assert.ok(selectsIos('botChoicesCore.ts'));
   assert.ok(selectsIos('history.ts'));
@@ -1584,22 +1585,25 @@ test('shared history and Room changes select iOS without selecting it for unrela
       'push',
     ),
   );
-  const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
-  for (const eventName of ['push', 'pull_request']) {
-    const iosPaths = parseYamlEventPaths(workflow, eventName);
-    const sharedTsPaths = iosPaths.filter(
-      (entry) =>
-        entry.endsWith('.ts') &&
-        (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
-    );
-    assert.ok(sharedTsPaths.length > 0, eventName);
-    for (const sharedPath of sharedTsPaths) {
-      assert.equal(
-        sharedPath.includes('*'),
-        false,
-        `Unexpected wildcard shared TS entry in ${eventName}.paths: ${sharedPath}`,
+  let shared;
+  for (const name of ['ios-ipa', 'android-apk']) {
+    const workflow = readFileSync(join(root, '.github/workflows', name + '.yml'), 'utf8');
+    for (const eventName of ['push', 'pull_request']) {
+      const paths = parseYamlEventPaths(workflow, eventName).filter(
+        (entry) =>
+          /\.tsx?$/.test(entry) &&
+          (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
       );
-      assert.ok(selectsIosPath(sharedPath), `missing iOS root route for ${sharedPath}`);
+      assert.ok(paths.length > 0, eventName);
+      shared ??= new Set(paths);
+      assert.deepEqual(new Set(paths), shared, name + ' ' + eventName);
+    }
+  }
+  for (const path of shared) {
+    assert.ok(!path.includes('*'), 'Unexpected shared TS wildcard: ' + path);
+    const filter = rootFilter(path);
+    for (const pkg of ['maka-mobile-core', 'maka-ios-shell', 'maka-android-shell']) {
+      assert.ok(filter.includes('package(=' + pkg + ')'), path + ' must select ' + pkg);
     }
   }
 });
