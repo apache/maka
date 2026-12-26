@@ -700,6 +700,65 @@ export function botChatHidesRow(row: { role: string; origin?: { kind: string } |
   );
 }
 
+export type BotReplyAckInput = {
+  readonly latest: Pick<BotTranscriptMessage, 'at' | 'turnId'>;
+  readonly displayKeys: readonly string[];
+  readonly visibleRows: ReadonlySet<string>;
+  readonly reading: 'chat' | 'trajectory';
+  readonly ready: boolean;
+  readonly atHistoryTail: boolean;
+  readonly historyFollowPaused: boolean;
+  readonly innerReaderOpen: boolean;
+  readonly historyBelow: boolean;
+  readonly navigating: boolean;
+  readonly running: boolean;
+  readonly outboxReady: boolean;
+  readonly hasTurnInHistory: boolean;
+  readonly hasOlderHistory: boolean;
+  readonly earliestRowTimestamp?: number;
+};
+
+/**
+ * Determines whether the user has read up to or past the latest Bot outbox reply.
+ * Returns true once `bot/<turnId>` (or any display entry below it) is visible, or
+ * when the user is at the bottom of the history tail and the reply sits above the
+ * loaded history window (e.g. pushed up by subsequent quiet or Room turns).
+ */
+export function shouldAcknowledgeBotReply(input: BotReplyAckInput): boolean {
+  if (input.reading !== 'chat') return false;
+  const targetKey = input.latest.turnId ? `bot/${input.latest.turnId}` : null;
+  if (targetKey !== null) {
+    const targetIndex = input.displayKeys.indexOf(targetKey);
+    if (targetIndex >= 0) {
+      if (input.visibleRows.has(targetKey)) return true;
+      for (let index = targetIndex + 1; index < input.displayKeys.length; index += 1) {
+        if (input.visibleRows.has(input.displayKeys[index]!)) return true;
+      }
+      return false;
+    }
+  }
+  if (
+    !input.ready ||
+    !input.atHistoryTail ||
+    input.historyFollowPaused ||
+    input.innerReaderOpen ||
+    input.historyBelow ||
+    input.navigating ||
+    input.running ||
+    !input.outboxReady
+  ) {
+    return false;
+  }
+  const lastKey = input.displayKeys.at(-1);
+  if (lastKey !== undefined && !input.visibleRows.has(lastKey)) return false;
+  if (targetKey === null || input.hasTurnInHistory) return true;
+  return (
+    input.hasOlderHistory &&
+    input.earliestRowTimestamp !== undefined &&
+    input.latest.at <= input.earliestRowTimestamp
+  );
+}
+
 export type BotReadAnchorEntry = {
   readonly key: string;
   readonly turnKey?: string | null;

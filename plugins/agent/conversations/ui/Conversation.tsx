@@ -328,6 +328,7 @@ import {
   botOutlineSources,
   quoteBotMessage,
   reportedImageSession,
+  shouldAcknowledgeBotReply,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-sdk/src/index.js';
 import { buildStageContextPayload } from '../../../../products/maka/workbench/app/stage/resources';
@@ -8898,26 +8899,70 @@ export function Conversation(props: ConversationProps) {
   });
 
   let botReadThrough = 0;
+  let botReadInFlight = 0;
+  let botReadFailedThrough = 0;
+  let botReadVisit = 0;
   effect(() => {
+    if (botView() !== 'bot') return;
+    if (!props.visible() || !props.foreground()) {
+      botReadVisit += 1;
+      botReadFailedThrough = 0;
+      return;
+    }
     const latest = bot.latest();
     if (
       latest === null ||
       latest.sequence <= botReadThrough ||
-      chatVisit().phase !== 'reading' ||
-      !props.visible() ||
-      !props.foreground() ||
-      !visibleRows().has(`bot/${latest.turnId}`)
+      latest.sequence <= botReadInFlight ||
+      latest.sequence === botReadFailedThrough ||
+      chatVisit().phase !== 'reading'
     )
       return;
-    botReadThrough = latest.sequence;
+    const loadedRows = rows();
+    const earliestRowTimestamp = loadedRows.find((row) => row.timestamp !== undefined)?.timestamp;
+    const hasTurnInHistory =
+      latest.turnId !== undefined &&
+      (historyRows().byTurn.has(latest.turnId) || projection().turns.has(latest.turnId));
+    if (
+      !shouldAcknowledgeBotReply({
+        latest,
+        displayKeys: displayKeys(),
+        visibleRows: visibleRows(),
+        reading: reading(),
+        ready: ready(),
+        atHistoryTail: atHistoryTail(),
+        historyFollowPaused: historyFollowPaused(),
+        innerReaderOpen: innerReader() !== null,
+        historyBelow: historyBelow(),
+        navigating: navigation() !== null,
+        running: runId() !== null,
+        outboxReady: bot.outboxStatus() === 'ready',
+        hasTurnInHistory,
+        hasOlderHistory: historyWindow()?.before != null,
+        earliestRowTimestamp,
+      })
+    )
+      return;
+    const through = latest.sequence;
+    const visit = botReadVisit;
+    botReadInFlight = through;
     void (async () => {
-      const attempt = await host.control('markBotRead', { sessionId, through: latest.sequence });
+      const attempt = await host.control('markBotRead', { sessionId, through });
       const reply = attempt.reply as OperationReply;
       if (reply.receipt.kind !== 'recorded' || reply.receipt.outcome.kind !== 'returned')
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-    })().catch((reason) => report(reason, 'Could not mark conversations as read.'));
+      if (through > botReadThrough) botReadThrough = through;
+      if (botReadFailedThrough <= through) botReadFailedThrough = 0;
+    })()
+      .catch((reason) => {
+        if (visit === botReadVisit && through > botReadThrough) botReadFailedThrough = through;
+        report(reason, 'Could not mark conversations as read.');
+      })
+      .finally(() => {
+        if (botReadInFlight === through) botReadInFlight = 0;
+      });
   });
 
   const historyWidth = signal(0);

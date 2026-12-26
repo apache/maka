@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createBotTranscriptCore } from '../app/botTranscriptCore.ts';
+import { createBotTranscriptCore, shouldAcknowledgeBotReply } from '../app/botTranscriptCore.ts';
 import { historyFollowPosition, historyFollowTail, roomOnlyTurns } from '../app/history.ts';
 
 const SESSION = 'bot-session';
@@ -166,4 +166,65 @@ test('roomOnlyTurns identifies turns initiated solely by a Room while preserving
 
   const hidden = roomOnlyTurns([directUser, roomOnlyUser, mixedDirect, mixedRoom, sessionUser]);
   assert.deepEqual([...hidden], ['room-only']);
+});
+
+test('shouldAcknowledgeBotReply clears unread at or past the latest reply and when pushed above history tail', () => {
+  const base = {
+    latest: { turnId: 'turn-reply', at: 1000 },
+    displayKeys: ['row/1', 'bot/turn-reply', 'quiet/2', 'quiet/3'],
+    visibleRows: new Set(['bot/turn-reply']),
+    reading: 'chat',
+    ready: true,
+    atHistoryTail: true,
+    historyFollowPaused: false,
+    innerReaderOpen: false,
+    historyBelow: false,
+    navigating: false,
+    running: false,
+    outboxReady: true,
+    hasTurnInHistory: true,
+    hasOlderHistory: false,
+    earliestRowTimestamp: 900,
+  };
+
+  // Directly visible reply acknowledges.
+  assert.equal(shouldAcknowledgeBotReply(base), true);
+  // Scrolled past the reply into subsequent quiet turns at the bottom still acknowledges.
+  assert.equal(
+    shouldAcknowledgeBotReply({ ...base, visibleRows: new Set(['quiet/2', 'quiet/3']) }),
+    true,
+  );
+  // Scrolled up above the reply does not prematurely acknowledge.
+  assert.equal(shouldAcknowledgeBotReply({ ...base, visibleRows: new Set(['row/1']) }), false);
+  // Trajectory view does not acknowledge unseen Bot Chat replies.
+  assert.equal(shouldAcknowledgeBotReply({ ...base, reading: 'trajectory' }), false);
+
+  // Reply pushed above the loaded history tail window by subsequent quiet/room turns
+  // acknowledges once the user reaches the bottom of the tail.
+  assert.equal(
+    shouldAcknowledgeBotReply({
+      ...base,
+      latest: { turnId: 'turn-older', at: 500 },
+      displayKeys: ['quiet/10', 'quiet/11'],
+      visibleRows: new Set(['quiet/11']),
+      hasTurnInHistory: false,
+      hasOlderHistory: true,
+      earliestRowTimestamp: 900,
+    }),
+    true,
+  );
+
+  // Brand-new outbox reply whose turn has not yet arrived in history does not prematurely acknowledge.
+  assert.equal(
+    shouldAcknowledgeBotReply({
+      ...base,
+      latest: { turnId: 'turn-brand-new', at: 2000 },
+      displayKeys: ['quiet/10', 'quiet/11'],
+      visibleRows: new Set(['quiet/11']),
+      hasTurnInHistory: false,
+      hasOlderHistory: true,
+      earliestRowTimestamp: 900,
+    }),
+    false,
+  );
 });

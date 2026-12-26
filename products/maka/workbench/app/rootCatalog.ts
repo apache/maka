@@ -1348,7 +1348,17 @@ export function createRootCatalog(
       const projects = new Map(
         [...sources].map(([rootId, read]) => [rootId, read.projects ?? []] as const),
       );
-      return groupLogicalProjects(merged().rows, projects, identities);
+      const baseRows = merged().rows;
+      const extraUnread = unreadSessions();
+      let combined = baseRows;
+      if (extraUnread.length > 0) {
+        const seen = new Set(baseRows.map((row) => `${row.ref.rootId}\0${row.ref.sessionId}`));
+        const missing = extraUnread.filter(
+          (row) => !seen.has(`${row.ref.rootId}\0${row.ref.sessionId}`),
+        );
+        if (missing.length > 0) combined = [...baseRows, ...missing];
+      }
+      return groupLogicalProjects(combined, projects, identities);
     }),
     errors: computed(() => {
       change();
