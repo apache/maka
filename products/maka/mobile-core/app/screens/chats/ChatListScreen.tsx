@@ -127,6 +127,8 @@ import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
+import { interactionBadge, interactionTitle } from '../../approval';
+import { allInboxItems, hostInboxSync, type InboxItem } from '../../state/inbox';
 import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
@@ -545,6 +547,16 @@ function rowGestures(
   };
 }
 
+// Match the first request the user will see in Pending (newest first).
+const latestRequest = computed(() => {
+  const byChat = new Map<string, InboxItem>();
+  for (const item of allInboxItems()) {
+    const key = item.rootId + '::' + item.sessionId;
+    if (!byChat.has(key)) byChat.set(key, item);
+  }
+  return byChat;
+});
+
 function SessionRow(props: {
   highlighted: () => string | undefined;
   selection: ChatSelection & ReturnType<typeof rowGestures>;
@@ -576,6 +588,20 @@ function SessionRow(props: {
   const roomId = computed(() => (s().kind === 'room' ? s().id : null));
   const rootId = computed(() => props.item.rootId);
   const generation = computed(() => activeHostInfo(rootId())?.generation);
+  const pending = computed(() => {
+    if (s().activity !== 'waiting' || hostInboxSync(props.item.rootId).kind !== 'idle') return;
+    const item = latestRequest().get(props.item.key);
+    if (item && item.generation === generation()) return item;
+  });
+  const pendingLabel = () => {
+    const item = pending();
+    return item ? interactionBadge(item.summary.kind) : tr('Pending');
+  };
+  const prompt = computed(() => {
+    const item = pending();
+    if (!item || item.incognito || s().incognito || selection.editingLayout()) return;
+    return interactionTitle(item.record?.request, '');
+  });
   effect(() => {
     const id = roomId();
     members.set([]);
@@ -692,6 +718,8 @@ function SessionRow(props: {
       role="button"
       accessibilityLabel={[
         tr('Conversation: {title}', { title: s().title }),
+        s().activity === 'waiting' && pendingLabel(),
+        prompt(),
         unread(props.item) && tr('Unread'),
         selection.editing() && s().kind === 'room' && tr('Room'),
         (selection.editing() || showComputer()) && props.item.hostName,
@@ -827,7 +855,7 @@ function SessionRow(props: {
           </Text>
           <If when={s().activity === 'waiting'}>
             <Text style={{ ...type.caption, fontWeight: '600', color: token('warning') }}>
-              {tr('Needs approval')}
+              {pendingLabel()}
             </Text>
           </If>
           <If when={s().activity === 'working' || workerRunning()}>
@@ -841,6 +869,18 @@ function SessionRow(props: {
             <Text style={{ ...type.caption, color: token('primary') }}>{tr('Room')}</Text>
           </If>
         </View>
+        <If when={prompt()}>
+          <Text
+            style={{
+              ...type.subheadline,
+              color: token('foreground'),
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {prompt()}
+          </Text>
+        </If>
       </View>
 
       <If when={!selection.editingLayout()}>
