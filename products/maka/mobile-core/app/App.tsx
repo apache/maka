@@ -139,10 +139,14 @@ import {
   hostById,
   hostConnectionState,
   savedHosts,
-  type SessionLink,
 } from './state/hostPool';
 import { notificationBinding } from './state/notificationPolicy';
-import { consumeUnpairedRootLink, followNewChatLink } from './state/pendingDeepLink';
+import {
+  allowsSessionHost,
+  consumeUnpairedRootLink,
+  followNewChatLink,
+  type SessionLink,
+} from './state/pendingDeepLink';
 import { requestedReview, startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
@@ -489,7 +493,7 @@ function MainTabShell() {
           : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
       const parentRoutes =
-        pending || fromCatalogRoot || (link && !link.inChat)
+        pending || fromCatalogRoot || (link && !link.sourceRoot)
           ? routes.slice(0, 1)
           : replaceMirror
             ? routes.slice(0, -1)
@@ -516,11 +520,14 @@ function MainTabShell() {
       }
       if (!current()) return;
       if (link) closeCodeBlock();
-      chatsNav.setRoutes([
-        ...parentRoutes,
-        ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
-        { name: 'chat', item, main },
-      ]);
+      const destination: ChatsRoute = { name: 'chat', item, main };
+      if (parentRoutes === routes && !main) chatsNav.push(destination);
+      else
+        chatsNav.setRoutes([
+          ...parentRoutes,
+          ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
+          destination,
+        ]);
       selectTab(0);
     })()
       .catch((cause) => {
@@ -544,7 +551,7 @@ function MainTabShell() {
     const eligible = (host: (typeof hosts)[number]) =>
       link.binding !== undefined
         ? host.rootId === link.rootId && notificationBinding(host) === link.binding
-        : !host.mirrored && !host.ephemeral;
+        : allowsSessionHost(link, host);
     const paired = hosts.filter(eligible);
     const fail = () => {
       if (currentDeepLink() !== link) return;

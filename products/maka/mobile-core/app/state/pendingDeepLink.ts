@@ -111,3 +111,30 @@ export function consumeUnpairedRootLink(
   clear();
   return true;
 }
+
+export type SessionLink = {
+  target: 'session';
+  rootId?: string;
+  sessionId: string;
+  sourceRoot?: string;
+  binding?: string;
+};
+
+export function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined {
+  const match = /^maka:\/\/(?:root\/([a-f0-9]{64})\/)?session\/([A-Za-z0-9_-]+)$/.exec(url);
+  if (match)
+    return {
+      target: 'session',
+      rootId: match[1] ?? sourceRoot,
+      sessionId: match[2]!,
+      sourceRoot,
+    };
+}
+
+export function allowsSessionHost(
+  link: SessionLink,
+  host: { rootId: string; mirrored?: boolean; ephemeral?: boolean },
+) {
+  // An explicit URL must not grant access to a different server or temporary connection.
+  return host.rootId === link.sourceRoot || (!host.mirrored && !host.ephemeral);
+}
