@@ -29,6 +29,7 @@ export type AnnotationAction = 'comment' | 'highlight';
 
 export type SelectionLocation = {
   source: string;
+  segment?: string;
   start?: number;
   localTop?: number;
   pageBounds?: Bounds;
@@ -53,7 +54,7 @@ export type MessageSelection = {
   /** Settled desktop selection with page bounds for anchoring a floating action bar. */
   floating(): FloatingTarget | null;
   /** Record a selection update from one body source inside this message. */
-  set(text: string, source: string, meta?: SelectionMeta): void;
+  set(text: string, source: string, meta?: SelectionMeta, segment?: string): void;
   /** Register the selectable view so `clear()` drops its native highlight. */
   bindArea(source: string, ref: ViewRef | undefined): void;
   area(source: string): ViewRef | undefined;
@@ -148,7 +149,7 @@ export function createMessageSelection(
     location: () => menuHold() ?? live() ?? undefined,
     currentPageBounds,
     floating: () => floatingTarget(),
-    set(text: string, source: string, meta?: SelectionMeta) {
+    set(text: string, source: string, meta?: SelectionMeta, segment?: string) {
       if (text.length > 0) {
         justCleared = null;
         cancelClearTimer();
@@ -156,6 +157,7 @@ export function createMessageSelection(
         floatingDismissed = false;
         const next = {
           source,
+          segment,
           start: meta?.start,
           localTop: meta?.bounds?.origin.y,
           text,

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { JSX } from 'nsh';
+import type { Bounds, JSX } from 'nsh';
 import { cleanup, computed, effect, platform, signal, Text, View } from 'nsh';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
@@ -344,12 +344,24 @@ export function MarkdownBody(props: {
   });
 
   const ownsSelection = props.selectable !== false;
+  let segmentBounds: Map<string, Bounds> | undefined;
+  const selectedSegment = (selection?: Bounds) => {
+    if (!selection || !segmentBounds) return;
+    const top = selection.origin.y;
+    const bottom = top + selection.size.height;
+    for (const [key, box] of segmentBounds) {
+      if (top >= box.origin.y && bottom <= box.origin.y + box.size.height) return key;
+    }
+  };
   const body = (
     <View
       ref={ownsSelection ? (node) => props.selection?.bindArea('markdown', node) : undefined}
       selectable={ownsSelection}
       onSelectionChange={
-        ownsSelection ? (event) => props.selection?.set(event.text, 'markdown', event) : undefined
+        ownsSelection
+          ? (event) =>
+              props.selection?.set(event.text, 'markdown', event, selectedSegment(event.bounds))
+          : undefined
       }
     >
       <If
@@ -407,7 +419,7 @@ export function MarkdownBody(props: {
                   ? [...base, ...inline.map(({ name, afterByte }) => ({ name, afterByte }))]
                   : base;
               };
-              return (
+              const content = (
                 <If
                   when={seg().kind === 'spec'}
                   else={
@@ -536,6 +548,16 @@ export function MarkdownBody(props: {
                   </View>
                 </If>
               );
+              if (
+                !ownsSelection ||
+                !props.annotations ||
+                initialSeg.kind !== 'markdown' ||
+                initialSeg.start === 0
+              )
+                return content;
+              const boxes = (segmentBounds ??= new Map());
+              cleanup(() => boxes.delete(segKey));
+              return <View onLayout={({ bounds }) => boxes.set(segKey, bounds)}>{content}</View>;
             }}
           </Each>
         </View>

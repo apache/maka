@@ -50,7 +50,7 @@ import {
 import { tr, type MessageKey } from './locale';
 import {
   annotationLayout,
-  annotationRanges,
+  markdownAnnotationRanges,
   annotationRow,
   restoreAnnotation,
   type Annotation,
@@ -195,7 +195,7 @@ export function createMessageAnnotations(
   ) => {
     if (busy() || !location || !quote.text.trim()) return false;
     const row = annotationRow(anchor);
-    const { source, start, localTop, pageBounds } = location;
+    const { source, segment, start, localTop, pageBounds } = location;
     const found = group(row).find(
       (note) =>
         note.location.source === source &&
@@ -209,7 +209,7 @@ export function createMessageAnnotations(
       row,
       quote: found?.quote ?? quote,
       draft: found?.draft,
-      location: { source, start, localTop },
+      location: { source, segment, start, localTop },
       initialTop: pageBounds && pageBounds.origin.y + historyOffset(),
       sourceSize: pageBounds && selectionSizes.get(pageBounds),
     };
@@ -258,13 +258,13 @@ export function createMessageAnnotations(
     }
   };
   const saveCard = (card: Card, withQuote = false) => {
-    const { source, start } = card.location;
+    const { source, segment, start } = card.location;
     return persist(
       card,
       {
         kind: 'save',
         expectedRevision: card.revision,
-        annotation: { target: card.target, quote: card.quote, source, start },
+        annotation: { target: card.target, quote: card.quote, source: segment ?? source, start },
       },
       withQuote,
     );
@@ -349,7 +349,9 @@ export function createMessageAnnotations(
 export type MessageAnnotations = ReturnType<typeof createMessageAnnotations>;
 export type RowAnnotations = ReturnType<MessageAnnotations['forRow']>;
 
-type Segment = { key: string; kind: string; text?: string };
+type Segment =
+  | { key: string; kind: 'markdown'; text: string; start: number }
+  | { key: string; kind: 'spec' | 'invitation' };
 
 export function annotationHighlights(
   row: RowAnnotations | undefined,
@@ -367,27 +369,12 @@ export function annotationHighlights(
       .filter((seg) => seg.kind === 'markdown')
       .map((seg) => ({
         key: seg.key,
+        start: seg.start,
         text: TextView.plainText(
-          TextView.parse(seg.text!, { preserveLineBreaks: true }, extensions()),
+          TextView.parse(seg.text, { preserveLineBreaks: true }, extensions()),
         ),
       }));
-    for (const part of parts) {
-      const relevant = perSegment
-        ? notes.filter((note) => note.location.source === part.key)
-        : parts.length === 1
-          ? notes
-          : notes.filter(
-              (note) =>
-                !parts.some(
-                  (other) => other !== part && other.text.includes(note.quote.text.trim()),
-                ),
-            );
-      const matches = annotationRanges(
-        part.text,
-        relevant,
-        perSegment ? part.key : 'markdown',
-        complete(),
-      );
+    for (const [key, matches] of markdownAnnotationRanges(parts, notes, complete(), perSegment)) {
       const ranges: TextViewRange[] = [];
       // NSH prose marks find the first matching line. Ranges alone identify repeated text.
       const marks: TextViewMark[] = [];
@@ -404,7 +391,7 @@ export function annotationHighlights(
         }
         ranges.push({ start, end });
       }
-      result.set(part.key, { marks, ranges });
+      result.set(key, { marks, ranges });
     }
     return result;
   });

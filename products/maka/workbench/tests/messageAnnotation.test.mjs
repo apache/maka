@@ -24,8 +24,10 @@ import {
   annotationRanges,
   annotationSpans,
   annotationRow,
+  markdownAnnotationRanges,
   restoreAnnotation,
 } from '../app/messageAnnotationCore.ts';
+import { splitSpecMarkdown } from '../app/spec/session.ts';
 
 test('annotation cards stay in reading order and the editor follows its line without overlapping neighbours', () => {
   const cards = [
@@ -110,6 +112,64 @@ test('switching to Markdown source highlights only an unambiguous literal excerp
   assert.equal(annotationRanges('🌱 **cancel**', notes, 'source')[0].start, 5);
   assert.deepEqual(annotationRanges('**cancel** cancel', notes, 'source'), []);
   assert.deepEqual(annotationRanges('other', notes, 'source'), []);
+});
+
+test('a saved passage belongs to just one side of a Spec block', () => {
+  const segments = splitSpecMarkdown(
+    '🌱 Echo before\n\n~~~spec\n{"root":"status","elements":{"status":{"type":"Text","props":{"text":"Ready"}}}}\n~~~\n\nEcho after',
+  );
+  const parts = segments
+    .filter((s) => s.kind === 'markdown')
+    .map((s) => ({ ...s, text: s.text.trim() }));
+  const restored = (source, start) =>
+    restoreAnnotation({
+      id: `saved-${start}`,
+      revision: 1,
+      annotation: {
+        target: {
+          kind: 'history',
+          position: { kind: 'live', sequence: 1, itemIndex: 0, fact: 'reply' },
+        },
+        source,
+        start,
+        quote: { text: 'Echo' },
+      },
+    });
+  const matches = (annotations, complete = true) => {
+    const ranges = markdownAnnotationRanges(parts, annotations, complete);
+    return parts.map(({ key }) => (ranges.get(key) ?? []).map(({ start, end }) => [start, end]));
+  };
+  const first = restored('markdown', 3);
+  const second = restored(parts[1].key, 22);
+  assert.deepEqual(matches([first]), [[[3, 7]], []]);
+  assert.deepEqual(matches([second]), [[], [[0, 4]]]);
+  assert.deepEqual(matches([first, second]), [[[3, 7]], [[0, 4]]]);
+  assert.deepEqual(matches([restored('markdown', null), restored('markdown', 2)]), [[], []]);
+  assert.deepEqual(matches([restored('source', 3)]), [[], []]);
+  assert.deepEqual(matches([note(' Echo', 2, 'markdown')]), [[[3, 7]], []]);
+  assert.deepEqual(matches([second], false), [[], []]);
+  assert.equal(
+    markdownAnnotationRanges(parts.slice(0, 1), [second], false).get(parts[0].key).length,
+    0,
+  );
+  assert.deepEqual(matches([note('after', undefined, 'source')]), [[], [[5, 10]]]);
+});
+
+test('Bot replies keep local offsets while a whole-view selection cannot use a later local offset', () => {
+  const parts = [
+    { key: 'm:0', start: 0, text: 'Echo' },
+    { key: 'm:1', start: 55, text: 'Echo Echo' },
+  ];
+  const bot = note('Echo', 5, 'm:1');
+  const matches = markdownAnnotationRanges(parts, [bot], true, true);
+  assert.deepEqual(matches.get('m:0'), []);
+  assert.deepEqual(
+    matches.get('m:1').map(({ start, end }) => [start, end]),
+    [[5, 9]],
+  );
+  const ambiguous = note('Echo', 5, 'markdown');
+  ambiguous.location.segment = 'm:1';
+  assert.deepEqual(markdownAnnotationRanges(parts, [ambiguous], true).get('m:1'), []);
 });
 
 test('restored notes keep a typed source address and never move to a duplicate in a partial body', () => {
