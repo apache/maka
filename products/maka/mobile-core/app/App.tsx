@@ -137,10 +137,13 @@ import {
   openAddComputerFlow,
   isPairingModalOpen,
   startHostPool,
+  rememberConversation,
+  initialComputer,
   hostById,
   hostConnectionState,
   savedHosts,
 } from './state/hostPool';
+import { conversationBookmark } from './state/lastConversation';
 import { notificationBinding } from './state/notificationPolicy';
 import {
   allowsSessionHost,
@@ -334,7 +337,9 @@ function MainTabShell() {
     activeTab.set(index);
   };
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
-  const homeNav = createNavStack<ChatsRoute>([nativeTabs ? { name: 'baka' } : { name: 'pending' }]);
+  const homeNav = createNavStack<ChatsRoute>([
+    nativeTabs ? { name: 'baka', rootId: initialComputer() } : { name: 'pending' },
+  ]);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
     const root = homeNav.routes()[0]!;
     homeNav.setRoutes([
@@ -381,9 +386,14 @@ function MainTabShell() {
           ? homeNav.routes().at(-1)
           : undefined;
     if (lifecycle() !== 'active' || isPairingModalOpen()) return viewingSession();
-    if (route?.name === 'chat')
-      viewingSession({ rootId: route.item.rootId, sessionId: route.item.session.id });
-    else if (route?.name === 'review')
+    if (route?.name === 'chat') {
+      const { rootId, session } = route.item;
+      if (nativeTabs && !session.incognito) {
+        const home = homeNav.routes()[0] === route;
+        rememberConversation(conversationBookmark(hostById(rootId), home ? undefined : session.id));
+      }
+      viewingSession({ rootId, sessionId: session.id });
+    } else if (route?.name === 'review')
       viewingSession({ rootId: route.item.rootId, sessionId: route.item.sessionId });
     else viewingSession();
   });
