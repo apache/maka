@@ -1007,7 +1007,13 @@ fn schedule_candidate(
                 return Err("scheduler_execution_unavailable".into());
             }
             next.task.next_fire_at = Some(at);
-            if !matches!(next.task.schedule, TaskSchedule::Script { .. }) {
+            if !matches!(
+                (&next.task.schedule, &next.task.effect),
+                (
+                    TaskSchedule::Script { .. },
+                    ScheduledEffect::Discovery { .. }
+                )
+            ) {
                 next.claim(at).map_err(reason)?;
             }
             next

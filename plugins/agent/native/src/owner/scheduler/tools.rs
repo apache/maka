@@ -2712,4 +2712,89 @@ mod tests {
         assert_eq!(detail["detail"]["task"]["status"], "paused", "{detail}");
         fx.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn trigger_now_on_regular_script_automation_executes_when_script_returns_false() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let task_ref: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let fired_cb = fired.clone();
+        let task_ref_cb = task_ref.clone();
+        let mock = mock_ai(Arc::default(), move |_, request, _| {
+            let fired = fired_cb.clone();
+            let task_ref = task_ref_cb.clone();
+            async move {
+                if last_user(&request) == "create-regular-script" {
+                    if tools_after_last_user(&request) == 0 {
+                        return tool_call(
+                            "create".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "Regular run-now script",
+                                    "intentBody": "TRIGGER-NOW-REGULAR-SCRIPT-FIRED",
+                                    "schedule": {
+                                        "kind": "script",
+                                        "source": "return false;",
+                                        "everySeconds": 3600,
+                                        "startAt": now_ms() + 3_600_000
+                                    }
+                                }
+                            }),
+                        );
+                    }
+                    let out: Value = serde_json::from_str(last_tool(&request).unwrap()).unwrap();
+                    *task_ref.lock().await = Some(out["taskId"].as_str().unwrap().to_owned());
+                    return reply("created");
+                }
+                if last_user(&request).contains("TRIGGER-NOW-REGULAR-SCRIPT-FIRED") {
+                    fired.fetch_add(1, Ordering::SeqCst);
+                    return reply("executed");
+                }
+                reply("ok")
+            }
+        })
+        .await;
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let owner = fx
+            .create_session_with_tools("script-owner", &["ScheduledTask"])
+            .await;
+        let sent = fx.send(&owner, json!("create-regular-script")).await;
+        fx.wait_done(&owner, &sent).await;
+        let task_id = task_ref.lock().await.clone().expect("created task");
+        let before = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert_eq!(
+            before["detail"]["task"]["schedule"]["source"], "return false;",
+            "{before}"
+        );
+        assert!(before["detail"]["pendingFire"].is_null(), "{before}");
+        let revision = before["detail"]["revision"].as_u64().unwrap();
+        let triggered = fx
+            .mutate(
+                "schedule",
+                json!({"kind": "trigger_now", "taskId": task_id, "revision": revision}),
+            )
+            .await;
+        assert_eq!(triggered["kind"], "committed", "{triggered}");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if fired.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect(
+            "TriggerNow on a regular script automation must execute even when the script returns false",
+        );
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            1,
+            "TriggerNow should fire exactly once"
+        );
+        fx.shutdown().await;
+    }
 }
