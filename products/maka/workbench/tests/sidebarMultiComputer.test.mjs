@@ -23,7 +23,6 @@ import {
   buildLogicalSessionGroups,
   buildSessionSubtitle,
   collectLogicalGroupUnreadTargets,
-  collectMultiComputerBotWorkers,
   countBotOpenChoices,
   collectMultiComputerUnreadTargets,
   collectRemoteProjectUnreadTargets,
@@ -468,60 +467,6 @@ test('Web Groups sort mode preserves active Host custom groups', () => {
   assert.deepEqual(merged.groups[0].sessions, [remoteRowKey(r1.ref)]);
   assert.equal(merged.groups[1].key, 'ungrouped');
   assert.deepEqual(merged.groups[1].sessions, [remoteRowKey(r2.ref)]);
-});
-
-test('collectMultiComputerBotWorkers aggregates local and remote active workers, prioritizes waiting, and respects computerFilter', () => {
-  const remoteOnline = { ...remoteRoot, connected: true, mirrored: false, state: 'direct' };
-  const localRunning = makeSession('w-local', { activity: 'working', updatedAt: 200 });
-  const localIdle = makeSession('w-local-idle', { activity: 'idle', updatedAt: 500 });
-  const wslWaiting = makeSession('w-wsl', { activity: 'waiting', updatedAt: 100 });
-  const remoteRunning = makeSession('w-rem', { activity: 'working', updatedAt: 300 });
-  const remoteSelectedIdle = makeSession('w-rem-sel', { activity: 'idle', updatedAt: 50 });
-
-  const botStates = new Map([
-    ['root-wsl', { sessionId: 'bot-wsl', unread: false, workers: [wslWaiting] }],
-    [
-      'root-remote',
-      { sessionId: 'bot-rem', unread: true, workers: [remoteRunning, remoteSelectedIdle] },
-    ],
-  ]);
-
-  const all = collectMultiComputerBotWorkers({
-    localRootId: 'root-local',
-    roots: [localRoot, wslRoot, remoteOnline],
-    localWorkers: [localRunning, localIdle],
-    botStates,
-    selectedRef: { rootId: 'root-remote', sessionId: 'w-rem-sel', kind: 'agent' },
-    localSelectedId: null,
-    computerFilter: null,
-  });
-
-  // Waiting first, then running by updatedAt desc; 4 eligible -> 3 visible + 1 overflow.
-  assert.equal(all.overflowCount, 1);
-  assert.deepEqual(
-    all.visible.map((w) => [w.sessionId, w.computerLabel, w.activity]),
-    [
-      ['w-wsl', 'Ubuntu', 'waiting'],
-      ['w-rem', 'Mac Studio', 'working'],
-      ['w-local', null, 'working'],
-    ],
-  );
-
-  // Filtering to Mac Studio hides local and WSL workers, keeping selected idle worker visible.
-  const filtered = collectMultiComputerBotWorkers({
-    localRootId: 'root-local',
-    roots: [localRoot, wslRoot, remoteOnline],
-    localWorkers: [localRunning, localIdle],
-    botStates,
-    selectedRef: { rootId: 'root-remote', sessionId: 'w-rem-sel', kind: 'agent' },
-    localSelectedId: null,
-    computerFilter: 'root-remote',
-  });
-  assert.equal(filtered.overflowCount, 0);
-  assert.deepEqual(
-    filtered.visible.map((w) => w.sessionId),
-    ['w-rem', 'w-rem-sel'],
-  );
 });
 
 test('isAnyBotSelected, hasAnyBotUnread, and resolveMultiComputerTargetRoot cover local and remote Bots', () => {

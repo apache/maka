@@ -2141,3 +2141,50 @@ fn pinned_section_header_aligns_left_with_projects_header() {
         "Pinned label ({pinned_x}) should be left-aligned after the 12pt chevron + 6pt gap from Projects ({projects_x})"
     );
 }
+
+#[test]
+fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/sidebar-baka-no-children.tsx",
+        Size::new(px(360.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    // Baka entry stays visible with its live status and open-choice badge.
+    app.wait_for("role:button[Baka · Waiting for you]").unwrap();
+    app.wait_for("text:Baka").unwrap();
+    app.wait_for("text:2").unwrap();
+
+    // Regular conversations and their nested waiting child remain unaffected.
+    app.wait_for("role:button[Open conversation Main task]")
+        .unwrap();
+    app.wait_for("role:button[Open conversation Waiting subagent · Waiting for you]")
+        .unwrap();
+
+    // Bot worker sub-sessions and overflow rows must NOT render under sidebar Baka.
+    for title in [
+        "Review #8702",
+        "Approve #8703",
+        "Worker three",
+        "Worker six",
+    ] {
+        assert!(
+            !app.screen().shows(title),
+            "sidebar must not render Bot worker row {title:?}; texts={:?}",
+            app.screen().texts()
+        );
+    }
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("more")),
+        "sidebar must not render a Baka worker overflow row; texts={:?}",
+        app.screen().texts()
+    );
+}

@@ -1174,7 +1174,6 @@ function App(
     checkConnections,
     {
       excludeCatalogRootId: () => (platform.os === 'web' ? null : localRootId),
-      selectedRef: scopedSelection,
     },
   );
   checkConnections();

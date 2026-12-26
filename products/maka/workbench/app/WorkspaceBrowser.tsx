@@ -104,7 +104,6 @@ import {
   buildLogicalSessionGroups,
   buildSessionSubtitle,
   collectLogicalGroupUnreadTargets,
-  collectMultiComputerBotWorkers,
   countBotOpenChoices,
   collectMultiComputerUnreadTargets,
   collectRemoteProjectUnreadTargets,
@@ -114,7 +113,6 @@ import {
   mergeMultiComputerSidebar,
   remoteRowKey,
   type FleetMarkReadTarget,
-  type MultiComputerBotWorker,
   type UnifiedSessionEntry,
   type UnifiedSidebarGroup,
 } from './sidebarMultiComputer';
@@ -252,8 +250,6 @@ export type WorkspaceBrowserProps = {
   botSession?(): string | null | undefined;
   /** Current session snapshot for the local Bot itself (activity / unread / terminal state). */
   botSelfSession?(): BakaSessionSnapshot | null;
-  /** The conversations the Bot created; the running and waiting ones show under its entry. */
-  botWorkers?(): readonly AgentSession[];
   /** Live active direct child sessions of the local Bot (without sticky retained rows). */
   botActiveWorkers?(): readonly AgentSession[];
   /** Recent observed worker ending/progress receipts for the local Bot. */
@@ -331,9 +327,6 @@ function GuideLine(props: { last(): boolean; height(): number; offset?: () => nu
     />
   );
 }
-// At most this many of the Bot's running or waiting conversations show under it.
-const botWorkerCap = 5;
-
 function ConversationSortSwitch(props: {
   value: SidebarSortMode;
   onChange: (mode: SidebarSortMode) => void;
@@ -590,7 +583,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             return botId ? (browser.sessions().find((s) => s.id === botId) ?? null) : null;
           })()
         : null);
-    const localWorkers = props.botActiveWorkers?.() ?? props.botWorkers?.() ?? [];
+    const localWorkers = props.botActiveWorkers?.() ?? [];
     const localReceipts = props.botWorkerReceipts?.()?.values() ?? null;
     const localBotUnread = unreadSummary().bot !== null;
     if (!fleet) {
@@ -619,66 +612,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       },
     });
   });
-  // Running and waiting first-hand work of the Bot across connected computers, waiting first;
-  // the open one stays while it is open. The rest are on each Bot's page.
-  const botWorkersSummary = computed<{
-    visible: MultiComputerBotWorker[];
-    overflowCount: number;
-  }>(() => {
-    if (platform.idiom === 'terminal') return { visible: [], overflowCount: 0 };
-    const fleet = props.fleet;
-    if (!fleet) {
-      const selected = props.selected();
-      const sorted = (props.botWorkers?.() ?? [])
-        .filter(
-          (session) =>
-            !session.archived && (session.activity !== 'idle' || session.id === selected),
-        )
-        .sort(
-          (a, b) =>
-            Number(b.activity === 'waiting') - Number(a.activity === 'waiting') ||
-            b.updatedAt - a.updatedAt,
-        )
-        .map(
-          (session): MultiComputerBotWorker => ({
-            key: session.id,
-            rootId: null,
-            sessionId: session.id,
-            title: session.title,
-            activity: session.activity,
-            updatedAt: session.updatedAt,
-            computerLabel: null,
-            rootKind: 'local',
-          }),
-        );
-      return {
-        visible: sorted.slice(0, botWorkerCap),
-        overflowCount: Math.max(0, sorted.length - botWorkerCap),
-      };
-    }
-    return collectMultiComputerBotWorkers({
-      localRootId: fleet.localRootId,
-      roots: fleet.roots(),
-      localWorkers: props.botWorkers?.() ?? [],
-      botStates: fleet.catalog.botStates(),
-      selectedRef: fleet.selectedRef(),
-      localSelectedId: props.selected(),
-      computerFilter: fleet.computerFilter(),
-      limit: botWorkerCap,
-    });
-  });
-  const shownBotWorkers = () => botWorkersSummary().visible;
-  const moreBotWorkers = () => botWorkersSummary().overflowCount;
-  const activeBotWorkers = () => shownBotWorkers();
-  const isBotWorkerSelected = (worker: MultiComputerBotWorker) => {
-    if (automationsSelected()) return false;
-    const fleet = props.fleet;
-    if (fleet && worker.rootId !== null) {
-      const ref = fleet.selectedRef();
-      return ref?.rootId === worker.rootId && ref.sessionId === worker.sessionId;
-    }
-    return props.selected() === worker.sessionId;
-  };
   const openBotNav = (origin: string | null) => {
     if (props.fleet?.openBotOn) props.fleet.openBotOn();
     else props.openBot?.(origin);
@@ -1641,7 +1574,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       botSelected() ||
       botUnread() ||
       botOpenChoiceCount() > 0 ||
-      activeBotWorkers().length > 0 ||
       bakaAvatarState() !== 'idle');
   const showAutomationsNav = () =>
     (props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined) &&
@@ -1949,114 +1881,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               </View>
             </If>
           </Button>
-          <Each of={shownBotWorkers()} key={(worker) => worker.key}>
-            {(worker) => (
-              <View style={{ height: navigationRowHeight(), paddingStart: nestInset }}>
-                <GuideLine
-                  last={() =>
-                    moreBotWorkers() === 0 && shownBotWorkers().at(-1)?.key === worker().key
-                  }
-                  height={navigationRowHeight}
-                />
-                <Button
-                  accessibilityLabel={tr('Open conversation {title}', {
-                    title: worker().title || tr('Untitled conversation'),
-                  })}
-                  selected={isBotWorkerSelected(worker())}
-                  accessibilityState={{
-                    current: isBotWorkerSelected(worker()) ? 'page' : undefined,
-                  }}
-                  onPress={() => {
-                    const current = worker();
-                    if (
-                      props.fleet &&
-                      current.rootId !== null &&
-                      current.rootId !== props.fleet.localRootId
-                    ) {
-                      props.fleet.openSession({
-                        rootId: current.rootId,
-                        sessionId: current.sessionId,
-                        kind: 'agent',
-                      });
-                      return;
-                    }
-                    select({ id: current.sessionId, origin: props.selected() });
-                  }}
-                  style={{
-                    flex: 1,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    paddingHorizontal: 8,
-                    borderRadius: radius(CONTROL_RADIUS),
-                    ...(isBotWorkerSelected(worker())
-                      ? sidebarSelectedRowStyle()
-                      : { backgroundColor: 'transparent' }),
-                  }}
-                  surface={
-                    isBotWorkerSelected(worker()) && sidebarSelectedUsesSheet()
-                      ? 'filled'
-                      : 'subtle'
-                  }
-                  fill={C.sheet}
-                  focusStyle={quietFocusStyle()}
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Text
-                    style={[
-                      { ...sidebarLabelStyle, color: navText(), flex: 1, minWidth: 0 },
-                      { numberOfLines: 1 },
-                    ]}
-                  >
-                    {worker().title || tr('Untitled conversation')}
-                  </Text>
-                  <If when={worker().computerLabel !== null}>
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.muted, flexShrink: 0, maxWidth: 84 },
-                        { numberOfLines: 1, textOverflow: 'ellipsis' },
-                      ]}
-                    >
-                      {worker().computerLabel!}
-                    </Text>
-                  </If>
-                  <Text
-                    style={{
-                      ...captionTextStyle,
-                      color: worker().activity === 'waiting' ? C.accentText : C.muted,
-                    }}
-                  >
-                    {worker().activity === 'idle' ? '' : sessionStatusCaption[worker().activity]}
-                  </Text>
-                </Button>
-              </View>
-            )}
-          </Each>
-          <If when={moreBotWorkers() > 0}>
-            <View style={{ height: navigationRowHeight(), paddingStart: nestInset }}>
-              <GuideLine last={() => true} height={navigationRowHeight} />
-              <Button
-                accessibilityLabel={tr('{count} more in Baka', { count: moreBotWorkers() })}
-                disabled={props.switching()}
-                onPress={inputAction(
-                  (origin: string | null) => openBotNav(origin),
-                  props.selected(),
-                )}
-                style={{
-                  flex: 1,
-                  justifyContent: 'center',
-                  paddingHorizontal: 8,
-                  borderRadius: radius(CONTROL_RADIUS),
-                }}
-                surface="subtle"
-                focusStyle={quietFocusStyle()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
-                  {tr('workspace.more_count', { count: moreBotWorkers() })}
-                </Text>
-              </Button>
-            </View>
-          </If>
         </If>
         <If when={showAutomationsNav()}>
           <Button
