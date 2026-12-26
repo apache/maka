@@ -17,13 +17,16 @@
  * under the License.
  */
 
-import { signal } from 'nsh';
+import { effect, signal, untracked } from 'nsh';
 import { SUPPORTED_LOCALES } from '../../../../../../packages/plugin-sdk/src/index.js';
-import { tr } from '../../locale';
+import { formatCount, tr } from '../../locale';
 import { InsetGroup, GroupRow } from '../../ui';
 import { readGeneral, saveInstructions, savePreference } from '../../state/settings/general';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import type { SettingsPreferencesMutation } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import { isHostConnected } from '../../state/hostPool';
+import { templateDirty, type TemplateDraft } from '../../state/settings/promptTemplates';
+import { PromptTemplatesSettingsScreen } from './PromptTemplatesSettingsScreen';
 import { DictationSetting } from './DictationSetting';
 import {
   SettingChoice,
@@ -36,13 +39,20 @@ import {
 export function GeneralSettingsScreen(props: SettingsPageProps) {
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
-  const data = signal<Awaited<ReturnType<typeof readGeneral>> | null>(null);
+  const data = signal<(Awaited<ReturnType<typeof readGeneral>> & { generation: number }) | null>(
+    null,
+  );
+  const templatesOpen = signal(false);
+  const template = signal<TemplateDraft | null>(null);
   const instructions = signal('');
   const prompt = signal('');
   const useDefaultPrompt = signal(false);
   const load = async () => {
+    const generation = work.writeGeneration();
+    if (generation === undefined) return;
     const next = await readGeneral(rpc);
-    data.set(next);
+    if (!work.canWrite()) return;
+    data.set({ ...next, generation });
     instructions.set(next.instructions.kind === 'available' ? next.instructions.content : '');
     prompt.set(next.preferences.compactionPrompt);
     useDefaultPrompt.set(
@@ -50,7 +60,16 @@ export function GeneralSettingsScreen(props: SettingsPageProps) {
     );
   };
   const reload = () => void work.run(load);
-  reload();
+  effect(() => {
+    if (
+      !data() &&
+      props.active?.() !== false &&
+      isHostConnected(props.rootId) &&
+      !work.busy() &&
+      !work.error()
+    )
+      untracked(reload);
+  });
   const preferences = () => data()!.preferences;
   const basis = () => data()?.instructions;
   const customPromptChanged = () =>
@@ -98,7 +117,7 @@ export function GeneralSettingsScreen(props: SettingsPageProps) {
       work={work}
       ready={!!data()}
       reload={reload}
-      dirty={dirty()}
+      dirty={dirty() || templateDirty(template())}
       save={save}
     >
       <InsetGroup>
@@ -146,6 +165,34 @@ export function GeneralSettingsScreen(props: SettingsPageProps) {
           }
         />
       </InsetGroup>
+      <InsetGroup>
+        <GroupRow
+          title={tr('Prompt templates')}
+          value={formatCount(preferences().promptTemplates.length)}
+          disabled={work.busy()}
+          chevron
+          onPress={() => templatesOpen.set(true)}
+        />
+      </InsetGroup>
+      <If when={templatesOpen()}>
+        <PromptTemplatesSettingsScreen
+          rootId={props.rootId}
+          active={props.active}
+          generation={data()!.generation}
+          preferences={preferences()}
+          draft={template}
+          onUpdate={(preferences, generation) => {
+            if (!customPromptChanged()) {
+              prompt.set(preferences.compactionPrompt);
+              useDefaultPrompt.set(
+                preferences.compactionPrompt === preferences.defaultCompactionPrompt,
+              );
+            }
+            data.update((prev) => ({ ...prev!, preferences, generation }));
+          }}
+          onClose={() => templatesOpen.set(false)}
+        />
+      </If>
       <DictationSetting rootId={props.rootId} active={props.active} />
       <InsetGroup>
         <SettingSwitch
