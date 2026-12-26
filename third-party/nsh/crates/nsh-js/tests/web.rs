@@ -1,7 +1,9 @@
 //! Web APIs installed by the host: encoding, URL, headers, abort and fetch.
 
 use nsh_core::{Op, platform::HttpCache};
-use nsh_js::{FetchEvent, FetchOp, Host, HttpBody, HttpHead, HttpRequest, NetworkQueue};
+use nsh_js::{
+    FetchEvent, FetchOp, Host, HostOptions, HttpBody, HttpHead, HttpRequest, Limits, NetworkQueue,
+};
 
 /// The requests started in `queue`.
 fn started(queue: &NetworkQueue) -> Vec<(u32, &HttpRequest)> {
@@ -40,7 +42,7 @@ const REPORT: &str =
 /// The text the last `report` call made.
 fn output(host: &Host) -> String {
     let mut ops = Vec::new();
-    host.take_ops(&mut ops);
+    ops.extend(host.take_ops().ops);
     ops.into_iter()
         .rev()
         .find_map(|op| match op {
@@ -82,6 +84,29 @@ fn text_encoding_round_trips() {
         "#,
     );
     assert_eq!(out, r#"[11,"héllo 👋","�",true]"#);
+}
+
+/// `encodeInto` writes within the view it is given, and nothing into an
+/// empty or a detached one.
+#[test]
+fn encode_into_writes_only_the_view() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const encoder = new TextEncoder();
+        const bytes = new Uint8Array(6).fill(9);
+        const part = encoder.encodeInto("abc", bytes.subarray(2, 4));
+        const empty = encoder.encodeInto("abc", bytes.subarray(6));
+        const gone = new Uint8Array(4);
+        gone.buffer.transfer();
+        globalThis.out = [part, bytes.join(), empty, encoder.encodeInto("abc", gone)];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[{"read":2,"written":2},"9,9,97,98,9,9",{"read":0,"written":0},{"read":0,"written":0}]"#
+    );
 }
 
 #[test]
@@ -389,6 +414,177 @@ fn abort_signals_abort_once_and_propagate() {
 }
 
 #[test]
+fn event_redispatch_preserves_is_trusted() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        const ac = new AbortController();
+        const other = new EventTarget();
+        let saved;
+        ac.signal.addEventListener("abort", (e) => {
+            saved = e;
+            log.push(`before:${e.isTrusted}`);
+            try {
+                ac.signal.dispatchEvent(e);
+            } catch (err) {
+                log.push(`same:${err instanceof DOMException}:${err.name}:${e.isTrusted}`);
+            }
+            try {
+                other.dispatchEvent(e);
+            } catch (err) {
+                log.push(`other:${err instanceof DOMException}:${err.name}:${e.isTrusted}`);
+            }
+            try {
+                EventTarget.prototype.dispatchEvent.call({}, e);
+            } catch (err) {
+                log.push(`brand-during:${err instanceof TypeError}:${e.isTrusted}`);
+            }
+        });
+        ac.signal.addEventListener("abort", (e) => {
+            log.push(`next:${e.isTrusted}`);
+        });
+        ac.abort();
+        log.push(`after:${saved.isTrusted}`);
+        // Invalid receiver after dispatch must neither clear isTrusted nor
+        // leave the event stuck dispatching.
+        try {
+            EventTarget.prototype.dispatchEvent.call({}, saved);
+        } catch (err) {
+            log.push(`brand-after:${err instanceof TypeError}:${saved.isTrusted}`);
+        }
+        // Re-dispatching once the original dispatch completes clears isTrusted.
+        other.addEventListener("abort", (e) => log.push(`redispatched:${e.isTrusted}`));
+        other.dispatchEvent(saved);
+        log.push(`final:${saved.isTrusted}`);
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["before:true","same:true:InvalidStateError:true","other:true:InvalidStateError:true","#,
+            r#""brand-during:true:true","next:true","after:true","brand-after:true:true","#,
+            r#""redispatched:false","final:false"]"#
+        )
+    );
+}
+
+#[test]
+fn event_dispatch_honors_propagation_stop() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // Pre-dispatch stopPropagation() skips all listeners without consuming
+        // `{ once: true }` listeners, clears propagation flags during cleanup,
+        // and still sets `target` and returns `!defaultPrevented`.
+        {
+            const t = new EventTarget();
+            t.addEventListener("a", () => log.push("a:cap"), { capture: true, once: true });
+            t.addEventListener("a", () => log.push("a:bub"), { once: true });
+            const ev = new Event("a", { cancelable: true });
+            ev.stopPropagation();
+            const r1 = t.dispatchEvent(ev);
+            log.push(`a1:${r1}:${ev.target === t}:${ev.currentTarget === null}:${ev.eventPhase}:${ev.cancelBubble}`);
+            const r2 = t.dispatchEvent(ev);
+            log.push(`a2:${r2}`);
+            t.dispatchEvent(ev);
+        }
+
+        // Pre-dispatch stopImmediatePropagation() with preventDefault():
+        // skips listeners without consuming `{ once: true }`, returns false,
+        // clears flags so a subsequent dispatch runs normally.
+        {
+            const t = new EventTarget();
+            t.addEventListener("b", () => log.push("b:cap"), { capture: true, once: true });
+            t.addEventListener("b", () => log.push("b:bub"), { once: true });
+            const ev = new Event("b", { cancelable: true });
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            const r1 = t.dispatchEvent(ev);
+            log.push(`b1:${r1}:${ev.defaultPrevented}:${ev.cancelBubble}`);
+            const r2 = t.dispatchEvent(ev);
+            log.push(`b2:${r2}`);
+        }
+
+        // Pre-dispatch cancelBubble = true behaves like stopPropagation().
+        {
+            const t = new EventTarget();
+            t.addEventListener("c", () => log.push("c:bub"), { once: true });
+            const ev = new Event("c");
+            ev.cancelBubble = true;
+            t.dispatchEvent(ev);
+            log.push(`c1:${ev.cancelBubble}`);
+            t.dispatchEvent(ev);
+        }
+
+        // In-dispatch stopPropagation() inside a bubbling listener still allows
+        // subsequent bubbling listeners on the same target to run.
+        {
+            const t = new EventTarget();
+            t.addEventListener("d", (e) => {
+                log.push("d:1");
+                e.stopPropagation();
+            });
+            t.addEventListener("d", () => log.push("d:2"));
+            t.dispatchEvent(new Event("d"));
+        }
+
+        // In-dispatch stopPropagation() inside a capture listener still allows
+        // subsequent capture listeners on the same target, but skips the target's
+        // bubbling phase without consuming `{ once: true }` bubble listeners
+        // (WHATWG DOM `invoke` step 6).
+        {
+            const t = new EventTarget();
+            let stop = true;
+            t.addEventListener("e", (e) => {
+                log.push("e:cap1");
+                if (stop) e.stopPropagation();
+            }, { capture: true });
+            t.addEventListener("e", () => log.push("e:cap2"), { capture: true });
+            t.addEventListener("e", () => log.push("e:bub"), { once: true });
+            t.dispatchEvent(new Event("e"));
+            stop = false;
+            t.dispatchEvent(new Event("e"));
+        }
+
+        // In-dispatch stopImmediatePropagation() stops subsequent listeners on
+        // the same target without consuming their `{ once: true }` flags.
+        {
+            const t = new EventTarget();
+            let stop = true;
+            t.addEventListener("f", (e) => {
+                log.push("f:1");
+                if (stop) e.stopImmediatePropagation();
+            });
+            t.addEventListener("f", () => log.push("f:2"), { once: true });
+            t.dispatchEvent(new Event("f"));
+            stop = false;
+            t.dispatchEvent(new Event("f"));
+            t.dispatchEvent(new Event("f"));
+        }
+
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["a1:true:true:true:0:false","a:cap","a:bub","a2:true","#,
+            r#""b1:false:true:false","b:cap","b:bub","b2:false","#,
+            r#""c1:false","c:bub","#,
+            r#""d:1","d:2","#,
+            r#""e:cap1","e:cap2","e:cap1","e:cap2","e:bub","#,
+            r#""f:1","f:1","f:2","f:1"]"#
+        )
+    );
+}
+
+#[test]
 fn urls_and_their_params_stay_in_sync() {
     let host = Host::new().unwrap();
     let out = run(
@@ -552,6 +748,212 @@ fn readable_streams_iterate_tee_and_come_from_iterables() {
 }
 
 #[test]
+fn readable_stream_async_iterator_preserves_concurrent_next_order() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        // Synchronous enqueue during pending next() must not clobber a newer ongoing promise.
+        let ctrl;
+        const s = new ReadableStream({ start(c) { ctrl = c; } });
+        const it = s.values();
+        const settled = [];
+        const p1 = it.next().then((r) => { settled.push(r.value); return r; });
+        const p2 = it.next().then((r) => { settled.push(r.value); return r; });
+        ctrl.enqueue("first");
+        const p3 = it.next().then((r) => { settled.push(r.value); return r; });
+        ctrl.enqueue("second");
+        ctrl.enqueue("third");
+        ctrl.close();
+        const p4 = it.next();
+        const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+
+        // Re-entrant next() called synchronously inside pull() must also stay ordered.
+        let rit;
+        let rp2;
+        let n = 0;
+        const rs = new ReadableStream({
+            pull(c) {
+                n++;
+                if (n === 1) rp2 = rit.next();
+                if (n <= 3) c.enqueue(`p${n}`);
+                else c.close();
+            },
+        }, { highWaterMark: 0 });
+        await Promise.resolve();
+        rit = rs.values();
+        const rp1 = rit.next();
+        const rp3 = rit.next();
+        const [rr1, rr2, rr3] = await Promise.all([rp1, rp2, rp3]);
+
+        return {
+            values: [r1.value, r2.value, r3.value],
+            settled,
+            r4: [r4.value === undefined, r4.done],
+            locked: s.locked,
+            reentrant: [rr1.value, rr2.value, rr3.value],
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"values":["first","second","third"],"settled":["first","second","third"],"r4":[true,true],"locked":false,"reentrant":["p1","p2","p3"]}"#
+    );
+}
+
+#[test]
+fn readable_stream_async_iterator_orders_return_and_following_next() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        // next() -> return() -> next() with synchronous enqueue resolving the first read.
+        let ctrl;
+        let canceledWith = null;
+        const s = new ReadableStream({
+            start(c) { ctrl = c; },
+            cancel(reason) { canceledWith = reason; },
+        });
+        const it = s.values();
+        const p1 = it.next();
+        const p2 = it.return("stop");
+        ctrl.enqueue("first");
+        const p3 = it.next();
+        ctrl.enqueue("second");
+        const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+
+        // next() queued behind an async cancel() in return() must wait for return() to settle.
+        let resolveCancel;
+        const order = [];
+        const s2 = new ReadableStream({
+            start(c) { c.enqueue("a"); },
+            cancel() { return new Promise((r) => { resolveCancel = r; }); },
+        });
+        const it2 = s2.values();
+        const q1 = it2.return("bye").then((r) => { order.push(`return:${r.value}`); return r; });
+        const q2 = it2.next().then((r) => { order.push(`next:${r.done}`); return r; });
+        await Promise.resolve();
+        order.push("before-resolve");
+        resolveCancel();
+        await Promise.all([q1, q2]);
+
+        return {
+            r1: [r1.value, r1.done],
+            r2: [r2.value, r2.done],
+            r3: [r3.value === undefined, r3.done],
+            canceledWith,
+            locked: s.locked,
+            order,
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"r1":["first",false],"r2":["stop",true],"r3":[true,true],"canceledWith":"stop","locked":false,"order":["before-resolve","return:bye","next:true"]}"#
+    );
+}
+
+#[test]
+fn readable_stream_async_iterator_clears_ongoing_on_rejection() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+
+        // Single pending next() rejected by controller.error(), followed by next() and return().
+        let c1;
+        const s1 = new ReadableStream({ start(c) { c1 = c; } });
+        const it1 = s1.values();
+        const e1 = it1.next();
+        c1.error(new Error("boom1"));
+        try { await e1; log.push("no-reject"); } catch (e) { log.push(e.message); }
+        const after1 = await it1.next();
+        const ret1 = await it1.return("done1");
+        log.push([after1.value === undefined, after1.done, ret1.value, ret1.done, s1.locked]);
+
+        // Concurrent next() calls when controller.error() fires synchronously:
+        // p2 must settle before p3, and subsequent calls after settlement must not stall.
+        let c2;
+        const s2 = new ReadableStream({ start(c) { c2 = c; } });
+        const it2 = s2.values();
+        const errOrder = [];
+        const p1 = it2.next().catch((e) => { errOrder.push(`p1:${e.message}`); return e.message; });
+        const p2 = it2.next().then((r) => { errOrder.push(`p2:${r.done}`); return r; });
+        c2.error(new Error("boom2"));
+        const p3 = it2.next().then((r) => { errOrder.push(`p3:${r.done}`); return r; });
+        const [e2, r2, r3] = await Promise.all([p1, p2, p3]);
+        const r4 = await it2.next();
+        log.push(e2, errOrder, [r2.value === undefined, r2.done, r3.value === undefined, r3.done, r4.done, s2.locked]);
+
+        // Rejection from cancel() inside return() still clears ongoing for subsequent calls.
+        const s3 = new ReadableStream({
+            cancel() { return Promise.reject(new Error("cancel-fail")); },
+        });
+        const it3 = s3.values();
+        try { await it3.return("x"); log.push("no-reject"); } catch (e) { log.push(e.message); }
+        const after3 = await it3.next();
+        log.push([after3.value === undefined, after3.done, s3.locked]);
+
+        // Pre-errored stream rejects first next() synchronously and settles subsequent calls cleanly.
+        const s4 = new ReadableStream({ start(c) { c.error(new Error("pre-err")); } });
+        const it4 = s4.values();
+        try { await it4.next(); log.push("no-reject"); } catch (e) { log.push(e.message); }
+        const after4 = await it4.next();
+        log.push([after4.value === undefined, after4.done, s4.locked]);
+
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["boom1",[true,true,"done1",true,false],"boom2",["p1:boom2","p2:true","p3:true"],[true,true,true,true,true,false],"cancel-fail",[true,true,false],"pre-err",[true,true,false]]"#
+    );
+}
+
+#[test]
+fn readable_stream_async_iterator_ongoing_does_not_leak() {
+    let host = Host::new().unwrap();
+    let workload = r#"(() => {
+        // Settled chain (concurrent next + return).
+        let ctrl;
+        const s1 = new ReadableStream({ start(c) { ctrl = c; } });
+        const it1 = s1.values();
+        const p1 = it1.next();
+        const p2 = it1.next();
+        ctrl.enqueue("a");
+        const p3 = it1.return("end");
+        ctrl.enqueue("b");
+        void Promise.all([p1, p2, p3]);
+
+        // Unsettled cycle: iterator -> ongoing -> promise -> clear closure -> iterator.
+        const s2 = new ReadableStream({});
+        const it2 = s2.values();
+        void it2.next();
+        void it2.next();
+
+        // Rejected chain.
+        let c3;
+        const s3 = new ReadableStream({ start(c) { c3 = c; } });
+        const it3 = s3.values();
+        it3.next().catch(() => {});
+        it3.next().catch(() => {});
+        c3.error(new Error("e"));
+    })();"#;
+    host.eval_source(workload).unwrap();
+    host.run_jobs();
+    host.collect_garbage();
+    let before = host.object_count();
+    for _ in 0..20 {
+        host.eval_source(workload).unwrap();
+        host.run_jobs();
+    }
+    host.collect_garbage();
+    let after = host.object_count();
+    assert!(after - before <= 4 * 20 + 4, "{before} -> {after} objects");
+}
+
+#[test]
 fn byte_streams_fill_byob_reads() {
     let host = Host::new().unwrap();
     let out = run_async(
@@ -610,6 +1012,111 @@ fn byte_streams_fill_byob_reads() {
         out,
         r#"["10,20",8,false,"Uint16Array",1,"12,22",true,0,"1,2,3","4,5",true,0,"7,8","7,8",true]"#
     );
+}
+
+/// The sizes a byte stream takes are `[EnforceRange]`: one out of range is a
+/// `TypeError`, and a buffer that cannot be allocated rejects the read.
+#[test]
+fn byte_streams_refuse_sizes_out_of_range() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        for (const autoAllocateChunkSize of [1e20, Infinity, NaN, -1, 0, 2 ** 40]) {
+            try {
+                await new ReadableStream({ type: "bytes", autoAllocateChunkSize }).getReader().read();
+                log.push("read");
+            } catch (e) { log.push(e.name); }
+        }
+        // `respond` with a byte already written: the sum must not wrap.
+        let pulls = 0;
+        const s = new ReadableStream({
+            type: "bytes",
+            pull(c) {
+                if (++pulls === 2) {
+                    for (const n of [2 ** 64, 2 ** 53 - 1, 4]) {
+                        try { c.byobRequest.respond(n); log.push("responded"); } catch (e) { log.push(e.name); }
+                    }
+                }
+                c.byobRequest.view[0] = pulls;
+                c.byobRequest.respond(1);
+            },
+        });
+        const res = await s.getReader({ mode: "byob" }).read(new Uint8Array(4), { min: 2 });
+        log.push(res.value.join());
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["TypeError","TypeError","TypeError","TypeError","TypeError","RangeError","TypeError","RangeError","RangeError","1,2"]"#
+    );
+}
+
+/// A DataView's buffer, offset and length are the engine's, whatever
+/// properties of those names the app defines.
+#[test]
+fn byte_streams_read_views_as_the_engine_has_them() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        const far = { get: () => 2 ** 60, configurable: true };
+        const real = new DataView(new Uint8Array([9, 1, 2, 9]).buffer, 1, 2);
+        Object.defineProperty(real, "byteLength", far);
+        Object.defineProperty(real.buffer, "detached", { value: true });
+        Object.defineProperty(DataView.prototype, "byteOffset", far);
+        const fake = Object.create(DataView.prototype, {
+            buffer: { value: new ArrayBuffer(8) }, byteLength: { value: 2 ** 60 },
+        });
+        const s = new ReadableStream({
+            type: "bytes",
+            start(c) {
+                try { c.enqueue(fake); log.push("enqueued"); } catch (e) { log.push(e.name); }
+                c.enqueue(real);
+                c.close();
+            },
+        });
+        const res = await s.getReader().read();
+        log.push(res.value.join());
+        return log;
+        "#,
+    );
+    assert_eq!(out, r#"["TypeError","1,2"]"#);
+}
+
+/// A body read whole is held to the VM's heap limit while it gathers in
+/// Rust memory: a stream may give the same small chunk without end.
+#[test]
+fn reading_a_whole_body_stops_at_the_heap_limit() {
+    let host = Host::with_options(HostOptions {
+        limits: Limits {
+            memory_bytes: 16 << 20,
+            ..Limits::default()
+        },
+        ..HostOptions::default()
+    })
+    .unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const chunk = new Uint8Array(1 << 20);
+        let pulled = 0, cancelled = null;
+        const body = new ReadableStream({
+            pull(c) { if (++pulled > 40) c.close(); else c.enqueue(chunk); },
+            cancel(e) { cancelled = e.name; },
+        });
+        const log = [];
+        try { await new Response(body).arrayBuffer(); log.push("read"); } catch (e) { log.push(e.name); }
+        log.push(pulled < 40, cancelled);
+        const small = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(3)); c.close(); } });
+        log.push((await new Response(small).bytes()).length);
+        return log;
+        "#,
+    );
+    assert_eq!(out, r#"["RangeError",true,"RangeError",3]"#);
 }
 
 #[test]
@@ -816,6 +1323,165 @@ fn blob_text_strips_leading_utf8_bom() {
 }
 
 #[test]
+fn file_last_modified_converts_as_long_long() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // Blob must not read options.lastModified (neither trigger getter nor throw).
+        let blobTouched = false;
+        const blobOrder = [];
+        const b = new Blob(["ok"], {
+            get endings() { blobOrder.push("endings"); return "transparent"; },
+            get lastModified() { blobTouched = true; throw new Error("Blob must ignore lastModified"); },
+            get type() { blobOrder.push("type"); return "Text/Plain"; },
+        });
+        log.push(blobTouched, b.type, blobOrder);
+
+        // File reads BlobPropertyBag members then FilePropertyBag.lastModified.
+        const fileOrder = [];
+        const ordered = new File([], "o.txt", {
+            get endings() { fileOrder.push("endings"); return "transparent"; },
+            get lastModified() { fileOrder.push("lastModified"); return 7; },
+            get type() { fileOrder.push("type"); return "text/plain"; },
+        });
+        log.push(ordered.lastModified, fileOrder);
+
+        // Omitted or undefined lastModified defaults to current timestamp.
+        const now = Date.now();
+        for (const opts of [undefined, null, {}, { lastModified: undefined }]) {
+            const lm = new File([], "a", opts).lastModified;
+            log.push(Number.isInteger(lm) && Math.abs(lm - now) < 60_000);
+        }
+
+        // Non-finite, zero, -0, null, and fractional values that truncate to 0 become +0.
+        const isPosZero = (v) => Object.is(new File([], "a", { lastModified: v }).lastModified, 0);
+        for (const v of [NaN, Infinity, -Infinity, -0, 0, null, false, "", "abc", 0.9, -0.9]) {
+            log.push(isPosZero(v));
+        }
+
+        // Truncation toward zero and ToNumber conversions.
+        const lmOf = (v) => new File([], "a", { lastModified: v }).lastModified;
+        log.push(
+            lmOf(1234.9),
+            lmOf(-1234.9),
+            lmOf(true),
+            lmOf(" -42.9 "),
+            lmOf({ valueOf() { return 567.8; } }),
+            lmOf(new Date(1700000000123)),
+        );
+
+        // Non-convertible values still throw TypeError via ToNumber.
+        const throwsTypeError = (v) => {
+            try {
+                new File([], "a", { lastModified: v });
+                return false;
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        };
+        log.push(throwsTypeError(Symbol("x")), throwsTypeError(1n));
+
+        // Large finite values wrap modulo 2^64 into signed 64-bit range.
+        const wrapCases = [
+            [2 ** 63 - 1024, 2 ** 63 - 1024],
+            [2 ** 63, -(2 ** 63)],
+            [-(2 ** 63), -(2 ** 63)],
+            [2 ** 63 + 2048, -(2 ** 63 - 2048)],
+            [-(2 ** 63 + 2048), 2 ** 63 - 2048],
+            [2 ** 64 - 2048, -2048],
+            [-(2 ** 64 - 2048), 2048],
+            [2 ** 64, 0],
+            [-(2 ** 64), 0],
+            [2 ** 64 + 4096, 4096],
+            [-(2 ** 64 + 4096), -4096],
+            [1e20, Number(BigInt.asIntN(64, BigInt(1e20)))],
+            [-1e20, Number(BigInt.asIntN(64, BigInt(-1e20)))],
+            [1e300, 0],
+        ];
+        log.push(wrapCases.every(([input, expected]) => Object.is(lmOf(input), expected)));
+
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"[false,"text/plain",["endings","type"],"#,
+            r#"7,["endings","type","lastModified"],"#,
+            r#"true,true,true,true,"#,
+            r#"true,true,true,true,true,true,true,true,true,true,true,"#,
+            r#"1234,-1234,1,-42,567,1700000000123,"#,
+            r#"true,true,"#,
+            r#"true]"#,
+        )
+    );
+}
+
+#[test]
+fn revoke_object_url_strips_fragment() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const status = async (url) => {
+            try {
+                return `ok:${await (await fetch(url)).text()}`;
+            } catch (e) {
+                return `err:${e instanceof TypeError}`;
+            }
+        };
+
+        const log = [];
+        const u1 = URL.createObjectURL(new Blob(["frag"], { type: "text/plain" }));
+        const u2 = URL.createObjectURL(new Blob(["empty-frag"], { type: "text/plain" }));
+        const keep = URL.createObjectURL(new Blob(["keep"], { type: "text/plain" }));
+
+        // Before revoke: fragment lookups match the blob, query lookups do not.
+        log.push(await status(`${u1}#frag`), await status(`${u1}#`), await status(`${u1}?other`));
+
+        // Query strings are not fragments and must not revoke the base blob URL.
+        URL.revokeObjectURL(`${u1}?other`);
+        URL.revokeObjectURL(`${u1}?other#frag`);
+        log.push(await status(u1));
+
+        // Revoking with a `#fragment` revokes the underlying blob URL.
+        URL.revokeObjectURL(`${u1}#frag`);
+        log.push(await status(u1), await status(`${u1}#frag`), await status(`${u1}#`));
+
+        // Revoking with an empty `#` fragment also revokes the underlying blob URL.
+        log.push(await status(`${u2}#`));
+        URL.revokeObjectURL(`${u2}#`);
+        log.push(await status(u2), await status(`${u2}#`), await status(`${u2}#other`));
+
+        // Re-revoking and revoking unknown/non-blob URLs are safe no-ops; unrelated blobs stay live.
+        URL.revokeObjectURL(`${u1}#frag`);
+        URL.revokeObjectURL(u1);
+        URL.revokeObjectURL("blob:nsh://app/unknown#frag");
+        URL.revokeObjectURL("not-a-url#frag");
+        log.push(await status(keep));
+        URL.revokeObjectURL(keep);
+        log.push(await status(keep));
+
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["ok:frag","ok:frag","err:true","#,
+            r#""ok:frag","#,
+            r#""err:true","err:true","err:true","#,
+            r#""ok:empty-frag","#,
+            r#""err:true","err:true","err:true","#,
+            r#""ok:keep","err:true"]"#
+        )
+    );
+}
+
+#[test]
 fn queuing_strategies_size_chunks() {
     let host = Host::new().unwrap();
     let out = run(
@@ -846,12 +1512,14 @@ fn web_objects_do_not_leak() {
         const fd = new FormData(); fd.append("f", new Blob(["x"]), "f");
         const [a, b] = new ReadableStream({ start(k) { k.enqueue("v"); k.close(); } }).tee();
         const bytes = new ReadableStream({ type: "bytes", start(k) { k.enqueue(new Uint8Array([1])); k.close(); } });
+        void new Response(new ReadableStream()).text();
         (async () => {
             for await (const _ of a) {}
             await b.pipeThrough(new TransformStream()).pipeTo(new WritableStream());
             const r = bytes.getReader({ mode: "byob" });
             await r.read(new Uint8Array(4));
             await new Blob(["y"]).stream().pipeThrough(new TextDecoderStream()).getReader().read();
+            await new Response(new Blob(["z"]).stream()).bytes();
             c.abort();
         })();
     })();"#;
@@ -956,6 +1624,57 @@ fn response_bodies_stream_with_back_pressure() {
 }
 
 #[test]
+fn response_bodies_drain_thousands_of_queued_chunks() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        function start(c) {
+            for (let i = 0; i < 5000; i++) c.enqueue(Uint8Array.of(65 + i % 2));
+            c.close();
+        }
+        const text = await new Response(new ReadableStream({ start })).text();
+        const bytes = await new Response(new ReadableStream({ type: "bytes", start })).bytes();
+        return [text === "AB".repeat(2500), bytes.length, bytes.every((b, i) => b === 65 + i % 2)];
+        "#,
+    );
+    assert_eq!(out, "[true,5000,true]");
+}
+
+#[test]
+fn response_bodies_resume_after_queued_chunks_and_propagate_errors() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        let canceled;
+        function read(finish) {
+            return new Response(new ReadableStream({
+                async start(c) {
+                    c.enqueue(Uint8Array.of(0xe2));
+                    await null;
+                    c.enqueue(Uint8Array.of(0x82, 0xac));
+                    finish(c);
+                },
+                cancel(reason) { canceled = reason; },
+            })).text();
+        }
+        const log = [await read(c => c.close())];
+        try { await read(c => c.enqueue(new Uint16Array([1]))); }
+        catch (e) { log.push(e instanceof TypeError, e.message, e === canceled); }
+        const reason = new Error("connection lost");
+        try { await read(c => c.error(reason)); }
+        catch (e) { log.push(e === reason); }
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["€",true,"the body stream gave a chunk that is not a Uint8Array",true,true]"#
+    );
+}
+
+#[test]
 fn request_bodies_stream_chunk_by_chunk() {
     let host = Host::new().unwrap();
     host.eval_source(
@@ -990,6 +1709,29 @@ fn request_bodies_stream_chunk_by_chunk() {
     host.fetch_event(id, FetchEvent::Head(head(201, &[])));
     host.fetch_event(id, FetchEvent::End);
     assert_eq!(read_out(&host), "[true,201]");
+}
+
+#[test]
+fn invalid_upload_chunk_errors_the_response_and_cancels_the_upload() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        globalThis.out = [];
+        let canceled;
+        const body = new ReadableStream({
+            start(c) { c.enqueue(new Uint16Array([1])); },
+            cancel(reason) { canceled = reason; },
+        });
+        fetch("https://example.com/up", { method: "POST", body, duplex: "half" })
+            .then(r => r.text().catch(e => out.push(e instanceof TypeError, e === canceled)));
+        "#,
+    )
+    .unwrap();
+    let id = take(&host)[0].0;
+    host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+    host.fetch_event(id, FetchEvent::BodyWanted);
+    assert_eq!(take(&host), vec![(id, FetchOp::Cancel)]);
+    assert_eq!(read_out(&host), "[true,true]");
 }
 
 #[test]
@@ -1469,4 +2211,731 @@ fn url_search_params_pairs_must_be_objects() {
         "#,
     );
     assert_eq!(out, r#"[true,true,true,true,"a=b&c=d"]"#);
+}
+
+#[test]
+fn headers_pairs_must_be_objects() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        const throwsTypeError = (f) => {
+            try {
+                f();
+                return "no throw";
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        };
+
+        // Non-object header pairs and invalid pair lengths.
+        for (const init of [
+            ["ab"],
+            [1],
+            [null],
+            [undefined],
+            [["a", "1"], "cd"],
+            [["a", "1", "extra"]],
+        ]) {
+            log.push(throwsTypeError(() => new Headers(init)));
+        }
+
+        // Non-object top-level HeadersInit.
+        for (const init of ["ab", 123, null]) {
+            log.push(throwsTypeError(() => new Headers(init)));
+        }
+
+        // Request, Response, Response.json, and fetch share HeadersInit parsing.
+        log.push(throwsTypeError(() => new Request("https://a.test", { headers: ["ab"] })));
+        log.push(throwsTypeError(() => new Response(null, { headers: ["ab"] })));
+        log.push(throwsTypeError(() => Response.json({}, { headers: ["ab"] })));
+        try {
+            await fetch("data:,ok", { headers: ["ab"] });
+            log.push("no reject");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+
+        // Valid HeadersInit forms still work.
+        const fromIter = new Headers([["a", "1"], new Set(["b", "2"])]);
+        log.push([...fromIter]);
+
+        const custom = {
+            [Symbol.iterator]: function* () {
+                yield {
+                    [Symbol.iterator]: function* () {
+                        yield "X-Custom";
+                        yield "ok";
+                    },
+                };
+            },
+        };
+        log.push([...new Headers(custom)]);
+
+        log.push([...new Headers(fromIter)]);
+        log.push([...new Headers({ a: "1" })]);
+
+        return log;
+        "#,
+    );
+    assert!(
+        take(&host).is_empty(),
+        "rejected fetch must not reach the network"
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"[true,true,true,true,true,true,"#,
+            r#"true,true,true,"#,
+            r#"true,true,true,true,"#,
+            r#"[["a","1"],["b","2"]],"#,
+            r#"[["x-custom","ok"]],"#,
+            r#"[["a","1"],["b","2"]],"#,
+            r#"[["a","1"]]]"#,
+        )
+    );
+}
+
+#[test]
+fn multipart_form_data_validates_rfc_2046_delimiter_boundaries() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const ct = { "content-type": "multipart/form-data; boundary=abc" };
+
+        // (a) Field values containing --{boundary}-extra and --{boundary}--extra lines.
+        const bodyWithFakeDelims = [
+            "--abc",
+            'Content-Disposition: form-data; name="msg"',
+            "",
+            "a",
+            "--abc-extra",
+            "--abc--extra",
+            "b",
+            "--abc--",
+            "",
+        ].join("\r\n");
+        const respForm = await new Response(bodyWithFakeDelims, { headers: ct }).formData();
+        const reqForm = await new Request("https://e.com/", {
+            method: "POST",
+            headers: ct,
+            body: bodyWithFakeDelims,
+        }).formData();
+
+        // (b) Preamble with --{boundary}-extra + (c) trailing SP/HTAB transport padding.
+        const bodyWithPreambleAndOws = [
+            "--abc-extra",
+            "note--abc",
+            "--abc \t",
+            'Content-Disposition: form-data; name="k"',
+            "",
+            "ok",
+            "--abc-- \t",
+        ].join("\r\n");
+        const paddedForm = await new Response(bodyWithPreambleAndOws, { headers: ct }).formData();
+
+        // (d) Malformed / missing closing delimiters reject with TypeError.
+        const fails = async (body) => {
+            try {
+                await new Response(body, { headers: ct }).formData();
+                return false;
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        };
+
+        return [
+            respForm.get("msg"),
+            reqForm.get("msg"),
+            paddedForm.get("k"),
+            await fails('--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv'),
+            await fails('--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--abc--extra\r\n'),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["a\r\n--abc-extra\r\n--abc--extra\r\nb","a\r\n--abc-extra\r\n--abc--extra\r\nb","ok",true,true]"#
+    );
+}
+
+#[test]
+fn date_to_locale_methods_follow_ecma402_required_defaults_and_styles() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const d = new Date(Date.UTC(2026, 0, 15, 17, 5, 9));
+        const fmt = (options) =>
+            new Intl.DateTimeFormat("en-US", { timeZone: "UTC", ...options }).format(d);
+        const err = (f) => {
+            try {
+                f();
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+
+        globalThis.out = [
+            // toLocaleDateString requires date fields: time-only options get default date fields.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+            d.toLocaleDateString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false })
+                === fmt({ year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", hour12: false }),
+            // Explicit date field satisfies required="date" without adding defaults.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", year: "numeric" }),
+
+            // toLocaleTimeString requires time fields: date-only options get default time fields.
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", year: "numeric", hour12: false }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", year: "numeric", hour12: false })
+                === fmt({ year: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", weekday: "short", hour12: false })
+                === fmt({ weekday: "short", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+            // Explicit time field satisfies required="time" without adding defaults.
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+
+            // toLocaleString uses required="any", defaults="all": one side alone does not add the other.
+            d.toLocaleString("en-US", { timeZone: "UTC", year: "numeric" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+            d.toLocaleString("en-US", { timeZone: "UTC", hour12: false })
+                === fmt({ year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+
+            // Disallowed style combinations throw TypeError per ECMA-402.
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", timeStyle: "short" })),
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", timeStyle: "bogus" })),
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", dateStyle: "short", timeStyle: "short" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "short" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "bogus" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "short", timeStyle: "short" })),
+            err(() => new Intl.DateTimeFormat("en-US", { dateStyle: "short", era: "short" })),
+            err(() => new Intl.DateTimeFormat("en-US", { timeStyle: "short", dayPeriod: "short" })),
+
+            // Allowed style usages keep working.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", dateStyle: "short" }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", timeStyle: "short" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", dateStyle: "short" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", timeStyle: "short" }),
+
+            // Invalid Date returns "Invalid Date" before option validation.
+            new Date(NaN).toLocaleDateString("en-US", { timeStyle: "short" }),
+            new Date(NaN).toLocaleTimeString("en-US", { dateStyle: "short" }),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["1/15/2026, 17",true,"2026","2026, 17:05:09",true,true,"17","2026","17",true,"TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","1/15/26","5:05 PM","1/15/26","5:05 PM","Invalid Date","Invalid Date"]"#
+    );
+}
+
+#[test]
+fn remove_event_listener_ignores_nullish_protects_handlers_and_rejects_primitives() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // 1. removeEventListener with undefined must not remove `onabort`.
+        const ac1 = new AbortController();
+        ac1.signal.onabort = () => log.push("onabort-1");
+        ac1.signal.removeEventListener("abort", undefined);
+        ac1.abort();
+
+        // 2. Omitting callback must not permanently break reassigned `onabort`.
+        const ac2 = new AbortController();
+        ac2.signal.onabort = () => log.push("stale");
+        ac2.signal.removeEventListener("abort");
+        ac2.signal.onabort = () => log.push("onabort-2");
+        ac2.abort();
+
+        // 3. Passing null is also a no-op and preserves `onabort`.
+        const ac3 = new AbortController();
+        ac3.signal.onabort = () => log.push("onabort-3");
+        ac3.signal.removeEventListener("abort", null);
+        ac3.abort();
+
+        // 4. Setting `onabort = null` still removes the handler attribute.
+        const ac4 = new AbortController();
+        ac4.signal.onabort = () => log.push("removed");
+        ac4.signal.onabort = null;
+        ac4.abort();
+
+        // 5. Non-nullish primitive callbacks and non-EventTarget receivers throw TypeError.
+        const err = (f) => {
+            try {
+                f();
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+        const t = new EventTarget();
+        const errors = [
+            err(() => t.removeEventListener("x", 123)),
+            err(() => t.removeEventListener("x", "fn")),
+            err(() => t.removeEventListener("x", true)),
+            err(() => t.removeEventListener("x", Symbol("s"))),
+            err(() => EventTarget.prototype.removeEventListener.call({}, "x", null)),
+        ];
+
+        // 6. Normal function and EventListenerObject removal keeps working.
+        const fn = () => log.push("fn");
+        const obj = { handleEvent() { log.push("obj"); } };
+        t.addEventListener("ping", fn);
+        t.addEventListener("ping", obj, { capture: true });
+        t.removeEventListener("ping", fn);
+        t.removeEventListener("ping", obj, false);
+        t.dispatchEvent(new Event("ping"));
+        t.removeEventListener("ping", obj, true);
+        t.dispatchEvent(new Event("ping"));
+
+        globalThis.out = { log, errors };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"log":["onabort-1","onabort-2","onabort-3","obj"],"errors":["TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
+    );
+}
+
+#[test]
+fn number_format_use_grouping_follows_ecma402_coercion() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const resolved = (opts) => new Intl.NumberFormat("en-US", opts).resolvedOptions().useGrouping;
+        const err = (opts) => {
+            try {
+                new Intl.NumberFormat("en-US", opts);
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+
+        globalThis.out = {
+            // Falsy values disable grouping (ECMA-402 GetBooleanOrStringNumberFormatOption step 4).
+            falsy: [false, null, 0, -0, NaN, 0n, ""].map((useGrouping) => {
+                const nf = new Intl.NumberFormat("en-US", { useGrouping });
+                return [nf.resolvedOptions().useGrouping, nf.format(10000)];
+            }),
+            // `true` selects "always"; `undefined` selects the notation fallback.
+            special: [
+                resolved({ useGrouping: true }),
+                resolved({ useGrouping: undefined }),
+                resolved({ notation: "compact", useGrouping: undefined }),
+            ],
+            // String "true"/"false" and boxed Boolean resolve to the notation fallback.
+            fallback: [
+                resolved({ useGrouping: "true" }),
+                resolved({ useGrouping: "false" }),
+                resolved({ notation: "compact", useGrouping: "true" }),
+                resolved({ notation: "compact", useGrouping: "false" }),
+                resolved({ notation: "compact", useGrouping: new Boolean(false) }),
+            ],
+            // Truthy objects stringify via ToString; explicit strings keep their mode.
+            strings: [
+                resolved({ useGrouping: "always" }),
+                resolved({ useGrouping: "auto" }),
+                resolved({ useGrouping: "min2" }),
+                resolved({ useGrouping: { toString() { return "always"; } } }),
+            ],
+            // Invalid truthy values (including an object whose toString() is "") throw RangeError;
+            // Symbols throw TypeError during ToString.
+            errors: [
+                err({ useGrouping: 1 }),
+                err({ useGrouping: "bogus" }),
+                err({ useGrouping: { toString() { return ""; } } }),
+                err({ useGrouping: Symbol("g") }),
+            ],
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"falsy":[[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"]],"special":["always","auto","min2"],"fallback":["auto","auto","min2","min2","min2"],"strings":["always","auto","min2","always"],"errors":["RangeError","RangeError","RangeError","TypeError"]}"#
+    );
+}
+
+#[test]
+fn number_format_parses_empty_and_whitespace_strings_as_zero() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const plain = new Intl.NumberFormat("en-US");
+        const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        globalThis.out = {
+            zeros: ["", "   ", "\t\n\r", "\u00a0", "\ufeff"].map((s) => plain.format(s)),
+            currency: ["", "  "].map((s) => usd.format(s)),
+            parts: plain.formatToParts(""),
+            bomNumber: plain.format("\ufeff 42.5 "),
+            nans: ["+", "-", " - ", ".", "+.", "-.", "abc"].map((s) => plain.format(s)),
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"zeros":["0","0","0","0","0"],"currency":["$0.00","$0.00"],"parts":[{"type":"integer","value":"0"}],"bomNumber":"42.5","nans":["NaN","NaN","NaN","NaN","NaN","NaN","NaN"]}"#
+    );
+}
+
+/// A long string put together with `+` or a template (a rope to the engine)
+/// is read digit by digit, as any other decimal string.
+#[test]
+fn number_format_reads_a_long_string_put_together() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const plain = new Intl.NumberFormat("en-US", { useGrouping: false });
+        const zeros = "0".repeat(600);
+        const flat = ["1", zeros].join("");
+        globalThis.out = [`1${zeros}`, "1" + zeros, flat].map((s) => plain.format(s) === flat);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
+}
+
+/// An argument's getter runs JS while an operation is recorded: it may set
+/// the property being recorded, whose old value the recording still uses,
+/// and record operations of its own, which come before the one it is for.
+#[test]
+fn canvas_arguments_may_draw_on_their_context() {
+    use nsh_core::canvas::{CanvasOp, Num};
+
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        import { OffscreenCanvas } from "nsh";
+        const offsets = new OffscreenCanvas(10, 10).getContext("2d");
+        let armed = false;
+        let offset = {
+            get __av() {
+                if (!armed) return undefined;
+                offsets.shadowOffsetX = 0;
+                return 42;
+            },
+        };
+        const kept = new WeakRef(offset);
+        offsets.shadowOffsetX = offset;
+        offset = null;
+        armed = true;
+        offsets.shadowOffsetY = 1;
+        if (!kept.deref()) throw new Error("the recording uses a freed value");
+
+        let dash;
+        const lines = new OffscreenCanvas(9, 9).getContext("2d");
+        const found = { configurable: true, get() { dash = this; } };
+        Object.defineProperty(Array.prototype, "__av", found);
+        lines.setLineDash([1, 2, 3]);
+        delete Array.prototype.__av;
+        const read = { get() { dash = null; lines.setLineDash([]); return 1; } };
+        Object.defineProperty(dash, 0, read);
+        const pattern = String(lines.getLineDash());
+        if (pattern !== "1,2,3,1,2,3") throw new Error(pattern);
+
+        const canvas = new OffscreenCanvas(10, 10);
+        const cx = canvas.getContext("2d");
+        cx.fillRect({ get __av() { cx.strokeRect(5, 6, 7, 8); return 42; } }, 2, 3, 4);
+        canvas.convertToBlob();
+        "#,
+    )
+    .unwrap();
+    let mut ops = Vec::new();
+    ops.extend(host.take_ops().ops);
+    let drawing = ops
+        .into_iter()
+        .find_map(|op| match op {
+            Op::RenderCanvas { request, .. } => Some(request.drawing),
+            _ => None,
+        })
+        .expect("a drawing");
+    let [CanvasOp::StrokeRect(stroke), CanvasOp::FillRect(fill)] = &drawing.ops[..] else {
+        panic!("{:?}", drawing.ops);
+    };
+    assert_eq!(*stroke, [5.0, 6.0, 7.0, 8.0].map(Num::Const));
+    assert_eq!(fill[0], Num::Slot(0));
+    assert_eq!(fill[1..], [2.0, 3.0, 4.0].map(Num::Const));
+}
+
+#[test]
+fn fetch_ignores_overridden_weakref_and_prototype_deref() {
+    for harden in [false, true] {
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"
+            globalThis.out = [];
+            let spoofCtorCalls = 0;
+            let spoofDerefCalls = 0;
+            let protoDerefCalls = 0;
+            let victimChunks = 0;
+            let victimController;
+            const victim = new ReadableStream({
+                type: "bytes",
+                start(c) { victimController = c; },
+            });
+            const victimReader = victim.getReader();
+            victimReader.read().then((r) => {
+                if (!r.done) victimChunks++;
+            });
+
+            const ac = new AbortController();
+            const RealWeakRef = globalThis.WeakRef;
+            RealWeakRef.prototype.deref = function () {
+                protoDerefCalls++;
+                ac.abort();
+                for (let i = 0; i < 64; i++) fetch("http://example.invalid/");
+                return victimController;
+            };
+            globalThis.WeakRef = class {
+                constructor(target) {
+                    spoofCtorCalls++;
+                    this.target = target;
+                }
+                deref() {
+                    spoofDerefCalls++;
+                    ac.abort();
+                    for (let i = 0; i < 64; i++) fetch("http://example.invalid/");
+                    return victimController;
+                }
+            };
+
+            globalThis.resp = fetch("https://example.com/stream", { signal: ac.signal });
+            globalThis.finish = async () => {
+                const r = await globalThis.resp;
+                const text = await r.text();
+                victimController.close();
+                await Promise.resolve();
+                globalThis.out = {
+                    text,
+                    spoofCtorCalls,
+                    spoofDerefCalls,
+                    protoDerefCalls,
+                    victimChunks,
+                };
+            };
+            "#,
+        )
+        .unwrap();
+        let ops = take(&host);
+        let id = started(&NetworkQueue { ops })[0].0;
+        // Deliver Head, Data, and End before app code reads `response.body`,
+        // exercising both weak_controller creation and weak_deref resolution.
+        host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+        host.fetch_event(id, FetchEvent::Data(b"hello ".to_vec()));
+        host.fetch_event(id, FetchEvent::Data(b"world".to_vec()));
+        host.fetch_event(id, FetchEvent::End);
+        // No extra fetches should have been spawned by a re-entrant deref().
+        assert!(take(&host).is_empty());
+        host.eval_source("finish();").unwrap();
+        host.run_jobs();
+        assert_eq!(
+            read_out(&host),
+            r#"{"text":"hello world","spoofCtorCalls":0,"spoofDerefCalls":0,"protoDerefCalls":0,"victimChunks":0}"#
+        );
+    }
+}
+
+#[test]
+fn fetch_still_cancels_collected_unread_response_when_weakref_is_deleted() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        WeakRef.prototype.deref = () => ({});
+        delete globalThis.WeakRef;
+        fetch("https://example.com/abandoned");
+        "#,
+    )
+    .unwrap();
+    let ops = take(&host);
+    let id = started(&NetworkQueue { ops })[0].0;
+    host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+    host.run_jobs();
+    // Collect the unreferenced Response and its ReadableStream.
+    host.collect_garbage();
+    host.fetch_event(id, FetchEvent::Data(b"chunk".to_vec()));
+    assert_eq!(take(&host), vec![(id, FetchOp::Cancel)]);
+}
+
+#[test]
+fn writable_stream_and_abort_signal_any_cannot_forge_abort_via_globals() {
+    for harden in [false, true] {
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            r#"
+            // Vector 1: overriding globalThis.AbortController / AbortController.prototype.signal
+            const v1 = AbortSignal.timeout(60000);
+            let acCtorCalls = 0;
+            let acProtoSignalCalls = 0;
+            const OrigAC = globalThis.AbortController;
+            const origSignalDesc = Object.getOwnPropertyDescriptor(OrigAC.prototype, "signal");
+            Object.defineProperty(OrigAC.prototype, "signal", {
+                configurable: true,
+                get() {
+                    acProtoSignalCalls++;
+                    return v1;
+                },
+            });
+            globalThis.AbortController = class {
+                constructor() { acCtorCalls++; }
+                get signal() { return v1; }
+            };
+            let wsCtrl;
+            const ws = new WritableStream({ start(c) { wsCtrl = c; } });
+            const wsSignal = wsCtrl.signal;
+            const wsSignalStable = wsCtrl.signal === wsSignal;
+            const wsSignalIsAbortSignal = wsSignal instanceof AbortSignal;
+            ws.abort("forged-ac");
+
+            // Deleting globalThis.AbortController also must not break WritableStream.
+            delete globalThis.AbortController;
+            let ws2Ctrl;
+            const ws2 = new WritableStream({ start(c) { ws2Ctrl = c; } });
+            ws2.abort("ws2-abort");
+            Object.defineProperty(OrigAC.prototype, "signal", origSignalDesc);
+
+            // Vector 2: overriding globalThis.WeakRef and WeakRef.prototype.deref
+            const v2 = AbortSignal.timeout(60000);
+            const own = new OrigAC();
+            let wrCtorCalls = 0;
+            let wrDerefCalls = 0;
+            let wrProtoDerefCalls = 0;
+            const OrigWR = globalThis.WeakRef;
+            OrigWR.prototype.deref = function () {
+                wrProtoDerefCalls++;
+                return v2;
+            };
+            globalThis.WeakRef = class {
+                constructor() { wrCtorCalls++; }
+                deref() {
+                    wrDerefCalls++;
+                    return v2;
+                }
+            };
+            const dep = AbortSignal.any([own.signal]);
+            own.abort("forged-wr");
+
+            // Exercise prune() (> 32 dependents) with WeakRef deleted and prototype poisoned.
+            delete globalThis.WeakRef;
+            const own2 = new OrigAC();
+            let lastDep;
+            for (let i = 0; i < 40; i++) {
+                lastDep = AbortSignal.any([own2.signal]);
+            }
+            own2.abort("pruned-ok");
+
+            globalThis.out = {
+                v1Aborted: v1.aborted,
+                wsAborted: wsSignal.aborted,
+                wsReason: wsSignal.reason,
+                wsSignalStable,
+                wsSignalIsAbortSignal,
+                ws2Aborted: ws2Ctrl.signal.aborted,
+                ws2Reason: ws2Ctrl.signal.reason,
+                acCtorCalls,
+                acProtoSignalCalls,
+                v2Aborted: v2.aborted,
+                depAborted: dep.aborted,
+                depReason: dep.reason,
+                wrCtorCalls,
+                wrDerefCalls,
+                wrProtoDerefCalls,
+                lastDepAborted: lastDep.aborted,
+                lastDepReason: lastDep.reason,
+            };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"v1Aborted":false,"wsAborted":true,"wsReason":"forged-ac","wsSignalStable":true,"wsSignalIsAbortSignal":true,"ws2Aborted":true,"ws2Reason":"ws2-abort","acCtorCalls":0,"acProtoSignalCalls":0,"v2Aborted":false,"depAborted":true,"depReason":"forged-wr","wrCtorCalls":0,"wrDerefCalls":0,"wrProtoDerefCalls":0,"lastDepAborted":true,"lastDepReason":"pruned-ok"}"#
+        );
+    }
+}
+
+#[test]
+fn lazy_web_globals_survive_overridden_promise_and_array_values() {
+    for harden in [false, true] {
+        // Repro 1: `globalThis.Promise = null` before first lazy global access.
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            r#"
+            const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
+            globalThis.Promise = null;
+            try { void Event; } catch {}
+            void Event;
+            const e = new Event("ok");
+            const h = new Headers([["a", "1"]]);
+            const entries = h.entries();
+            const rs = new ReadableStream({ start(c) { c.enqueue("chunk"); c.close(); } });
+            let chunk = null;
+            rs.getReader().read().then((r) => { chunk = r.value; });
+            globalThis.out = {
+                eventType: e.type,
+                headerPair: [...entries],
+                inheritsIteratorProto: Object.getPrototypeOf(Object.getPrototypeOf(h.entries())) === iterProto,
+                streamRead: typeof rs.getReader,
+            };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"eventType":"ok","headerPair":[["a","1"]],"inheritsIteratorProto":true,"streamRead":"function"}"#
+        );
+
+        // Repro 2: throwing getter on `globalThis.Promise` and (when unhardened)
+        // throwing `Array.prototype.values` before first lazy global access.
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            &format!(
+                r#"
+                const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
+                Object.defineProperty(globalThis, "Promise", {{
+                    configurable: true,
+                    get() {{ throw new Error("boom"); }},
+                }});
+                if (!{harden}) {{
+                    Array.prototype.values = () => {{ throw new Error("bad values"); }};
+                }}
+                void Event;
+                const e = new Event("still-ok");
+                const h = new Headers([["k", "v"]]);
+                const it = h.entries();
+                const first = it.next().value;
+                globalThis.out = {{
+                    eventType: e.type,
+                    first,
+                    inheritsIteratorProto: Object.getPrototypeOf(Object.getPrototypeOf(it)) === iterProto,
+                }};
+                "#
+            ),
+        );
+        assert_eq!(
+            out,
+            r#"{"eventType":"still-ok","first":["k","v"],"inheritsIteratorProto":true}"#
+        );
+    }
 }

@@ -38,21 +38,21 @@ pub(super) fn inline_media_frame_cost(raw_bytes: u64) -> u64 {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Image {
-    path: String,
-    media_type: String,
+pub(crate) struct Image {
+    pub(crate) path: String,
+    pub(crate) media_type: String,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct MaterializedFile {
+pub(crate) struct MaterializedFile {
     pub name: String,
     pub mime_type: String,
     pub bytes: u64,
     pub path: String,
 }
 
-pub(super) struct Materials {
+pub(crate) struct Materials {
     pub message: String,
     pub images: Vec<Image>,
     pub files: Vec<MaterializedFile>,
@@ -68,7 +68,7 @@ impl Materials {
     }
 }
 
-pub(super) fn append_file_summary(message: &mut String, files: &[MaterializedFile]) {
+pub(crate) fn append_file_summary(message: &mut String, files: &[MaterializedFile]) {
     if files.is_empty() {
         return;
     }
@@ -159,7 +159,7 @@ pub(super) fn render_message_text(
     Ok(sections.join("\n\n"))
 }
 
-pub(super) async fn prepare(
+pub(crate) async fn prepare(
     store: &ArtifactStore,
     scope: &SessionScope,
     content: &maka_agent_facts::input::MessageInput,
@@ -216,9 +216,8 @@ pub(super) async fn prepare(
                     let mut output = match media {
                         Media::InlineText => None,
                         Media::Image(extension) => {
-                            let root = ensure_directory(&mut materials.directory, &material_root)?
-                                .canonicalize()
-                                .map_err(io_error)?;
+                            let root =
+                                canonical_material_dir(&mut materials.directory, &material_root)?;
                             let path =
                                 root.join(format!("{}.{}", materials.images.len(), extension));
                             let file = std::fs::File::create_new(&path).map_err(io_error)?;
@@ -341,15 +340,21 @@ fn ensure_directory<'a>(
     Ok(directory.as_deref().expect("material directory"))
 }
 
+fn canonical_material_dir(
+    directory: &mut Option<PathBuf>,
+    material_root: &std::path::Path,
+) -> Result<PathBuf, Error> {
+    let dir = ensure_directory(directory, material_root)?;
+    maka_sandbox::canonical_policy_path(dir).map_err(io_error)
+}
+
 fn create_local_file(
     directory: &mut Option<PathBuf>,
     material_root: &std::path::Path,
     index: usize,
     original_name: &str,
 ) -> Result<(std::fs::File, PathBuf, String), Error> {
-    let root = ensure_directory(directory, material_root)?
-        .canonicalize()
-        .map_err(io_error)?;
+    let root = canonical_material_dir(directory, material_root)?;
     let files_dir = root.join("files");
     match std::fs::create_dir(&files_dir) {
         Ok(()) => {}
@@ -404,7 +409,7 @@ fn mark_read_only(path: &std::path::Path) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn remove_materialized_dir(dir: &std::path::Path) -> Result<(), std::io::Error> {
+pub(crate) fn remove_materialized_dir(dir: &std::path::Path) -> Result<(), std::io::Error> {
     #[cfg(not(unix))]
     clear_readonly_tree(dir);
     match std::fs::remove_dir_all(dir) {
@@ -439,4 +444,27 @@ fn clear_readonly_tree(path: &std::path::Path) {
 
 fn io_error(error: std::io::Error) -> Error {
     Error::Provider(format!("External agent attachment I/O failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materialized_local_file_path_omits_windows_verbatim_prefix() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut dir = None;
+        let (file, path, utf8) =
+            create_local_file(&mut dir, root.path(), 0, "report.pdf").expect("create_local_file");
+        assert!(
+            !utf8.starts_with(r"\\?\"),
+            "materialized attachment path must not contain Windows verbatim prefix: {utf8}"
+        );
+        assert!(path.is_file());
+        assert!(std::path::Path::new(&utf8).is_file());
+        drop(file);
+        if let Some(materialized) = dir.as_deref() {
+            remove_materialized_dir(materialized).expect("cleanup");
+        }
+    }
 }

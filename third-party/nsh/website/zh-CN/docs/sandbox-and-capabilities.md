@@ -1,7 +1,7 @@
 ---
 title: 沙箱与能力
 description: 每个 NSH 应用运行时受到的限制（内存、时间、节点），release 构建的语言加固，以及在 nsh.json 中声明、由宿主应用授予的能力。
-order: 21
+order: 60
 group: delivery
 ---
 
@@ -42,7 +42,7 @@ bundle 中只有应用自己的代码：响应式图、渲染器以及应用导�
 **时间按调用计算，而不是按应用计算。** 一次“调用”是运行时让 JS 做的一件事：处理一个事件（包括它引起的渲染）、绑定
 一个列表行、运行一个定时器、运行一帧的 `requestAnimationFrame` 回调、清空微任务队列。长时间运行的应用不会累积时间
 而触及限制；只有某一次没能按时返回的调用才会被中断。嵌套在另一次调用中的调用共享外层调用的预算。
-一次调用按它实际运行的时间计：在 Linux、Android、macOS 和 iOS 上是其线程的 CPU 时间，在 Windows 和 Web 上是单调时钟时间。
+一次调用按它实际运行的时间计：在 Linux、Android、macOS、iOS 和 Windows 上是其线程的 CPU 时间，在 Web 上是单调时钟时间。
 系统把应用冻结或挂起在后台的时间、等待 CPU 的时间，都不算在这次调用里。
 
 被中断的调用会以一个任何 `catch` 都无法吞掉的异常结束，报告的错误中会写明超出的预算：
@@ -128,6 +128,7 @@ release 构建（所有并非从开发服务器加载的代码）在加载时会
     "share": true,
     "speech": true,
     "notifications": true,
+    "mediaSession": true,
     "audio": true,
     "application": true,
     "homeDir": true,
@@ -207,6 +208,8 @@ web view 内的顶层导航也会在加载前由平台的导航代理检查。�
 不做检查。`about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
 允许它们，但不允许任何远程页面。在原生 web view 中，`baseUrl` 让内联 HTML 获得该 URL 的源，
 所以基准 URL 需要与该地址的页面相同的授权：它的主机在 `hosts` 中。
+应用自己提供的 URL scheme 的页面同样不需要主机：web view 可以显示
+[应用在其中打开的](./web-view-and-video.md#应用自带的页面)那个 scheme 的页面。
 
 页面可以显示和下载它自己创建的 `blob:` URL（`URL.createObjectURL`、`<a download>` 链接）：blob URL
 内嵌创建它的文档的源，因此只有当该源是 `hosts` 中的主机时才允许；页面不能显示的主机的 blob，以及不透明
@@ -265,6 +268,10 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 `"notifications": true` 允许应用显示系统通知并设置应用图标的角标（[`Notifications`](../modules/nsh.md#notifications)）。需要询问的系统仍会向用户请求一次权限。
 
 开启了 `nsh-extra` 的 [`Push`](./nshm.md#push) 的应用，也由它授予远程通知：注册设备并读取 token、监听投递和点按、决定通知在前台怎么显示、移除某个 thread 里已送达的通知。注册和后台投递从不询问用户，用户允许的权限又属于整个应用，所以由这项能力决定哪些代码能用到它们。
+
+### `mediaSession`
+
+`"mediaSession": true` 允许应用通过 [`MediaSession`](../modules/nsh.md#mediasession) 向系统媒体控件发布曲目元数据与播放状态，并处理媒体传输动作（`play`、`pause`、`stop`）。即使应用声明了 `"mediaSession": true`，嵌入视图也不会占用宿主应用的媒体会话。
 
 ### `application`
 
@@ -327,12 +334,14 @@ if (host.available()) {
 | `Image.getSize`、`Image.prefetch` | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"network"`，`resource` 为该 URL；图片不会被请求。 |
 | 远程图片、视频源、web view 源或 `html` | 不显示任何内容，元素的 `onError` 以 `code` `"ERR_ACCESS_DENIED"` 报告。web view 跳到未授权主机的导航会被取消，并以同样方式报告。 |
 | 状态栏修改、画布图片 | 不修改也不绘制任何东西；拒绝会记录在日志中。 |
+| 通知的 `icon` | 通知照常显示，只是没有图片；拒绝会记录在日志中。 |
 | 剪贴板 | `Clipboard` 的每个函数都以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"clipboard"`，`resource` 为 `""`；不会访问系统剪贴板。 |
-| 选择器 | `pickImages` 和 `pickFiles` 不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"picker"`，`resource` 为 `""`。 |
+| 选择器与文件对话框 | `Picker.pickImages`、`Picker.pickFiles` 以及 `nsh/desktop` 的 `FileDialog` 方法不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"picker"`，`resource` 为 `""`。 |
 | 分享 | `Share.available()` resolve 为 `false`，`Share.show` 不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"share"`，`resource` 为 `""`。 |
 | 声音 | `Sound.load` reject、`new AudioPlayer` 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"audio"`，`resource` 为音源；不读取也不播放任何内容。 |
 | 语音 | `Speech.start` 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"speech"`，`resource` 为 `""`；麦克风不会打开。 |
 | 通知 | `Notifications` 的函数 reject 或抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"notifications"`，`resource` 为 `""`；不会显示任何东西。 |
+| 媒体会话 | 写入 `MediaSession.metadata`、`MediaSession.playbackState` 或调用 `MediaSession.setActionHandler` 会抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"mediaSession"`，`resource` 为 `""`；读取 `metadata` 和 `playbackState` 仍返回 `null` / `"none"`，且不会向系统发布任何内容。 |
 | 相册 | `nsh-extra` 的 `Photos` 除 `access()` 外的函数 reject 或抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"picker"`，`resource` 为 `""`；不读取相册，也不询问用户。 |
 | 推送 | `nsh-extra` 的 `Push` 除 `available()` 外的函数 reject 或抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"notifications"`，`resource` 为 `""`；设备不会注册，token 和投递都不会到达应用。 |
 | `openUrl` | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"openUrl"`，`resource` 为该 URL；不会打开任何东西。 |

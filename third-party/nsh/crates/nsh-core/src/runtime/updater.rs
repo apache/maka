@@ -63,6 +63,54 @@ pub fn updater_transport() -> Option<&'static std::sync::Arc<UpdaterTransport>> 
     TRANSPORT.get()
 }
 
+/// Result of launching Android's package installer for a downloaded APK.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidInstallOutcome {
+    /// The system package installer activity was launched.
+    Launched,
+    /// `REQUEST_INSTALL_PACKAGES` ("Install unknown apps") is not granted.
+    PermissionRequired(String),
+}
+
+/// Platform hook installed by `nsh-platform-android` in `JNI_OnLoad` for
+/// Android APK self-updates (`docs/dev/updater.md`).
+#[doc(hidden)]
+pub trait AndroidUpdater: Send + Sync + 'static {
+    /// Whether this running Android app can install APK updates itself:
+    /// `REQUEST_INSTALL_PACKAGES` is declared, NSH's narrow
+    /// `UpdateApkProvider` is registered for `<package>.nsh-updater`, and the
+    /// shipped APK's `nsh-updater.json` matches `config`.
+    fn can_install(&self, config: &[u8]) -> bool;
+
+    /// App-private cache directory (`<cacheDir>/nsh-updater-apks`) where
+    /// digest-verified APKs are staged read-only for `UpdateApkProvider`.
+    fn staging_dir(&self) -> Option<std::path::PathBuf>;
+
+    /// Hands a staged `apk` to Android's package installer, prompting for
+    /// `REQUEST_INSTALL_PACKAGES` in system settings first if needed.
+    fn install_apk(
+        &self,
+        apk: &std::path::Path,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AndroidInstallOutcome, String>> + Send>,
+    >;
+}
+
+static ANDROID_UPDATER: std::sync::OnceLock<std::sync::Arc<dyn AndroidUpdater>> =
+    std::sync::OnceLock::new();
+
+/// Installs the Android APK updater hook (called once from `JNI_OnLoad`).
+#[doc(hidden)]
+pub fn set_android_updater(updater: std::sync::Arc<dyn AndroidUpdater>) {
+    let _ = ANDROID_UPDATER.set(updater);
+}
+
+#[cfg(all(target_os = "android", feature = "updater"))]
+fn android_updater() -> Option<&'static std::sync::Arc<dyn AndroidUpdater>> {
+    ANDROID_UPDATER.get()
+}
+
 /// What the platform gives the module: the package's update configuration
 /// and HTTP. Both block, and are called off the engine thread.
 pub trait UpdaterHost: Send + Sync + 'static {
@@ -134,6 +182,15 @@ pub trait UpdaterHost: Send + Sync + 'static {
     ) -> Result<PackageVersion, String> {
         let _ = (file, updates, id, roots, newer_than);
         Err("this host runs no extensions".into())
+    }
+
+    /// What the app offers the packages it runs (its runtime, the Rust nshm
+    /// it links, its runtime parts), the profile its launcher checks a
+    /// package against: `checkForPackage` and `checkForExtension` offer only
+    /// a feed entry it meets. The default: this runtime, no nshm, no parts.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
+    fn host_profile(&self) -> nsh_updater::HostProfile {
+        nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION"))
     }
 }
 
@@ -216,13 +273,15 @@ pub(crate) struct AppUpdate {
     /// What changed, as the manifest says it: in the check's `locale` when
     /// the manifest has it.
     pub(crate) notes: Option<String>,
-    /// Where the user can get it by hand: the archive, or a store's page on
-    /// iOS and Android. For `openUrl` when `canInstall` is false.
+    /// Where the user can get it by hand: the archive or APK, or a store's
+    /// page on iOS and Android store builds. For `openUrl` when `canInstall`
+    /// is false.
     pub(crate) url: String,
-    /// Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work
-    /// here: a package on the desktop, installed where the user can write.
-    /// False on iOS and Android, and under a directory only the system
-    /// writes.
+    /// Whether `downloadUpdate` and `installAndRestart` work here (`installOnQuit`
+    /// is desktop only): a packaged desktop app installed where the user can
+    /// write, or a packaged Android APK declaring `REQUEST_INSTALL_PACKAGES`
+    /// when the manifest offers a verified APK (`sha256`). False on iOS,
+    /// Android store bundles (`.aab`) / store links, and system packages.
     pub(crate) can_install: bool,
     /// Whether only the installed app is behind: the package this run's code
     /// came from is already this version or a later one, so the update
@@ -398,10 +457,16 @@ impl Updater {
     }
 
     /// Replaces the installed app with the downloaded update and restarts
-    /// it as `Application.restart()` does: this run quits, and the new
-    /// version starts once it has exited, so the promise settles only on
-    /// failure. Rejects when nothing was downloaded, or when the app cannot
-    /// be replaced, which leaves it as it was.
+    /// it. On the desktop this swaps the app on disk and restarts it as
+    /// `Application.restart()` does (settling only on failure). On Android
+    /// this validates the downloaded APK, prompts for "Install unknown apps"
+    /// permission in system settings if needed, and launches the system
+    /// package installer, resolving once the installer opens. Rejects with
+    /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if the selected update still needs
+    /// downloading, `ERR_NSH_UPDATE_PERMISSION_REQUIRED` on Android if the
+    /// user did not grant install permission, or
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if there is no installable
+    /// update. A failed replacement leaves the app as it was.
     pub(crate) fn install_and_restart(sys: System) -> Later<()> {
         Later::new(native::install(sys))
     }
@@ -410,9 +475,11 @@ impl Updater {
     /// quits, without starting it again: the user's next start opens the
     /// new version. The update is unpacked and checked now, as
     /// `installAndRestart` checks it, and the promise resolves once it
-    /// waits; quitting then only moves it into place. Rejects when nothing
-    /// was downloaded or the update is refused, which leaves the app as it
-    /// was. Calling it again replaces what waits, and `installAndRestart`
+    /// waits; quitting then only moves it into place. Rejects with
+    /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if the selected update still needs
+    /// downloading, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if there is no
+    /// installable update. A refused update leaves the app as it was.
+    /// Calling it again replaces what waits, and `installAndRestart`
     /// installs at once instead. Only a quit of the app installs it: if the
     /// app ends otherwise (a crash, being killed), it is gone, and the next
     /// `checkForUpdate` offers the update again. When moving it into place
@@ -450,7 +517,10 @@ impl Updater {
     /// Asks the source in `nsh.json`'s `"updater"` for a newer build of the
     /// app's code: a signed package newer than the running build (the
     /// running package's, else the one the app shipped with) that this
-    /// runtime runs. With `url`, asks that manifest instead, when the
+    /// app runs: its runtime, the Rust nshm it links and the runtime parts
+    /// it was built with meet what the feed entry says the package needs
+    /// (an entry this app cannot run gives `null`, and the reason is
+    /// logged). With `url`, asks that manifest instead, when the
     /// app lets its code choose (`updater.source` or
     /// `updater.packages.source` set to `"runtime"`). Resolves with it,
     /// or `null` when there is none, the
@@ -489,10 +559,10 @@ impl Updater {
 
     /// Restarts the app into the downloaded package as
     /// `Application.restart()` does: this run quits and the app starts
-    /// again, so the promise settles only on failure. Rejects when nothing
-    /// was downloaded, and with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where
-    /// an app cannot restart itself (iOS, Android): the package runs from
-    /// the app's next start there.
+    /// again, so the promise settles only on failure. With the updater
+    /// enabled, rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
+    /// downloaded package. On iOS and Android, a downloaded package runs at
+    /// the next start and this call rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
     pub(crate) fn restart_to_package(sys: System) -> Later<()> {
         Later::new(native::restart_to_package(sys))
     }
@@ -687,7 +757,8 @@ mod native {
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
-        windows
+        windows,
+        target_os = "android"
     ))]
     async fn wound_down(found: &Found) {
         let winding_down = found.3.borrow_mut().take();
@@ -764,9 +835,26 @@ mod native {
                 Some(url) => Some(get_all(&*worker, &url)?),
                 None => None,
             };
-            let available = config
-                .check(&manifest, signature.as_deref(), &nsh_updater::platform())
+            #[cfg(target_os = "android")]
+            let (available, direct_apk) = {
+                let direct_apk = android_updater().is_some_and(|android| android.can_install(&bytes));
+                let available = select_android_update(
+                    &config,
+                    &manifest,
+                    signature.as_deref(),
+                    direct_apk,
+                    std::env::consts::ARCH,
+                )
                 .map_err(|e| e.to_string())?;
+                (available, direct_apk)
+            };
+            #[cfg(not(target_os = "android"))]
+            let (available, direct_apk) = (
+                config
+                    .check(&manifest, signature.as_deref(), &nsh_updater::platform())
+                    .map_err(|e| e.to_string())?,
+                false,
+            );
             let running = worker.running_package();
             Ok(available.map(|mut available| {
                 let shell = package_covers(running.as_ref(), &available.version);
@@ -774,20 +862,38 @@ mod native {
                 {
                     available.notes = Some(notes);
                 }
-                (bytes, config, available, shell)
+                (bytes, config, available, shell, direct_apk)
             }))
         })
         .await?;
-        let Some((bytes, config, available, shell)) = checked else {
+        let Some((bytes, config, available, shell, direct_apk)) = checked else {
             *found.0.borrow_mut() = None;
+            #[cfg(target_os = "android")]
+            {
+                let updates_dir = sys.data_dir.as_ref().map(|dir| dir.join(UPDATES));
+                let staging_dir = android_updater().and_then(|android| android.staging_dir());
+                if updates_dir.is_some() || staging_dir.is_some() {
+                    let _ = blocking(move || {
+                        if let Some(dir) = updates_dir {
+                            cleanup_stale_downloads(&dir, "", "");
+                        }
+                        if let Some(dir) = staging_dir {
+                            nsh_updater::apk::prune_staged_apks(&dir, None);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                }
+            }
             return Ok(None);
         };
-        // Only the desktops install an update (`can_install` below).
+        // Desktops and packaged Android APKs install updates (`can_install` below).
         #[cfg_attr(
             not(any(
                 all(target_os = "linux", not(target_env = "ohos")),
                 target_os = "macos",
-                windows
+                windows,
+                target_os = "android"
             )),
             allow(unused_mut)
         )]
@@ -838,10 +944,38 @@ mod native {
                 *found = None;
             }
         }
+        #[cfg(target_os = "android")]
+        {
+            let _ = (&bytes, &config);
+            let can_install = direct_apk && available.sha256.is_some();
+            let mut found = found.0.borrow_mut();
+            if let (true, Some(dir)) = (can_install, sys.data_dir.clone()) {
+                update.can_install = true;
+                let same = found.as_ref().is_some_and(|pending| {
+                    pending.available.version == available.version
+                        && pending.available.sha256 == available.sha256
+                        && pending.available.url == available.url
+                        && pending.available.delta == available.delta
+                });
+                if !same {
+                    *found = Some(Rc::new(Pending {
+                        host,
+                        available,
+                        dir: dir.join("updates"),
+                        archive: RefCell::new(None),
+                    }));
+                }
+            } else {
+                *found = None;
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = direct_apk;
         #[cfg(not(any(
             all(target_os = "linux", not(target_env = "ohos")),
             target_os = "macos",
-            windows
+            windows,
+            target_os = "android"
         )))]
         let _ = (bytes, config, host, &found);
         Ok(Some(update))
@@ -1278,10 +1412,39 @@ mod native {
             .truncate(false)
             .open(&path)
             .map_err(|e| e.to_string())?;
+        try_lock_file(&file)?;
+        Ok(file)
+    }
+
+    /// Takes an exclusive, non-blocking lock on `file`. Unix calls `flock`
+    /// directly: `File::try_lock` returns `Unsupported` on Android (#6222),
+    /// though its kernel has `flock`.
+    #[cfg(unix)]
+    fn try_lock_file(file: &std::fs::File) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns a valid descriptor for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Err("another download of this update is in progress".to_owned())
+        } else {
+            Err(err.to_string())
+        }
+    }
+
+    /// Takes an exclusive, non-blocking lock on `file`. A platform without
+    /// file locks downloads unguarded rather than failing every update.
+    #[cfg(not(unix))]
+    fn try_lock_file(file: &std::fs::File) -> Result<(), String> {
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err("another download of this update is in progress".to_owned())
+            }
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Ok(())
             }
             Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
         }
@@ -1563,7 +1726,17 @@ mod native {
                     sha256: &sha256,
                     size,
                 };
-                download_with_retry(&target, RetryPolicy::DEFAULT, &cancel, progress, |_| Ok(()))?;
+                download_with_retry(&target, RetryPolicy::DEFAULT, &cancel, progress, |file| {
+                    #[cfg(target_os = "android")]
+                    {
+                        nsh_updater::apk::validate_apk(file).map_err(|e| e.to_string())
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = file;
+                        Ok(())
+                    }
+                })?;
                 Ok(dest)
             })();
             if result.is_err() && cancel.aborted() {
@@ -1716,6 +1889,10 @@ mod native {
     const UPDATES: &str = "updates";
     /// The downloaded package the app's next start runs.
     const NEXT: &str = "next.nshpkg";
+    /// The package on trial, as `nsh_engine::updates` has it.
+    const TRYING: &str = "trying.nshpkg";
+    /// The package that last proved healthy, as `nsh_engine::updates` has it.
+    const CURRENT: &str = "current.nshpkg";
 
     pub(super) async fn check_package(
         sys: System,
@@ -1762,7 +1939,7 @@ mod native {
                     &manifest,
                     signature.as_deref(),
                     running_build,
-                    env!("CARGO_PKG_VERSION"),
+                    &worker.host_profile(),
                 )
                 .map_err(|e| e.to_string())?;
             Ok(available.map(|mut available| {
@@ -1807,6 +1984,29 @@ mod native {
             let dir = &pending.dir;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             let available = &pending.available;
+            let progress = |received, total| tx.send((received, total)).is_ok();
+            let verify = |file: &std::path::Path| {
+                pending
+                    .host
+                    .verify_package(
+                        file,
+                        dir,
+                        &pending.app_id,
+                        &pending.roots,
+                        pending.running_build,
+                    )
+                    .map(|_| ())
+            };
+            if from_patch(
+                &*pending.host,
+                dir,
+                available,
+                &progress,
+                verify,
+                nsh_updater::delta::PACKAGE_PATCH_LIMIT,
+            )? {
+                return Ok(());
+            }
             let part_name = format!("next-{}.nshpkg.part", part_key(&available.sha256));
             cleanup_stale_package_parts(dir, &part_name);
             let part = dir.join(&part_name);
@@ -1824,19 +2024,8 @@ mod native {
                 &target,
                 RetryPolicy::DEFAULT,
                 &AbortSignal::default(),
-                |received, total| tx.send((received, total)).is_ok(),
-                |file| {
-                    pending
-                        .host
-                        .verify_package(
-                            file,
-                            dir,
-                            &pending.app_id,
-                            &pending.roots,
-                            pending.running_build,
-                        )
-                        .map(|_| ())
-                },
+                &progress,
+                verify,
             )
             .map_err(|e| format!("package refused: {e}"))
         }));
@@ -1860,6 +2049,236 @@ mod native {
         result
     }
 
+    /// What a package's patches are downloaded as in its updates directory:
+    /// `patch-<sha256>.nshpatch`. Not `delta-`, which an app's patches use in
+    /// the same directory.
+    const PATCH_PREFIX: &str = "patch-";
+
+    /// Stages the package `available` offers as `next.nshpkg` in `dir` from
+    /// one of its patches ([`nsh_updater::PackageAsset::deltas`]), when a
+    /// package in `dir` (the running one, the one that last proved healthy,
+    /// or a downloaded one) is the base of one: the patch downloaded
+    /// (resumable, its size and hash checked), applied, the result checked
+    /// against the new package's identity and then by `verify`, as a whole
+    /// download is. Packages over `limit` bytes uncompressed, at either end,
+    /// are not patched. `Ok(true)` when it is staged; `Ok(false)` to download
+    /// the whole package, with the reason logged when a patch was there to
+    /// use; `Err` when the download was cancelled (`progress` returned
+    /// false), which downloads nothing more.
+    fn from_patch(
+        host: &dyn UpdaterHost,
+        dir: &std::path::Path,
+        available: &nsh_updater::AvailablePackage,
+        mut progress: impl FnMut(u64, Option<u64>) -> bool,
+        verify: impl Fn(&std::path::Path) -> Result<(), String>,
+        limit: u64,
+    ) -> Result<bool, String> {
+        let Some((delta, base)) = patch_base(dir, &available.deltas, limit) else {
+            remove_patches(dir, None);
+            return Ok(false);
+        };
+        let cancelled = std::cell::Cell::new(false);
+        let staged = match base {
+            PatchBase::Staged => {
+                let next = dir.join(NEXT);
+                verify(&next).map_err(|e| {
+                    // As a whole download's refused file, it goes.
+                    let _ = std::fs::remove_file(&next);
+                    format!("package refused: {e}")
+                })
+            }
+            PatchBase::Package(path) => stage_patched(
+                host,
+                dir,
+                delta,
+                &path,
+                |received, total| {
+                    let go = progress(received, total);
+                    cancelled.set(!go);
+                    go
+                },
+                &verify,
+                limit,
+            ),
+        };
+        match staged {
+            Ok(()) => Ok(true),
+            Err(e) if cancelled.get() => Err(e),
+            Err(e) => {
+                log::warn!("updates: downloading the whole package, the patch failed: {e}");
+                Ok(false)
+            }
+        }
+    }
+
+    /// What a package patch starts from ([`patch_base`]).
+    enum PatchBase {
+        /// `next.nshpkg` already is what the patch makes.
+        Staged,
+        /// The package at this path is the patch's base.
+        Package(PathBuf),
+    }
+
+    /// The patch of `deltas` from a package in `dir`, chosen by the
+    /// packages' identities: only the base chosen is decompressed, by
+    /// [`stage_patched`].
+    fn patch_base<'a>(
+        dir: &std::path::Path,
+        deltas: &'a [nsh_updater::Delta],
+        limit: u64,
+    ) -> Option<(&'a nsh_updater::Delta, PatchBase)> {
+        if deltas.is_empty() {
+            return None;
+        }
+        // The identity of a package in `dir`. A file over the limit is
+        // larger than its raw encoding, which compression never grows.
+        let identity = |name: &str| {
+            let path = dir.join(name);
+            if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= limit) {
+                return None;
+            }
+            let bytes = std::fs::read(&path).ok()?;
+            nsh_updater::delta::package_identity(&bytes).ok()
+        };
+        let next = identity(NEXT);
+        if let Some(next) = &next
+            && let Some(delta) = deltas
+                .iter()
+                .find(|delta| delta.result.eq_ignore_ascii_case(next))
+        {
+            return Some((delta, PatchBase::Staged));
+        }
+        // The running package first: on trial, else the one that proved
+        // healthy; then a downloaded one not run yet.
+        let installed = [TRYING, CURRENT]
+            .into_iter()
+            .filter_map(|name| Some((name, identity(name)?)));
+        for (name, found) in installed.chain(next.map(|next| (NEXT, next))) {
+            if let Some(delta) = deltas
+                .iter()
+                .find(|delta| delta.base.eq_ignore_ascii_case(&found))
+            {
+                return Some((delta, PatchBase::Package(dir.join(name))));
+            }
+        }
+        None
+    }
+
+    /// [`from_patch`] once the patch and its base are chosen.
+    fn stage_patched(
+        host: &dyn UpdaterHost,
+        dir: &std::path::Path,
+        delta: &nsh_updater::Delta,
+        base: &std::path::Path,
+        progress: impl FnMut(u64, Option<u64>) -> bool,
+        verify: &impl Fn(&std::path::Path) -> Result<(), String>,
+        limit: u64,
+    ) -> Result<(), String> {
+        // The base first: a package over the limit uncompressed is refused
+        // before it is decompressed, and before any patch downloads.
+        let bytes = std::fs::read(base).map_err(|e| e.to_string())?;
+        let base = nsh_updater::delta::package_base(bytes, limit).map_err(|e| e.to_string())?;
+        if !nsh_updater::sha256(&base).eq_ignore_ascii_case(&delta.base) {
+            return Err("the installed package changed".to_owned());
+        }
+        let key = part_key(&delta.sha256);
+        remove_patches(dir, Some(&key));
+        let part = dir.join(format!("{PATCH_PREFIX}{key}.nshpatch.part"));
+        let patch = dir.join(format!("{PATCH_PREFIX}{key}.nshpatch"));
+        let target = DownloadTarget {
+            host,
+            url: &delta.url,
+            part: &part,
+            dest: &patch,
+            remove_invalid_dest: true,
+            sha256: &delta.sha256,
+            size: Some(delta.size),
+        };
+        download_with_retry(
+            &target,
+            RetryPolicy::DEFAULT,
+            &AbortSignal::default(),
+            progress,
+            |_| Ok(()),
+        )?;
+        // Named as a whole download's part, which the next download's
+        // clean-up removes if this one is cut short.
+        let out_name = format!("next-{}.nshpkg.part", part_key(&delta.result));
+        cleanup_stale_package_parts(dir, &out_name);
+        let out = dir.join(&out_name);
+        let _lock = lock_part(&out)?;
+        let staged = (|| {
+            let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+            let mut capped = Capped {
+                inner: std::io::BufWriter::new(file),
+                left: limit,
+            };
+            let patch_file = std::fs::File::open(&patch).map_err(|e| e.to_string())?;
+            nsh_updater::delta::apply(&base, patch_file, &mut capped, &delta.result)
+                .map_err(|e| e.to_string())?;
+            // Verifying reads the new package whole: not beside the old one.
+            drop(base);
+            let file = capped
+                .inner
+                .into_inner()
+                .map_err(|e| e.error().to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            verify(&out).map_err(|e| format!("package refused: {e}"))?;
+            std::fs::rename(&out, dir.join(NEXT)).map_err(|e| e.to_string())
+        })();
+        // The patch is used once, whatever came of it.
+        let _ = std::fs::remove_file(&patch);
+        if staged.is_err() {
+            let _ = std::fs::remove_file(&out);
+        }
+        staged
+    }
+
+    /// Removes the package patches in `dir`, but `keep`'s.
+    fn remove_patches(dir: &std::path::Path, keep: Option<&str>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(PATCH_PREFIX)) else {
+                continue;
+            };
+            if keep.is_none_or(|keep| !rest.starts_with(&format!("{keep}."))) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// A writer that refuses to write past `left` bytes.
+    struct Capped<W> {
+        inner: W,
+        left: u64,
+    }
+
+    impl<W: std::io::Write> std::io::Write for Capped<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() as u64 > self.left {
+                return Err(std::io::Error::other(
+                    "the patched package is over the size a patch makes",
+                ));
+            }
+            let n = self.inner.write(buf)?;
+            self.left -= n as u64;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    fn not_downloaded(download: &str) -> JsError {
+        JsError::Error(format!("nothing is downloaded: call {download} first"))
+            .with_code(codes::UPDATE_NOT_DOWNLOADED)
+    }
+
     pub(super) async fn restart_to_package(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
@@ -1868,9 +2287,7 @@ mod native {
             .as_ref()
             .is_some_and(|dir| dir.join(UPDATES).join(NEXT).exists());
         if !downloaded {
-            return Err(JsError::Error(
-                "nothing is downloaded: call downloadPackage first".into(),
-            ));
+            return Err(not_downloaded("downloadPackage"));
         }
         restart_into_package().await
     }
@@ -1936,7 +2353,7 @@ mod native {
                     &manifest,
                     signature.as_deref(),
                     installed_build,
-                    env!("CARGO_PKG_VERSION"),
+                    &worker.host_profile(),
                 )
                 .map_err(|e| e.to_string())?;
             Ok(available.map(|mut available| {
@@ -2000,6 +2417,29 @@ mod native {
             let dir = &pending.dir;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             let available = &pending.available;
+            let progress = |received, total| tx.send((received, total)).is_ok();
+            let verify = |file: &std::path::Path| {
+                pending
+                    .host
+                    .verify_extension(
+                        file,
+                        &pending.updates,
+                        &id,
+                        &pending.roots,
+                        pending.installed_build,
+                    )
+                    .map(|_| ())
+            };
+            if from_patch(
+                &*pending.host,
+                dir,
+                available,
+                &progress,
+                verify,
+                nsh_updater::delta::PACKAGE_PATCH_LIMIT,
+            )? {
+                return Ok(());
+            }
             let part_name = format!("next-{}.nshpkg.part", part_key(&available.sha256));
             cleanup_stale_package_parts(dir, &part_name);
             let part = dir.join(&part_name);
@@ -2017,19 +2457,8 @@ mod native {
                 &target,
                 RetryPolicy::DEFAULT,
                 &AbortSignal::default(),
-                |received, total| tx.send((received, total)).is_ok(),
-                |file| {
-                    pending
-                        .host
-                        .verify_extension(
-                            file,
-                            &pending.updates,
-                            &id,
-                            &pending.roots,
-                            pending.installed_build,
-                        )
-                        .map(|_| ())
-                },
+                &progress,
+                verify,
             )
             .map_err(|e| format!("extension refused: {e}"))
         }));
@@ -2080,32 +2509,201 @@ mod native {
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
+        windows,
+        target_os = "android"
+    ))]
+    fn downloaded_app(sys: &System) -> Result<(Rc<Pending>, PathBuf), JsError> {
+        let pending = pending(sys)?;
+        let archive = pending
+            .archive
+            .borrow()
+            .clone()
+            .ok_or_else(|| not_downloaded("downloadUpdate"))?;
+        Ok((pending, archive))
+    }
+
+    /// Chooses the Android update entry before exposing it to the app:
+    /// direct-APK builds check `android-<arch>` with `"android"` fallback,
+    /// whereas Play Store / AAB builds (`direct_apk == false`) check only
+    /// `"android"` and accept only a store link (`sha256.is_none()`), never a
+    /// direct APK.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    fn select_android_update(
+        config: &Config,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        direct_apk: bool,
+        arch: &str,
+    ) -> Result<Option<nsh_updater::Available>, nsh_updater::Error> {
+        config.check_android(manifest, signature, direct_apk.then_some(arch))
+    }
+
+    /// Re-verifies `archive`'s SHA-256 digest, expected size, and APK/ZIP
+    /// structure while staging a read-only copy into `android.staging_dir()`
+    /// (`<cacheDir>/nsh-updater-apks/update-<sha256>.apk`).
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    fn prepare_android_apk(
+        android: &dyn AndroidUpdater,
+        archive: &std::path::Path,
+        expected_sha256: &str,
+        expected_size: Option<u64>,
+    ) -> Result<PathBuf, String> {
+        let staging_dir = android
+            .staging_dir()
+            .ok_or_else(|| "Android cache directory is unavailable".to_owned())?;
+        nsh_updater::apk::stage_apk(archive, &staging_dir, expected_sha256, expected_size)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stages a digest-verified read-only copy of the downloaded Android APK
+    /// and hands it to the platform installer.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    async fn run_android_install(
+        android: &Arc<dyn AndroidUpdater>,
+        archive: PathBuf,
+        expected_sha256: String,
+        expected_size: Option<u64>,
+    ) -> Result<(), JsError> {
+        let staged = blocking({
+            let android = android.clone();
+            move || prepare_android_apk(&*android, &archive, &expected_sha256, expected_size)
+        })
+        .await?;
+        match android.install_apk(&staged).await {
+            Ok(AndroidInstallOutcome::Launched) => Ok(()),
+            Ok(AndroidInstallOutcome::PermissionRequired(message)) => {
+                Err(JsError::Error(message).with_code(codes::UPDATE_PERMISSION_REQUIRED))
+            }
+            Err(message) => Err(JsError::Error(message)),
+        }
+    }
+
+    /// Whether `err` is a cleanly rolled-back Windows lock held solely by this
+    /// process ([`nsh_updater::install::Staged::finish`]).
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
         windows
     ))]
-    pub(super) async fn install(sys: System) -> Result<(), JsError> {
+    fn is_deferred_lock(err: &nsh_updater::Error) -> bool {
+        matches!(err, nsh_updater::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::ResourceBusy)
+    }
+
+    /// Retries [`nsh_updater::install::Staged::finish`] briefly at exit when
+    /// Windows still reports an open-file lock owned by this process (for
+    /// example while a Media Foundation worker thread finishes releasing a
+    /// media file right after `IMFMediaEngine::Shutdown`).
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    fn finish_staged_at_exit(
+        staged: &nsh_updater::install::Staged,
+    ) -> Result<PathBuf, nsh_updater::Error> {
+        const RETRY_DELAYS_MS: &[u64] = &[10, 25, 50, 100, 150, 200];
+        for &delay_ms in RETRY_DELAYS_MS {
+            match staged.finish() {
+                Ok(program) => return Ok(program),
+                Err(err) if is_deferred_lock(&err) => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        staged.finish()
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    fn register_exit_install(
+        staged: nsh_updater::install::Staged,
+        version: String,
+        archive: PathBuf,
+    ) {
+        crate::restart::set_at_exit(Some(Box::new(move || {
+            // A restart after the swap starts the app at the path the
+            // user knows, as `install` has it.
+            crate::restart::remember_program();
+            match finish_staged_at_exit(&staged) {
+                Ok(program) => {
+                    // The update may have renamed the executable or its `.app`.
+                    crate::restart::set_program(program);
+                    let _ = std::fs::remove_file(&archive);
+                    log::info!("installed version {version} as the app quit");
+                }
+                Err(e) => log::error!("cannot install version {version} as the app quits: {e}"),
+            }
+        })));
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    async fn prepare_install(sys: System) -> Result<(), JsError> {
+        enum Outcome {
+            Installed(PathBuf),
+            Deferred(nsh_updater::install::Staged, PathBuf),
+        }
+
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
         wound_down(&found).await;
-        let pending = pending(&sys)?;
-        let archive = pending.archive.borrow().clone().ok_or_else(|| {
-            JsError::Error("nothing is downloaded: call downloadUpdate first".into())
-        })?;
+        let (pending, archive) = downloaded_app(&sys)?;
         let installation = pending.installation.clone();
-        // The restart starts the app at the path the user knows: once the
-        // directory or `.app` is swapped, this process' executable is the
-        // old one, moved aside and deleted.
-        crate::restart::remember_program();
-        let program = blocking(move || {
-            let program = installation.install(&archive).map_err(|e| e.to_string())?;
-            // Installed now instead of as the app quits (`installOnQuit`):
-            // only once it is, so a failed install keeps the update staged.
-            crate::restart::set_at_exit(None);
-            let _ = std::fs::remove_file(&archive);
-            Ok(program)
+        let version = pending.available.version.clone();
+        let outcome = blocking({
+            let version = version.clone();
+            move || {
+                let staged = installation.stage(&archive).map_err(|e| e.to_string())?;
+                // The restart starts the app at the path the user knows: once
+                // the directory or `.app` is swapped, this process' executable
+                // is the old one, moved aside and deleted.
+                crate::restart::remember_program();
+                match staged.finish() {
+                    Ok(program) => {
+                        // Installed now instead of as the app quits
+                        // (`installOnQuit`): only once it is, so a failed
+                        // install keeps the update staged.
+                        crate::restart::set_at_exit(None);
+                        let _ = std::fs::remove_file(&archive);
+                        Ok(Outcome::Installed(program))
+                    }
+                    Err(err) if is_deferred_lock(&err) => {
+                        log::info!(
+                            "deferring update to version {version} until the app closes its open files: {err}"
+                        );
+                        Ok(Outcome::Deferred(staged, archive))
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
+            }
         })
         .await?;
-        // The update may have renamed the executable or its `.app`.
-        crate::restart::set_program(program);
+        match outcome {
+            Outcome::Installed(program) => {
+                // The update may have renamed the executable or its `.app`.
+                crate::restart::set_program(program);
+            }
+            Outcome::Deferred(staged, archive) => {
+                register_exit_install(staged, version, archive);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    pub(super) async fn install(sys: System) -> Result<(), JsError> {
+        prepare_install(sys).await?;
         // As `Application.restart()`: the app quits as the user's quit does
         // (storage written, windows closed), and the new version starts
         // once this process has exited (`crate::restart`).
@@ -2113,10 +2711,28 @@ mod native {
         std::future::pending().await
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) async fn install(sys: System) -> Result<(), JsError> {
+        let found = sys.locals.get::<Found>();
+        let _operation = begin(&found)?;
+        wound_down(&found).await;
+        let (pending, archive) = downloaded_app(&sys)?;
+        let Some(android) = android_updater() else {
+            return Err(unavailable());
+        };
+        let Some(expected_sha256) = pending.available.sha256.clone() else {
+            return Err(JsError::Error(
+                "downloaded Android update has no SHA-256 digest".into(),
+            ));
+        };
+        run_android_install(android, archive, expected_sha256, pending.available.size).await
+    }
+
     #[cfg(not(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
-        windows
+        windows,
+        target_os = "android"
     )))]
     pub(super) async fn install(_: System) -> Result<(), JsError> {
         Err(unavailable())
@@ -2131,10 +2747,7 @@ mod native {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
         wound_down(&found).await;
-        let pending = pending(&sys)?;
-        let archive = pending.archive.borrow().clone().ok_or_else(|| {
-            JsError::Error("nothing is downloaded: call downloadUpdate first".into())
-        })?;
+        let (pending, archive) = downloaded_app(&sys)?;
         let installation = pending.installation.clone();
         // Keep any previously staged exit hook intact until the new stage
         // succeeds; set_at_exit below replaces and drops the superseded Staged.
@@ -2144,20 +2757,7 @@ mod native {
         })
         .await?;
         let version = pending.available.version.clone();
-        crate::restart::set_at_exit(Some(Box::new(move || {
-            // A restart after the swap starts the app at the path the
-            // user knows, as `install` has it.
-            crate::restart::remember_program();
-            match staged.finish() {
-                Ok(program) => {
-                    // The update may have renamed the executable or its `.app`.
-                    crate::restart::set_program(program);
-                    log::info!("installed version {version} as the app quit")
-                }
-                Err(e) => log::error!("cannot install version {version} as the app quits: {e}"),
-            }
-            let _ = std::fs::remove_file(&archive);
-        })));
+        register_exit_install(staged, version, archive);
         Ok(())
     }
 
@@ -2365,6 +2965,117 @@ mod native {
             windows
         ))]
         #[test]
+        fn both_install_modes_identify_an_update_that_needs_downloading() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            let dir = TempDir::new("not-downloaded");
+            let root = dir.path().join("app");
+            let installation =
+                nsh_updater::install::Installation::directory(&root, &root.join("App")).unwrap();
+            // A new check can keep the same version but select another
+            // archive. The new selection starts without a download.
+            *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
+                host: Arc::new(Channels(Default::default())),
+                available: Available::default(),
+                dir: dir.path().join("updates"),
+                archive: RefCell::new(None),
+                installation,
+            }));
+            for error in [
+                rt.block_on(install(sys.clone())).unwrap_err(),
+                rt.block_on(install_on_quit(sys)).unwrap_err(),
+            ] {
+                assert_eq!(error.code(), Some("ERR_NSH_UPDATE_NOT_DOWNLOADED"));
+                assert_eq!(
+                    error.message(),
+                    "nothing is downloaded: call downloadUpdate first"
+                );
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        fn write_stored_zip(dest: &std::path::Path, entries: &[(&str, &[u8], u32)]) {
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = !0u32;
+                for &b in bytes {
+                    crc ^= b as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xedb8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+
+            let mut out = Vec::new();
+            let mut central = Vec::new();
+            for &(name, data, unix_mode) in entries {
+                let offset = out.len() as u32;
+                let crc = crc32(data);
+                let len = data.len() as u32;
+                let name_bytes = name.as_bytes();
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name_bytes);
+                out.extend_from_slice(data);
+
+                central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                central.extend_from_slice(&0x0314u16.to_le_bytes());
+                central.extend_from_slice(&20u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&crc.to_le_bytes());
+                central.extend_from_slice(&len.to_le_bytes());
+                central.extend_from_slice(&len.to_le_bytes());
+                central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&(unix_mode << 16).to_le_bytes());
+                central.extend_from_slice(&offset.to_le_bytes());
+                central.extend_from_slice(name_bytes);
+            }
+            let cd_offset = out.len() as u32;
+            let cd_len = central.len() as u32;
+            out.extend_from_slice(&central);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_len.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            std::fs::write(dest, out).unwrap();
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
         fn failed_install_on_quit_refresh_keeps_earlier_staged_exit_hook() {
             // Run in an isolated child process so mutating process-global
             // `AT_EXIT` / `PROGRAM` cannot race with parallel `restart` tests.
@@ -2387,75 +3098,6 @@ mod native {
                     String::from_utf8_lossy(&out.stderr)
                 );
                 return;
-            }
-            fn crc32(bytes: &[u8]) -> u32 {
-                let mut crc = !0u32;
-                for &b in bytes {
-                    crc ^= b as u32;
-                    for _ in 0..8 {
-                        crc = if crc & 1 != 0 {
-                            (crc >> 1) ^ 0xedb8_8320
-                        } else {
-                            crc >> 1
-                        };
-                    }
-                }
-                !crc
-            }
-
-            fn write_stored_zip(dest: &std::path::Path, entries: &[(&str, &[u8], u32)]) {
-                let mut out = Vec::new();
-                let mut central = Vec::new();
-                for &(name, data, unix_mode) in entries {
-                    let offset = out.len() as u32;
-                    let crc = crc32(data);
-                    let len = data.len() as u32;
-                    let name_bytes = name.as_bytes();
-                    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-                    out.extend_from_slice(&20u16.to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(&crc.to_le_bytes());
-                    out.extend_from_slice(&len.to_le_bytes());
-                    out.extend_from_slice(&len.to_le_bytes());
-                    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(name_bytes);
-                    out.extend_from_slice(data);
-
-                    central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-                    central.extend_from_slice(&0x0314u16.to_le_bytes());
-                    central.extend_from_slice(&20u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&crc.to_le_bytes());
-                    central.extend_from_slice(&len.to_le_bytes());
-                    central.extend_from_slice(&len.to_le_bytes());
-                    central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&(unix_mode << 16).to_le_bytes());
-                    central.extend_from_slice(&offset.to_le_bytes());
-                    central.extend_from_slice(name_bytes);
-                }
-                let cd_offset = out.len() as u32;
-                let cd_len = central.len() as u32;
-                out.extend_from_slice(&central);
-                out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-                out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-                out.extend_from_slice(&cd_len.to_le_bytes());
-                out.extend_from_slice(&cd_offset.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                std::fs::write(dest, out).unwrap();
             }
 
             let dir = TempDir::new("refresh-hook");
@@ -2508,6 +3150,268 @@ mod native {
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_install_defers_locked_file_until_exit_and_updates_restart_program() {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            const SUBPROCESS_ENV: &str = "NSH_TEST_INSTALL_LOCKED_FILE_SUBPROCESS";
+            if std::env::var_os(SUBPROCESS_ENV).is_none() {
+                let exe = std::env::current_exe().unwrap();
+                let out = std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "runtime::updater::native::tests::windows_install_defers_locked_file_until_exit_and_updates_restart_program",
+                        "--nocapture",
+                    ])
+                    .env(SUBPROCESS_ENV, "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "subprocess did not pass test: stdout={stdout} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+
+            const FILE_SHARE_READ: u32 = 1;
+
+            let dir = TempDir::new("deferred-locked-file");
+            let root = dir.0.join("Pal");
+            let old_exe = root.join("Pal.exe");
+            let assets = root.join("nsh/assets");
+            let video = assets.join("intro.mp4");
+            std::fs::create_dir_all(&assets).unwrap();
+            std::fs::write(&old_exe, b"1.0.0").unwrap();
+            std::fs::write(&video, b"video-v1").unwrap();
+
+            let archive_v2 = dir.0.join("v2.zip");
+            write_stored_zip(
+                &archive_v2,
+                &[
+                    ("Endless/Endless.exe", b"2.0.0", 0o100755),
+                    ("Endless/nsh/assets/intro.mp4", b"video-v2", 0o100644),
+                ],
+            );
+
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&video)
+                .unwrap();
+
+            let installation =
+                nsh_updater::install::Installation::directory(&root, &old_exe).unwrap();
+            let mut available = Available::default();
+            available.version = "2.0.0".to_owned();
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
+                host: Arc::new(Channels(Default::default())),
+                available,
+                dir: dir.0.clone(),
+                archive: RefCell::new(Some(archive_v2.clone())),
+                installation,
+            }));
+
+            rt.block_on(prepare_install(sys)).unwrap();
+
+            // Still running with the media file locked: old files remain untouched.
+            assert_eq!(std::fs::read(&old_exe).unwrap(), b"1.0.0");
+            assert_eq!(std::fs::read(&video).unwrap(), b"video-v1");
+            assert!(archive_v2.is_file());
+
+            // Release the handle slightly after `run_at_exit` begins, as an
+            // async Media Foundation worker thread may do after `Shutdown()`.
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                drop(locked);
+            });
+            crate::restart::run_at_exit();
+            release.join().unwrap();
+
+            let new_exe = root.join("Endless.exe");
+            assert!(!old_exe.exists());
+            assert_eq!(std::fs::read(&new_exe).unwrap(), b"2.0.0");
+            assert_eq!(std::fs::read(&video).unwrap(), b"video-v2");
+            assert_eq!(crate::restart::program_path().unwrap(), new_exe);
+            assert!(!archive_v2.exists());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_install_rejects_file_held_by_another_process_without_deferring() {
+            use std::{
+                io::{BufRead as _, BufReader, Read as _, Write as _},
+                os::windows::fs::OpenOptionsExt as _,
+                process::{Command, Stdio},
+            };
+
+            const SUBPROCESS_ENV: &str = "NSH_TEST_INSTALL_EXTERNAL_LOCK_SUBPROCESS";
+            const HOLD_ENV: &str = "NSH_TEST_CORE_HOLD_LOCK_PATH";
+            const FILE_SHARE_READ: u32 = 1;
+
+            if let Some(path) = std::env::var_os(HOLD_ENV) {
+                let _file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(path)
+                    .unwrap();
+                println!("LOCKED");
+                std::io::stdout().flush().unwrap();
+                let _ = std::io::stdin().read(&mut [0u8; 1]);
+                return;
+            }
+            if std::env::var_os(SUBPROCESS_ENV).is_none() {
+                let exe = std::env::current_exe().unwrap();
+                let out = Command::new(exe)
+                    .args([
+                        "--exact",
+                        "runtime::updater::native::tests::windows_install_rejects_file_held_by_another_process_without_deferring",
+                        "--nocapture",
+                    ])
+                    .env(SUBPROCESS_ENV, "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "subprocess did not pass test: stdout={stdout} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+
+            struct ChildGuard(Option<std::process::Child>);
+            impl Drop for ChildGuard {
+                fn drop(&mut self) {
+                    if let Some(mut child) = self.0.take() {
+                        drop(child.stdin.take());
+                        let _ = child.wait();
+                    }
+                }
+            }
+
+            let dir = TempDir::new("external-locked-file");
+            let root = dir.0.join("Pal");
+            let exe = root.join("Pal.exe");
+            let assets = root.join("nsh/assets");
+            let video = assets.join("intro.mp4");
+            std::fs::create_dir_all(&assets).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            std::fs::write(&video, b"video-v1").unwrap();
+
+            let archive_v2 = dir.0.join("v2.zip");
+            write_stored_zip(
+                &archive_v2,
+                &[
+                    ("Pal/Pal.exe", b"2.0.0", 0o100755),
+                    ("Pal/nsh/assets/intro.mp4", b"video-v1", 0o100644),
+                ],
+            );
+            let archive_v3 = dir.0.join("v3.zip");
+            write_stored_zip(
+                &archive_v3,
+                &[
+                    ("Pal/Pal.exe", b"3.0.0", 0o100755),
+                    ("Pal/nsh/assets/intro.mp4", b"video-v3", 0o100644),
+                ],
+            );
+
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+            let make_pending = |version: &str, archive: PathBuf| {
+                let mut available = Available::default();
+                available.version = version.to_owned();
+                Rc::new(Pending {
+                    host: Arc::new(Channels(Default::default())),
+                    available,
+                    dir: dir.0.clone(),
+                    archive: RefCell::new(Some(archive)),
+                    installation: installation.clone(),
+                })
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+
+            *found.0.borrow_mut() = Some(make_pending("2.0.0", archive_v2));
+            rt.block_on(install_on_quit(sys.clone())).unwrap();
+            let stages_before = std::fs::read_dir(&dir.0)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".nsh-updater-staged-")
+                })
+                .count();
+            assert_eq!(stages_before, 1);
+
+            let test_exe = std::env::current_exe().unwrap();
+            let mut child = Command::new(test_exe)
+                .args([
+                    "--exact",
+                    "runtime::updater::native::tests::windows_install_rejects_file_held_by_another_process_without_deferring",
+                    "--nocapture",
+                ])
+                .env(HOLD_ENV, &video)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let holder_pid = child.id();
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "lock-holder child exited before signaling LOCKED");
+                if line.trim() == "LOCKED" {
+                    break;
+                }
+            }
+            let guard = ChildGuard(Some(child));
+
+            *found.0.borrow_mut() = Some(make_pending("3.0.0", archive_v3.clone()));
+            let err = rt.block_on(prepare_install(sys)).unwrap_err();
+            let message = err.message();
+            assert!(
+                message.contains("intro.mp4")
+                    && message.contains("in use by")
+                    && message.contains(&holder_pid.to_string()),
+                "expected locked file and holder pid {holder_pid} in error, got: {message}"
+            );
+            assert!(archive_v3.is_file());
+            assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+            assert_eq!(std::fs::read(&video).unwrap(), b"video-v1");
+            let stages_after = std::fs::read_dir(&dir.0)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".nsh-updater-staged-")
+                })
+                .count();
+            assert_eq!(stages_after, 1);
+
+            drop(guard);
+            crate::restart::run_at_exit();
+            assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+            assert_eq!(std::fs::read(&video).unwrap(), b"video-v1");
         }
 
         #[test]
@@ -2567,6 +3471,8 @@ mod native {
             installed: Vec<crate::runtime::ExtensionInfo>,
             /// `verify_extension`'s (id, newer than) calls.
             extension_verified: std::sync::Mutex<Vec<(String, u64)>>,
+            /// The profile it reports (`host_profile`).
+            profile: nsh_updater::HostProfile,
         }
 
         enum ScriptedResponse {
@@ -2597,6 +3503,7 @@ mod native {
                     urls: std::sync::Mutex::new(Vec::new()),
                     installed: Vec::new(),
                     extension_verified: std::sync::Mutex::new(Vec::new()),
+                    profile: nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION")),
                 }
             }
 
@@ -2692,6 +3599,10 @@ mod native {
                     version: "2.0.1".into(),
                     build: 5,
                 })
+            }
+
+            fn host_profile(&self) -> nsh_updater::HostProfile {
+                self.profile.clone()
             }
         }
 
@@ -3462,6 +4373,51 @@ mod native {
         }
 
         #[test]
+        fn a_package_check_offers_only_what_the_host_runs() {
+            let entry = |requires: serde_json::Value| {
+                serde_json::to_vec(&serde_json::json!({
+                    "id": "dev.noop.app",
+                    "version": "1.0.1",
+                    "package": {
+                        "version": "1.0.1", "build": 2, "url": "app-2.nshpkg",
+                        "sha256": "ab", "size": 2, "minRuntime": "0.1.0",
+                        "requires": requires,
+                    },
+                }))
+                .unwrap()
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("package-needs");
+            let check = |manifest: Vec<u8>, profile: nsh_updater::HostProfile| {
+                let mut host = ScriptedHost::new(b"", []);
+                host.package_config = Some(
+                    format!(
+                        r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"url":"{STABLE}","publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"]}}}}"#
+                    )
+                    .into_bytes(),
+                );
+                host.package_manifest = Some(manifest);
+                host.profile = profile;
+                let mut sys = System::default().with_updater(Some(Arc::new(host)));
+                sys.data_dir = Some(dir.path().to_path_buf());
+                rt.block_on(check_package(sys, None, None)).unwrap()
+            };
+            let runtime_only = nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION"));
+            let profile = runtime_only
+                .clone()
+                .link(nsh_updater::LinkedNshm::new("acme-ui", "0.3.2"));
+            let fits = entry(serde_json::json!({ "acme-ui": { "version": "0.3.0" } }));
+            let newer = entry(serde_json::json!({ "acme-ui": { "version": "0.4.0" } }));
+            assert_eq!(check(fits.clone(), profile.clone()).unwrap().build, 2.0);
+            assert!(check(newer, profile).is_none());
+            // A host that knows only its runtime links no nshm.
+            assert!(check(fits, runtime_only.clone()).is_none());
+            assert!(check(entry(serde_json::json!({})), runtime_only).is_some());
+        }
+
+        #[test]
         fn a_package_check_reads_the_feed_the_app_names_when_it_opts_in() {
             let payload = b"signed-nshpkg-bytes";
             let manifest = serde_json::to_vec(&serde_json::json!({
@@ -3756,6 +4712,809 @@ mod native {
                     .exists()
             );
             assert!(!dir2.path().join(UPDATES).join(NEXT).exists());
+        }
+
+        /// Serves a feed of real packages and their patches: `files` by the
+        /// end of their URL, each `get` of a patch first taking a scripted
+        /// failure if one is left.
+        struct PatchHost {
+            config: Vec<u8>,
+            manifest: Vec<u8>,
+            files: Vec<(&'static str, Vec<u8>)>,
+            /// Bytes of a patch to send before failing once, transiently.
+            drop_patch_after: std::sync::Mutex<Option<usize>>,
+            /// Verifications to refuse before accepting.
+            refusals: std::sync::atomic::AtomicUsize,
+            /// The files verified, as they were.
+            verified: std::sync::Mutex<Vec<Vec<u8>>>,
+            /// Every URL asked for and from which byte.
+            gets: std::sync::Mutex<Vec<(String, u64)>>,
+            /// Once set, the patch's request says it started and waits for
+            /// a go before it sends anything.
+            hold_patch: std::sync::Mutex<Option<HoldPatch>>,
+        }
+
+        /// [`PatchHost::hold_patch`]: where to say the patch's request
+        /// started, where to wait for the go.
+        type HoldPatch = (
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        );
+
+        impl PatchHost {
+            fn asked(&self, end: &str) -> Vec<u64> {
+                let gets = self.gets.lock().unwrap();
+                gets.iter()
+                    .filter(|(url, _)| url.ends_with(end))
+                    .map(|(_, from)| *from)
+                    .collect()
+            }
+
+            fn verify(&self, file: &std::path::Path) -> Result<(), String> {
+                self.verified
+                    .lock()
+                    .unwrap()
+                    .push(std::fs::read(file).unwrap());
+                let refusals = &self.refusals;
+                if refusals.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    refusals.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err("not trusted".into());
+                }
+                Ok(())
+            }
+        }
+
+        impl UpdaterHost for PatchHost {
+            fn config(&self) -> Option<Vec<u8>> {
+                Some(self.config.clone())
+            }
+
+            fn get(&self, url: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                self.gets.lock().unwrap().push((url.to_owned(), from));
+                if url.ends_with(".sig") {
+                    let sig = nsh_updater::sign(SECRET, &self.manifest).unwrap();
+                    return sink(0, sig.as_bytes(), Some(sig.len() as u64));
+                }
+                let Some((_, bytes)) = self.files.iter().find(|(end, _)| url.ends_with(end)) else {
+                    return sink(0, &self.manifest, Some(self.manifest.len() as u64));
+                };
+                let total = Some(bytes.len() as u64);
+                if url.ends_with(".nshpatch")
+                    && let Some((started, go)) = self.hold_patch.lock().unwrap().take()
+                {
+                    let _ = started.send(());
+                    go.recv().unwrap();
+                }
+                if url.ends_with(".nshpatch")
+                    && let Some(after) = self.drop_patch_after.lock().unwrap().take()
+                {
+                    sink(from, &bytes[from as usize..after], total)?;
+                    return Err("connection reset".into());
+                }
+                sink(from, &bytes[from as usize..], total)
+            }
+
+            fn verify_package(
+                &self,
+                file: &std::path::Path,
+                _: &std::path::Path,
+                _: &str,
+                _: &[String],
+                _: u64,
+            ) -> Result<PackageVersion, String> {
+                self.verify(file)?;
+                Ok(PackageVersion {
+                    version: "1.0.3".into(),
+                    build: 3,
+                })
+            }
+
+            fn installed_extensions(&self) -> Vec<crate::runtime::ExtensionInfo> {
+                vec![crate::runtime::ExtensionInfo::new(
+                    "com.example.tools",
+                    "1.0.2",
+                    2,
+                    "1.2",
+                    crate::runtime::ExtensionState::Running,
+                )]
+            }
+
+            fn verify_extension(
+                &self,
+                file: &std::path::Path,
+                _: &std::path::Path,
+                _: &str,
+                _: &[String],
+                _: u64,
+            ) -> Result<PackageVersion, String> {
+                self.verify(file)?;
+                Ok(PackageVersion {
+                    version: "1.0.3".into(),
+                    build: 3,
+                })
+            }
+        }
+
+        /// A signed package of build `build` whose bundle is `source`,
+        /// compressed as `nsh publish` writes it for current runtimes.
+        fn signed_package(id: &str, build: u64, source: &str) -> Vec<u8> {
+            let root = nsh_package::SecretKey::generate().unwrap();
+            // The seed `[1; 32]`: [`with_newer_kind`] signs again with it.
+            let release = nsh_package::SecretKey::from_base64(SECRET).unwrap();
+            let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+            let app = nsh_package::App {
+                id: id.into(),
+                name: "App".into(),
+                version: format!("1.0.{build}"),
+                build,
+            };
+            let contents = nsh_package::Contents::new(app, source).min_runtime("0.1.0");
+            nsh_package::build_format_2(&contents, &release, &cert).unwrap()
+        }
+
+        /// `package` (format 2, from [`signed_package`]) as an `nsh` newer
+        /// than this runtime writes it: its last file of a kind this runtime
+        /// does not know, which it leaves unused; compressed.
+        fn with_newer_kind(package: &[u8]) -> Vec<u8> {
+            use ed25519_dalek::Signer as _;
+            use sha2::Digest as _;
+            let raw = nsh_package::decompress(package).unwrap();
+            // Magic, format, flags, then the header's length and the header.
+            let len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+            let mut header: serde_json::Value = serde_json::from_slice(&raw[12..12 + len]).unwrap();
+            let files = header["files"].as_array_mut().unwrap();
+            files.last_mut().unwrap()["kind"] = "newerKind".into();
+            let header = serde_json::to_vec(&header).unwrap();
+            let mut out = raw[..8].to_vec();
+            out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&raw[12 + len..raw.len() - 64]);
+            // Format 2's signature: over its context and the SHA-256 of the
+            // raw encoding before the signature.
+            let mut message = b"nsh-package-v2\0".to_vec();
+            message.extend_from_slice(&sha2::Sha256::digest(&out));
+            let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+            out.extend_from_slice(&key.sign(&message).to_bytes());
+            nsh_package::compress(&out).unwrap()
+        }
+
+        fn bundle(edit: &str) -> String {
+            (0..20_000)
+                .map(|i| {
+                    format!(
+                        "export const label{i} = \"item {i}: {}\";\n",
+                        i * 7919 % 1013
+                    )
+                })
+                .collect::<String>()
+                + edit
+        }
+
+        /// Builds 2 (installed) and 3 (offered, compressed) of `id`, the
+        /// patch between their raw encodings, and a feed offering build 3
+        /// with that patch; `delta` edits the patch's entry.
+        struct PatchFeed {
+            /// Build 2 as published (compressed).
+            installed_file: Vec<u8>,
+            /// Build 2 as installed (raw).
+            installed: Vec<u8>,
+            new: Vec<u8>,
+            new_raw: Vec<u8>,
+            patch: Vec<u8>,
+        }
+
+        impl PatchFeed {
+            fn new(id: &str) -> PatchFeed {
+                PatchFeed::from_installed(id, signed_package(id, 2, &bundle("")))
+            }
+
+            /// [`PatchFeed::new`] with build 2 published as `installed_file`.
+            fn from_installed(id: &str, installed_file: Vec<u8>) -> PatchFeed {
+                let raw = |package: &Vec<u8>| {
+                    nsh_updater::delta::package_base(package.clone(), u64::MAX).unwrap()
+                };
+                let new = signed_package(id, 3, &bundle("export const added = 1;\n"));
+                let installed = raw(&installed_file);
+                let new_raw = raw(&new);
+                let mut patch = Vec::new();
+                nsh_updater::delta::make(&installed, &new_raw, &mut patch).unwrap();
+                assert!(patch.len() * 10 < new.len());
+                PatchFeed {
+                    installed_file,
+                    installed,
+                    new,
+                    new_raw,
+                    patch,
+                }
+            }
+
+            fn manifest(&self, id: &str, delta: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+                let mut entry = serde_json::json!({
+                    "from": "1.0.2",
+                    "base": nsh_updater::sha256(&self.installed),
+                    "url": "app-3.nshpkg.from-2.nshpatch",
+                    "sha256": nsh_updater::sha256(&self.patch),
+                    "size": self.patch.len(),
+                    "result": nsh_updater::sha256(&self.new_raw),
+                });
+                delta(&mut entry);
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id,
+                    "version": "1.0.3",
+                    "package": {
+                        "version": "1.0.3", "build": 3, "url": "app-3.nshpkg",
+                        "sha256": nsh_updater::sha256(&self.new), "size": self.new.len(),
+                        "minRuntime": "0.1.0", "deltas": [entry],
+                    },
+                }))
+                .unwrap()
+            }
+
+            fn host(&self, config: String, manifest: Vec<u8>, patch: Vec<u8>) -> Arc<PatchHost> {
+                Arc::new(PatchHost {
+                    config: config.into_bytes(),
+                    manifest,
+                    files: vec![(".nshpkg", self.new.clone()), (".nshpatch", patch)],
+                    drop_patch_after: Default::default(),
+                    refusals: Default::default(),
+                    verified: Default::default(),
+                    gets: Default::default(),
+                    hold_patch: Default::default(),
+                })
+            }
+        }
+
+        #[test]
+        fn a_package_downloads_as_a_patch_from_the_installed_one() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let feed = PatchFeed::new("dev.noop.app");
+            let config = format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"url":"{STABLE}","publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"]}}}}"#
+            );
+            // Downloads build 3 with `host`, the updates directory holding
+            // `files` (name, bytes); what `next.nshpkg` holds then.
+            let run = |host: &Arc<PatchHost>, files: &[(&str, &[u8])]| {
+                let dir = TempDir::new("package-patch");
+                let updates = dir.path().join(UPDATES);
+                std::fs::create_dir_all(&updates).unwrap();
+                for (name, bytes) in files {
+                    std::fs::write(updates.join(name), bytes).unwrap();
+                }
+                let mut sys = System::default().with_updater(Some(host.clone()));
+                sys.data_dir = Some(dir.path().to_path_buf());
+                rt.block_on(check_package(sys.clone(), None, None))
+                    .unwrap()
+                    .unwrap();
+                rt.block_on(download_package(sys.clone(), None)).unwrap();
+                let next = std::fs::read(updates.join(NEXT)).unwrap();
+                let left: Vec<_> = std::fs::read_dir(&updates)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    // Locks stay, as a whole download's do.
+                    .filter(|name| {
+                        ![NEXT, TRYING, CURRENT].contains(&name.as_str())
+                            && !name.ends_with(".lock")
+                    })
+                    .collect();
+                assert!(left.is_empty(), "{left:?}");
+                (next, dir, sys)
+            };
+            let good = || feed.manifest("dev.noop.app", |_| {});
+
+            // The patch from the installed package makes the new package's
+            // raw encoding, verified as a whole download is.
+            let host = feed.host(config.clone(), good(), feed.patch.clone());
+            let current: &[(&str, &[u8])] = &[(CURRENT, &feed.installed[..])];
+            let (next, dir, sys) = run(&host, current);
+            assert_eq!(next, feed.new_raw);
+            assert!(host.asked(".nshpkg").is_empty());
+            assert_eq!(host.asked(".nshpatch"), [0]);
+            assert_eq!(
+                *host.verified.lock().unwrap(),
+                std::slice::from_ref(&feed.new_raw)
+            );
+            // Downloading again finds it staged, with no request.
+            rt.block_on(download_package(sys, None)).unwrap();
+            assert_eq!(host.asked(".nshpatch"), [0]);
+            assert_eq!(host.verified.lock().unwrap().len(), 2);
+            drop(dir);
+
+            // A patch cut short resumes from what arrived.
+            let host = feed.host(config.clone(), good(), feed.patch.clone());
+            *host.drop_patch_after.lock().unwrap() = Some(feed.patch.len() / 2);
+            let (next, ..) = run(&host, current);
+            assert_eq!(next, feed.new_raw);
+            assert_eq!(host.asked(".nshpatch"), [0, feed.patch.len() as u64 / 2]);
+            assert!(host.asked(".nshpkg").is_empty());
+
+            let other_file =
+                signed_package("dev.noop.app", 2, &bundle("export const other = 2;\n"));
+            let other = nsh_updater::delta::package_base(other_file, u64::MAX).unwrap();
+            // The package on trial is the base before the one installed, and
+            // a downloaded one not run yet (compressed, as downloaded) is one
+            // too: patched, it is replaced.
+            for files in [
+                &[(TRYING, &feed.installed[..]), (CURRENT, &other[..])][..],
+                &[(NEXT, &feed.installed_file[..])][..],
+            ] {
+                let host = feed.host(config.clone(), good(), feed.patch.clone());
+                let (next, ..) = run(&host, files);
+                assert_eq!(next, feed.new_raw);
+                assert_eq!(host.asked(".nshpatch"), [0]);
+                assert!(host.asked(".nshpkg").is_empty());
+            }
+            // A package a newer `nsh` wrote, with a file kind this runtime
+            // does not know, downloaded (compressed) and not run yet: a base
+            // as any other.
+            let newer = PatchFeed::from_installed(
+                "dev.noop.app",
+                with_newer_kind(&signed_package("dev.noop.app", 2, &bundle(""))),
+            );
+            let host = newer.host(
+                config.clone(),
+                newer.manifest("dev.noop.app", |_| {}),
+                newer.patch.clone(),
+            );
+            let (next, ..) = run(&host, &[(NEXT, &newer.installed_file[..])]);
+            assert_eq!(next, newer.new_raw);
+            assert_eq!(host.asked(".nshpatch"), [0]);
+            assert!(host.asked(".nshpkg").is_empty());
+
+            // Every other case downloads the whole package.
+            let whole = |host: Arc<PatchHost>, files: &[(&str, &[u8])]| {
+                let (next, ..) = run(&host, files);
+                assert_eq!(next, feed.new);
+                assert_eq!(host.asked(".nshpkg"), [0]);
+                host
+            };
+            // No package installed, or another one.
+            let host = whole(feed.host(config.clone(), good(), feed.patch.clone()), &[]);
+            assert!(host.asked(".nshpatch").is_empty());
+            let host = whole(
+                feed.host(config.clone(), good(), feed.patch.clone()),
+                &[(CURRENT, &other[..])],
+            );
+            assert!(host.asked(".nshpatch").is_empty());
+            // A patch other than the manifest's, one that is not a patch,
+            // one that makes something else.
+            let mut corrupt = feed.patch.clone();
+            corrupt[feed.patch.len() / 2] ^= 1;
+            whole(feed.host(config.clone(), good(), corrupt), current);
+            let garbage = b"not a zstd frame".to_vec();
+            let sha = nsh_updater::sha256(&garbage);
+            let len = garbage.len();
+            whole(
+                feed.host(
+                    config.clone(),
+                    feed.manifest("dev.noop.app", |delta| {
+                        delta["sha256"] = sha.into();
+                        delta["size"] = len.into();
+                    }),
+                    garbage,
+                ),
+                current,
+            );
+            whole(
+                feed.host(
+                    config.clone(),
+                    feed.manifest("dev.noop.app", |delta| {
+                        delta["result"] = nsh_updater::sha256(b"another").into();
+                    }),
+                    feed.patch.clone(),
+                ),
+                current,
+            );
+            // A patched package the app refuses (verified, then the whole
+            // package verified again).
+            let host = feed.host(config.clone(), good(), feed.patch.clone());
+            host.refusals.store(1, std::sync::atomic::Ordering::Relaxed);
+            let host = whole(host, current);
+            assert_eq!(
+                *host.verified.lock().unwrap(),
+                [feed.new_raw.clone(), feed.new.clone()]
+            );
+        }
+
+        /// [`from_patch`] for build 3 of [`PatchFeed`], a directory holding
+        /// `files`, within `limit`: what it returned, the host, the directory.
+        fn patch_within(
+            feed: &PatchFeed,
+            files: &[(&str, &[u8])],
+            limit: u64,
+            progress: impl FnMut(u64, Option<u64>) -> bool,
+            verify: impl Fn(&std::path::Path) -> Result<(), String>,
+        ) -> (Result<bool, String>, Arc<PatchHost>, TempDir) {
+            let dir = TempDir::new("patch-limit");
+            for (name, bytes) in files {
+                std::fs::write(dir.path().join(name), bytes).unwrap();
+            }
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&feed.manifest("dev.noop.app", |_| {})).unwrap();
+            let mut delta: nsh_updater::Delta =
+                serde_json::from_value(manifest["package"]["deltas"][0].clone()).unwrap();
+            delta.url = format!("https://x.dev/{}", delta.url);
+            let mut available = nsh_updater::AvailablePackage::default();
+            available.deltas = vec![delta];
+            let host = feed.host(String::new(), Vec::new(), feed.patch.clone());
+            let staged = from_patch(&*host, dir.path(), &available, progress, verify, limit);
+            (staged, host, dir)
+        }
+
+        #[test]
+        fn a_patch_stays_within_the_limit_and_stops_when_cancelled() {
+            let feed = PatchFeed::new("dev.noop.app");
+            let current: &[(&str, &[u8])] = &[(CURRENT, &feed.installed[..])];
+            let go = |_: u64, _: Option<u64>| true;
+            let accept = |_: &std::path::Path| -> Result<(), String> { Ok(()) };
+            let (staged, host, dir) = patch_within(&feed, current, u64::MAX, go, accept);
+            assert_eq!(staged, Ok(true));
+            assert_eq!(std::fs::read(dir.path().join(NEXT)).unwrap(), feed.new_raw);
+            assert_eq!(host.asked(".nshpatch"), [0]);
+
+            // A base over the limit is not used, and nothing downloads.
+            let limit = feed.installed.len() as u64 - 1;
+            let (staged, host, _dir) = patch_within(&feed, current, limit, go, accept);
+            assert_eq!(staged, Ok(false));
+            assert!(host.asked(".nshpatch").is_empty());
+            // Nor a compressed one whose file is within the limit but whose
+            // raw encoding is not.
+            let limit = feed.installed_file.len() as u64;
+            assert!(limit < feed.installed.len() as u64);
+            let downloaded: &[(&str, &[u8])] = &[(NEXT, &feed.installed_file[..])];
+            let (staged, host, dir) = patch_within(&feed, downloaded, limit, go, accept);
+            assert_eq!(staged, Ok(false));
+            assert!(host.asked(".nshpatch").is_empty());
+            assert_eq!(
+                std::fs::read(dir.path().join(NEXT)).unwrap(),
+                feed.installed_file
+            );
+            // A result over the limit is refused as it is written.
+            assert!(feed.new_raw.len() > feed.installed.len());
+            let limit = feed.installed.len() as u64;
+            let (staged, host, dir) = patch_within(&feed, current, limit, go, accept);
+            assert_eq!(staged, Ok(false));
+            assert_eq!(host.asked(".nshpatch"), [0]);
+            assert!(!dir.path().join(NEXT).exists());
+
+            // A cancelled patch download stops: no whole download follows.
+            let stop = |_: u64, _: Option<u64>| false;
+            let (staged, host, dir) = patch_within(&feed, current, u64::MAX, stop, accept);
+            assert!(staged.unwrap_err().contains("cancelled"));
+            assert!(host.asked(".nshpkg").is_empty());
+            assert!(!dir.path().join(NEXT).exists());
+
+            // A staged `next.nshpkg` the app now refuses is removed.
+            let staged_next: &[(&str, &[u8])] = &[(NEXT, &feed.new_raw[..])];
+            let refuse = |_: &std::path::Path| -> Result<(), String> { Err("revoked".into()) };
+            let (staged, host, dir) = patch_within(&feed, staged_next, u64::MAX, go, refuse);
+            assert_eq!(staged, Ok(false));
+            assert!(!dir.path().join(NEXT).exists());
+            assert!(host.asked(".nshpatch").is_empty());
+        }
+
+        /// A download its caller drops while the patch arrives stops there:
+        /// the whole package is not downloaded instead.
+        #[test]
+        fn a_dropped_patch_download_downloads_nothing_more() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let feed = PatchFeed::new("dev.noop.app");
+            let config = format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"url":"{STABLE}","publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"]}}}}"#
+            );
+            let host = feed.host(
+                config,
+                feed.manifest("dev.noop.app", |_| {}),
+                feed.patch.clone(),
+            );
+            let (started, patch_started) = tokio::sync::oneshot::channel();
+            let (go, wait) = std::sync::mpsc::channel();
+            *host.hold_patch.lock().unwrap() = Some((started, wait));
+            let dir = TempDir::new("patch-dropped");
+            let updates = dir.path().join(UPDATES);
+            std::fs::create_dir_all(&updates).unwrap();
+            std::fs::write(updates.join(CURRENT), &feed.installed).unwrap();
+            let mut sys = System::default().with_updater(Some(host.clone()));
+            sys.data_dir = Some(dir.path().to_path_buf());
+            rt.block_on(check_package(sys.clone(), None, None))
+                .unwrap()
+                .unwrap();
+            // The download is dropped once the patch's request started: its
+            // progress has nowhere to go from then on.
+            rt.block_on(async {
+                tokio::select! {
+                    _ = download_package(sys.clone(), None) => panic!("the download finished"),
+                    _ = patch_started => {}
+                }
+            });
+            go.send(()).unwrap();
+            // Dropping the runtime waits for the blocking work to return.
+            drop(rt);
+            assert_eq!(host.asked(".nshpatch"), [0]);
+            assert!(host.asked(".nshpkg").is_empty());
+            assert!(!updates.join(NEXT).exists());
+        }
+
+        #[test]
+        fn an_extension_downloads_as_a_patch_from_the_installed_one() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let id = "com.example.tools";
+            let feed = PatchFeed::new(id);
+            let config = format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","publicKey":"{PUBLIC}","extensions":{{"api":"1.4","roots":["{PUBLIC}"],"source":"runtime"}}}}"#
+            );
+            let manifest = feed.manifest(id, |_| {});
+            let host = feed.host(config, manifest, feed.patch.clone());
+            let dir = TempDir::new("extension-patch");
+            let ext = dir.path().join(UPDATES).join(EXTENSIONS).join(id);
+            std::fs::create_dir_all(&ext).unwrap();
+            std::fs::write(ext.join(CURRENT), &feed.installed).unwrap();
+            let mut sys = System::default().with_updater(Some(host.clone()));
+            sys.data_dir = Some(dir.path().to_path_buf());
+            let found = rt
+                .block_on(check_extension(
+                    sys.clone(),
+                    id.to_owned(),
+                    None,
+                    Some("https://x.example/tools/latest.json".to_owned()),
+                ))
+                .unwrap()
+                .unwrap();
+            rt.block_on(download_extension(sys, found, None)).unwrap();
+            assert_eq!(std::fs::read(ext.join(NEXT)).unwrap(), feed.new_raw);
+            assert!(host.asked(".nshpkg").is_empty());
+            assert_eq!(host.asked(".nshpatch"), [0]);
+        }
+
+        #[test]
+        fn android_update_selection_keeps_play_store_builds_off_direct_apks() {
+            let mut config = Config::default();
+            config.id = "com.example.app".into();
+            config.version = "1.0.0".into();
+            config.url = Some("https://updates.example.com/latest.json".into());
+
+            // Mixed feed: per-ABI direct APK + Play Store link under `"android"`.
+            let mixed = serde_json::json!({
+                "id": "com.example.app",
+                "version": "1.1.0",
+                "platforms": {
+                    "android-aarch64": {
+                        "url": "https://updates.example.com/App-1.1.0-android-aarch64.apk",
+                        "sha256": "a".repeat(64),
+                        "size": 1024
+                    },
+                    "android": {
+                        "url": "https://play.google.com/store/apps/details?id=com.example.app"
+                    }
+                }
+            });
+            let mixed_bytes = serde_json::to_vec(&mixed).unwrap();
+
+            // Direct-APK build gets the ABI-specific APK.
+            let direct = select_android_update(&config, &mixed_bytes, None, true, "aarch64")
+                .unwrap()
+                .expect("direct APK build selects android-aarch64");
+            assert_eq!(
+                direct.url,
+                "https://updates.example.com/App-1.1.0-android-aarch64.apk"
+            );
+            assert!(direct.sha256.is_some());
+
+            // Play Store / AAB build (`direct_apk = false`) selects ONLY the Play Store link.
+            let store = select_android_update(&config, &mixed_bytes, None, false, "aarch64")
+                .unwrap()
+                .expect("Play Store build selects android store link");
+            assert_eq!(
+                store.url,
+                "https://play.google.com/store/apps/details?id=com.example.app"
+            );
+            assert!(store.sha256.is_none());
+
+            // Direct-APK build on an ABI absent from the feed falls back to `"android"` store link.
+            let fallback = select_android_update(&config, &mixed_bytes, None, true, "x86_64")
+                .unwrap()
+                .expect("direct APK build falls back to android store link");
+            assert_eq!(
+                fallback.url,
+                "https://play.google.com/store/apps/details?id=com.example.app"
+            );
+            assert!(fallback.sha256.is_none());
+
+            // Universal APK under `"android"` (has sha256) is offered to direct-APK builds only.
+            let universal = serde_json::json!({
+                "id": "com.example.app",
+                "version": "1.1.0",
+                "platforms": {
+                    "android": {
+                        "url": "https://updates.example.com/App-1.1.0-android.apk",
+                        "sha256": "b".repeat(64),
+                        "size": 2048
+                    }
+                }
+            });
+            let universal_bytes = serde_json::to_vec(&universal).unwrap();
+            assert!(
+                select_android_update(&config, &universal_bytes, None, true, "aarch64")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                select_android_update(&config, &universal_bytes, None, false, "aarch64")
+                    .unwrap()
+                    .is_none(),
+                "Play Store build must never be offered a direct APK under android"
+            );
+
+            // Feed with only a per-ABI direct APK offers nothing to a Play Store build.
+            let apk_only = serde_json::json!({
+                "id": "com.example.app",
+                "version": "1.1.0",
+                "platforms": {
+                    "android-aarch64": {
+                        "url": "https://updates.example.com/App-1.1.0-android-aarch64.apk",
+                        "sha256": "c".repeat(64),
+                        "size": 1024
+                    }
+                }
+            });
+            let apk_only_bytes = serde_json::to_vec(&apk_only).unwrap();
+            assert!(
+                select_android_update(&config, &apk_only_bytes, None, false, "aarch64")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn android_apk_install_stages_digest_verified_readonly_copy_and_rejects_tampering() {
+            struct FakeAndroidUpdater {
+                staging: Option<PathBuf>,
+                outcome: Result<AndroidInstallOutcome, String>,
+                installed: std::sync::Mutex<Vec<PathBuf>>,
+            }
+
+            impl AndroidUpdater for FakeAndroidUpdater {
+                fn can_install(&self, _config: &[u8]) -> bool {
+                    true
+                }
+
+                fn staging_dir(&self) -> Option<PathBuf> {
+                    self.staging.clone()
+                }
+
+                fn install_apk(
+                    &self,
+                    apk: &std::path::Path,
+                ) -> std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<Output = Result<AndroidInstallOutcome, String>>
+                            + Send,
+                    >,
+                > {
+                    self.installed.lock().unwrap().push(apk.to_path_buf());
+                    let outcome = self.outcome.clone();
+                    Box::pin(async move { outcome })
+                }
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("android-install");
+            let mut apk_bytes = Vec::new();
+            apk_bytes.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            apk_bytes.extend_from_slice(&[0u8; 26]);
+            apk_bytes.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            apk_bytes.extend_from_slice(&[0u8; 18]);
+            let apk_sha = nsh_updater::sha256(&apk_bytes);
+            let apk_size = apk_bytes.len() as u64;
+
+            let downloaded = dir.path().join("download-raw");
+            std::fs::write(&downloaded, &apk_bytes).unwrap();
+            let staging = dir.path().join("cache/nsh-updater-apks");
+            std::fs::create_dir_all(&staging).unwrap();
+            let stale = staging.join(format!("update-{}.apk", "0".repeat(64)));
+            std::fs::write(&stale, b"stale").unwrap();
+            let keep = staging.join("notes.txt");
+            std::fs::write(&keep, b"keep").unwrap();
+
+            // Always stages into `<staging>/update-<sha256>.apk` and prunes stale staged APKs.
+            let launched_updater = Arc::new(FakeAndroidUpdater {
+                staging: Some(staging.clone()),
+                outcome: Ok(AndroidInstallOutcome::Launched),
+                installed: std::sync::Mutex::new(Vec::new()),
+            });
+            let updater: Arc<dyn AndroidUpdater> = launched_updater.clone();
+            rt.block_on(run_android_install(
+                &updater,
+                downloaded.clone(),
+                apk_sha.clone(),
+                Some(apk_size),
+            ))
+            .unwrap();
+            let expected_staged = staging.join(format!("update-{apk_sha}.apk"));
+            assert_eq!(
+                launched_updater.installed.lock().unwrap().as_slice(),
+                std::slice::from_ref(&expected_staged)
+            );
+            assert!(expected_staged.exists());
+            assert!(
+                std::fs::metadata(&expected_staged)
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            );
+            assert!(!stale.exists());
+            assert!(keep.exists());
+
+            // PermissionRequired maps to `ERR_NSH_UPDATE_PERMISSION_REQUIRED`.
+            let denied_updater = Arc::new(FakeAndroidUpdater {
+                staging: Some(staging.clone()),
+                outcome: Ok(AndroidInstallOutcome::PermissionRequired(
+                    "permission denied".into(),
+                )),
+                installed: std::sync::Mutex::new(Vec::new()),
+            });
+            let updater: Arc<dyn AndroidUpdater> = denied_updater.clone();
+            let err = rt
+                .block_on(run_android_install(
+                    &updater,
+                    downloaded.clone(),
+                    apk_sha.clone(),
+                    Some(apk_size),
+                ))
+                .unwrap_err();
+            assert_eq!(err.code(), Some(codes::UPDATE_PERMISSION_REQUIRED));
+
+            // Tampered file (digest mismatch) is rejected before invoking the installer.
+            let tampered = dir.path().join("download-tampered");
+            let mut bad_bytes = apk_bytes.clone();
+            bad_bytes[10] ^= 0xff;
+            std::fs::write(&tampered, &bad_bytes).unwrap();
+            let never_called = Arc::new(FakeAndroidUpdater {
+                staging: Some(staging.clone()),
+                outcome: Ok(AndroidInstallOutcome::Launched),
+                installed: std::sync::Mutex::new(Vec::new()),
+            });
+            let updater: Arc<dyn AndroidUpdater> = never_called.clone();
+            assert!(
+                rt.block_on(run_android_install(
+                    &updater,
+                    tampered,
+                    apk_sha.clone(),
+                    Some(apk_size),
+                ))
+                .is_err()
+            );
+            assert!(never_called.installed.lock().unwrap().is_empty());
+
+            // Corrupt non-ZIP file is rejected even when its SHA-256 matches.
+            let corrupt = dir.path().join("download-corrupt");
+            std::fs::write(&corrupt, b"not a zip").unwrap();
+            let corrupt_sha = nsh_updater::sha256(b"not a zip");
+            assert!(
+                rt.block_on(run_android_install(&updater, corrupt, corrupt_sha, Some(9),))
+                    .is_err()
+            );
+            assert!(never_called.installed.lock().unwrap().is_empty());
+
+            // Symlinked download source is rejected before invoking the installer.
+            #[cfg(unix)]
+            {
+                let link = dir.path().join("download-link");
+                std::os::unix::fs::symlink(&downloaded, &link).unwrap();
+                assert!(
+                    rt.block_on(run_android_install(&updater, link, apk_sha, Some(apk_size),))
+                        .is_err()
+                );
+                assert!(never_called.installed.lock().unwrap().is_empty());
+            }
         }
     }
 }

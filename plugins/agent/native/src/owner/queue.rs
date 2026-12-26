@@ -320,6 +320,22 @@ impl Owner {
     pub fn activated(self: &Arc<Self>) {
         if self.store.checkpoint_execution().is_none() {
             self.recover_removed_sessions();
+            let store = self.store.clone();
+            self.background(move |stop| async move {
+                let result = async {
+                    let data = store.data_writer()?;
+                    while !stop.is_cancelled() {
+                        if !maka_agent_state::recall::backfill_step(&data).await? {
+                            break;
+                        }
+                    }
+                    Ok::<_, maka_event_log::StoreError>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::error!(%error, "Recall index backfill stopped");
+                }
+            });
         }
         self.scheduler.bind(self);
         self.todo.bind(self);
@@ -334,10 +350,14 @@ impl Owner {
             self.start_goals();
             self.start_schedules();
             self.start_bot_wake();
+            self.start_bot_choice_expiry();
             self.start_channels();
             self.start_completion_notifications();
             self.start_automatic_memory();
             self.start_root_delivery();
+            if let Some(network) = &self.network {
+                network.bind(joined_rooms::RoomReceiver(Arc::downgrade(self)));
+            }
         }
         let owner = self.clone();
         self.producers.spawn(async move { owner.schedule().await });
@@ -449,6 +469,7 @@ impl Owner {
             let at = UnixMillis(now() as i64);
             promote_authority_due(at, &mut authority_due, &mut cause);
             let mut failed = false;
+            failed |= self.reconcile_pending_cleanup().await;
             match self.reconcile_model_readers(cold_probe).await {
                 Ok(()) => cold_probe = false,
                 Err(_) => {
@@ -849,7 +870,7 @@ impl Owner {
                 .frontier(run)
                 .await
                 .map_err(|e| e.to_string())?;
-            if latest.terminal.is_none() || latest.blocks_followup() {
+            if latest.terminal.is_none() || self.followup_blocked(&latest).await? {
                 return Ok(AdmissionOutcome::Deferred);
             }
         }
@@ -1294,13 +1315,14 @@ impl Owner {
         let mut view = Some(view);
         let mut retries = 0;
         let mut taken_over = false;
-        let (result, cleanup) = loop {
+        let (result, mut cleanup) = loop {
             let current = view
                 .take()
                 .expect("driver view is read before each attempt");
-            let (result, cleanup) = self
-                .run_with_capabilities(current, claim.clone(), cancellation.clone())
-                .await;
+            let (result, cleanup) = box_future(|| {
+                self.run_with_capabilities(current, claim.clone(), cancellation.clone())
+            })
+            .await;
             drop(activity.take());
             let transient = matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                 && result.as_ref().is_err_and(transient_driver_error);
@@ -1354,15 +1376,29 @@ impl Owner {
                     && fails_run(&error) =>
             {
                 let diagnostic = format!("Maka could not continue this turn: {error}");
-                match Engine::new(self.durable.clone())
+                let cleanup_store =
+                    super::cleanup_driver::CleanupStore::acquire(&self, &session).await;
+                match Engine::new(cleanup_store.store())
                     .fail_after_driver_error(&claim, diagnostic, UnixMillis(now() as i64))
                     .await
                 {
                     Ok(exit) => {
+                        cleanup_store.finish();
                         tracing::error!(%run, %error, "Agent Run failed after a driver error");
                         Ok(exit)
                     }
                     Err(failure) => {
+                        if let RunError::PublicationUncertain { publication, .. } = &failure {
+                            self.retain_pending_cleanup(
+                                &session,
+                                cleanup_store,
+                                (**publication).clone(),
+                            )
+                            .await;
+                            cleanup = super::driver_cleanup::ScopeCleanup::Unconfirmed;
+                        } else {
+                            cleanup_store.finish();
+                        }
                         tracing::error!(%run, %error, %failure, "Agent Run failure could not be recorded");
                         Err(error)
                     }
@@ -1478,6 +1514,7 @@ impl Owner {
         let cancelled = self.stop.is_cancelled() || claim.retirement().is_cancelled();
         let mut probe_authority = false;
         let mut pin = false;
+        let mut unconfirmed = false;
         if cancelled {
             tracing::info!(%run, %error, stage, "Agent Run capability probe was cancelled");
             pin = true;
@@ -1494,8 +1531,9 @@ impl Owner {
             let mut recorded = false;
             let mut failure = None;
             let mut attempts = 0;
+            let cleanup = super::cleanup_driver::CleanupStore::acquire(self, session).await;
             loop {
-                match Engine::new(self.durable.clone())
+                match Engine::new(cleanup.store())
                     .fail_after_driver_error(claim, diagnostic.clone(), UnixMillis(now() as i64))
                     .await
                 {
@@ -1526,8 +1564,16 @@ impl Owner {
                 }
             }
             if recorded {
+                cleanup.finish();
                 tracing::error!(%run, %error, stage, "Agent Run reached a terminal state after a capability probe error");
             } else if let Some((failure, transient)) = failure {
+                if let RunError::PublicationUncertain { publication, .. } = &failure {
+                    self.retain_pending_cleanup(session, cleanup, (**publication).clone())
+                        .await;
+                    unconfirmed = true;
+                } else {
+                    cleanup.finish();
+                }
                 if transient && transient_driver_error(&error) {
                     tracing::warn!(
                         %run,
@@ -1551,6 +1597,7 @@ impl Owner {
                     pin = true;
                 }
             } else {
+                cleanup.finish();
                 pin = true;
             }
         }
@@ -1568,7 +1615,12 @@ impl Owner {
                 .insert(session.to_owned(), (run, scheduled_revision));
         }
         drop(runs);
-        (OperationCleanup::Confirmed, probe_authority)
+        let cleanup = if unconfirmed {
+            OperationCleanup::Unconfirmed
+        } else {
+            OperationCleanup::Confirmed
+        };
+        (cleanup, probe_authority)
     }
 
     pub(super) async fn finish_local_probe(

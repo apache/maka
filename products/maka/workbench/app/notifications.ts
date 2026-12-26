@@ -18,7 +18,8 @@
  */
 
 import { cleanup, effect, Notifications, untracked } from 'nsh';
-import { Window } from 'nsh/desktop';
+import { encodeNotificationTarget, parseNotificationTarget } from './notificationActivation';
+import { collapseNotificationPreview, formatNotificationPreview } from './notificationPreview';
 import type { Output } from './host';
 import type { BrowserSession } from './browsing';
 import { ownTitleBar } from './chrome';
@@ -27,12 +28,23 @@ import { sessionStatusCaption } from './sessionStatus';
 
 import {
   collectUnread as collectUnreadCore,
+  filterNotificationSessions,
+  isBotFamilySession,
+  runWithConcurrency,
   type UnreadSummary as GenericUnreadSummary,
 } from './unread';
+export { filterNotificationSessions, isBotFamilySession, runWithConcurrency };
 
 export type BotHead = Pick<
   Output<'agent', 'watchBotOutbox'>,
-  'sessionId' | 'through' | 'readThrough' | 'preview' | 'enabled' | 'isBot'
+  | 'sessionId'
+  | 'activeSessionId'
+  | 'through'
+  | 'readThrough'
+  | 'preview'
+  | 'enabled'
+  | 'isBot'
+  | 'openChoices'
 >;
 export type UnreadSummary = GenericUnreadSummary<BrowserSession>;
 export const collectUnread = collectUnreadCore;
@@ -42,22 +54,17 @@ type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[numbe
 type ReadyNotice = { kind: 'ready'; title: string; body: string };
 type SessionNotice =
   | { kind: 'waiting' }
-  | { kind: 'idle'; terminal?: BrowserSession['lastRunTerminal'] };
+  | { kind: 'idle'; terminal?: BrowserSession['lastRunTerminal']; fallback?: BrowserSession };
 type Notice = ReadyNotice | SessionNotice;
 
-const MAX_PREVIEW_CHARS = 160;
 const READ_TIMEOUT_MS = 2000;
 
 function previewText(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const collapsed = raw.replace(/\s+/g, ' ').trim();
-  if (!collapsed) return null;
-  const chars = [...collapsed];
-  if (chars.length <= MAX_PREVIEW_CHARS) return collapsed;
-  return `${chars
-    .slice(0, MAX_PREVIEW_CHARS - 1)
-    .join('')
-    .trimEnd()}…`;
+  return formatNotificationPreview(raw);
+}
+
+function technicalText(raw: string | null | undefined): string | null {
+  return collapseNotificationPreview(raw);
 }
 
 // sessionRead falls back to serde_json::to_string(failure) only if no human diagnostic exists.
@@ -95,20 +102,18 @@ function waitingBody(record: InteractionRecord): string {
     case 'permissions':
       return labeled(
         tr('Awaiting permission'),
-        previewText(req.request.command?.command) ?? previewText(req.request.reason),
+        technicalText(req.request.command?.command) ?? previewText(req.request.reason),
       );
     case 'service_approval':
       return labeled(
         tr('Waiting for approval'),
-        previewText(req.toolName) ?? previewText(`${req.service}.${req.method}`),
+        technicalText(req.toolName) ?? technicalText(`${req.service}.${req.method}`),
       );
     case 'session_approval':
     case 'client_capability':
       return tr('Waiting for approval');
     case 'form':
       return labeled(tr('Awaiting form'), previewText(req.message));
-    case 'computer_app':
-      return labeled(tr('Awaiting permission'), previewText(req.display.name));
     case 'system_permission': {
       const labels: Record<string, string> = {
         accessibility: tr('Accessibility'),
@@ -117,7 +122,7 @@ function waitingBody(record: InteractionRecord): string {
       const grants = req.grants.map((grant) => labels[grant] ?? grant).join(', ');
       return labeled(
         tr('Awaiting permission'),
-        previewText(grants) ?? previewText(req.application),
+        technicalText(grants) ?? technicalText(req.application),
       );
     }
     default:
@@ -151,7 +156,7 @@ function formatNotice(
   if (state === 'failed') {
     const reason =
       detail.run?.error && !isRawJsonObject(detail.run.error)
-        ? previewText(detail.run.error)
+        ? technicalText(detail.run.error)
         : null;
     return { title: `${title} · ${tr('Failed')}`, body: reason ?? tr('Delivery failed') };
   }
@@ -161,12 +166,24 @@ function formatNotice(
   };
 }
 
-/** Mount once in the desktop's main window. Other surfaces contribute to viewing(). */
+export function watchNotificationPress(open: (rootId: string, sessionId: string) => void) {
+  cleanup(
+    Notifications.on('press', ({ id }) => {
+      const target = parseNotificationTarget(id);
+      if (!target) {
+        console.warn('Invalid notification target');
+        return;
+      }
+      open(target.rootId, target.sessionId);
+    }),
+  );
+}
+
 export function watchNotifications(props: {
   sessions(): readonly BrowserSession[] | null;
   bot(): BotHead | null;
   viewing(sessionId: string): boolean;
-  open(sessionId: string): void;
+  rootId: string;
   readSession(sessionId: string): Promise<SessionDetail | null>;
 }) {
   if (!ownTitleBar) return;
@@ -186,20 +203,15 @@ export function watchNotifications(props: {
     pending.clear();
     cancelInFlight();
   });
-  cleanup(
-    Notifications.on('press', ({ id }) => {
-      Window.get('main')?.focus();
-      props.open(id);
-    }),
-  );
 
-  function show(id: string, title: string, body: string) {
+  function show(sessionId: string, title: string, body: string) {
+    const id = encodeNotificationTarget(props.rootId, sessionId);
     void Notifications.show({ id, title, body, silent: false }).catch((reason) =>
       console.warn('Could not show notification:', reason),
     );
   }
 
-  function resolveAndShow(id: string, notice: SessionNotice) {
+  function resolveAndShow(id: string, notice: SessionNotice, fallback?: BrowserSession) {
     inFlight.get(id)?.cancel();
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -222,8 +234,16 @@ export function watchNotifications(props: {
       cancel();
       if (props.viewing(id)) return;
       const current = seen?.get(id);
-      if (!current || current.archived || current.activity !== notice.kind) return;
-      const formatted = formatNotice(notice, sessionTitle(current, seen), detail);
+      if (current) {
+        if (current.archived || current.activity !== notice.kind) return;
+        const formatted = formatNotice(notice, sessionTitle(current, seen), detail);
+        if (formatted) show(id, formatted.title, formatted.body);
+        return;
+      }
+      // A working session that finished without unread exits active_or_unread: confirm via detail.
+      if (notice.kind !== 'idle' || !fallback || !detail) return;
+      if (detail.session?.archived || detail.session?.activity === 'working') return;
+      const formatted = formatNotice(notice, sessionTitle(fallback, seen), detail);
       if (formatted) show(id, formatted.title, formatted.body);
     });
   }
@@ -235,7 +255,7 @@ export function watchNotifications(props: {
       for (const [id, notice] of pending) {
         if (props.viewing(id)) continue;
         if (notice.kind === 'ready') show(id, notice.title, notice.body);
-        else resolveAndShow(id, notice);
+        else resolveAndShow(id, notice, notice.kind === 'idle' ? notice.fallback : undefined);
       }
     } catch (reason) {
       console.warn('Could not check notification permission:', reason);
@@ -254,7 +274,10 @@ export function watchNotifications(props: {
       connected = false;
       return;
     }
-    const sessions = props.sessions();
+    const rawSessions = props.sessions();
+    const sessions = rawSessions
+      ? filterNotificationSessions(rawSessions, head.sessionId ?? null)
+      : null;
     const previous = seen;
     const queued = pending;
     seen = sessions ? new Map(sessions.map((row) => [row.id, row])) : null;
@@ -266,8 +289,7 @@ export function watchNotifications(props: {
       const priorRow = previous?.get(id);
       const before = priorRow && !priorRow.archived ? priorRow : undefined;
       if (props.viewing(id)) continue;
-      const waitingChild = !before && previous && (session.branch?.side || session.parentSessionId);
-      if (activity === 'waiting' && (waitingChild || (before && before.activity !== activity))) {
+      if (activity === 'waiting' && previous && (!before || before.activity !== activity)) {
         pending.set(id, { kind: 'waiting' });
       } else if (
         activity === 'idle' &&
@@ -285,6 +307,21 @@ export function watchNotifications(props: {
           (session.lastRunTerminal !== 'cancelled' && !(before.hasUnread && !hasUnread)))
       ) {
         pending.set(id, queued.get(id)!);
+      }
+    }
+
+    if (seen && previous) {
+      for (const [id, before] of previous) {
+        if (
+          before.activity !== 'working' ||
+          before.archived ||
+          seen.has(id) ||
+          id === head.sessionId ||
+          props.viewing(id)
+        ) {
+          continue;
+        }
+        pending.set(id, { kind: 'idle', fallback: before });
       }
     }
 
@@ -312,14 +349,14 @@ export function watchNotifications(props: {
     const through = Math.max(prior?.through ?? 0, head.through);
     const readThrough = Math.max(prior?.readThrough ?? 0, head.readThrough);
     const botState = { ...head, through, readThrough };
-    const { count: unread } = collectUnread(sessions, botState);
+    const { count: unread } = collectUnread(rawSessions, botState);
     if (head.isBot && head.sessionId && through > readThrough) {
       if (head.enabled && !props.viewing(head.sessionId)) {
         if (connected && head.through > (prior?.through ?? 0)) {
           pending.set(head.sessionId, {
             kind: 'ready',
-            title: tr('Maka Bot'),
-            body: head.preview,
+            title: tr('Baka'),
+            body: previewText(head.preview) ?? tr('Turn finished'),
           });
         } else if (queued.has(head.sessionId)) {
           pending.set(head.sessionId, queued.get(head.sessionId)!);

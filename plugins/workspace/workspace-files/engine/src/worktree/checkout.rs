@@ -177,7 +177,9 @@ fn metadata(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn reset_candidate(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir_all(path),
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            super::removal::remove_dir_all(path)
+        }
         Ok(_) => Err(invalid(
             "unexpected entry in unpublished worktree allocation",
         )),

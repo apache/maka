@@ -1,8 +1,8 @@
 ---
 title: Accessibility
 description: Making apps work with VoiceOver and TalkBack - labels, roles, states, values, custom actions, grouping and hiding, announcements and focus, text size, and reduced motion.
-order: 48
-group: ui
+order: 120
+group: interaction
 ---
 
 # Accessibility
@@ -12,8 +12,8 @@ NSH renders with native views, so the platforms' assistive technologies (VoiceOv
 ## What you get without doing anything
 
 - **Text is read.** A text element is an accessibility element whose label is its text. A view without a label is read as the texts inside it.
-- **Links and inline views inside text are reached one by one.** With VoiceOver on iOS and macOS, each span of a text that takes presses (a nested `<Text onPress>`, a Markdown link) is a link of its own that activating presses, and the Links rotor moves between them; each inline view inside a text is an element of its own, read in its place in the sentence. On iOS, a text you give a label, a role or a press of its own stays one element.
-- **Pressable views are elements.** A view with a press or long press handler (`.on_press`, `onPress`) is an accessibility element by default, and activating it (double tap with VoiceOver or TalkBack) presses it.
+- **Links and inline views inside text are reached one by one.** With VoiceOver on iOS and macOS, each span of a text that takes presses (a nested `<Text onPress>`, a Markdown link) is a link of its own that activating presses, and the Links rotor moves between them; each inline view inside a text is an element of its own, read in its place in the sentence. On iOS, a text you give a label, a role or a press of its own stays one element. With TalkBack on Android, the Links reading control moves between the links and a double tap opens the one it is on, or the only link of the text; a text is read with the words of its inline views in their places, and each view is also an element of its own after it. On the web, an inline view is read in its place in the sentence too, and a text's name holds the words of its inline views.
+- **Pressable views are elements.** A view with a press or long press handler (`.on_press`, `onPress`) is an accessibility element by default, and activating it (double tap with VoiceOver or TalkBack) presses it. `.accessible(false)` (`accessible={false}`) makes such a view no element when its presses are reached another way, such as a text area drawn by the app that places a caret: what it holds is still read.
 - **Inputs are text fields**, with their placeholder, value and keyboard.
 - **Text follows the user's size setting.** See [Text size](#text-size).
 
@@ -143,7 +143,7 @@ view()
     )
 ```
 
-The state is `AccessibilityState { disabled, selected, checked: Option<Checked>, busy, expanded, pressed: Option<Checked>, current: Option<AccessibilityCurrent>, has_popup, invalid }` in Rust and `{ disabled?, selected?, checked?: boolean | "mixed", busy?, expanded?, pressed?: boolean | "mixed", current?: boolean | "page" | "step" | "location" | "date" | "time", hasPopup?, invalid? }` in TSX. `pressed` makes a button a toggle button (ARIA's `aria-pressed`); `current` marks the current item of a set (ARIA's `aria-current`): a pagination's page, a wizard's step; `hasPopup` marks the trigger of a popup, a menu or a list (ARIA's `aria-haspopup`), whose `expanded` says whether it is open, where an `expanded` element without it is a disclosure that shows its content in place (`Popover`, `Menu`, `HoverCard`, `Select`, `Combobox` and `DatePicker` set it on their triggers); `invalid` marks content that does not pass the app's checks (ARIA's `aria-invalid`): a field whose text was rejected, a required select left empty. Screen readers read it with the element, and `aria-invalid:` classes style it. `disabled` is also implied by disabling the view (`.disabled(..)`, `disabled`). `accessibilityValue` with `min`, `max` and `now` is read as a percentage; with `text` it is read as given ("3 of 10", "Medium").
+The state is `AccessibilityState { disabled, selected, checked: Option<Checked>, busy, expanded, pressed: Option<Checked>, current: Option<AccessibilityCurrent>, has_popup, invalid }` in Rust and `{ disabled?, selected?, checked?: boolean | "mixed", busy?, expanded?, pressed?: boolean | "mixed", current?: boolean | "page" | "step" | "location" | "date" | "time", hasPopup?, invalid? }` in TSX. `pressed` makes a button a toggle button (ARIA's `aria-pressed`); on the web, where ARIA has no selected state for a button, a `selected` button is read as pressed, and one that starts off is read as a toggle button from the first time it is selected (set `pressed` to have it read so from the start); `current` marks the current item of a set (ARIA's `aria-current`): a pagination's page, a wizard's step; `hasPopup` marks the trigger of a popup, a menu or a list (ARIA's `aria-haspopup`), whose `expanded` says whether it is open, where an `expanded` element without it is a disclosure that shows its content in place (`Popover`, `Menu`, `HoverCard`, `Select`, `Combobox` and `DatePicker` set it on their triggers); `invalid` marks content that does not pass the app's checks (ARIA's `aria-invalid`): a field whose text was rejected, a required select left empty. Screen readers read it with the element, and `aria-invalid:` classes style it. `disabled` is also implied by disabling the view (`.disabled(..)`, `disabled`). `accessibilityValue` with `min`, `max` and `now` is read as a percentage; with `text` it is read as given ("3 of 10", "Medium").
 
 On iOS and Android, NSH supplies the words read for the states the system has no words of its own for (checked, mixed, expanded, collapsed, current, invalid). They are in the language the app's text shows in ([I18n](./i18n.md)), including one `setLocale` picks, and change with it: English, Chinese (simplified and traditional), Japanese or Korean. Other platforms read the states in the screen reader's own words.
 
@@ -347,7 +347,9 @@ view()
     .child(text("$120"))
 ```
 
-A labelled container stays a container: the label of a `"list"`, `"listbox"`, `"group"`, `"toolbar"`, `"radiogroup"`, `"tablist"`, `"navigation"`, `"region"` or `"dialog"` names what the screen reader moves into, and the elements inside are still reached one by one. VoiceOver also says where a list starts and ends. Make the container accessible only when it should be read as a whole.
+A labelled container stays a container: the label of a `"list"`, `"listbox"`, `"group"`, `"toolbar"`, `"radiogroup"`, `"tablist"`, `"navigation"`, `"region"`, `"dialog"`, `"table"`, `"grid"`, `"alert"` or `"status"` names what the screen reader moves into, and the elements inside are still reached one by one. A labelled alert, status, table or grid with nothing inside to read is read by its label. VoiceOver also says where a list starts and ends. Make the container accessible only when it should be read as a whole.
+
+A button is read as one element, as on the web, where a button's content is presentational. A view with the `"button"` role (or one that takes presses) reads the texts inside it as its name; with an `accessibilityLabel`, the label is its name and those texts are not read at all. Buttons nested inside it stay elements of their own. So in a clickable card that holds other buttons, either leave out the label, so its texts name it, or put everything the user needs to hear in the label.
 
 Hide what adds nothing: decorative images, dividers, an icon next to a text that already says the same.
 
@@ -363,7 +365,7 @@ In Rust, the prelude reports the user's settings and talks to the screen reader:
 
 | Member | Description |
 |---|---|
-| `screenReaderEnabled()` | Whether VoiceOver or TalkBack runs (reactive). |
+| `screenReaderEnabled()` | Whether a screen reader runs (reactive): VoiceOver, TalkBack, and on Windows one that sets the system's screen reader flag (Narrator, NVDA, JAWS). |
 | `reduceMotion()` | Whether the user asked for less motion (reactive). |
 | `announce(message)` | The screen reader reads `message`. |
 | `setAccessibilityFocus(ref)` | Moves the screen reader's focus to a view. |

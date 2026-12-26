@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{OpenChangeReason, SelectEntry, SelectEvent, SelectItem, select};
+use nsh_base::{OpenChangeReason, SelectEntry, SelectEvent, SelectGroup, SelectItem, select};
 use nsh_core::{
     AccessibilityRole, AccessibilityState, Bounds, Command, MountItem, NodeId, Size, ViewProps,
     platform::{Idiom, Os},
@@ -55,6 +55,8 @@ struct HarnessProps {
     controlled_query: bool,
     /// What each opening's query starts with (`defaultQuery`).
     default_query: Option<String>,
+    /// A 40-point `header` that says `Choose food`.
+    header: bool,
 }
 
 fn fruits() -> Vec<SelectItem> {
@@ -93,6 +95,7 @@ fn props(items: Vec<SelectItem>) -> HarnessProps {
         space: None,
         controlled_query: false,
         default_query: None,
+        header: false,
     }
 }
 
@@ -144,6 +147,13 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             SelectItem::new("celery", "Celery"),
         ])
     });
+    on_key("f2", move |_| {
+        items.set(vec![
+            SelectItem::new("mango", "Mango"),
+            SelectItem::new("kiwi", "Kiwi"),
+            SelectItem::new("apple", "Apple"),
+        ])
+    });
     on_key("f3", move |_| {
         items.set(vec![
             SelectItem::new("apple", "Apple"),
@@ -159,6 +169,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let follow = props.follow;
     let refuse_press_outside = props.refuse_press_outside;
     let mut el = select()
+        .test_id("sel")
         .items(items)
         .searchable(searchable)
         .disabled(disabled)
@@ -167,9 +178,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .search_accessibility_label("Search food")
         .search_test_id("food-search")
         .accessibility_label("Food")
+        .app_class("disabled:opacity-50")
         .trigger(
             view()
                 .test_id("trigger")
+                .app_class("disabled:opacity-50")
                 .accessibility_state(move || AccessibilityState {
                     invalid: invalid.get(),
                     busy,
@@ -183,6 +196,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .cleanable(props.cleanable)
         .clear_button(text("Clear"))
         .clear_button_accessibility_label("Clear food")
+        .clear_button_class("disabled:opacity-50")
         .item_class("focus:opacity-50")
         .render_item(|e: &SelectEntry| text(e.title.clone()))
         .on_change(move |v: &Option<SharedString>| {
@@ -224,6 +238,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     }
     if let Some(q) = props.default_query.clone() {
         el = el.default_query(SharedString::from(q));
+    }
+    if props.header {
+        el = el.header(
+            view()
+                .test_id("header")
+                .h(px(40.0))
+                .child(text("Choose food")),
+        );
     }
     view()
         .pt(px(100.0))
@@ -334,6 +356,18 @@ impl App {
             .map(|(id, _)| *id)
             .max()
             .unwrap_or_else(|| panic!("no {role:?}"))
+    }
+
+    /// The bounds of the view `selector` names, on the screen.
+    fn bounds(&self, selector: &str) -> Bounds<Points> {
+        let id = self.app.screen().id(selector).unwrap();
+        self.app
+            .screen()
+            .layout_nodes()
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.bounds)
+            .unwrap_or_else(|| panic!("`{selector}` is not laid out"))
     }
 
     fn trigger(&self) -> ViewProps {
@@ -1208,6 +1242,39 @@ fn search_filters_the_items_and_their_sections() {
 }
 
 #[test]
+fn search_matches_item_keywords_and_drops_empty_sections() {
+    let items = vec![
+        SelectItem::new("apple", "Apple")
+            .group("Fruits")
+            .keywords(["orchard", "Honeycrisp"]),
+        SelectItem::new("carrot", "Carrot")
+            .group("Vegetables")
+            .keywords(["root", "orange"]),
+        SelectItem::new("rice", "Rice").keywords(["grain"]),
+    ];
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(items)
+    });
+    app.open_list();
+    app.type_text("Search", "ROOT").unwrap();
+    app.see_row(">Carrot");
+    app.see("Vegetables");
+    assert!(!app.shows("Apple"));
+    assert!(!app.shows("Fruits"));
+    assert!(!app.shows("Rice"));
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: carrot");
+
+    app.open_list();
+    app.type_text("Search", "grain").unwrap();
+    app.see_row(">Rice");
+    assert!(!app.shows("Carrot"));
+    assert!(!app.shows("Vegetables"));
+}
+
+#[test]
 fn typing_in_the_search_field_is_reported_and_a_new_opening_is_not() {
     let mut app = desktop(HarnessProps {
         searchable: true,
@@ -1352,6 +1419,47 @@ fn a_search_keystroke_in_a_long_list_sends_only_the_rows_in_view() {
     assert!(items < 600, "{items} mount items for a keystroke");
 }
 
+/// The header is the popup's or sheet's first child, above the search field
+/// and outside the rows' scroll view: a list taller than its room shrinks
+/// under it.
+#[test]
+fn the_header_stays_above_the_search_field_and_a_long_list() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = start_on(
+            HarnessProps {
+                header: true,
+                searchable: true,
+                ..props(many(200))
+            },
+            os,
+            idiom,
+            false,
+        );
+        assert!(!app.shows("Choose food"));
+        app.open_list();
+        app.see("Item 0");
+        app.wait(Duration::from_millis(400)).unwrap();
+        let header = app.bounds("id:header");
+        let search = app.bounds("id:food-search");
+        let list = app.bounds("role:listbox");
+        assert_eq!(header.size.height, px(40.0), "{os:?}: it keeps its height");
+        assert_eq!(header.bottom(), search.origin.y, "{os:?}");
+        assert!(search.bottom() <= list.origin.y, "{os:?}");
+        assert!(
+            list.bottom() <= px(844.0),
+            "{os:?}: the list fits: {list:?}"
+        );
+        // It shows with no row too, and again at the next opening.
+        app.type_text("id:food-search", "zzz").unwrap();
+        app.see("No match");
+        assert!(app.shows("Choose food"));
+        app.back().unwrap();
+        app.gone("text:Choose food");
+        app.open_list();
+        app.see("Choose food");
+    }
+}
+
 // 7. Typeahead.
 
 #[test]
@@ -1374,6 +1482,38 @@ fn typeahead_jumps_to_the_next_title_starting_with_what_was_typed() {
     app.wait(Duration::from_millis(1100)).unwrap();
     app.key("r");
     app.see_row(">Rice");
+}
+
+#[test]
+fn typeahead_matches_title_only_and_ignores_keywords() {
+    let items = vec![
+        SelectItem::new("apple", "Apple").keywords(["orchard"]),
+        SelectItem::new("carrot", "Carrot").keywords(["root"]),
+        SelectItem::new("plum", "Plum"),
+    ];
+    let mut app = focused(props(items));
+    // Closed trigger: a keyword's initial chooses nothing; a title's does.
+    app.key("o");
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: none");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("r");
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: none");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("c");
+    app.see("Value: carrot");
+
+    // Open list without search: a keyword's initial leaves the highlight.
+    app.key("down");
+    app.see_row(">Carrot ✓");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("o");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Carrot"));
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("p");
+    app.see_row(">Plum");
 }
 
 #[test]
@@ -1585,6 +1725,26 @@ fn on_macos_the_chosen_item_opens_over_the_trigger() {
     // With nothing chosen there is no row to lay over it: below.
     let frame = popup_frame_on(Os::MacOs, props(fruits()));
     assert_eq!(frame.origin.y, px(130.0), "{frame:?}");
+}
+
+/// The header's height counts: the chosen row still lies over the trigger,
+/// the popup starting higher by the header.
+#[test]
+fn a_header_keeps_the_chosen_item_over_the_trigger_on_macos() {
+    let mut app = desktop(HarnessProps {
+        value: Some("apple".into()),
+        header: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    app.see_row(">Apple ✓");
+    let row = app.bounds("role:option[Apple]");
+    let trigger = app.bounds("id:trigger");
+    // Within the rounding to whole points.
+    let off = row.center().y.0 - trigger.center().y.0;
+    assert!(off.abs() < 1.0, "{row:?} {trigger:?}");
+    // Its section's title is between them.
+    assert!(app.bounds("id:header").bottom() < row.origin.y);
 }
 
 #[test]
@@ -1960,6 +2120,21 @@ fn the_highlight_follows_its_item_when_the_items_change() {
 }
 
 #[test]
+fn the_highlight_follows_the_replacement_item_after_same_index_fallback() {
+    let mut app = focused(props(fruits()));
+    app.key("down");
+    app.see_row(">Apple");
+    // Apple is removed; the fallback lands on the same index 0 (Kiwi).
+    app.key("f5");
+    app.see_row(">Kiwi");
+    // A subsequent update moves Kiwi to index 1 and reintroduces Apple at index 2.
+    // The highlight must follow Kiwi, not jump back to the stale Apple value.
+    app.key("f2");
+    app.see("Mango");
+    app.see_row(">Kiwi");
+}
+
+#[test]
 fn items_arriving_for_a_query_that_matched_none_highlight_the_first_match() {
     let mut app = desktop(HarnessProps {
         searchable: true,
@@ -2295,6 +2470,823 @@ fn render_item_content_is_held_to_its_row() {
         assert!(
             inner.origin.x.0 + inner.size.width.0 <= row.origin.x.0 + row.size.width.0 - 12.0 + 0.5,
             "{id}: {inner:?} in {row:?}"
+        );
+    }
+}
+
+fn assert_select_disabled(app: &mut App, disabled: bool, with_clear: bool) {
+    let expected_opacity = if disabled { 0.5 } else { 1.0 };
+    let selectors: &[&str] = if with_clear {
+        &["id:sel", "id:trigger", "role:button[Clear food]"]
+    } else {
+        &["id:sel", "id:trigger"]
+    };
+    for sel in selectors {
+        let opacity = app.screen().view_style(sel).unwrap().unwrap().opacity;
+        assert!(
+            (opacity - expected_opacity).abs() < 0.01,
+            "{sel}: opacity {opacity}"
+        );
+        assert_eq!(app.screen().enabled(sel).unwrap(), !disabled, "{sel}");
+    }
+    if disabled {
+        for sel in selectors {
+            assert!(
+                app.press(sel).is_err(),
+                "{sel} should reject press while disabled"
+            );
+        }
+        assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_disabled_select_disables_its_root_and_parts() {
+    let mut app = desktop(HarnessProps {
+        disabled: true,
+        cleanable: true,
+        value: Some("apple".into()),
+        ..props(fruits())
+    });
+    assert_select_disabled(&mut app, true, true);
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: apple");
+}
+
+#[test]
+fn toggling_disabled_updates_select_root_and_restores_selection() {
+    let mut app = desktop(props(fruits()));
+    assert_select_disabled(&mut app, false, false);
+
+    app.key("f10");
+    app.settle();
+    assert_select_disabled(&mut app, true, false);
+
+    app.key("f10");
+    app.settle();
+    assert_select_disabled(&mut app, false, false);
+
+    app.press("id:sel").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press("role:option[Carrot]").unwrap();
+    app.gone("role:listbox");
+    app.see("Value: carrot");
+}
+
+// 14. Desktop popup width: at least as wide as the trigger, expanding for wider
+// items, bounded by available room and explicit popup width constraints.
+
+#[derive(Clone, PartialEq, Props)]
+struct PopupWidthProps {
+    items: Vec<SelectItem>,
+    trigger_width: f32,
+    value: Option<String>,
+    cover: Option<bool>,
+    popup_class: Option<String>,
+    popup_max_w: Option<f32>,
+    popup_w: Option<f32>,
+    margin: f32,
+    custom_render: bool,
+    renders: Option<u32>,
+    placement: Option<Placement>,
+}
+
+#[component]
+fn PopupWidthSelect(props: PopupWidthProps) -> impl IntoElement {
+    let mut el = select()
+        .items(props.items.clone())
+        .default_open(true)
+        .accessibility_label("Width")
+        .margin(px(props.margin))
+        .trigger(
+            view()
+                .test_id("trigger")
+                .w(px(props.trigger_width))
+                .h(px(30.0))
+                .child(text("All")),
+        );
+    if let Some(value) = props.value.clone() {
+        el = el.default_value(SharedString::from(value));
+    }
+    if let Some(cover) = props.cover {
+        el = el.cover(cover);
+    }
+    if let Some(placement) = props.placement {
+        el = el.placement(placement);
+    }
+    if let Some(class) = props.popup_class.clone() {
+        el = el.popup_class(SharedString::from(class));
+    }
+    if props.popup_w.is_some() || props.popup_max_w.is_some() {
+        let popup_w = props.popup_w;
+        let popup_max_w = props.popup_max_w;
+        el = el.popup_style(move |mut s| {
+            if let Some(w) = popup_w {
+                s = s.w(px(w));
+            }
+            if let Some(m) = popup_max_w {
+                s = s.max_w(px(m));
+            }
+            s
+        });
+    }
+    if props.custom_render {
+        let renders = props.renders;
+        el = el
+            .item_class("px-2 py-1")
+            .render_item(move |e: &SelectEntry| {
+                if let Some(run) = renders {
+                    RENDERS.lock().unwrap()[run as usize] += 1;
+                }
+                view()
+                    .test_id(&format!("row-{}", e.value))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(view().size(px(16.0)))
+                    .child(
+                        text(e.title.clone())
+                            .test_id(&format!("label-{}", e.value))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1),
+                    )
+                    .child(view().size(px(16.0)))
+            })
+            .render_group(|g: &SelectGroup| {
+                view()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .child(text(g.title.clone()).test_id("group-heading"))
+            });
+    } else if let Some(run) = props.renders {
+        el = el.render_item(move |e: &SelectEntry| {
+            RENDERS.lock().unwrap()[run as usize] += 1;
+            text(e.title.clone())
+        });
+    }
+    view().pt(px(100.0)).pl(px(40.0)).child(el)
+}
+
+/// Starts `PopupWidthSelect` on `os` (desktop) in `viewport`, waits for
+/// `wait_for`, and returns `(app, popup_frame, trigger_frame)`.
+fn start_popup_width(
+    props: PopupWidthProps,
+    os: Os,
+    viewport: Size<Points>,
+    wait_for: &str,
+) -> (Headless, Bounds<Points>, Bounds<Points>) {
+    let frames = Arc::new(Mutex::new(HashMap::<NodeId, Bounds<Points>>::new()));
+    let parents = Arc::new(Mutex::new(HashMap::<NodeId, NodeId>::new()));
+    let mut config = EngineConfig {
+        viewport,
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PopupWidthSelect>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = os;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let (into_frames, into_parents) = (frames.clone(), parents.clone());
+    app.observe(move |_, batch| {
+        let mut f = into_frames.lock().unwrap();
+        let mut p = into_parents.lock().unwrap();
+        for item in &batch.items {
+            match *item {
+                MountItem::Frame { id, frame } => {
+                    f.insert(id, frame);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    p.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for(wait_for).unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    let list = app.screen().id("role:listbox").unwrap();
+    let trigger = app.screen().layout("id:trigger").unwrap().unwrap().bounds;
+    let popup = {
+        let popup_id = parents.lock().unwrap()[&list];
+        frames.lock().unwrap()[&popup_id]
+    };
+    (app, popup, trigger)
+}
+
+fn popup_width_props(items: Vec<SelectItem>, trigger_width: f32) -> PopupWidthProps {
+    PopupWidthProps {
+        items,
+        trigger_width,
+        value: None,
+        cover: None,
+        popup_class: None,
+        popup_max_w: None,
+        popup_w: None,
+        margin: 0.0,
+        custom_render: false,
+        renders: None,
+        placement: None,
+    }
+}
+
+#[test]
+fn desktop_popup_is_at_least_trigger_width_and_expands_for_wider_items() {
+    let viewport = Size::new(px(800.0), px(600.0));
+    let short_items = vec![
+        SelectItem::new("all", "All"),
+        SelectItem::new("open", "Open"),
+    ];
+    let (_, popup, trigger) = start_popup_width(
+        popup_width_props(short_items, 180.0),
+        Os::Windows,
+        viewport,
+        "role:option[Open]",
+    );
+    assert_eq!(trigger.size.width, px(180.0));
+    assert_eq!(
+        popup.size.width,
+        px(180.0),
+        "short items keep the trigger's width: {popup:?}"
+    );
+
+    let wide_title = "In Progress — Waiting for Final Review";
+    let wide_items = vec![
+        SelectItem::new("all", "All"),
+        SelectItem::new("review", wide_title),
+    ];
+    for (os, value, cover) in [
+        (Os::Windows, None, Some(false)),
+        (Os::MacOs, Some("all".to_owned()), Some(true)),
+    ] {
+        let (app, popup, trigger) = start_popup_width(
+            PopupWidthProps {
+                value,
+                cover,
+                ..popup_width_props(wide_items.clone(), 60.0)
+            },
+            os,
+            viewport,
+            &format!("role:option[{wide_title}]"),
+        );
+        assert_eq!(trigger.size.width, px(60.0));
+        assert!(
+            popup.size.width > px(150.0),
+            "{os:?}: popup expands beyond a narrow trigger to fit longer items: {popup:?}"
+        );
+        assert!(
+            popup.size.width <= viewport.width,
+            "{os:?}: popup stays within viewport: {popup:?}"
+        );
+        let short_row = app
+            .screen()
+            .layout("role:option[All]")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let long_row = app
+            .screen()
+            .layout(&format!("role:option[{wide_title}]"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            (long_row.size.height.0 - short_row.size.height.0).abs() <= 1.0,
+            "{os:?}: wide item stays on a single line without wrapping: short={short_row:?} long={long_row:?}"
+        );
+        if cover == Some(true) {
+            let trigger_mid = trigger.origin.y.0 + trigger.size.height.0 / 2.0;
+            let row_mid = short_row.origin.y.0 + short_row.size.height.0 / 2.0;
+            assert!(
+                (trigger_mid - row_mid).abs() <= 1.0,
+                "cover aligns the selected row over the trigger while widened: trigger={trigger:?} row={short_row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn desktop_popup_expands_for_render_item_and_group_headers() {
+    let viewport = Size::new(px(800.0), px(600.0));
+    let wide_title = "Anthropic Claude Sonnet 4.5 (20250929)";
+    let items = vec![
+        SelectItem::new("a", "All").group("Models"),
+        SelectItem::new("b", wide_title).group("Models"),
+    ];
+    let (_, plain_popup, _) = start_popup_width(
+        popup_width_props(items.clone(), 60.0),
+        Os::Windows,
+        viewport,
+        &format!("role:option[{wide_title}]"),
+    );
+    let (app, custom_popup, _) = start_popup_width(
+        PopupWidthProps {
+            popup_class: Some("p-1".into()),
+            custom_render: true,
+            ..popup_width_props(items, 60.0)
+        },
+        Os::Windows,
+        viewport,
+        &format!("role:option[{wide_title}]"),
+    );
+    // Custom renderItem adds 16px leading box + 8px gap + 8px gap + 16px
+    // trailing box + 16px item px-2 + 8px popup p-1 = 72px over plain text.
+    assert!(
+        custom_popup.size.width >= plain_popup.size.width + px(60.0),
+        "custom renderItem icons, gaps and padding widen the popup: plain={plain_popup:?} custom={custom_popup:?}"
+    );
+    let label = app.screen().layout("id:label-b").unwrap().unwrap().bounds;
+    assert!(
+        label.size.width >= plain_popup.size.width - px(2.0),
+        "flex-1 label inside renderItem is not truncated: label={label:?} plain={plain_popup:?}"
+    );
+
+    // A group header wider than every item also widens the popup.
+    let header_items = vec![
+        SelectItem::new("a", "A").group("A Very Descriptive Section Heading Label"),
+        SelectItem::new("b", "B").group("A Very Descriptive Section Heading Label"),
+    ];
+    let (_, header_popup, _) = start_popup_width(
+        PopupWidthProps {
+            custom_render: true,
+            ..popup_width_props(header_items, 60.0)
+        },
+        Os::Windows,
+        viewport,
+        "id:group-heading",
+    );
+    assert!(
+        header_popup.size.width > px(160.0),
+        "wide group header expands the popup beyond a narrow trigger: {header_popup:?}"
+    );
+}
+
+#[test]
+fn desktop_popup_respects_explicit_width_constraints_and_viewport_room() {
+    let viewport = Size::new(px(390.0), px(600.0));
+    let items = vec![
+        SelectItem::new("short", "Short"),
+        SelectItem::new("long", LONG),
+    ];
+
+    // Bounded by available viewport room (minus margins on both sides).
+    let (_, room_popup, _) = start_popup_width(
+        PopupWidthProps {
+            margin: 8.0,
+            ..popup_width_props(items.clone(), 60.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert!(
+        room_popup.size.width > px(60.0) && room_popup.size.width <= px(374.0),
+        "popup expands up to viewport room minus margins: {room_popup:?}"
+    );
+    assert!(
+        room_popup.origin.x >= px(8.0) && room_popup.origin.x + room_popup.size.width <= px(382.0),
+        "popup stays inside the margin area: {room_popup:?}"
+    );
+
+    // Explicit `popupStyle` `maxWidth` caps expansion.
+    let (_, capped_style, _) = start_popup_width(
+        PopupWidthProps {
+            popup_max_w: Some(180.0),
+            ..popup_width_props(items.clone(), 60.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(
+        capped_style.size.width,
+        px(180.0),
+        "explicit popupStyle maxWidth caps popup width: {capped_style:?}"
+    );
+
+    // Explicit `popupClass` `max-w-*` caps expansion.
+    let (_, capped_class, _) = start_popup_width(
+        PopupWidthProps {
+            popup_class: Some("max-w-[200px]".into()),
+            ..popup_width_props(items.clone(), 60.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(
+        capped_class.size.width,
+        px(200.0),
+        "explicit popupClass max-w-* caps popup width: {capped_class:?}"
+    );
+
+    // Explicit `popupStyle` `width` fixes popup width.
+    let (_, fixed_style, _) = start_popup_width(
+        PopupWidthProps {
+            popup_w: Some(150.0),
+            ..popup_width_props(items.clone(), 60.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(
+        fixed_style.size.width,
+        px(150.0),
+        "explicit popupStyle width fixes popup width: {fixed_style:?}"
+    );
+
+    // No width of its own: the trigger's, whatever the items.
+    let (_, as_trigger, _) = start_popup_width(
+        PopupWidthProps {
+            popup_class: Some("w-0".into()),
+            ..popup_width_props(items, 60.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(as_trigger.size.width, px(60.0), "`w-0`: {as_trigger:?}");
+}
+
+#[test]
+fn desktop_popup_keeps_the_triggers_width_as_a_floor() {
+    let viewport = Size::new(px(390.0), px(600.0));
+    let items = vec![SelectItem::new("short", "Short")];
+    // An app's own floor (shadcn/ui's `min-w-32`) under the trigger's.
+    let (_, popup, _) = start_popup_width(
+        PopupWidthProps {
+            popup_class: Some("min-w-[80px] p-1 border".into()),
+            ..popup_width_props(items.clone(), 240.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(popup.size.width, px(240.0), "a lower `min-w`: {popup:?}");
+    // Narrower where the app says so.
+    let (_, popup, _) = start_popup_width(
+        PopupWidthProps {
+            popup_class: Some("min-w-0 w-[120px]".into()),
+            ..popup_width_props(items.clone(), 240.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(popup.size.width, px(120.0), "`min-w-0`: {popup:?}");
+    // Beside a trigger that leaves no room there it goes over the trigger.
+    let (_, popup, _) = start_popup_width(
+        PopupWidthProps {
+            placement: Some(Placement::Right),
+            ..popup_width_props(items, 340.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(popup.size.width, px(340.0), "no room beside it: {popup:?}");
+}
+
+#[test]
+fn large_select_with_wide_items_stays_virtualized_while_expanding() {
+    let run = new_run();
+    let items: Vec<SelectItem> = (0..5000)
+        .map(|i| {
+            SelectItem::new(
+                format!("item-{i}"),
+                format!("Option {i} — Extended description label"),
+            )
+        })
+        .collect();
+    let (_, popup, _) = start_popup_width(
+        PopupWidthProps {
+            renders: Some(run),
+            ..popup_width_props(items, 60.0)
+        },
+        Os::Windows,
+        Size::new(px(800.0), px(400.0)),
+        "role:option[Option 0 — Extended description label]",
+    );
+    let rendered = renders_of(run);
+    assert!(
+        popup.size.width > px(160.0),
+        "large select expands to fit visible wide items: {popup:?}"
+    );
+    assert!(
+        rendered < 100,
+        "large select stays virtualized (only {rendered} rows rendered out of 5000)"
+    );
+}
+
+#[test]
+fn scrolling_a_long_list_to_a_wider_row_keeps_popup_width_stable() {
+    let wide_title = "Item 150 — Extremely Long Option Title Only Visible After Scrolling";
+    let items: Vec<SelectItem> = (0..200)
+        .map(|i| {
+            let title = if i == 150 {
+                wide_title.to_owned()
+            } else {
+                format!("Item {i}")
+            };
+            SelectItem::new(format!("item-{i}"), title)
+        })
+        .collect();
+    let frames = Arc::new(Mutex::new(HashMap::<NodeId, Bounds<Points>>::new()));
+    let parents = Arc::new(Mutex::new(HashMap::<NodeId, NodeId>::new()));
+    let props = popup_width_props(items, 60.0);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PopupWidthSelect>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let (into_frames, into_parents) = (frames.clone(), parents.clone());
+    app.observe(move |_, batch| {
+        let mut f = into_frames.lock().unwrap();
+        let mut p = into_parents.lock().unwrap();
+        for item in &batch.items {
+            match *item {
+                MountItem::Frame { id, frame } => {
+                    f.insert(id, frame);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    p.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("role:option[Item 0]").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+
+    let list = app.screen().id("role:listbox").unwrap();
+    let popup_id = parents.lock().unwrap()[&list];
+    let initial_width = frames.lock().unwrap()[&popup_id].size.width;
+    let wide_selector = format!("role:option[{wide_title}]");
+    assert!(
+        app.screen().id(&wide_selector).is_err(),
+        "item 150 is not mounted before scrolling"
+    );
+
+    // Scroll down until item 150 mounts into view.
+    let mut mounted_wide = false;
+    for _ in 0..30 {
+        app.scroll("role:listbox", px(200.0)).unwrap();
+        app.idle(Duration::from_millis(50)).unwrap();
+        if app.screen().id(&wide_selector).is_ok() {
+            mounted_wide = true;
+            break;
+        }
+    }
+    assert!(mounted_wide, "scrolling reached and mounted item 150");
+    let after_scroll_width = frames.lock().unwrap()[&popup_id].size.width;
+    assert_eq!(
+        after_scroll_width, initial_width,
+        "popup width must stay stable while scrolling to a wider row: before={initial_width:?} after={after_scroll_width:?}"
+    );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PositionProps {
+    top: f32,
+    items: usize,
+    cover: Option<bool>,
+    default_value: Option<String>,
+    presentation: nsh_base::MenuPresentation,
+}
+
+#[component]
+fn PositionedSelect(props: PositionProps) -> impl IntoElement {
+    let pos = signal(None::<(Placement, Bounds<Points>, Size<Points>)>);
+    let mut el = select()
+        .items(many(props.items))
+        .presentation(props.presentation)
+        .accessibility_label("Food")
+        .render_item(|e: &SelectEntry| view().h(px(30.0)).child(text(e.title.clone())))
+        .trigger(
+            view()
+                .test_id("trigger")
+                .w(px(160.0))
+                .h(px(30.0))
+                .child(text("Pick")),
+        )
+        .on_position(move |e: &SelectEvent| {
+            if let SelectEvent::Position(placement, bounds, available) = e {
+                pos.set(Some((*placement, *bounds, *available)));
+            }
+        })
+        .w(px(160.0));
+    if let Some(cover) = props.cover {
+        el = el.cover(cover);
+    }
+    if let Some(value) = props.default_value {
+        el = el.default_value(SharedString::from(value));
+    }
+    view().pt(px(props.top)).pl(px(20.0)).child(el).child(
+        view()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .child(text(move || match pos.get() {
+                None => "Pos: none".to_owned(),
+                Some((placement, bounds, available)) => format!(
+                    "Pos: {:?} {},{} {}x{} avail={}x{} held={}",
+                    placement,
+                    bounds.origin.x.0.round() as i32,
+                    bounds.origin.y.0.round() as i32,
+                    bounds.size.width.0.round() as i32,
+                    bounds.size.height.0.round() as i32,
+                    available.width.0.round() as i32,
+                    available.height.0.round() as i32,
+                    bounds.size.height <= available.height + px(0.5),
+                ),
+            })),
+    )
+}
+
+fn start_positioned_select(props: PositionProps, height: f32, os: Os, idiom: Idiom) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(height)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PositionedSelect>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:Pick").unwrap();
+    app
+}
+
+#[test]
+fn on_position_reports_placement_bounds_and_available_room() {
+    // Opens below the trigger (20, 40, 160 × 30) in a 390 × 300 window:
+    // 20 rows (600 pt) are clamped to the 230 pt room below, verifying both
+    // internal `room` max-height and the forwarded `SelectEvent::Position`.
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 40.0,
+            items: 20,
+            cover: None,
+            default_value: None,
+            presentation: nsh_base::MenuPresentation::Auto,
+        },
+        300.0,
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    assert!(app.shows("Pos: none"));
+    app.press("role:combobox").unwrap();
+    app.wait_for("text:Pos: Bottom 20,70 160x230 avail=390x230 held=true")
+        .unwrap();
+
+    // Near the bottom of a 390 × 400 window (trigger at y = 330..360):
+    // 6 rows (180 pt) fit only above, so it flips to Top.
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 330.0,
+            items: 6,
+            cover: None,
+            default_value: None,
+            presentation: nsh_base::MenuPresentation::Auto,
+        },
+        400.0,
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    app.press("role:combobox").unwrap();
+    app.wait_for("text:Pos: Top 20,150 160x180 avail=390x330 held=true")
+        .unwrap();
+}
+
+#[test]
+fn on_position_fires_with_cover_and_preserves_item_alignment() {
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 200.0,
+            items: 6,
+            cover: Some(true),
+            default_value: Some("item3".into()),
+            presentation: nsh_base::MenuPresentation::Auto,
+        },
+        844.0,
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    // Item 3 sits 90 pt below the popup's top, so covering the trigger at
+    // y = 200 puts the popup's origin at y = 110 (< 200).
+    app.wait_until("covered position reported", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| {
+            let Some(rest) = t.strip_prefix("Pos: ") else {
+                return false;
+            };
+            let mut parts = rest.split_whitespace();
+            let _placement = parts.next();
+            let Some(origin) = parts.next() else {
+                return false;
+            };
+            let Some((x, y)) = origin.split_once(',') else {
+                return false;
+            };
+            x == "20" && y.parse::<i32>().is_ok_and(|y| y < 200)
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn on_position_does_not_fire_in_sheet_presentation() {
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 40.0,
+            items: 3,
+            cover: None,
+            default_value: None,
+            presentation: nsh_base::MenuPresentation::Sheet,
+        },
+        844.0,
+        Os::Ios,
+        Idiom::Phone,
+    );
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Pos: none"));
+
+    // Popover presentation on a phone reports its anchored popup position.
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 40.0,
+            items: 3,
+            cover: None,
+            default_value: None,
+            presentation: nsh_base::MenuPresentation::Popover,
+        },
+        844.0,
+        Os::Ios,
+        Idiom::Phone,
+    );
+    app.press("role:combobox").unwrap();
+    app.wait_for("text:Pos: Bottom 20,70 160x90 avail=390x774 held=true")
+        .unwrap();
+}
+
+const WIDE: &str = "A much longer title than the trigger";
+
+/// #7287: a select whose popup is `w(auto())` on a 60 pt trigger.
+#[component]
+fn AutoWidthSelect() -> impl IntoElement {
+    view().flex_row().p_4().child(
+        select()
+            .items(|| vec![SelectItem::new("s", "S"), SelectItem::new("long", WIDE)])
+            .value(|| Some(SharedString::from("s")))
+            .default_open(true)
+            .accessibility_label("Size")
+            .popup_style(|s| s.w(auto()))
+            .trigger(view().w(px(60.0)).h(px(30.0)).child(text("S"))),
+    )
+}
+
+#[test]
+fn an_auto_width_list_is_as_wide_as_its_widest_option() {
+    for os in [Os::Windows, Os::MacOs, Os::Linux] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1000.0), px(700.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<AutoWidthSelect>())
+        };
+        config.environment.os = os;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        app.wait_for(&format!("role:option[{WIDE}]")).unwrap();
+        app.idle(Duration::from_millis(400)).unwrap();
+        let screen = app.screen();
+        let list = screen.layout("role:listbox").unwrap().unwrap().bounds;
+        let row = screen
+            .layout(&format!("role:option[{WIDE}]"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        // The title alone is about 278 pt wide (the issue's measure).
+        assert!(
+            list.size.width.0 > 250.0,
+            "{os:?}: the list fits the title: {list:?}"
+        );
+        assert!(
+            row.size.height.0 < 40.0,
+            "{os:?}: the long option stays on one line: {row:?}"
+        );
+        assert!(
+            row.origin.x.0 + row.size.width.0 <= list.origin.x.0 + list.size.width.0 + 0.5,
+            "{os:?}: the row is in the list: {row:?} {list:?}"
         );
     }
 }

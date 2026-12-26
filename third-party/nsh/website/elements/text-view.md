@@ -386,8 +386,8 @@ blocks can fade in with the app's animations.
 Links are [pressable spans](./text.md#links). A press on one calls `onLinkPress` with `{ url }`; the app decides what it opens (a page of its own, a
 [`WebView`](./web-view.md), a scroll to a heading). Headings have anchors (GitHub's: `## Getting started` is
 `#getting-started`), so a link to `#getting-started` arrives as that string, and a footnote reference arrives as
-`#footnote-<label>`. In a terminal and in a browser Tab reaches each link and footnote reference in turn, and Return
-presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
+`#footnote-<label>`. On Android, in a terminal and in a browser Tab reaches each link and footnote reference in
+turn, and Return presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
 (`modifiers`, as a press's), so an app can open a Command-click (Control off macOS) in the browser and route a plain
 one itself; a press from the keyboard or an assistive technology holds none.
 
@@ -440,6 +440,9 @@ cut in the middle; a path or an anchor of the document (`#…`) shows as written
 destination and title the same way, below the image. It is the same check as a
 [Link's](./link.md#where-it-goes).
 
+In terminals that support OSC 8, you can open a URL directly with the terminal's link gesture, usually a
+modified click. The app still handles presses on relative paths and document anchors such as `#section`.
+
 On the web, a link to a web page, a path of the site, an e-mail address or a phone number (`https:`, `http:`, a path,
 `mailto:`, `tel:`) is an `<a href>` in the page, as a [Link](./link.md#platform-notes) with an `href` is: crawlers follow
 it, the browser shows where it goes, and a click with a modifier key or the middle button opens it in a new tab or
@@ -455,7 +458,9 @@ the link does (`onLinkPress`, and opening it with `links="open"`), **Copy Link**
 `contextMenu` lists the menu's items, in order, and takes the app's own: an item of the app's shows on every right click
 in the view, over a link and outside, and a choice of any item reports its `id` and, when the menu was opened on a
 link, its `url` (`onContextMenuSelect`). The built-in items are `openLink`, `copyLink` (shown over links) and
-`copy`, the platform's Copy of the selection; a `label` replaces their own.
+`copy`, the platform's Copy of the selection; a `label` replaces their own. `linkSchemes` restricts an item to links
+with one of those URI schemes, `"path"` matching paths (including Windows drive paths); an item with it shows
+only over a matching link, and without it over every link (the built-in link items) or everywhere (the app's and `copy`).
 
 ```tsx tabs
 <TextView
@@ -600,14 +605,19 @@ An image that stands on its own (a paragraph or a table cell of images) is laid 
 `w-full` fills that width, `max-w-full` keeps a wider image inside it, and an image of a fixed width keeps it, at the
 start of the line. An image in a line of text keeps the size it asks for.
 
-`Highlighted` and `MathView` (`highlighted` and `math_view` in Rust) stand for the app's own components (a
-highlighter, a formula renderer, or a component of its Rust crate). Without `renderMath` `TextView` typesets a formula itself (`math` and `mathBlock` parts) with KaTeX's TeX support and fonts, in the text's color, the same on every platform; TeX it cannot read shows as its source in monospace.
+Screen readers announce a plain image from `renderImage` as a button named by its alt text. Activating it calls
+`onImagePress`. If you add controls to the image, screen readers reach those controls instead. An image in a link
+stays a link.
 
-A copy of a selected paragraph gives a formula in its text (`$…$`) as its source, `$x^2$`. Formula blocks (`$$…$$`)
-are not in a text and stay out of a copy. A formula of `renderMath` copies as its source when the
-view it returns has that as its [`copyText`](./text.md#inline-views-and-images):
+`Highlighted` and `MathView` (`highlighted` and `math_view` in Rust) stand for the app's own components (a
+highlighter, a formula renderer, or a component of its Rust crate). Without `renderMath` `TextView` typesets a formula itself (`math` and `mathBlock` parts) with KaTeX's TeX support and fonts, in the text's size and color, the same on every platform; TeX it cannot read shows as its source in monospace.
+
+Copying a selection gives a typeset inline formula (`$…$`) as `$x^2$` and a typeset formula block (`$$…$$`) as
+`"$$\nx^2\n$$"`. TeX that cannot be typeset copies as its plain source without `$` delimiters. With `renderMath`,
+set [`copyText`](./text.md#inline-views-and-images) on the returned inline view to include its source in a copy:
 `` renderMath={(math) => <MathView tex={math.tex} copyText={`$${math.tex}$`} />} `` (in Rust,
-`.copy_text(format!("${}$", math.tex))`).
+`.copy_text(format!("${}$", math.tex))`). Formula blocks rendered by `renderMath` are standalone views and stay out
+of a copy.
 
 ## Markdown extensions
 
@@ -996,7 +1006,7 @@ impl Abbreviations {
 | `searchMatches` | `.search_matches(..)` | `TextViewRange[]` | `[]` | Ranges `{ start, end }` of `TextView.plainText(document)` in UTF-16 code units, drawn as search matches behind their glyphs ([Finding text](#finding-text)). |
 | `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | Which of `searchMatches` (from 0) is the current one, drawn stronger. |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
-| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label?, linkSchemes? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
 | `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | Code blocks name their language above the code in a terminal. Turn it off when the app shows the language itself, in a header of its own around the view; the code is still highlighted by its language. |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | Tables show their horizontal scroll indicator. |

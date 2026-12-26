@@ -6,8 +6,10 @@ name: Website
 # at /versions/main, earlier releases at /versions/<tag>
 # (`website/public/CNAME`). App Stories (/apps) come from the reviewed
 # catalog in longbridge/nsh-showcases, whose own workflow dispatches this one
-# after each merge and its weekly star refresh. Languages other than English
-# and Chinese come from native-shell/nsh-website-translates, also at publish time.
+# after each merge and its weekly star refresh. The Effects pages (/effects)
+# come from longbridge/nsh-effects, whose workflow dispatches this one after
+# each push to its main. Languages other than English and Chinese come from
+# native-shell/nsh-website-translates, also at publish time.
 
 on:
   push:
@@ -102,7 +104,7 @@ jobs:
       # archives it); bindgen needs libclang for the host build of the nsh CLI.
       - name: Install clang and LLVM
         if: runner.environment == 'github-hosted'
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -244,6 +246,45 @@ jobs:
         working-directory: .showcases
         run: bun install --frozen-lockfile
 
+      # The Effects pages' catalog never stops the site. When it cannot be
+      # fetched or read, the last good copy stands in; without one the site has
+      # no Effects pages and no link to them. An effect that does not build is
+      # left out and named in the log.
+      - name: Restore the last good copy of the effects
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .effects
+          key: website-effects-newest
+          restore-keys: website-effects-
+
+      - name: Fetch the effects
+        id: effects
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          # Two minutes at the most.
+          for wait in 0 5 15; do
+            sleep "$wait"
+            rm -rf .effects-new
+            timeout 30 git clone --quiet --depth=1 https://github.com/longbridge/nsh-effects .effects-new || continue
+            if ! (jq -e 'type == "array"' .effects-new/order.json && jq -e 'type == "object"' .effects-new/photos/photos.json) > /dev/null; then
+              echo "::warning::The effects at $(git -C .effects-new rev-parse HEAD) cannot be read."
+              break
+            fi
+            rm -rf .effects
+            mv .effects-new .effects
+            echo "commit=$(git -C .effects rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
+          rm -rf .effects-new
+          if [ -f .effects/order.json ]; then
+            echo "::warning::The site takes the last good copy of the effects, $(git -C .effects rev-parse HEAD)."
+          else
+            rm -rf .effects
+            echo "::warning::The site is built without the Effects pages."
+          fi
+
       - name: Install website dependencies
         working-directory: website
         run: bun install
@@ -257,6 +298,7 @@ jobs:
           NSH_REQUIRE_PLAY: "1"
           NSH_REQUIRE_SHOWCASES: "1"
           SHOWCASES_DIR: ${{ github.workspace }}/.showcases
+          EFFECTS_DIR: ${{ github.workspace }}/.effects
           AR_wasm32_unknown_unknown: llvm-ar
           GITHUB_TOKEN: ${{ github.token }}
         run: bun run build
@@ -265,7 +307,27 @@ jobs:
         working-directory: website
         env:
           SHOWCASES_DIR: ${{ github.workspace }}/.showcases
+          EFFECTS_DIR: ${{ github.workspace }}/.effects
         run: bun run test
+
+      # The loops need H.264: a browser without it leaves them out.
+      - name: Test the ways between the Effects pages in a browser
+        run: |
+          status=0
+          for browser in chromium webkit; do
+            "$RUNNER_TEMP/nsh-browser-tests/bin/python" website/tests/effects-browser.py website/dist \
+              --browser "$browser" || status=1
+          done
+          exit "$status"
+
+      # For a run that cannot fetch them. One commit's copy is saved once.
+      - name: Save the effects as the last good copy
+        if: steps.effects.outputs.commit && github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .effects
+          key: website-effects-${{ steps.effects.outputs.commit }}
 
       # Each release's pages and player are built once and kept here, again
       # when the site itself changes (the script's digest of it).
@@ -295,8 +357,9 @@ jobs:
           SHOWCASES_DIR: ${{ github.workspace }}/.showcases
           AR_wasm32_unknown_unknown: llvm-ar
           NSH_REQUIRE_RELEASES: "1"
+          EFFECTS_DIR: ${{ github.workspace }}/.effects
           GITHUB_TOKEN: ${{ github.token }}
-        run: bun scripts/versions.js
+        run: bun scripts/versions.js && bun test tests/effects-player.test.ts
 
       - name: Save the releases' builds
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'

@@ -93,13 +93,97 @@ pub(super) fn resolve(cwd: &Path, input: &Path) -> Result<PathBuf, ToolError> {
     #[cfg(not(windows))]
     {
         if input.is_absolute() {
-            return Ok(input.to_owned());
+            return Ok(normalize_system_alias(input.to_owned()));
         }
         // Retain the requested components for capability lookup and mutation checks.
         let mut absolute = cwd.as_os_str().to_owned();
         absolute.push(std::path::MAIN_SEPARATOR_STR);
         absolute.push(input);
-        Ok(absolute.into())
+        Ok(normalize_system_alias(absolute.into()))
+    }
+}
+
+/// On macOS, `/tmp`, `/var`, and `/etc` are OS-level root symlinks to
+/// `/private/...`, whereas `O_NOFOLLOW` walks and materialized sandbox rules
+/// target `/private/...`. Rewrite only without `..`, and keep bare leaves
+/// intact for request paths so writing `/tmp` directly is still rejected.
+#[cfg(target_os = "macos")]
+fn normalize_system_alias_inner(path: PathBuf, allow_bare_root: bool) -> PathBuf {
+    use std::path::Component;
+    if has_parent_dir(&path) {
+        return path;
+    }
+    let mut components = path.components();
+    let Some(Component::RootDir) = components.next() else {
+        return path;
+    };
+    let Some(Component::Normal(first)) = components.next() else {
+        return path;
+    };
+    let Some(prefix) = (match first.to_str() {
+        Some("tmp") => Some("/private/tmp"),
+        Some("var") => Some("/private/var"),
+        Some("etc") => Some("/private/etc"),
+        _ => None,
+    }) else {
+        return path;
+    };
+    let mut rest = components.peekable();
+    if !allow_bare_root && rest.peek().is_none() {
+        return path;
+    }
+    let mut normalized = PathBuf::from(prefix);
+    for component in rest {
+        normalized.push(component.as_os_str());
+    }
+    normalized
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn normalize_system_alias(path: PathBuf) -> PathBuf {
+    normalize_system_alias_inner(path, false)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn normalize_system_root_alias(path: PathBuf) -> PathBuf {
+    normalize_system_alias_inner(path, true)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn normalize_system_alias(path: PathBuf) -> PathBuf {
+    path
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn normalize_system_root_alias(path: PathBuf) -> PathBuf {
+    path
+}
+
+pub(crate) fn within_canonical_root(absolute: &Path, root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        absolute.strip_prefix(root).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut remaining = absolute.components();
+        for expected in root.components() {
+            let Some(actual) = remaining.next() else {
+                return false;
+            };
+            let equal = match (actual, expected) {
+                (Component::Prefix(a), Component::Prefix(b)) => {
+                    windows_prefix_equal(a.kind(), b.kind())
+                }
+                (Component::Normal(a), Component::Normal(b)) => ordinal_equal(a, b),
+                _ => actual == expected,
+            };
+            if !equal {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -112,7 +196,7 @@ pub(super) fn has_parent_dir(path: &Path) -> bool {
     })
 }
 
-pub(super) fn join_preserving_components(base: &Path, relative: &Path) -> PathBuf {
+pub(crate) fn join_preserving_components(base: &Path, relative: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let mut joined = base.as_os_str().to_owned();

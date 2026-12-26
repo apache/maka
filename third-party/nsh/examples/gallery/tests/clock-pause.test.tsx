@@ -1,6 +1,6 @@
 // A held clock (`clock.pause()`): what takes time stands until the test moves
 // the clock, and goes on from where it stood once the test lets go. Headless,
-// and on Windows, whose animations are timed by the held clock.
+// and on Windows, Linux and macOS, whose animations are timed by the held clock.
 import { expect, open, test } from "nsh/test";
 
 type App = Awaited<ReturnType<typeof open>>;
@@ -48,14 +48,17 @@ test("a paused clock holds the frames and the animation until runFor moves it", 
 test("after resume the animation goes on from where it stood, and the frames come again", async () => {
   const app = await started();
   await app.clock!.runFor(120);
+  // Longer than the animation has left: a hold whose real time counted would
+  // end it at once.
+  await app.wait(400);
   app.clock!.resume();
   await app.waitUntil(() => number(app, "Ended ") >= 0, { timeout: 5000 });
-  // Not at once: the time it had left (180 ms) ran. A real platform times the
-  // animation by the clock, and the app's clock moves a frame's time per
-  // display frame meanwhile: a frame that comes late around the resume costs
-  // it one of those (a Windows runner: 283). At once would be where it stood,
-  // 120, a frame later at most.
-  expect(number(app, "Ended ")).toBeGreaterThanOrEqual(250);
+  // Not at once, which would be where it stood, 120, a frame or two later at
+  // most: the time it had left (180 ms) ran. A real platform runs that in real
+  // time, while the app's clock moves a frame's time per display frame, so each
+  // frame the display drops takes 17 ms off this: a busy Windows runner showed
+  // 217. The bound tells the two apart, it does not measure the frame rate.
+  expect(number(app, "Ended ")).toBeGreaterThanOrEqual(170);
   // By itself again, with the display's frames.
   const frames = number(app, "Frames ");
   await app.wait(120);

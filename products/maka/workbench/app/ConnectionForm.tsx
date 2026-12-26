@@ -70,12 +70,14 @@ import {
 import {
   C,
   captionTextStyle,
+  controlWellRadius,
   ink,
   menuDetailTextStyle,
+  motion,
   PILL,
   quietFocusStyle,
   radius,
-  raisedControlStyle,
+  segmentedThumbStyle,
   stateLayer,
   fontWeights,
 } from './ui';
@@ -110,14 +112,15 @@ function VariantMethodSwitch(p: {
         change={p.onChange}
       />
     );
-  const pill = radius(PILL);
-  const tabStyle = {
-    minHeight: 24,
-    paddingHorizontal: 10,
-    borderRadius: pill,
-    justifyContent: 'center',
-    transitionProperty: 'background-color',
-  } as const;
+  const pill = () => radius(PILL);
+  const tabStyle = () =>
+    ({
+      minHeight: 24,
+      paddingHorizontal: 10,
+      borderRadius: pill(),
+      justifyContent: 'center',
+      transitionProperty: 'background-color',
+    }) as const;
   return (
     <SettingsRow
       label={tr('Connection method')}
@@ -130,15 +133,15 @@ function VariantMethodSwitch(p: {
             alignItems: 'center',
             padding: 2,
             gap: 2,
-            borderRadius: pill,
+            borderRadius: controlWellRadius(pill(), 2),
             backgroundColor: ink(0.055),
             opacity: p.disabled ? 0.5 : 1,
           }}
           indicatorStyle={{
             top: 2,
             bottom: 2,
-            ...raisedControlStyle(),
-            borderRadius: pill,
+            ...segmentedThumbStyle(),
+            borderRadius: pill(),
           }}
         >
           <Each of={p.choices} key={(c) => c.value}>
@@ -156,7 +159,7 @@ function VariantMethodSwitch(p: {
                   selected={sel()}
                   disabled={p.disabled}
                   onPress={() => !p.disabled && !sel() && p.onChange(c().value)}
-                  style={{ ...tabStyle, transitionDuration: reduceMotion() ? 0 : 120 }}
+                  style={{ ...tabStyle(), transitionDuration: reduceMotion() ? 0 : motion.hoverIn }}
                   hoverStyle={{ backgroundColor: sel() ? 'transparent' : stateLayer('hover') }}
                   activeStyle={{
                     backgroundColor: sel() ? 'transparent' : stateLayer('press'),

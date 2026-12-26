@@ -44,6 +44,7 @@ import {
   radius,
   secondaryTextStyle,
   textTooltip,
+  fontSizes,
 } from './ui';
 
 const FRAME_BOX = { width: 112, height: 64 } as const;
@@ -328,11 +329,11 @@ export function VideoViewCard(props: {
                       style={[
                         {
                           ...codeTextStyle,
-                          fontSize: 11,
-                          lineHeight: 14,
+                          fontSize: fontSizes.caption,
+                          lineHeight: 16,
                           color: C.muted,
                         },
-                        { numberOfLines: 1 },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
                     >
                       {frame().timeLabel}

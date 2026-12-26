@@ -134,6 +134,7 @@ expect dec.labels=[utf-8,utf-8,utf-8,utf-16le,utf-16be,windows-1252,windows-1252
 expect dec.unknownLabel=threw RangeError
 expect dec.utf16le=hi
 expect dec.utf16be=hi
+expect buffer.utf16be=[A中,A中]
 expect dec.windows1252=41 20ac e9
 expect dec.roundTrip=true
 expect btoa.hello=aGVsbG8=
@@ -342,7 +343,7 @@ expect order.delays=[0,10,20,30]
 expect order.fifo=abcd
 expect order.nested=[outer,outer-micro,sibling,inner]
 expect order.microtaskChain=[1,2,3]
-expect order.badDelays=[negative,nan,later]
+expect order.badDelays=[negative,nan,undefined,later]
 expect ids=[number,true,true,true]
 expect clearTimeout=[kept]
 expect clearFromTimer=[first]

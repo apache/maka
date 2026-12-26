@@ -59,13 +59,14 @@ use std::{
     sync::Arc,
 };
 
+use dispatch2::DispatchQueue;
 use nsh_core::{
     Accessibility, AccessibilityRole as Role, AttributedText, Checked, EventKind, EventMask,
     EventPayload, LiveRegion, MountBatch, NodeId, PayloadValue, Point, Points, ViewKind, ViewStyle,
     geometry::Axis, scroll::reading_order,
 };
 use objc2::{
-    AnyThread, MainThreadOnly, Message, msg_send,
+    AnyThread, MainThreadMarker, MainThreadOnly, Message, msg_send,
     rc::Retained,
     runtime::{AnyObject, Bool},
 };
@@ -86,6 +87,40 @@ fn spoken(text: &AttributedText) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Owned(text.text_without_attachments(0..text.len_utf16()))
     }
+}
+
+/// Runs `request`, one of the `NSAccessibility` methods NSH implements, on
+/// the main thread and returns its answer.
+///
+/// AppKit answers clients in other processes (VoiceOver, UI tests) on the
+/// main thread, but an `AXUIElement` client in this process on the client's
+/// own thread: an app that hit-tests or reads its own windows from a
+/// background thread runs these methods there. The views' state is the main
+/// thread's (a `RefCell`), which the main thread may hold to change at that
+/// moment, so the request waits for the main queue. The crate's unit tests
+/// make views on libtest's threads, with no main queue running: there it
+/// runs in place.
+pub(crate) fn on_main<R>(request: impl FnOnce() -> R) -> R {
+    if cfg!(test) || MainThreadMarker::new().is_some() {
+        return request();
+    }
+    /// The request and its answer, which only the main thread uses while
+    /// this thread waits for it.
+    struct Waited<T>(T);
+    // SAFETY: `exec_sync` returns only after the main thread ran the
+    // request: the values move to it and back, and are never used by two
+    // threads at once.
+    unsafe impl<T> Send for Waited<T> {}
+    let request = Waited(request);
+    let mut answer = Waited(None);
+    let slot = &mut answer;
+    DispatchQueue::main().exec_sync(move || {
+        let request = request;
+        slot.0 = Some((request.0)());
+    });
+    answer
+        .0
+        .expect("the main queue runs the request before exec_sync returns")
 }
 
 /// The drawn bounds in AppKit screen coordinates. Convert through the
@@ -112,11 +147,26 @@ fn leaf_layer(view: &NSView) -> Option<Retained<objc2_quartz_core::CALayer>> {
 }
 
 /// `children` (AppKit's accessibility children of `view`) with `view`'s
-/// leaves (#2066), which are in no view hierarchy for AppKit to list.
+/// leaves (#2066), which are in no view hierarchy for AppKit to list. A
+/// plain one (a row with a rule) is no element: as AppKit does for a view,
+/// the elements inside it are listed in its place.
 pub(crate) fn with_leaves(
     view: &NshView,
     children: Option<Retained<NSArray>>,
 ) -> Option<Retained<NSArray>> {
+    fn list(leaf: &NshView, out: &mut Vec<Retained<AnyObject>>) {
+        if leaf.try_state().is_some_and(|s| is_plain(&s)) {
+            // Its own leaves, read through the same way.
+            out.extend(
+                leaf.ns()
+                    .accessibilityChildren()
+                    .iter()
+                    .flat_map(|c| c.iter()),
+            );
+        } else {
+            out.push(AsRef::<AnyObject>::as_ref(leaf.ns()).retain());
+        }
+    }
     if let Some(all) = view.mixed_children() {
         // In their order: the AppKit children that are views of its
         // children go where those are.
@@ -126,7 +176,7 @@ pub(crate) fn with_leaves(
         for child in &all {
             let ns: &NSView = child.ns();
             if child.is_leaf_layer() {
-                out.push(AsRef::<AnyObject>::as_ref(child.ns()).retain());
+                list(child, &mut out);
                 continue;
             }
             for (i, k) in kids.iter().enumerate() {
@@ -157,11 +207,9 @@ pub(crate) fn with_leaves(
         return children;
     }
     let mut out: Vec<Retained<AnyObject>> = children.iter().flat_map(|c| c.iter()).collect();
-    out.extend(
-        leaves
-            .iter()
-            .map(|l| AsRef::<AnyObject>::as_ref(l.ns()).retain()),
-    );
+    for leaf in &leaves {
+        list(leaf, &mut out);
+    }
     Some(NSArray::from_retained_slice(&out))
 }
 
@@ -211,12 +259,14 @@ pub(crate) struct Applied {
     /// The text a text view's label was taken from.
     text: Option<Arc<AttributedText>>,
     /// The `testID` set as the identifier.
-    test_id: Option<Arc<str>>,
+    pub(crate) test_id: Option<Arc<str>>,
     /// Whether the view was an accessibility element last time: AppKit is
     /// only called for a role or a hidden flag that changed, since writing
     /// all fifteen attributes per changed text is what a ticking table
     /// spends most of its main-thread time on.
     ax: AxState,
+    /// `spec` is not on the view's attributes yet ([`settle`]).
+    pending: bool,
     /// Stable, non-view columns, created only when an AX client asks.
     columns: Vec<Retained<table::Column>>,
     /// Inline text elements, created only when an AX client asks.
@@ -246,12 +296,12 @@ pub(crate) enum Reached {
 /// undone, as `nil` leaves the view without children rather than with
 /// AppKit's again, so a subtree shown again stayed out of reach.
 pub(crate) fn reached(s: &ViewState) -> Reached {
-    let Some(access) = s.access() else {
+    let Some(spec) = s.access().and_then(|a| a.spec.as_deref()) else {
         return Reached::All;
     };
-    if access.ax.hidden {
+    if spec.hidden {
         Reached::None
-    } else if access.ax.grouped {
+    } else if spec.grouped {
         Reached::Controls
     } else {
         Reached::All
@@ -307,14 +357,13 @@ pub(crate) fn in_reading_order(
     if list.count() < 2 {
         return children;
     }
-    let container = view.container();
     let mut keyed = Vec::with_capacity(list.count());
     for child in list.iter() {
         let native = child
             .downcast_ref::<NSView>()
             .map(Message::retain)
             .or_else(|| text_spans::owner(&child));
-        let Some(origin) = native.as_deref().and_then(|v| child_origin(&container, v)) else {
+        let Some(origin) = native.as_deref().and_then(|v| child_origin(view, v)) else {
             return children;
         };
         keyed.push((origin, child));
@@ -324,19 +373,71 @@ pub(crate) fn in_reading_order(
     Some(NSArray::from_retained_slice(&ordered))
 }
 
-/// The frame origin of the child view of `container` that `view` is or is
-/// in.
-fn child_origin(container: &NSView, view: &NSView) -> Option<Point<Points>> {
+/// The frame origin of the child of `parent` that `view` is or is in.
+fn child_origin(parent: &NshView, view: &NSView) -> Option<Point<Points>> {
+    let container = parent.container();
     let mut at = view.retain();
     loop {
-        let parent = superview(&at)?;
-        if std::ptr::eq(&*parent, container) {
+        // A leaf (#2066) is in no view hierarchy.
+        if let Some(leaf) = NshView::from_ns(&at).filter(NshView::is_leaf_layer) {
+            let above = leaf.parent_view()?;
+            if std::ptr::eq(above.ns(), parent.ns()) {
+                break;
+            }
+            at = above.ns().retain();
+            continue;
+        }
+        let above = superview(&at)?;
+        if std::ptr::eq(&*above, &*container) {
             break;
         }
-        at = parent;
+        at = above;
     }
     let child = NshView::from_ns(&at)?;
     child.try_state().map(|s| s.frame.origin)
+}
+
+/// The one of `children`, the accessibility children of `view`, whose
+/// frame holds `point` and that is drawn over the others there. The
+/// children are in reading order ([`in_reading_order`]), also those
+/// AppKit lists in place of a view that is no element.
+pub(crate) fn drawn_at(
+    view: &NshView,
+    children: &NSArray,
+    point: objc2_foundation::NSPoint,
+) -> Option<Retained<AnyObject>> {
+    children
+        .iter()
+        .filter(|c| {
+            // SAFETY: an accessibility child implements NSAccessibility.
+            let frame: NSRect = unsafe { msg_send![&**c, accessibilityFrame] };
+            objc2_foundation::NSPointInRect(point, frame)
+        })
+        .map(|c| (drawn(view, &c), c))
+        .reduce(|top, c| if c.0 > top.0 { c } else { top })
+        .map(|(_, c)| c)
+}
+
+/// Where Core Animation draws `element`, an accessibility child of `view`:
+/// for each layer on the way down from the view's to the one showing the
+/// element, its place among its siblings (`zPosition`, then order). A
+/// later place is drawn over an earlier one. `None`, below the others,
+/// for an element that is no view of NSH's (a scroll bar, a hosted AppKit
+/// view).
+fn drawn(view: &NshView, element: &AnyObject) -> Option<Vec<(f64, usize)>> {
+    let mut layer = NshView::from_ns(element.downcast_ref::<NSView>()?)?.shown_layer()?;
+    let top = view.shown_layer()?;
+    let mut places = Vec::new();
+    while !std::ptr::eq(&*layer, &*top) {
+        let parent = layer.superlayer()?;
+        // SAFETY: a main-thread read of the layer tree.
+        let siblings = unsafe { parent.sublayers() }?;
+        let at = siblings.iter().position(|l| std::ptr::eq(&*l, &*layer))?;
+        places.push((layer.zPosition(), at));
+        layer = parent;
+    }
+    places.reverse();
+    Some(places)
 }
 
 /// True when the view of `s` is content an element folds into its name.
@@ -344,6 +445,14 @@ fn is_content(s: &ViewState) -> bool {
     s.access()
         .and_then(|a| a.spec.as_ref())
         .is_some_and(|spec| !spec.hidden && spec.role.is_content())
+}
+
+/// True when the view of `s` is no element: the elements inside it are
+/// listed in its place, by AppKit or for a leaf by [`with_leaves`].
+fn is_plain(s: &ViewState) -> bool {
+    s.access()
+        .and_then(|a| a.spec.as_ref())
+        .is_none_or(|spec| spec.role == Ax::Generic)
 }
 
 /// The name of a view that folds its content and has no label of its own,
@@ -540,16 +649,16 @@ struct AxState {
     /// The value and its description, as one comparable pair: a range's
     /// `text` changes without `now` changing.
     value: (ValueKind, Option<String>),
-    enabled: bool,
+    /// `None` until first written, so the first value always reaches AppKit:
+    /// a view has no `AXEnabled` until one is set, and a client reads that
+    /// as neither enabled nor disabled.
+    enabled: Option<bool>,
     selected: bool,
     expanded: bool,
     /// The content is invalid (`AXInvalid`, which [`invalid`] answers).
     invalid: bool,
     /// A tree item's depth below the top (AppKit's disclosure level).
     disclosure: Option<u32>,
-    /// The children are hidden as a group (`grouped`, or the view is
-    /// hidden): the view answers none ([`hides_children`]).
-    grouped: bool,
     /// The value's lower and upper bounds.
     range: (Option<u64>, Option<u64>),
 }
@@ -706,6 +815,61 @@ thread_local! {
     /// Whether any view has been an alert: until one is, a changed text
     /// does not look for one around it.
     static ANY_ALERT: Cell<bool> = const { Cell::new(false) };
+    /// Whether an accessibility client has asked a view anything ([`settle`]).
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Writes what is known of `view` on its attributes, if [`update`] left
+/// that for later; every accessibility method of the view calls it first.
+///
+/// Writing the attributes of a text takes AppKit longer than all else
+/// accessibility does for it, and most apps run with nobody to read them:
+/// until a client first asks, views only note what they are. From then on
+/// each change is written as it comes, as a client that listens expects.
+pub(crate) fn settle(view: &NshView) {
+    ASKED.set(true);
+    write_pending(view);
+}
+
+/// Whether an accessibility client has asked any view anything.
+pub(crate) fn asked() -> bool {
+    ASKED.get()
+}
+
+/// As though no client had asked yet: tests can share a thread.
+#[cfg(test)]
+pub(crate) fn forget_asked() {
+    ASKED.set(false);
+}
+
+/// [`settle`] for the children AppKit lists of `view` itself, which may
+/// read theirs without asking the methods they override.
+pub(crate) fn settle_children(view: &NshView) {
+    settle(view);
+    for child in view.child_views() {
+        write_pending(&child);
+    }
+}
+
+/// Writes `view`'s description on its attributes if it is not there yet.
+fn write_pending(view: &NshView) {
+    // A client may ask while the view's state changes: the change that
+    // holds it writes the attributes, or the next question does.
+    let Some(mut s) = view.try_state_mut() else {
+        return;
+    };
+    let Some(access) = s.access.as_deref_mut().filter(|a| a.pending) else {
+        return;
+    };
+    // First: a client can ask again from inside AppKit's setters.
+    access.pending = false;
+    let Some(spec) = access.spec.as_deref().cloned() else {
+        return;
+    };
+    let was = access.ax.clone();
+    drop(s);
+    let written = apply(view.ns(), &spec, &was);
+    view.state_mut().access_mut().ax = written;
 }
 
 /// A batch is about to be applied. (AppKit takes roles at any time, so
@@ -835,9 +999,12 @@ fn appears(old: Option<&Spec>, new: &Spec) -> bool {
     new.role == Ax::Alert && !new.hidden && old.is_none_or(|o| o.role != Ax::Alert || o.hidden)
 }
 
-/// A view was created: it is no element until its props say so.
-pub(crate) fn created(view: &NshView) {
-    view.ns().setAccessibilityElement(false);
+/// A view was created: it is no element until its props say so, which is
+/// already what an `NSView` answers (`isAccessibilityElement` is `false`).
+/// Writing it anyway stores the value in AppKit's attribute table, a cost
+/// every view of a page paid when it mounted.
+pub(crate) fn created() {
+    table::invalidate();
 }
 
 /// The view's props changed.
@@ -1204,23 +1371,31 @@ fn update(view: &NshView) -> bool {
         }
         let live_region = a.live_region;
         let old = s.access.as_deref_mut().and_then(|acc| acc.spec.take());
-        let previous = s.access().map(|acc| acc.ax.clone());
+        let asked = ASKED.get();
+        let access = s.access_mut();
+        let previous = asked.then(|| access.ax.clone());
+        // Before AppKit's setters: a client they tell of the change reads
+        // the new description ([`reached`], [`invalid`]).
+        access.spec = Some(Box::new(spec.clone()));
+        access.pending = !asked;
         (spec, old, live_region, previous)
     };
     // Release `view`'s state borrow before mutating AppKit accessibility
     // properties: active accessibility clients can query `ViewObj` methods
     // synchronously from inside AppKit's setters and notifications.
-    let default_ax = AxState::default();
-    let written = apply(view.ns(), &spec, previous.as_ref().unwrap_or(&default_ax));
-    view.state_mut().access_mut().ax = written;
+    if let Some(previous) = previous {
+        let written = apply(view.ns(), &spec, &previous);
+        view.state_mut().access_mut().ax = written;
+    } else {
+        table::invalidate();
+    }
     let appeared = appears(old.as_deref(), &spec);
     if spec.role == Ax::Alert {
         ANY_ALERT.set(true);
     }
     let label_changed = old.is_some_and(|o| o.label != spec.label);
     let is_text = view.state().text.is_some();
-    let label = spec.label.clone();
-    view.state_mut().access_mut().spec = Some(Box::new(spec));
+    let label = spec.label;
     if appeared {
         read_when_applied(view.clone());
     } else if label_changed && !is_text {
@@ -1278,7 +1453,6 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         .level
         .filter(|_| spec.role == Ax::TreeItem)
         .map(|l| l.saturating_sub(1));
-    let grouped = spec.grouped || spec.hidden;
 
     // The role group: a different role is a different kind of element.
     if was.element != element
@@ -1286,6 +1460,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         || was.role != Some(spec.role as u8)
         || was.help != help
     {
+        table::invalidate();
         view.setAccessibilityElement(element);
         view.setAccessibilityHidden(spec.hidden);
         let (role_name, subrole) = ax_role(spec.role);
@@ -1319,7 +1494,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
             description.as_deref().map(NSString::from_str).as_deref(),
         );
     }
-    if was.enabled != enabled {
+    if was.enabled != Some(enabled) {
         view.setAccessibilityEnabled(enabled);
     }
     if was.selected != selected {
@@ -1349,12 +1524,11 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         help,
         label,
         value: (value_kind(&spec.value), description),
-        enabled,
+        enabled: Some(enabled),
         selected,
         expanded,
         invalid,
         disclosure,
-        grouped,
         range: (min, max),
     }
 }
@@ -1367,7 +1541,9 @@ pub(crate) const INVALID_ATTRIBUTE: &str = "AXInvalid";
 /// Whether the element of the view of `s` reports its content invalid
 /// (`accessibilityState.invalid`; [`INVALID_ATTRIBUTE`]).
 pub(crate) fn invalid(s: &ViewState) -> bool {
-    s.access().is_some_and(|a| a.ax.invalid)
+    s.access()
+        .and_then(|a| a.spec.as_deref())
+        .is_some_and(|spec| spec.invalid && spec.role != Ax::Generic && !spec.hidden)
 }
 
 /// Whether `name` is one of the standard actions this backend performs
@@ -2282,5 +2458,34 @@ mod tests {
         }
         let cols = super::table::columns(&table, false).expect("table columns once unborrowed");
         assert_eq!(cols.len(), usize::from(on_main));
+    }
+
+    /// Nothing is written on a view's attributes until a client asks for
+    /// one; what it then reads, and what changes after, is up to date.
+    #[test]
+    fn attributes_are_written_once_a_client_asks() {
+        ASKED.set(false);
+        // SAFETY: a detached view, on this thread alone.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let view = NshView::mounted(mtm, 20, ViewKind::View);
+        let relabel = |label: &str| {
+            {
+                let mut s = view.state_mut();
+                let a = &mut s.props_mut().accessibility;
+                a.role = Role::Button;
+                a.label = Some(label.into());
+            }
+            update(&view);
+        };
+        let pending = || view.state().access().is_some_and(|a| a.pending);
+        relabel("Save");
+        assert!(pending(), "nobody asked");
+        assert!(view.isAccessibilityElement());
+        assert!(!pending());
+        assert_eq!(view.accessibilityLabel().unwrap().to_string(), "Save");
+        relabel("Saved");
+        assert!(!pending(), "a client listens");
+        assert_eq!(view.accessibilityLabel().unwrap().to_string(), "Saved");
+        ASKED.set(false);
     }
 }

@@ -89,8 +89,9 @@
   the timing's, CSS `ease` by default: `Easing::EASE`), a `Delay` for a last offset below 1. A delay is a leading
   zero-duration jump to the first keyframe (when it sits at offset 0) and a `Delay`: CSS `animation-fill-mode:
   backwards`, so a delayed entrance (a staggered row) shows its first frame, not the view at rest. Backward iterations mirror
-  the offsets and play each curve `Easing::reversed()`; iterations and `alternate` are `Loop`s of one or two passes. A zero-duration `Timing` ends on the frame it starts (`driver.rs`: only a positive
-  duration waits for its first tick), so a keyframe's jump and the next segment start together. `Easing::Steps(count,
+  the offsets and play each curve `Easing::reversed()`; iterations and `alternate` are `Loop`s of one or two passes. A zero-duration `Timing` ends on the frame it starts (`driver.rs`: once any delay has
+  elapsed, `t_ms >= duration_ms` finishes immediately while positive durations evaluate
+  `ease(easing, 0.0)` on their first active frame), so a keyframe's jump and the next segment start together. `Easing::Steps(count,
   StepPosition)` is CSS `steps()` (Easing Functions Level 2, without the before flag). `stagger_delay(index, count,
   StaggerFrom)` counts each item's intervals from the first, the last, the center (both middles of an even count at
   once) or an index; `Animated.stagger`'s `{ from }` and `Animation::stagger_from` use it. A `MotionSpec` is several
@@ -106,9 +107,12 @@
   is made. `PRESETS` (the `presets!` table: name, `MotionKind`, one-line doc,
   timing, tracks) is `MotionPreset`, `motions` in JS (`js::animation::tables`), the `MotionName` declarations, and the
   docs' list; `presets_are_well_formed` checks each kind (enter ends at rest, exit starts at rest, attention does both,
-  loops are endless) and the offsets. JS sends `{ type: "keyframes", node, ... }` and `{ type: "motion", nodes,
+  loops are endless) and the offsets. QuickJS sends `{ type: "keyframes", node, ... }` and `{ type: "motion", channels,
   motion, reduced }` composite specs that `nsh-js` `protocol.rs` decodes through `js::animation`
   (`keyframes_composite`, `motion_spec`: a preset's name, channels' keyframes, or WAAPI-style frames placed by index).
+  QuickJS snapshots a motion's initial numbers at creation. A channel gets its native value on the first read or
+  when a composite starts a track on it. Reading one transform scale step also makes its product. Binding the
+  full `motion.style` reads all nine channels and both products, ready for any later `play` without rebinding.
   Reduced motion is decided in the faces (`createMotion`'s `play` reads the environment, Rust's `Motion::play` reads
   `reduce_motion()`; `ignoreReduceMotion` / `play_ignoring_reduce_motion` opt out): a reduced motion is a zero-duration
   `Timing` per channel to where it ends (`keyframe_ends`). `Animated`, `timing` and `keyframes` play as written.
@@ -134,10 +138,11 @@
   (a mass of 1, as Material 3 Expressive gives its springs), shaped by `.damping_ratio(ζ)`. It is the same `Spring`
   the animation graph's spring driver takes (stiffness, a damping coefficient, mass); the constructors give the
   coefficient from a ratio. `Spring::progress` is the closed form (underdamped, critically damped, overdamped) from
-  rest to the target, and `settle_ms` the time it stays within a thousandth of the target after: the curve times
-  itself, so `LayoutTransition::run_ms` (what the platforms time the animation by) is `settle_ms` for it and the
+  rest to the target, and `settle_ms` the time it stays within a thousandth of the target after (two for one that
+  overshoots visibly; the default 170 / 26 / 1 settles in 701 ms): the curve times itself, so
+  `LayoutTransition::run_ms` (what the platforms time the animation by) is `settle_ms` for it and the
   transition's `duration_ms` otherwise. The core's `transition.rs` (the desktops) and the web (a `linear()` easing of
-  its samples) follow `progress`; Android draws its samples piecewise linear (curve 6 of `Mounter.Transition`); iOS
+  its samples) follow `progress`; Android runs its closed form (`Spring.java`, curve 6 of `Mounter.Transition`); iOS
   gives the physics to `UISpringTimingParameters` in a `UIViewPropertyAnimator`, which settles by its own threshold,
   a few milliseconds from `settle_ms`. JS names one by its physics: a `type: "spring"` phase with `stiffness`,
   `damping` (the coefficient) or `mass`, the others `Animated.spring`'s defaults (170, 26, 1), decodes to
@@ -162,24 +167,43 @@
   and after), the way it draws an animated `color`, so no frame typesets the text again; `nsh_core::animation::Animator` holds the graph with its bindings to views, gestures and scroll views
   and hands each bound view its `AnimValues`.
 - **Style transitions on a spring** (`Transition::spring`: `transitionTimingFunction: "spring(k, c, m)"`, the class
-  `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest, lasting
+  `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest (but see
+  the next item), lasting
   `Spring::settle_ms` (`Transition::run_ms`, which `transition::restyle` / `recolor`, the exit's
   `ElementRef::transition_time` and the platforms time by; `transitionDuration` is not used). The desktops step
   `Spring::progress` (`Curve::Physical`); iOS gives the physics to a `CASpringAnimation` per layer property (sublayer
   paths through `animate_geometry` too; implicit sublayer animations take a curve, `SPRING_CURVE`, without the
-  overshoot); Android interpolates the closed form in `Effects.transitionInterpolator` over the settle time it is
-  sent; the web a CSS `linear()` of its samples. Keyframes take no spring. A `cubic-bezier()` whose `y` leaves 0..1
+  overshoot); Android runs the closed form (`Spring.java`) over the settle time it is sent; the web a CSS `linear()` of its samples. Keyframes take no spring. A `cubic-bezier()` whose `y` leaves 0..1
   overshoots everywhere (nothing clamps `y`; colors and opacity clamp their values, as CSS does).
+- **A spring that interrupts a spring** keeps the speed. On the desktops: `Timing::take_over` in `transition.rs`, for
+  layout animations, style transitions, a text's color and a view removed while it appears. Each number goes on from
+  the last frame at the speed it had there (`Mix` interpolates the numbers of a change in a fixed order, and notes
+  their speeds when it is replaced), so a target set again changes nothing and one set back turns smoothly. A curve,
+  or a spring with a delay, starts from rest. `transition/motion_tests.rs` films such motions and checks them frame by
+  frame. Layout moves, style transitions and a text's color do so on Android and the web too, not a view removed
+  while it appears. Android's `Tween.java` (`takeOver`; `TweenTest`) holds the numbers of a move or a transition for its
+  `ValueAnimator`. The web's player goes on from the spring's damping ratio and frequency that `encode.rs` sends: a
+  layout move gets keyframes with a speed per number (`springFrames`), a CSS transition, which follows one curve, an
+  easing with one speed (`goOnSpringing`). That is exact while a change goes back and forth between two values; sent
+  to a third one, its numbers go on at the speed they have along their new way together, or from rest when the values
+  are of different kinds (a shadow and `none`). `web/spring-browser.test.mjs` checks both. On iOS, UIKit's layout
+  springs add up, so an interrupted one keeps its speed by itself; the springs NSH gives a layer (style transitions,
+  and what is drawn at a view's size in `Decor::apply_along`) replace each other, and take the speed over in
+  `spring.rs` as `initialVelocity`: one number per property, as in a CSS transition.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
-  iOS waits for a view it has styled before, Android for one with a style to transition from). A text's color follows the same rules as on the desktops and is drawn the same way,
+  iOS waits for a view it has styled before, Android for one with a style to transition from). `Mounter.style` sets the
+  new style before the animator starts, so a transition with a delay puts the whole old look back first
+  (`tests/transition-delay/run.py`). A text's color follows the same rules as on the desktops and is drawn the same way,
   over the laid-out lines in an in-between color, as an animated `color` is: iOS steps a `transition::TextColor` per
   text (`transition::recolor` decides) on a display link that runs only while one moves (`interaction.rs`
   `TextColors`); on Android the `TEXT` item carries the text's one color (`uniform_color`) and `TextBox.recolor`
   runs a `ValueAnimator` on the view's transition (reduced motion: animators off, at once).
   Infinite style keyframes on Android views pause while the view, an ancestor, or its window is hidden, and
-  resume from the held position when shown again. Finite keyframes keep their timing, and scroll clipping
-  does not pause a keyframe.
+  resume from the held position when shown again. They pause out of sight too (the view's parent not shown or
+  wholly off screen, as a scroll view clips it: `Mounter.inSight`) at the frame they reached, and play on from it
+  before the frame they come into sight in (`Mounter.heldKeyframes`, the held looks' pre-draw listener): hwui draws a
+  window frame for any view invalidated, seen or not. Finite keyframes keep their timing.
 - **Web**: animated values run in Rust as elsewhere; layout animations, transitions, keyframes and screen transitions
   are Web Animations and CSS made to match the Linux backend (`web.md` "Animation"); a text's color is a CSS
   transition of its element's `color`, which its runs inherit.
@@ -190,18 +214,73 @@
   highest rate; `None` as soon as one runs uncapped; a composite asks for the highest of its steps while it runs),
   `transition::Live::frame_rate` a view's keyframes while they run alone. Platforms that can lower their frame rate
   honor it while nothing else wants frames (macOS: `macos.md` "Frames"; iOS: the graph's display link and Core
-  Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views);
+  Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views, and
+  a style keyframe animation's `ValueAnimator` sets its view once a period of the animation clock, `Mounter.keyframes`;
+  Windows: the [ticker](windows.md) skips intermediate `WM_NSH_TICK` messages for both kinds of animation);
   the others run at the screen's rate.
 
 ## Page transitions
 
-A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
+A page comes and goes with its `animation`. `"default"` is the system's push and pop on iOS and Android and no motion
+on the desktops (`navigation::screen_motion`) and in a browser's desktop idiom (`nsh.js` `screenMotion`); `"slide"`
+slides there too. `"shared"` is a fade around the page's shared elements (heroes):
 `core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
-below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
-(`pair_heroes`). The backends only fade the page. The pages hear `onTransitionStart` / `onTransitionEnd` /
-`onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
-`end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
-coordinator on iOS; a change at once sends start and end together.
+below, noted as leaving without leaving, and on the pop that source with the leaving hero of the page that showed,
+as same-commit pairs (`pair_heroes`). Every pairing, and the iOS zoom source (`screen_config`), matches the key
+within one layout root and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The
+backends only fade the page.
+A pop the platform makes itself (a back gesture or back button) cannot wait for JS, so the core sends each hero page's
+pairs ahead, as `ScreenConfig::hero_links` (by the same rule as its own pop, sent again only when keys, scopes or the
+stack change); the platform moves the heroes along its own transition and tells the engine before the page's
+`Dismiss` (`EngineControl::heroes_returned`), and the core then moves nothing back when the app takes the page out.
+On Android, `StackBox` flies them in a layer above both pages, on the same progress as the pages (the finger, then
+the stack's own animation), and dismisses the page once they land. One animator moves a stack's pages at a time: a
+pop during the page's push turns that push back from where it got, and the heroes fly from where they are.
+On iOS, the navigation delegate's `willShow` flies them above both pages alongside UIKit's transition (the finger,
+then UIKit's own curve), and the page's `Dismiss` follows once it completes.
+The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
+from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
+Android, the navigation delegate's `willShow`, `didShow` and its coordinator on iOS; a change at once sends start and
+end together.
+
+## Shared moves and their content
+
+`sharedResize` says how a shared element's content follows the moving frame. By default (`"layout"`,
+`core/shared_layout.rs`) the core lays a copy of the content out at the size the move starts from, in the commit that
+pairs it, and puts each view's frame at both ends in the same batch as the element's, under its layout animation: the
+backends animate them as they animate any layout animation's frames, and nothing new is asked of them. Texts keep the
+size of their end, and a scroll view moves whole (what it scrolls is not laid out again). The pair's corners go along
+with a style transition, as `sharedBounds`' crossfade does. `"clip"` and `"scale"` keep the content at its end's layout:
+the core sends `MountItem::FrameContent` before the frame it applies to, and each backend clips and scales the children
+in step with the frame animation it already runs (the shared stepper `transition::Live` on the desktops), giving the view
+its own `overflow` back when the move ends or another frame replaces it. The view's own paint (background, border,
+corners, shadow) follows the frame unscaled.
+
+A move interrupted on its way (the pair changes places again, or its end is made anew) goes on from where it shows. The
+core has no animated values: it starts the new view where the old one was going, and puts a `MountItem::FrameFrom` at
+the head of the batch, while the old view is still there. The platform keeps how far that one shows from where it goes
+and how fast it moves, and adds both to the new view's start; the next frame then takes over as from an interrupted
+move of its own (`transition::CarriedFrames` on the desktops, `Tween.carried` on Android, `op_ff` on the web; iOS
+gives the new view what UIKit's additive animations of the old one's frame still have to run, `Carried` in `mount.rs`,
+and starts a size at rest). `FrameCarry` turns the old view's numbers into the new one's: by the zoom each is in,
+and for a view in the content by how far the old bounds' width or height is from its end. `core/tests/shared_motion.rs`
+films it. Corners start from the old view's own, not from those it shows.
+
+How a `sharedBounds` pair crossfades is decided in the core as well (`core/shared.rs`): which end fades, and where the
+old view is drawn relative to the new one, so that two ends with opaque backgrounds never let the back show through
+halfway. The backends only run the removal fade and style transitions the batch asks for.
+
+A move lifts the element and the views it is in above their siblings (`zIndex`) until it settles. Moves that start
+in one commit are ranked so that two crossing ones never leave one under the other's lifted container: the one
+ending larger goes in front (equal ones in tree order), and one that starts inside another's view and moves on its
+own goes in front of that one. A shared element moving inside another one that moves is carried by it and keeps its
+place among its siblings. The hero links a page sends (`ScreenConfig::hero_links`) are listed in the same order.
+
+Rust components end a pair as JS does: while a view on the page carries a shared element key, a released view
+leaves the tree before what is in it is released (`release_expanded`), so the old end is noted with all it holds;
+with no key, views are released as before. A region's run keeps the views of the same kind the last one made, except
+across a `when`'s flip (or a `catch_error` going between its view and its fallback), which makes a view with a key
+anew (as JS makes each branch), so a pair's two ends can be its two branches; a `dynamic`'s runs keep every view.
 
 ## Pointer-driven motion follows the pointer
 

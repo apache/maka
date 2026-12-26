@@ -2,9 +2,10 @@
 //! declare them to the system (`CFBundleDocumentTypes` on macOS and iOS,
 //! the registry on Windows, `MimeType` in the desktop entry on Linux), so
 //! the app shows in Open With and opens the files the user double-clicks.
-//! On Android the share sheet is the way in (`SEND` / `SEND_MULTIPLE`
-//! intent filters for the types' MIME types); the app activity copies each
-//! shared stream into the cache and reports the copy as a `file://` URL.
+//! On Android the share sheet and Open with are the ways in (`SEND` /
+//! `SEND_MULTIPLE` intent filters and a `VIEW` filter of `content:` URIs
+//! for the types' MIME types); the app activity copies each shared or
+//! opened stream into the cache and reports the copy as a `file://` URL.
 //!
 //! A file the system opens the app with comes to the app as a path, apart
 //! from its links: TS `Application.on("openFiles", ...)`, Rust
@@ -54,8 +55,8 @@ pub struct FileType {
     /// (`["mp4", "mov"]`).
     pub extensions: Vec<String>,
     /// Its MIME types (`["video/mp4"]`): Linux finds the app by them,
-    /// Android lists the app in the share sheet, and Apple platforms
-    /// read them besides the extensions.
+    /// Android lists the app in the share sheet and Open with, and Apple
+    /// platforms read them besides the extensions.
     pub mime_types: Vec<String>,
     /// Its Uniform Type Identifiers on Apple platforms
     /// (`["public.movie"]`), which iOS finds the app by.
@@ -95,11 +96,34 @@ impl FileTypeRole {
 }
 
 impl FileType {
-    /// Whether `path` names a file of this kind, by its extension.
+    /// Whether `path` names a file of this kind, by its extension. An
+    /// extension may hold dots (`"tar.gz"`), so it is matched against the
+    /// end of the file name, after at least one character of the name.
     pub fn matches(&self, path: &std::path::Path) -> bool {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| self.extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        let Some(name) = path.file_name().map(|n| n.as_encoded_bytes()) else {
+            return false;
+        };
+        self.extensions.iter().any(|x| {
+            let x = x.as_bytes();
+            name.len() > x.len() + 1
+                && name[name.len() - x.len() - 1] == b'.'
+                && name[name.len() - x.len()..].eq_ignore_ascii_case(x)
+        })
+    }
+
+    /// Whether this kind is folders: its `mimeTypes` list `inode/directory`
+    /// (Linux) or its `contentTypes` `public.folder` (Apple platforms). An
+    /// app with such a type opens the folders the system hands it, as files
+    /// (toolchain use).
+    #[doc(hidden)]
+    pub fn is_folder(&self) -> bool {
+        self.mime_types
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(FOLDER_MIME_TYPE))
+            || self
+                .content_types
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(FOLDER_CONTENT_TYPE))
     }
 
     /// As `nsh.json` writes it (toolchain use).
@@ -120,6 +144,24 @@ impl FileType {
             value["role"] = self.role.as_str().into();
         }
         value
+    }
+}
+
+/// The MIME type of folders (freedesktop shared-mime-info).
+const FOLDER_MIME_TYPE: &str = "inode/directory";
+/// The Uniform Type Identifier of folders.
+const FOLDER_CONTENT_TYPE: &str = "public.folder";
+
+/// Whether the system may hand `path` to an app that opens `file_types`:
+/// an existing file of one of them, by its extension, or a folder when one
+/// of them is folders ([`FileType::is_folder`]). Reads the file system
+/// (toolchain use: the desktop platforms filter launch arguments with it).
+#[doc(hidden)]
+pub fn opens_path(file_types: &[FileType], path: &std::path::Path) -> bool {
+    if path.is_dir() {
+        file_types.iter().any(FileType::is_folder)
+    } else {
+        path.is_file() && file_types.iter().any(|t| t.matches(path))
     }
 }
 
@@ -259,5 +301,53 @@ mod tests {
         assert!(!declares_file_types(
             &serde_json::json!({ "fileTypes": [] })
         ));
+    }
+
+    #[test]
+    fn extensions_with_dots_match_the_end_of_the_name() {
+        let (types, ignored) = parse_file_types(&serde_json::json!([
+            { "name": "Archive", "extensions": ["tar.gz", "zip"] },
+        ]));
+        assert!(ignored.is_empty(), "{ignored:?}");
+        let archive = &types[0];
+        assert!(archive.matches(std::path::Path::new("/a/backup.tar.gz")));
+        assert!(archive.matches(std::path::Path::new("/a/BACKUP.TAR.GZ")));
+        assert!(archive.matches(std::path::Path::new("/a/x.zip")));
+        assert!(!archive.matches(std::path::Path::new("/a/backup.gz")));
+        assert!(!archive.matches(std::path::Path::new("/a/backup.tar")));
+        assert!(!archive.matches(std::path::Path::new("/a/footar.gz")));
+        // A name that is only the extension has no stem.
+        assert!(!archive.matches(std::path::Path::new("/a/.zip")));
+        assert!(!archive.matches(std::path::Path::new("/a/zip")));
+    }
+
+    #[test]
+    fn folders_open_only_when_a_type_is_folders() {
+        let dir = std::env::temp_dir().join(format!("nsh-file-type-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("project.txt")).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let text = file_types_from_json(&serde_json::json!([
+            { "name": "Text", "extensions": ["txt"] },
+        ]));
+        let by_mime = file_types_from_json(&serde_json::json!([
+            { "name": "Text", "extensions": ["txt"] },
+            { "name": "Folder", "contentTypes": ["public.directory"], "mimeTypes": ["inode/directory"] },
+        ]));
+        let by_uti = file_types_from_json(&serde_json::json!([
+            { "name": "Folder", "contentTypes": ["public.folder"] },
+        ]));
+        assert!(!text[0].is_folder());
+        assert!(by_mime[1].is_folder() && by_uti[0].is_folder());
+        // A folder, even one named like a file of the types, needs a folder type.
+        assert!(!opens_path(&text, &dir));
+        assert!(!opens_path(&text, &dir.join("project.txt")));
+        assert!(opens_path(&by_mime, &dir));
+        assert!(opens_path(&by_uti, &dir.join("project.txt")));
+        // Files still go by extension; a folder type opens no files.
+        assert!(opens_path(&text, &dir.join("notes.txt")));
+        assert!(!opens_path(&by_uti, &dir.join("notes.txt")));
+        assert!(!opens_path(&by_mime, &dir.join("missing.txt")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

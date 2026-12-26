@@ -58,6 +58,8 @@ function Fixture() {
       pending: () => false,
       selectAccess: unused,
       selectRequests: unused,
+      host: () => ({}),
+      selectHost: unused,
     },
     draft,
     changeDraft: (text: string) => draft.set(text),

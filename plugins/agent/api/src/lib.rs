@@ -33,6 +33,9 @@ pub const EXPORT: &str = "agent";
 pub const IMAGE_CHUNK_BYTES: usize = 32 * 1024;
 pub use contract::MAX_RANGE_BYTES;
 
+pub static CONTRACT_DIGEST: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| contract().digest().expect("serialize Agent contract"));
+
 pub fn native() -> maka_plugin_core::package::NativeDefinition {
     maka_plugin_core::package::NativeDefinition::new(
         IMPLEMENTATION,

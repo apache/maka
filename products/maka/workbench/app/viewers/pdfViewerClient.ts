@@ -25,6 +25,9 @@ import type {
   RenderTask,
 } from 'pdfjs-dist/types/src/display/api';
 
+import { createPdfSelection } from './pdfSelection';
+import type { PdfSelectionCommand, ViewerInboundMessage } from './pdfTransport';
+
 type ZoomMode = 'fit-width' | 'custom';
 
 type ThemePalette = {
@@ -34,11 +37,11 @@ type ThemePalette = {
   muted: string;
   border: string;
   accent: string;
-  selection: string;
   isDark: boolean;
 };
 
 type HostToViewerMessage =
+  | PdfSelectionCommand
   | {
       type: 'open';
       docId: number;
@@ -66,41 +69,6 @@ type HostToViewerMessage =
   | { type: 'search_navigate'; direction: 'next' | 'prev' }
   | { type: 'search_clear' }
   | { type: 'dispose' };
-
-type ViewerToHostMessage =
-  | { type: 'ready' }
-  | { type: 'open_find' }
-  | {
-      type: 'loaded';
-      docId: number;
-      pageCount: number;
-      currentPage: number;
-      scale: number;
-      zoomMode: ZoomMode;
-    }
-  | { type: 'page_change'; docId: number; currentPage: number; pageCount: number }
-  | { type: 'scale_change'; docId: number; scale: number; zoomMode: ZoomMode }
-  | {
-      type: 'search_state';
-      docId: number;
-      query: string;
-      matchIndex: number;
-      matchCount: number;
-      searching: boolean;
-    }
-  | {
-      type: 'range_request';
-      docId: number;
-      requestId: number;
-      offset: number;
-      limit: number;
-    }
-  | {
-      type: 'error';
-      docId: number;
-      code: 'password' | 'invalid' | 'version_mismatch' | 'load_failed';
-      message: string;
-    };
 
 type PageRecord = {
   pageNumber: number;
@@ -171,7 +139,7 @@ window.addEventListener(
 
 const nshBridge = () => (window as unknown as { nsh?: { postMessage(data: string): void } }).nsh;
 
-function sendToHost(payload: ViewerToHostMessage): void {
+function sendToHost(payload: ViewerInboundMessage): void {
   const bridge = nshBridge();
   if (!bridge) return;
   bridge.postMessage(JSON.stringify(payload));
@@ -287,6 +255,7 @@ let loadingTask: PDFDocumentLoadingTask | null = null;
 let pdfDoc: PDFDocumentProxy | null = null;
 let transport: BridgeRangeTransport | null = null;
 let pages: PageRecord[] = [];
+let selection: ReturnType<typeof createPdfSelection> | null = null;
 const visiblePages = new Set<number>();
 let intersectionObserver: IntersectionObserver | null = null;
 let resizeObserver: ResizeObserver | null = null;
@@ -312,7 +281,6 @@ function applyTheme(palette: ThemePalette): void {
   rootStyle.setProperty('--pdf-muted', palette.muted);
   rootStyle.setProperty('--pdf-border', palette.border);
   rootStyle.setProperty('--pdf-accent', palette.accent);
-  rootStyle.setProperty('--pdf-selection', palette.selection);
   rootStyle.setProperty(
     '--pdf-shadow',
     palette.isDark
@@ -327,6 +295,7 @@ function computeFitWidthScale(pageWidthPt: number): number {
 }
 
 function clearPageRender(record: PageRecord): void {
+  selection?.unmount(record);
   if (record.renderTask) {
     try {
       record.renderTask.cancel();
@@ -360,6 +329,8 @@ function updatePageShellDimensions(record: PageRecord): void {
 }
 
 async function disposeActiveDocument(): Promise<void> {
+  selection?.dispose();
+  selection = null;
   searchGeneration += 1;
   searchQuery = '';
   searchMatches = [];
@@ -403,16 +374,9 @@ async function disposeActiveDocument(): Promise<void> {
 
   const prevTask = loadingTask;
   loadingTask = null;
-  const prevDoc = pdfDoc;
   pdfDoc = null;
 
-  if (prevDoc) {
-    try {
-      await prevDoc.destroy();
-    } catch {
-      // Ignore destroy errors.
-    }
-  } else if (prevTask) {
+  if (prevTask) {
     try {
       await prevTask.destroy();
     } catch {
@@ -448,13 +412,21 @@ function classifyPdfError(err: unknown): {
 }
 
 function applyHighlightsToPage(record: PageRecord): void {
-  const allSpans = Array.from(record.textLayerDiv.querySelectorAll('span:not(.markedContent)'));
+  applyFindMatches(record);
+  selection?.redraw(record);
+}
+
+function applyFindMatches(record: PageRecord): void {
+  const allSpans = Array.from(
+    record.textLayerDiv.querySelectorAll<HTMLSpanElement>('span:not(.markedContent)'),
+  );
   if (!allSpans.length) return;
 
   const leafSpans: Array<{ span: HTMLSpanElement; raw: string; start: number; end: number }> = [];
   let totalLen = 0;
   for (const span of allSpans) {
     if (span.dataset.rawText !== undefined) {
+      selection?.beforeTextChange(span);
       span.textContent = span.dataset.rawText;
       delete span.dataset.rawText;
     }
@@ -462,7 +434,7 @@ function applyHighlightsToPage(record: PageRecord): void {
     const raw = span.textContent ?? '';
     if (!raw) continue;
     leafSpans.push({
-      span: span as HTMLSpanElement,
+      span,
       raw,
       start: totalLen,
       end: totalLen + raw.length,
@@ -548,6 +520,7 @@ function applyHighlightsToPage(record: PageRecord): void {
     if (localPos < entry.raw.length) {
       frag.appendChild(document.createTextNode(entry.raw.slice(localPos)));
     }
+    selection?.beforeTextChange(entry.span);
     entry.span.replaceChildren(frag);
   }
 }
@@ -574,9 +547,19 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
     }
 
     const unscaled = page.getViewport({ scale: 1 });
-    record.pageWidthPt = unscaled.width;
-    record.pageHeightPt = unscaled.height;
-    updatePageShellDimensions(record);
+    if (record.pageWidthPt !== unscaled.width || record.pageHeightPt !== unscaled.height) {
+      selection?.dock();
+      // A late page size can shift the pinned passage even after its text has rendered.
+      const anchor = selection?.restoreAnchor;
+      const before = anchor?.getBoundingClientRect();
+      record.pageWidthPt = unscaled.width;
+      record.pageHeightPt = unscaled.height;
+      updatePageShellDimensions(record);
+      if (anchor && before && before.top < innerHeight && before.bottom > 0) {
+        const after = anchor.getBoundingClientRect();
+        container.scrollBy(after.left - before.left, after.top - before.top);
+      }
+    }
 
     const viewport = page.getViewport({ scale: targetScale });
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -608,7 +591,10 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
     record.textLayerDiv.replaceChildren();
     pdfjsLib.setLayerDimensions(record.textLayerDiv, viewport);
     // PDF.js v5 TextLayer computes font-size from --total-scale-factor, which setLayerDimensions does not set.
-    record.textLayerDiv.style.setProperty('--total-scale-factor', String(viewport.scale));
+    record.textLayerDiv.style.setProperty(
+      '--total-scale-factor',
+      String(viewport.scale * viewport.userUnit),
+    );
     const textLayer = new pdfjsLib.TextLayer({
       textContentSource: page.streamTextContent(),
       container: record.textLayerDiv,
@@ -622,6 +608,7 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
     record.rendering = false;
     record.renderingScale = 0;
     record.container.dataset.rendered = 'true';
+    if (!searchQuery) selection?.redraw(record);
     if (searchQuery) {
       applyHighlightsToPage(record);
       if (pendingScrollToActiveMatchPage === record.pageNumber) {
@@ -702,6 +689,7 @@ function scrollToPage(pageNumber: number): void {
   const clamped = Math.max(1, Math.min(pages.length, Math.floor(pageNumber)));
   const record = pages[clamped - 1];
   if (!record) return;
+  selection?.cancelReveal();
   container.scrollTop = Math.max(0, record.container.offsetTop - 12);
   if (clamped !== currentPage) {
     currentPage = clamped;
@@ -736,6 +724,7 @@ function setZoom(mode: ZoomMode, requestedScale?: number): void {
     if (requestedScale !== undefined) currentScale = clampScale(requestedScale);
     return;
   }
+  selection?.dock();
   const prevPage = currentPage;
   const prevRecord = pages[prevPage - 1];
   const prevOffsetRatio =
@@ -969,11 +958,9 @@ async function openDocument(
 
   const task = pdfjsLib.getDocument({
     range: rangeTransport,
-    length: totalBytes,
     rangeChunkSize: RANGE_CHUNK_SIZE,
     disableAutoFetch: true,
     disableStream: true,
-    isEvalSupported: false,
     enableXfa: false,
     useSystemFonts: true,
     verbosity: pdfjsLib.VerbosityLevel.ERRORS,
@@ -991,7 +978,7 @@ async function openDocument(
   }
 
   if (docId !== activeDocId) {
-    await doc.destroy().catch(() => {});
+    await task.destroy().catch(() => {});
     return;
   }
   pdfDoc = doc;
@@ -1051,6 +1038,7 @@ async function openDocument(
     fragment.appendChild(pageEl);
   }
   pages = nextPages;
+  selection = createPdfSelection(docId, pages, sendToHost, scrollToPage);
   pagesRoot.replaceChildren(fragment);
   container.scrollTop = 0;
 
@@ -1112,6 +1100,7 @@ async function openDocument(
 container.addEventListener(
   'scroll',
   () => {
+    selection?.dock();
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
@@ -1153,6 +1142,13 @@ window.addEventListener('message', (event) => {
   switch (parsed.type) {
     case 'open':
       void openDocument(parsed.docId, parsed.totalBytes, parsed.initialChunkBase64, parsed.theme);
+      break;
+    case 'restore':
+    case 'pin':
+    case 'release':
+    case 'finish_selection':
+    case 'clear_selection':
+      selection?.command(parsed);
       break;
     case 'range_response':
       if (parsed.docId === activeDocId && transport) {

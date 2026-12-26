@@ -54,6 +54,19 @@ const PROTOCOL: &str = "maka.external-host-effect";
 
 type EffectReply = oneshot::Sender<Result<ReturnedToolResult, ToolError>>;
 
+enum AppendError {
+    RejectedBeforeCommit(ToolError),
+    Uncertain(ToolError),
+}
+
+impl AppendError {
+    fn into_tool_error(self) -> ToolError {
+        match self {
+            Self::RejectedBeforeCommit(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct NativeExternalEffects {
     owner: Arc<Owner>,
@@ -154,6 +167,22 @@ impl NativeExternalEffects {
             .lock()
             .expect("original external sources")
             .is_empty()
+    }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let calls = self
+            .calls
+            .lock()
+            .expect("original external sources")
+            .clone();
+        calls.iter().any(|call| match call.try_lock() {
+            Ok(source) => source
+                .retained
+                .lock()
+                .expect("external T2 material")
+                .iter()
+                .any(|batch| !batch.acknowledged.load(std::sync::atomic::Ordering::SeqCst)),
+            Err(_) => true,
+        })
     }
 
     pub(super) fn belongs_to(&self, access: &Arc<RunAccess>) -> bool {
@@ -367,15 +396,8 @@ impl NativeExternalEffects {
             }
         };
         if let Err(error) = self.current(&context, key, &name, &cancellation).await {
-            self.observe(
-                vec![change(ExternalEffectEvent::Rejected {
-                    key,
-                    rejection_kind: maka_agent_facts::tool_call::RejectionKind::PreparationFailed,
-                    diagnostic: error.to_string(),
-                })],
-                vec![],
-            )
-            .await?;
+            self.reject_before_admission(key, &cancellation, &error)
+                .await;
             return Err(error);
         }
         // The prepared effect names its exact established interaction. The T1
@@ -384,7 +406,7 @@ impl NativeExternalEffects {
         let display = effect.display(self.access.spec().language.tag());
         let display = change(ExternalEffectEvent::DisplayRecorded { key, display });
         let admitted = change(ExternalEffectEvent::Admitted { key, approval });
-        let revision = self
+        let revision = match self
             .append(
                 &context,
                 key,
@@ -393,7 +415,16 @@ impl NativeExternalEffects {
                 vec![display, admitted],
                 vec![],
             )
-            .await?;
+            .await
+        {
+            Ok(revision) => revision,
+            Err(AppendError::RejectedBeforeCommit(error)) => {
+                self.reject_before_admission(key, &cancellation, &error)
+                    .await;
+                return Err(error);
+            }
+            Err(AppendError::Uncertain(error)) => return Err(error),
+        };
         if cancellation.is_cancelled() {
             return self
                 .settle(
@@ -658,8 +689,10 @@ impl NativeExternalEffects {
         if batch.acknowledged.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let mut resubmitted = false;
+        let mut cause: Option<Arc<StoreError>> = None;
         loop {
-            let publication = self
+            let publication = match self
                 .state
                 .publication(
                     self.claim.run(),
@@ -667,7 +700,15 @@ impl NativeExternalEffects {
                     None,
                 )
                 .await
-                .map_err(persistence)?;
+            {
+                Ok(publication) => publication,
+                Err(error) => {
+                    return Err(persistence(match &cause {
+                        Some(cause) => StoreError::Shared(cause.clone()),
+                        None => error,
+                    }));
+                }
+            };
             if !publication.facts.is_empty() {
                 if publication.facts.len() != batch.changes.len()
                     || !publication
@@ -690,8 +731,16 @@ impl NativeExternalEffects {
             // The original invocation has ended. Absent preparation/admission
             // cannot be revived as a fresh grant by its cleanup observer.
             if batch.admission {
+                batch.acknowledged.store(true, Ordering::SeqCst);
                 return Ok(());
             }
+            if resubmitted {
+                return Err(persistence(match &cause {
+                    Some(cause) => StoreError::Shared(cause.clone()),
+                    None => StoreError::OperationUnknown,
+                }));
+            }
+            resubmitted = true;
             match self
                 .state
                 .observe_artifacts(
@@ -710,7 +759,10 @@ impl NativeExternalEffects {
                     if matches!(
                         error.underlying(),
                         StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-                    ) => {}
+                    ) =>
+                {
+                    cause = Some(Arc::new(error));
+                }
                 Err(error) => return Err(persistence(error)),
             }
         }
@@ -823,7 +875,8 @@ impl NativeExternalEffects {
             vec![prepared],
             vec![blob, definition_blob],
         )
-        .await?;
+        .await
+        .map_err(AppendError::into_tool_error)?;
         Ok(reference)
     }
 
@@ -905,6 +958,42 @@ impl NativeExternalEffects {
             })?
     }
 
+    async fn reject_before_admission(
+        &self,
+        key: ExternalEffectKey,
+        cancellation: &CancellationToken,
+        error: &ToolError,
+    ) {
+        let rejection_kind = if cancellation.is_cancelled() {
+            maka_agent_facts::tool_call::RejectionKind::Cancelled
+        } else {
+            maka_agent_facts::tool_call::RejectionKind::PreparationFailed
+        };
+        // Best-effort cleanup: never retain in OwnedCall so deterministic
+        // failures cannot mask the original admission error or stall cleanup.
+        if let Err(observe_error) = self
+            .state
+            .observe(
+                self.claim.run(),
+                vec![change(ExternalEffectEvent::Rejected {
+                    key,
+                    rejection_kind,
+                    diagnostic: error.to_string(),
+                })],
+                vec![],
+            )
+            .await
+        {
+            tracing::warn!(
+                run = %self.claim.run(),
+                task = %key.task,
+                operation = %key.operation,
+                error = %observe_error,
+                "Best-effort pre-admission external effect rejection failed"
+            );
+        }
+    }
+
     async fn append(
         &self,
         context: &ToolCallContext,
@@ -913,10 +1002,22 @@ impl NativeExternalEffects {
         cancellation: &CancellationToken,
         changes: Vec<Change>,
         contents: Vec<ContentBlob>,
-    ) -> Result<u64, ToolError> {
+    ) -> Result<u64, AppendError> {
         let batch = self.retain_batch(&changes, &contents, &[], true);
+        let drop_uncommitted = || {
+            self.retained
+                .lock()
+                .expect("external T2 material")
+                .retain(|retained| !Arc::ptr_eq(retained, &batch));
+        };
         loop {
-            let view = self.current(context, key, name, cancellation).await?;
+            let view = match self.current(context, key, name, cancellation).await {
+                Ok(view) => view,
+                Err(error) => {
+                    drop_uncommitted();
+                    return Err(AppendError::RejectedBeforeCommit(error));
+                }
+            };
             match self
                 .state
                 .append(
@@ -940,7 +1041,26 @@ impl NativeExternalEffects {
                 Err(error) if matches!(error.underlying(), StoreError::RevisionConflict { .. }) => {
                     continue;
                 }
-                Err(error) => return self.reconcile(&changes, error).await,
+                Err(error)
+                    if !matches!(
+                        error.underlying(),
+                        StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+                    ) =>
+                {
+                    drop_uncommitted();
+                    return Err(AppendError::RejectedBeforeCommit(persistence(error)));
+                }
+                Err(error) => {
+                    return match self.reconcile(&changes, error).await {
+                        Ok(revision) => {
+                            batch
+                                .acknowledged
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            Ok(revision)
+                        }
+                        Err(error) => Err(AppendError::Uncertain(error)),
+                    };
+                }
             }
         }
     }
@@ -1815,4 +1935,1202 @@ fn change(event: ExternalEffectEvent) -> Change {
 }
 fn persistence(error: impl std::fmt::Display) -> ToolError {
     ToolError::Persistence(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::external::HostEffects;
+    use crate::remote_inference::{
+        protocol::{Discovery, ModelServerFrame},
+        write_frame,
+    };
+    use maka_agent_facts::{
+        input::{DeliveredMessage, MessageInput, RunInput},
+        message::{MessageDisposition, Placement, RootSourceMessage},
+        tool_call::{RejectionKind, ToolCallIdentity},
+        tools::{
+            PreparationFuture, PreparedEffect, ToolHandler, ToolNesting, ToolPreparer,
+            ToolSemantics,
+        },
+    };
+    use maka_agent_state::{Admission, DriverDomain, Store};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        connection::Query,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_host_runtime::application::{
+        Attachments, NativeActivation, NativeRegistry, NativeRequest, NativeServices,
+        PeerRootSummary, RootCallError, RootRouter, RootStream, Subscription,
+        host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+    };
+    use maka_packages::Package;
+    use maka_plugin_core::{
+        contract::{Availability, Cardinality, Export, Import},
+        operation::{OperationOutcome, OperationResult, Receipt},
+        package::{Declaration, EntryDeclaration, Implementation},
+    };
+    use rusqlite::{Connection, OptionalExtension};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use tokio::sync::Notify;
+
+    fn test_pkg(id: &str, declaration: Declaration) -> Package {
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "displayName": id,
+            "description": "test",
+            "application": declaration,
+        });
+        let files = BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )]);
+        Package::new(files).expect("test package")
+    }
+
+    fn returned_result(
+        reply: &maka_plugin_core::operation::OperationReply,
+    ) -> Result<Value, String> {
+        match &reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => Ok(value.clone()),
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic },
+                    },
+                ..
+            } => Err(diagnostic.clone()),
+            other => panic!("unexpected operation receipt: {other:?}"),
+        }
+    }
+
+    struct CatalogPeer(tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>);
+
+    impl RootRouter for CatalogPeer {
+        fn peers(&self) -> Vec<PeerRootSummary> {
+            vec![PeerRootSummary {
+                root_id: "peer".into(),
+                name: "Peer".into(),
+                online: true,
+                underlying_root_id: None,
+            }]
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: Value,
+            _: Attachments,
+            _: Option<Uuid>,
+        ) -> BoxFuture<'a, Result<Value, RootCallError>> {
+            unreachable!()
+        }
+
+        fn open_stream<'a>(
+            &'a self,
+            root: &'a str,
+            channel: &'a str,
+        ) -> BoxFuture<'a, Result<RootStream, RootCallError>> {
+            assert_eq!(
+                (root, channel),
+                ("peer", crate::remote_inference::MODEL_CHANNEL)
+            );
+            let (client, peer) = tokio::io::duplex(4096);
+            self.0.send(peer).unwrap();
+            Box::pin(async move { Ok(Box::new(client) as RootStream) })
+        }
+    }
+
+    fn zephyr_catalog(discovery: Discovery) -> ModelServerFrame {
+        ModelServerFrame::Catalog {
+            native: vec![
+                serde_json::from_value(json!({
+                    "selection": {"kind":"model", "connectionId":"cloud", "modelId":"zephyr"},
+                    "sourceName":"Cloud", "label":"Zephyr", "thinkingLevels":[]
+                }))
+                .unwrap(),
+            ],
+            external: vec![],
+            discovery,
+        }
+    }
+
+    async fn watch_peer_models(
+        host: &TestHost,
+        stop: CancellationToken,
+    ) -> (NativeRequest, Subscription) {
+        let request = host
+            .services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                stop,
+            )
+            .unwrap();
+        let watch = request
+            .subscribe(
+                "agent",
+                0,
+                "watchModels".into(),
+                json!({"query":"Zephyr"}),
+                Attachments::new(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        (request, watch)
+    }
+
+    #[tokio::test]
+    async fn model_picker_recovers_failed_discovery_and_settles_without_a_replacement() {
+        use maka_agent_api::contract::{ModelsPage, ModelsRead};
+        use tokio::time::{Duration, timeout};
+
+        let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+        let mut native = NativeRegistry::default();
+        native.set_root_router(Arc::new(CatalogPeer(tx)));
+        let host = TestHost::open(native).await;
+        let stop = CancellationToken::new();
+        let (request, mut watch) = watch_peer_models(&host, stop.clone()).await;
+        let mut failed = streams.recv().await.unwrap();
+        assert_eq!(watch.recv().await.unwrap()["refreshing"], true);
+        write_frame(
+            &mut failed,
+            &ModelServerFrame::Catalog {
+                native: vec![],
+                external: vec![],
+                discovery: Discovery::Failed,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(watch.recv().await.unwrap()["refreshing"], false);
+        assert!(streams.is_empty());
+
+        let search = || {
+            host.owner.models(
+                ModelsRead::Start {
+                    query: "Zephyr".into(),
+                    limit: None,
+                },
+                &stop,
+            )
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                search().await.unwrap(),
+                ModelsPage::Ready {
+                    refreshing: true,
+                    ..
+                }
+            ));
+        }
+        let mut peer = timeout(Duration::from_secs(1), streams.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(failed);
+        write_frame(&mut peer, &zephyr_catalog(Discovery::Ready))
+            .await
+            .unwrap();
+        let ready = timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready["choices"][0]["label"], "Zephyr");
+        assert_eq!(ready["refreshing"], false);
+        assert!(streams.is_empty());
+
+        write_frame(&mut peer, &ModelServerFrame::CatalogRetired)
+            .await
+            .unwrap();
+        let retired = watch.recv().await.unwrap();
+        assert_eq!(retired["choices"], json!([]));
+        assert_eq!(retired["refreshing"], true);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        let settled = timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .expect("retired peer blocked the picker")
+            .unwrap();
+        assert_eq!(settled["refreshing"], false);
+        assert_eq!(settled["choices"], json!([]));
+        assert!(streams.is_empty());
+        drop(watch);
+        request.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_picker_streams_cached_page_before_peer_replies() {
+        use crate::remote_inference::{FrameReader, protocol::ModelClientFrame};
+        use maka_agent_api::contract::{ModelsPage, ModelsRead};
+        use tokio::time::{Duration, timeout};
+
+        let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+        let mut native = NativeRegistry::default();
+        native.set_root_router(Arc::new(CatalogPeer(tx)));
+        let host = TestHost::open(native).await;
+        let stop = CancellationToken::new();
+        let (request, mut watch) = watch_peer_models(&host, stop.clone()).await;
+        async fn settled(watch: &mut Subscription) -> Value {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let page = watch.recv().await.unwrap();
+                    if page["refreshing"] == false {
+                        return page;
+                    }
+                }
+            })
+            .await
+            .expect("catalog refresh did not settle")
+        }
+
+        let failed = timeout(Duration::from_secs(5), streams.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let first = timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .expect("watch blocked on peer")
+            .unwrap();
+        assert_eq!(first["kind"], "ready");
+        assert_eq!(first["refreshing"], true);
+        drop(failed);
+        assert_eq!(settled(&mut watch).await["choices"], json!([]));
+        let search = || {
+            host.owner.models(
+                ModelsRead::Start {
+                    query: "Zephyr".into(),
+                    limit: None,
+                },
+                &stop,
+            )
+        };
+        for _ in 0..2 {
+            let page = timeout(Duration::from_secs(1), search())
+                .await
+                .expect("search blocked on peer")
+                .unwrap();
+            assert!(
+                matches!(page, ModelsPage::Ready { refreshing: true, choices, .. } if choices.is_empty())
+            );
+        }
+        let mut peer = timeout(Duration::from_secs(1), streams.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            FrameReader::new(&mut peer)
+                .read_frame::<ModelClientFrame>()
+                .await
+                .unwrap(),
+            Some(ModelClientFrame::WatchCatalog)
+        ));
+        write_frame(&mut peer, &zephyr_catalog(Discovery::Refreshing))
+            .await
+            .unwrap();
+        let pending = timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending["refreshing"], true);
+        assert_eq!(pending["choices"][0]["label"], "Zephyr");
+        write_frame(&mut peer, &zephyr_catalog(Discovery::Ready))
+            .await
+            .unwrap();
+        let updated = settled(&mut watch).await;
+        assert_eq!(updated["choices"][0]["label"], "Zephyr");
+        assert_eq!(updated["choices"][0]["hostRootId"], "peer");
+        assert!(
+            matches!(search().await.unwrap(), ModelsPage::Ready { refreshing: false, choices, .. } if choices.len() == 1 && choices[0].label == "Zephyr")
+        );
+        assert!(streams.is_empty());
+        drop(watch);
+        request.finish().await.unwrap();
+    }
+
+    struct TestHost {
+        _temp: tempfile::TempDir,
+        _host: Arc<Host>,
+        owner: Arc<Owner>,
+        services: NativeServices,
+        root: Arc<RootStore>,
+        state: Store,
+    }
+
+    impl TestHost {
+        async fn open(mut native: NativeRegistry) -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root_owner = Arc::new(
+                RootOwner::create(
+                    &temp.path().join("root"),
+                    &RootNamespaces {
+                        ownership: temp.path().join("ownership"),
+                        control: temp.path().join("control"),
+                    },
+                )
+                .expect("create root"),
+            );
+            let mut migrations = ROOT_MIGRATIONS.to_vec();
+            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let root = Arc::new(
+                RootStore::open(root_owner, &migrations)
+                    .await
+                    .expect("open store"),
+            );
+            let data = root.data_writer().expect("data writer");
+            let state = Store::new(
+                data.clone(),
+                DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("agent state");
+
+            let (svc_tx, svc_rx) = oneshot::channel();
+            let svc_tx = Arc::new(Mutex::new(Some(svc_tx)));
+            let (owner_tx, owner_rx) = oneshot::channel();
+            let owner_tx = Arc::new(Mutex::new(Some(owner_tx)));
+
+            let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            ));
+            let helper = std::env::current_exe().expect("current exe");
+            let state_for_agent = state.clone();
+
+            native
+                .insert(
+                    crate::IMPLEMENTATION.into(),
+                    Arc::new(move |context, configuration| {
+                        let catalog = catalog.clone();
+                        let state = state_for_agent.clone();
+                        let helper = helper.clone();
+                        let owner_tx = owner_tx.clone();
+                        Box::pin(async move {
+                            match Owner::open(
+                                context,
+                                configuration,
+                                catalog,
+                                state,
+                                helper,
+                                crate::Resources::default(),
+                            )
+                            .await
+                            {
+                                Ok(owner) => {
+                                    if let Some(tx) = owner_tx.lock().expect("owner tx").take() {
+                                        let _ = tx.send(owner.clone());
+                                    }
+                                    let service = Arc::new(crate::service::Agent(owner));
+                                    NativeActivation {
+                                        exports: Ok(BTreeMap::from([(
+                                            crate::EXPORT.into(),
+                                            maka_plugin_core::runtime::Published {
+                                                contract: crate::contract(),
+                                                value: service.clone()
+                                                    as Arc<
+                                                        dyn maka_host_runtime::application::Handler,
+                                                    >,
+                                            },
+                                        )])),
+                                        owner: service,
+                                    }
+                                }
+                                Err(error) => error.activation(),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert agent");
+            native
+                .insert(
+                    "test.gateway".into(),
+                    Arc::new(move |ctx, _| {
+                        let svc_tx = svc_tx.clone();
+                        Box::pin(async move {
+                            if let Some(tx) = svc_tx.lock().expect("svc tx").take() {
+                                let _ = tx.send(ctx.services());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert gateway");
+
+            let gateway_key = Uuid::from_u128(1);
+            let configuration = HostConfiguration::PublicHost {
+                endpoints: serde_json::from_value(json!({
+                    "agent": {
+                        "consumer": [gateway_key],
+                        "import": "agent",
+                        "grant": {
+                            "methods": ["create", "fork"],
+                            "recovery": false
+                        }
+                    }
+                }))
+                .expect("endpoints"),
+                product_methods: Default::default(),
+            };
+
+            let agent_pkg = test_pkg(
+                "test.agent",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: crate::IMPLEMENTATION.into(),
+                        },
+                        configuration: crate::configuration_schema().into(),
+                        imports: BTreeMap::new(),
+                        exports: BTreeMap::from([(
+                            crate::EXPORT.into(),
+                            Export {
+                                contract: crate::contract(),
+                                availability: Availability::Required,
+                            },
+                        )]),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+            let gateway_pkg = test_pkg(
+                "test.gateway",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: "test.gateway".into(),
+                        },
+                        configuration: json!({"type": "object"}).into(),
+                        imports: BTreeMap::from([(
+                            "agent".into(),
+                            Import {
+                                contract: crate::contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        )]),
+                        exports: BTreeMap::new(),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+
+            let deployment = Uuid::new_v4();
+            let source = root
+                .commit_application(
+                    deployment,
+                    0,
+                    serde_json::from_value(json!({
+                        "instances": {
+                            "agent": {
+                                "key": Uuid::from_u128(2),
+                                "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                                "usePackage": "host",
+                                "configuration": {
+                                    "values": {
+                                        "permissions": {
+                                            "access": "read_only",
+                                            "requestPermissions": false
+                                        },
+                                        "tools": []
+                                    }
+                                }
+                            },
+                            "gateway": {
+                                "key": gateway_key,
+                                "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                                "usePackage": "host",
+                                "bindings": {
+                                    "agent": [{"kind": "instance", "path": ["agent"], "export": crate::EXPORT}]
+                                }
+                            }
+                        }
+                    }))
+                    .expect("application spec"),
+                    vec![],
+                    vec![agent_pkg, gateway_pkg],
+                )
+                .await
+                .expect("commit application");
+            root.select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+            let host = Host::open_with_options(
+                root.clone(),
+                deployment,
+                native,
+                None,
+                configuration,
+                Options {
+                    lifecycle_mode: LifecycleMode::Ephemeral,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open host");
+
+            let owner = owner_rx.await.expect("owner");
+            let services = svc_rx.await.expect("services");
+            Self {
+                _temp: temp,
+                _host: host,
+                owner,
+                services,
+                root,
+                state,
+            }
+        }
+
+        async fn mutate(&self, method: &str, payload: Value) -> Value {
+            let req = self
+                .services
+                .request(
+                    Identity::Remote {
+                        request_id: Uuid::new_v4(),
+                    },
+                    CancellationToken::new(),
+                )
+                .expect("user request");
+            let reply = req
+                .mutate(
+                    "agent",
+                    0,
+                    method.into(),
+                    payload,
+                    Uuid::new_v4(),
+                    json!({}),
+                    Attachments::new(),
+                )
+                .expect("mutate")
+                .await
+                .expect("reply");
+            returned_result(&reply).expect("ok result")
+        }
+
+        async fn create_session(&self, title: &str) -> (String, u64) {
+            let workspace = self._temp.path().join("ws");
+            std::fs::create_dir_all(&workspace).expect("workspace dir");
+            let created = self
+                .mutate(
+                    "create",
+                    json!({
+                        "title": title,
+                        "labels": [],
+                        "workspace": { "kind": "directory", "path": workspace.to_string_lossy() }
+                    }),
+                )
+                .await;
+            assert_eq!(created["kind"], "created", "create failed: {created}");
+            (
+                created["session"]["id"].as_str().expect("id").to_owned(),
+                created["session"]["revision"].as_u64().expect("revision"),
+            )
+        }
+    }
+
+    struct WaitCancelPreparer {
+        name: String,
+        entered: Arc<Notify>,
+    }
+
+    impl ToolPreparer for WaitCancelPreparer {
+        fn names(&self) -> Vec<String> {
+            vec![self.name.clone()]
+        }
+
+        fn prepare(
+            &self,
+            _name: String,
+            _input: Value,
+            _context: ToolCallContext,
+            cancellation: CancellationToken,
+        ) -> PreparationFuture {
+            let entered = self.entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                cancellation.cancelled().await;
+                Ok(PreparedEffect::new(|_| {
+                    Box::pin(async { unreachable!("cancelled before admission") })
+                }))
+            })
+        }
+    }
+
+    struct MissingApprovalPreparer {
+        name: String,
+    }
+
+    impl ToolPreparer for MissingApprovalPreparer {
+        fn names(&self) -> Vec<String> {
+            vec![self.name.clone()]
+        }
+
+        fn prepare(
+            &self,
+            _name: String,
+            _input: Value,
+            _context: ToolCallContext,
+            _cancellation: CancellationToken,
+        ) -> PreparationFuture {
+            Box::pin(async move {
+                Ok(PreparedEffect::new(|_| {
+                    Box::pin(async { unreachable!("approval rejected before commit") })
+                })
+                .requiring_approval(ApprovalId::new()))
+            })
+        }
+    }
+
+    struct ReadEffectRowPending(RunId, ExternalEffectKey);
+    impl Query for ReadEffectRowPending {
+        type Output = Option<bool>;
+        fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+            let pending: Option<i64> = c
+                .query_row(
+                    "SELECT pending FROM agent_external_effects WHERE run=?1 AND operation=?2 AND task=?3",
+                    rusqlite::params![
+                        self.0.to_string(),
+                        self.1.operation.to_string(),
+                        self.1.task.to_string()
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(pending.map(|value| value != 0))
+        }
+    }
+
+    fn message_input_blob(prompt: &str) -> ContentBlob {
+        let input_text = MessageInput::from(prompt.to_owned());
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().expect("digest"),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .expect("input blob")
+    }
+
+    impl TestHost {
+        async fn admit_external_task(
+            &self,
+            session_id: &str,
+            prompt: &str,
+            backend_desc: &ContentBlob,
+            at_ms: i64,
+        ) -> (
+            RunId,
+            Arc<RunSpec>,
+            DriverClaim,
+            Head,
+            ExternalTaskId,
+            String,
+            ContentBlob,
+        ) {
+            let empty = ContentBlob::json(&json!({})).expect("empty blob");
+            let input_blob = message_input_blob(prompt);
+            let session = self.owner.session(session_id).await.expect("load session");
+            let spec: RunSpec = serde_json::from_value(json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "sessionId": session_id,
+                "owner": self.owner.run_owner(),
+                "turnId": Uuid::new_v4().to_string(),
+                "origin": { "kind": "local" },
+                "trigger": { "kind": "message", "message_id": format!("m-{}", Uuid::new_v4()) },
+                "workspace": session.configuration.workspace.path,
+                "permissionBasis": session.configuration.permission_basis(),
+                "permissionCeiling": {
+                    "sandbox": { "kind": "disabled" },
+                    "approval": { "kind": "never" }
+                },
+                "backend": {
+                    "kind": "executor",
+                    "selection": {
+                        "executor": "external",
+                        "settings": { "runtime": "antigravity" }
+                    },
+                    "descriptor": backend_desc.reference()
+                },
+                "collaboration": "agent",
+                "language": "en",
+                "toolDiscovery": false,
+                "memoryAdmission": "disabled",
+                "automaticMemoryEpoch": null,
+                "systemPrompt": empty.reference(),
+                "toolSelection": empty.reference(),
+                "input": input_blob.reference(),
+                "budget": { "retries": 0 }
+            }))
+            .expect("external RunSpec");
+            let spec = Arc::new(spec);
+            let run = RunId::new();
+            let head = self
+                .state
+                .admit(Admission::with_identity(
+                    run,
+                    (*spec).clone(),
+                    UnixMillis(at_ms),
+                    vec![input_blob, empty.clone(), backend_desc.clone()],
+                ))
+                .await
+                .expect("admit run")
+                .head;
+            let claim = self.state.claim(run).await.expect("claim");
+            let task = ExternalTaskId::new();
+            let activation = Uuid::new_v4().to_string();
+            let task_desc = ContentBlob::json(&json!({
+                "protocol": "maka.native-executor-task",
+                "source": {
+                    "executor_id": "external",
+                    "package_id": "maka.agent.agent",
+                    "entry_id": "external",
+                    "activation": activation
+                },
+                "payload": {}
+            }))
+            .expect("task desc");
+            let head = self
+                .state
+                .append(
+                    &claim,
+                    head,
+                    vec![
+                        Change::new(
+                            Fact::ExternalTaskPrepared {
+                                task,
+                                descriptor: task_desc.reference().clone(),
+                                live_workspace: true,
+                            },
+                            UnixMillis(at_ms + 10),
+                        ),
+                        Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(at_ms + 20)),
+                    ],
+                    vec![task_desc],
+                )
+                .await
+                .expect("admit external task")
+                .head;
+            (run, spec, claim, head, task, activation, empty)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_unadmitted_external_effect_converges_to_rejected_without_pending_row() {
+        let host = TestHost::open(NativeRegistry::default()).await;
+        let (session_id, _) = host.create_session("External Cancel Convergence").await;
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+        let (run, spec, claim, _head, task, activation, _) = host
+            .admit_external_task(&session_id, "run tool", &empty, 1_000)
+            .await;
+
+        let current_session = host.owner.session(&session_id).await.expect("load session");
+        let lease = host
+            .owner
+            .current_work_scope(&session_id, &current_session.configuration)
+            .await
+            .expect("work scope")
+            .accept(CancellationToken::new())
+            .0;
+        let access = host
+            .owner
+            .run_access(spec, claim.clone(), &lease)
+            .expect("run access");
+        let workers = TaskTracker::new();
+        let effects = NativeExternalEffects::new(
+            host.owner.clone(),
+            access.clone(),
+            claim,
+            Evidence::default(),
+            workers.clone(),
+            None,
+        )
+        .expect("external effects");
+
+        let make_def = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: "test tool".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let make_context = |operation: Uuid| {
+            let operation_id = format!("external:{task}:{operation}");
+            ToolCallContext {
+                execution: access.execution().clone(),
+                operation_id: operation_id.clone(),
+                call: ToolCallIdentity {
+                    tool_call_id: operation_id,
+                    origin: ToolOrigin::External {
+                        task,
+                        operation,
+                        package_id: "maka.agent.agent".into(),
+                        entry_id: "external".into(),
+                        activation: activation.clone(),
+                    },
+                },
+                custody: Some(access.custody().clone()),
+            }
+        };
+
+        let entered = Arc::new(Notify::new());
+        let def_cancel = make_def("cancel_probe");
+        let catalog_cancel = ToolCatalog::new(std::iter::once(maka_tools::ToolRegistration {
+            definition: def_cancel.clone(),
+            nesting: ToolNesting::Nestable,
+            semantics: ToolSemantics::Parallel,
+            handler: ToolHandler::Prepared(Arc::new(WaitCancelPreparer {
+                name: def_cancel.name.clone(),
+                entered: entered.clone(),
+            })),
+        }))
+        .expect("register cancel_probe");
+        let op_cancel = Uuid::new_v4();
+        let key_cancel = ExternalEffectKey {
+            task,
+            operation: op_cancel,
+        };
+        let cancel_token = CancellationToken::new();
+        let invoke_cancel = effects.invoke(
+            catalog_cancel,
+            make_context(op_cancel),
+            def_cancel,
+            json!({}),
+            cancel_token.clone(),
+        );
+        tokio::pin!(invoke_cancel);
+        let cancel_result = tokio::select! {
+            res = &mut invoke_cancel => res,
+            _ = entered.notified() => {
+                cancel_token.cancel();
+                invoke_cancel.await
+            }
+        };
+        assert!(cancel_result.is_err());
+
+        let stored_cancel = host
+            .state
+            .external_effect(run, key_cancel)
+            .await
+            .expect("read cancel effect")
+            .unwrap_or_else(|| {
+                panic!("cancel effect not persisted; invoke returned: {cancel_result:?}")
+            });
+        assert!(!stored_cancel.admitted);
+        assert_eq!(
+            stored_cancel.rejected.as_ref().map(|r| r.kind),
+            Some(RejectionKind::Cancelled)
+        );
+        assert!(!stored_cancel.pending());
+        assert_eq!(
+            host.root
+                .data_writer()
+                .expect("writer")
+                .query_barrier(ReadEffectRowPending(run, key_cancel))
+                .await
+                .expect("query pending"),
+            Some(false)
+        );
+
+        let def_reject = make_def("reject_probe");
+        let catalog_reject = ToolCatalog::new(std::iter::once(maka_tools::ToolRegistration {
+            definition: def_reject.clone(),
+            nesting: ToolNesting::Nestable,
+            semantics: ToolSemantics::Parallel,
+            handler: ToolHandler::Prepared(Arc::new(MissingApprovalPreparer {
+                name: def_reject.name.clone(),
+            })),
+        }))
+        .expect("register reject_probe");
+        let op_reject = Uuid::new_v4();
+        let key_reject = ExternalEffectKey {
+            task,
+            operation: op_reject,
+        };
+        let reject_result = effects
+            .invoke(
+                catalog_reject,
+                make_context(op_reject),
+                def_reject,
+                json!({}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(reject_result.is_err());
+
+        let stored_reject = host
+            .state
+            .external_effect(run, key_reject)
+            .await
+            .expect("read reject effect")
+            .expect("reject effect persisted");
+        assert!(!stored_reject.admitted);
+        assert!(stored_reject.display.is_none());
+        assert_eq!(
+            stored_reject.rejected.as_ref().map(|r| r.kind),
+            Some(RejectionKind::PreparationFailed)
+        );
+        assert!(!stored_reject.pending());
+        assert_eq!(
+            host.root
+                .data_writer()
+                .expect("writer")
+                .query_barrier(ReadEffectRowPending(run, key_reject))
+                .await
+                .expect("query pending"),
+            Some(false)
+        );
+
+        workers.close();
+        workers.wait().await;
+        assert!(!effects.has_retained());
+        assert!(
+            effects
+                .original_cleanup_confirmed()
+                .await
+                .expect("cleanup confirmed")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn side_fork_succeeds_over_historical_unadmitted_effect_and_rejects_admitted_unsettled() {
+        let host = TestHost::open(NativeRegistry::default()).await;
+        let backend_desc = ContentBlob::json(&json!({
+            "selection": {
+                "executor": "external",
+                "settings": { "runtime": "antigravity" }
+            },
+            "import": "external",
+            "member": 0,
+            "basis": "test"
+        }))
+        .expect("backend desc");
+
+        let seed_cancelled_effect = |session_id: String, admitted: bool, at_ms: i64| {
+            let host = &host;
+            let backend_desc = &backend_desc;
+            async move {
+                let (run, spec, claim, head, task, activation, empty) = host
+                    .admit_external_task(&session_id, "interrupted turn", backend_desc, at_ms)
+                    .await;
+                let operation = Uuid::new_v4();
+                let key = ExternalEffectKey { task, operation };
+                let tool_def = ToolDefinition {
+                    name: "Shell".into(),
+                    description: "shell".into(),
+                    input_schema: json!({"type": "object"}),
+                    output_schema: None,
+                    provider: None,
+                    freeform: None,
+                };
+                let def_blob = ContentBlob::json(&tool_def).expect("def blob");
+                let descriptor = ExternalEffectDescriptor {
+                    schema_version: SCHEMA_VERSION,
+                    protocol: PROTOCOL.into(),
+                    execution: ExecutionIdentity {
+                        session_id,
+                        turn_id: spec.turn_id.clone(),
+                        run_id: run,
+                    },
+                    key,
+                    origin: ToolOrigin::External {
+                        task,
+                        operation,
+                        package_id: "maka.agent.agent".into(),
+                        entry_id: "external".into(),
+                        activation,
+                    },
+                    operation_id: format!("external:{task}:{operation}"),
+                    name: tool_def.name.clone(),
+                    input: json!({}),
+                    definition: tool_def,
+                    catalog_digest: empty.reference().digest.clone(),
+                    resources: vec![],
+                };
+                let stored = StoredExternalEffectDescriptor::with_definition_ref(
+                    &descriptor,
+                    def_blob.reference().clone(),
+                );
+                let desc_blob = ContentBlob::json(&stored).expect("desc blob");
+                let mut changes = vec![Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Prepared {
+                            key,
+                            descriptor: desc_blob.reference().clone(),
+                        },
+                    },
+                    UnixMillis(at_ms + 30),
+                )];
+                if admitted {
+                    changes.push(Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Admitted {
+                                key,
+                                approval: None,
+                            },
+                        },
+                        UnixMillis(at_ms + 35),
+                    ));
+                }
+                changes.extend([
+                    Change::new(
+                        Fact::StopRequested {
+                            diagnostic: "native_interrupted".into(),
+                            requester: StopRequester::User,
+                        },
+                        UnixMillis(at_ms + 40),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskCleanupObserved {
+                            task,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(at_ms + 50),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskClosed {
+                            task,
+                            outcome: Terminal::Cancelled,
+                            diagnostic: Some("native_interrupted".into()),
+                            final_message: None,
+                        },
+                        UnixMillis(at_ms + 60),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Cancelled,
+                            diagnostic: Some("native_interrupted".into()),
+                        },
+                        UnixMillis(at_ms + 70),
+                    ),
+                ]);
+                host.state
+                    .append(&claim, head, changes, vec![def_blob, desc_blob])
+                    .await
+                    .expect("cancel run");
+            }
+        };
+
+        let (src, src_rev) = host.create_session("Unadmitted History Source").await;
+        seed_cancelled_effect(src.clone(), false, 1_000).await;
+
+        let (_, _, followup_claim, followup_head, followup_task, _, _) = host
+            .admit_external_task(&src, "follow up", &backend_desc, 2_000)
+            .await;
+        host.state
+            .append(
+                &followup_claim,
+                followup_head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskObserved {
+                            task: followup_task,
+                            index: 0,
+                            output: maka_agent_facts::executor::Output::OutputDelta {
+                                message_id: "reply-1".into(),
+                                text: "done".into(),
+                            },
+                            model_time_ms: None,
+                        },
+                        UnixMillis(2_030),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskCleanupObserved {
+                            task: followup_task,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(2_040),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskClosed {
+                            task: followup_task,
+                            outcome: Terminal::Completed,
+                            diagnostic: None,
+                            final_message: None,
+                        },
+                        UnixMillis(2_050),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(2_060),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .expect("complete followup");
+
+        let forked = host
+            .mutate(
+                "fork",
+                json!({
+                    "sessionId": src,
+                    "expectedRevision": src_rev,
+                    "position": { "kind": "end" },
+                    "title": "Side Question",
+                    "labels": [],
+                    "side": true
+                }),
+            )
+            .await;
+        assert_eq!(forked["kind"], "forked", "side fork failed: {forked}");
+        assert_eq!(forked["session"]["branch"]["side"], json!(true));
+
+        let (blocked, blocked_rev) = host.create_session("Admitted Unsettled Source").await;
+        seed_cancelled_effect(blocked.clone(), true, 3_000).await;
+        let rejected = host
+            .mutate(
+                "fork",
+                json!({
+                    "sessionId": blocked,
+                    "expectedRevision": blocked_rev,
+                    "position": { "kind": "end" },
+                    "title": "Blocked Side Question",
+                    "labels": [],
+                    "side": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            rejected["kind"], "rejected",
+            "expected rejection: {rejected}"
+        );
+        assert_eq!(rejected["reason"], "history_unavailable");
+    }
 }

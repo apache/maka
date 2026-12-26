@@ -85,6 +85,57 @@ fn a_bottom_sheet_can_be_swiped_closed() {
     app.wait_for("text:requests:1").unwrap();
 }
 
+/// A sheet that can be swiped closed, with a list index inside: a view that
+/// claims the touches that go down on it (blocking native gestures, as
+/// `onResponderGrant` returning true does). This holds the headless runner
+/// to the contract; the platforms' pans are checked by
+/// `nsh-platform-ios/tests/sheet/Swipe.test.tsx`,
+/// `nsh-platform-android/tests/sheet-index.test.tsx` and
+/// `nsh-platform-web/tests/sheet-index`.
+#[component]
+fn IndexScreen() -> impl IntoElement {
+    let open = signal(true);
+    let requests = signal(0);
+    view()
+        .child(text(move || format!("requests:{}", requests.get())))
+        .child(
+            sheet()
+                .open(move || Some(open.get()))
+                .close_on_swipe(true)
+                .on_open_change(move |_: &nsh_base::SheetEvent| {
+                    requests.update(|n| *n += 1);
+                    open.set(false);
+                })
+                .child(
+                    view()
+                        .h(px(260.0))
+                        .child(view().h(px(44.0)).child(text("Sheet body")))
+                        .child(
+                            view()
+                                .test_id("index")
+                                .h(px(200.0))
+                                .claim_touches(TouchClaim::on_start())
+                                .keep_touches(true),
+                        ),
+                ),
+        )
+}
+
+#[test]
+fn a_drag_on_a_blocking_responder_inside_does_not_move_the_sheet() {
+    let mut app = start::<IndexScreen>();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    app.drag(
+        "id:index",
+        point(px(0.0), px(150.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    app.wait_for("text:requests:0").unwrap();
+    app.wait_for("Sheet body").unwrap();
+}
+
 #[test]
 fn a_short_drag_returns_without_a_close_request() {
     let mut app = start::<SwipeScreen>();
@@ -1965,6 +2016,7 @@ fn HeardScreen(props: HeardProps) -> impl IntoElement {
     let heard = signal(String::from("heard:"));
     let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
     on_key("f9", move |_| open.set(false));
+    on_key("f10", move |_| open.set(true));
     if let Some(ms) = props.close_at {
         set_timeout(Duration::from_millis(ms), move || open.set(false));
     }
@@ -2259,4 +2311,60 @@ fn backdrop_press_and_escape_keep_emitting_cancel_while_sheet_stays_open() {
         app.screen().texts()
     );
     assert!(app.shows("closed:0"));
+}
+
+/// The web player keeps no history entry for a sheet that only slides out:
+/// its dialog says so in the turn that closes it, and takes it back when it
+/// opens again on its way.
+#[test]
+fn on_the_web_the_dialog_says_the_sheet_is_closing_as_it_starts_to_slide_out() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nsh_core::{MountItem, platform::Os};
+
+    for (os, says) in [(Os::Web, true), (Os::Android, false)] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<HeardScreen>(|| {
+                HeardProps {
+                    open: true,
+                    close_at: None,
+                    reopen_at: None,
+                }
+            }))
+        };
+        config.environment.os = os;
+        let mut app = Headless::start(config).unwrap();
+        let closing = Arc::new(Mutex::new(Vec::new()));
+        let seen = closing.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::ModalConfig { config, .. } = item {
+                    seen.lock().unwrap().push(config.closing);
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.run_for(Duration::from_millis(600)).unwrap();
+        assert_eq!(*closing.lock().unwrap(), [false], "{os:?}: open");
+        app.pause_clock().unwrap();
+        app.press_key("f9").unwrap();
+        assert!(app.shows("Sheet body"), "{os:?}: sliding out");
+        let said: &[bool] = if says { &[false, true] } else { &[false] };
+        assert_eq!(*closing.lock().unwrap(), said, "{os:?}: closing");
+        app.run_for(Duration::from_millis(50)).unwrap();
+        app.press_key("f10").unwrap();
+        app.run_for(Duration::from_millis(900)).unwrap();
+        assert!(app.shows("Sheet body"), "{os:?}: back in");
+        let said: &[bool] = if says {
+            &[false, true, false]
+        } else {
+            &[false]
+        };
+        assert_eq!(*closing.lock().unwrap(), said, "{os:?}: open again");
+    }
 }

@@ -48,8 +48,8 @@ schemars.workspace = true
 sha2.workspace = true
 base64 = "0.23.1"
 getrandom = "0.4.3"
-hyper = { version = "1.13.0", features = ["server", "http1"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 http-body-util = "0.1.5"
 tokio-tungstenite.workspace = true
 thiserror.workspace = true
@@ -60,10 +60,11 @@ uuid.workspace = true
 yamux = "0.14.1"
 libc.workspace = true
 tempfile.workspace = true
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 rusqlite.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true, features = ["compat"] }
 tempfile.workspace = true
 

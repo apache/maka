@@ -1,7 +1,7 @@
 // The core chooses the visible indices and recycles slots. This facade owns
 // only app render closures and their reactive owners, as the QuickJS host does.
-export const itemsProps = ["each", "children", "keyExtractor", "stickyHeaderIndices", "initialScrollIndex", "initialScrollAtEnd", "onViewableItemsChange", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore", "loadMoreThreshold", "header", "footer", "empty"];
-const own = new Set([...itemsProps.filter(k => !["stickyHeaderIndices", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore"].includes(k)), "ref", "estimatedItemSize", "loadMoreAtStartThreshold", "separator"]);
+export const itemsProps = ["each", "children", "keyExtractor", "estimatedItemSize", "stickyHeaderIndices", "initialScrollIndex", "initialScrollAtEnd", "onViewableItemsChange", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore", "loadMoreThreshold", "onLoadMoreAtStart", "loadMoreAtStartThreshold", "header", "footer", "empty"];
+const own = new Set([...itemsProps.filter(k => !["stickyHeaderIndices", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore", "onLoadMoreAtStart"].includes(k)), "ref", "separator"]);
 // Cap indexed snapshots at 2^22 (~4.19M rows, ~50 MiB of dense per-row geometry
 // in nsh-core) so a constant-sized JS snapshot cannot trigger multi-GiB native allocations.
 const MAX_SOURCE_LENGTH = 4194304;
@@ -103,7 +103,24 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
           splices.push(splice);
           const [at, removed, inserted] = splice;
           const tail = at + removed, shift = inserted - removed;
-          reactive.untracked(() => { for (const cell of state.cells.values()) { const i = cell.index(); if (i >= tail) cell.index.set(i + shift); } });
+          reactive.untracked(() => {
+            // A removed row's cell past the new end keeps its last item until it is bound. When that item is
+            // still in the list (a filter left it, at another index), the cell lets its content go: its row
+            // reads the item in its own cell, and one item never lives in two.
+            let kept;
+            const keyOf = (item, i) => {
+              if (typeof props.keyExtractor !== "function") return item;
+              try { return props.keyExtractor(item, i); } catch { return {}; }
+            };
+            for (const [slotId, cell] of state.cells) {
+              const i = cell.index();
+              if (i >= tail) cell.index.set(i + shift);
+              else if (i >= at && i >= nextLen && inserted > 0 && oldIsArray && nextIsArray) {
+                kept ??= new Set(next.slice(at, at + inserted).map((item, j) => keyOf(item, at + j)));
+                if (kept.has(keyOf(old[i], i))) { state.cells.delete(slotId); remove(node, cell); }
+              }
+            }
+          });
         }
       }
       return next;
@@ -117,11 +134,12 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
       rt.prop(node, "count", len);
     });
     if (!live() || lists.get(id) !== state) return node;
-    const previous = new Map();
+    const previous = new Map(), bound = new Set();
     reactive.renderEffect(() => {
       const keys = ["viewport", ...Object.keys(props).filter(k => k !== "viewport" && !own.has(k))];
       for (const key of previous.keys()) if (!keys.includes(key)) { rt.prop(node, key, undefined); previous.delete(key); }
       for (const key of keys) {
+        if (dom.takesElement(key)) { dom.bindElement(bound, node, key, props); continue; }
         const value = props[key];
         if (!previous.has(key) || previous.get(key) !== value) { rt.prop(node, key, value); previous.set(key, value); }
       }

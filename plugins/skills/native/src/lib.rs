@@ -299,6 +299,7 @@ struct Library {
     sources: Vec<CapturedSource>,
     private: PathBuf,
     control: PathBuf,
+    home: Option<(PathBuf, maka_fs_tools::directory::Observation)>,
     workspace: Option<maka_agent_api::contract::Workspace>,
     policy: Arc<maka_sandbox::filesystem::Compiled>,
     preferences: preferences::Store,
@@ -354,14 +355,17 @@ impl Library {
                 .map_err(|_| "skills_source_unavailable")?;
             sources.push(CapturedSource::custom(source, root));
         }
+        let mut home_identity = None;
         if let Some(home) = configuration.home {
-            let mut standard = sources::home(&home, policy.clone())?;
+            let (captured_home, mut standard) = sources::home(&home, policy.clone())?;
+            home_identity = Some(captured_home);
             standard.append(&mut sources);
             sources = standard;
         }
         Ok(Self {
             private: managed,
             control,
+            home: home_identity,
             workspace: None,
             policy,
             bundled: configuration.bundled,
@@ -568,6 +572,33 @@ struct Snapshot {
     diagnostics: Vec<String>,
     revision: String,
 }
+pub(crate) fn display_path(path: &std::path::Path) -> PathBuf {
+    maka_sandbox::policy_path_from_resolved(path)
+        .map(|projected| projected.into_owned())
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    match (
+        maka_sandbox::policy_path_from_resolved(path),
+        maka_sandbox::policy_path_from_resolved(root),
+    ) {
+        (Ok(path), Ok(root)) => maka_sandbox::path_within(&path, &root),
+        _ => path.starts_with(root),
+    }
+}
+
+pub(crate) fn join_canonical_relative(
+    base: &std::path::Path,
+    relative: &std::path::Path,
+) -> PathBuf {
+    if relative.as_os_str().is_empty() || relative == std::path::Path::new(".") {
+        base.to_path_buf()
+    } else {
+        base.join(relative)
+    }
+}
+
 fn bound(value: &str, limit: usize) -> String {
     let mut end = value.len().min(limit);
     while !value.is_char_boundary(end) {
@@ -585,7 +616,7 @@ fn entry(
     issues: &[maka_skills::Issue],
 ) -> Entry {
     let reference = &location.reference;
-    let path = location.path.to_string_lossy().into_owned();
+    let path = display_path(&location.path).to_string_lossy().into_owned();
     Entry {
         location: None,
         installation: None,
@@ -1561,6 +1592,155 @@ mod plugin_skills_tests {
             );
             assert!(res["content"].as_str().unwrap().contains(marker));
         }
+
+        let authoring = call_skills(
+            "load",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: ModelLoad {
+                    name: "bundled:maka-plugin-authoring".into(),
+                    revision: search_rev.clone(),
+                    resource: None,
+                    instruction_offset: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(authoring["kind"], json!("loaded"), "{authoring}");
+        assert!(
+            authoring["next"].is_null(),
+            "maka-plugin-authoring SKILL.md must fit in one Skill load call: {authoring}"
+        );
+        let authoring_instructions = authoring["instructions"].as_str().unwrap();
+        assert!(authoring_instructions.contains("openStage"));
+        assert!(authoring_instructions.contains("ToolProvider"));
+
+        let dead_apis = [
+            "openPanel",
+            "handlePanels",
+            r#""kind": "panel""#,
+            "kind: 'panel'",
+            "NativeGrant",
+            "native-origin evidence",
+            "Node.js 26",
+        ];
+        for forbidden in dead_apis {
+            assert!(
+                !authoring_instructions.contains(forbidden),
+                "maka-plugin-authoring SKILL.md must not contain dead API {forbidden:?}"
+            );
+        }
+
+        for path in [
+            "references/api-map.md",
+            "references/models-and-execution.md",
+            "references/native-rust.md",
+            "references/product-sources.md",
+            "references/quickstart.md",
+            "references/runtime-ui.md",
+            "references/state-and-authority.md",
+            "references/testing-and-shipping.md",
+            "references/tools-and-input.md",
+            "references/ui-plugins.md",
+        ] {
+            assert!(authoring_instructions.contains(path), "missing link {path}");
+            let mut full = String::new();
+            let mut next_input = Some(maka_agent_facts::read::ReadInput {
+                path: path.into(),
+                offset: None,
+                limit: None,
+            });
+            let mut pages = 0usize;
+            while let Some(resource) = next_input.take() {
+                pages += 1;
+                let res = call_skills(
+                    "load",
+                    serde_json::to_value(&SkillToolRequest {
+                        workspace: None,
+                        tools: vec![],
+                        input: ModelLoad {
+                            name: "bundled:maka-plugin-authoring".into(),
+                            revision: search_rev.clone(),
+                            resource: Some(resource),
+                            instruction_offset: None,
+                        },
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(res["kind"], json!("resource"), "{path}: {res}");
+                full.push_str(res["content"].as_str().unwrap());
+                if !res["next"].is_null() {
+                    let next_model: ModelLoad =
+                        serde_json::from_value(res["next"].clone()).unwrap();
+                    next_input = next_model.resource;
+                }
+                assert!(pages < 20, "pagination loop did not terminate for {path}");
+            }
+            for forbidden in dead_apis {
+                assert!(
+                    !full.contains(forbidden),
+                    "maka-plugin-authoring {path} must not contain dead API {forbidden:?}"
+                );
+            }
+        }
+
+        let stage_sdk = call_skills(
+            "load",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: ModelLoad {
+                    name: "bundled:maka-plugin-authoring".into(),
+                    revision: search_rev.clone(),
+                    resource: Some(maka_agent_facts::read::ReadInput {
+                        path: "references/sdk/stage.ts".into(),
+                        offset: None,
+                        limit: None,
+                    }),
+                    instruction_offset: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stage_sdk["kind"], json!("resource"), "{stage_sdk}");
+        assert!(
+            stage_sdk["content"]
+                .as_str()
+                .unwrap()
+                .contains("export interface StageViewProps")
+        );
+
+        let source_index = call_skills(
+            "load",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: ModelLoad {
+                    name: "bundled:maka-plugin-authoring".into(),
+                    revision: search_rev.clone(),
+                    resource: Some(maka_agent_facts::read::ReadInput {
+                        path: "references/source-index.md".into(),
+                        offset: None,
+                        limit: None,
+                    }),
+                    instruction_offset: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(source_index["kind"], json!("resource"), "{source_index}");
+        let source_index_text = source_index["content"].as_str().unwrap();
+        assert!(source_index_text.contains("plugins/application/stage-browser/package.ts"));
+        assert!(!source_index_text.contains("noteTasks.ts"));
 
         // 2b. Selecting /skill:plugin:community.guide-b:guide executes guide-b (not guide-a)
         //     even though both plugins share leaf skill_id "guide" and trailing ':' is punctuation.

@@ -384,26 +384,30 @@ fn number_format(cx: Ctx, options: Raw) -> R<number::Format> {
             more: priority != "lessPrecision",
         },
     };
+    // ECMA-402 GetBooleanOrStringNumberFormatOption: undefined -> default,
+    // boolean true -> "always", any falsy value -> false, then ToString with
+    // "true"/"false" falling back to the notation default.
+    let default_grouping = if compact {
+        Grouping::Min2
+    } else {
+        Grouping::Auto
+    };
     let grouping = get(cx, &o, "useGrouping")?;
     let grouping = if grouping.is_undefined() {
-        if compact {
-            Grouping::Min2
-        } else {
-            Grouping::Auto
-        }
+        default_grouping
     // SAFETY: an inline tag read.
-    } else if unsafe { qjs::JS_VALUE_GET_TAG(grouping.raw()) } == qjs::JS_TAG_BOOL {
-        if js::to_bool(cx, grouping.raw()) {
-            Grouping::Always
-        } else {
-            Grouping::Off
-        }
+    } else if unsafe { qjs::JS_VALUE_GET_TAG(grouping.raw()) } == qjs::JS_TAG_BOOL
+        && js::to_bool(cx, grouping.raw())
+    {
+        Grouping::Always
+    } else if !js::to_bool(cx, grouping.raw()) {
+        Grouping::Off
     } else {
         match js::to_string(cx, grouping.raw())?.as_str() {
             "always" => Grouping::Always,
             "min2" => Grouping::Min2,
-            "auto" | "true" | "false" => Grouping::Auto,
-            "" => Grouping::Off,
+            "auto" => Grouping::Auto,
+            "true" | "false" => default_grouping,
             other => {
                 return Err(js::range_error(
                     cx,
@@ -438,9 +442,8 @@ fn number_format(cx: Ctx, options: Raw) -> R<number::Format> {
 /// The number `v` stands for: a BigInt or a decimal string exactly, else
 /// `ToNumber`.
 fn number_value(cx: Ctx, v: Raw) -> R<number::Value> {
-    // SAFETY: an inline tag read.
-    let tag = unsafe { qjs::JS_VALUE_GET_TAG(v) };
-    if tag == qjs::JS_TAG_BIG_INT || tag == qjs::JS_TAG_SHORT_BIG_INT || tag == qjs::JS_TAG_STRING {
+    // SAFETY: inline tag reads.
+    if unsafe { qjs::JS_IsBigInt(v) || qjs::JS_IsString(v) } {
         let text = js::to_string(cx, v)?;
         return Ok(number::Value::parse(&text).unwrap_or(number::Value::Nan));
     }
@@ -870,7 +873,17 @@ native!(
 
 // --- DateTimeFormat ---------------------------------------------------------
 
-/// Which fields a format without any gets (ECMA-402's `ToDateTimeOptions`).
+/// Which component group must be present before defaults apply
+/// (ECMA-402's `ToDateTimeOptions` `required` parameter).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Required {
+    Any,
+    Date,
+    Time,
+}
+
+/// Which fields a format without any required component gets
+/// (ECMA-402's `ToDateTimeOptions` `defaults` parameter).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Defaults {
     Date,
@@ -883,7 +896,9 @@ enum Defaults {
 /// formats as local time does. The system's as the C library computing
 /// them reads it ([`system_zone`]); where that is out of its sight
 /// (Windows, Android), the platform's report of the same setting
-/// ([`reported_zone_name`]); `None` for a zone without a name.
+/// ([`reported_zone_name`]); `None` for a zone without a name, where
+/// `resolvedOptions()` reports the current offset instead, local time
+/// only in the half of the year it was taken from.
 fn local_zone_name(cx: Ctx) -> R<Option<String>> {
     match system_zone() {
         SystemZone::Named(name) => Ok(Some(name)),
@@ -1071,6 +1086,7 @@ type Styles = (&'static str, &'static str);
 fn date_format(
     cx: Ctx,
     options: Raw,
+    required: Required,
     defaults: Defaults,
 ) -> R<(date::Format, date::Zone, Option<Styles>)> {
     use date::{Format, HourCycle, Month, Num, Text, ZoneName};
@@ -1097,7 +1113,7 @@ fn date_format(
         "weekday",
         &["narrow", "short", "long"],
     )?);
-    string_option(cx, &o, "era", &["narrow", "short", "long"])?;
+    let era = string_option(cx, &o, "era", &["narrow", "short", "long"])?;
     let year = num(string_option(cx, &o, "year", NUMS)?);
     let month = match string_option(
         cx,
@@ -1110,7 +1126,7 @@ fn date_format(
         other => text(other).map(Month::Text),
     };
     let day = num(string_option(cx, &o, "day", NUMS)?);
-    string_option(cx, &o, "dayPeriod", &["narrow", "short", "long"])?;
+    let day_period = string_option(cx, &o, "dayPeriod", &["narrow", "short", "long"])?;
     let hour = num(string_option(cx, &o, "hour", NUMS)?);
     let minute = num(string_option(cx, &o, "minute", NUMS)?);
     let second = num(string_option(cx, &o, "second", NUMS)?);
@@ -1136,8 +1152,24 @@ fn date_format(
         Some("longGeneric") => Some(ZoneName::LongGeneric),
         _ => None,
     };
-    let date_style = string_option(cx, &o, "dateStyle", &["full", "long", "medium", "short"])?;
-    let time_style = string_option(cx, &o, "timeStyle", &["full", "long", "medium", "short"])?;
+    let style_option = |key: &str, disallowed: bool| -> R<Option<&'static str>> {
+        let v = get(cx, &o, key)?;
+        if v.is_undefined() {
+            return Ok(None);
+        }
+        if disallowed {
+            return Err(js::type_error(cx, &format!("Invalid option : {key}")));
+        }
+        let s = js::to_string(cx, v.raw())?;
+        ["full", "long", "medium", "short"]
+            .iter()
+            .find(|a| **a == s)
+            .copied()
+            .map(Some)
+            .ok_or_else(|| js::range_error(cx, &format!("Value {s} out of range for option {key}")))
+    };
+    let date_style = style_option("dateStyle", required == Required::Time)?;
+    let time_style = style_option("timeStyle", required == Required::Date)?;
     let hour_cycle = match (hour12, hour_cycle) {
         (Some(true), _) => Some(HourCycle::H12),
         (Some(false), _) => Some(HourCycle::H23),
@@ -1162,9 +1194,11 @@ fn date_format(
         date_style: None,
     };
     let any_field = weekday.is_some()
+        || era.is_some()
         || year.is_some()
         || month.is_some()
         || day.is_some()
+        || day_period.is_some()
         || hour.is_some()
         || minute.is_some()
         || second.is_some()
@@ -1185,7 +1219,12 @@ fn date_format(
     }
     let has_date = weekday.is_some() || year.is_some() || month.is_some() || day.is_some();
     let has_time = hour.is_some() || minute.is_some() || second.is_some() || fraction > 0;
-    if !has_date && !has_time {
+    let need_defaults = match required {
+        Required::Any => !has_date && !has_time,
+        Required::Date => !has_date,
+        Required::Time => !has_time,
+    };
+    if need_defaults {
         if defaults != Defaults::Time {
             f.year = Some(Num::Numeric);
             f.month = Some(Month::Num(Num::Numeric));
@@ -1394,7 +1433,8 @@ fn format_with(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
 native!(
     fn date_time_format_constructor(cx, this, args) {
         let locale = resolve(cx, args.get(0))?;
-        let (mut format, zone, styles) = date_format(cx, args.get(1), Defaults::Date)?;
+        let (mut format, zone, styles) =
+            date_format(cx, args.get(1), Required::Any, Defaults::Date)?;
         if let Some(styles) = styles {
             styled(&mut format, styles, &locale);
         }
@@ -1686,7 +1726,13 @@ native!(
     }
 );
 
-fn date_to_locale(cx: Ctx, this: Raw, args: js::Args<'_>, defaults: Defaults) -> R<V> {
+fn date_to_locale(
+    cx: Ctx,
+    this: Raw,
+    args: js::Args<'_>,
+    required: Required,
+    defaults: Defaults,
+) -> R<V> {
     // SAFETY: an inline class check.
     if !unsafe { qjs::JS_IsDate(this) } {
         return Err(js::type_error(cx, "this is not a Date object."));
@@ -1696,7 +1742,7 @@ fn date_to_locale(cx: Ctx, this: Raw, args: js::Args<'_>, defaults: Defaults) ->
         return js::string(cx, "Invalid Date");
     }
     let locale = resolve(cx, args.get(0))?;
-    let (mut format, zone, styles) = date_format(cx, args.get(1), defaults)?;
+    let (mut format, zone, styles) = date_format(cx, args.get(1), required, defaults)?;
     if let Some(styles) = styles {
         styled(&mut format, styles, &locale);
     }
@@ -1707,19 +1753,19 @@ fn date_to_locale(cx: Ctx, this: Raw, args: js::Args<'_>, defaults: Defaults) ->
 
 native!(
     fn date_to_locale_string(cx, this, args) {
-        date_to_locale(cx, this, args, Defaults::All)
+        date_to_locale(cx, this, args, Required::Any, Defaults::All)
     }
 );
 
 native!(
     fn date_to_locale_date_string(cx, this, args) {
-        date_to_locale(cx, this, args, Defaults::Date)
+        date_to_locale(cx, this, args, Required::Date, Defaults::Date)
     }
 );
 
 native!(
     fn date_to_locale_time_string(cx, this, args) {
-        date_to_locale(cx, this, args, Defaults::Time)
+        date_to_locale(cx, this, args, Required::Time, Defaults::Time)
     }
 );
 
@@ -1748,14 +1794,17 @@ pub(crate) fn install(cx: Ctx) -> R<()> {
             let func = js::function(cx, name, *f, *length)?;
             // SAFETY: the property takes the function; non-enumerable, as
             // built-in methods are.
-            unsafe {
+            let r = unsafe {
                 qjs::JS_DefinePropertyValueStr(
                     cx,
                     proto.raw(),
                     name.as_ptr(),
                     func.take(),
                     (qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE) as c_int,
-                );
+                )
+            };
+            if r < 0 {
+                return Err(js::Throw);
             }
         }
     }

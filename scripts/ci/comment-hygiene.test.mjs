@@ -18,8 +18,29 @@
  */
 
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { scanFileComments } from './comment-hygiene.mjs';
+import { checkCommentHygiene, scanFileComments } from './comment-hygiene.mjs';
+
+const staleComment = '// TODO: remove temporary workaround\n';
+
+function sourceTree(t, files) {
+  const root = mkdtempSync(join(tmpdir(), 'maka-comment-hygiene-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [path, contents] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), contents);
+  }
+  return root;
+}
+
+function locations(issues) {
+  return issues.map(({ kind, file, line }) => ({ kind, file, line }));
+}
 
 test('comment hygiene catches full-line, trailing, and block TODOs and broken repo path refs', () => {
   const sample = [
@@ -83,4 +104,62 @@ test('comment hygiene catches full-line, trailing, and block TODOs and broken re
     jsIssues.map((item) => ({ kind: item.kind, line: item.line })),
     [{ kind: 'stale-todo', line: 5 }],
   );
+});
+
+test('a source release tree is scanned from disk without starting Git or another process', (t) => {
+  const root = sourceTree(t, {
+    'plugins/example/src/app.ts': staleComment,
+    'scripts/clean.mjs': '// Regular hazard note.\n',
+    'plugins/example/README.md': staleComment,
+    'docs/outside.ts': staleComment,
+    'packages/example/node_modules/dependency/index.js': staleComment,
+    'tools/example/target/debug/build/generated.rs': staleComment,
+    'products/example/dist/bundle.js': staleComment,
+    'products/example/.nsh/types/nsh.d.ts': staleComment,
+  });
+  const started = [];
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  for (const method of [
+    'exec',
+    'execFile',
+    'execFileSync',
+    'execSync',
+    'fork',
+    'spawn',
+    'spawnSync',
+  ]) {
+    t.mock.method(childProcess, method, (command) => {
+      started.push(`${method} ${command}`);
+      throw new Error(`comment hygiene started a process: ${method} ${command}`);
+    });
+  }
+  syncBuiltinESMExports();
+
+  const { checkedFiles, issues } = checkCommentHygiene({ root });
+
+  assert.deepEqual(started, []);
+  assert.equal(checkedFiles, 2);
+  assert.deepEqual(locations(issues), [
+    { kind: 'stale-todo', file: 'plugins/example/src/app.ts', line: 1 },
+  ]);
+});
+
+test('a checkout is scanned through the Git index', (t) => {
+  const root = sourceTree(t, {
+    'plugins/example/src/tracked.ts': staleComment,
+    'plugins/example/src/untracked.ts': staleComment,
+  });
+  const git = (...args) => childProcess.execFileSync('git', args, { cwd: root, stdio: 'ignore' });
+  git('init');
+  git('add', 'plugins/example/src/tracked.ts');
+
+  const { checkedFiles, issues } = checkCommentHygiene({ root });
+
+  assert.equal(checkedFiles, 1);
+  assert.deepEqual(locations(issues), [
+    { kind: 'stale-todo', file: 'plugins/example/src/tracked.ts', line: 1 },
+  ]);
 });

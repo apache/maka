@@ -713,6 +713,58 @@ export async function sendFeishuTextMessage(
   );
 }
 
+export const FEISHU_ACK_REACTION_EMOJI_TYPE = 'OnIt';
+
+export async function addFeishuMessageReaction(
+  http: HttpClient,
+  baseUrl: string,
+  tokenManager: TenantTokenManager,
+  messageId: string,
+  emojiType: string = FEISHU_ACK_REACTION_EMOJI_TYPE,
+  options?: { timeoutMs?: number },
+): Promise<string | null> {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  return await tokenManager.withToken(async (token) => {
+    const json = await feishuJsonRequest(
+      http,
+      `${cleanBase}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`,
+      {
+        context: 'im_add_reaction',
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: { reaction_type: { emoji_type: emojiType } },
+        timeoutMs: options?.timeoutMs,
+      },
+    );
+    const data = isRecord(json.data) ? json.data : null;
+    const reactionId = typeof data?.reaction_id === 'string' ? data.reaction_id.trim() : '';
+    return reactionId || null;
+  });
+}
+
+export async function deleteFeishuMessageReaction(
+  http: HttpClient,
+  baseUrl: string,
+  tokenManager: TenantTokenManager,
+  messageId: string,
+  reactionId: string,
+  options?: { timeoutMs?: number },
+): Promise<void> {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  await tokenManager.withToken(async (token) => {
+    await feishuJsonRequest(
+      http,
+      `${cleanBase}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reactionId)}`,
+      {
+        context: 'im_delete_reaction',
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: options?.timeoutMs,
+      },
+    );
+  });
+}
+
 function buildFeishuMultipartPayload(
   fields: Record<string, string>,
   file: { field: string; name: string; mimeType: string; bytes: Uint8Array },
@@ -1438,16 +1490,18 @@ export class BoundedDedupCache {
   private readonly seen = new Set<string>();
   constructor(private readonly maxEntries = 1024) {}
 
-  hasOrAdd(key: string): boolean {
-    if (!key) return false;
-    if (this.seen.has(key)) return true;
+  has(key: string): boolean {
+    return this.seen.has(key);
+  }
+
+  add(key: string): void {
+    if (!key) return;
     this.seen.add(key);
     while (this.seen.size > this.maxEntries) {
       const oldest = this.seen.values().next().value;
       if (oldest === undefined) break;
       this.seen.delete(oldest);
     }
-    return false;
   }
 
   clear(): void {

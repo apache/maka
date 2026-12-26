@@ -11,6 +11,7 @@ use std::{
 
 use nsh_core::{
     EventKind, EventMask, EventPayload, JsonValue, NodeId, PayloadValue, WebProps, WebSource,
+    web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::EngineControl;
@@ -21,7 +22,9 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+};
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
@@ -63,6 +66,9 @@ pub(crate) struct WebIvars {
     allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
     /// The web view's `allowNavigation`, from its latest props.
     allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
+    /// The page of a URL scheme the web view serves that the app itself
+    /// opened last, if it did: its pages may link to each other.
+    app_page: RefCell<AppPage>,
     navigation: Cell<Option<usize>>,
     /// Only these navigations may report an expected policy interruption.
     downloading: RefCell<FxHashSet<usize>>,
@@ -87,7 +93,8 @@ define_class!(
             self.send(EventKind::Message, EventPayload::Map(vec![("data", PayloadValue::Str(data))]));
         }
 
-        /// Top-level navigations stay within the app's `webview` capability.
+        /// Top-level navigations stay within the app's `webview` capability
+        /// and the app's own pages ([`AppPage`]).
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_policy(&self, _web: &AnyObject, action: &AnyObject, decide: &block2::Block<dyn Fn(isize)>) {
             // SAFETY: WebKit's documented API (WKNavigationAction).
@@ -106,6 +113,11 @@ define_class!(
             // WKNavigationActionPolicyCancel = 0, Allow = 1.
             let allowed = !main
                 || url.is_empty()
+                || self
+                    .ivars()
+                    .app_page
+                    .borrow()
+                    .allows(Some(&self.ivars().access), &url)
                 || self
                     .ivars()
                     .access
@@ -261,6 +273,7 @@ impl WebHandler {
             defer_downloads: Cell::new(false),
             allow_origin: RefCell::default(),
             allow_navigation: RefCell::default(),
+            app_page: RefCell::default(),
             navigation: Cell::default(),
             downloading: RefCell::default(),
             evaluations,
@@ -304,6 +317,11 @@ impl WebHandler {
     /// with it.
     pub(crate) fn set_allow_navigation(&self, hosts: Option<nsh_core::access::WebHosts>) {
         *self.ivars().allow_navigation.borrow_mut() = hosts;
+    }
+
+    /// The app itself opens `page`: its next navigations are checked with it.
+    fn set_app_page(&self, page: AppPage) {
+        *self.ivars().app_page.borrow_mut() = page;
     }
 
     /// The host is going: WebKit stops writing its transfers.
@@ -368,7 +386,7 @@ impl WebHandler {
         // SAFETY: NSError's documented domain and code, as on macOS.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![error, domain], msg_send![error, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        if ignore_navigation_error(&domain, code, downloading) {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -385,6 +403,14 @@ fn navigation_key(navigation: &AnyObject) -> usize {
 }
 
 /// `{ url, title, loading, canGoBack, canGoForward }` of a WKWebView.
+/// Whether a WebKit navigation error is a benign cancellation or download
+/// handoff that should not surface as `onError`.
+fn ignore_navigation_error(domain: &NSString, code: isize, downloading: bool) -> bool {
+    // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+    (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+        || (downloading && code == 102 && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
+}
+
 fn navigation_state(web: &AnyObject, loading: bool) -> EventPayload {
     // SAFETY: WKWebView getters.
     let (url, title, back, forward) = unsafe {
@@ -550,8 +576,8 @@ impl WebHost {
             if p.zoomable {
                 let _: () = msg_send![&config, setIgnoresViewportScaleLimits: Bool::YES];
             }
-            self.schemes =
-                nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
+            let schemes = nsh_core::web_resource::merged_url_schemes(&p.url_schemes);
+            self.schemes = nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &schemes);
             let content: Retained<AnyObject> = msg_send![&config, userContentController];
             let _: () = msg_send![&content, addScriptMessageHandler: &**handler, name: &*NSString::from_str("nsh")];
             let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView"), alloc];
@@ -559,6 +585,13 @@ impl WebHost {
             let Some(web) = web else { return };
             let _: () = msg_send![&web, setNavigationDelegate: &**handler];
             let _: () = msg_send![&web, setUIDelegate: &**handler];
+            // Safari's Web Inspector reaches the page in development hosts
+            // only, never in packaged apps (iOS 16.4 on; earlier systems
+            // have no switch).
+            let responds: bool = msg_send![&web, respondsToSelector: objc2::sel!(setInspectable:)];
+            if responds {
+                let _: () = msg_send![&web, setInspectable: Bool::new(cfg!(feature = "dev"))];
+            }
             let ui: &UIView = &*(Retained::as_ptr(&web) as *const UIView);
             ui.setAutoresizingMask(
                 UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
@@ -626,8 +659,12 @@ impl WebHost {
             let _: () =
                 msg_send![&prefs, setAllowsContentJavaScript: Bool::new(p.javascript_enabled)];
             if p.source != self.props.source || scripts_changed {
+                // Without a source the page, which `load()` may have opened,
+                // stays.
                 if p.source != WebSource::None {
                     self.evaluations.navigated();
+                    self.handler
+                        .set_app_page(AppPage::shown(&p.source, &p.url_schemes));
                 }
                 match &p.source {
                     WebSource::Uri(uri) => {
@@ -718,6 +755,8 @@ impl WebHost {
                             forHTTPHeaderField: &*NSString::from_str(name)
                         ];
                     }
+                    self.handler
+                        .set_app_page(AppPage::opened(&load.src, &self.props.url_schemes));
                     let _: Option<Retained<AnyObject>> = msg_send![web, loadRequest: &*request];
                 }
                 _ => {}
@@ -728,6 +767,14 @@ impl WebHost {
     /// core while it listens for either download event.
     pub(crate) fn set_events(&self, events: EventMask) {
         self.handler.set_events(events);
+    }
+
+    /// Pauses what the page plays; it still shows.
+    pub(crate) fn silence(&self) {
+        let Some(web) = &self.web else { return };
+        let done: Option<&block2::Block<dyn Fn()>> = None;
+        // SAFETY: WKWebView's documented API (iOS 15); the handler is nullable.
+        let _: () = unsafe { msg_send![web, pauseAllMediaPlaybackWithCompletionHandler: done] };
     }
 
     /// Carries out a web view request the core asked this view for.

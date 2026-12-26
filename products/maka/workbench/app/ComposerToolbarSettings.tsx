@@ -172,7 +172,7 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
           }}
         >
           <View style={{ gap: 2 }}>
-            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.text }}>
+            <Text style={{ fontSize: fontSizes.secondary, lineHeight: 19, color: C.text }}>
               {tr('Toolbar layout')}
             </Text>
             <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
@@ -185,7 +185,7 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
               backgroundColor: C.panel,
               borderWidth: lineWidth(),
               borderColor: C.line,
-              borderRadius: radius(14),
+              borderRadius: radius(8),
               padding: 6,
               flexDirection: 'row',
               alignItems: 'center',
@@ -241,12 +241,12 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                           style={[
                             {
                               fontSize: fontSizes.caption,
-                              lineHeight: 14,
+                              lineHeight: 16,
                               color: overSpacer() ? C.accentText : C.muted,
                               flexShrink: 1,
                               minWidth: 0,
                             },
-                            { numberOfLines: 1 },
+                            { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
                         >
                           {tr('Spacer')}
@@ -337,7 +337,10 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
             }}
           >
             <Text
-              style={[{ ...menuDetailTextStyle, color: C.muted, flex: 1 }, { numberOfLines: 1 }]}
+              style={[
+                { ...menuDetailTextStyle, color: C.muted, flex: 1 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
             >
               {selectionNote()}
             </Text>

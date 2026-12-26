@@ -356,7 +356,7 @@ fn coverage_reports_no_counted_sources_and_writes_empty_lcov() {
             .lines()
             .filter(|line| line.contains(".nsh/coverage/lcov.info"))
             .collect::<Vec<_>>(),
-        ["✓ coverage: no source files counted (.nsh/coverage/lcov.info)"]
+        ["✓ Coverage: no source files counted (.nsh/coverage/lcov.info)"]
     );
     assert!(!stderr.contains("line coverage"), "{stderr}");
     assert_eq!(fs::read(root.join(".nsh/coverage/lcov.info")).unwrap(), b"");
@@ -456,7 +456,7 @@ fn run_gpui(nsh: &Path, root: &Path, cargo: &Path, target: &Path) -> Output {
 fn assert_built(output: &Output, target: &Path) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("built"), "{stderr}");
+    assert!(stderr.contains("Built"), "{stderr}");
     assert!(target.join("launched").exists(), "{stderr}");
 }
 
@@ -488,4 +488,66 @@ fn a_checkout_build_through_a_linked_target_builds_its_runtimes() {
     let target = root.join("crates/gpui/target");
     let output = run_gpui(&root.join("target/debug/nsh"), &root, &cargo, &target);
     assert_built(&output, &target);
+}
+
+/// `cargo install nsh-cli` puts the command alone in Cargo's `bin`: what it
+/// cannot run says to install a release (nsh#7757).
+#[test]
+fn a_cli_without_runtimes_says_to_install_a_release() {
+    let directory = Directory(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("alone-{}", std::process::id())),
+    );
+    let bin = directory.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        directory.0.join("App.tsx"),
+        "import { mount, View } from \"nsh\";\nmount(() => <View />);\n",
+    )
+    .unwrap();
+    fs::write(
+        directory.0.join("nsh.json"),
+        r#"{ "id": "dev.nsh.alone", "name": "Alone", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    let nsh = bin.join("nsh");
+    fs::hard_link(env!("CARGO_BIN_EXE_nsh"), &nsh).unwrap();
+    // An Android SDK as far as the package looks at it before the runtime.
+    let sdk = directory.0.join("sdk");
+    fs::create_dir_all(sdk.join("build-tools/35.0.1")).unwrap();
+    for target in ["web", "android"] {
+        let output = Command::new(&nsh)
+            .args(["package", "App.tsx", "--target", target])
+            .current_dir(&directory.0)
+            .env("ANDROID_HOME", &sdk)
+            .env_remove("NSH_RUNTIME")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{target}: {stderr}");
+        assert!(
+            stderr.ends_with(
+                "error nsh has no runtimes: `cargo install nsh-cli` builds the command only\n\
+                 \n\
+                 Install a release instead:\n\
+                 \n\
+                 \x20 cargo uninstall nsh-cli\n\
+                 \x20 curl -fsSL https://nsh.dev/install.sh | sh\n\
+                 \n\
+                 Other ways to install: https://nsh.dev/docs/installation\n"
+            ),
+            "{target}: {stderr}"
+        );
+        assert!(!stderr.contains("warn"), "{target}: {stderr}");
+    }
+    // A release has runtimes, but not every desktop's.
+    fs::create_dir(directory.0.join("runtime")).unwrap();
+    let output = Command::new(&nsh)
+        .args(["package", "App.tsx", "--target", "windows"])
+        .current_dir(&directory.0)
+        .env_remove("NSH_RUNTIME")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(!stderr.contains("cargo install"), "{stderr}");
 }

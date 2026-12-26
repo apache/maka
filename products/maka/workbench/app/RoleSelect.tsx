@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, Scroll, signal, Text, View, windowSize } from 'nsh';
+import { cleanup, effect, platform, Scroll, signal, Text, View, windowSize } from 'nsh';
 import { Popover } from 'nsh/base';
 import type { AgentWorkspaceSelection } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
@@ -35,7 +35,11 @@ import {
   composerToolbarControlStyle,
   composerToolbarIconSize,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
+  fontSizes,
+  fontWeights,
+  isTouchIdiom,
   lineWidth,
   menuDetailTextStyle,
   menuLabelStyle,
@@ -65,6 +69,7 @@ function backendSummary(role: RoleSummary): string {
   if (!role.backendDisplay) return tr('Follow default');
   return [
     role.backendDisplay.label,
+    role.backendDisplay.hostName,
     role.backendDisplay.sourceName,
     role.backendDisplay.thinkingLevel,
   ]
@@ -89,7 +94,7 @@ export function RoleSelect(props: {
   disabled?(): boolean;
   select(role: RoleSummary): void;
   clear(): void;
-  createFromCurrent(): void;
+  createFromCurrent?(): void;
 }) {
   const host = useHost();
   const open = signal(false);
@@ -198,6 +203,9 @@ export function RoleSelect(props: {
         }}
         style={{
           ...menuRowStyle(),
+          minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
+          paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
+          borderRadius: radius(8),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -205,18 +213,31 @@ export function RoleSelect(props: {
         focusVisibleStyle={menuRowHoverStyle()}
         disabledStyle={controlDisabledStyle}
       >
-        <Icon name="bot" size={14} color={unavailable ? C.muted : C.secondary} />
+        <Icon
+          name="bot"
+          size={14}
+          color={unavailable ? C.muted : isSelected ? C.accentText : C.secondary}
+        />
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text
             style={[
-              { ...captionTextStyle, color: unavailable ? C.muted : C.text },
+              {
+                ...captionTextStyle,
+                color: unavailable ? C.muted : C.text,
+                fontWeight: isSelected ? fontWeights.medium : fontWeights.regular,
+              },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {role.name}
           </Text>
           <If when={!!reason}>
-            <Text style={[{ ...menuDetailTextStyle, color: C.warning }, { numberOfLines: 1 }]}>
+            <Text
+              style={[
+                { fontSize: fontSizes.caption, lineHeight: 15, color: C.warning },
+                { numberOfLines: 1 },
+              ]}
+            >
               {reason!}
             </Text>
           </If>
@@ -240,6 +261,7 @@ export function RoleSelect(props: {
       align="end"
       offset={8}
       margin={8}
+      {...dropdownMotionProps('top', 'end')}
       style={{
         minWidth: 0,
         flexShrink: iconOnly() ? 0 : 1,
@@ -312,12 +334,23 @@ export function RoleSelect(props: {
                     props.clear();
                     open.set(false);
                   }}
-                  style={menuRowStyle()}
+                  style={{
+                    ...menuRowStyle(),
+                    minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
+                    paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
+                    borderRadius: radius(8),
+                  }}
                   focusVisibleStyle={menuRowHoverStyle()}
                 >
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                      {
+                        fontSize: fontSizes.small,
+                        lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                        color: C.secondary,
+                        flex: 1,
+                        minWidth: 0,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >
@@ -355,33 +388,49 @@ export function RoleSelect(props: {
               </If>
             </View>
           </Scroll>
-          <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
-          <Button
-            accessibilityLabel={tr('New role from current settings')}
-            onPress={() => {
-              open.set(false);
-              props.createFromCurrent();
-            }}
-            style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 6 }}
-            focusVisibleStyle={menuRowHoverStyle()}
-          >
-            <Icon name="plus" size={13} color={C.accentText} />
-            <Text
-              style={[
-                { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                { numberOfLines: 1, textOverflow: 'ellipsis' },
-              ]}
+          <If when={props.createFromCurrent}>
+            <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+            <Button
+              accessibilityLabel={tr('New role from current settings')}
+              onPress={() => {
+                open.set(false);
+                props.createFromCurrent?.();
+              }}
+              style={{
+                ...menuRowStyle(),
+                minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
+                paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
+                borderRadius: radius(8),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+              }}
+              focusVisibleStyle={menuRowHoverStyle()}
             >
-              {tr('New role from current settings')}
-            </Text>
-          </Button>
+              <Icon name="plus" size={13} color={C.muted} />
+              <Text
+                style={[
+                  {
+                    fontSize: fontSizes.small,
+                    lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                    color: C.secondary,
+                    flex: 1,
+                    minWidth: 0,
+                  },
+                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                ]}
+              >
+                {tr('New role from current settings')}
+              </Text>
+            </Button>
+          </If>
         </View>
 
         <If when={showPreview()}>
           <View
             style={{
               width: lineWidth(),
-              backgroundColor: C.line,
+              backgroundColor: C.lineSoft,
               marginVertical: 4,
               pointerEvents: 'none',
             }}
@@ -389,39 +438,110 @@ export function RoleSelect(props: {
           <View
             style={{
               position: 'relative',
-              width: 220,
+              width: 224,
               flexShrink: 0,
               minHeight: previewMinHeight(),
+              ...(platform.idiom === 'terminal'
+                ? {}
+                : { backgroundColor: C.card, borderRadius: radius(8) }),
             }}
           >
             <Each of={previewRole() ? [previewRole()!] : []} key={(r) => `${r.location}:${r.slug}`}>
               {(r) => (
                 <Scroll style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}>
-                  <View style={{ padding: 12, gap: 6 }}>
-                    <Text style={{ ...captionTextStyle, color: C.text }}>{r().name}</Text>
-                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                      @{r().slug} · {r().scope === 'project' ? tr('Project') : tr('Personal')}
-                    </Text>
+                  <View style={{ padding: 10, gap: 6 }}>
+                    <View style={{ gap: 2 }}>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          fontWeight: fontWeights.medium,
+                          color: C.text,
+                        }}
+                      >
+                        {r().name}
+                      </Text>
+                      <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.muted }}>
+                        @{r().slug} · {r().scope === 'project' ? tr('Project') : tr('Personal')}
+                      </Text>
+                    </View>
                     <If when={!!r().description}>
-                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                      <Text
+                        style={{
+                          fontSize: fontSizes.small,
+                          lineHeight: 17,
+                          color: C.secondary,
+                        }}
+                      >
                         {r().description}
                       </Text>
                     </If>
-                    <View style={{ gap: 3, paddingTop: 4 }}>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                        {tr('Model')}: {backendSummary(r())}
-                      </Text>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                        {tr('Permissions')}: {permissionSummary(r())}
-                      </Text>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                        {tr('Workspace')}:{' '}
-                        {r().workspace === 'worktree' ? tr('Worktree') : tr('Same directory')}
-                      </Text>
-                      <If when={(r().skills?.length ?? 0) > 0}>
-                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                          {tr('Skills')}: {(r().skills ?? []).join(', ')}
+                    <View
+                      style={{
+                        gap: 4,
+                        paddingTop: 6,
+                        borderTopWidth: lineWidth(),
+                        borderTopColor: C.lineSoft,
+                      }}
+                    >
+                      <View style={{ gap: 1 }}>
+                        <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+                          {tr('Model')}
                         </Text>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.caption,
+                            lineHeight: 15,
+                            color: C.secondary,
+                          }}
+                        >
+                          {backendSummary(r())}
+                        </Text>
+                      </View>
+                      <View style={{ gap: 1 }}>
+                        <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+                          {tr('Permissions')}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.caption,
+                            lineHeight: 15,
+                            color: C.secondary,
+                          }}
+                        >
+                          {permissionSummary(r())}
+                        </Text>
+                      </View>
+                      <View style={{ gap: 1 }}>
+                        <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+                          {tr('Workspace')}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.caption,
+                            lineHeight: 15,
+                            color: C.secondary,
+                          }}
+                        >
+                          {r().workspace === 'worktree' ? tr('Worktree') : tr('Same directory')}
+                        </Text>
+                      </View>
+                      <If when={(r().skills?.length ?? 0) > 0}>
+                        <View style={{ gap: 1 }}>
+                          <Text
+                            style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}
+                          >
+                            {tr('Skills')}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: fontSizes.caption,
+                              lineHeight: 15,
+                              color: C.secondary,
+                            }}
+                          >
+                            {(r().skills ?? []).join(', ')}
+                          </Text>
+                        </View>
                       </If>
                     </View>
                   </View>

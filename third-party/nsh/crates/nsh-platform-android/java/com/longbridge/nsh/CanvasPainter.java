@@ -80,6 +80,7 @@ final class CanvasPainter {
     java.util.List<String> setDrawing(int[] code, Object[] objects) {
         this.code = code;
         this.objects = objects;
+        split = UNKNOWN;
         java.util.ArrayList<String> uris = new java.util.ArrayList<>();
         needsLayer = false;
         hasShadow = false;
@@ -185,7 +186,42 @@ final class CanvasPainter {
         /** The font's OpenType feature bits, and `fontVariantNumeric`'s. */
         int variant, numeric;
         int align, baseline;
+        /** The transform; whoever changes it says so ({@link #transformed}). */
         final Matrix ctm = new Matrix();
+        /** {@link #ctm}'s values, {@link #UNIT} for the identity; null: not read since it changed. */
+        private float[] values = UNIT;
+        private static final float[] UNIT = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+
+        void transformed() {
+            values = null;
+        }
+
+        /** {@link #ctm}'s values, not to be changed. */
+        float[] values() {
+            if (values == null) {
+                if (ctm.isIdentity()) values = UNIT;
+                else ctm.getValues(values = new float[9]);
+            }
+            return values;
+        }
+
+        boolean identity() {
+            return values() == UNIT;
+        }
+
+        /**
+         * Maps the first {@code n} points by {@link #ctm}, which is affine. Not `Matrix.mapPoints`: a JNI call that
+         * copies the array both ways, for one to three points at a time, was a quarter of a replay.
+         */
+        void map(float[] points, int n) {
+            if (identity()) return;
+            float[] m = values();
+            for (int k = 0; k < 2 * n; k += 2) {
+                float x = points[k], y = points[k + 1];
+                points[k] = m[Matrix.MSCALE_X] * x + (m[Matrix.MSKEW_X] * y + m[Matrix.MTRANS_X]);
+                points[k + 1] = m[Matrix.MSKEW_Y] * x + (m[Matrix.MSCALE_Y] * y + m[Matrix.MTRANS_Y]);
+            }
+        }
 
         State copy() {
             State s = new State();
@@ -198,6 +234,7 @@ final class CanvasPainter {
             s.variant = variant; s.numeric = numeric;
             s.align = align; s.baseline = baseline;
             s.ctm.set(ctm);
+            s.values = values;
             return s;
         }
     }
@@ -218,11 +255,18 @@ final class CanvasPainter {
     private float curX, curY, startX, startY;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float[] pts = new float[6];
+    private final double[] arcToOut = new double[4];
     /**
      * The elements of `path`, `operand` and `rect` as they are built, for the shadow masks' keys (when the drawing
      * sets a shadow; null until one does).
      */
     private CanvasShadows.Shape pathShape, operandShape, rectShape;
+    /** The elements of `path`, `operand` and `rect` as they are built, to find a drawn path unchanged ({@link #stable}). */
+    private final PathKey pathKey = new PathKey(), operandKey = new PathKey(), rectKey = new PathKey();
+    /** The paths this replay's fills and strokes drew, in order, as the last replay drew them ({@link #stable}). */
+    private Drawn[] drawn = new Drawn[0];
+    /** How many fills and strokes this replay drew so far. */
+    private int draws;
     /** What draws shadow masks, reused: the mask's paint, the blur's, a mask's path and the bounds of a path. */
     private final Paint maskPaint = new Paint(), blurPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path maskPath = new Path();
@@ -231,6 +275,11 @@ final class CanvasPainter {
     private final Rect maskSource = new Rect(), maskTarget = new Rect();
     /** A mask's slices along x and y: source start and end, target start and end, four per slice. */
     private final int[] slicesX = new int[12], slicesY = new int[12];
+    /**
+     * What a paint is reset to. Copied rather than `Paint.reset()`, which also looks up the locales and, from Android
+     * 15, whether a compatibility change applies to the app. Text resets its paint, as it draws in the current locales.
+     */
+    private static final Paint BLANK = new Paint();
     private static final PorterDuffXfermode ADD = new PorterDuffXfermode(PorterDuff.Mode.ADD);
     /** This replay's pixels per point, and whether Skia's shadow layers draw on its canvas. */
     private float scale = 1;
@@ -240,6 +289,7 @@ final class CanvasPainter {
         int raw = code[i++];
         if ((raw & SLOT_MASK) == SLOT_BITS) {
             int slot = raw & 0xfffff;
+            animated();
             return slot < slots.length ? slots[slot] : 0;
         }
         return Float.intBitsToFloat(raw);
@@ -260,22 +310,159 @@ final class CanvasPainter {
      */
     void paint(Canvas canvas, int width, int height, float scale, boolean shadowLayers) {
         if (code.length == 0) return;
-        this.scale = scale;
-        this.shadowLayers = shadowLayers;
-        s = new State();
-        stack.clear();
-        path.rewind();
-        path.setFillType(Path.FillType.WINDING);
-        if (pathShape != null) pathShape.reset();
-        hasPoint = false;
+        begin(scale, shadowLayers);
         int base = canvas.save();
         // A canvas draws within its bounds (parents do not clip children).
         canvas.clipRect(0, 0, width, height);
         canvas.scale(scale, scale);
         // Composite operations compose with the drawing only, not what is behind it.
         if (needsLayer) canvas.saveLayer(null, null);
-        i = 0;
+        firstAnimated = -1;
         while (i < code.length) {
+            opAt = i;
+            if (!op(canvas)) break;
+        }
+        canvas.restoreToCount(base);
+        if (split == UNKNOWN) split = splitAt();
+    }
+
+    /** Resets the replay's state to the drawing's start. */
+    private void begin(float scale, boolean shadowLayers) {
+        this.scale = scale;
+        this.shadowLayers = shadowLayers;
+        s = new State();
+        stack.clear();
+        path.rewind();
+        path.setFillType(Path.FillType.WINDING);
+        pathKey.reset();
+        ovalAt = -1;
+        if (pathShape != null) pathShape.reset();
+        draws = 0;
+        hasPoint = false;
+        clipped = false;
+        i = 0;
+    }
+
+    // --- Prefix ---------------------------------------------------------------
+    //
+    // An animated value changing replays the whole drawing, though the operations before the first that reads one
+    // draw the same each time (a sparkline's curve under its pulsing dot). `CanvasBox` records those once into a
+    // node of their own ({@link #paintPrefix}) and replays only the rest on each frame ({@link #paintSuffix}). The
+    // split is where the first full replay read the first animated value: the code has no branches, so every
+    // replay reads its first one there.
+
+    private static final int UNKNOWN = -2;
+    /** The operation the suffix starts at; -1: the drawing does not split; {@link #UNKNOWN} until a full replay. */
+    private int split = UNKNOWN;
+    /** Where the operation being replayed starts, and where a full replay first read an animated value (-1: none). */
+    private int opAt, firstAnimated = -1;
+    /**
+     * Whether the state where the first animated value is read lets the drawing split there: no save open and no clip
+     * set outside one (the prefix's node would keep them from the suffix), the composite operation `source-over` and
+     * no shadow (whose masks' keys a snapshot would have to keep).
+     */
+    private boolean splittable;
+    /** A clip was set outside any save. */
+    private boolean clipped;
+
+    private void animated() {
+        if (firstAnimated >= 0) return;
+        firstAnimated = opAt;
+        splittable = stack.isEmpty() && !clipped && s.composite == 0 && !hasShadow;
+    }
+
+    /**
+     * Where the drawing splits, after a full replay: where it first read an animated value, when operations come
+     * before it and every one from there on draws `source-over` (so drawing the suffix over the prefix, even over its
+     * layer for composite operations before the split, draws what one replay would). -1: it does not split.
+     */
+    private int splitAt() {
+        if (firstAnimated <= 0 || !splittable) return -1;
+        Reader r = new Reader();
+        r.i = firstAnimated;
+        while (r.i < code.length) {
+            int op = code[r.i];
+            if (op == 23 || op == 33 && code[r.i + 1] != 0) return -1;
+            if (!r.skip()) return -1;
+        }
+        return firstAnimated;
+    }
+
+    /** Whether the drawing splits into a prefix and a suffix: known once it has been replayed whole ({@link #paint}). */
+    boolean splits() {
+        return split > 0;
+    }
+
+    /** Whether the prefix composites as a layer of its own (composite operations or clearRect in it). */
+    boolean prefixLayered() {
+        return needsLayer;
+    }
+
+    /** The replay's state where the suffix starts, as {@link #paintPrefix} left it. */
+    private State splitState;
+    private final Path splitPath = new Path();
+    private final PathKey splitKey = new PathKey();
+    private int splitDraws, splitOvalAt;
+    private final RectF splitOvalLocal = new RectF(), splitOvalView = new RectF();
+    private final float[] splitOvalMatrix = new float[9];
+    private boolean splitOvalInView, splitOvalCcw, splitHasPoint;
+    private float splitCurX, splitCurY, splitStartX, splitStartY;
+
+    /**
+     * Replays the operations before the split ({@link #splits}) onto {@code canvas}, clipped and scaled as
+     * {@link #paint} does, without its layer (the caller's node composites as one when {@link #prefixLayered}),
+     * and keeps the state the suffix starts from.
+     */
+    void paintPrefix(Canvas canvas, int width, int height, float scale, boolean shadowLayers) {
+        begin(scale, shadowLayers);
+        int base = canvas.save();
+        canvas.clipRect(0, 0, width, height);
+        canvas.scale(scale, scale);
+        while (i < split) {
+            opAt = i;
+            if (!op(canvas)) break;
+        }
+        canvas.restoreToCount(base);
+        splitState = s.copy();
+        splitPath.set(path);
+        splitPath.setFillType(path.getFillType());
+        splitKey.set(pathKey);
+        splitDraws = draws;
+        splitOvalAt = ovalAt;
+        splitOvalLocal.set(ovalLocal);
+        splitOvalView.set(ovalView);
+        System.arraycopy(ovalMatrix, 0, splitOvalMatrix, 0, 9);
+        splitOvalInView = ovalInView;
+        splitOvalCcw = ovalCcw;
+        splitHasPoint = hasPoint;
+        splitCurX = curX; splitCurY = curY; splitStartX = startX; splitStartY = startY;
+    }
+
+    /** Replays the operations from the split on, from the state {@link #paintPrefix} kept, over its node. */
+    void paintSuffix(Canvas canvas, int width, int height, float scale, boolean shadowLayers) {
+        this.scale = scale;
+        this.shadowLayers = shadowLayers;
+        s = splitState.copy();
+        stack.clear();
+        path.set(splitPath);
+        path.setFillType(splitPath.getFillType());
+        pathKey.set(splitKey);
+        draws = splitDraws;
+        ovalAt = splitOvalAt;
+        ovalLocal.set(splitOvalLocal);
+        ovalView.set(splitOvalView);
+        System.arraycopy(splitOvalMatrix, 0, ovalMatrix, 0, 9);
+        ovalInView = splitOvalInView;
+        ovalCcw = splitOvalCcw;
+        hasPoint = splitHasPoint;
+        curX = splitCurX; curY = splitCurY; startX = splitStartX; startY = splitStartY;
+        clipped = false;
+        int base = canvas.save();
+        canvas.clipRect(0, 0, width, height);
+        canvas.scale(scale, scale);
+        i = split;
+        while (i < code.length) {
+            opAt = i;
             if (!op(canvas)) break;
         }
         canvas.restoreToCount(base);
@@ -292,25 +479,27 @@ final class CanvasPainter {
                     canvas.restore();
                 }
                 return true;
-            case 2: { float x = num(), y = num(); s.ctm.preTranslate(x, y); return true; }
-            case 3: { float x = num(), y = num(); s.ctm.preScale(x, y); return true; }
-            case 4: s.ctm.preRotate((float) Math.toDegrees(num())); return true;
-            case 5: { Matrix m = matrix(); s.ctm.preConcat(m); return true; }
-            case 6: { Matrix m = matrix(); s.ctm.set(m); return true; }
+            case 2: { float x = num(), y = num(); s.ctm.preTranslate(x, y); s.transformed(); return true; }
+            case 3: { float x = num(), y = num(); s.ctm.preScale(x, y); s.transformed(); return true; }
+            case 4: s.ctm.preRotate((float) Math.toDegrees(num())); s.transformed(); return true;
+            case 5: { Matrix m = matrix(); s.ctm.preConcat(m); s.transformed(); return true; }
+            case 6: { Matrix m = matrix(); s.ctm.set(m); s.transformed(); return true; }
             case 7:
                 path.rewind();
+                pathKey.reset();
+                ovalAt = -1;
                 if (pathShape != null) pathShape.reset();
                 hasPoint = false;
                 return true;
             case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17:
                 i--;
-                return pathOp(path, s.ctm);
+                return pathOp(path);
             case 18: {
                 int rule = code[i++];
                 Path p = readPath();
                 if (p == null) return false;
                 p.setFillType(rule == 1 ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
-                fill(canvas, p, shapeOf(p));
+                fill(canvas, stable(p, false), shapeOf(p));
                 return true;
             }
             case 19: {
@@ -325,13 +514,14 @@ final class CanvasPainter {
                 if (p == null) return false;
                 p.setFillType(rule == 1 ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
                 canvas.clipPath(p);
+                if (stack.isEmpty()) clipped = true;
                 return true;
             }
-            case 21: fill(canvas, rectPath(), rectShape); return true;
+            case 21: fill(canvas, stable(rectPath(), false), rectShape); return true;
             case 22: stroke(canvas, rectPath()); return true;
             case 23: {
                 Path p = rectPath();
-                paint.reset();
+                paint.set(BLANK);
                 paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
                 canvas.drawPath(p, paint);
                 paint.setXfermode(null);
@@ -401,13 +591,14 @@ final class CanvasPainter {
         if (n < 0) return path;
         Path p = operand;
         p.rewind();
+        operandKey.reset();
         if (operandShape != null) operandShape.reset();
         // A Path2D has a current point of its own.
         boolean had = hasPoint;
         float cx = curX, cy = curY, sx = startX, sy = startY;
         hasPoint = false;
         boolean ok = true;
-        for (int k = 0; k < n && ok; k++) ok = pathOp(p, s.ctm);
+        for (int k = 0; k < n && ok; k++) ok = pathOp(p);
         hasPoint = had;
         curX = cx; curY = cy; startX = sx; startY = sy;
         return ok ? p : null;
@@ -420,12 +611,14 @@ final class CanvasPainter {
         p.rewind();
         float[] q = corners;
         q[0] = x; q[1] = y; q[2] = x + w; q[3] = y; q[4] = x + w; q[5] = y + h; q[6] = x; q[7] = y + h;
-        s.ctm.mapPoints(q);
+        s.map(q, 4);
         p.moveTo(q[0], q[1]);
         p.lineTo(q[2], q[3]);
         p.lineTo(q[4], q[5]);
         p.lineTo(q[6], q[7]);
         p.close();
+        rectKey.reset();
+        rectKey.add(q, 8);
         CanvasShadows.Shape shape = rectShape;
         if (shape != null) {
             shape.reset();
@@ -440,8 +633,132 @@ final class CanvasPainter {
         return p;
     }
 
-    private void map(Matrix m, int n) {
-        m.mapPoints(pts, 0, pts, 0, n);
+    /**
+     * The path to draw for {@code p}, the path of this replay's next fill, or stroke ({@code stroked}, drawn in
+     * the drawing's own space, under the transform): the path kept from the last replay when it is built of
+     * the same elements, so Skia meets the same path again; an oval for one whole circle or ellipse; else {@code p}
+     * itself (a stroke's caller then maps it to the drawing's space).
+     *
+     * A path Skia does not tessellate (a curve's fill, a stroke) it draws from a coverage mask, which it rasterizes
+     * on the CPU and uploads; it keeps the mask for a path it has seen ({@code fAllowPathMaskCaching}, keyed by the
+     * path's generation). A replay builds its paths anew, each a new generation, so a canvas that replays for an
+     * animated value alone (a sparkline's pulse, whose curve stays put) would rasterize and upload all of its
+     * curves on every frame.
+     */
+    private Path stable(Path p, boolean stroked) {
+        PathKey key = p == path ? pathKey : p == operand ? operandKey : p == rect ? rectKey : null;
+        if (key == null || draws >= MAX_DRAWN) return p;
+        int at = draws++;
+        if (at >= drawn.length) drawn = java.util.Arrays.copyOf(drawn, Math.min(MAX_DRAWN, Math.max(8, at * 2)));
+        Drawn d = drawn[at];
+        if (d == null) drawn[at] = d = new Drawn();
+        boolean evenOdd = p.getFillType() == Path.FillType.EVEN_ODD;
+        float[] ctm = stroked ? s.values() : null;
+        boolean same = d.evenOdd == evenOdd && d.stroked == stroked && key.equals(d.key)
+                && (!stroked || java.util.Arrays.equals(ctm, d.ctm));
+        if (same && d.kept) return d.path;
+        if (!same) {
+            d.key.set(key);
+            d.evenOdd = evenOdd;
+            d.stroked = stroked;
+            d.ctm = ctm;
+        }
+        // The current path when it is one whole circle or ellipse (closed or not, which a whole one draws alike):
+        // an oval, which Skia draws analytically, without a mask.
+        int n = pathKey.length;
+        boolean oval = p == path && ovalAt > 0
+                && (ovalAt == n || ovalAt == n - 1 && pathKey.values[ovalAt] == CanvasShadows.CLOSE)
+                && (stroked ? java.util.Arrays.equals(ctm, ovalMatrix) : ovalInView);
+        // A path changed since the last replay is likely animated and changes again: it draws as built (copying it
+        // would cost more than it saves), and is kept from the first replay that meets it unchanged.
+        d.kept = same || oval;
+        if (!d.kept) return p;
+        // Reused: what a recording drew keeps its own copy (Skia's paths copy on write).
+        if (d.path == null) d.path = new Path();
+        else d.path.rewind();
+        if (oval) d.path.addOval(stroked ? ovalLocal : ovalView, ovalCcw ? Path.Direction.CCW : Path.Direction.CW);
+        else if (stroked && !s.identity()) p.transform(inverse, d.path);
+        else d.path.set(p);
+        d.path.setFillType(p.getFillType());
+        return d.path;
+    }
+
+    /**
+     * The current path's elements when they are one whole circle or ellipse ({@link #oval}), else -1: the length of
+     * {@link #pathKey} then, which grows with any element after it.
+     */
+    private int ovalAt = -1;
+    /** That oval's bounds: in the drawing's space under {@link #ovalMatrix}, and in view space if it stays a rect. */
+    private final RectF ovalLocal = new RectF(), ovalView = new RectF();
+    private final float[] ovalMatrix = new float[9];
+    private boolean ovalInView, ovalCcw;
+
+    /** Whether `p` is the current path, still empty: an arc into it may be all it holds ({@link #oval}). */
+    private boolean isAlone(Path p) {
+        return p == path && pathKey.length == 0;
+    }
+
+    /**
+     * Notes the arc just added to the empty current path as an oval when it is whole and unrotated, starting at
+     * angle 0 where `Path.addOval` starts too: drawn the same, a path of curves or an oval.
+     */
+    private void oval(float cx, float cy, float rx, float ry, float rotation, float start, float sweep) {
+        if (!(rx > 0 && ry > 0) || rotation != 0 || start != 0 || Math.abs(sweep) != (float) (Math.PI * 2)) return;
+        ovalAt = pathKey.length;
+        ovalCcw = sweep < 0;
+        ovalLocal.set(cx - rx, cy - ry, cx + rx, cy + ry);
+        System.arraycopy(s.values(), 0, ovalMatrix, 0, 9);
+        ovalInView = s.identity() || s.ctm.rectStaysRect();
+        if (s.identity()) ovalView.set(ovalLocal);
+        else if (ovalInView) s.ctm.mapRect(ovalView, ovalLocal);
+    }
+
+    /** At most this many fills and strokes of a replay keep their paths ({@link #stable}); the rest draw as built. */
+    private static final int MAX_DRAWN = 64;
+
+    /** A path a replay drew ({@link #stable}): its elements, its fill rule and, for a stroke, the matrix. */
+    private static final class Drawn {
+        final PathKey key = new PathKey();
+        boolean evenOdd, stroked;
+        /** Whether {@link #path} is the path of {@link #key} (else it was drawn as built). */
+        boolean kept;
+        /** The values of the stroke's matrix ({@link State#values()}). */
+        float[] ctm;
+        Path path;
+    }
+
+    /** A path's elements as built: each verb, then its points (view space). */
+    private static final class PathKey {
+        float[] values = new float[32];
+        int length;
+
+        void reset() {
+            length = 0;
+        }
+
+        void add(float v) {
+            if (length == values.length) values = java.util.Arrays.copyOf(values, length * 2);
+            values[length++] = v;
+        }
+
+        void add(float[] a, int n) {
+            if (length + n > values.length) values = java.util.Arrays.copyOf(values, Math.max(length + n, length * 2));
+            System.arraycopy(a, 0, values, length, n);
+            length += n;
+        }
+
+        void set(PathKey other) {
+            length = 0;
+            add(other.values, other.length);
+        }
+
+        boolean equals(PathKey other) {
+            if (length != other.length) return false;
+            for (int k = 0; k < length; k++) {
+                if (Float.floatToRawIntBits(values[k]) != Float.floatToRawIntBits(other.values[k])) return false;
+            }
+            return true;
+        }
     }
 
     /** The elements kept of `p` (one of the painter's paths) for shadow masks; null when none are kept. */
@@ -452,13 +769,18 @@ final class CanvasPainter {
 
     /** Keeps the element of `verb` just added to `p`, its `n` points in `pts`. */
     private void keep(Path p, int verb, int n) {
+        PathKey key = p == path ? pathKey : p == operand ? operandKey : null;
+        if (key != null) {
+            key.add(verb);
+            key.add(pts, 2 * n);
+        }
         CanvasShadows.Shape shape = shapeOf(p);
         if (shape != null) shape.add(verb, pts, n);
     }
 
-    private void moveTo(Path p, Matrix m, float x, float y) {
+    private void moveTo(Path p, float x, float y) {
         pts[0] = x; pts[1] = y;
-        map(m, 1);
+        s.map(pts, 1);
         p.moveTo(pts[0], pts[1]);
         keep(p, CanvasShadows.MOVE, 1);
         hasPoint = true;
@@ -466,23 +788,23 @@ final class CanvasPainter {
         curY = startY = pts[1];
     }
 
-    private void lineTo(Path p, Matrix m, float x, float y) {
+    private void lineTo(Path p, float x, float y) {
         if (!hasPoint) {
-            moveTo(p, m, x, y);
+            moveTo(p, x, y);
             return;
         }
         pts[0] = x; pts[1] = y;
-        map(m, 1);
+        s.map(pts, 1);
         p.lineTo(pts[0], pts[1]);
         keep(p, CanvasShadows.LINE, 1);
         curX = pts[0];
         curY = pts[1];
     }
 
-    private void cubicTo(Path p, Matrix m, float x1, float y1, float x2, float y2, float x, float y) {
-        if (!hasPoint) moveTo(p, m, x1, y1);
+    private void cubicTo(Path p, float x1, float y1, float x2, float y2, float x, float y) {
+        if (!hasPoint) moveTo(p, x1, y1);
         pts[0] = x1; pts[1] = y1; pts[2] = x2; pts[3] = y2; pts[4] = x; pts[5] = y;
-        map(m, 3);
+        s.map(pts, 3);
         p.cubicTo(pts[0], pts[1], pts[2], pts[3], pts[4], pts[5]);
         keep(p, CanvasShadows.CUBIC, 3);
         curX = pts[4];
@@ -497,16 +819,16 @@ final class CanvasPainter {
     }
 
     /** Appends one path operation (codes 8–17) to `p`. */
-    private boolean pathOp(Path p, Matrix m) {
+    private boolean pathOp(Path p) {
         int op = code[i++];
         switch (op) {
-            case 8: { float x = num(), y = num(); moveTo(p, m, x, y); return true; }
-            case 9: { float x = num(), y = num(); lineTo(p, m, x, y); return true; }
+            case 8: { float x = num(), y = num(); moveTo(p, x, y); return true; }
+            case 9: { float x = num(), y = num(); lineTo(p, x, y); return true; }
             case 10: {
                 float cx = num(), cy = num(), x = num(), y = num();
-                if (!hasPoint) moveTo(p, m, cx, cy);
+                if (!hasPoint) moveTo(p, cx, cy);
                 pts[0] = cx; pts[1] = cy; pts[2] = x; pts[3] = y;
-                map(m, 2);
+                s.map(pts, 2);
                 p.quadTo(pts[0], pts[1], pts[2], pts[3]);
                 keep(p, CanvasShadows.QUAD, 2);
                 curX = pts[2];
@@ -515,51 +837,59 @@ final class CanvasPainter {
             }
             case 11: {
                 float a = num(), b = num(), c = num(), d = num(), e = num(), f = num();
-                cubicTo(p, m, a, b, c, d, e, f);
+                cubicTo(p, a, b, c, d, e, f);
                 return true;
             }
             case 12: {
                 float x = num(), y = num(), r = num(), start = num(), end = num();
                 boolean ccw = code[i++] != 0;
-                arc(p, m, x, y, Math.max(0, r), Math.max(0, r), 0, start, sweep(start, end, ccw));
+                float sw = sweep(start, end, ccw);
+                boolean alone = isAlone(p);
+                arc(p, x, y, Math.max(0, r), Math.max(0, r), 0, start, sw);
+                if (alone) oval(x, y, r, r, 0, start, sw);
                 return true;
             }
             case 13: {
                 float x1 = num(), y1 = num(), x2 = num(), y2 = num(), r = num();
-                arcTo(p, m, x1, y1, x2, y2, Math.max(0, r));
+                arcTo(p, x1, y1, x2, y2, Math.max(0, r));
                 return true;
             }
             case 14: {
                 float x = num(), y = num(), rx = num(), ry = num(), rot = num(), start = num(), end = num();
                 boolean ccw = code[i++] != 0;
-                if (rx >= 0 && ry >= 0) arc(p, m, x, y, rx, ry, rot, start, sweep(start, end, ccw));
+                if (rx >= 0 && ry >= 0) {
+                    float sw = sweep(start, end, ccw);
+                    boolean alone = isAlone(p);
+                    arc(p, x, y, rx, ry, rot, start, sw);
+                    if (alone) oval(x, y, rx, ry, rot, start, sw);
+                }
                 return true;
             }
             case 15: {
                 float x = num(), y = num(), w = num(), h = num();
-                moveTo(p, m, x, y);
-                lineTo(p, m, x + w, y);
-                lineTo(p, m, x + w, y + h);
-                lineTo(p, m, x, y + h);
+                moveTo(p, x, y);
+                lineTo(p, x + w, y);
+                lineTo(p, x + w, y + h);
+                lineTo(p, x, y + h);
                 close(p);
-                moveTo(p, m, x, y);
+                moveTo(p, x, y);
                 return true;
             }
             case 16: {
                 float x = num(), y = num(), w = num(), h = num();
                 float[] r = fitRadii(w, h, new float[] {num(), num(), num(), num()});
                 float hp = (float) (Math.PI / 2);
-                moveTo(p, m, x + r[0], y);
-                lineTo(p, m, x + w - r[1], y);
-                arc(p, m, x + w - r[1], y + r[1], r[1], r[1], 0, -hp, hp);
-                lineTo(p, m, x + w, y + h - r[2]);
-                arc(p, m, x + w - r[2], y + h - r[2], r[2], r[2], 0, 0, hp);
-                lineTo(p, m, x + r[3], y + h);
-                arc(p, m, x + r[3], y + h - r[3], r[3], r[3], 0, hp, hp);
-                lineTo(p, m, x, y + r[0]);
-                arc(p, m, x + r[0], y + r[0], r[0], r[0], 0, 2 * hp, hp);
+                moveTo(p, x + r[0], y);
+                lineTo(p, x + w - r[1], y);
+                arc(p, x + w - r[1], y + r[1], r[1], r[1], 0, -hp, hp);
+                lineTo(p, x + w, y + h - r[2]);
+                arc(p, x + w - r[2], y + h - r[2], r[2], r[2], 0, 0, hp);
+                lineTo(p, x + r[3], y + h);
+                arc(p, x + r[3], y + h - r[3], r[3], r[3], 0, hp, hp);
+                lineTo(p, x, y + r[0]);
+                arc(p, x + r[0], y + r[0], r[0], r[0], 0, 2 * hp, hp);
                 close(p);
-                moveTo(p, m, x, y);
+                moveTo(p, x, y);
                 return true;
             }
             case 17: close(p); return true;
@@ -593,7 +923,7 @@ final class CanvasPainter {
     }
 
     /** An elliptical arc as cubics (at most a quarter turn each), connected to the current point. */
-    private void arc(Path p, Matrix m, float cx, float cy, float rx, float ry, float rotation, float start, float sweep) {
+    private void arc(Path p, float cx, float cy, float rx, float ry, float rotation, float start, float sweep) {
         int segments = Math.max(1, (int) Math.ceil(Math.abs(sweep) / (Math.PI / 2) - 1e-6));
         double step = sweep / (double) segments;
         double k = 4.0 / 3.0 * Math.tan(step / 4);
@@ -601,14 +931,14 @@ final class CanvasPainter {
         double t = start;
         double x0 = Math.cos(t), y0 = Math.sin(t);
         float sx = (float) (cx + rx * x0 * cr - ry * y0 * sr), sy = (float) (cy + rx * x0 * sr + ry * y0 * cr);
-        lineTo(p, m, sx, sy);
+        lineTo(p, sx, sy);
         for (int n = 0; n < segments; n++) {
             double t2 = t + step;
             double c1 = Math.cos(t), s1 = Math.sin(t), c2 = Math.cos(t2), s2 = Math.sin(t2);
             // Points on the unit circle, then scaled and rotated.
             double ax = c1 - k * s1, ay = s1 + k * c1;
             double bx = c2 + k * s2, by = s2 - k * c2;
-            cubicTo(p, m,
+            cubicTo(p,
                     (float) (cx + rx * ax * cr - ry * ay * sr), (float) (cy + rx * ax * sr + ry * ay * cr),
                     (float) (cx + rx * bx * cr - ry * by * sr), (float) (cy + rx * bx * sr + ry * by * cr),
                     (float) (cx + rx * c2 * cr - ry * s2 * sr), (float) (cy + rx * c2 * sr + ry * s2 * cr));
@@ -616,42 +946,81 @@ final class CanvasPainter {
         }
     }
 
+    /**
+     * Canvas `arcTo` geometry in user space, kept in a static nested class with no Android types so plain-JDK
+     * tests can exercise it directly.
+     */
+    static final class ArcTo {
+        /**
+         * Solves the arc tangent to `(x0, y0) -> (x1, y1)` and `(x1, y1) -> (x2, y2)` with radius `r`.
+         * Writes `{cx, cy, start, sweep}` into `out` and returns true; returns false when the corner
+         * degenerates to a straight line to `(x1, y1)`.
+         */
+        static boolean solve(
+                double x0, double y0, double x1, double y1, double x2, double y2, double r,
+                double[] out) {
+            double ux = x0 - x1, uy = y0 - y1;
+            double vx = x2 - x1, vy = y2 - y1;
+            double lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy);
+            if (!(r > 0) || !Double.isFinite(r)
+                    || !(lu >= 1e-9) || !Double.isFinite(lu)
+                    || !(lv >= 1e-9) || !Double.isFinite(lv)) {
+                return false;
+            }
+            ux /= lu; uy /= lu;
+            vx /= lv; vy /= lv;
+            double cross = ux * vy - uy * vx;
+            if (!(Math.abs(cross) >= 1e-9)) return false;
+            double half = Math.atan2(Math.abs(cross), ux * vx + uy * vy) / 2.0;
+            // From p1 to the tangent points, and to the center along the angle bisector.
+            double tangent = r / Math.tan(half);
+            double bx = ux + vx, by = uy + vy;
+            double lb = Math.hypot(bx, by);
+            if (!(lb >= 1e-9)) return false;
+            double toCenter = r / Math.sin(half);
+            double cx = x1 + bx / lb * toCenter;
+            double cy = y1 + by / lb * toCenter;
+            double tx0 = x1 + ux * tangent, ty0 = y1 + uy * tangent;
+            double tx2 = x1 + vx * tangent, ty2 = y1 + vy * tangent;
+            double a0 = Math.atan2(ty0 - cy, tx0 - cx);
+            double a2 = Math.atan2(ty2 - cy, tx2 - cx);
+            // The short way round: the arc between the tangent points is under a half turn.
+            double sweep = a2 - a0;
+            if (sweep > Math.PI) sweep -= 2 * Math.PI;
+            else if (sweep < -Math.PI) sweep += 2 * Math.PI;
+            if (!Double.isFinite(cx) || !Double.isFinite(cy)
+                    || !Double.isFinite(a0) || !Double.isFinite(sweep)) {
+                return false;
+            }
+            out[0] = cx;
+            out[1] = cy;
+            out[2] = a0;
+            out[3] = sweep;
+            return true;
+        }
+    }
+
     /** Canvas `arcTo`: the arc tangent to the lines to (x1, y1) and from it to (x2, y2). */
-    private void arcTo(Path p, Matrix m, float x1, float y1, float x2, float y2, float r) {
+    private void arcTo(Path p, float x1, float y1, float x2, float y2, float r) {
         if (!hasPoint) {
-            moveTo(p, m, x1, y1);
+            moveTo(p, x1, y1);
             return;
         }
         // The current point, back in user space.
-        Matrix inverse = new Matrix();
-        if (!m.invert(inverse)) return;
-        float[] last = {curX, curY};
-        inverse.mapPoints(last);
-        float x0 = last[0], y0 = last[1];
-        double dx0 = x0 - x1, dy0 = y0 - y1, dx2 = x2 - x1, dy2 = y2 - y1;
-        double l0 = Math.hypot(dx0, dy0), l2 = Math.hypot(dx2, dy2);
-        double cross = dx0 * dy2 - dy0 * dx2;
-        if (r == 0 || l0 == 0 || l2 == 0 || Math.abs(cross) < 1e-9) {
-            lineTo(p, m, x1, y1);
+        float x0 = curX, y0 = curY;
+        if (!s.identity()) {
+            if (!s.ctm.invert(inverse)) return;
+            pts[0] = curX;
+            pts[1] = curY;
+            inverse.mapPoints(pts, 0, pts, 0, 1);
+            x0 = pts[0];
+            y0 = pts[1];
+        }
+        if (!ArcTo.solve(x0, y0, x1, y1, x2, y2, r, arcToOut)) {
+            lineTo(p, x1, y1);
             return;
         }
-        double angle = Math.acos(Math.max(-1, Math.min(1, (dx0 * dx2 + dy0 * dy2) / (l0 * l2))));
-        double tangent = r / Math.tan(angle / 2);
-        double tx0 = x1 + dx0 / l0 * tangent, ty0 = y1 + dy0 / l0 * tangent;
-        double tx2 = x1 + dx2 / l2 * tangent, ty2 = y1 + dy2 / l2 * tangent;
-        // The center: from the first tangent point, perpendicular towards the inside.
-        double nx = -dy0 / l0, ny = dx0 / l0;
-        if (cross > 0) {
-            nx = -nx;
-            ny = -ny;
-        }
-        double ccx = tx0 + nx * r, ccy = ty0 + ny * r;
-        double a0 = Math.atan2(ty0 - ccy, tx0 - ccx), a2 = Math.atan2(ty2 - ccy, tx2 - ccx);
-        double sweep = a2 - a0;
-        while (sweep > Math.PI) sweep -= 2 * Math.PI;
-        while (sweep < -Math.PI) sweep += 2 * Math.PI;
-        lineTo(p, m, (float) tx0, (float) ty0);
-        arc(p, m, (float) ccx, (float) ccy, r, r, 0, (float) a0, (float) sweep);
+        arc(p, (float) arcToOut[0], (float) arcToOut[1], r, r, 0, (float) arcToOut[2], (float) arcToOut[3]);
     }
 
     // --- Painting -------------------------------------------------------------
@@ -673,6 +1042,7 @@ final class CanvasPainter {
         if (kind == 0) {
             paint.setColor(withAlpha(code[at], s.alpha));
         } else if (kind == 1) {
+            animated();
             int slot = code[at];
             int color = slot < slots.length ? Float.floatToRawIntBits(slots[slot]) : 0;
             paint.setColor(withAlpha(color, s.alpha));
@@ -750,7 +1120,7 @@ final class CanvasPainter {
 
     /** Fills `p`; `shape` is its elements as kept for a shadow mask's key, if they are. */
     private void fill(Canvas canvas, Path p, CanvasShadows.Shape shape) {
-        paint.reset();
+        paint.set(BLANK);
         paint.setAntiAlias(true);
         paint.setStyle(Paint.Style.FILL);
         applyStyle(true, s.ctm);
@@ -921,10 +1291,13 @@ final class CanvasPainter {
     }
 
     private void stroke(Canvas canvas, Path p) {
-        if (!s.ctm.invert(inverse)) return;
-        Path local = strokeLocal;
-        p.transform(inverse, local);
-        paint.reset();
+        if (!s.identity() && !s.ctm.invert(inverse)) return;
+        Path local = stable(p, true);
+        if (local == p && !s.identity()) {
+            local = strokeLocal;
+            p.transform(inverse, local);
+        }
+        paint.set(BLANK);
         paint.setAntiAlias(true);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(s.lineWidth);
@@ -938,6 +1311,10 @@ final class CanvasPainter {
         }
         applyStyle(false, identity);
         compositing();
+        if (s.identity()) {
+            canvas.drawPath(local, paint);
+            return;
+        }
         canvas.save();
         canvas.concat(s.ctm);
         canvas.drawPath(local, paint);
@@ -998,7 +1375,7 @@ final class CanvasPainter {
         if (hasSource) source = new Rect(Math.round(sx), Math.round(sy), Math.round(sx + sw), Math.round(sy + sh));
         if (Float.isNaN(dw)) dw = (hasSource ? sw : image.width) / density;
         if (Float.isNaN(dh)) dh = (hasSource ? sh : image.height) / density;
-        paint.reset();
+        paint.set(BLANK);
         paint.setFilterBitmap(true);
         paint.setAlpha(Math.round(s.alpha * 255));
         compositing();

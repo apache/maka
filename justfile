@@ -76,6 +76,16 @@ fmt-check: setup
 typecheck: setup
     node scripts/ci.mjs run contracts
 
+# Run the pure-TypeScript typecheck gate without Rust compilation.
+[group('Checks')]
+typecheck-ts: setup
+    node scripts/ci.mjs check typecheck-ts
+
+# Regenerate checked-in workbench UI TypeScript declarations from Rust bindings.
+[group('Development')]
+ui-types-generate:
+    cargo run --locked -p maka-workbench --example ui_types -- --write
+
 # Run Rust behavior tests; pass nextest filters after the recipe name.
 [group('Checks')]
 test *args: setup
@@ -113,10 +123,11 @@ migrations:
 i18n:
     node scripts/ci.mjs check i18n
 
-# Run zero-compile fast PR governance checks (format, headers, migrations, i18n, oracles, comments).
+# Run zero-Rust-compile PR checks matching .github/workflows/pr.yml (fast checks + TypeScript typecheck).
 [group('Checks')]
-pr-check:
+pr-check: setup
     node scripts/ci.mjs check pr
+    node scripts/ci.mjs check typecheck-ts
 
 # Run fast, zero-V8 Layer-1 pure-core proptest invariant suites locally.
 [group('Checks')]

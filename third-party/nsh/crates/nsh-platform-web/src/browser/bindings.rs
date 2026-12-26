@@ -38,6 +38,8 @@ pub(super) struct Bindings {
     own: Weak<Self>,
     frames: RefCell<Vec<Frame>>,
     pub(super) ops: RefCell<Vec<Op>>,
+    /// Where in `ops` each run of one component's props begins and ends.
+    pub(super) prop_runs: RefCell<nsh_core::PropRuns>,
     pub(super) posts: RefCell<Posts>,
     pub(super) system: RefCell<System>,
     pub(super) classes: RefCell<Vec<&'static ClassDef>>,
@@ -78,6 +80,7 @@ impl Bindings {
             own: own.clone(),
             frames: RefCell::default(),
             ops: RefCell::default(),
+            prop_runs: RefCell::default(),
             posts: RefCell::new(Posts::new()),
             system: RefCell::default(),
             classes: RefCell::default(),
@@ -168,6 +171,7 @@ impl Bindings {
         let instances = self.instances.take();
         let functions = self.functions.take();
         let ops = self.ops.take();
+        self.prop_runs.borrow_mut().forget();
         // Externally retained callbacks may outlive this app. Release their
         // arena handles now, before a later run installs a different arena.
         let callbacks = self.callbacks.take();
@@ -234,7 +238,14 @@ impl Bindings {
             callback.call(&Value(0), &args)
         };
         match result {
-            Err(error) => call.reply(Err(Exception::from(error.0))),
+            Err(error) => {
+                if call.wants_reply() && self.frames.borrow().is_empty() {
+                    // The reply has it, and no call from JS is around this
+                    // one: left pending, the next would throw it.
+                    drop(Value(invoke(27, 0, 0, 0, 0.0) as u32));
+                }
+                call.reply(Err(Exception::from(error.0)));
+            }
             Ok(result) if call.settles() => {
                 let id = self.call_id();
                 self.pending.borrow_mut().insert(id, call);
@@ -495,19 +506,11 @@ impl JsHost for Bindings {
             J::Bool(v) => self.new_bool(*v),
             J::Number(v) => self.new_number(v.as_f64().unwrap_or(f64::NAN)),
             J::String(v) => self.new_string(v)?,
-            J::Array(items) => {
-                let mut out = Vec::new();
-                for item in items {
-                    out.push(Value(id(self.json(item)?)));
-                }
-                owned(Value::array(out)?)
-            }
-            J::Object(fields) => {
-                let out = Value::object()?;
-                for (key, value) in fields {
-                    out.set(key, &Value(id(self.json(value)?)))?;
-                }
-                owned(out)
+            J::Array(items) if items.is_empty() => owned(Value::array([])?),
+            J::Object(fields) if fields.is_empty() => owned(Value::object()?),
+            J::Array(_) | J::Object(_) => {
+                let encoded = serde_json::to_string(value).map_err(|e| PropError(e.to_string()))?;
+                owned(Value::from_json(&encoded)?)
             }
         })
     }

@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     geometry::{Size, bounds},
     ops::{EventMask, ROOT_ID},
+    platform::MENU_BUTTON_COMPONENT,
 };
 
 fn frame(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
@@ -168,6 +169,101 @@ fn anything_beyond_a_frame_keeps_a_new_node_real() {
     assert!(!f.is_flat(3));
 }
 
+/// The parts of a `MenuButton` in `parent`: the box `id` around the app's
+/// content (`id + 1`) and the system's button over it (`id + 2`).
+fn menu_button(parent: NodeId, id: NodeId) -> Vec<MountItem> {
+    vec![
+        create(id, ViewKind::View),
+        create(id + 1, ViewKind::Text),
+        insert(id, id + 1, None),
+        create(id + 2, ViewKind::Native),
+        component(id + 2, MENU_BUTTON_COMPONENT),
+        insert(id, id + 2, None),
+        insert(parent, id, None),
+    ]
+}
+
+fn component(id: NodeId, name: &str) -> MountItem {
+    MountItem::Component {
+        id,
+        name: name.into(),
+    }
+}
+
+#[test]
+fn the_box_around_a_menu_button_stays_real() {
+    let mut f = Flattener::new();
+    let mut items = vec![create(2, ViewKind::View), create(3, ViewKind::View)];
+    items.extend(menu_button(3, 10));
+    items.extend(menu_button(3, 20));
+    items.extend([
+        create(4, ViewKind::Text),
+        insert(3, 4, None),
+        insert(2, 3, None),
+        insert(ROOT_ID, 2, None),
+    ]);
+    let out = show(&run(&mut f, items));
+    // Each button is in a box of its own, with the content it stands for,
+    // not in the host beside the page's other views.
+    for (id, inside) in [(10, [11, 12]), (20, [21, 22])] {
+        assert!(!f.is_flat(id));
+        assert!(out.contains(&format!("insert {id} in 2")), "{out:?}");
+        for view in inside {
+            assert!(out.contains(&format!("insert {view} in {id}")), "{out:?}");
+        }
+    }
+    assert!(out.contains(&"insert 4 in 2".into()), "{out:?}");
+    // A box holding other views only is flat as ever.
+    assert!(f.is_flat(3));
+}
+
+#[test]
+fn a_box_around_another_component_is_flat() {
+    let mut f = Flattener::new();
+    run(
+        &mut f,
+        vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            create(4, ViewKind::Native),
+            component(4, "com.example.map"),
+            insert(3, 4, None),
+            insert(2, 3, None),
+            insert(ROOT_ID, 2, None),
+        ],
+    );
+    assert!(f.is_flat(3));
+}
+
+#[test]
+fn a_menu_button_mounted_later_promotes_the_flat_box_around_it() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let out = show(&run(
+        &mut f,
+        vec![
+            create(6, ViewKind::Native),
+            component(6, MENU_BUTTON_COMPONENT),
+            insert(3, 6, None),
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 3",
+            "insert 3 in 2",
+            "frame 3 20 30",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "create 6",
+            "other",
+            "insert 6 in 3",
+        ]
+    );
+}
+
 #[test]
 fn direct_children_of_unknown_or_non_view_parents_stay_real() {
     let mut f = Flattener::new();
@@ -308,6 +404,45 @@ fn a_promoted_node_gets_the_area_it_kept() {
     // Real now: its areas go through.
     let out = show(&run(&mut f, vec![overflow(3, None)]));
     assert_eq!(out, ["overflow 3 none"]);
+}
+
+#[test]
+fn a_promotion_comes_before_the_frames_a_layout_animation_moves() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // The photo (4) moves and its row (3) takes events after that frame:
+    // the row is promoted first, its views at the frames they had, so the
+    // platform animates 4 once, in its new host.
+    let out = show(&run(
+        &mut f,
+        vec![
+            MountItem::LayoutAnimation(Default::default()),
+            MountItem::Frame {
+                id: 4,
+                frame: frame(1.0, 2.0, 40.0, 10.0),
+            },
+            MountItem::Events {
+                id: 3,
+                events: EventMask::default(),
+            },
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 3",
+            "insert 3 in 2",
+            "frame 3 20 30",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "other",
+            "frame 4 1 2",
+            "events 3",
+        ]
+    );
+    assert!(!f.is_flat(3));
 }
 
 #[test]

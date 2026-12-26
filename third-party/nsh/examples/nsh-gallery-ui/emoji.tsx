@@ -10,6 +10,7 @@ import { EmojiPicker, Tab, Tabs, type EmojiEntry, type EmojiGroup, type EmojiGro
 import { desktop } from "./demo";
 import { Icon, type IconName } from "./icons";
 import { colors, terminal } from "./theme";
+import { Tip } from "./tip";
 
 /**
  * The groups, their names and their tabs' icons; in the terminal, which draws no icons, an emoji of the group (two
@@ -54,7 +55,7 @@ export const emojiPickerClasses = {
   item: terminal
     ? "w-6 h-4 items-center justify-center focus:bg-raised"
     : desktop
-    ? "size-9 items-center justify-center rounded-md text-[22px] transition-colors duration-100 motion-reduce:transition-none hover:bg-raised focus:bg-raised active:scale-90"
+    ? "size-9 items-center justify-center rounded-md text-[22px] transition-colors duration-100 motion-reduce:transition-none hover:bg-hover focus:bg-hover active:opacity-70"
     : "h-12 flex-1 items-center justify-center rounded-lg text-[28px] active:bg-raised",
 };
 
@@ -77,8 +78,8 @@ export function EmojiTabs(props: { group: string; groups: typeof emojiGroups; on
           selected={props.group === g.id}
           onPress={() => props.onPress(g.id)}
           accessibilityLabel={g.label}
-          tooltip={desktop ? g.label : undefined}
-          class={`items-center justify-center rounded-md hover:bg-raised focus-visible:outline-2 focus-visible:outline-ring ${desktop ? "h-8 w-8" : "h-11 flex-1"}`}
+          tooltip={desktop ? <Tip label={g.label} /> : undefined}
+          class={`items-center justify-center rounded-md hover:bg-hover focus-visible:outline-2 focus-visible:outline-ring ${desktop ? "h-8 w-8" : "h-11 flex-1"}`}
         >
           {terminal ? <Text>{g.emoji}</Text> : <Icon name={g.icon} size={desktop ? 17 : 21} tint={props.group === g.id ? colors.text : colors.faint} />}
         </Tab>
@@ -100,7 +101,7 @@ export function EmojiTones(props: { tone: EmojiSkinTone; onChange: (tone: EmojiS
       accessibilityLabel={t.label}
       accessibilityState={{ selected }}
       onPress={onPress}
-      class={`items-center justify-center rounded-md hover:bg-hover active:scale-90 ${desktop ? "size-6" : "size-8"}`}
+      class={`items-center justify-center rounded-md hover:bg-hover active:opacity-70 ${desktop ? "size-6" : "size-8"}`}
       style={selected ? { backgroundColor: colors.background } : undefined}
     >
       <Text style={{ fontSize: desktop ? 15 : 19 }}>{t.hand}</Text>

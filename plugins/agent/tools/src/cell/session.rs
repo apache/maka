@@ -25,7 +25,7 @@ use maka_agent_facts::{
     cells::*,
     durable::{ContentRef, FactId, UnixMillis},
     tool_call::ToolRejection,
-    tool_output::{ImageOutput, ToolContent, ToolOutput, ToolSuccess},
+    tool_output::{ImageOutput, OperationReply, ToolContent, ToolOutput, ToolSuccess},
     tools::{ToolError, ToolExecutor, ToolFuture},
 };
 use maka_code_runtime::{
@@ -109,6 +109,60 @@ pub trait CellPersistence: Send + Sync {
 pub struct ChildToolOutput {
     pub output: ToolOutput,
     pub images: Vec<ImageOutput>,
+}
+
+impl ChildToolOutput {
+    pub fn computer_frame(reply: Box<OperationReply>, image: ImageOutput) -> Self {
+        Self {
+            output: ToolOutput::Operation(reply),
+            images: vec![image],
+        }
+    }
+
+    fn into_cell_value(self, context: &CellContext) -> Result<Value, ToolError> {
+        match &self.output {
+            ToolOutput::Audio(audio) => {
+                context.authorize_media(
+                    &audio.reference,
+                    &audio.mime_type,
+                    maka_agent_facts::artifact::ArtifactKind::Audio,
+                );
+            }
+            ToolOutput::Video(video) => {
+                context.authorize_media(
+                    &video.reference,
+                    &video.mime_type,
+                    maka_agent_facts::artifact::ArtifactKind::Video,
+                );
+            }
+            _ => {}
+        }
+        let operation = matches!(self.output, ToolOutput::Operation(_));
+        let value = self.output.into_code_value().map_err(ToolError::Failed)?;
+        if operation
+            && !self.images.is_empty()
+            && let Some(frame) = value.get("frame").and_then(|frame| frame.get("image"))
+        {
+            let [image]: [ImageOutput; 1] = self
+                .images
+                .try_into()
+                .map_err(|_| ToolError::Failed("Expected one Computer frame image".into()))?;
+            if &serde_json::to_value(&image).expect("image evidence is JSON") != frame {
+                return Err(ToolError::Failed(
+                    "Computer frame does not match the returned image".into(),
+                ));
+            }
+            context.authorize_image(&image);
+            context
+                .emit(CellOutput::Image { image })
+                .map_err(|error| ToolError::Failed(error.message))?;
+        } else {
+            for image in self.images {
+                context.authorize_image(&image);
+            }
+        }
+        Ok(value)
+    }
 }
 
 impl From<ToolOutput> for ChildToolOutput {
@@ -1240,30 +1294,7 @@ impl ToolExecutor for Nested {
                 cell_cancel.cancel();
             }
             let returned = result?;
-            for image in &returned.images {
-                context.authorize_image(image);
-            }
-            match &returned.output {
-                ToolOutput::Audio(audio) => {
-                    context.authorize_media(
-                        &audio.reference,
-                        &audio.mime_type,
-                        maka_agent_facts::artifact::ArtifactKind::Audio,
-                    );
-                }
-                ToolOutput::Video(video) => {
-                    context.authorize_media(
-                        &video.reference,
-                        &video.mime_type,
-                        maka_agent_facts::artifact::ArtifactKind::Video,
-                    );
-                }
-                _ => {}
-            }
-            let value = returned
-                .output
-                .into_code_value()
-                .map_err(ToolError::Failed)?;
+            let value = returned.into_cell_value(&context)?;
             context
                 .stage_loaded(std::collections::BTreeSet::from([name]))
                 .map_err(|_| {
@@ -1381,5 +1412,97 @@ impl CodeCells {
             max_tokens,
         ))
         .reporting_error(is_error)
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use maka_agent_facts::attachment::StorageRef;
+    use maka_plugin_core::{
+        composition::InstanceId,
+        contract::Transport,
+        deployment::DeploymentRef,
+        operation::{
+            OperationCleanup, OperationOutcome, OperationResult, Receipt, RecoveryContract,
+            RecoveryProtocol, RecoveryRef,
+        },
+    };
+
+    fn reply(value: Value) -> Box<OperationReply> {
+        Box::new(OperationReply {
+            reference: RecoveryRef {
+                source: DeploymentRef {
+                    state_domain: "a".repeat(64),
+                    deployment: Uuid::new_v4(),
+                    revision: 1,
+                },
+                namespace: InstanceId(vec![Uuid::new_v4()]),
+                export: "computer".into(),
+                method: "desktop".into(),
+                operation: Uuid::new_v4(),
+                fingerprint: format!("sha256-{}", "b".repeat(64)),
+                contract: RecoveryContract {
+                    name: "maka.workspace.Computer".into(),
+                    version: 1,
+                    transport: Transport::Remote,
+                    digest: format!("sha256-{}", "c".repeat(64)),
+                },
+                recovery: RecoveryProtocol::JournalV1,
+            },
+            receipt: Receipt::Recorded {
+                outcome: OperationOutcome::Returned {
+                    result: OperationResult::Success { value },
+                },
+                cleanup: OperationCleanup::Confirmed,
+            },
+        })
+    }
+
+    #[test]
+    fn only_computer_frames_emit_and_keep_the_script_value() {
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        let image = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: "s".into(),
+                relative_path: "frame.png".into(),
+            },
+        };
+        let value = serde_json::json!({"frame": {"width": 2, "height": 3, "image": image}});
+        for manual in [
+            ChildToolOutput::from(ToolOutput::Image(image.clone())),
+            ChildToolOutput {
+                output: ToolOutput::Json(value.clone()),
+                images: vec![image.clone()],
+            },
+            ChildToolOutput {
+                output: ToolOutput::Operation(reply(serde_json::json!({"executed":1}))),
+                images: vec![image.clone()],
+            },
+            ChildToolOutput::from(ToolOutput::Operation(reply(value.clone()))),
+        ] {
+            manual.into_cell_value(&context).unwrap();
+        }
+        assert!(context.take_output().is_empty());
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        let mut different = image.clone();
+        different.mime_type = "image/jpeg".into();
+        let mismatch = ChildToolOutput::computer_frame(reply(value.clone()), different);
+        assert!(matches!(
+            mismatch.into_cell_value(&context),
+            Err(ToolError::Failed(_))
+        ));
+        let frame = ChildToolOutput::computer_frame(reply(value.clone()), image.clone());
+        assert_eq!(frame.clone().into_cell_value(&context).unwrap(), value);
+        assert!(
+            matches!(context.take_output().as_slice(), [CellOutput::Image { image: emitted }] if emitted == &image)
+        );
+        context.set_max_output_bytes(0);
+        assert!(matches!(
+            frame.into_cell_value(&context),
+            Err(ToolError::Failed(_))
+        ));
     }
 }

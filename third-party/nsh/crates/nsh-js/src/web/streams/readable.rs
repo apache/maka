@@ -2,7 +2,12 @@
 //! streams), `tee`, `pipeTo`, `ReadableStream.from` and async iteration.
 //! The functions are the standard's abstract operations, named after them.
 
-use std::{cell::RefMut, collections::VecDeque, ffi::c_int};
+use std::{
+    cell::{Cell, RefCell, RefMut},
+    collections::VecDeque,
+    ffi::c_int,
+    rc::Rc,
+};
 
 use super::{
     Algo, QueuingStrategy, SizedQueue, chunk_size, method,
@@ -1243,7 +1248,7 @@ fn bc_respond(cx: Ctx, c: Raw, written: usize) -> R<()> {
         if written == 0 {
             return Err(js::type_error(cx, "bytesWritten must be greater than 0"));
         }
-        if filled + written > len {
+        if filled.checked_add(written).is_none_or(|end| end > len) {
             return Err(js::range_error(cx, "bytesWritten is out of range"));
         }
     }
@@ -1294,7 +1299,7 @@ fn bc_respond_with_new_view(cx: Ctx, c: Raw, view: Raw) -> R<()> {
             "the view's buffer length does not match the request",
         ));
     }
-    if filled + v.length > len {
+    if filled.checked_add(v.length).is_none_or(|end| end > len) {
         return Err(js::range_error(cx, "the view is too long"));
     }
     let moved = js::transfer(cx, v.buffer.raw())?;
@@ -1320,7 +1325,7 @@ fn bc_pull_steps(cx: Ctx, c: Raw, request: ReadRequest) -> R<()> {
     }
     let auto_allocate = bc(cx, c)?.auto_allocate;
     if let Some(size) = auto_allocate {
-        let buffer = match js::array_buffer(cx, &vec![0; size]) {
+        let buffer = match js::zeroed_buffer(cx, size) {
             Ok(b) => b,
             Err(_) => {
                 let e = js::take_exception(cx);
@@ -1738,6 +1743,15 @@ native!(
     fn byob_reader_read_method(cx, this, args) {
         data::<ByobReader>(cx, this, "ReadableStreamBYOBReader")?;
         js::promise_of(cx, || {
+            // The options first: a getter of theirs may detach or resize the
+            // view's buffer.
+            let options = args.get(1);
+            let min = if js::is_object(options) {
+                let m = js::get(cx, options, "min")?;
+                if m.is_undefined() { 1 } else { js::to_index(cx, m.raw())? }
+            } else {
+                1
+            };
             let view = args.get(0);
             let v = js::view(cx, view).ok_or_else(|| js::type_error(cx, "read needs an ArrayBufferView"))?;
             if v.length == 0 {
@@ -1748,13 +1762,6 @@ native!(
             if buffer_len == 0 || js::is_detached(cx, v.buffer.raw()) {
                 return Err(js::type_error(cx, "the view's buffer is empty or detached"));
             }
-            let options = args.get(1);
-            let min = if js::is_object(options) {
-                let m = js::get(cx, options, "min")?;
-                if m.is_undefined() { 1 } else { js::to_index(cx, m.raw())? as usize }
-            } else {
-                1
-            };
             if min == 0 {
                 return Err(js::type_error(cx, "min must be greater than 0"));
             }
@@ -1882,7 +1889,7 @@ native!(
 
 native!(
     fn byob_request_respond(cx, this, args) {
-        let written = js::to_index(cx, args.get(0))? as usize;
+        let written = js::to_index(cx, args.get(0))?;
         let (controller, view) = {
             let r = byob_request(cx, this)?;
             (r.controller.clone_ref(), r.view.clone_ref())
@@ -1923,7 +1930,7 @@ native!(
         let source_v = V::dup(cx, source);
         let auto = if js::is_object(source) {
             let a = js::get(cx, source, "autoAllocateChunkSize")?;
-            if a.is_undefined() { None } else { Some(js::to_index(cx, a.raw())? as usize) }
+            if a.is_undefined() { None } else { Some(js::to_index(cx, a.raw())?) }
         } else {
             None
         };
@@ -3072,26 +3079,59 @@ native!(
     }
 );
 
+/// Sets `it`'s ongoing promise to `promise` and clears it once `promise`
+/// settles, unless a later `next()` / `return()` has already replaced it
+/// (WebIDL's `afterOngoingPromise` semantics).
+fn async_iter_set_ongoing(cx: Ctx, it: Raw, promise: &V) -> R<()> {
+    let clear = js::closure(cx, vec![V::dup(cx, it), promise.clone_ref()], |cx, c, _| {
+        let old = {
+            let mut i = async_iter(cx, c[0].raw())?;
+            js::same(i.ongoing.raw(), c[1].raw()).then(|| i.ongoing.take_out())
+        };
+        drop(old);
+        Ok(V::undefined())
+    })?;
+    let settled = js::then(cx, promise.raw(), clear.raw(), clear.raw())?;
+    js::mark_handled(cx, settled.raw());
+    let old = {
+        let mut i = async_iter(cx, it)?;
+        std::mem::replace(&mut i.ongoing, promise.clone_ref())
+    };
+    drop(old);
+    Ok(())
+}
+
 /// The next steps of `next()`: `{ value, done }`'s promise.
-fn async_iter_next_steps(cx: Ctx, it: Raw) -> R<V> {
+///
+/// When `track_ongoing` is true, `d.promise` is installed as `it.ongoing`
+/// before `default_reader_read` so a re-entrant `next()` / `return()` inside
+/// a synchronous `pull()` chains behind it instead of being clobbered.
+fn async_iter_next_steps(cx: Ctx, it: Raw, track_ongoing: bool) -> R<V> {
     let (finished, reader) = {
         let i = async_iter(cx, it)?;
         (i.finished, i.reader.clone_ref())
     };
     if finished {
         let r = js::iter_result(cx, V::undefined(), true)?;
-        return js::resolved(cx, r.raw());
+        let p = js::resolved(cx, r.raw())?;
+        if track_ongoing {
+            async_iter_set_ongoing(cx, it, &p)?;
+        }
+        return Ok(p);
     }
     if common(cx, reader.raw())?.stream.is_undefined() {
         let e = js::type_error_value(cx, "the iterator's reader was released");
-        return js::rejected(cx, e.raw());
+        let p = js::rejected(cx, e.raw())?;
+        if track_ongoing {
+            async_iter_set_ongoing(cx, it, &p)?;
+        }
+        return Ok(p);
     }
     let d = Deferred::new(cx)?;
     let request = ReadRequest::steps(
         cx,
         vec![V::dup(cx, it), d.resolve.clone_ref(), d.reject.clone_ref()],
         |cx, c, chunk| {
-            async_iter(cx, c[0].raw())?.ongoing = V::undefined();
             let r = js::iter_result(cx, V::dup(cx, chunk), false)?;
             js::call(cx, c[1].raw(), js::UNDEFINED, &[r.raw()])?;
             Ok(())
@@ -3099,7 +3139,6 @@ fn async_iter_next_steps(cx: Ctx, it: Raw) -> R<V> {
         |cx, c, _| {
             let reader = {
                 let mut i = async_iter(cx, c[0].raw())?;
-                i.ongoing = V::undefined();
                 i.finished = true;
                 i.reader.clone_ref()
             };
@@ -3111,7 +3150,6 @@ fn async_iter_next_steps(cx: Ctx, it: Raw) -> R<V> {
         |cx, c, e| {
             let reader = {
                 let mut i = async_iter(cx, c[0].raw())?;
-                i.ongoing = V::undefined();
                 i.finished = true;
                 i.reader.clone_ref()
             };
@@ -3120,7 +3158,19 @@ fn async_iter_next_steps(cx: Ctx, it: Raw) -> R<V> {
             Ok(())
         },
     )?;
-    default_reader_read(cx, reader.raw(), request)?;
+    if track_ongoing {
+        async_iter_set_ongoing(cx, it, &d.promise)?;
+    }
+    if let Err(e) = default_reader_read(cx, reader.raw(), request) {
+        if track_ongoing {
+            let old = {
+                let mut i = async_iter(cx, it)?;
+                js::same(i.ongoing.raw(), d.promise.raw()).then(|| i.ongoing.take_out())
+            };
+            drop(old);
+        }
+        return Err(e);
+    }
     Ok(d.promise)
 }
 
@@ -3156,14 +3206,16 @@ native!(
     fn async_iter_next(cx, this, args) {
         js::promise_of(cx, || {
             let ongoing = async_iter(cx, this)?.ongoing.clone_ref();
-            let next = if ongoing.is_undefined() {
-                async_iter_next_steps(cx, this)?
+            if ongoing.is_undefined() {
+                async_iter_next_steps(cx, this, true)
             } else {
-                let steps = js::closure(cx, vec![V::dup(cx, this)], |cx, c, _| async_iter_next_steps(cx, c[0].raw()))?;
-                js::then(cx, ongoing.raw(), steps.raw(), steps.raw())?
-            };
-            async_iter(cx, this)?.ongoing = next.clone_ref();
-            Ok(next)
+                let steps = js::closure(cx, vec![V::dup(cx, this)], |cx, c, _| {
+                    async_iter_next_steps(cx, c[0].raw(), false)
+                })?;
+                let next = js::then(cx, ongoing.raw(), steps.raw(), steps.raw())?;
+                async_iter_set_ongoing(cx, this, &next)?;
+                Ok(next)
+            }
         })
     }
 );
@@ -3176,12 +3228,13 @@ native!(
             let result = if ongoing.is_undefined() {
                 async_iter_return_steps(cx, this, value)?
             } else {
-                let steps = js::closure(cx, vec![V::dup(cx, this), V::dup(cx, value)], |cx, c, _| {
-                    async_iter_return_steps(cx, c[0].raw(), c[1].raw())
-                })?;
+                let steps =
+                    js::closure(cx, vec![V::dup(cx, this), V::dup(cx, value)], |cx, c, _| {
+                        async_iter_return_steps(cx, c[0].raw(), c[1].raw())
+                    })?;
                 js::then(cx, ongoing.raw(), steps.raw(), steps.raw())?
             };
-            async_iter(cx, this)?.ongoing = result.clone_ref();
+            async_iter_set_ongoing(cx, this, &result)?;
             Ok(result)
         })
     }
@@ -3286,66 +3339,116 @@ native!(
     }
 );
 
+#[derive(Default)]
+struct ReadAll {
+    bytes: RefCell<Vec<u8>>,
+    reading: Cell<bool>,
+    read_again: Cell<bool>,
+}
+
 /// Reads all of `s` (a byte stream, or a stream of byte chunks): a
 /// promise of a Uint8Array (`fetch` bodies).
 pub(crate) fn read_all_bytes(cx: Ctx, s: Raw) -> R<V> {
     let reader = acquire_default_reader(cx, s)?;
     let d = Deferred::new(cx)?;
-    let promise = d.promise.clone_ref();
-    let acc = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u8>::new()));
-    read_all_step(cx, reader, d, acc)?;
-    Ok(promise)
+    let state = Rc::new(ReadAll::default());
+    let acc = state.clone();
+    let close = js::closure(
+        cx,
+        vec![d.resolve, d.reject.clone_ref()],
+        move |cx, c, _| {
+            let bytes = acc.bytes.take();
+            match js::uint8_array(cx, &bytes) {
+                Ok(out) => js::call(cx, c[0].raw(), js::UNDEFINED, &[out.raw()]),
+                Err(_) => {
+                    let e = js::take_exception(cx);
+                    js::call(cx, c[1].raw(), js::UNDEFINED, &[e.raw()])
+                }
+            }
+        },
+    )?;
+    read_all_step(cx, &reader, &close, &d.reject, &state)?;
+    Ok(d.promise)
 }
 
-fn read_all_step(
-    cx: Ctx,
-    reader: V,
-    d: Deferred,
-    acc: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
-) -> R<()> {
-    let (a1, a2) = (acc.clone(), acc);
-    let request = ReadRequest::steps(
+fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>) -> R<()> {
+    let acc = state.clone();
+    let limit = match crate::dom::shared(cx).limits.memory_bytes {
+        0 => usize::MAX,
+        heap => heap,
+    };
+    let chunk = js::closure(
         cx,
-        vec![
-            reader.clone_ref(),
-            d.promise.clone_ref(),
-            d.resolve.clone_ref(),
-            d.reject.clone_ref(),
-        ],
-        move |cx, c, chunk| {
-            let Some(bytes) =
-                (unsafe { js::bytes_of(cx, chunk) }).filter(|_| js::view(cx, chunk).is_some())
-            else {
+        vec![reader.clone_ref(), close.clone_ref(), reject.clone_ref()],
+        move |cx, c, args| {
+            let (reader, close, reject) = (&c[0], &c[1], &c[2]);
+            let chunk = args.get(0);
+            // SAFETY: the kind is read inline and the bytes copied before running JS.
+            let bytes = unsafe {
+                let kind = rquickjs::qjs::JS_GetTypedArrayType(chunk);
+                (kind == rquickjs::qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int)
+                    .then(|| js::bytes_of(cx, chunk))
+                    .flatten()
+            };
+            let Some(bytes) = bytes else {
                 let e = js::type_error_value(
                     cx,
                     "the body stream gave a chunk that is not a Uint8Array",
                 );
-                let reader = c[0].clone_ref();
                 let s = common(cx, reader.raw())?.stream.clone_ref();
                 let _ = cancel_stream(cx, s.raw(), e.raw());
-                js::call(cx, c[3].raw(), js::UNDEFINED, &[e.raw()])?;
-                return Ok(());
+                return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
             };
-            a1.borrow_mut().extend_from_slice(bytes);
-            let d = Deferred {
-                promise: c[1].clone_ref(),
-                resolve: c[2].clone_ref(),
-                reject: c[3].clone_ref(),
+            let kept = {
+                let mut all = acc.bytes.borrow_mut();
+                // Outside the JS heap, whose limit it is held to: the bytes
+                // end in one Uint8Array there.
+                let fits = all
+                    .len()
+                    .checked_add(bytes.len())
+                    .is_some_and(|len| len <= limit)
+                    && all.try_reserve(bytes.len()).is_ok();
+                if fits {
+                    all.extend_from_slice(bytes);
+                }
+                fits
             };
-            read_all_step(cx, c[0].clone_ref(), d, a1.clone())
-        },
-        move |cx, c, _| {
-            let bytes = std::mem::take(&mut *a2.borrow_mut());
-            let out = js::uint8_array(cx, &bytes)?;
-            js::call(cx, c[2].raw(), js::UNDEFINED, &[out.raw()])?;
-            Ok(())
-        },
-        |cx, c, e| {
-            js::call(cx, c[3].raw(), js::UNDEFINED, &[e])?;
-            Ok(())
+            if !kept {
+                drop(acc.bytes.take());
+                let _ =
+                    js::range_error(cx, &format!("the body is over the VM's {limit}-byte limit"));
+                let e = js::take_exception(cx);
+                let s = common(cx, reader.raw())?.stream.clone_ref();
+                let _ = cancel_stream(cx, s.raw(), e.raw());
+                return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
+            }
+            if acc.reading.get() {
+                acc.read_again.set(true);
+            } else if read_all_step(cx, reader, close, reject, &acc).is_err() {
+                let e = js::take_exception(cx);
+                return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
+            }
+            Ok(V::undefined())
         },
     )?;
-    default_reader_read(cx, reader.raw(), request)
+    loop {
+        let request = ReadRequest::Steps {
+            chunk: chunk.clone_ref(),
+            close: close.clone_ref(),
+            error: reject.clone_ref(),
+        };
+        state.reading.set(true);
+        let result = default_reader_read(cx, reader.raw(), request);
+        state.reading.set(false);
+        if let Err(e) = result {
+            // A pull can fail after queuing this reader's only request.
+            common(cx, reader.raw())?.requests.clear();
+            return Err(e);
+        }
+        if !state.read_again.take() {
+            return Ok(());
+        }
+    }
 }
 
 pub(crate) const SPECS: &[Spec] = &[

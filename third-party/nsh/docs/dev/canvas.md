@@ -144,7 +144,18 @@ values of a canvas out of sight (its parent not shown or wholly off screen) reac
 as a bound look out of sight is held: HWUI draws a window frame for any view invalidated, seen or not. The canvas
 draws once before the frame it comes into sight in (the held values' pre-draw listener). Android, the web runtime and the GPUI backend (which rasterizes the drawing, text outlines
 included, with tiny-skia into a pixmap in device pixels: `nsh-platform-gpui` `canvas.rs`) still redraw the
-whole canvas. Numbers:
+whole canvas. Android's replays keep the path of each fill and stroke built of the same elements as the last
+replay's there (`CanvasPainter.stable`): Skia draws a curve's fill or a stroke from a coverage mask it rasterizes on
+the CPU and uploads, and keeps that mask only for a path it has met before (by its generation), so a canvas redrawn
+for an animated value alone does not rasterize its unchanged curves again. A path holding just one whole, unrotated
+circle or ellipse is drawn as an oval, which Skia draws without a mask. A replay maps its points in Java
+(`State.map`, nothing under the identity) and copies a blank paint: `Matrix.mapPoints` for one to three points and
+`Paint.reset` were native calls worth a third of a replay. From API 29, a canvas whose animated value
+changes replays only the operations from the first one that reads an animated value (`CanvasPainter.paintSuffix`)
+over a `RenderNode` holding those before it, recorded again only when the drawing, its size or an image changes
+(`CanvasBox.drawSplit`). It splits where no save or clip is open and from where everything draws `source-over`,
+without shadows; composite operations before the split make the node a layer of its own (up to a million pixels),
+which hwui then keeps instead of drawing the drawing's layer again on every frame. Numbers:
 `docs/dev/performance.md`. The web runtime redraws a canvas once per display frame (`web/nsh.js` `drawSoon`): the
 batches between two frames (pointer moves, a stream of updates, each a task of its own) only mark it, and
 `requestAnimationFrame` replays the last drawing before the paint. A change made in a frame (an animated value the
@@ -236,6 +247,7 @@ onto the canvas's box by `preserveAspectRatio` (`xMidYMid meet` by default; an S
 image of its size) and sends such a drawing after the round's layout, and again when the layout gives the canvas
 another size (`Core::send_fitted`). The canvas lays out as an image: at the SVG's `width` × `height` (else its
 `viewBox`'s size) where its style sets no size, keeping that ratio where it sets one side (`LeafContext::Image`).
+A component canvas recorded with `Painter::fit_view_box` and `CanvasView::scale_by_font_size` (`Prop::CanvasFontSize`, used by `TextView` formulas) scales that natural size by the canvas's resolved font size and its enclosing text's font scale (`Core::sync_font_sized_canvases`).
 What a canvas has no operation for is drawn as near as it can be: a group's opacity multiplies its shapes' (exact
 where they do not overlap), a clip path of several shapes clips to them as one path, gradients pad
 (`spreadMethod` aside) and a gradient stop of `currentColor` is black; masks and filters are left out (what they

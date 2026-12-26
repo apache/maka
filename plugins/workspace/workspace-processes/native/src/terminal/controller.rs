@@ -26,6 +26,8 @@ use maka_plugin_core::terminal::input::encoded_actions_byte_len;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+const MAX_RAW_INPUT_BYTES: usize = 32 * 1024;
+
 pub(in super::super) struct Lease {
     pub controller: Controller,
     pub cancellation: CancellationToken,
@@ -66,8 +68,13 @@ fn caller(context: &Context) -> Result<&Caller, ToolError> {
         .caller()
         .ok_or_else(|| failed("Terminal control requires an authenticated caller"))
 }
+fn same_terminal_target(left: &Target, right: &Target) -> bool {
+    left.session_id == right.session_id && left.reference == right.reference
+}
 fn matches(lease: &Lease, controller: &Controller, caller: &Caller) -> bool {
-    lease.controller == *controller && lease.caller == *caller
+    same_terminal_target(&lease.controller.target, &controller.target)
+        && lease.controller.controller_id == controller.controller_id
+        && lease.caller == *caller
 }
 impl Processes {
     async fn terminal_authorize(
@@ -83,6 +90,13 @@ impl Processes {
             .latest()
             .ok_or_else(|| failed("Terminal is not ready"))?
             .map_err(worker_error)?;
+        let is_agent = context.native_context::<NativeCallContext>().is_some();
+        if is_agent && record.visibility != ShellVisibility::Model {
+            return Err(failed("Active PTY is not available"));
+        }
+        if !matches_human_only(record.visibility, target.human_only) {
+            return Err(failed("Active PTY is not available"));
+        }
         if !record.state.active() || !record.output.is_pty() {
             return Err(failed("Only an active PTY can be controlled"));
         }
@@ -136,7 +150,7 @@ impl Processes {
             state.retain(|lease| !lease.cancellation.is_cancelled());
             if state
                 .iter()
-                .any(|lease| lease.controller.target == controller.target)
+                .any(|lease| same_terminal_target(&lease.controller.target, &controller.target))
             {
                 return Err(failed("Terminal already has a connected controller"));
             }
@@ -209,11 +223,25 @@ impl Processes {
         if input.controller.controller_id.is_nil()
             || input.sequence == 0
             || input.sequence > MAX_SEQUENCE
-            || (input.actions.is_empty() && input.size.is_none())
+            || (input.input.is_none() && input.actions.is_empty() && input.size.is_none())
         {
             return Err(failed("Invalid terminal control"));
         }
-        if !input.actions.is_empty() {
+        if let Some(raw) = &input.input {
+            if !input.actions.is_empty() {
+                return Err(failed(
+                    "Raw input and terminal actions are mutually exclusive",
+                ));
+            }
+            if raw.is_empty() {
+                return Err(failed("Raw input must be nonempty"));
+            }
+            if raw.len() > MAX_RAW_INPUT_BYTES {
+                return Err(failed(format!(
+                    "Raw input exceeds {MAX_RAW_INPUT_BYTES} bytes"
+                )));
+            }
+        } else if !input.actions.is_empty() {
             encoded_actions_byte_len(&input.actions).map_err(failed)?;
         }
         let handle = {
@@ -263,7 +291,9 @@ impl Processes {
             if input.sequence != next_sequence {
                 return Err(failed("Controller sequence is out of order"));
             }
-            let data = if input.actions.is_empty() {
+            let data = if let Some(raw) = &input.input {
+                ControlInput::Raw(raw.clone())
+            } else if input.actions.is_empty() {
                 ControlInput::Raw(String::new())
             } else {
                 ControlInput::Interactive(input.actions.clone())
@@ -292,10 +322,10 @@ impl Processes {
                     .iter_mut()
                     .find(|lease| matches(lease, &input.controller, caller))
                 {
-                    lease.replay = Some((input.clone(), receipt.clone()));
                     if input.sequence == MAX_SEQUENCE {
                         lease.cancellation.cancel();
                     }
+                    lease.replay = Some((input, receipt.clone()));
                 }
                 Ok(receipt)
             }
@@ -326,9 +356,7 @@ impl Processes {
         context: &Context,
     ) -> Result<Released, ToolError> {
         let caller = caller(context)?;
-        self.terminal_session(&controller.target.session_id, false, context)
-            .await?;
-        self.terminal_id(&controller.target)?;
+        self.terminal_record(&controller.target, context).await?;
         if controller.controller_id.is_nil() {
             return Err(failed("Invalid terminal controller"));
         }
@@ -336,7 +364,7 @@ impl Processes {
             let state = self.controllers.lock().unwrap();
             match state
                 .iter()
-                .find(|lease| lease.controller.target == controller.target)
+                .find(|lease| same_terminal_target(&lease.controller.target, &controller.target))
             {
                 Some(lease) if matches(lease, &controller, caller) => {
                     lease.cancellation.cancel();

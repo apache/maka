@@ -37,6 +37,13 @@ function expectLarge(page: Rest, reference: Rest) {
   expect(page.offset).toBe(-page.top);
 }
 
+test("a short non-bouncing scroll starts below its large title", async () => {
+  const app = await open("./App.tsx");
+  const reference = await pushed(app);
+  await app.press("text:Short");
+  expectLarge(await rest(app, "Short"), reference);
+});
+
 test("a stack shown with its first page gives it its large title", async () => {
   const app = await open("./App.tsx");
   const root = await rest(app, "Root");

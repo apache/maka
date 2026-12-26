@@ -87,6 +87,10 @@ impl StoreConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LinuxConfig {
+    /// The files Linux packages ship besides `nsh.json` `assets`, relative to
+    /// `nsh.json` ([`crate::app_assets`]).
+    #[serde(default)]
+    pub(crate) assets: Vec<PathBuf>,
     /// The Flatpak manifest's options.
     #[serde(default)]
     pub(crate) flatpak: FlatpakConfig,
@@ -358,15 +362,22 @@ fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
         let dest = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &dest)?;
-        } else {
-            fs::copy(entry.path(), &dest)
+            continue;
+        }
+        // The packaged directory's links are between its own files.
+        #[cfg(unix)]
+        if entry.file_type()?.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &dest)
                 .with_context(|| format!("copy {}", entry.path().display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = entry.metadata()?.permissions().mode();
-                fs::set_permissions(&dest, fs::Permissions::from_mode(mode))?;
-            }
+            continue;
+        }
+        fs::copy(entry.path(), &dest)
+            .with_context(|| format!("copy {}", entry.path().display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = entry.metadata()?.permissions().mode();
+            fs::set_permissions(&dest, fs::Permissions::from_mode(mode))?;
         }
     }
     Ok(())
@@ -515,6 +526,33 @@ pub(crate) fn flatpak_manifest(
     out
 }
 
+/// Whether `path` in a release archive names the top-level `executable`
+/// (`<stem>/<executable>` or `<executable>`), rather than a nested resource
+/// file with the same name (such as `<stem>/nsh/assets/<executable>`).
+fn is_archive_executable(path: &Path, executable: &str) -> bool {
+    let mut first = None;
+    let mut second = None;
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                if first.is_none() {
+                    first = Some(part);
+                } else if second.is_none() {
+                    second = Some(part);
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if second.is_some() && first.and_then(|n| n.to_str()) == Some("nsh") && executable != "nsh" {
+        return false;
+    }
+    second.or(first).and_then(|n| n.to_str()) == Some(executable)
+}
+
 /// The processor the release archive's executable `executable` is built for,
 /// as Flatpak names it, read from the executable's ELF header.
 fn archive_arch(archive: &Path, executable: &str) -> anyhow::Result<&'static str> {
@@ -526,7 +564,7 @@ fn archive_arch(archive: &Path, executable: &str) -> anyhow::Result<&'static str
     {
         let mut entry = entry?;
         if !entry.header().entry_type().is_file()
-            || entry.path()?.file_name().and_then(|n| n.to_str()) != Some(executable)
+            || !is_archive_executable(&entry.path()?, executable)
         {
             continue;
         }
@@ -562,10 +600,10 @@ pub(crate) fn elf_arch(header: &[u8; 20]) -> Option<&'static str> {
 fn update_manifest(text: &str, url: &str, sha256: &str, arch: &str) -> Option<String> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mark = lines.iter().position(|l| l.trim() == ARCHIVE_MARK)?;
-    let mut url_done = false;
+    let mut url_at = None;
     let mut sha_done = false;
     let mut in_arches = false;
-    for line in lines.iter_mut().skip(mark + 1) {
+    for (i, line) in lines.iter_mut().enumerate().skip(mark + 1) {
         let trimmed = line.trim_start();
         let indent = &line[..line.len() - trimmed.len()];
         if in_arches && trimmed.starts_with("- ") {
@@ -573,33 +611,23 @@ fn update_manifest(text: &str, url: &str, sha256: &str, arch: &str) -> Option<St
             in_arches = false;
             continue;
         }
-        if trimmed.starts_with("- ") && (url_done || sha_done) {
+        if trimmed.starts_with("- ") && (url_at.is_some() || sha_done) {
             break;
         }
         if trimmed == "only-arches:" {
             in_arches = true;
             continue;
         }
-        if let Some(rest) = trimmed
-            .strip_prefix("url:")
-            .or(trimmed.strip_prefix("path:"))
-        {
-            let _ = rest;
+        if trimmed.starts_with("url:") || trimmed.starts_with("path:") {
             *line = format!("{indent}url: {url}");
-            url_done = true;
+            url_at = Some(i);
         } else if trimmed.starts_with("sha256:") {
             *line = format!("{indent}sha256: {sha256}");
             sha_done = true;
         }
     }
-    if !url_done {
-        return None;
-    }
+    let at = url_at?;
     if !sha_done {
-        let at = lines
-            .iter()
-            .position(|l| l.trim_start().starts_with("url: "))
-            .unwrap();
         let indent: String = lines[at].chars().take_while(|c| *c == ' ').collect();
         lines.insert(at + 1, format!("{indent}sha256: {sha256}"));
     }
@@ -946,9 +974,15 @@ pub(crate) fn doctor(entry: &Path) -> anyhow::Result<()> {
             r.warn(format!("{key} is missing: Flathub asks for it"))
         }
     }
-    match app.config.icon(crate::package::PackageTarget::Linux) {
-        None => r.fail("no icon for linux (`icon` in nsh.json)"),
-        Some(icon) => match image::image_dimensions(icon) {
+    // An SVG is checked as the PNG a package draws from it.
+    let work = crate::package::config_dir(entry).join(".nsh");
+    match app
+        .config
+        .icon_file(crate::package::PackageTarget::Linux, &work)
+    {
+        Err(e) => r.fail(format!("icon: {e:#}")),
+        Ok(None) => r.fail("no icon for linux (`icon` in nsh.json)"),
+        Ok(Some(icon)) => match image::image_dimensions(&icon) {
             Ok((w, h)) if w != h => r.fail(format!(
                 "icon {} is {w}×{h}: it must be square",
                 icon.display()
@@ -1216,6 +1250,88 @@ mod tests {
     }
 
     #[test]
+    fn update_manifest_inserts_sha256_after_the_marked_archive_url() {
+        let s = store();
+        let local = flatpak_manifest(
+            &app(&s),
+            &FlatpakConfig::default(),
+            &ArchiveSource::Path("../a.tar.gz"),
+            "x86_64",
+            false,
+        );
+        let with_dep = local.replace(
+            "modules:\n",
+            concat!(
+                "modules:\n",
+                "  - name: helper\n",
+                "    buildsystem: simple\n",
+                "    sources:\n",
+                "      - type: archive\n",
+                "        url: https://e.com/helper.tar.gz\n",
+                "        sha256: 111\n",
+            ),
+        );
+        let updated =
+            update_manifest(&with_dep, "https://e.com/a.tar.gz", "222", "aarch64").unwrap();
+        assert!(
+            updated.contains("url: https://e.com/helper.tar.gz\n        sha256: 111\n"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("url: https://e.com/a.tar.gz\n        sha256: 222\n"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("only-arches:\n          - aarch64\n"),
+            "{updated}"
+        );
+    }
+
+    #[test]
+    fn archive_arch_skips_nested_assets_named_like_the_executable() {
+        let elf = |machine: u16| {
+            let mut header = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+            header.resize(18, 0);
+            header.extend(machine.to_le_bytes());
+            header.extend([0; 44]);
+            header
+        };
+        let dir = std::env::temp_dir().join(format!("nsh-flathub-nested-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let archive = |name: &str, files: &[(&str, Vec<u8>)]| {
+            let path = dir.join(name);
+            let gz = flate2::write::GzEncoder::new(
+                fs::File::create(&path).unwrap(),
+                flate2::Compression::fast(),
+            );
+            let mut tar = tar::Builder::new(gz);
+            for (name, data) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                tar.append_data(&mut header, name, data.as_slice()).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+            path
+        };
+        let packaged = archive(
+            "todo.tar.gz",
+            &[
+                ("todo/nsh/assets/todo", b"not an elf".to_vec()),
+                ("todo/todo", elf(0xb7)),
+            ],
+        );
+        assert_eq!(archive_arch(&packaged, "todo").unwrap(), "aarch64");
+        let flat = archive(
+            "flat.tar.gz",
+            &[("nsh/assets/Counter", vec![0; 32]), ("Counter", elf(0x3e))],
+        );
+        assert_eq!(archive_arch(&flat, "Counter").unwrap(), "x86_64");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn flathub_ids() {
         assert_eq!(id_problem("com.example.Counter"), None);
         assert_eq!(id_problem("io.github.me.my-app"), None);
@@ -1231,5 +1347,22 @@ mod tests {
             "Categories=Utility;"
         );
         assert_eq!(desktop_categories(&store()), "Categories=Development;");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installing_keeps_the_links_between_the_packaged_files() {
+        let dir = std::env::temp_dir().join(format!("nsh-linux-copy-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let from = dir.join("from");
+        fs::create_dir_all(from.join("lib/v1")).unwrap();
+        fs::write(from.join("lib/v1/a.so.1.0"), "x").unwrap();
+        std::os::unix::fs::symlink("a.so.1.0", from.join("lib/v1/a.so.1")).unwrap();
+        std::os::unix::fs::symlink("v1", from.join("lib/current")).unwrap();
+        copy_dir(&from, &dir.join("to")).unwrap();
+        let link = |path: &str| fs::read_link(dir.join("to/lib").join(path)).unwrap();
+        assert_eq!(link("v1/a.so.1"), Path::new("a.so.1.0"));
+        assert_eq!(link("current"), Path::new("v1"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

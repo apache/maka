@@ -256,14 +256,16 @@ pub(crate) struct Boundary {
     services: NativeServices,
     host: Arc<Host>,
     pub(crate) root: Arc<RootOwner>,
+    pub(crate) owner: Arc<super::Owner>,
     revision: u64,
     access: String,
     bot: bool,
+    recall: bool,
     pub(crate) config: Arc<ConfigurationStore>,
     pub(crate) connection_id: String,
     pub(crate) deployment: Uuid,
     pub(crate) ws_path: String,
-    _mock: MockAiServer,
+    mock: MockAiServer,
     _temp: tempfile::TempDir,
 }
 
@@ -272,32 +274,129 @@ impl Boundary {
         Self::open_with(mock, bot, "danger_full_access", None).await
     }
 
+    pub(super) async fn shutdown(self) {
+        self.host.shutdown().await.expect("shutdown test host");
+        self.mock.shutdown().await;
+    }
+
+    pub(super) async fn shutdown_result(self) -> Result<(), String> {
+        let result = self.host.shutdown().await;
+        self.mock.shutdown().await;
+        result
+    }
+
+    pub(crate) async fn open_with_recall(mock: MockAiServer) -> Self {
+        Self::open_full(mock, false, "danger_full_access", None, None, false, true).await
+    }
+
     pub(crate) async fn open_with(
         mock: MockAiServer,
         bot: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
     ) -> Self {
-        Self::open_full(mock, bot, access, sandbox, None).await
+        Self::open_full(mock, bot, access, sandbox, None, false, false).await
     }
 
     pub(crate) async fn open_with_external(mock: MockAiServer, external: Option<Value>) -> Self {
-        Self::open_full(mock, false, "danger_full_access", None, external).await
+        Self::open_full(
+            mock,
+            false,
+            "danger_full_access",
+            None,
+            external,
+            false,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn open_bot_with_external(
         mock: MockAiServer,
         external: Option<Value>,
     ) -> Self {
-        Self::open_full(mock, true, "danger_full_access", None, external).await
+        Self::open_full(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            external,
+            false,
+            false,
+        )
+        .await
     }
 
-    async fn open_full(
+    pub(crate) async fn open_with_scheduled_tasks(mock: MockAiServer) -> Self {
+        Self::open_full(mock, false, "danger_full_access", None, None, true, false).await
+    }
+
+    pub(crate) async fn open_bot_with_decisions(
+        mock: MockAiServer,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            None,
+            false,
+            false,
+            decisions,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_bot_with_decisions_and_scheduled_tasks(
+        mock: MockAiServer,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            None,
+            true,
+            false,
+            decisions,
+        )
+        .await
+    }
+
+    pub(super) async fn open_full(
         mock: MockAiServer,
         bot: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
         external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            bot,
+            access,
+            sandbox,
+            external,
+            scheduled_tasks,
+            recall,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_full_with_decisions(
+        mock: MockAiServer,
+        bot: bool,
+        access: &str,
+        sandbox: Option<SandboxMode>,
+        external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -422,20 +521,33 @@ impl Boundary {
 
         let deployment = Uuid::new_v4();
         let (store, state) = Self::open_state(root.clone()).await;
-        let (host, services) =
-            Self::activate(store, state, deployment, 0, access, bot, external).await;
+        let (host, services, owner) = Self::activate(
+            store,
+            state,
+            deployment,
+            0,
+            access,
+            bot,
+            external,
+            scheduled_tasks,
+            recall,
+            decisions,
+        )
+        .await;
         Self {
             services,
             host,
             root,
+            owner,
             revision: 1,
             access: access.into(),
             bot,
+            recall,
             config,
             connection_id: connection.connection_id,
             deployment,
             ws_path: ws_dir.to_string_lossy().into_owned(),
-            _mock: mock,
+            mock,
             _temp: temp,
         }
     }
@@ -457,6 +569,7 @@ impl Boundary {
         (store, state)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn activate(
         store: Arc<RootStore>,
         state: AgentStore,
@@ -465,19 +578,62 @@ impl Boundary {
         access: &str,
         bot: bool,
         external: Option<Value>,
-    ) -> (Arc<Host>, NativeServices) {
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+    ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
+        let (owner_tx, owner_rx) = oneshot::channel::<Arc<super::Owner>>();
+        let owner_tx = Arc::new(AsyncMutex::new(Some(owner_tx)));
         let mut native = NativeRegistry::default();
-        crate::provide(
-            &mut native,
-            Arc::new(maka_providers::catalog::Catalog::new(
-                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
-            )),
-            state,
-            std::env::current_exe().expect("current exe"),
-        )
-        .expect("provide agent");
+        let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+            maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+        ));
+        let helper = std::env::current_exe().expect("current exe");
+        let agent_state = state;
+        native
+            .insert(
+                crate::IMPLEMENTATION.into(),
+                Arc::new(move |context, configuration| {
+                    let catalog = catalog.clone();
+                    let state = agent_state.clone();
+                    let helper = helper.clone();
+                    let owner_tx = owner_tx.clone();
+                    Box::pin(async move {
+                        match super::Owner::open(
+                            context,
+                            configuration,
+                            catalog,
+                            state,
+                            helper,
+                            crate::Resources::default(),
+                        )
+                        .await
+                        {
+                            Ok(owner) => {
+                                if let Some(tx) = owner_tx.lock().await.take() {
+                                    let _ = tx.send(owner.clone());
+                                }
+                                let service = Arc::new(crate::service::Agent(owner));
+                                NativeActivation {
+                                    exports: Ok(BTreeMap::from([(
+                                        crate::EXPORT.into(),
+                                        maka_plugin_core::runtime::Published {
+                                            contract: crate::AGENT_CONTRACT.clone(),
+                                            value: service.clone()
+                                                as Arc<dyn maka_host_runtime::application::Handler>,
+                                        },
+                                    )])),
+                                    owner: service,
+                                }
+                            }
+                            Err(error) => error.activation(),
+                        }
+                    })
+                }),
+            )
+            .expect("insert agent");
         native
             .insert(
                 "test.gateway".into(),
@@ -496,6 +652,195 @@ impl Boundary {
             )
             .expect("insert gateway");
 
+        use maka_agent_api::tool_provider;
+        use maka_workspace_api::{files, processes, terminal};
+        let mut imports = BTreeMap::new();
+        let mut bindings = json!({});
+        let mut instances = json!({});
+        let mut packages = Vec::new();
+        if scheduled_tasks {
+            maka_files_native::provide(&mut native).unwrap();
+            let files = package(
+                "test.files",
+                EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: files::IMPLEMENTATION.into(),
+                    },
+                    configuration: json!({"type":"object"}).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        files::EXPORT.into(),
+                        Export {
+                            contract: files::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                },
+            );
+            imports.insert(
+                "files".into(),
+                Import {
+                    contract: files::contract(),
+                    cardinality: Cardinality::One,
+                },
+            );
+            bindings["files"] =
+                json!([{"kind":"instance","path":["files"],"export":files::EXPORT}]);
+            instances["files"] = json!({
+                "key":Uuid::new_v4(),"usePackage":"host",
+                "package":{"source":"pinned","package":files.application_ref()}
+            });
+            packages.push(files);
+            maka_processes_native::provide(&mut native).unwrap();
+            let processes = package(
+                "test.processes",
+                EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: processes::IMPLEMENTATION.into(),
+                    },
+                    configuration: processes::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([
+                        (
+                            processes::EXPORT.into(),
+                            Export {
+                                contract: processes::contract(),
+                                availability: Availability::Required,
+                            },
+                        ),
+                        (
+                            terminal::EXPORT.into(),
+                            Export {
+                                contract: terminal::contract(),
+                                availability: Availability::Required,
+                            },
+                        ),
+                    ]),
+                },
+            );
+            imports.insert(
+                "processes".into(),
+                Import {
+                    contract: processes::contract(),
+                    cardinality: Cardinality::One,
+                },
+            );
+            bindings["processes"] =
+                json!([{"kind":"instance","path":["processes"],"export":"processes"}]);
+            instances["processes"] = json!({"key":Uuid::new_v4(),"package":{"source":"pinned","package":processes.application_ref()},"usePackage":"host","configuration":{"values":{
+                "helper":std::env::current_exe().unwrap(),"filesystem":maka_sandbox::filesystem::Policy::uniform(maka_sandbox::filesystem::Access::Write),"network":maka_sandbox::Network::Allowed
+            }}});
+            packages.push(processes);
+            native
+                .insert(
+                    "test.automation".into(),
+                    Arc::new(|_, _| {
+                        Box::pin(async {
+                            NativeActivation {
+                                exports: Ok(BTreeMap::from([(
+                                    "tools".into(),
+                                    maka_plugin_core::runtime::Published {
+                                        contract: tool_provider::contract(),
+                                        value: super::tool_providers::tests::provider(),
+                                    },
+                                )])),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .unwrap();
+            let manifest = json!({
+                "schemaVersion":1,"id":"test.automation","displayName":"Watch","description":"Watch",
+                "application":Declaration{host:Some(EntryDeclaration{
+                    implementation:Implementation::Native{implementation:"test.automation".into()},
+                    configuration:json!({"type":"object"}).into(),imports:BTreeMap::new(),
+                    exports:BTreeMap::from([("tools".into(),Export{contract:tool_provider::contract(),availability:Availability::Required})]),
+                }),hosts:BTreeMap::new(),ui:None,composition:None},
+                "roomSpaces":[{"id":"watch","displayName":"Watch","hostEntry":"host.js","uiEntry":"ui.js"}]
+            });
+            let provider=Package::new(BTreeMap::from([
+                (maka_packages::MANIFEST_FILE.into(),serde_json::to_vec(&manifest).unwrap()),
+                ("ui.js".into(),b"export default {};".to_vec()),
+                ("host.js".into(),br#"let last=null;
+                  export default {__makaHostCall(op,input) {
+                    if(op==="observe") return {spaceId:"watch",seat:{seatId:input.seatId},view:last};
+                    if(op==="act"){last=[input.seatId,input.action];return {reply:{ok:true}};}
+                    return {};
+                  }};"#.to_vec())
+            ])).unwrap();
+            imports.insert(
+                tool_provider::IMPORT.into(),
+                Import {
+                    contract: tool_provider::contract(),
+                    cardinality: Cardinality::Dynamic { max: 1 },
+                },
+            );
+            bindings[tool_provider::IMPORT] =
+                json!([{"kind":"instance","path":["watch"],"export":"tools"}]);
+            instances["watch"] = json!({"key":Uuid::new_v4(),"package":{"source":"pinned","package":provider.application_ref()},"usePackage":"host"});
+            packages.push(provider);
+        }
+        if let Some(handler) = decisions {
+            let contract = maka_workspace_api::decisions_api::evaluate_contract();
+            let export_contract = contract.clone();
+            native
+                .insert(
+                    "test.decisions_api".into(),
+                    Arc::new(move |_, _| {
+                        let handler = handler.clone();
+                        let export_contract = export_contract.clone();
+                        Box::pin(async move {
+                            NativeActivation {
+                                exports: Ok(BTreeMap::from([(
+                                    maka_workspace_api::decisions_api::EXPORT.into(),
+                                    maka_plugin_core::runtime::Published {
+                                        contract: export_contract,
+                                        value: handler,
+                                    },
+                                )])),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert test decisions_api");
+            let dec_pkg = package(
+                "test.decisions_api",
+                EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.decisions_api".into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        maka_workspace_api::decisions_api::EXPORT.into(),
+                        Export {
+                            contract: contract.clone(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                },
+            );
+            imports.insert(
+                "decisions_api".into(),
+                Import {
+                    contract,
+                    cardinality: Cardinality::Optional,
+                },
+            );
+            bindings["decisions_api"] = json!([{
+                "kind": "instance",
+                "path": ["decisions_api"],
+                "export": maka_workspace_api::decisions_api::EXPORT
+            }]);
+            instances["decisions_api"] = json!({
+                "key": Uuid::new_v4(),
+                "usePackage": "host",
+                "package": { "source": "pinned", "package": dec_pkg.application_ref() }
+            });
+            packages.push(dec_pkg);
+        }
         let agent_pkg = package(
             "test.agent",
             EntryDeclaration {
@@ -503,7 +848,7 @@ impl Boundary {
                     implementation: crate::IMPLEMENTATION.into(),
                 },
                 configuration: crate::configuration_schema().into(),
-                imports: BTreeMap::new(),
+                imports,
                 exports: BTreeMap::from([(
                     crate::EXPORT.into(),
                     Export {
@@ -543,34 +888,63 @@ impl Boundary {
         if bot {
             values["bot"] = json!(true);
         }
+        if scheduled_tasks {
+            values["scheduledTasks"] = json!(true);
+            values["goals"] = json!(true);
+            values["todo"] = json!(true);
+            let tools = values["tools"].as_array_mut().unwrap();
+            tools[0]["nestable"] = json!(true);
+            for (name, method) in [
+                ("RoomSpaceAct", "roomSpaceAct"),
+                ("RoomSpaceObserve", "roomSpaceObserve"),
+                ("ListChildren", "sessionList"),
+                ("PostToRoom", "sessionSend"),
+                ("SessionManage", "sessionManage"),
+                ("SessionRespond", "respond"),
+                ("RawSend", "send"),
+                ("SessionStop", "sessionStop"),
+                ("NeedsApproval", "sessionRead"),
+            ] {
+                let mut tool = service_tool(name, method);
+                tool["nestable"] = json!(true);
+                if name == "NeedsApproval" {
+                    tool["confirmation"] = json!("required");
+                }
+                tools.push(tool);
+            }
+            for (name, service, method, input, result) in [
+                ("Shell", "processes", "execute", "shell", "json"),
+                ("Read", "files", "read", "json", "image"),
+                ("SaveFile", "files", "write", "json", "json"),
+            ] {
+                tools.push(json!({
+                    "name":name, "description":name, "target":{"kind":"import","name":service},
+                    "method":method, "input":input, "confirmation":"preapproved", "result":result, "nestable":true
+                }));
+            }
+        }
+        if recall {
+            values["recall"] = json!(true);
+        }
         if let Some(external) = external {
             values["external"] = external;
         }
+        instances["agent"] = json!({
+            "key": AGENT_KEY, "package":{"source":"pinned","package":agent_pkg.application_ref()},
+            "usePackage":"host","configuration":{"values":values},"bindings":bindings
+        });
+        instances["gateway"] = json!({
+            "key": GATEWAY_KEY,"package":{"source":"pinned","package":gateway_pkg.application_ref()},
+            "usePackage":"host","bindings":{"agent":[{"kind":"instance","path":["agent"],"export":crate::EXPORT}]}
+        });
+        packages.extend([agent_pkg, gateway_pkg]);
         let source = store
             .commit_application(
                 deployment,
                 expected_revision,
-                serde_json::from_value(json!({
-                    "instances": {
-                        "agent": {
-                            "key": AGENT_KEY,
-                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
-                            "usePackage": "host",
-                            "configuration": { "values": values }
-                        },
-                        "gateway": {
-                            "key": GATEWAY_KEY,
-                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
-                            "usePackage": "host",
-                            "bindings": {
-                                "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
-                            }
-                        }
-                    }
-                }))
-                .expect("application spec"),
+                serde_json::from_value(json!({"instances":instances})).expect("application spec"),
                 vec![],
-                vec![agent_pkg, gateway_pkg],
+                packages,
             )
             .await
             .expect("commit application");
@@ -581,7 +955,7 @@ impl Boundary {
                     "import": "agent",
                     "grant": {
                         "methods": [
-                            "create", "sessionCreate", "openBot", "send", "work", "observe",
+                            "create", "sessionCreate", "roomManage", "testScheduleScript", "openBot", "send", "work", "observe",
                             "queue", "editQueue", "pendingInteractions",
                             "interaction", "respond", "execution", "continueRun",
                             "predictNextMessage", "changeMemory", "compact",
@@ -616,12 +990,49 @@ impl Boundary {
         )
         .await
         .expect("open host");
-        (host, rx.await.expect("gateway services"))
+        (
+            host,
+            rx.await.expect("gateway services"),
+            owner_rx.await.expect("agent owner"),
+        )
     }
 
     pub(crate) async fn reactivate_external(&mut self, external: Option<Value>) {
         self.reactivate_external_with_seed(external, async |_, _, _| {})
             .await;
+    }
+
+    pub(crate) async fn reactivate_bot(&mut self, bot: bool) {
+        self.bot = bot;
+        self.reactivate_external(None).await;
+    }
+
+    pub(crate) async fn reactivate_external_with_root_seed<T>(
+        &mut self,
+        external: Option<Value>,
+        seed: impl AsyncFnOnce(&Arc<RootStore>) -> T,
+    ) -> T {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        let seeded = seed(&store).await;
+        let (host, services, owner) = Self::activate(
+            store,
+            state,
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.bot,
+            external,
+            false,
+            self.recall,
+            None,
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
+        self.owner = owner;
+        seeded
     }
 
     pub(super) async fn reactivate_external_with_seed<T>(
@@ -633,7 +1044,7 @@ impl Boundary {
         let (store, state) = Self::open_state(self.root.clone()).await;
         // A live queue can advance a newly admitted Run before the fixture claims it.
         let seeded = seed(&state, self.deployment, &self.ws_path).await;
-        let (host, services) = Self::activate(
+        let (host, services, owner) = Self::activate(
             store,
             state,
             self.deployment,
@@ -641,11 +1052,15 @@ impl Boundary {
             &self.access,
             self.bot,
             external,
+            false,
+            self.recall,
+            None,
         )
         .await;
         self.revision += 1;
         self.host = host;
         self.services = services;
+        self.owner = owner;
         seeded
     }
 
@@ -658,6 +1073,13 @@ impl Boundary {
                 CancellationToken::new(),
             )
             .expect("user request")
+    }
+
+    pub(crate) async fn is_idle(&self, allow_observations: bool) -> bool {
+        self.host
+            .is_idle(allow_observations)
+            .await
+            .expect("host idle state")
     }
 
     pub(crate) async fn query(&self, method: &str, input: Value) -> Value {
@@ -732,27 +1154,35 @@ impl Boundary {
         sent
     }
 
-    pub(crate) async fn approval(&self, session: &str) -> (String, String) {
+    pub(super) async fn pending_request(&self, session: &str, kind: &str) -> String {
         loop {
             let pending = self
                 .query("pendingInteractions", json!({ "sessionId": session }))
                 .await;
-            if let Some(entry) = pending["entries"].as_array().and_then(|e| e.first()) {
-                assert_eq!(entry["kind"], "service_approval", "{entry}");
-                let request_id = entry["requestId"].as_str().expect("request id").to_owned();
-                let record = self
-                    .query(
-                        "interaction",
-                        json!({ "sessionId": session, "requestId": request_id }),
-                    )
-                    .await;
-                let method = record["request"]["method"]
-                    .as_str()
-                    .expect("approval method");
-                return (request_id, method.to_owned());
+            if let Some(entry) = pending["entries"]
+                .as_array()
+                .expect("pending interactions")
+                .first()
+            {
+                assert_eq!(entry["kind"], kind, "{entry}");
+                return entry["requestId"].as_str().expect("request id").to_owned();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    pub(crate) async fn approval(&self, session: &str) -> (String, String) {
+        let request_id = self.pending_request(session, "service_approval").await;
+        let record = self
+            .query(
+                "interaction",
+                json!({ "sessionId": session, "requestId": request_id }),
+            )
+            .await;
+        let method = record["request"]["method"]
+            .as_str()
+            .expect("approval method");
+        (request_id, method.to_owned())
     }
 
     pub(crate) async fn respond(&self, session: &str, request_id: &str, decision: &str) {

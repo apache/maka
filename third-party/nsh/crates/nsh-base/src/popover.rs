@@ -6,7 +6,7 @@ use nsh_core::{
 };
 
 use crate::{
-    popup::{OpenChangeReason, OpenState, PopupPresence, StateLooks, lifecycle},
+    popup::{OpenChangeReason, OpenState, PopupPlatform, PopupPresence, StateLooks, lifecycle},
     roving::{bar_trigger, leave_bar, popup_bar},
 };
 
@@ -51,6 +51,19 @@ pub struct PopoverProps {
     /// The inline style of the popup, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}`:
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}`:
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// An element rendered elsewhere to place the popup against (TS: a
     /// `ViewRef`; Rust: an [`ElementRef`]). When set, it takes precedence over
     /// the trigger's bounds; it belongs to the same root view and stays
@@ -145,6 +158,10 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
             starting_style: props.popup_starting_style,
             ending_class: props.popup_ending_class,
             ending_style: props.popup_ending_style,
+            platform: Some(PopupPlatform {
+                macos: props.popup_macos,
+                windows: props.popup_windows,
+            }),
         },
     );
     let anchor = element_ref();
@@ -152,19 +169,21 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
     // The keyboard focus in the popup as it closes (Escape, a choice in
     // it, the app closing it) goes back to the trigger as it starts to go,
     // as a select's and a date picker's do; not after a press outside,
-    // which put the focus where it pressed. Opened by a pointer, it goes
+    // which put the focus where it pressed, nor on a touch screen after a
+    // finger's press (`gives_focus_back`). Opened by a pointer, it goes
     // back where it was instead (`note_focus_origin`).
-    if desktop {
-        crate::popup::note_focus_origin(move || open.get(), anchor);
-        presence.focus_back_on_close(
-            move || open.get(),
-            move |inside| {
-                if inside && open.take_closed_by() != Some(OpenChangeReason::PressOutside) {
-                    anchor.focus_back(presence.popup());
-                }
-            },
-        );
-    }
+    crate::popup::note_focus_origin(move || open.get(), anchor);
+    presence.focus_back_on_close(
+        move || open.get(),
+        move |inside| {
+            if inside
+                && crate::popup::gives_focus_back()
+                && open.take_closed_by() != Some(OpenChangeReason::PressOutside)
+            {
+                anchor.focus_back(presence.popup());
+            }
+        },
+    );
     lifecycle(
         move || presence.mounted(),
         // A reason the focus's return did not read (the focus was not in

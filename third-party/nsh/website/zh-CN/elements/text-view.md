@@ -323,7 +323,7 @@ fn reply(text: Signal<SharedString>, done: Signal<bool>) -> impl IntoElement {
 
 ## 链接
 
-链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
+链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在 Android、终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
 
 ```tsx tabs
 <TextView
@@ -365,11 +365,13 @@ text_view().markdown(doc).links(TextViewLinks::Open)
 
 在桌面平台和桌面形态的 Web 上，指针停在链接上会在指针下方显示它去往哪里：链接有标题时先显示标题（`[docs](https://example.com/docs "The guide")`，或 HTML 链接的 `title`），下面一行是用主题 `muted-foreground` 颜色显示的目的地。URL 按解析后的样子显示，协议、主机和端口始终完整（国际化域名显示为 ASCII 形式，冒充的字母会显示出本来面目），过长的路径从中间截断；路径和文档内的锚点（`#…`）按原样显示。链接里的图片也以同样方式在图片下方显示链接的目的地和标题。这与 [Link](./link.md#去往哪里) 的核对相同。
 
+在支持 OSC 8 的终端里，你可以用终端的快捷操作直接打开 URL，通常是按住修饰键再点击。点击相对路径或 `#section` 这样的文档锚点时，仍由应用处理。
+
 在 Web 上，指向网页、站内路径、邮件地址或电话号码的链接（`https:`、`http:`、路径、`mailto:`、`tel:`）在页面中是一个 `<a href>`，与带 `href` 的 [Link](./link.md#平台说明) 相同：爬虫会跟随它，浏览器会显示它去往哪里，按住修饰键点击或用鼠标中键点击时由浏览器在新标签页或新窗口中打开，不触发 `onLinkPress`；右键点击显示浏览器的链接菜单。普通点击由应用处理，由 `onLinkPress` 报告。路径与 `Link` 的 `href` 一样，放在站点的基础地址下。文档内的锚点（`#…`）和指向应用自身路由的链接（应用自己的 scheme，如 `myapp:`）是可点击的文字，每次点击都会连同修饰键一起报告。
 
 ## 右键菜单
 
-在桌面平台上，右键点击链接会打开一个菜单，用来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：应用的项在视图内每次右键点击时都会显示，无论是否在链接上；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制）；`label` 可替换它们自带的文字。
+在桌面平台上，右键点击链接会打开一个菜单，用来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：应用的项在视图内每次右键点击时都会显示，无论是否在链接上；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制）；`label` 可替换它们自带的文字。`linkSchemes` 让菜单项只在链接的 URI scheme 属于所列之一时显示，`"path"` 匹配路径（包括 Windows 盘符路径）；带它的项只在匹配的链接上显示，不带时在任意链接上显示（内置的链接项）或始终显示（应用的项和 `copy`）。
 
 ```tsx tabs
 <TextView
@@ -498,12 +500,14 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 单独成段的图片（一段或一个表格单元格里只有图片）放在与正文同宽的框里：`w-full` 填满这个宽度，`max-w-full` 让更宽的图片收在其中，固定宽度的图片保持自己的宽度，靠行首排列。位于一行文字中的图片保持它要求的尺寸。
 
-`Highlighted` 和 `MathView`（Rust 中是 `highlighted` 和 `math_view`）代表应用自己的组件（高亮器、公式渲染器，或应用 Rust crate 中的组件）。没有 `renderMath` 时，`TextView` 自己排版公式（`math` 和 `mathBlock` 部件）：支持 KaTeX 的 TeX 语法并使用 KaTeX 字体，颜色跟随文本，在各平台上效果一致；无法解析的 TeX 以等宽字体显示其源码。
+如果 `renderImage` 只显示图片，读屏软件会把它读作按钮，用图片的替代文本作为名称。激活按钮会触发 `onImagePress`。如果你在图片里加入控件，读屏软件就能逐个访问这些控件。链接里的图片仍按链接处理。
 
-复制选中的段落时，文字中的公式（`$…$`）给出它的源码 `$x^2$`。公式块（`$$…$$`）不在文字中，复制时仍不包含。`renderMath` 返回的视图把源码设为它的
-[`copyText`](./text.md#行内视图和图片)，复制时也会保留公式：
+`Highlighted` 和 `MathView`（Rust 中是 `highlighted` 和 `math_view`）代表应用自己的组件（高亮器、公式渲染器，或应用 Rust crate 中的组件）。没有 `renderMath` 时，`TextView` 自己排版公式（`math` 和 `mathBlock` 部件）：支持 KaTeX 的 TeX 语法并使用 KaTeX 字体，字号与颜色跟随文本，在各平台上效果一致；无法解析的 TeX 以等宽字体显示其源码。
+
+复制选区时，排版的行内公式（`$…$`）输出为 `$x^2$`，排版的公式块（`$$…$$`）输出为 `"$$\nx^2\n$$"`。无法排版的 TeX 按原始源码复制，不加 `$` 分隔符。使用 `renderMath` 时，在返回的行内视图上设置
+[`copyText`](./text.md#行内视图和图片) 即可在复制时保留源码：
 `` renderMath={(math) => <MathView tex={math.tex} copyText={`$${math.tex}$`} />} ``（Rust 中为
-`.copy_text(format!("${}$", math.tex))`）。
+`.copy_text(format!("${}$", math.tex))`）。由 `renderMath` 渲染的公式块是独立视图，不包含在复制结果中。
 
 <a id="markdown-extensions"></a>
 
@@ -874,7 +878,7 @@ impl Abbreviations {
 | `searchMatches` | `.search_matches(..)` | `TextViewRange[]` | `[]` | `TextView.plainText(document)` 中以 UTF-16 码元计的范围 `{ start, end }`，作为搜索匹配项绘制在字形后面（[查找文字](#查找文字)）。 |
 | `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | `searchMatches` 中哪一项（从 0 开始）是当前匹配项，绘制得更醒目。 |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | 按下链接时的行为：报告它（`onLinkPress`），设为 `"open"` 时还会在应用之外打开指向其他网站或应用的链接（[链接](#链接)）。 |
-| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label?, linkSchemes? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | 代码块显示其水平滚动指示器。 |
 | `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | 在终端里，代码块在代码上方标出它的语言。应用在视图外自己画了写有语言的表头时关掉它；代码仍按语言高亮。 |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | 表格显示其水平滚动指示器。 |

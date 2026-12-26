@@ -25,14 +25,15 @@ use maka_agent_facts::{
     input::RunInput,
     model::{ModelPart, TextKind, ToolInput},
     tool_output::{
-        AcceptedToolResult, CellFinalEvidence, DurableToolProjection, ReturnedToolResult,
-        StoredToolResult, ToolOutput,
+        AcceptedToolResult, CellFinalEvidence, DurableToolProjection, OperationProjection,
+        ReturnedToolResult, StoredToolResult, ToolOutput,
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 
 fn body_digest(body: &str) -> [u8; 32] {
     Sha256::digest(body.as_bytes()).into()
@@ -66,6 +67,33 @@ fn exact(
     out.ok_or_else(|| invalid("missing Recall content"))
 }
 
+fn display_projection(
+    output: &ToolOutput,
+    candidate: &mut DurableToolProjection,
+) -> Result<(), StoreError> {
+    if let ToolOutput::Operation(reply) = output
+        && let DurableToolProjection::Json { value } = candidate
+        && OperationProjection::is_receipt_value(reply, value)?
+    {
+        *candidate = OperationProjection::display_for_reply(reply);
+    }
+    Ok(())
+}
+
+fn resolve_operation_return(
+    mut stored: maka_agent_facts::tool_output::StoredOperationReturn,
+    reply: maka_plugin_core::operation::OperationReply,
+    layout: MessageLayout,
+) -> Result<ReturnedToolResult, StoreError> {
+    if layout == MessageLayout::Current && matches!(stored.projection, OperationProjection::Receipt)
+    {
+        stored.projection = OperationProjection::Inline {
+            projection: OperationProjection::display_for_reply(&reply),
+        };
+    }
+    stored.resolve(reply).map_err(invalid)
+}
+
 fn tool_return(
     c: &Connection,
     run: RunId,
@@ -75,7 +103,7 @@ fn tool_return(
     let returned: ToolReturn<StoredToolResult> =
         serde_json::from_slice(&exact(c, run, reference, layout)?)?;
     returned.validate().map_err(invalid)?;
-    let body = match returned.body {
+    let mut body = match returned.body {
         StoredToolResult::Inline(body) => *body,
         StoredToolResult::Operation(body) => {
             let reply = crate::operation::read_reply_with_encoding(
@@ -84,7 +112,7 @@ fn tool_return(
                 &body.operation,
                 layout == MessageLayout::Current,
             )?;
-            body.resolve(reply).map_err(invalid)?
+            resolve_operation_return(*body, reply, layout)?
         }
         StoredToolResult::CellCompleted(body) => {
             let result_ref = body
@@ -96,6 +124,9 @@ fn tool_return(
             body.resolve(&obs).map_err(invalid)?
         }
     };
+    if layout == MessageLayout::Current {
+        display_projection(&body.output, &mut body.projection)?;
+    }
     Ok(ToolReturn {
         schema_version: returned.schema_version,
         artifacts: returned.artifacts,
@@ -219,52 +250,104 @@ type LocalReturnMeta = (i64, u64, String, usize, [u8; 32]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FtsMode {
     Immediate,
-    /// Defer `agent_recall_terms` writes to a single bulk `INSERT ... SELECT` after
+    /// Defer FTS writes until after
     /// message rows settle. Inside a migration `SAVEPOINT`, interleaving FTS5 writes
     /// with `INSERT ... ON CONFLICT` / `UPDATE` / `DELETE` forces SQLite's
     /// `fts5SavepointMethod` to flush and merge the FTS5 hash table on every row.
     Deferred,
+    Replay {
+        preserve_dialog: bool,
+    },
 }
 
-/// Deferred `agent_recall_terms` FTS5 mutation collected inside a per-request
-/// savepoint and flushed once per outer commit batch outside all savepoints.
+pub(crate) struct Postings {
+    pub(super) id: i64,
+    flags: i64,
+    words: String,
+    grams: Option<String>,
+}
+
+pub(crate) const INSERT_META_SQL: &str = r#"
+    INSERT INTO agent_recall_meta(id,ns_id,turn_seq,at,flags,block_id,block_slot)
+    SELECT d.id,d.namespace_id,first.sequence,d.at,
+           CASE d.role WHEN '"tool_call"' THEN 1 WHEN '"tool_result"' THEN 2 ELSE 0 END
+           + 4*(1-d.transcript_visible) + ?2,d.block_id,d.block_slot
+    FROM agent_recall_messages d
+    JOIN agent_recall_messages first INDEXED BY agent_recall_turn
+      ON first.namespace_id=d.namespace_id AND first.turn=d.turn
+    WHERE d.id=?1 AND d.body_bytes>0 AND d.internal=0
+      AND d.body_ref_sequence IS NULL AND d.role<>'"compaction"'
+    ORDER BY first.sequence,first.ordinal LIMIT 1
+    ON CONFLICT(id) DO NOTHING"#;
+
+impl Postings {
+    pub(super) fn new(
+        id: i64,
+        body: &str,
+        fields: &[FieldSpan],
+        conversation: bool,
+    ) -> Result<Self, StoreError> {
+        let projected = document::public_fields(body, fields)?;
+        let body = projected.as_ref().map_or(body, |(body, _)| body);
+        let folded = fold(body);
+        let flags = 8 * i64::from(folded.eq_ignore_ascii_case(body));
+        Ok(Self {
+            id,
+            flags,
+            words: terms::words(body),
+            grams: conversation.then(|| terms::grams(&folded)),
+        })
+    }
+
+    pub(super) fn insert_meta(&self, c: &Connection) -> Result<bool, StoreError> {
+        let inserted = c
+            .prepare_cached(INSERT_META_SQL)?
+            .execute(params![self.id, self.flags])?;
+        Ok(inserted != 0)
+    }
+
+    pub(super) fn insert_terms(&self, c: &Connection) -> Result<(), StoreError> {
+        if !self.words.is_empty() {
+            c.prepare_cached("INSERT INTO agent_recall_word_terms(rowid,words) VALUES(?,?)")?
+                .execute(params![self.id, self.words])?;
+        }
+        if let Some(grams) = &self.grams {
+            c.prepare_cached("INSERT INTO agent_recall_conv_grams(rowid,grams) VALUES(?,?)")?
+                .execute(params![self.id, grams])?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) enum PendingFtsOp {
     Delete(i64),
-    Insert { rowid: i64, folded: String },
+    Insert(Postings),
     PackRun { namespace_id: i64, run: String },
 }
 
-fn fts_unsealed_rowid(c: &Connection, rowid: i64) -> Result<i64, StoreError> {
-    let has_blocks: bool = c
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
-        )?
-        .query_row([], |r| r.get(0))?;
-    Ok(if has_blocks { -rowid } else { rowid })
+impl PendingFtsOp {
+    fn apply(&self, c: &Connection) -> Result<(), StoreError> {
+        match self {
+            Self::Delete(rowid) => {
+                c.prepare_cached("DELETE FROM agent_recall_meta WHERE id=?")?
+                    .execute([rowid])?;
+            }
+            Self::Insert(postings) => {
+                if postings.insert_meta(c)? {
+                    postings.insert_terms(c)?;
+                }
+            }
+            Self::PackRun { namespace_id, run } => {
+                blocks::pack_terminated_run(c, *namespace_id, run)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn flush_pending_fts(c: &Connection, ops: &mut Vec<PendingFtsOp>) -> Result<(), StoreError> {
-    if ops.is_empty() {
-        return Ok(());
-    }
     for op in ops.drain(..) {
-        match op {
-            PendingFtsOp::Delete(rowid) => {
-                let key = fts_unsealed_rowid(c, rowid)?;
-                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
-                    .execute([key])?;
-            }
-            PendingFtsOp::Insert { rowid, folded } => {
-                if !folded.is_empty() {
-                    let key = fts_unsealed_rowid(c, rowid)?;
-                    c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
-                        .execute(params![key, terms::grams(&folded)])?;
-                }
-            }
-            PendingFtsOp::PackRun { namespace_id, run } => {
-                let _ = super::blocks::pack_terminated_run(c, namespace_id, &run)?;
-            }
-        }
+        op.apply(c)?;
     }
     Ok(())
 }
@@ -272,6 +355,7 @@ fn flush_pending_fts(c: &Connection, ops: &mut Vec<PendingFtsOp>) -> Result<(), 
 enum FtsSink<'a> {
     Immediate,
     Deferred,
+    Replay { preserve_dialog: bool },
     Collect(&'a mut Vec<PendingFtsOp>),
 }
 
@@ -280,64 +364,198 @@ impl FtsSink<'_> {
         match mode {
             FtsMode::Immediate => Self::Immediate,
             FtsMode::Deferred => Self::Deferred,
+            FtsMode::Replay { preserve_dialog } => Self::Replay { preserve_dialog },
         }
     }
 
     fn is_deferred(&self) -> bool {
-        matches!(self, Self::Deferred)
+        matches!(self, Self::Deferred | Self::Replay { .. })
     }
 
-    fn delete(&mut self, c: &Connection, rowid: i64) -> Result<(), StoreError> {
+    fn submit(&mut self, c: &Connection, op: PendingFtsOp) -> Result<(), StoreError> {
         match self {
-            Self::Immediate => {
-                let key = fts_unsealed_rowid(c, rowid)?;
-                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
-                    .execute([key])?;
-            }
-            Self::Deferred => {}
-            Self::Collect(ops) => ops.push(PendingFtsOp::Delete(rowid)),
-        }
-        Ok(())
-    }
-
-    fn insert(&mut self, c: &Connection, rowid: i64, folded: String) -> Result<(), StoreError> {
-        if folded.is_empty() {
-            return Ok(());
-        }
-        match self {
-            Self::Immediate => {
-                let key = fts_unsealed_rowid(c, rowid)?;
-                c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
-                    .execute(params![key, terms::grams(&folded)])?;
-            }
-            Self::Deferred => {}
-            Self::Collect(ops) => ops.push(PendingFtsOp::Insert { rowid, folded }),
-        }
-        Ok(())
-    }
-
-    fn pack_run(
-        &mut self,
-        c: &Connection,
-        namespace_id: i64,
-        run: String,
-    ) -> Result<(), StoreError> {
-        match self {
-            Self::Immediate => {
-                let _ = super::blocks::pack_terminated_run(c, namespace_id, &run)?;
-            }
-            Self::Deferred => {}
-            Self::Collect(ops) => ops.push(PendingFtsOp::PackRun { namespace_id, run }),
+            Self::Immediate => op.apply(c)?,
+            Self::Deferred | Self::Replay { .. } => {}
+            Self::Collect(ops) => ops.push(op),
         }
         Ok(())
     }
 }
 
-/// In-memory session state during rebuild / migration 60 with bounded RAM:
-/// - `completed_cells` and `local_returns` keep only compact metadata (no full body strings)
-///   and remove entries as soon as settled.
-/// - `open_deltas` buffers only currently active streaming continuations and flushes + drops
-///   each segment on `MessageEnd`, non-delta task events, `ExternalTaskClosed`, or `RunTerminated`.
+const REPLAY_PACKER_MAX_OPEN_RUNS: usize = 8;
+
+struct PendingMutableRow {
+    run: String,
+    dialog: bool,
+    slot: blocks::BlockSlot,
+}
+
+struct LastPushedRow {
+    id: i64,
+    run: String,
+    dialog: bool,
+}
+
+struct ReplayPacker {
+    namespace: i64,
+    terminal_runs: HashSet<String>,
+    dialog: blocks::Pack<i64>,
+    tool: BTreeMap<String, blocks::Pack<i64>>,
+    pending_mutable: HashMap<i64, PendingMutableRow>,
+    last_pushed: Option<LastPushedRow>,
+    new_blocks: Vec<i64>,
+}
+
+impl ReplayPacker {
+    fn new(namespace: i64, terminal_runs: HashSet<String>) -> Self {
+        Self {
+            namespace,
+            terminal_runs,
+            dialog: blocks::Pack::default(),
+            tool: BTreeMap::new(),
+            pending_mutable: HashMap::new(),
+            last_pushed: None,
+            new_blocks: Vec::new(),
+        }
+    }
+
+    fn is_terminal(&self, run: &str) -> bool {
+        self.terminal_runs.contains(run)
+    }
+
+    fn push(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        run: &str,
+        dialog: bool,
+        slot: blocks::BlockSlot,
+    ) -> Result<(), StoreError> {
+        if dialog {
+            if self.dialog.full(&slot)
+                && let Some(block_id) = self.dialog.flush_pointers(c, self.namespace)?
+            {
+                self.new_blocks.push(block_id);
+            }
+            self.dialog.push(id, run, slot);
+        } else {
+            if !self.tool.contains_key(run)
+                && self.tool.len() >= REPLAY_PACKER_MAX_OPEN_RUNS
+                && let Some(evict_run) = self.tool.keys().next().cloned()
+                && let Some(mut pack) = self.tool.remove(&evict_run)
+                && let Some(block_id) = pack.flush_pointers(c, self.namespace)?
+            {
+                self.new_blocks.push(block_id);
+            }
+            let pack = self.tool.entry(run.to_owned()).or_default();
+            if pack.full(&slot)
+                && let Some(block_id) = pack.flush_pointers(c, self.namespace)?
+            {
+                self.new_blocks.push(block_id);
+            }
+            pack.push(id, run, slot);
+        }
+        self.last_pushed = Some(LastPushedRow {
+            id,
+            run: run.to_owned(),
+            dialog,
+        });
+        Ok(())
+    }
+
+    fn pin_mutable(&mut self, id: i64) {
+        let Some(last) = self.last_pushed.take() else {
+            return;
+        };
+        if last.id != id {
+            self.last_pushed = Some(last);
+            return;
+        }
+        let popped = if last.dialog {
+            self.dialog.pop()
+        } else if let Some(pack) = self.tool.get_mut(&last.run) {
+            let item = pack.pop();
+            if pack.is_empty() {
+                self.tool.remove(&last.run);
+            }
+            item
+        } else {
+            None
+        };
+        if let Some((popped_id, slot)) = popped {
+            debug_assert_eq!(popped_id, id);
+            self.pending_mutable.insert(
+                id,
+                PendingMutableRow {
+                    run: last.run,
+                    dialog: last.dialog,
+                    slot,
+                },
+            );
+        }
+    }
+
+    fn mutable_slot(&self, id: i64) -> Option<&blocks::BlockSlot> {
+        self.pending_mutable.get(&id).map(|row| &row.slot)
+    }
+
+    fn settle_mutable(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        clear_body: bool,
+    ) -> Result<(), StoreError> {
+        let Some(mut row) = self.pending_mutable.remove(&id) else {
+            return Ok(());
+        };
+        if clear_body {
+            row.slot.body.clear();
+        }
+        self.push(c, id, &row.run, row.dialog, row.slot)
+    }
+
+    fn flush_run(&mut self, c: &Connection, run: &str) -> Result<(), StoreError> {
+        let mut run_mutable: Vec<i64> = self
+            .pending_mutable
+            .iter()
+            .filter_map(|(&id, row)| (row.run == run).then_some(id))
+            .collect();
+        run_mutable.sort_unstable();
+        for id in run_mutable {
+            self.settle_mutable(c, id, false)?;
+        }
+        if let Some(mut pack) = self.tool.remove(run)
+            && let Some(block_id) = pack.flush_pointers(c, self.namespace)?
+        {
+            self.new_blocks.push(block_id);
+        }
+        Ok(())
+    }
+
+    fn drain_pending_mutable(&mut self, c: &Connection) -> Result<(), StoreError> {
+        let mut ids: Vec<i64> = self.pending_mutable.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.settle_mutable(c, id, false)?;
+        }
+        Ok(())
+    }
+
+    fn flush_all(&mut self, c: &Connection) -> Result<(), StoreError> {
+        self.drain_pending_mutable(c)?;
+        if let Some(block_id) = self.dialog.flush_pointers(c, self.namespace)? {
+            self.new_blocks.push(block_id);
+        }
+        let tool_packs = std::mem::take(&mut self.tool);
+        for (_, mut pack) in tool_packs {
+            if let Some(block_id) = pack.flush_pointers(c, self.namespace)? {
+                self.new_blocks.push(block_id);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct RebuildState {
     legacy_evidenced: HashSet<String>,
     evidenced: HashSet<String>,
@@ -345,6 +563,7 @@ pub(super) struct RebuildState {
     completed_cells: HashMap<CompletedCellKey, (i64, String, usize)>,
     local_returns: HashMap<(RunId, String), LocalReturnMeta>,
     open_deltas: HashMap<DeltaKey, OpenDeltaSegment>,
+    replay_packer: Option<ReplayPacker>,
 }
 
 #[expect(
@@ -492,35 +711,47 @@ fn admission_sequence_for(
 }
 
 impl RebuildState {
-    pub(super) fn new(
-        legacy_evidenced: HashSet<String>,
-        active_evidenced: HashSet<String>,
-    ) -> Self {
-        Self::with_fts_mode(legacy_evidenced, active_evidenced, FtsMode::Immediate)
-    }
-
     pub(super) fn new_deferred_fts(
         legacy_evidenced: HashSet<String>,
         active_evidenced: HashSet<String>,
-    ) -> Self {
-        Self::with_fts_mode(legacy_evidenced, active_evidenced, FtsMode::Deferred)
-    }
-
-    fn with_fts_mode(
-        legacy_evidenced: HashSet<String>,
-        active_evidenced: HashSet<String>,
-        fts_mode: FtsMode,
     ) -> Self {
         let mut evidenced = legacy_evidenced.clone();
         evidenced.extend(active_evidenced);
         Self {
             legacy_evidenced,
             evidenced,
-            fts_mode,
+            fts_mode: FtsMode::Deferred,
             completed_cells: HashMap::new(),
             local_returns: HashMap::new(),
             open_deltas: HashMap::new(),
+            replay_packer: None,
         }
+    }
+
+    fn enable_replay_packer(&mut self, namespace: i64, terminal_runs: HashSet<String>) {
+        self.replay_packer = Some(ReplayPacker::new(namespace, terminal_runs));
+    }
+
+    fn pin_mutable(&mut self, id: i64) {
+        if let Some(packer) = self.replay_packer.as_mut() {
+            packer.pin_mutable(id);
+        }
+    }
+
+    fn mutable_slot(&self, id: i64) -> Option<&blocks::BlockSlot> {
+        self.replay_packer.as_ref()?.mutable_slot(id)
+    }
+
+    fn settle_mutable(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        clear_body: bool,
+    ) -> Result<(), StoreError> {
+        if let Some(packer) = self.replay_packer.as_mut() {
+            packer.settle_mutable(c, id, clear_body)?;
+        }
+        Ok(())
     }
 
     fn fts_mode(&self) -> FtsMode {
@@ -531,10 +762,11 @@ impl RebuildState {
         self.completed_cells.clear();
         self.local_returns.clear();
         self.open_deltas.clear();
+        self.replay_packer = None;
     }
 
     fn emit_sealed_segment(
-        &self,
+        &mut self,
         c: &Connection,
         owner: &RunOwner,
         session: &str,
@@ -591,11 +823,13 @@ impl RebuildState {
         };
         insert_raw(
             c,
-            owner,
-            session,
+            (owner, session),
             message,
+            true,
             layout,
+            false,
             &mut FtsSink::from_mode(self.fts_mode),
+            self.replay_packer.as_mut(),
         )?;
         Ok(())
     }
@@ -764,6 +998,17 @@ impl RebuildState {
         to_emit.sort_by_key(|(_, seg)| seg.continuation.as_ref().map_or(0, |d| d.sequence));
         for (key, seg) in to_emit {
             self.emit_sealed_segment(c, owner, session, key, seg, layout)?;
+        }
+        self.flush_replay_run(c, &run.to_string())
+    }
+
+    fn flush_replay_run(&mut self, c: &Connection, run: &str) -> Result<(), StoreError> {
+        if let Ok(run_id) = serde_json::from_value::<RunId>(Value::String(run.to_owned())) {
+            self.completed_cells.retain(|(r, _, _), _| *r != run_id);
+            self.local_returns.retain(|(r, _), _| *r != run_id);
+        }
+        if let Some(packer) = self.replay_packer.as_mut() {
+            packer.flush_run(c, run)?;
         }
         Ok(())
     }
@@ -958,7 +1203,7 @@ fn supersede_completed_cell(
                            ref_end: usize,
                            fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
-        fts.delete(c, row_id)?;
+        fts.submit(c, PendingFtsOp::Delete(row_id))?;
         let start_i64 = ref_start
             .map(|s| i64::try_from(s).map_err(|_| invalid("body_ref_start overflow")))
             .transpose()?;
@@ -971,6 +1216,13 @@ fn supersede_completed_cell(
                  WHERE id = ?1",
             )?
             .execute(params![row_id, number(outer_sequence)?, start_i64, end_i64])?;
+            c.prepare_cached(
+                "INSERT INTO agent_recall_tool_stages(id,namespace_id,sequence,superseded_from_sequence)
+                 SELECT id,namespace_id,sequence,?2 FROM agent_recall_messages WHERE id=?1
+                 ON CONFLICT(id) DO UPDATE SET superseded_from_sequence=
+                   COALESCE(superseded_from_sequence,excluded.superseded_from_sequence)",
+            )?
+            .execute(params![row_id, number(outer_sequence)?])?;
         } else {
             c.prepare_cached(
                 "UPDATE agent_recall_messages
@@ -991,9 +1243,12 @@ fn supersede_completed_cell(
             return Ok(());
         };
         if completed_len == 0 || completed_len > outer_body.len() {
+            state.settle_mutable(c, row_id, false)?;
             return Ok(());
         }
-        let completed: Option<(String, String)> = if layout == MessageLayout::Current {
+        let completed: Option<(String, String)> = if let Some(slot) = state.mutable_slot(row_id) {
+            Some((slot.body.clone(), slot.fields_json.clone()))
+        } else if layout == MessageLayout::Current {
             c.prepare_cached(
                 "SELECT maka_content_text(body, body_encoding), maka_content_text(fields_json, fields_encoding)
                  FROM agent_recall_messages WHERE id = ?1",
@@ -1005,12 +1260,16 @@ fn supersede_completed_cell(
                 .query_row([row_id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?
         };
-        if let Some((completed_body, fields_json)) = completed
+        let superseded = if let Some((completed_body, fields_json)) = completed
             && let Some((ref_start, ref_end)) = coverage_span(&completed_body, &fields_json)?
             && !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, Some(state))?
         {
             apply_supersede(row_id, ref_start, ref_end, fts)?;
-        }
+            true
+        } else {
+            false
+        };
+        state.settle_mutable(c, row_id, superseded)?;
         return Ok(());
     }
     let rows: Vec<(i64, String, String, String)> = match layout {
@@ -1107,7 +1366,7 @@ fn clear_superseded_local_return(
                              loc_seq: u64,
                              fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
-        fts.delete(c, row_id)?;
+        fts.submit(c, PendingFtsOp::Delete(row_id))?;
         match layout {
             MessageLayout::Current => {
                 c.prepare_cached(
@@ -1161,12 +1420,16 @@ fn clear_superseded_local_return(
         else {
             return Ok(());
         };
-        if prior_len == body.len()
+        let cleared = if prior_len == body.len()
             && prior_hash == body_digest(body)
             && !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, Some(state))?
         {
             clear_and_repoint(row_id, loc_seq, fts)?;
-        }
+            true
+        } else {
+            false
+        };
+        state.settle_mutable(c, row_id, cleared)?;
         return Ok(());
     }
     let rows: Vec<(i64, i64, String)> = match layout {
@@ -1601,7 +1864,16 @@ fn seal_live_external_segments(
             }],
             origin: None,
         };
-        insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)?;
+        insert_raw(
+            c,
+            (&spec.owner, &spec.session_id),
+            message,
+            true,
+            layout,
+            false,
+            fts,
+            None,
+        )?;
         match current_ns {
             Some(ns_id) => {
                 c.prepare_cached(
@@ -1651,6 +1923,7 @@ pub(crate) fn resolve_body_ref(
     ref_sequence: i64,
     ref_start: Option<i64>,
     ref_end: Option<i64>,
+    blocks: &mut blocks::BlockReader,
 ) -> Result<String, StoreError> {
     let end =
         usize::try_from(ref_end.ok_or_else(|| invalid("corrupt body_ref missing end offset"))?)
@@ -1672,7 +1945,7 @@ pub(crate) fn resolve_body_ref(
             .optional()?
             .ok_or_else(|| invalid("body_ref target row missing; explicit rebuild required"))?;
         let full: Vec<u8> = match (target.1, target.2) {
-            (Some(bid), Some(bslot)) => super::blocks::load_slot(c, bid, bslot)?.body.into_bytes(),
+            (Some(bid), Some(bslot)) => blocks.slot(c, bid, bslot)?.body.into_bytes(),
             _ => target.0,
         };
         let slice = full
@@ -1741,36 +2014,6 @@ pub(crate) fn resolve_body_ref(
         ));
     }
     Ok(scratch.body)
-}
-
-/// Given a sparse FTS5 candidate list, include any superseded row id within `<= max_sequence`
-/// whose explicit `body_ref_sequence` target matched FTS5 at `sequence > max_sequence`.
-pub(super) fn superseded_rows_for_targets(
-    c: &Connection,
-    ns_id: crate::namespace::NamespaceId,
-    target_ids: &[i64],
-    max_sequence: u64,
-) -> Result<Vec<i64>, StoreError> {
-    if target_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let encoded = serde_json::to_string(target_ids)?;
-    let mut stmt = c.prepare_cached(
-        "SELECT DISTINCT loc.id
-         FROM json_each(?1) candidate
-         CROSS JOIN agent_recall_messages target ON target.id = candidate.value
-         JOIN agent_recall_messages loc
-           ON loc.namespace_id = target.namespace_id
-          AND loc.body_ref_sequence = target.sequence
-         WHERE target.namespace_id = ?2 AND target.sequence > ?3
-           AND loc.sequence <= ?3",
-    )?;
-    let rows = stmt
-        .query_map(params![encoded, ns_id, number(max_sequence)?], |row| {
-            row.get::<_, i64>(0)
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
 }
 
 #[derive(Clone)]
@@ -2149,122 +2392,105 @@ fn encode_recall_inline(raw: &str) -> Result<(Vec<u8>, i64), StoreError> {
 pub(super) fn populate_all_fts_terms(c: &Connection) -> Result<(), StoreError> {
     use rusqlite::functions::FunctionFlags;
 
-    let has_body_encoding: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_recall_messages') WHERE name = 'body_encoding')",
-        [],
-        |r| r.get(0),
-    )?;
     const FN_NAME: &str = "maka_v59_recall_grams";
-    let (arity, insert_res) = if has_body_encoding {
-        c.create_scalar_function(
-            FN_NAME,
-            2,
-            FunctionFlags::SQLITE_UTF8
-                | FunctionFlags::SQLITE_DETERMINISTIC
-                | FunctionFlags::SQLITE_INNOCUOUS,
-            |ctx| {
-                let enc = ctx.get::<i64>(1)?;
-                let body = maka_event_log::content::decode_inline_text(ctx.get_raw(0), enc)
-                    .map_err(|err| {
-                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
-                            err.to_string(),
-                        )))
-                    })?;
-                let folded = fold(&body);
-                Ok(terms::grams(&folded))
-            },
-        )?;
-        let has_blocks: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
-            [],
-            |r| r.get(0),
-        )?;
-        let res = if has_blocks {
-            // Pack terminated runs into solid blocks + positive FTS5 entries, then index
-            // any remaining live unsealed rows under negative -id rowids.
-            let terminated: Vec<(i64, String)> = {
-                let mut stmt = c.prepare(
-                    "SELECT DISTINCT m.namespace_id, m.run
-                     FROM agent_recall_messages m
-                     JOIN agent_runs r ON r.run = m.run
-                     WHERE m.block_id IS NULL AND r.terminal IS NOT NULL",
-                )?;
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?
-            };
-            let mut pack_res = Ok(0usize);
-            for (ns_id, run) in terminated {
-                if let Err(err) = super::blocks::pack_terminated_run(c, ns_id, &run) {
-                    pack_res = Err(rusqlite::Error::UserFunctionError(Box::new(
-                        std::io::Error::other(err.to_string()),
-                    )));
-                    break;
-                }
-            }
-            pack_res.and_then(|_| {
-                c.execute(
-                    "INSERT INTO agent_recall_terms(rowid, grams)
-                     SELECT -id, maka_v59_recall_grams(body, body_encoding)
-                     FROM agent_recall_messages
-                     WHERE block_id IS NULL AND body_bytes > 0",
-                    [],
-                )
-            })
-        } else {
-            c.execute(
-                "INSERT INTO agent_recall_terms(rowid, grams)
-                 SELECT id, maka_v59_recall_grams(body, body_encoding)
-                 FROM agent_recall_messages
-                 WHERE body_bytes > 0",
-                [],
-            )
-        };
-        (2, res)
-    } else {
-        c.create_scalar_function(
-            FN_NAME,
-            1,
-            FunctionFlags::SQLITE_UTF8
-                | FunctionFlags::SQLITE_DETERMINISTIC
-                | FunctionFlags::SQLITE_INNOCUOUS,
-            |ctx| {
-                let body = ctx.get_raw(0).as_str()?;
-                let folded = fold(body);
-                Ok(terms::grams(&folded))
-            },
-        )?;
-        let res = c.execute(
-            "INSERT INTO agent_recall_terms(rowid, grams)
+    c.create_scalar_function(
+        FN_NAME,
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            let body = ctx.get_raw(0).as_str()?;
+            let folded = fold(body);
+            Ok(terms::grams(&folded))
+        },
+    )?;
+    let res = c.execute(
+        "INSERT INTO agent_recall_terms(rowid, grams)
              SELECT id, maka_v59_recall_grams(body)
              FROM agent_recall_messages
              WHERE body != ''",
-            [],
-        );
-        (1, res)
-    };
-    let remove_res = c.remove_function(FN_NAME, arity);
-    insert_res?;
+        [],
+    );
+    let remove_res = c.remove_function(FN_NAME, 1);
+    res?;
     remove_res?;
+    Ok(())
+}
+
+fn transcript_visible(fact: &Fact) -> bool {
+    match fact {
+        Fact::ModelInterrupted { .. } => false,
+        Fact::OperationObserved { reply, .. }
+        | Fact::Cell {
+            event: CellEvent::ChildObserved { reply, .. },
+        } => maka_agent_facts::operation::has_recorded_settlement(reply),
+        Fact::Cell { event } => matches!(
+            event,
+            CellEvent::ChildPrepared { .. }
+                | CellEvent::ChildRejected { .. }
+                | CellEvent::ChildResultRecorded { .. }
+                | CellEvent::LocalChildReturned { .. }
+        ),
+        _ => true,
+    }
+}
+
+pub(crate) fn migrate_transcript_visibility(c: &Connection) -> Result<(), StoreError> {
+    let mut source = c.prepare(
+        "SELECT d.id, maka_content_bytes(b.payload,b.encoding)
+         FROM agent_session_history h
+         JOIN agent_recall_messages d ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence AND d.run=h.run
+         JOIN agent_facts f ON f.sequence=h.sequence
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE h.kind='operation_observed' OR (h.kind='cell' AND h.tool_use_id IS NOT NULL AND NOT h.tool_start)
+         ORDER BY h.sequence",
+    )?;
+    let mut hide = c.prepare("UPDATE agent_recall_messages SET transcript_visible=0 WHERE id=?")?;
+    let mut rows = source.query([])?;
+    while let Some(row) = rows.next()? {
+        let recorded: RecordedFact = serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
+        if !transcript_visible(&recorded.fact) {
+            hide.execute([row.get::<_, i64>(0)?])?;
+        }
+    }
     Ok(())
 }
 
 fn insert(
     c: &Connection,
     spec: &RunSpec,
+    fact: &RecordedFact,
     message: Message,
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
+    packer: Option<&mut ReplayPacker>,
 ) -> Result<i64, StoreError> {
-    insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)
+    insert_raw(
+        c,
+        (&spec.owner, &spec.session_id),
+        message,
+        transcript_visible(&fact.fact),
+        layout,
+        false,
+        fts,
+        packer,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "message persistence threads layout, FTS sink, and optional replay block packer"
+)]
 fn insert_raw(
     c: &Connection,
-    owner_val: &RunOwner,
-    session_id: &str,
+    (owner_val, session_id): (&RunOwner, &str),
     mut message: Message,
+    transcript_visible: bool,
     layout: MessageLayout,
+    visible_receipt: bool,
     fts: &mut FtsSink<'_>,
+    packer: Option<&mut ReplayPacker>,
 ) -> Result<i64, StoreError> {
     if message.fields.is_empty() {
         message.fields.push(FieldSpan {
@@ -2285,7 +2511,7 @@ fn insert_raw(
         MessageLayout::Current => Some(crate::namespace::ensure_id(c, &owner, session_id)?),
         MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => None,
     };
-    let folded = if !fts.is_deferred() || layout == MessageLayout::LegacyV55Folded {
+    let folded = if layout == MessageLayout::LegacyV55Folded {
         fold(&message.body)
     } else {
         String::new()
@@ -2306,7 +2532,7 @@ fn insert_raw(
                 .optional()?,
         };
         if let Some(id) = previous {
-            fts.delete(c, id)?;
+            fts.submit(c, PendingFtsOp::Delete(id))?;
         }
     }
     let run = message.run.to_string();
@@ -2319,54 +2545,127 @@ fn insert_raw(
         .origin
         .map(|o| serde_json::to_string(&o))
         .transpose()?;
-    let internal = message.fields.iter().all(|f| f.internal);
+    let internal = !visible_receipt && message.fields.iter().all(|f| f.internal);
+    let dialog = blocks::is_dialog_message(message.role, internal);
     let id: i64 = match layout {
         MessageLayout::Current => {
+            let namespace = current_ns.expect("current layout namespace");
+            if let FtsSink::Replay { preserve_dialog: true } = fts
+                && dialog
+                && let Some(id) = c.prepare_cached(
+                    "SELECT id FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?",
+                )?.query_row(params![namespace, seq, ordinal], |r| r.get(0)).optional()?
+            {
+                return Ok(id);
+            }
             let body_bytes = i64::try_from(message.body.len())
                 .map_err(|_| invalid("Recall body exceeds SQLite range"))?;
-            let (body_blob, body_enc) = encode_recall_inline(&message.body)?;
-            let (fields_blob, fields_enc) = encode_recall_inline(&fields)?;
-            let (refs_blob, refs_enc) = encode_recall_inline(&references)?;
-            c.prepare_cached(
-                "INSERT INTO agent_recall_messages(
-                     namespace_id,sequence,ordinal,run,turn,message,at,role,
-                     body,body_encoding,body_bytes,
-                     attachments,references_json,references_encoding,
-                     fields_json,fields_encoding,origin_json,internal
-                 )
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                 ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
-                   message=excluded.message,
-                   body=excluded.body,body_encoding=excluded.body_encoding,body_bytes=excluded.body_bytes,
-                   attachments=excluded.attachments,
-                   references_json=excluded.references_json,references_encoding=excluded.references_encoding,
-                   fields_json=excluded.fields_json,fields_encoding=excluded.fields_encoding,
-                   origin_json=excluded.origin_json,internal=excluded.internal
-                 RETURNING id",
-            )?
-            .query_row(
-                params![
-                    current_ns.expect("current layout namespace"),
-                    seq,
-                    ordinal,
-                    run,
-                    message.turn_id,
-                    message.message_id,
-                    timestamp,
-                    role,
-                    body_blob,
-                    body_enc,
-                    body_bytes,
-                    attachments,
-                    refs_blob,
-                    refs_enc,
-                    fields_blob,
-                    fields_enc,
-                    origin,
-                    internal,
-                ],
-                |r| r.get(0),
-            )?
+            if let Some(packer) = packer
+                && packer.is_terminal(&run)
+            {
+                // Avoid writing large inline payloads into agent_recall_messages during replay:
+                // SQLite does not merge leaf pages when pack clears them back to X'', leaving
+                // multi-gigabyte intra-page slack.
+                let id: i64 = c
+                    .prepare_cached(
+                        "INSERT INTO agent_recall_messages(
+                             namespace_id,sequence,ordinal,run,turn,message,at,role,
+                             body,body_encoding,body_bytes,
+                             attachments,references_json,references_encoding,
+                             fields_json,fields_encoding,origin_json,internal,transcript_visible
+                         )
+                         VALUES(?,?,?,?,?,?,?,?,X'',0,?,?,'[]',0,'[]',0,?,?,?)
+                         ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
+                           run=excluded.run,turn=excluded.turn,message=excluded.message,at=excluded.at,role=excluded.role,
+                           block_id=NULL,block_slot=NULL,
+                           body_ref_sequence=NULL,body_ref_start=NULL,body_ref_end=NULL,
+                           body=X'',body_encoding=0,body_bytes=excluded.body_bytes,
+                           attachments=excluded.attachments,
+                           references_json='[]',references_encoding=0,
+                           fields_json='[]',fields_encoding=0,
+                           origin_json=excluded.origin_json,internal=excluded.internal,
+                           transcript_visible=excluded.transcript_visible
+                         RETURNING id",
+                    )?
+                    .query_row(
+                        params![
+                            namespace,
+                            seq,
+                            ordinal,
+                            run,
+                            message.turn_id,
+                            message.message_id,
+                            timestamp,
+                            role,
+                            body_bytes,
+                            attachments,
+                            origin,
+                            internal,
+                            transcript_visible,
+                        ],
+                        |r| r.get(0),
+                    )?;
+                packer.push(
+                    c,
+                    id,
+                    &run,
+                    dialog,
+                    blocks::BlockSlot {
+                        body: message.body.clone(),
+                        fields_json: fields.clone(),
+                        references_json: references.clone(),
+                    },
+                )?;
+                id
+            } else {
+                let (body_blob, body_enc) = encode_recall_inline(&message.body)?;
+                let (fields_blob, fields_enc) = encode_recall_inline(&fields)?;
+                let (refs_blob, refs_enc) = encode_recall_inline(&references)?;
+                c.prepare_cached(
+                    "INSERT INTO agent_recall_messages(
+                         namespace_id,sequence,ordinal,run,turn,message,at,role,
+                         body,body_encoding,body_bytes,
+                         attachments,references_json,references_encoding,
+                         fields_json,fields_encoding,origin_json,internal,transcript_visible
+                     )
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
+                       run=excluded.run,turn=excluded.turn,message=excluded.message,at=excluded.at,role=excluded.role,
+                       block_id=NULL,block_slot=NULL,
+                       body_ref_sequence=NULL,body_ref_start=NULL,body_ref_end=NULL,
+                       body=excluded.body,body_encoding=excluded.body_encoding,body_bytes=excluded.body_bytes,
+                       attachments=excluded.attachments,
+                       references_json=excluded.references_json,references_encoding=excluded.references_encoding,
+                       fields_json=excluded.fields_json,fields_encoding=excluded.fields_encoding,
+                       origin_json=excluded.origin_json,internal=excluded.internal,
+                       transcript_visible=excluded.transcript_visible
+                     RETURNING id",
+                )?
+                .query_row(
+                    params![
+                        namespace,
+                        seq,
+                        ordinal,
+                        run,
+                        message.turn_id,
+                        message.message_id,
+                        timestamp,
+                        role,
+                        body_blob,
+                        body_enc,
+                        body_bytes,
+                        attachments,
+                        refs_blob,
+                        refs_enc,
+                        fields_blob,
+                        fields_enc,
+                        origin,
+                        internal,
+                        transcript_visible,
+                    ],
+                    |r| r.get(0),
+                )?
+            }
         }
         MessageLayout::LegacyV58OwnerSession => c
             .prepare_cached(
@@ -2431,7 +2730,20 @@ fn insert_raw(
                 |r| r.get(0),
             )?,
     };
-    fts.insert(c, id, folded)?;
+    if matches!(fts, FtsSink::Replay { .. }) {
+        c.prepare_cached("DELETE FROM temp.recall_replay_stale WHERE id=?")?
+            .execute([id])?;
+    }
+    if !fts.is_deferred()
+        && !internal
+        && message.role != Role::Compaction
+        && !message.body.is_empty()
+    {
+        fts.submit(
+            c,
+            PendingFtsOp::Insert(Postings::new(id, &message.body, &message.fields, dialog)?),
+        )?;
+    }
     Ok(id)
 }
 
@@ -2448,6 +2760,7 @@ fn project(
     layout: MessageLayout,
     mut state: Option<&mut RebuildState>,
     pending_fts: Option<&mut Vec<PendingFtsOp>>,
+    skip_admission_ordinals: &[u64],
 ) -> Result<(), StoreError> {
     if spec.schema_version != SCHEMA_VERSION
         || fact.schema_version != SCHEMA_VERSION
@@ -2489,6 +2802,7 @@ fn project(
 
     let mut fts = match pending_fts {
         Some(ops) => FtsSink::Collect(ops),
+        None if layout == MessageLayout::LegacyV55Folded => FtsSink::Deferred,
         None => FtsSink::from_mode(
             state
                 .as_deref()
@@ -2581,7 +2895,13 @@ fn project(
                         && let Some(ns_id) =
                             crate::namespace::find_owner_id(c, &spec.owner, &spec.session_id)?
                     {
-                        fts.pack_run(c, ns_id.as_i64(), fact.run.to_string())?;
+                        fts.submit(
+                            c,
+                            PendingFtsOp::PackRun {
+                                namespace_id: ns_id.as_i64(),
+                                run: fact.run.to_string(),
+                            },
+                        )?;
                     }
                 }
             }
@@ -2615,6 +2935,22 @@ fn project(
         origin: None,
     };
 
+    let compact = mode == ProjectionMode::CompactV58;
+    let current = layout == MessageLayout::Current;
+    let visible_receipt = current
+        && match &fact.fact {
+            Fact::OperationObserved { .. }
+            | Fact::Cell {
+                event: CellEvent::ChildObserved { .. },
+            } => transcript_visible(&fact.fact),
+            Fact::Cell {
+                event:
+                    CellEvent::ChildResultRecorded { .. }
+                    | CellEvent::LocalChildReturned { .. }
+                    | CellEvent::ChildRejected { .. },
+            } => true,
+            _ => false,
+        };
     match rule {
         Rule::Admission => {
             let input: RunInput =
@@ -2626,49 +2962,75 @@ fn project(
                     ..
                 } => {
                     if source_messages.is_empty() {
-                        let message_id = match &spec.trigger {
-                            Trigger::Message { message_id } => message_id.clone(),
-                            _ => fact.id.to_string(),
-                        };
-                        insert(
-                            c,
-                            spec,
-                            input_message(
+                        if !skip_admission_ordinals.contains(&0) {
+                            let message_id = match &spec.trigger {
+                                Trigger::Message { message_id } => message_id.clone(),
+                                _ => fact.id.to_string(),
+                            };
+                            insert(
+                                c,
                                 spec,
                                 fact,
-                                sequence,
-                                0,
-                                message_id,
-                                content,
-                                spec.input.clone(),
-                            ),
-                            layout,
-                            &mut fts,
-                        )?;
+                                input_message(
+                                    spec,
+                                    fact,
+                                    sequence,
+                                    0,
+                                    message_id,
+                                    content,
+                                    spec.input.clone(),
+                                ),
+                                layout,
+                                &mut fts,
+                                state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                            )?;
+                        }
                     } else {
                         for (ordinal, source) in source_messages.into_iter().enumerate() {
                             source.validate().map_err(invalid)?;
+                            let ordinal = u64::try_from(ordinal)
+                                .map_err(|_| invalid("Recall source ordinal overflow"))?;
+                            if skip_admission_ordinals.contains(&ordinal) {
+                                continue;
+                            }
                             let mut indexed = input_message(
                                 spec,
                                 fact,
                                 sequence,
-                                u64::try_from(ordinal)
-                                    .map_err(|_| invalid("Recall source ordinal overflow"))?,
+                                ordinal,
                                 source.message.message_id,
                                 source.message.content,
                                 spec.input.clone(),
                             );
                             indexed.origin = source.message.origin;
-                            insert(c, spec, indexed, layout, &mut fts)?;
+                            insert(
+                                c,
+                                spec,
+                                fact,
+                                indexed,
+                                layout,
+                                &mut fts,
+                                state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                            )?;
                         }
                     }
                 }
                 RunInput::Code { source } => {
-                    let mut row = message;
-                    row.role = Role::User;
-                    row.body = source;
-                    row.references.push(spec.input.clone());
-                    insert(c, spec, row, layout, &mut fts)?;
+                    if !skip_admission_ordinals.contains(&0) {
+                        let mut row = message;
+                        row.role = Role::User;
+                        row.body = source;
+                        row.references.push(spec.input.clone());
+                        insert(
+                            c,
+                            spec,
+                            fact,
+                            row,
+                            layout,
+                            &mut fts,
+                            state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                        )?;
+                    }
                 }
                 RunInput::Continuation { .. }
                 | RunInput::CheckpointHandoff { .. }
@@ -2722,17 +3084,24 @@ fn project(
             message.role = Role::ToolResult;
             let mut completed_cell = None;
             with_owned_bytes(c, fact.run, output, layout, |bytes| {
-                completed_cell = document::external_returned(bytes, &mut message, &mut |r| {
-                    exact(c, fact.run, r, layout)
-                })?;
+                completed_cell =
+                    document::external_returned(bytes, &mut message, current, &mut |r| {
+                        exact(c, fact.run, r, layout)
+                    })?;
                 Ok(())
             })?;
             message.references.push(output.clone());
             let body_copy = message.body.clone();
-            insert(c, spec, message, layout, &mut fts)?;
-            if mode == ProjectionMode::CompactV58
-                && let Some((cell, cell_result_ref)) = completed_cell
-            {
+            insert(
+                c,
+                spec,
+                fact,
+                message,
+                layout,
+                &mut fts,
+                state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+            )?;
+            if compact && let Some((cell, cell_result_ref)) = completed_cell {
                 supersede_completed_cell(
                     c,
                     spec,
@@ -2779,7 +3148,7 @@ fn project(
                     &mut message,
                     Field::Receipt,
                     &serde_json::to_string(reference)?,
-                    false,
+                    current,
                 );
             }
             message.references.push(result.clone());
@@ -2787,8 +3156,20 @@ fn project(
                 .references
                 .extend(returned.artifacts.into_iter().map(|a| a.payload));
             let body_copy = message.body.clone();
-            let row_id = insert(c, spec, message, layout, &mut fts)?;
-            if mode == ProjectionMode::CompactV58 {
+            let is_local_return = matches!(fact.fact, Fact::LocalToolReturned { .. });
+            let row_id = insert(
+                c,
+                spec,
+                fact,
+                message,
+                layout,
+                &mut fts,
+                state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+            )?;
+            if compact {
+                if is_local_return && let Some(rebuild_state) = state.as_deref_mut() {
+                    rebuild_state.pin_mutable(row_id);
+                }
                 if let Some((cell, digest)) = completed_cell {
                     supersede_completed_cell(
                         c,
@@ -2830,6 +3211,11 @@ fn project(
             message.references.push(result.clone());
             let accepted: AcceptedToolResult =
                 serde_json::from_slice(&exact(c, fact.run, result, layout)?)?;
+            let receipt_field = if current {
+                Field::Receipt
+            } else {
+                Field::Result
+            };
             match accepted {
                 AcceptedToolResult::RecoveredCell { cell, evidence } => {
                     let completed_digest = match &evidence {
@@ -2840,20 +3226,18 @@ fn project(
                         CellFinalEvidence::Completed { result } => result.clone(),
                         CellFinalEvidence::Interrupted { report } => report.clone(),
                     });
-                    cell_final(
-                        c,
-                        fact.run,
-                        cell,
-                        evidence,
-                        &mut message,
-                        mode == ProjectionMode::CompactV58,
-                        layout,
-                    )?;
+                    cell_final(c, fact.run, cell, evidence, &mut message, compact, layout)?;
                     let body_copy = message.body.clone();
-                    insert(c, spec, message, layout, &mut fts)?;
-                    if mode == ProjectionMode::CompactV58
-                        && let Some(digest) = completed_digest
-                    {
+                    insert(
+                        c,
+                        spec,
+                        fact,
+                        message,
+                        layout,
+                        &mut fts,
+                        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                    )?;
+                    if compact && let Some(digest) = completed_digest {
                         supersede_completed_cell(
                             c, spec, fact.run, cell, &digest, sequence, &body_copy, false, state,
                             layout, &mut fts,
@@ -2885,8 +3269,16 @@ fn project(
                         .references
                         .extend(returned.artifacts.into_iter().map(|a| a.payload));
                     let body_copy = message.body.clone();
-                    insert(c, spec, message, layout, &mut fts)?;
-                    if mode == ProjectionMode::CompactV58 {
+                    insert(
+                        c,
+                        spec,
+                        fact,
+                        message,
+                        layout,
+                        &mut fts,
+                        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                    )?;
+                    if compact {
                         if let Some((cell, digest)) = completed_cell {
                             supersede_completed_cell(
                                 c,
@@ -2933,9 +3325,9 @@ fn project(
                         .map_err(invalid)?;
                     field(
                         &mut message,
-                        Field::Result,
+                        receipt_field,
                         &serde_json::to_string(&reply)?,
-                        false,
+                        current,
                     );
                     field(
                         &mut message,
@@ -2957,18 +3349,34 @@ fn project(
                     )?;
                     field(
                         &mut message,
-                        Field::Result,
+                        receipt_field,
                         &serde_json::to_string(&reply)?,
-                        false,
+                        current,
                     );
+                    if current {
+                        field(
+                            &mut message,
+                            Field::Result,
+                            &document::operation_search_text(&reply),
+                            false,
+                        );
+                    }
                 }
                 AcceptedToolResult::Operation { reply, result } => {
                     field(
                         &mut message,
-                        Field::Result,
+                        receipt_field,
                         &serde_json::to_string(&reply)?,
-                        false,
+                        current,
                     );
+                    if current && result.is_none() {
+                        field(
+                            &mut message,
+                            Field::Result,
+                            &document::operation_search_text(&reply),
+                            false,
+                        );
+                    }
                     if let Some(result) = result {
                         let returned = tool_return(c, fact.run, &result, layout)?;
                         returned
@@ -2995,10 +3403,8 @@ fn project(
             Output::OutputDelta { message_id, text }
             | Output::ThinkingDelta { message_id, text } => {
                 let thinking = matches!(output, Output::ThinkingDelta { .. });
-                if mode == ProjectionMode::CompactV58
-                    && let Fact::ExternalTaskObserved { task, .. } = &fact.fact
-                {
-                    if let Some(rebuild_state) = state {
+                if compact && let Fact::ExternalTaskObserved { task, .. } = &fact.fact {
+                    if let Some(rebuild_state) = state.as_deref_mut() {
                         if !rebuild_state
                             .legacy_evidenced
                             .contains(&fact.id.to_string())
@@ -3078,7 +3484,7 @@ fn project(
                 } else {
                     serde_json::to_string(event)?
                 };
-                field(&mut message, Field::Receipt, &receipt, false);
+                field(&mut message, Field::Receipt, &receipt, current);
             }
             match event {
                 CellEvent::LocalChildReturned { result, .. }
@@ -3103,7 +3509,7 @@ fn project(
                                 &body.operation,
                                 layout == MessageLayout::Current,
                             )?;
-                            let body = body.resolve(reply).map_err(invalid)?;
+                            let body = resolve_operation_return(*body, reply, layout)?;
                             (
                                 receipt,
                                 CellReturnedResult {
@@ -3114,13 +3520,13 @@ fn project(
                             )
                         }
                     };
-                    if mode == ProjectionMode::CompactV58 {
-                        // Keep Field::Receipt at field.key=0 so Field::Result stays at field.key=1
-                        // for agent_memory_operation_field_source while preserving searchable
-                        // contract/method names without UUID or SHA-256 trigram noise.
-                        field(&mut message, Field::Receipt, &compact_receipt, false);
+                    if compact {
+                        field(&mut message, Field::Receipt, &compact_receipt, current);
                     }
-                    if let Some(value) = body.projection {
+                    if let Some(mut value) = body.projection {
+                        if current {
+                            display_projection(&body.output, &mut value)?;
+                        }
                         value.validate(&spec.session_id).map_err(invalid)?;
                         field(&mut message, Field::Result, &projection(value), false);
                     } else {
@@ -3132,6 +3538,12 @@ fn project(
                                 &mut message,
                                 Field::Result,
                                 &serde_json::to_string(&value)?,
+                                false,
+                            ),
+                            ToolOutput::Operation(reply) if current => field(
+                                &mut message,
+                                Field::Result,
+                                &document::operation_search_text(&reply),
                                 false,
                             ),
                             _ => {}
@@ -3147,7 +3559,7 @@ fn project(
                     field(&mut message, Field::Body, &source, false);
                 }
                 CellEvent::ChildPrepared { name, input, .. } => {
-                    if mode == ProjectionMode::CompactV58 {
+                    if compact {
                         message.role = Role::ToolCall;
                         field(&mut message, Field::ToolName, name, false);
                     }
@@ -3155,21 +3567,19 @@ fn project(
                     field(&mut message, Field::Arguments, &json_text(&input), false);
                 }
                 CellEvent::ChildApprovalRecorded { input, .. } => {
-                    if mode == ProjectionMode::CompactV58 {
+                    if compact {
                         field(
                             &mut message,
                             Field::Receipt,
                             "child_approval_recorded",
-                            false,
+                            current,
                         );
                     }
                     let input: Value = serde_json::from_slice(&exact(c, fact.run, input, layout)?)?;
                     field(&mut message, Field::Arguments, &json_text(&input), false);
                 }
                 CellEvent::ChildDisplayRecorded { display, .. } => {
-                    if mode == ProjectionMode::CompactV58
-                        && let Some(title) = document::display_title(display)
-                    {
+                    if compact && let Some(title) = document::display_title(display) {
                         field(&mut message, Field::Body, title, false);
                     }
                 }
@@ -3182,12 +3592,21 @@ fn project(
                             result: result.clone(),
                         },
                         &mut message,
-                        mode == ProjectionMode::CompactV58,
+                        compact,
                         layout,
                     )?;
                     let body_len = message.body.len();
-                    let row_id = insert(c, spec, message, layout, &mut fts)?;
+                    let row_id = insert(
+                        c,
+                        spec,
+                        fact,
+                        message,
+                        layout,
+                        &mut fts,
+                        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                    )?;
                     if let Some(rebuild_state) = state {
+                        rebuild_state.pin_mutable(row_id);
                         rebuild_state.completed_cells.insert(
                             (fact.run, *cell, result.digest.clone()),
                             (row_id, fact.id.to_string(), body_len),
@@ -3204,7 +3623,7 @@ fn project(
                             report: report.clone(),
                         },
                         &mut message,
-                        mode == ProjectionMode::CompactV58,
+                        compact,
                         layout,
                     )?;
                 }
@@ -3218,43 +3637,77 @@ fn project(
                     field(&mut message, Field::Body, &json_text(&value), false);
                 }
                 CellEvent::ChildObserved { reply, .. } => {
-                    if mode == ProjectionMode::CompactV58 {
-                        // Ref-backed receipts store only compact contract/method names here so the
-                        // row stays visible to live history and contract searches while the giant
-                        // operation payload is indexed once by ChildResultRecorded.
+                    if compact {
                         let receipt =
                             if maka_agent_facts::operation::result_reference(reply).is_some() {
                                 compact_operation_receipt(&reply.reference)
                             } else {
                                 serde_json::to_string(event)?
                             };
-                        field(&mut message, Field::Receipt, &receipt, false);
+                        field(&mut message, Field::Receipt, &receipt, current);
+                    }
+                    if visible_receipt {
+                        let reply = crate::operation::read_reply_with_encoding(
+                            c, fact.run, reply, current,
+                        )?;
+                        field(
+                            &mut message,
+                            Field::Result,
+                            &document::operation_search_text(&reply),
+                            false,
+                        );
                     }
                 }
-                _ => {
-                    // Any remaining compact CellEvent variant (e.g., ChildRejected) keeps its
-                    // diagnostic JSON receipt.
-                    if mode == ProjectionMode::CompactV58 {
-                        let receipt = serde_json::to_string(event)?;
-                        field(&mut message, Field::Receipt, &receipt, false);
+                CellEvent::ChildRejected { diagnostic, .. } if current => {
+                    if compact {
+                        field(
+                            &mut message,
+                            Field::Receipt,
+                            &serde_json::to_string(event)?,
+                            true,
+                        );
                     }
+                    field(&mut message, Field::Result, diagnostic, false);
                 }
+                _ if compact => field(
+                    &mut message,
+                    Field::Receipt,
+                    &serde_json::to_string(event)?,
+                    current,
+                ),
+                _ => {}
             }
         }
         Rule::Receipt(reply) => {
             message.role = Role::ToolResult;
-            let reply = crate::operation::read_reply_with_encoding(
-                c,
-                fact.run,
-                reply,
-                layout == MessageLayout::Current,
-            )?;
-            field(
-                &mut message,
-                Field::Receipt,
-                &serde_json::to_string(&reply)?,
-                false,
-            );
+            if current && compact {
+                field(
+                    &mut message,
+                    Field::Receipt,
+                    &serde_json::to_string(reply)?,
+                    true,
+                );
+            }
+            if !current || !compact || visible_receipt {
+                let reply =
+                    crate::operation::read_reply_with_encoding(c, fact.run, reply, current)?;
+                if !current || !compact {
+                    field(
+                        &mut message,
+                        Field::Receipt,
+                        &serde_json::to_string(&reply)?,
+                        current,
+                    );
+                }
+                if visible_receipt {
+                    field(
+                        &mut message,
+                        Field::Result,
+                        &document::operation_search_text(&reply),
+                        false,
+                    );
+                }
+            }
         }
         Rule::Failure(diagnostic) => {
             message.role = Role::Failure;
@@ -3274,7 +3727,16 @@ fn project(
             }
         }
     }
-    insert(c, spec, message, layout, &mut fts)?;
+    insert_raw(
+        c,
+        (&spec.owner, &spec.session_id),
+        message,
+        transcript_visible(&fact.fact),
+        layout,
+        visible_receipt,
+        &mut fts,
+        state.and_then(|s| s.replay_packer.as_mut()),
+    )?;
     Ok(())
 }
 
@@ -3327,9 +3789,14 @@ pub(crate) fn index_fact_in_batch(
         MessageLayout::Current,
         None,
         Some(pending_fts),
+        &[],
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fact indexing threads layout, optional rebuild state, and already-indexed queue ordinals"
+)]
 pub(super) fn index_fact_with_state(
     c: &Connection,
     spec: &RunSpec,
@@ -3338,13 +3805,24 @@ pub(super) fn index_fact_with_state(
     preloaded_ref: Option<ContentRef>,
     layout: MessageLayout,
     state: Option<&mut RebuildState>,
+    skip_admission_ordinals: &[u64],
 ) -> Result<(), StoreError> {
-    index_fact_with_sink(c, spec, fact, sequence, preloaded_ref, layout, state, None)
+    index_fact_with_sink(
+        c,
+        spec,
+        fact,
+        sequence,
+        preloaded_ref,
+        layout,
+        state,
+        None,
+        skip_admission_ordinals,
+    )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "fact indexing threads layout, optional rebuild state, and FTS batch sink"
+    reason = "fact indexing threads layout, optional rebuild state, FTS batch sink, and queue ordinals"
 )]
 fn index_fact_with_sink(
     c: &Connection,
@@ -3355,6 +3833,7 @@ fn index_fact_with_sink(
     layout: MessageLayout,
     state: Option<&mut RebuildState>,
     pending_fts: Option<&mut Vec<PendingFtsOp>>,
+    skip_admission_ordinals: &[u64],
 ) -> Result<(), StoreError> {
     match project(
         c,
@@ -3365,8 +3844,13 @@ fn index_fact_with_sink(
         layout,
         state,
         pending_fts,
+        skip_admission_ordinals,
     ) {
-        Ok(()) => {}
+        Ok(()) => {
+            if layout == MessageLayout::Current {
+                super::stages::index(c, spec, fact, sequence)?;
+            }
+        }
         Err(error)
             if matches!(
                 error,
@@ -3428,7 +3912,7 @@ pub(crate) fn index_sources_in_batch(
     index_step_sources: bool,
     pending_fts: &mut Vec<PendingFtsOp>,
 ) -> Result<(), StoreError> {
-    index_sources_with_layout(
+    let _ = index_sources_with_layout(
         c,
         spec,
         fact,
@@ -3436,9 +3920,15 @@ pub(crate) fn index_sources_in_batch(
         index_step_sources,
         MessageLayout::Current,
         &mut FtsSink::Collect(pending_fts),
-    )
+        None,
+    )?;
+    Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "source projection threads layout, FTS sink, and optional replay block packer"
+)]
 fn index_sources_with_layout(
     c: &Connection,
     spec: &RunSpec,
@@ -3447,12 +3937,14 @@ fn index_sources_with_layout(
     index_step_sources: bool,
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
-) -> Result<(), StoreError> {
+    mut packer: Option<&mut ReplayPacker>,
+) -> Result<Vec<u64>, StoreError> {
     match &fact.fact {
         Fact::RunAdmitted { .. } | Fact::ExternalTaskPrepared { .. } => {}
         Fact::StepPrepared { .. } if index_step_sources => {}
-        _ => return Ok(()),
+        _ => return Ok(Vec::new()),
     }
+    let mut indexed_ordinals = Vec::new();
     // On legacy pre-v60 schemas (migrations 55/60, strictly pre-v62), resolve consumed queue
     // sources directly from agent_queue_events / agent_history_queue_requests / agent_queue_content_pins
     // with the exact same strict validation enforced by session_history::sql::sources.
@@ -3623,10 +4115,11 @@ fn index_sources_with_layout(
                     reference,
                 );
                 indexed.origin = message.message.origin;
-                insert(c, spec, indexed, layout, fts)?;
+                insert(c, spec, fact, indexed, layout, fts, packer.as_deref_mut())?;
+                indexed_ordinals.push(position as u64);
             }
         }
-        return Ok(());
+        return Ok(indexed_ordinals);
     }
     let cut = crate::session_history::capture_at(c, &spec.owner, &spec.session_id, Some(sequence))?;
     let mut after = None;
@@ -3673,7 +4166,8 @@ fn index_sources_with_layout(
                 reference,
             );
             indexed.origin = message.message.origin;
-            insert(c, spec, indexed, layout, fts)?;
+            insert(c, spec, fact, indexed, layout, fts, packer.as_deref_mut())?;
+            indexed_ordinals.push(source.position);
         }
         if let Some(next) = page.next {
             after = Some(next);
@@ -3681,7 +4175,7 @@ fn index_sources_with_layout(
             break;
         }
     }
-    Ok(())
+    Ok(indexed_ordinals)
 }
 
 pub(super) fn rebuild(
@@ -3689,19 +4183,14 @@ pub(super) fn rebuild(
     store: &RecallStore,
     session: &str,
 ) -> Result<(), StoreError> {
-    store.session(session)?;
     let owner = store.key()?;
-    let legacy = load_legacy_evidenced(c)?;
-    let active = load_active_evidenced(c)?;
-    let mut state = RebuildState::new(legacy, active);
-    rebuild_session(
-        c,
-        &store.owner,
-        &owner,
-        session,
-        MessageLayout::Current,
-        Some(&mut state),
-    )
+    if crate::cold_archive::thaw_in_tx(c, &owner, session)? == Some(true) {
+        return Ok(());
+    }
+    if let Some(namespace) = crate::namespace::find_id(c, &owner, session)? {
+        rebuild_deferred_session(c, namespace.as_i64(), &owner, session, false)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn migrate_external_effect_observations(c: &Connection) -> Result<(), StoreError> {
@@ -3728,10 +4217,23 @@ pub(crate) fn migrate_external_effect_observations(c: &Connection) -> Result<(),
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (owner_json, session) in sessions {
-        let owner: RunOwner = serde_json::from_str(&owner_json)?;
-        rebuild_session(
+        c.execute(
+            "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_messages WHERE owner=? AND session=?)",
+            params![owner_json, session],
+        )?;
+        for table in [
+            "agent_recall_messages",
+            "agent_recall_heads",
+            "agent_recall_gaps",
+        ] {
+            c.execute(
+                &format!("DELETE FROM {table} WHERE owner=? AND session=?"),
+                params![owner_json, session],
+            )?;
+        }
+        rebuild_session_rows(
             c,
-            &owner,
+            &serde_json::from_str(&owner_json)?,
             &owner_json,
             &session,
             MessageLayout::LegacyV55Folded,
@@ -3741,98 +4243,259 @@ pub(crate) fn migrate_external_effect_observations(c: &Connection) -> Result<(),
     Ok(())
 }
 
-pub(super) fn rebuild_session(
+fn flush_postings_batch(c: &Connection, postings: &mut Vec<Postings>) -> Result<(), StoreError> {
+    if postings.is_empty() {
+        return Ok(());
+    }
+    let mut inserted = Vec::with_capacity(postings.len());
+    for posting in postings.drain(..) {
+        if posting.insert_meta(c)? {
+            inserted.push(posting);
+        }
+    }
+    for posting in inserted {
+        posting.insert_terms(c)?;
+    }
+    Ok(())
+}
+
+fn finalize_deferred_session_fts(
     c: &Connection,
-    expected_owner: &RunOwner,
-    owner: &str,
-    session: &str,
-    layout: MessageLayout,
-    mut state: Option<&mut RebuildState>,
+    namespace: i64,
+    preserve_dialog_through: i64,
+    packed_blocks: &[i64],
 ) -> Result<(), StoreError> {
-    match layout {
-        MessageLayout::Current => {
-            if let Some(ns_id) = crate::namespace::find_id(c, owner, session)? {
-                let has_blocks: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if has_blocks {
-                    c.execute(
-                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT -id FROM agent_recall_messages WHERE namespace_id=? AND block_id IS NULL)",
-                        [ns_id],
-                    )?;
-                    c.execute(
-                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_blocks WHERE namespace_id=?)",
-                        [ns_id],
-                    )?;
-                    c.execute(
-                        "DELETE FROM agent_recall_messages WHERE namespace_id=?",
-                        [ns_id],
-                    )?;
-                    c.execute(
-                        "DELETE FROM agent_recall_blocks WHERE namespace_id=?",
-                        [ns_id],
-                    )?;
-                } else {
-                    c.execute(
-                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_messages WHERE namespace_id=?)",
-                        [ns_id],
-                    )?;
-                    c.execute(
-                        "DELETE FROM agent_recall_messages WHERE namespace_id=?",
-                        [ns_id],
-                    )?;
+    let mut postings = Vec::with_capacity(64);
+    if !packed_blocks.is_empty() {
+        let mut reader = blocks::BlockReader::default();
+        let block_sql = format!(
+            r#"SELECT d.id, d.block_slot, ({})
+               FROM agent_recall_messages d
+               WHERE d.block_id = ?1 AND d.block_id IS NOT NULL
+                 AND d.internal = 0 AND d.body_bytes > 0
+                 AND d.body_ref_sequence IS NULL AND d.role <> '"compaction"'
+                 AND NOT EXISTS (SELECT 1 FROM agent_recall_meta m WHERE m.id = d.id)
+               ORDER BY d.block_slot"#,
+            blocks::DIALOG_PREDICATE_D_SQL
+        );
+        for &block_id in packed_blocks {
+            let block_rows: Vec<(i64, i64, bool)> = c
+                .prepare_cached(&block_sql)?
+                .query_map([block_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, block_slot, dialog) in block_rows {
+                let slot = reader.get(c, block_id, block_slot)?;
+                postings.push(Postings::new(
+                    id,
+                    &slot.body,
+                    &serde_json::from_str::<Vec<FieldSpan>>(&slot.fields_json)?,
+                    dialog,
+                )?);
+                if postings.len() >= postings.capacity() {
+                    flush_postings_batch(c, &mut postings)?;
                 }
             }
         }
-        MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => {
-            c.execute(
-                "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_messages WHERE owner=? AND session=?)",
-                params![owner, session],
-            )?;
-            c.execute(
-                "DELETE FROM agent_recall_messages WHERE owner=? AND session=?",
-                params![owner, session],
-            )?;
+        flush_postings_batch(c, &mut postings)?;
+    }
+    let loose_sql = format!(
+        r#"WITH loose AS MATERIALIZED (
+               SELECT d.id FROM agent_recall_messages d
+               WHERE d.namespace_id=?1 AND d.internal=0 AND d.block_id IS NULL
+                 AND d.body_bytes>0 AND d.body_ref_sequence IS NULL AND d.role<>'"compaction"'
+                 AND (d.id>?2 OR NOT ({}))
+                 AND NOT EXISTS (SELECT 1 FROM agent_recall_meta m WHERE m.id = d.id)
+               ORDER BY d.id
+           )
+           SELECT d.id,maka_content_text(d.body,d.body_encoding),
+                  maka_content_text(d.fields_json,d.fields_encoding),
+                  ({})
+           FROM loose CROSS JOIN agent_recall_messages d ON d.id=loose.id"#,
+        blocks::DIALOG_PREDICATE_D_SQL,
+        blocks::DIALOG_PREDICATE_D_SQL
+    );
+    let mut read = c.prepare_cached(&loose_sql)?;
+    let mut rows = read.query(params![namespace, preserve_dialog_through])?;
+    loop {
+        while postings.len() < postings.capacity() {
+            let Some(row) = rows.next()? else { break };
+            postings.push(Postings::new(
+                row.get(0)?,
+                &row.get::<_, String>(1)?,
+                &serde_json::from_str::<Vec<FieldSpan>>(&row.get::<_, String>(2)?)?,
+                row.get(3)?,
+            )?);
         }
-    }
-    for table in ["agent_recall_heads", "agent_recall_gaps"] {
-        c.execute(
-            &format!("DELETE FROM {table} WHERE owner=? AND session=?"),
-            params![owner, session],
-        )?;
-    }
-    match layout {
-        MessageLayout::Current => {
-            if let Some(ns_id) = crate::namespace::find_id(c, owner, session)? {
-                c.execute(
-                    "DELETE FROM agent_recall_external_segments WHERE namespace_id=?",
-                    [ns_id],
-                )?;
-            }
+        if postings.is_empty() {
+            break;
         }
-        MessageLayout::LegacyV58OwnerSession => {
-            c.execute(
-                "DELETE FROM agent_recall_external_segments WHERE owner=? AND session=?",
-                params![owner, session],
-            )?;
-        }
-        MessageLayout::LegacyV55Folded => {}
+        flush_postings_batch(c, &mut postings)?;
     }
-    if let Some(s) = state.as_deref_mut() {
-        s.reset_session();
-    }
-    rebuild_session_rows(c, expected_owner, owner, session, layout, state)
+    blocks::pack_replayed_session(c, namespace, preserve_dialog_through)
 }
 
-/// Populate Recall rows for a single session whose prior Recall rows have already been cleared.
+const TOUCHED_BLOCKS_SQL: &str = "SELECT DISTINCT d.block_id
+     FROM temp.recall_replay_stale s
+     CROSS JOIN agent_recall_messages d ON d.id = s.id
+     WHERE d.block_id IS NOT NULL
+     ORDER BY d.block_id";
+
+pub(crate) fn rebuild_deferred_session(
+    c: &Connection,
+    namespace: i64,
+    owner: &str,
+    session: &str,
+    preserve_dialog: bool,
+) -> Result<(), StoreError> {
+    let legacy_evidenced = c
+        .prepare_cached(
+            "SELECT h.fact_id FROM agent_session_history h WHERE h.namespace_id=?1
+         AND EXISTS (SELECT 1 FROM agent_recall_legacy_evidenced e WHERE e.fact_id=h.fact_id)",
+        )?
+        .query_map([namespace], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let active_evidenced = c
+        .prepare_cached(
+            "SELECT h.fact_id FROM agent_session_history h WHERE h.namespace_id=?1
+         AND EXISTS (SELECT 1 FROM agent_memory_evidence e INDEXED BY agent_memory_evidence_address
+                     WHERE e.namespace=?2
+                       AND CAST(json_extract(e.source, '$.reference.factId') AS TEXT)=h.fact_id
+                       AND json_extract(e.source, '$.kind')='conversation')",
+        )?
+        .query_map(params![namespace, owner], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let terminal_runs: HashSet<String> = c
+        .prepare_cached(
+            "SELECT run FROM agent_runs WHERE owner=?1 AND session=?2 AND terminal IS NOT NULL",
+        )?
+        .query_map(params![owner, session], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut state = RebuildState::new_deferred_fts(legacy_evidenced, active_evidenced);
+    state.fts_mode = FtsMode::Replay { preserve_dialog };
+    state.enable_replay_packer(namespace, terminal_runs);
+    let preserve_dialog_through = if preserve_dialog {
+        c.query_row(
+            "SELECT COALESCE(MAX(id),0) FROM agent_recall_messages",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let tool_only = preserve_dialog
+        && !needs_catch_up_session(c, owner, session, None)?
+        && !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_recall_gaps WHERE owner=?1 AND session=?2)
+                 OR EXISTS(SELECT 1 FROM agent_recall_external_segments WHERE namespace_id=?3 AND sealed=0)",
+            params![owner, session, namespace],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let stale_filter = if !preserve_dialog {
+        String::new()
+    } else if tool_only {
+        format!("AND role NOT IN ({})", blocks::DIALOG_ROLES_SQL)
+    } else {
+        format!("AND NOT ({})", blocks::DIALOG_PREDICATE_SQL)
+    };
+    c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS recall_replay_stale(id INTEGER PRIMARY KEY)")?;
+    c.execute(
+        &format!("INSERT INTO temp.recall_replay_stale SELECT id FROM agent_recall_messages WHERE namespace_id=? {stale_filter}"),
+        [namespace],
+    )?;
+    // Force SQLite to drive from the small temp table instead of scanning the global
+    // agent_recall_messages_block partial index across every namespace.
+    let touched_blocks: Vec<i64> = c
+        .prepare_cached(TOUCHED_BLOCKS_SQL)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    c.execute(
+        "DELETE FROM agent_recall_meta WHERE id IN (SELECT id FROM temp.recall_replay_stale)",
+        [],
+    )?;
+    c.execute(
+        "DELETE FROM agent_recall_tool_stages WHERE id IN (SELECT id FROM temp.recall_replay_stale)",
+        [],
+    )?;
+    if !tool_only {
+        for table in ["agent_recall_heads", "agent_recall_gaps"] {
+            c.execute(
+                &format!("DELETE FROM {table} WHERE owner=? AND session=?"),
+                params![owner, session],
+            )?;
+        }
+        c.execute(
+            "DELETE FROM agent_recall_external_segments WHERE namespace_id=?",
+            [namespace],
+        )?;
+    }
+    rebuild_session_rows_filtered(
+        c,
+        &serde_json::from_str(owner)?,
+        owner,
+        session,
+        MessageLayout::Current,
+        tool_only,
+        Some(&mut state),
+    )?;
+    c.execute(
+        "DELETE FROM agent_recall_messages WHERE id IN (SELECT id FROM temp.recall_replay_stale)",
+        [],
+    )?;
+    c.execute("DELETE FROM temp.recall_replay_stale", [])?;
+    let mut packer = state
+        .replay_packer
+        .take()
+        .expect("replay packer enabled for deferred session rebuild");
+    packer.drain_pending_mutable(c)?;
+    if !touched_blocks.is_empty() {
+        let mut reader = blocks::BlockReader::default();
+        let surviving_sql = format!(
+            "SELECT id, run, block_slot, ({})
+             FROM agent_recall_messages
+             WHERE block_id = ?1 AND block_id IS NOT NULL
+             ORDER BY block_slot",
+            blocks::DIALOG_PREDICATE_SQL
+        );
+        for old_block_id in touched_blocks {
+            let surviving: Vec<(i64, String, i64, bool)> = c
+                .prepare_cached(&surviving_sql)?
+                .query_map([old_block_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, run, block_slot, dialog) in surviving {
+                let slot = reader.slot(c, old_block_id, block_slot)?;
+                packer.push(c, id, &run, dialog, slot)?;
+            }
+        }
+    }
+    packer.flush_all(c)?;
+    c.execute(
+        "DELETE FROM agent_recall_blocks WHERE namespace_id=? AND NOT EXISTS
+         (SELECT 1 FROM agent_recall_messages WHERE block_id=agent_recall_blocks.id AND block_id IS NOT NULL)",
+        [namespace],
+    )?;
+    finalize_deferred_session_fts(c, namespace, preserve_dialog_through, &packer.new_blocks)
+}
+
 pub(super) fn rebuild_session_rows(
     c: &Connection,
     expected_owner: &RunOwner,
     owner: &str,
     session: &str,
     layout: MessageLayout,
+    state: Option<&mut RebuildState>,
+) -> Result<(), StoreError> {
+    rebuild_session_rows_filtered(c, expected_owner, owner, session, layout, false, state)
+}
+
+fn rebuild_session_rows_filtered(
+    c: &Connection,
+    expected_owner: &RunOwner,
+    owner: &str,
+    session: &str,
+    layout: MessageLayout,
+    tool_only: bool,
     mut state: Option<&mut RebuildState>,
 ) -> Result<(), StoreError> {
     let current_ns = match layout {
@@ -3842,31 +4505,60 @@ pub(super) fn rebuild_session_rows(
     if layout == MessageLayout::Current && current_ns.is_none() {
         return Ok(());
     }
-    let fts_mode = state
-        .as_deref()
-        .map_or(FtsMode::Immediate, RebuildState::fts_mode);
+    let fts_mode = if layout == MessageLayout::LegacyV55Folded {
+        FtsMode::Deferred
+    } else {
+        state
+            .as_deref()
+            .map_or(FtsMode::Immediate, RebuildState::fts_mode)
+    };
     let mut after = 0i64;
     let mut cached_spec: Option<(i64, RunSpec)> = None;
     loop {
-        let headers: Vec<(i64, i64, String, Vec<u8>)> = match current_ns {
-            Some(ns_id) => c
-                .prepare_cached(
-                    "SELECT h.sequence, r.spec_content_id, b.content_sha256, maka_content_bytes(b.payload, b.encoding)
+        let headers: Vec<(i64, i64, String, Vec<u8>, String, String)> = match current_ns {
+            Some(ns_id) => {
+                let sql = if tool_only {
+                    "SELECT h.sequence, r.spec_content_id, b.content_sha256,
+                            CASE WHEN h.kind = 'run_terminated' THEN X''
+                                 ELSE maka_content_bytes(b.payload, b.encoding) END,
+                            h.kind, h.run
+                     FROM agent_session_history h
+                     JOIN agent_facts f ON f.sequence = h.sequence
+                     JOIN agent_run_specs r ON r.run = h.run
+                     JOIN contents b ON b.id = f.body_content_id
+                     WHERE h.namespace_id = ? AND h.sequence > ?
+                       AND (h.tool_use_id IS NOT NULL
+                            OR h.kind IN ('cell', 'context_compacted', 'run_terminated'))
+                     ORDER BY h.sequence
+                     LIMIT 256"
+                } else {
+                    "SELECT h.sequence, r.spec_content_id, b.content_sha256,
+                            maka_content_bytes(b.payload, b.encoding),
+                            h.kind, h.run
                      FROM agent_session_history h
                      JOIN agent_facts f ON f.sequence = h.sequence
                      JOIN agent_run_specs r ON r.run = h.run
                      JOIN contents b ON b.id = f.body_content_id
                      WHERE h.namespace_id = ? AND h.sequence > ?
                      ORDER BY h.sequence
-                     LIMIT 256",
-                )?
-                .query_map(params![ns_id, after], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?
-                .collect::<Result<_, _>>()?,
+                     LIMIT 256"
+                };
+                c.prepare_cached(sql)?
+                    .query_map(params![ns_id, after], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })?
+                    .collect::<Result<_, _>>()?
+            }
             None => c
                 .prepare_cached(
-                    "SELECT h.sequence, r.spec_content_id, b.content_sha256, b.payload
+                    "SELECT h.sequence, r.spec_content_id, b.content_sha256, b.payload, h.kind, h.run
                      FROM agent_session_history h
                      JOIN agent_facts f ON f.sequence = h.sequence
                      JOIN agent_run_specs r ON r.run = h.run
@@ -3876,14 +4568,28 @@ pub(super) fn rebuild_session_rows(
                      LIMIT 256",
                 )?
                 .query_map(params![owner, session, after], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
                 })?
                 .collect::<Result<_, _>>()?,
         };
         if headers.is_empty() {
             break;
         }
-        for (sequence, spec_id, digest, bytes) in headers {
+        for (sequence, spec_id, digest, bytes, kind, run) in headers {
+            if tool_only && kind == "run_terminated" {
+                if let Some(rebuild_state) = state.as_deref_mut() {
+                    rebuild_state.flush_replay_run(c, &run)?;
+                }
+                after = sequence;
+                continue;
+            }
             if cached_spec.as_ref().is_none_or(|(id, _)| *id != spec_id) {
                 let spec_bytes: Vec<u8> = c.query_row(
                     if layout == MessageLayout::Current {
@@ -3908,24 +4614,51 @@ pub(super) fn rebuild_session_rows(
             };
             let fact: RecordedFact = serde_json::from_slice(&bytes)?;
             let seq_u64 = unsigned(sequence)?;
-            index_fact_with_state(
-                c,
-                spec,
-                &fact,
-                seq_u64,
-                Some(body_ref),
-                layout,
-                state.as_deref_mut(),
-            )?;
-            index_sources_with_layout(
-                c,
-                spec,
-                &fact,
-                seq_u64,
-                true,
-                layout,
-                &mut FtsSink::from_mode(fts_mode),
-            )?;
+            if !tool_only && matches!(fact.fact, Fact::RunAdmitted { .. }) {
+                let skip_ordinals = index_sources_with_layout(
+                    c,
+                    spec,
+                    &fact,
+                    seq_u64,
+                    true,
+                    layout,
+                    &mut FtsSink::from_mode(fts_mode),
+                    state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                )?;
+                index_fact_with_state(
+                    c,
+                    spec,
+                    &fact,
+                    seq_u64,
+                    Some(body_ref),
+                    layout,
+                    state.as_deref_mut(),
+                    &skip_ordinals,
+                )?;
+            } else {
+                index_fact_with_state(
+                    c,
+                    spec,
+                    &fact,
+                    seq_u64,
+                    Some(body_ref),
+                    layout,
+                    state.as_deref_mut(),
+                    &[],
+                )?;
+                if !tool_only {
+                    let _ = index_sources_with_layout(
+                        c,
+                        spec,
+                        &fact,
+                        seq_u64,
+                        true,
+                        layout,
+                        &mut FtsSink::from_mode(fts_mode),
+                        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                    )?;
+                }
+            }
             after = sequence;
         }
     }
@@ -3941,6 +4674,78 @@ pub(super) fn rebuild_session_rows(
 pub(crate) const NEEDS_CATCH_UP_LATEST_SQL: &str =
     "SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?";
 
+fn session_has_recall_state(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    ns_id: crate::namespace::NamespaceId,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_recall_heads WHERE owner=?1 AND session=?2)
+            OR EXISTS(SELECT 1 FROM agent_recall_messages WHERE namespace_id=?3)
+            OR EXISTS(SELECT 1 FROM agent_recall_gaps WHERE owner=?1 AND session=?2)
+            OR EXISTS(SELECT 1 FROM agent_recall_blocks WHERE namespace_id=?3)
+            OR EXISTS(SELECT 1 FROM agent_recall_external_segments WHERE namespace_id=?3)",
+    )?
+    .query_row(params![owner, session, ns_id], |r| r.get(0))?)
+}
+
+fn stale_empty_history_needs_repair(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    ns_id: crate::namespace::NamespaceId,
+) -> Result<bool, StoreError> {
+    if crate::cold_archive::is_archived_sync(c, owner, session)? {
+        return Ok(false);
+    }
+    if session_has_recall_state(c, owner, session, ns_id)? {
+        return Ok(true);
+    }
+    crate::session_history::session_has_facts(c, owner, session)
+}
+
+pub(crate) fn rebuild_owner_session(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
+        return Ok(());
+    };
+    rebuild_deferred_session(c, ns_id.as_i64(), owner, session, false)
+}
+
+fn resolve_stale_empty_history(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, CatchUpError> {
+    if crate::cold_archive::is_archived_sync(c, owner, session)? {
+        return Ok(false);
+    }
+    let ns_id = crate::namespace::find_id(c, owner, session)?.ok_or(StoreError::SessionNotFound)?;
+    if crate::session_history::session_has_facts(c, owner, session)? {
+        return Err(CatchUpDivergence::HistoryIncomplete.into());
+    }
+    if !session_has_recall_state(c, owner, session, ns_id)? {
+        return Ok(false);
+    }
+    rebuild_owner_session(c, owner, session)?;
+    Ok(true)
+}
+
+static NEEDS_CATCH_UP_HEAD_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT rh.sequence, rh.digest,
+                (SELECT {} FROM agent_session_history h
+                 WHERE h.namespace_id=?1 AND h.sequence=rh.sequence)
+         FROM agent_recall_heads rh
+         WHERE rh.owner=?2 AND rh.session=?3",
+        super::HISTORY_PREFIX_DIGEST_SQL
+    )
+});
+
 pub(crate) fn needs_catch_up_session(
     c: &Connection,
     owner: &str,
@@ -3950,43 +4755,100 @@ pub(crate) fn needs_catch_up_session(
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
         return Ok(false);
     };
+    if !crate::cold_archive::is_archived_sync(c, owner, session)?
+        && crate::session_history::history_missing_tail(c, owner, session)?
+    {
+        return Ok(true);
+    }
     let latest: Option<i64> = c
         .prepare_cached(NEEDS_CATCH_UP_LATEST_SQL)?
         .query_row([ns_id], |r| r.get(0))?;
     let Some(latest) = latest else {
-        return Ok(false);
+        return stale_empty_history_needs_repair(c, owner, session, ns_id);
     };
     let target = match through {
         Some(0) => 0,
         Some(t) => number(t)?.min(latest),
         None => latest,
     };
-    let indexed: Option<i64> = c
-        .prepare_cached("SELECT sequence FROM agent_recall_heads WHERE owner=? AND session=?")?
-        .query_row(params![owner, session], |r| r.get(0))
+    let indexed: Option<(i64, String, Option<String>)> = c
+        .prepare_cached(NEEDS_CATCH_UP_HEAD_SQL.as_str())?
+        .query_row(params![ns_id, owner, session], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
     Ok(match indexed {
-        None => target > 0,
-        Some(seq) => seq < 0 || seq > latest || seq < target,
+        None => target > 0 || session_has_recall_state(c, owner, session, ns_id)?,
+        Some((seq, digest, expected)) => {
+            seq < 0 || seq > latest || seq < target || expected.as_deref() != Some(digest.as_str())
+        }
     })
 }
 
-/// Fast read-only check: returns true when any session under `owner` has
-/// authoritative history facts past its durable `agent_recall_heads` watermark.
+pub(crate) fn owner_lagging_predicate() -> String {
+    format!(
+        "NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.namespace_id=ns.id)
+         AND (
+           COALESCE(rh.sequence, 0) <> COALESCE(
+             (SELECT MAX(sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
+             0
+           )
+           OR (
+             rh.sequence IS NOT NULL
+             AND rh.digest IS NOT COALESCE(
+               (SELECT {} FROM agent_session_history h
+                WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
+               ''
+             )
+           )
+           OR (
+             NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
+             AND (
+               rh.sequence IS NOT NULL
+               OR EXISTS(SELECT 1 FROM agent_recall_messages m WHERE m.namespace_id=ns.id)
+               OR EXISTS(SELECT 1 FROM agent_recall_gaps g WHERE g.owner=ns.owner AND g.session=ns.session)
+               OR EXISTS(SELECT 1 FROM agent_recall_blocks b WHERE b.namespace_id=ns.id)
+               OR EXISTS(SELECT 1 FROM agent_recall_external_segments e WHERE e.namespace_id=ns.id)
+               OR EXISTS(
+                 SELECT 1 FROM agent_run_specs sp JOIN agent_facts f ON f.run=sp.run
+                 WHERE sp.owner=ns.owner AND sp.session=ns.session
+               )
+             )
+           )
+         )",
+        super::HISTORY_PREFIX_DIGEST_SQL
+    )
+}
+
+static OWNER_LAGGING_PREDICATE: LazyLock<String> = LazyLock::new(owner_lagging_predicate);
+
+static NEEDS_CATCH_UP_OWNER_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM agent_namespaces ns
+            LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
+            WHERE ns.owner=?1 AND {}
+        )",
+        OWNER_LAGGING_PREDICATE.as_str()
+    )
+});
+
+static OWNER_LAGGING_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT ns.session
+         FROM agent_namespaces ns
+         LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
+         WHERE ns.owner=?1 AND {}
+         ORDER BY ns.id
+         LIMIT 2",
+        OWNER_LAGGING_PREDICATE.as_str()
+    )
+});
+
 pub(crate) fn needs_catch_up_owner(c: &Connection, owner: &str) -> Result<bool, StoreError> {
     let lagging: bool = c
-        .prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1
-                FROM agent_namespaces ns
-                LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
-                WHERE ns.owner=?1
-                  AND COALESCE(rh.sequence, 0) != COALESCE(
-                    (SELECT MAX(sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
-                    0
-                  )
-            )",
-        )?
+        .prepare_cached(NEEDS_CATCH_UP_OWNER_SQL.as_str())?
         .query_row([owner], |r| r.get(0))?;
     Ok(lagging)
 }
@@ -4000,6 +4862,143 @@ pub(crate) const CATCH_UP_BATCH_LIMIT: usize = 64;
 pub(crate) struct CatchUpStep {
     pub changed: bool,
     pub has_more: bool,
+    pub history_repaired: bool,
+    pub changed_session: Option<String>,
+}
+
+/// Why a durable Recall watermark can no longer be trusted against canonical history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatchUpDivergence {
+    HeadOutOfRange,
+    DigestMismatch,
+    OrphanMessages,
+    HistoryIncomplete,
+}
+
+impl CatchUpDivergence {
+    fn message(self) -> &'static str {
+        match self {
+            Self::HeadOutOfRange => "Recall head is outside canonical history; rebuild required",
+            Self::DigestMismatch => "Recall head digest mismatch; rebuild required",
+            Self::OrphanMessages => "Recall state exists without head; rebuild required",
+            Self::HistoryIncomplete => {
+                "canonical session history is incomplete; history repair required"
+            }
+        }
+    }
+
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            Self::HeadOutOfRange => "head out of range",
+            Self::DigestMismatch => "digest mismatch",
+            Self::OrphanMessages => "orphan messages",
+            Self::HistoryIncomplete => "history incomplete",
+        }
+    }
+}
+
+pub(crate) enum SessionState {
+    Healthy,
+    Lagging,
+    Diverged,
+}
+
+pub(crate) fn session_state(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<SessionState, StoreError> {
+    let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
+        return Ok(SessionState::Healthy);
+    };
+    let archived = crate::cold_archive::is_archived_sync(c, owner, session)?;
+    let latest: Option<i64> = c
+        .prepare_cached(NEEDS_CATCH_UP_LATEST_SQL)?
+        .query_row([ns_id], |r| r.get(0))?;
+    let Some(latest) = latest else {
+        if archived {
+            return Ok(SessionState::Healthy);
+        }
+        return Ok(
+            if stale_empty_history_needs_repair(c, owner, session, ns_id)? {
+                SessionState::Diverged
+            } else {
+                SessionState::Healthy
+            },
+        );
+    };
+    let head_row: Option<(i64, String)> = c
+        .prepare_cached(
+            "SELECT sequence, digest FROM agent_recall_heads WHERE owner=?1 AND session=?2",
+        )?
+        .query_row(params![owner, session], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((seq, digest)) = head_row else {
+        return Ok(if session_has_recall_state(c, owner, session, ns_id)? {
+            SessionState::Diverged
+        } else if latest > 0 {
+            SessionState::Lagging
+        } else {
+            SessionState::Healthy
+        });
+    };
+    if seq < 0 || seq > latest {
+        return Ok(SessionState::Diverged);
+    }
+    let expected: Option<String> = c
+        .prepare_cached(
+            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2",
+        )?
+        .query_row(params![ns_id, seq], |r| {
+            crate::session_history::read_prefix_digest(r, 0)
+        })
+        .optional()?;
+    if expected.as_deref() != Some(digest.as_str()) {
+        return Ok(SessionState::Diverged);
+    }
+    Ok(if seq < latest {
+        SessionState::Lagging
+    } else {
+        SessionState::Healthy
+    })
+}
+
+pub(crate) enum CatchUpError {
+    Store(StoreError),
+    Diverged(CatchUpDivergence),
+}
+
+impl CatchUpError {
+    pub(crate) fn into_store(self) -> StoreError {
+        match self {
+            Self::Store(error) => error,
+            Self::Diverged(divergence) => invalid(divergence.message()),
+        }
+    }
+}
+
+impl From<StoreError> for CatchUpError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<rusqlite::Error> for CatchUpError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl From<serde_json::Error> for CatchUpError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl From<CatchUpDivergence> for CatchUpError {
+    fn from(divergence: CatchUpDivergence) -> Self {
+        Self::Diverged(divergence)
+    }
 }
 
 fn catch_up_session_inner(
@@ -4009,19 +5008,30 @@ fn catch_up_session_inner(
     session: &str,
     through: Option<u64>,
     batch_limit: Option<usize>,
-) -> Result<CatchUpStep, StoreError> {
+) -> Result<CatchUpStep, CatchUpError> {
     let empty = || CatchUpStep {
         changed: false,
         has_more: false,
+        history_repaired: false,
+        changed_session: None,
     };
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
         return Ok(empty());
     };
     let latest: Option<i64> = c
-        .prepare_cached("SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?")?
+        .prepare_cached(NEEDS_CATCH_UP_LATEST_SQL)?
         .query_row([ns_id], |r| r.get(0))?;
-    let Some(latest) = latest else {
-        return Ok(empty());
+    let latest = match latest {
+        Some(latest) => latest,
+        None => {
+            let changed = resolve_stale_empty_history(c, owner, session)?;
+            return Ok(CatchUpStep {
+                changed,
+                has_more: false,
+                history_repaired: false,
+                changed_session: changed.then(|| session.to_owned()),
+            });
+        }
     };
     let stop_at = match through {
         Some(t) => number(t)?.min(latest),
@@ -4036,9 +5046,7 @@ fn catch_up_session_inner(
     let mut after = match head_row {
         Some((seq, digest)) => {
             if seq > latest || seq < 0 {
-                return Err(invalid(
-                    "Recall head exceeds canonical history; rebuild required",
-                ));
+                return Err(CatchUpDivergence::HeadOutOfRange.into());
             }
             let expected_digest: Option<String> = c
                 .prepare_cached(
@@ -4049,7 +5057,7 @@ fn catch_up_session_inner(
                 })
                 .optional()?;
             if expected_digest.as_deref() != Some(digest.as_str()) {
-                return Err(invalid("Recall head digest mismatch; rebuild required"));
+                return Err(CatchUpDivergence::DigestMismatch.into());
             }
             if seq >= stop_at {
                 return Ok(empty());
@@ -4057,15 +5065,8 @@ fn catch_up_session_inner(
             seq
         }
         None => {
-            let orphaned: bool = c
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM agent_recall_messages WHERE namespace_id=? LIMIT 1)",
-                )?
-                .query_row([ns_id], |r| r.get(0))?;
-            if orphaned {
-                return Err(invalid(
-                    "Recall messages exist without head; rebuild required",
-                ));
+            if session_has_recall_state(c, owner, session, ns_id)? {
+                return Err(CatchUpDivergence::OrphanMessages.into());
             }
             if stop_at == 0 {
                 return Ok(empty());
@@ -4100,6 +5101,7 @@ fn catch_up_session_inner(
             break;
         }
         for (sequence, spec_id, digest, bytes) in headers {
+            let seq_u64 = unsigned(sequence)?;
             if cached_spec.as_ref().is_none_or(|(id, _)| *id != spec_id) {
                 let spec_bytes: Vec<u8> = c
                     .prepare_cached(
@@ -4108,7 +5110,7 @@ fn catch_up_session_inner(
                     .query_row([spec_id], |r| r.get(0))?;
                 let spec: RunSpec = serde_json::from_slice(&spec_bytes)?;
                 if &spec.owner != expected_owner || spec.session_id != session {
-                    return Err(StoreError::EventConflict);
+                    return Err(StoreError::EventConflict.into());
                 }
                 cached_spec = Some((spec_id, spec));
             }
@@ -4119,7 +5121,6 @@ fn catch_up_session_inner(
                     .map_err(|_| invalid("Recall fact payload exceeds u64"))?,
             };
             let fact: RecordedFact = serde_json::from_slice(&bytes)?;
-            let seq_u64 = unsigned(sequence)?;
             index_fact_in_batch(c, spec, &fact, seq_u64, Some(body_ref), &mut pending_fts)?;
             let index_step_sources = matches!(fact.fact, Fact::StepPrepared { .. })
                 && c.prepare_cached(
@@ -4147,6 +5148,8 @@ fn catch_up_session_inner(
     Ok(CatchUpStep {
         changed: any,
         has_more: !exhausted && after < stop_at,
+        history_repaired: false,
+        changed_session: None,
     })
 }
 
@@ -4158,7 +5161,32 @@ pub(crate) fn catch_up_session(
     owner: &str,
     session: &str,
 ) -> Result<bool, StoreError> {
-    Ok(catch_up_session_inner(c, expected_owner, owner, session, None, None)?.changed)
+    if crate::cold_archive::is_archived_sync(c, owner, session)? {
+        return Ok(false);
+    }
+    if crate::session_history::repair_history(c, expected_owner, session)? {
+        rebuild_owner_session(c, owner, session)?;
+        return Ok(true);
+    }
+    match catch_up_session_inner(c, expected_owner, owner, session, None, None) {
+        Ok(step) => Ok(step.changed),
+        Err(CatchUpError::Diverged(CatchUpDivergence::HistoryIncomplete)) => {
+            if crate::cold_archive::is_archived_sync(c, owner, session)? {
+                return Ok(false);
+            }
+            crate::session_history::rebuild_history_owner(c, owner, session)?;
+            rebuild_owner_session(c, owner, session)?;
+            Ok(true)
+        }
+        Err(CatchUpError::Diverged(_)) => {
+            if crate::cold_archive::is_archived_sync(c, owner, session)? {
+                return Ok(false);
+            }
+            rebuild_owner_session(c, owner, session)?;
+            Ok(true)
+        }
+        Err(error) => Err(error.into_store()),
+    }
 }
 
 /// Project at most one bounded batch of lagging facts for one session, optionally
@@ -4169,48 +5197,430 @@ pub(crate) fn catch_up_session_step(
     owner: &str,
     session: &str,
     through: Option<u64>,
-) -> Result<CatchUpStep, StoreError> {
-    catch_up_session_inner(
+) -> Result<CatchUpStep, CatchUpError> {
+    if crate::cold_archive::is_archived_sync(c, owner, session)? {
+        return Ok(CatchUpStep {
+            changed: false,
+            has_more: false,
+            history_repaired: false,
+            changed_session: None,
+        });
+    }
+    if crate::session_history::history_missing_tail(c, owner, session)? {
+        let changed = crate::session_history::repair_history(c, expected_owner, session)?;
+        return Ok(CatchUpStep {
+            changed,
+            has_more: changed,
+            history_repaired: changed,
+            changed_session: changed.then(|| session.to_owned()),
+        });
+    }
+    match catch_up_session_inner(
         c,
         expected_owner,
         owner,
         session,
         through,
         Some(CATCH_UP_BATCH_LIMIT),
-    )
+    ) {
+        Ok(step) => Ok(step),
+        Err(CatchUpError::Diverged(CatchUpDivergence::HistoryIncomplete)) => {
+            crate::session_history::rebuild_history_owner(c, owner, session)?;
+            rebuild_owner_session(c, owner, session)?;
+            Ok(CatchUpStep {
+                changed: true,
+                has_more: false,
+                history_repaired: true,
+                changed_session: Some(session.to_owned()),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
-/// Project at most one bounded batch for the first lagging session under `expected_owner`.
+/// Project at most one bounded batch for the first lagging or diverged session under `expected_owner`.
 pub(crate) fn catch_up_owner_step(
     c: &Connection,
     expected_owner: &RunOwner,
 ) -> Result<CatchUpStep, StoreError> {
     let owner = serde_json::to_string(expected_owner)?;
     let sessions: Vec<String> = c
-        .prepare_cached(
-            "SELECT ns.session
-             FROM agent_namespaces ns
-             LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
-             WHERE ns.owner=?1
-               AND EXISTS(
-                 SELECT 1 FROM agent_session_history h
-                 WHERE h.namespace_id=ns.id
-                   AND h.sequence > COALESCE(rh.sequence, 0)
-               )
-             ORDER BY ns.id
-             LIMIT 2",
-        )?
+        .prepare_cached(OWNER_LAGGING_SESSION_SQL.as_str())?
         .query_map([&owner], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let Some(first) = sessions.first() else {
         return Ok(CatchUpStep {
             changed: false,
             has_more: false,
+            history_repaired: false,
+            changed_session: None,
         });
     };
-    let step = catch_up_session_step(c, expected_owner, &owner, first, None)?;
-    Ok(CatchUpStep {
-        changed: step.changed,
-        has_more: step.has_more || sessions.len() > 1,
-    })
+    let step_for = |session: &str| -> Result<CatchUpStep, StoreError> {
+        match catch_up_session_step(c, expected_owner, &owner, session, None) {
+            Ok(step) => Ok(step),
+            Err(CatchUpError::Diverged(_)) => {
+                rebuild_owner_session(c, &owner, session)?;
+                Ok(CatchUpStep {
+                    changed: true,
+                    has_more: false,
+                    history_repaired: false,
+                    changed_session: Some(session.to_owned()),
+                })
+            }
+            Err(error) => Err(error.into_store()),
+        }
+    };
+    let mut step = step_for(first)?;
+    if sessions.len() > 1 {
+        if step.changed {
+            step.has_more = true;
+        } else {
+            let second = step_for(&sessions[1])?;
+            let progressed = second.changed || second.has_more || second.history_repaired;
+            step = second;
+            step.has_more |= progressed;
+        }
+    }
+    if !step.changed && !step.has_more && !step.history_repaired {
+        return Err(invalid(
+            "owner Recall catch-up made no progress on lagging sessions",
+        ));
+    }
+    Ok(step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::cells::{CellObservation, CellOutput, SessionPublication};
+    use maka_event_log::{ROOT_MIGRATIONS, content};
+    use serde_json::json;
+
+    fn open_migrated_memory_db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        maka_event_log::content::register_sql_functions(&c).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let catalog: Vec<_> = ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&c, &catalog).unwrap();
+        c
+    }
+
+    #[test]
+    fn touched_blocks_query_drives_from_temp_stale_table() {
+        let c = open_migrated_memory_db();
+        c.execute_batch("CREATE TEMP TABLE recall_replay_stale(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {TOUCHED_BLOCKS_SQL}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let joined = plan.join(
+            "
+",
+        );
+        assert!(
+            joined.contains("SCAN s"),
+            "TOUCHED_BLOCKS_SQL must drive from temp.recall_replay_stale:
+{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH d USING INTEGER PRIMARY KEY"),
+            "TOUCHED_BLOCKS_SQL must probe agent_recall_messages by rowid:
+{joined}"
+        );
+        assert!(
+            !joined.contains("agent_recall_messages_block"),
+            "TOUCHED_BLOCKS_SQL must not scan the global block partial index:
+{joined}"
+        );
+    }
+
+    #[test]
+    fn tool_only_replay_flushes_background_cell_pending_mutable_at_run_terminated() {
+        let c = open_migrated_memory_db();
+        let owner: RunOwner = serde_json::from_value(json!({
+            "deployment": "00000000-0000-0000-0000-000000000001",
+            "namespace": ["00000000-0000-0000-0000-000000000002"]
+        }))
+        .unwrap();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+        let session = "ma_bg_cell_run_flush";
+        fn put_json<T: serde::Serialize>(c: &Connection, value: &T) -> (i64, ContentRef) {
+            let bytes = serde_json::to_vec(value).unwrap();
+            let digest = maka_agent_facts::artifact::content_digest(&bytes);
+            let cid = content::put(c, &digest, &bytes).unwrap();
+            (
+                cid,
+                ContentRef {
+                    digest,
+                    bytes: bytes.len() as u64,
+                },
+            )
+        }
+        let ns_id = crate::namespace::ensure_id(&c, &owner_json, session)
+            .unwrap()
+            .as_i64();
+        let (_, empty_ref) = put_json(&c, &json!({}));
+
+        let mut seq = 1i64;
+        let mut terminal_runs = HashSet::new();
+        let mut expected_failure_row_id = None;
+        for run_idx in 0..3usize {
+            let run = RunId::new();
+            let run_str = run.to_string();
+            terminal_runs.insert(run_str.clone());
+            let spec: RunSpec = serde_json::from_value(json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "sessionId": session,
+                "turnId": format!("turn-{run_idx}"),
+                "owner": owner,
+                "origin": { "kind": "local" },
+                "trigger": { "kind": "message", "message_id": format!("m-{run_idx}") },
+                "workspace": "/tmp",
+                "permissionBasis": {
+                    "boundaryRevision": 1,
+                    "binding": { "id": "00000000-0000-0000-0000-000000000003", "permissionEpoch": 1 }
+                },
+                "permissionCeiling": {
+                    "sandbox": { "kind": "disabled" },
+                    "approval": { "kind": "never" }
+                },
+                "backend": {
+                    "kind": "model",
+                    "binding": {
+                        "host_root_id": null,
+                        "connection_id": "conn-1",
+                        "connection_slug": "fixture",
+                        "model": "fixture"
+                    },
+                    "descriptor": empty_ref
+                },
+                "collaboration": "agent",
+                "language": "en",
+                "toolDiscovery": false,
+                "systemPrompt": empty_ref,
+                "toolSelection": empty_ref,
+                "input": empty_ref,
+                "budget": { "retries": 2 }
+            }))
+            .unwrap();
+            let (spec_cid, _) = put_json(&c, &spec);
+            c.execute(
+                "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![run_str, SCHEMA_VERSION, owner_json, session, spec_cid],
+            )
+            .unwrap();
+            let term_label = if run_idx == 2 { "failed" } else { "completed" };
+            c.execute(
+                "INSERT INTO agent_runs(
+                     run, schema_version, owner, session, admission_sequence, local, revision,
+                     control_version, stopped, terminal, tokens, retries, cancelled_by_risk, replans
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 1, 0, ?6, 0, 0, 0, '[]')",
+                params![
+                    run_str,
+                    SCHEMA_VERSION,
+                    owner_json,
+                    session,
+                    seq,
+                    term_label
+                ],
+            )
+            .unwrap();
+
+            let adm_seq = seq;
+            let cell = CellId::new();
+            let (result_cid, result_ref) = put_json(
+                &c,
+                &CellObservation::Completed {
+                    cell_id: cell,
+                    content: vec![CellOutput::Text {
+                        text: format!("bg-cell-output-{run_idx}"),
+                    }],
+                    result: Value::Null,
+                },
+            );
+            let completed_fact = RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run,
+                revision: 1,
+                at: UnixMillis(1_000 + seq),
+                fact: Fact::Cell {
+                    event: CellEvent::Completed {
+                        cell,
+                        result: result_ref,
+                        publication: SessionPublication {
+                            values: Default::default(),
+                            loaded_tools: None,
+                        },
+                    },
+                },
+            };
+            let (completed_cid, _) = put_json(&c, &completed_fact);
+            c.execute(
+                "INSERT INTO agent_facts(sequence, id, run, revision, schema_version, at, body_content_id)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+                params![
+                    seq,
+                    completed_fact.id.to_string(),
+                    run_str,
+                    SCHEMA_VERSION,
+                    completed_fact.at.0,
+                    completed_cid
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO agent_content_pins(run, content_id) VALUES (?1, ?2)",
+                params![run_str, result_cid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO agent_history_content_refs(run, content_id, first_sequence) VALUES (?1, ?2, ?3)",
+                params![run_str, result_cid, seq],
+            )
+            .unwrap();
+            let digest_bytes = [run_idx as u8; 32];
+            c.execute(
+                "INSERT INTO agent_session_history(
+                     namespace_id, sequence, run, admission_sequence, kind,
+                     prefix_digest, tool_start, opening_message, fact_id, result_source, historical
+                 ) VALUES (?1, ?2, ?3, ?4, 'cell', ?5, 0, 0, ?6, 0, 0)",
+                params![
+                    ns_id,
+                    seq,
+                    run_str,
+                    adm_seq,
+                    &digest_bytes[..],
+                    completed_fact.id.to_string()
+                ],
+            )
+            .unwrap();
+            seq += 1;
+
+            let term_fact = RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run,
+                revision: 2,
+                at: UnixMillis(1_000 + seq),
+                fact: Fact::RunTerminated {
+                    terminal: if run_idx == 2 {
+                        Terminal::Failed
+                    } else {
+                        Terminal::Completed
+                    },
+                    diagnostic: (run_idx == 2).then(|| "original-failure-dialog".into()),
+                },
+            };
+            let (term_cid, _) = put_json(&c, &term_fact);
+            c.execute(
+                "INSERT INTO agent_facts(sequence, id, run, revision, schema_version, at, body_content_id)
+                 VALUES (?1, ?2, ?3, 2, ?4, ?5, ?6)",
+                params![
+                    seq,
+                    term_fact.id.to_string(),
+                    run_str,
+                    SCHEMA_VERSION,
+                    term_fact.at.0,
+                    term_cid
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO agent_session_history(
+                     namespace_id, sequence, run, admission_sequence, kind,
+                     prefix_digest, tool_start, opening_message, fact_id, result_source, historical
+                 ) VALUES (?1, ?2, ?3, ?4, 'run_terminated', ?5, 0, 0, ?6, 0, 0)",
+                params![
+                    ns_id,
+                    seq,
+                    run_str,
+                    adm_seq,
+                    &digest_bytes[..],
+                    term_fact.id.to_string()
+                ],
+            )
+            .unwrap();
+            if run_idx == 2 {
+                let failure_blk = blocks::insert_block(
+                    &c,
+                    ns_id,
+                    &run_str,
+                    &[blocks::BlockSlot {
+                        body: "original-failure-dialog".into(),
+                        fields_json: "[]".into(),
+                        references_json: "[]".into(),
+                    }],
+                )
+                .unwrap();
+                c.execute(
+                    r#"INSERT INTO agent_recall_messages(
+                           namespace_id, sequence, ordinal, run, turn, message, at, role,
+                           body, body_encoding, body_bytes,
+                           attachments, references_json, references_encoding,
+                           fields_json, fields_encoding, origin_json, internal, transcript_visible,
+                           block_id, block_slot
+                       ) VALUES (?1, ?2, 0, ?3, 'turn-2', 'fail-msg', 1010, '"failure"',
+                                 X'', 0, 23, '[]', '[]', 0, '[]', 0, NULL, 0, 1, ?4, 0)"#,
+                    params![ns_id, seq, run_str, failure_blk],
+                )
+                .unwrap();
+                expected_failure_row_id = Some((c.last_insert_rowid(), failure_blk));
+            }
+            seq += 1;
+        }
+
+        c.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS recall_replay_stale(id INTEGER PRIMARY KEY);
+             DELETE FROM temp.recall_replay_stale;",
+        )
+        .unwrap();
+        let mut state = RebuildState::new_deferred_fts(HashSet::new(), HashSet::new());
+        state.fts_mode = FtsMode::Replay {
+            preserve_dialog: true,
+        };
+        state.enable_replay_packer(ns_id, terminal_runs);
+
+        rebuild_session_rows_filtered(
+            &c,
+            &owner,
+            &owner_json,
+            session,
+            MessageLayout::Current,
+            true,
+            Some(&mut state),
+        )
+        .unwrap();
+
+        let packer = state.replay_packer.as_ref().unwrap();
+        assert!(
+            packer.pending_mutable.is_empty(),
+            "tool_only replay must flush pending_mutable at each run_terminated boundary"
+        );
+        assert!(
+            packer.tool.is_empty(),
+            "tool_only replay must flush per-run tool packs at each run_terminated boundary"
+        );
+        assert!(state.completed_cells.is_empty());
+        assert_eq!(packer.new_blocks.len(), 3);
+
+        let (failure_id, failure_blk) = expected_failure_row_id.unwrap();
+        let current_blk: i64 = c
+            .query_row(
+                "SELECT block_id FROM agent_recall_messages WHERE id=?1",
+                [failure_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(current_blk, failure_blk);
+    }
 }

@@ -4,6 +4,7 @@
 // the steps after it are that case's.
 import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
+import BaseDataTableKeyboard from "./base-data-table-keyboard";
 import BaseDialogFocus from "./base-dialog-focus";
 import BaseDock from "./base-dock";
 import BaseSelectCover from "./base-select-cover";
@@ -18,6 +19,7 @@ import ModKeymapOverFocused from "./mod-keymap-over-focused";
 import DesktopProps from "./desktop-props";
 import ModStandardSystem from "./mod-standard-system";
 import ModStandardFiles from "./mod-standard-files";
+import ViewDragAndDrop from "./view-drag-and-drop";
 import WebSendInput from "./web-send-input";
 import MaterialComposition from "./material-composition";
 import ApplicationRefused from "./application-refused";
@@ -25,11 +27,13 @@ import ApplicationRefused from "./application-refused";
 const cases: Record<string, () => JSX.Element> = {
   "base-dock": BaseDock,
   "base-select-cover": BaseSelectCover,
+  "base-data-table-keyboard": BaseDataTableKeyboard,
   "base-dialog-focus": BaseDialogFocus,
   "base-sheet-focus": BaseSheetFocus,
   "base-slider-focus": BaseSliderFocus,
   "base-split-view-widths": BaseSplitViewWidths,
   "desktop-props": DesktopProps,
+  "view-drag-and-drop": ViewDragAndDrop,
   "mod-standard-system": ModStandardSystem,
   "mod-standard-files": ModStandardFiles,
   "mod-access-denied": ModAccessDenied,

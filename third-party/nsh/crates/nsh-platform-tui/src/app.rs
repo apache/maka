@@ -9,7 +9,7 @@ use std::{
     io,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, RwLock, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -40,6 +40,32 @@ pub(crate) const OS: nsh_core::platform::Os = if cfg!(target_os = "macos") {
 } else {
     nsh_core::platform::Os::Linux
 };
+
+/// The app's native components ([`set_components`]). Process-wide, as on
+/// the desktop backends: only the host nsh generates for an app's crate
+/// sets it, so in an embedding app it stays `None` and each view holds only
+/// what was registered on it.
+static COMPONENTS: RwLock<Option<fn(&crate::Components)>> = RwLock::new(None);
+
+/// Sets what registers the app's own native components (`nsh.json`
+/// `"rust"`, `#[native_components(tui)]`): every [`AppView`] calls it when
+/// it is made, so the app's elements find them as an embedding app's. It
+/// runs before the code holding the view can register: a name registered
+/// on the view afterwards ([`AppView::register_component`]) replaces the
+/// crate's. The terminal host nsh generates for such an app calls this
+/// before it runs.
+pub fn set_components(register: fn(&crate::Components)) {
+    *COMPONENTS.write().unwrap_or_else(|e| e.into_inner()) = Some(register);
+}
+
+/// Registers the app's native components ([`set_components`]) on
+/// `components`.
+fn register_app_components(components: &crate::Components) {
+    let register = *COMPONENTS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(register) = register {
+        register(components);
+    }
+}
 
 /// Called from the engine thread to schedule a render on the embedding thread.
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -344,6 +370,7 @@ impl AppView {
         let output = crate::perf::SharedOutput::default();
         output.enabled.set(fps);
         let mut tree = Mounter::default();
+        register_app_components(&tree.components);
         tree.menus.ctrl_for_command = environment.ctrl_for_command;
         let mut images = crate::image::ImageStore::default();
         images.configure(
@@ -405,6 +432,7 @@ impl AppView {
     }
 
     fn load_app(&mut self, app: App) -> io::Result<()> {
+        self.environment.color_scheme = self.color_scheme();
         let mut config = EngineConfig::new(app);
         config.viewport = self.size();
         config.environment = self.environment;
@@ -619,11 +647,8 @@ impl AppView {
                 .tree
                 .views
                 .iter()
-                .enumerate()
-                .filter_map(|(idx, slot)| {
-                    slot.as_ref()
-                        .filter(|v| v.kind == ViewKind::Image)
-                        .map(|_| idx as nsh_core::NodeId)
+                .filter_map(|(idx, v)| {
+                    (v.kind == ViewKind::Image).then_some(idx as nsh_core::NodeId)
                 })
                 .collect();
             for id in ids {
@@ -724,8 +749,6 @@ impl AppView {
     pub fn focused_node(&self) -> Option<nsh_core::NodeId> {
         self.keyboard.focused
     }
-
-    /// Current native focus ancestry from focused leaf to `ROOT_ID`.
 
     /// Current terminal cursor position for the active minibuffer or focused editable input.
     pub fn cursor_position(&self) -> Option<Position> {
@@ -904,10 +927,7 @@ impl AppView {
                     x += 1;
                 } else {
                     line.push_str(symbol);
-                    x =
-                        x.saturating_add(
-                            unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16
-                        );
+                    x = x.saturating_add(crate::grapheme_width(symbol).max(1) as u16);
                 }
             }
             output.push_str(line.trim_end());
@@ -1019,7 +1039,9 @@ impl AppView {
         self.options.host.clone()
     }
 
-    /// Registers an embedding app's component for subsequent mounts.
+    /// Registers an embedding app's component for subsequent mounts,
+    /// replacing one of the same name (also the app's crate's,
+    /// [`set_components`]).
     pub fn register_component(
         &mut self,
         name: impl Into<String>,
@@ -1029,7 +1051,7 @@ impl AppView {
         if nsh_core::platform::is_reserved_component(&name) {
             return Err("component names under nsh/ are reserved".into());
         }
-        self.tree.components.insert(name, factory);
+        self.tree.components.register(&name, factory);
         Ok(())
     }
 
@@ -1045,6 +1067,31 @@ impl AppView {
         }
         self.appearance_changed = true;
         self.surface.wake.notify();
+    }
+
+    /// The app set its appearance: the engine resolves it itself, over the
+    /// terminal's background.
+    fn app_set_appearance(&mut self, appearance: Appearance) {
+        let background = self.options.capabilities.background;
+        if self.environment.color_scheme != background {
+            self.environment.color_scheme = background;
+            if let Some(control) = self.surface.control() {
+                control.set_environment(self.environment);
+            }
+        }
+        if self.options.appearance != appearance {
+            self.options.appearance = appearance;
+            self.appearance_changed = true;
+            self.surface.wake.notify();
+        }
+    }
+
+    /// Light or dark as shown: the app's or the host's appearance, else the
+    /// terminal's background.
+    fn color_scheme(&self) -> nsh_core::platform::ColorScheme {
+        self.options
+            .appearance
+            .resolve(self.environment.color_scheme)
     }
 
     /// Gives or removes the surface's keyboard focus.
@@ -1234,21 +1281,29 @@ impl AppView {
             self.surface.wake.notify();
             return Handled::Yes;
         }
-        if self.tree.dialogs.is_shown()
-            && let Some(handled) = self.handle_dialog(&input)
-        {
+        let dialog = self.tree.dialogs.is_shown();
+        let mut menu = self.tree.menus.is_open();
+        if let Input::Mouse(mouse) = &input {
+            let position = ratatui_core::layout::Position::new(mouse.column, mouse.row);
+            self.tree.menus.pointer = Some(position);
+            // A press on the menu bar is the bar's, open or not.
+            let down = matches!(mouse.kind, crate::MouseKind::Down(_));
+            menu |= down && self.tree.menus.on_bar(position);
+            let overlay = dialog || menu;
+            let overlay_release = self.pointer.track_overlay(*mouse, overlay);
+            if down && overlay {
+                self.pointer
+                    .cancel(&mut self.tree, self.surface.control().as_ref());
+            }
+            if overlay_release && !overlay {
+                self.surface.wake.notify();
+                return Handled::Yes;
+            }
+        }
+        if dialog && let Some(handled) = self.handle_dialog(&input) {
             return handled;
         }
-        if let Input::Mouse(mouse) = &input {
-            self.tree.menus.pointer = Some(Position::new(mouse.column, mouse.row));
-        }
-        // A press on the menu bar is the bar's, open or not.
-        let on_bar = matches!(&input, Input::Mouse(mouse)
-            if matches!(mouse.kind, crate::MouseKind::Down(_))
-                && self.tree.menus.on_bar(Position::new(mouse.column, mouse.row)));
-        if (self.tree.menus.is_open() || on_bar)
-            && let Some(handled) = self.handle_menu(&input)
-        {
+        if menu && let Some(handled) = self.handle_menu(&input) {
             return handled;
         }
         if self.minibuffer.is_open() {
@@ -1294,7 +1349,7 @@ impl AppView {
                     tree: &self.tree,
                 };
                 if self.selection.handle(mouse, scene, self.pointer.clicks()) {
-                    self.pointer.cancel(&mut self.tree, Some(&control));
+                    self.pointer.cancel_primary(&mut self.tree, Some(&control));
                     if self.selection.has_selection()
                         || (matches!(mouse.kind, crate::MouseKind::Down(_))
                             && self.press_focus.is_none())
@@ -1308,58 +1363,29 @@ impl AppView {
                 if matches!(mouse.kind, crate::MouseKind::Down(crate::MouseButton::Left)) {
                     self.surface.wake.notify();
                 }
-                self.pointer.mouse_up(
-                    mouse,
-                    &crate::input::PointerContext {
-                        area: self.area,
-                        cells: self.options.cells,
-                        hits: &self.hits,
-                        geometry: &self.geometry,
-                        tree: &mut self.tree,
-                        control: &control,
-                    },
-                );
+                let mut cx = crate::input::PointerContext {
+                    area: self.area,
+                    cells: self.options.cells,
+                    hits: &self.hits,
+                    geometry: &self.geometry,
+                    tree: &mut self.tree,
+                    control: &control,
+                };
+                self.pointer.mouse_up(mouse, &cx);
+                self.pointer.aux_click(mouse, &cx);
                 let handled = if matches!(
                     mouse.kind,
                     crate::MouseKind::Down(crate::MouseButton::Right)
                 ) {
-                    self.pointer.context_menu(
-                        mouse,
-                        &mut crate::input::PointerContext {
-                            area: self.area,
-                            cells: self.options.cells,
-                            hits: &self.hits,
-                            geometry: &self.geometry,
-                            tree: &mut self.tree,
-                            control: &control,
-                        },
-                    )
+                    self.pointer.context_menu(mouse, &mut cx)
                 } else if matches!(mouse.kind, crate::MouseKind::Wheel { .. }) {
-                    let handled = self.keyboard.wheel(
-                        mouse,
-                        self.area,
-                        self.options.cells,
-                        &self.hits,
-                        &mut self.tree,
-                        &self.geometry,
-                        &control,
-                    );
+                    let handled = self.keyboard.wheel(mouse, &mut cx);
                     if handled == Handled::Yes {
-                        self.pointer.cancel(&mut self.tree, Some(&control));
+                        self.pointer.cancel_primary(cx.tree, Some(cx.control));
                     }
                     handled
                 } else {
-                    self.pointer.handle(
-                        mouse,
-                        crate::input::PointerContext {
-                            area: self.area,
-                            cells: self.options.cells,
-                            hits: &self.hits,
-                            geometry: &self.geometry,
-                            tree: &mut self.tree,
-                            control: &control,
-                        },
-                    )
+                    self.pointer.handle(mouse, cx)
                 };
                 if handled == Handled::Yes {
                     self.surface.wake.notify();
@@ -1432,9 +1458,6 @@ impl AppView {
                 let crate::MouseKind::Down(_) = mouse.kind else {
                     return Some(Handled::Yes);
                 };
-                // Views behind the dialog lose a press or hover they held.
-                let control = self.surface.control();
-                self.pointer.cancel(&mut self.tree, control.as_ref());
                 self.tree
                     .dialogs
                     .press(Position::new(mouse.column, mouse.row))
@@ -1497,12 +1520,7 @@ impl AppView {
             Input::Mouse(mouse) => {
                 let position = Position::new(mouse.column, mouse.row);
                 match mouse.kind {
-                    crate::MouseKind::Down(_) => {
-                        // Views behind the menu lose a press or hover they held.
-                        let control = self.surface.control();
-                        self.pointer.cancel(&mut self.tree, control.as_ref());
-                        self.tree.menus.press(position)
-                    }
+                    crate::MouseKind::Down(_) => self.tree.menus.press(position),
                     crate::MouseKind::Move => self.tree.menus.hover(position),
                     _ => return Some(Handled::Yes),
                 }
@@ -1762,18 +1780,17 @@ impl AppView {
                 return Handled::Yes;
             }
         }
-        if let Some(stroke) = stroke
-            && self.keyboard.has_focused_control(&self.tree)
+        let mut handled = if let Some(stroke) = stroke
             && nsh_core::input::presses_focused_control(stroke.key, stroke.modifiers)
+            && self.keyboard.key_focus(&self.tree).control
         {
-            return self.keyboard.action(
+            self.keyboard.action(
                 crate::key_scheme::Action::Activate,
                 &mut self.tree,
                 &self.geometry,
                 &control,
-            );
-        }
-        let mut handled = if let Some(stroke) = stroke
+            )
+        } else if let Some(stroke) = stroke
             && ((!field_selected
                 && self.selection.copy_key(
                     key,
@@ -1793,7 +1810,8 @@ impl AppView {
                 || crate::key_scheme::arrow(stroke).is_some_and(|arrow| {
                     self.keyboard
                         .shortcut(&self.tree, arrow, repeat, command_key, &control)
-                })) {
+                }))
+        {
             Handled::Yes
         } else if let Some(stroke) = stroke
             && let Some(crate::key_scheme::Action::Search(forward)) =
@@ -1812,15 +1830,14 @@ impl AppView {
         };
         if handled == Handled::Ignored
             && let Some(stroke) = stroke
+            && let Some(crate::key_scheme::Action::Quit) = crate::key_scheme::terminal(stroke)
         {
-            if let Some(crate::key_scheme::Action::Quit) = crate::key_scheme::terminal(stroke) {
-                handled = self.keyboard.action(
-                    crate::key_scheme::Action::Quit,
-                    &mut self.tree,
-                    &self.geometry,
-                    &control,
-                );
-            }
+            handled = self.keyboard.action(
+                crate::key_scheme::Action::Quit,
+                &mut self.tree,
+                &self.geometry,
+                &control,
+            );
         }
         if handled == Handled::Yes || (selecting && !self.selection.is_active()) {
             self.surface.wake.notify();
@@ -1869,6 +1886,16 @@ impl AppView {
         control.dispatch_event(id, phase.kind(), nsh_core::EventPayload::Key(event));
     }
 
+    /// The app keeps the full viewport. Only a root that asks for
+    /// safe-area padding gives the status line its own row.
+    fn status_line_inset(&self) -> Points {
+        if self.area.height > 1 && self.tree.has_status_line() {
+            self.options.cells.height()
+        } else {
+            Points::ZERO
+        }
+    }
+
     fn apply_batch(&mut self, batch: nsh_core::MountBatch) {
         #[cfg(feature = "dev")]
         let observed = self.test.as_ref().map(|test| {
@@ -1880,6 +1907,15 @@ impl AppView {
             )
         });
         self.tree.apply(batch);
+        if std::mem::take(&mut self.tree.status_line_dirty) {
+            let bottom = self.status_line_inset();
+            if self.environment.safe_area.bottom != bottom {
+                self.environment.safe_area.bottom = bottom;
+                if let Some(control) = self.surface.control() {
+                    control.set_environment(self.environment);
+                }
+            }
+        }
         if let Some(enabled) = self.tree.perf_monitor.take() {
             self.set_fps_monitor(enabled);
         }
@@ -2032,9 +2068,13 @@ impl AppView {
             crate::key_scheme::editing(stroke, config.multiline)
         };
         if let Some(action) = action {
+            let extend = match action {
+                crate::key_scheme::EditAction::Document(_) if stroke.modifiers.alt => false,
+                _ => stroke.modifiers.shift,
+            };
             if field.edit(
                 action,
-                stroke.modifiers.shift,
+                extend,
                 crate::text_input::EditContext {
                     config,
                     events,
@@ -2276,7 +2316,7 @@ impl AppView {
             return;
         }
         let mut style = crate::CursorStyle::Default;
-        if self.focused {
+        if self.focused && !self.tree.dialogs.is_shown() && !self.tree.menus.is_open() {
             if let Some(cursor) = self.minibuffer.cursor() {
                 frame.set_cursor_position(cursor);
             } else if let Some(cursor) = self.keyboard.cursor(&self.tree, &self.geometry) {
@@ -2347,7 +2387,7 @@ impl AppView {
         advance_frame: bool,
     ) -> Option<String> {
         let started = self.perf.as_ref().map(|_| Instant::now());
-        let drawn = area;
+        let drawn = area.intersection(buffer.area);
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -2379,6 +2419,7 @@ impl AppView {
             self.pointer.cancel(&mut self.tree, control.as_ref());
             self.area = area;
             self.environment.window = self.size();
+            self.environment.safe_area.bottom = self.status_line_inset();
             if let Some(control) = control {
                 control.resize(self.size());
                 control.set_environment(self.environment);
@@ -2537,7 +2578,7 @@ impl AppView {
             }
         }
         if let Some(appearance) = self.tree.appearance.take() {
-            self.set_appearance(appearance);
+            self.app_set_appearance(appearance);
         }
         if self.appearance_changed {
             self.appearance_changed = false;
@@ -2573,9 +2614,8 @@ impl AppView {
                 }
                 now
             });
-            let page =
-                crate::palette::Ground::page(self.environment.color_scheme, capabilities.colors)
-                    .with_ramp(ramp);
+            let page = crate::palette::Ground::page(self.color_scheme(), capabilities.colors)
+                .with_ramp(ramp);
             let bands = crate::palette::Bands::new(capabilities.colors);
             let look = render::Look {
                 cells: self.options.cells,
@@ -2589,8 +2629,7 @@ impl AppView {
                 buffer,
                 area,
                 look,
-                &mut self.hits,
-                &mut self.geometry,
+                (&mut self.hits, &mut self.geometry),
             );
             let scene = crate::selection::Scene {
                 area,
@@ -2709,9 +2748,9 @@ impl AppView {
         #[cfg(feature = "dev")]
         self.diagnostics.draw(area, buffer);
         if self.options.capabilities.colors == ColorDepth::Monochrome {
-            crate::palette::strip_colors(buffer, area);
+            crate::palette::strip_colors(buffer, drawn);
         } else if self.options.capabilities.colors == ColorDepth::TrueColor {
-            crate::palette::brand_accent(buffer, area, self.environment.color_scheme);
+            crate::palette::brand_accent(buffer, drawn, self.color_scheme());
         }
         if let (Some(drawing), Some(perf)) = (drawing, &mut self.perf) {
             perf.pending.draw = drawing.elapsed();
@@ -2763,6 +2802,7 @@ impl AppView {
         self.surface.stop();
         self.tree.clear();
         self.images.clear();
+        self.environment.safe_area.bottom = Points::ZERO;
         self.hits.clear();
         self.geometry.clear();
         self.keyboard = Default::default();
@@ -2841,11 +2881,13 @@ mod tests {
 
     fn test_surface() -> (AppView, crossbeam_channel::Receiver<()>) {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let mut options = AppOptions::default();
-        options.wake = Some(Arc::new(move || {
-            let _ = tx.send(());
-        }));
-        options.cache = nsh_engine::CacheOptions::off();
+        let options = AppOptions {
+            wake: Some(Arc::new(move || {
+                let _ = tx.send(());
+            })),
+            cache: nsh_engine::CacheOptions::off(),
+            ..AppOptions::default()
+        };
         (AppView::new(options), rx)
     }
 
@@ -2994,5 +3036,26 @@ mod tests {
         );
         draw_until(&mut view, &mut terminal, &rx, "editable:true focus:enable");
         assert!(view.input_context().is_none());
+    }
+
+    use nsh_core::platform::{Appearance, ColorScheme};
+
+    /// The engine hears the terminal's background, not the appearance the
+    /// app forces over it, which it resolves itself.
+    #[test]
+    fn the_environment_keeps_the_terminals_scheme_under_the_apps() {
+        let mut view = AppView::default();
+        view.options.capabilities.background = ColorScheme::Dark;
+        for (appearance, shown) in [
+            (Appearance::Light, ColorScheme::Light),
+            (Appearance::System, ColorScheme::Dark),
+        ] {
+            view.app_set_appearance(appearance);
+            assert_eq!(view.environment.color_scheme, ColorScheme::Dark);
+            assert_eq!(view.color_scheme(), shown);
+        }
+        // The host's own, which the engine is not told of otherwise.
+        view.set_appearance(Appearance::Light);
+        assert_eq!(view.environment.color_scheme, ColorScheme::Light);
     }
 }

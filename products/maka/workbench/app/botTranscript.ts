@@ -21,9 +21,11 @@ import { signal } from 'nsh';
 import type { createHost } from './host';
 import { createBotTranscriptCore } from './botTranscriptCore';
 
-export type { BotTranscriptMessage } from './botTranscriptCore';
+export type { BotOutboxStatus, BotTranscriptMessage } from './botTranscriptCore';
 export {
   botChatHidesRow,
+  resolveBotHiddenTailAnchorKey,
+  botTurnActivity,
   botTurnEnding,
   reportedWorker,
 } from './botTranscriptCore';
@@ -49,9 +51,19 @@ export function createBotTranscript(
     /** `unknown` until the Host answers; Chat must not treat unknown as ordinary. */
     identity: () => (version(), known(), core.identity()),
     whenIdentified: core.whenIdentified,
+    outboxStatus: () => (version(), core.outboxStatus()),
     forTurn: (turnId: string) => (version(), core.forTurn(turnId)),
     turns: () => (version(), core.turns()),
     latest: () => (version(), core.latest()),
+    hasMoreBefore: () => (version(), core.hasMoreBefore()),
+    loadOlder: () => core.loadOlder(),
+    ensureTurnLoaded: (
+      turnId: string,
+      options?: { isActive?: () => boolean; stopBefore?: number },
+    ) => core.ensureTurnLoaded(turnId, options),
+    ensureCoveredBefore: (timestamp: number, options?: { isActive?: () => boolean }) =>
+      core.ensureCoveredBefore(timestamp, options),
+    applyChoiceResolution: core.applyChoiceResolution,
     close: () => core.close(),
   };
 }

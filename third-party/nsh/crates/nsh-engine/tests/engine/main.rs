@@ -7,11 +7,14 @@
 //! --test engine bench_components -- --ignored --nocapture
 //! --test-threads=1` (or `bench_gallery_scroll`, `bench_local_pump`).
 
+use std::time::{Duration, Instant};
+
 use crossbeam_channel::Sender;
 use nsh_core::MountBatch;
 use nsh_engine::MountSink;
 
 mod assets;
+mod base_writes;
 mod canvas;
 mod class_bench;
 mod clock;
@@ -45,6 +48,7 @@ mod list;
 mod list_bench;
 mod login_item;
 mod logs;
+mod media_session;
 mod menu_hold;
 mod native;
 mod net;
@@ -53,10 +57,13 @@ mod open_url;
 mod package;
 mod parity;
 mod platform;
+mod plot;
 mod process;
 mod pump_bench;
+mod resizable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rich_editor_paste;
+mod roving;
 mod runtime;
 mod rust_animation;
 mod rust_app;
@@ -72,6 +79,7 @@ mod rust_scrolling;
 mod rust_styles;
 mod rust_touch;
 mod shader;
+mod share_text;
 mod shutdown;
 mod split;
 mod split_view;
@@ -80,7 +88,10 @@ mod storage;
 mod system;
 mod test_ui;
 mod theme;
+mod tooltips;
+mod ui_scale;
 mod url_scheme;
+mod web_url_schemes;
 mod websocket;
 
 /// Hands the engine's batches to the test.
@@ -89,6 +100,18 @@ struct ChannelSink(Sender<MountBatch>);
 impl MountSink for ChannelSink {
     fn submit(&self, batch: MountBatch) {
         let _ = self.0.send(batch);
+    }
+}
+
+/// Waits until `ready`, 5 seconds at most. An app's first batch can take
+/// longer on a busy machine than a test waits for the batches after it: a
+/// test that takes what comes within a moment waits for that one first.
+#[track_caller]
+fn wait_until(ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(Instant::now() < deadline, "the app sent nothing in 5 s");
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

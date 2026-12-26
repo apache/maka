@@ -29,6 +29,7 @@ import {
   Scroll,
   signal,
   Text,
+  untracked,
   View,
   type ViewRef,
 } from 'nsh';
@@ -65,6 +66,7 @@ import {
 import { ToolReader } from './ToolReader';
 import { ProviderSearchCard } from './ProviderSearchCard';
 import { VideoViewCard } from './VideoViewCard';
+import { Presence } from 'nsh/base';
 import {
   Button,
   C,
@@ -73,15 +75,18 @@ import {
   controlHoverStyle,
   controlStyle,
   Disclosure,
+  DisclosureChevron,
   disclosureContentInset,
   disclosureTitleStyle,
   IconButton,
+  IconSwap,
   lineWidth,
+  motion,
   sheetStyle,
   textTooltip,
 } from './ui';
 import { delayed } from './delayed';
-import { LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
+import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { toolActivitySummary, type ToolActivity } from './toolActivity';
 import { Icon } from './Icon';
 import { viewRuntimeContext } from './plugins/viewContext';
@@ -136,6 +141,11 @@ const statusIcons = {
 function Status(props: { label: string; kind?: StatusKind }) {
   const active = () => props.kind === 'preparing' || props.kind === 'running';
   const silent = () => !props.kind || props.kind === 'success' || props.kind === 'recorded';
+  // Only animate entry if mounted silent first; historical/remounted non-silent rows stay still.
+  const animateEntry = signal(untracked(silent));
+  effect(() => {
+    if (silent()) animateEntry.set(true);
+  });
   const color = () =>
     props.kind === 'error'
       ? C.danger
@@ -144,7 +154,8 @@ function Status(props: { label: string; kind?: StatusKind }) {
         : C.muted;
   return (
     <View
-      accessible={!active() && !silent()}
+      accessible={!silent()}
+      role={active() ? 'progressbar' : undefined}
       accessibilityLabel={props.label}
       tooltip={silent() ? undefined : textTooltip(() => props.label)}
       style={{
@@ -155,14 +166,43 @@ function Status(props: { label: string; kind?: StatusKind }) {
         flexShrink: 0,
       }}
     >
-      <If when={!silent()}>
+      <Presence
+        when={!silent()}
+        class={
+          platform.idiom === 'terminal'
+            ? undefined
+            : `transition-[opacity,transform] duration-${motion.indicatorIn} ease-in-out motion-reduce:transition-none`
+        }
+        startingClass={
+          platform.idiom === 'terminal' || !animateEntry() ? undefined : 'opacity-0 scale-[0.75]'
+        }
+        endingClass={
+          platform.idiom === 'terminal'
+            ? undefined
+            : `opacity-0 scale-[0.75] duration-${motion.indicatorOut}`
+        }
+      >
         <If
-          when={active()}
-          else={<Icon name={statusIcons[props.kind as keyof typeof statusIcons]} color={color()} />}
+          when={active() || props.kind === 'error' || props.kind === 'rejected'}
+          else={
+            <IconSwap
+              name={
+                statusIcons[(props.kind as keyof typeof statusIcons) ?? 'pending'] ??
+                'statusPending'
+              }
+              color={color()}
+            />
+          }
         >
-          <LoadingIndicator label={props.label} color={color()} />
+          <AgentLoader
+            state={() => (active() ? 'working' : 'error')}
+            size={14}
+            surface={() => C.panel}
+            color={() => (active() ? C.text : color())}
+            nudgeY={0}
+          />
         </If>
-      </If>
+      </Presence>
     </View>
   );
 }
@@ -447,7 +487,7 @@ function Field(props: {
             focusStyle={controlFocusStyle()}
           >
             <Icon name="terminal" size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('View terminal')}</Text>
+            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('View output')}</Text>
           </Button>
         </If>
         <If
@@ -849,7 +889,7 @@ export function ToolCard(props: {
             <ShimmerText text={title()} style={captionTextStyle} />
           </If>
           <If when={platform.idiom !== 'terminal'}>
-            <Icon name={props.expanded() ? 'down' : 'right'} size={12} color={C.muted} />
+            <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
           </If>
         </View>
       </Disclosure>

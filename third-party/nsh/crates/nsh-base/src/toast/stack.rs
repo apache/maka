@@ -200,11 +200,24 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
     view()
         .relative()
         .style_with(move |s| s.h(height()))
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_enter(move |_: &MouseEvent| {
+            if untracked(any) {
+                hovered.set(true);
+            }
+        })
+        .on_mouse_move(move |_: &MouseEvent| {
+            if untracked(any) && !hovered.get_untracked() {
+                hovered.set(true);
+            }
+        })
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         // Observed, never claimed: the toasts' presses and swipes go on.
         .on_touch(move |e: &TouchEvent| match e.phase {
-            TouchPhase::Start => touched.set(true),
+            TouchPhase::Start => {
+                if untracked(any) {
+                    touched.set(true);
+                }
+            }
             TouchPhase::End | TouchPhase::Cancel => touched.set(false),
             TouchPhase::Move => {}
         })
@@ -233,6 +246,10 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
             cleanup(move || {
                 let _ = items.try_get().map(|mut v| {
                     v.retain(|i| i.key != key);
+                    if v.is_empty() {
+                        let _ = hovered.try_set(false);
+                        let _ = touched.try_set(false);
+                    }
                     items.try_set(v);
                 });
             });
@@ -328,8 +345,8 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
 }
 
 /// A terminal's stack: its newest toast on the status line
-/// ([`crate::status_line`]), the bottom row, which a newer one takes over
-/// and which a hint (a tooltip) gets back once no toast is left. Nothing
+/// ([`crate::status_line`]), the bottom row, which a newer one takes over.
+/// The mounted row keeps its place in the root's safe area. Nothing
 /// stacks, expands or moves: the others stay mounted, hidden, so the stack
 /// knows how many it holds. The stack itself takes no Cell where the app
 /// places it, and it hears Escape (not the back button) while it holds a
@@ -342,7 +359,9 @@ fn terminal_stack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
         .size_0()
         .child(
             crate::status_line::row()
-                .style_when(move || !on_line.get(), |s| s.hidden())
+                // Keep its overlay placement while empty, so the root's
+                // safe area stays put as toasts come and go.
+                .style_when(move || !on_line.get(), |s| s.invisible())
                 .children_each(props.children, move |child, at| {
                     held.update(|n| *n += 1);
                     cleanup(move || {

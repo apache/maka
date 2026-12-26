@@ -30,7 +30,7 @@ import {
   View,
   type InputRef,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { hasOpenModalSurface } from './ModalDialog';
@@ -571,7 +571,7 @@ export function GitHubThreadCard(props: {
                     backgroundColor: C.card,
                   }}
                 >
-                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 14, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     {tr('Outdated')}
                   </Text>
                 </View>

@@ -19,6 +19,10 @@
 //! its last: each row has a slot, its text and the room of the blocks
 //! beside it, so the rows' tops, the scrolling and everything placed by
 //! rows count them, while a row's own top and height stay its text's.
+//!
+//! A very long row (a minified file's one line) draws its first
+//! [`DRAWN_CHARS`] characters, and an edit in a very long wrapped line wraps
+//! again only the rows around it, so neither costs what the line is long.
 
 use std::{
     cell::{Cell, RefCell},
@@ -35,7 +39,7 @@ use super::{
     buffer::{Bias, Buffer, Change, LineSpan, map_offset},
     diagnostics::{self, Mark},
     fold::FoldRange,
-    line_break::text_break,
+    line_break::{self, text_break},
     state::Font,
     types::RowLayout,
 };
@@ -107,6 +111,33 @@ pub(crate) struct Row {
 /// row of a long text takes tens of milliseconds.
 const EAGER_ROWS: usize = 20_000;
 
+/// How many characters of a row are laid out and drawn (Monaco's
+/// `stopRenderingLineAfter`). The rest stays in the text: it is selected,
+/// copied, searched and edited as any other, and everything placed past the
+/// cut is placed at it. Text engines lay a row out whole, so without a cut a
+/// line of a million characters takes seconds.
+pub(crate) const DRAWN_CHARS: usize = 10_000;
+
+/// A place further into its row than this (in bytes) is looked up among the
+/// row's x's, kept from the last one asked for, rather than measured from the
+/// row's start: a search has hundreds of matches on a very long row.
+const LONG_ROW: usize = 1_000;
+
+/// What stands after a row's text where [`DRAWN_CHARS`] cut it.
+pub(crate) const CUT_MARK: &str = " ⋯ ";
+
+/// A wrapped line longer than this (in bytes) is wrapped again around an edit
+/// only ([`DisplayMap::rewrap`]); wrapping a shorter one whole is quick.
+const LONG_LINE: usize = 10_000;
+
+/// The x of the units of one row: where each starts (a byte offset of the
+/// text) and its x, the indent left out, with the drawn text's end last.
+#[derive(Default)]
+struct LongRow {
+    row: usize,
+    starts: Vec<(usize, f32)>,
+}
+
 /// The text laid out in display rows.
 pub(crate) struct DisplayMap {
     fonts: Fonts,
@@ -133,6 +164,9 @@ pub(crate) struct DisplayMap {
     /// The text the rows were laid out from, for measuring rows lazily (a
     /// rope's clone shares its chunks).
     rope: Rope,
+    /// The x of each unit of the last row longer than [`LONG_ROW`] that was
+    /// asked for one, until the rows change ([`Self::x_in_row`]).
+    long_row: RefCell<LongRow>,
     /// A line's text while it is wrapped, reused.
     scratch: String,
     /// A setting changed since the last rebuild: an edit lays everything
@@ -174,6 +208,7 @@ impl DisplayMap {
             widths: RefCell::new(vec![0.0]),
             widest: Cell::new(Some(0.0)),
             rope: Rope::new(),
+            long_row: RefCell::default(),
             scratch: String::new(),
             dirty: false,
             cells: false,
@@ -564,6 +599,7 @@ impl DisplayMap {
         *self.widths.get_mut() = laid.widths;
         self.line_rows = laid.line_rows;
         self.widest.set(None);
+        self.long_row.get_mut().starts.clear();
         self.rope = rope.clone();
         self.dirty = false;
         self.build_tops();
@@ -572,7 +608,8 @@ impl DisplayMap {
     /// Lays out again only the lines of `span` (`LineSpan` from the
     /// buffer), shifting the rows after it; folds whose lines changed are
     /// dropped (their lines show again), those after the span shifted.
-    pub(crate) fn edited(&mut self, buffer: &Buffer, span: LineSpan) {
+    /// `changes` are the edit's.
+    pub(crate) fn edited(&mut self, buffer: &Buffer, span: LineSpan, changes: &[Change]) {
         let rope = buffer.rope();
         let old_lines = self.line_rows.len();
         let LineSpan {
@@ -612,31 +649,40 @@ impl DisplayMap {
 
         // Neither `a` nor `b` is hidden: folds kept end before the span or
         // start after it, and folds do not overlap.
-        let r0 = self.line_rows[a];
-        let r1 = if b < old_lines {
+        let mut r0 = self.line_rows[a];
+        let mut r1 = if b < old_lines {
             self.line_rows[b]
         } else {
             self.rows.len()
         };
         let new_b = shift(b, delta);
-        let byte_delta = if r1 < self.rows.len() {
+        let mut byte_delta = if r1 < self.rows.len() {
             buffer.line_start(new_b) as isize - self.rows[r1].range.start as isize
         } else {
             0
         };
 
-        let mut laid = Laid::default();
-        layout_lines(
-            &self.fonts,
-            self.wrap_width,
-            rope,
-            a..new_b,
-            buffer.line_start(a),
-            &[],
-            r0,
-            &mut laid,
-            &mut self.scratch,
-        );
+        let laid = match self.rewrap(buffer, a..b, new_b, r0..r1, changes) {
+            Some((rows, moved, laid)) => {
+                (r0, r1, byte_delta) = (rows.start, rows.end, moved);
+                laid
+            }
+            None => {
+                let mut laid = Laid::default();
+                layout_lines(
+                    &self.fonts,
+                    self.wrap_width,
+                    rope,
+                    a..new_b,
+                    buffer.line_start(a),
+                    &[],
+                    r0,
+                    &mut laid,
+                    &mut self.scratch,
+                );
+                laid
+            }
+        };
         let old_rows = self.rows.len();
         let new_rows = laid.rows.len();
         let row_delta = new_rows as isize - (r1 - r0) as isize;
@@ -660,6 +706,94 @@ impl DisplayMap {
         self.update_tops(r0, r1 - r0, new_rows);
     }
 
+    /// Wraps a very long line again around an edit in it (`changes`): the
+    /// rows laid out again, which take the place of the rows returned (some
+    /// of the line's `rows`), and how far the text after them moved. The rows
+    /// before keep their breaks, as those depend on nothing past them, and so
+    /// do the rows from the first one after the edit that starts where a row
+    /// did (a sum of widths rounds by where it starts, so a word that exactly
+    /// fills a row can break otherwise than when the line is wrapped whole).
+    /// `None` where the whole line has to be wrapped: lines `old` are
+    /// more than one, or are not one line up to `new_end`, the line is short,
+    /// or something else than its text decides its breaks (labels, fonts, its
+    /// indentation, whether it is ASCII).
+    fn rewrap(
+        &mut self,
+        buffer: &Buffer,
+        old: Range<usize>,
+        new_end: usize,
+        rows: Range<usize>,
+        changes: &[Change],
+    ) -> Option<(Range<usize>, isize, Laid)> {
+        let width = self.wrap_width?;
+        let line = old.start;
+        if old.len() != 1
+            || new_end != line + 1
+            || !self.fonts.runs.is_empty()
+            || !self.fonts.replaced.is_empty()
+        {
+            return None;
+        }
+        let start = buffer.line_start(line);
+        let new_len = buffer.line_end(line) - start;
+        let old_len = self.rows[rows.end - 1].range.end - self.rows[rows.start].range.start;
+        if new_len.min(old_len) <= LONG_LINE || self.rows[rows.start].range.start != start {
+            return None;
+        }
+        let edited = changed_range(changes)?;
+        let moved = new_len as isize - old_len as isize;
+        let mut text = std::mem::take(&mut self.scratch);
+        read_into(buffer.rope(), start..start + new_len, &mut text);
+        let ascii = text.is_ascii();
+        let was_ascii = self
+            .rope
+            .byte_slice(start..start + old_len)
+            .chunks()
+            .all(str::is_ascii);
+        if ascii != was_ascii || edited.start <= start + leading_blanks(&text) {
+            self.scratch = text;
+            return None;
+        }
+        // The edit can let what starts its row fit on the row before; one
+        // row more is before anything it can reach.
+        let line_rows = &self.rows[rows.clone()];
+        let at = line_rows.partition_point(|row| row.range.start <= edited.start);
+        let from = at.saturating_sub(3);
+        let first = line_rows[from].range.start - start;
+        // Past the context a break looks at before its row, a row starting
+        // where one did is followed by the same rows.
+        let settled = edited.end + line_break::BREAK_CONTEXT;
+        let mut to = at;
+        let mut laid = Laid::default();
+        laid.line_rows.push(rows.start);
+        let mut stopped = false;
+        wrap_line(
+            &self.fonts,
+            width,
+            line,
+            start,
+            &text,
+            first,
+            &mut |offset| {
+                if start + offset < settled {
+                    return false;
+                }
+                let was = shift(start + offset, -moved);
+                while line_rows.get(to).is_some_and(|row| row.range.start < was) {
+                    to += 1;
+                }
+                stopped = line_rows.get(to).is_some_and(|row| row.range.start == was);
+                stopped
+            },
+            &mut laid,
+        );
+        if !stopped {
+            to = line_rows.len();
+        }
+        self.scratch = text;
+        Some((rows.start + from..rows.start + to, moved, laid))
+    }
+
     /// Splices `new_widths` into `self.widths[r0..r1]` while keeping
     /// `self.widest` cached when possible:
     /// - Crossing from lazy (`> EAGER_ROWS`) into eager (`<= EAGER_ROWS`)
@@ -676,6 +810,7 @@ impl DisplayMap {
         r1: usize,
         new_widths: Vec<f32>,
     ) {
+        self.long_row.get_mut().starts.clear();
         let new_rows = new_widths.len();
         let prev_widest = self.widest.get();
         let old_eager = old_rows <= EAGER_ROWS;
@@ -693,22 +828,12 @@ impl DisplayMap {
         }
         let measure_new = new_eager || (removed_max && new_rows <= 64);
         let mut new_max = 0.0f32;
-        for index in r0..r0 + new_rows {
-            let width = &mut widths[index];
+        for (index, width) in widths.iter_mut().enumerate().skip(r0).take(new_rows) {
             if width.is_nan() {
                 if !measure_new {
                     continue;
                 }
-                let row = &self.rows[index];
-                self.scratch.clear();
-                for chunk in rope.byte_slice(row.range.clone()).chunks() {
-                    self.scratch.push_str(chunk);
-                }
-                let last_of_line = index + 1 >= self.rows.len() || self.rows[index + 1].first;
-                *width = row.indent.0
-                    + self
-                        .fonts
-                        .row_width(row.range.start, &self.scratch, last_of_line);
+                *width = measured_row(&self.fonts, &self.rows, rope, index, &mut self.scratch);
             }
             new_max = new_max.max(*width);
         }
@@ -1032,7 +1157,13 @@ impl DisplayMap {
 
     /// Whether `row` is the last display row of its buffer line.
     fn row_is_last_of_line(&self, row: usize) -> bool {
-        row + 1 >= self.rows.len() || self.rows[row + 1].first
+        is_last_of_line(&self.rows, row)
+    }
+
+    /// The part of display row `row`'s text that is laid out and drawn: all
+    /// of it, or a very long row's first [`DRAWN_CHARS`] characters.
+    pub(crate) fn drawn(&self, buffer: &Buffer, row: usize) -> Range<usize> {
+        drawn_range(&self.fonts, buffer.rope(), &self.row(row).range)
     }
 
     /// The row's text as shown: tabs as spaces and replaced ranges left
@@ -1040,14 +1171,14 @@ impl DisplayMap {
     /// decorations, matches) into ranges of this string and puts the
     /// labels in.
     pub(crate) fn row_text(&self, buffer: &Buffer, row: usize) -> RowText {
-        let range = self.row(row).range.clone();
+        let range = self.drawn(buffer, row);
         let source = slice_text(buffer.rope(), range.clone());
         let mut text = String::with_capacity(source.len());
         let mut swaps = Vec::new();
         let mut labels = Vec::new();
         let mut faced = self.fonts.from(range.start);
         let mut x = 0.0;
-        let include_end = self.row_is_last_of_line(row);
+        let include_end = range.end == self.row(row).range.end && self.row_is_last_of_line(row);
         for (at, unit, label) in units(&source, range.start, &self.fonts.replaced, include_end) {
             let buffer_range = range.start + at..range.start + at + unit.len();
             if let Some(label) = label {
@@ -1101,21 +1232,30 @@ impl DisplayMap {
     /// The display row `offset` is on and its x there (see
     /// [`RowLayout::locate`]).
     pub(crate) fn locate(&self, buffer: &Buffer, offset: usize) -> (usize, Points) {
-        let rope = buffer.rope();
+        let (row, offset) = self.place(buffer, offset);
+        (row, self.x_in_row(buffer.rope(), row, offset))
+    }
+
+    /// The display row `offset` is on.
+    pub(crate) fn row_of(&self, buffer: &Buffer, offset: usize) -> usize {
+        self.place(buffer, offset).0
+    }
+
+    /// The display row `offset` is on and where it is in it: itself, or the
+    /// row's end when a fold hides it.
+    fn place(&self, buffer: &Buffer, offset: usize) -> (usize, usize) {
         let offset = buffer.clip(offset);
         let line = buffer.line_of(offset).min(self.line_rows.len() - 1);
         if let Some(fold) = self.hiding_fold(line) {
             let row = self.line_rows[fold.start];
-            let end = self.rows[row].range.end;
-            return (row, self.x_in_row(rope, row, end));
+            return (row, self.rows[row].range.end);
         }
         let first = self.line_rows[line];
         let count = self.rows[first..]
             .partition_point(|row| row.line == line)
             .max(1);
         let at = self.rows[first..first + count].partition_point(|row| row.range.start <= offset);
-        let row = first + at.saturating_sub(1);
-        (row, self.x_in_row(rope, row, offset))
+        (first + at.saturating_sub(1), offset)
     }
 
     /// The offset in display row `row` nearest to `x` (see
@@ -1124,12 +1264,13 @@ impl DisplayMap {
     pub(crate) fn offset_at(&self, buffer: &Buffer, row: usize, x: Points) -> usize {
         let index = row.min(self.rows.len() - 1);
         let row = &self.rows[index];
-        let text = slice_text(buffer.rope(), row.range.clone());
+        let drawn = self.drawn(buffer, index);
+        let text = slice_text(buffer.rope(), drawn.clone());
         let target = x.0 - row.indent.0;
         let mut faced = self.fonts.from(row.range.start);
         let mut cx = 0.0;
         let mut last = None;
-        let include_end = self.row_is_last_of_line(index);
+        let include_end = drawn.end == row.range.end && self.row_is_last_of_line(index);
         // A label is one unit: a press is before or after it.
         for (at, unit, label) in units(&text, row.range.start, &self.fonts.replaced, include_end) {
             let width = match label {
@@ -1151,7 +1292,7 @@ impl DisplayMap {
             .is_some_and(|next| next.line == row.line && !next.first);
         match last {
             Some(at) if wraps => row.range.start + at,
-            _ => row.range.end,
+            _ => drawn.end,
         }
     }
 
@@ -1165,25 +1306,45 @@ impl DisplayMap {
         let mut text = String::new();
         let mut widest = 0.0f32;
         let eager = self.rows.len() <= EAGER_ROWS;
-        for (index, (row, width)) in self.rows.iter().zip(widths.iter_mut()).enumerate() {
+        for (index, width) in widths.iter_mut().enumerate() {
             if width.is_nan() {
                 if !eager {
                     // Measured once shown (`measure_rows`).
                     continue;
                 }
-                text.clear();
-                for chunk in self.rope.byte_slice(row.range.clone()).chunks() {
-                    text.push_str(chunk);
-                }
-                *width = row.indent.0
-                    + self
-                        .fonts
-                        .row_width(row.range.start, &text, self.row_is_last_of_line(index));
+                *width = measured_row(&self.fonts, &self.rows, &self.rope, index, &mut text);
             }
             widest = widest.max(*width);
         }
         self.widest.set(Some(widest));
         Points(widest)
+    }
+
+    /// Each row's cached width equals its text's measured width (its indent
+    /// included), and `widest_row` agrees with the widest measured row
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) fn assert_widths_measured(&self, buffer: &Buffer) {
+        let mut widest = 0.0f32;
+        {
+            let widths = self.widths.borrow();
+            let mut text = String::new();
+            for (index, (row, &width)) in self.rows.iter().zip(widths.iter()).enumerate() {
+                let measured =
+                    measured_row(&self.fonts, &self.rows, buffer.rope(), index, &mut text);
+                assert!(
+                    (width - measured).abs() < 1e-3,
+                    "{:?} of {text:?}: {width} wide, measures {measured}",
+                    row.range
+                );
+                widest = widest.max(measured);
+            }
+        }
+        let widest_row = self.widest_row().0;
+        assert!(
+            (widest_row - widest).abs() < 1e-3,
+            "widest_row is {widest_row}, the widest measured row is {widest}"
+        );
     }
 
     /// Measures rows `range` (those shown) of a text whose widths are
@@ -1201,15 +1362,7 @@ impl DisplayMap {
             if !width.is_nan() {
                 continue;
             }
-            let row = &self.rows[index];
-            text.clear();
-            for chunk in self.rope.byte_slice(row.range.clone()).chunks() {
-                text.push_str(chunk);
-            }
-            *width = row.indent.0
-                + self
-                    .fonts
-                    .row_width(row.range.start, &text, self.row_is_last_of_line(index));
+            *width = measured_row(&self.fonts, &self.rows, &self.rope, index, &mut text);
             if let Some(widest) = self.widest.get()
                 && *width > widest
             {
@@ -1271,10 +1424,12 @@ impl DisplayMap {
         self.x_in_row(buffer.rope(), row, offset)
     }
 
-    /// The x of `offset` (clamped to the row) in row `row`.
-    fn x_in_row(&self, rope: &Rope, row: usize, offset: usize) -> Points {
-        let row = &self.rows[row];
-        let mut end = offset.clamp(row.range.start, row.range.end);
+    /// The x of `offset` (clamped to the row, and to what of it is drawn) in
+    /// row `row`.
+    fn x_in_row(&self, rope: &Rope, index: usize, offset: usize) -> Points {
+        let row = &self.rows[index];
+        let drawn = drawn_range(&self.fonts, rope, &row.range);
+        let mut end = offset.clamp(drawn.start, drawn.end);
         // Inside a replaced range: at its label's start.
         let after = self.fonts.replaced.partition_point(|m| m.range.start < end);
         if let Some(m) = after.checked_sub(1).map(|i| &self.fonts.replaced[i])
@@ -1284,8 +1439,49 @@ impl DisplayMap {
         }
         let end = end.min(rope.len_bytes());
         let start = row.range.start.min(end);
+        if end - start > LONG_ROW
+            && let Some(x) = self.x_in_long_row(rope, index, drawn, end)
+        {
+            return Points(row.indent.0 + x);
+        }
         let text = slice_text(rope, start..end);
         Points(row.indent.0 + self.fonts.run_width(start, &text))
+    }
+
+    /// The x of `offset` in row `row` (its indent left out), whose `drawn`
+    /// text is long, from the x's kept of it; `None` when no unit starts
+    /// there.
+    #[cold]
+    fn x_in_long_row(
+        &self,
+        rope: &Rope,
+        row: usize,
+        drawn: Range<usize>,
+        offset: usize,
+    ) -> Option<f32> {
+        let mut long = self.long_row.borrow_mut();
+        if long.row != row || long.starts.is_empty() {
+            long.row = row;
+            long.starts.clear();
+            let text = slice_text(rope, drawn.clone());
+            let mut faced = self.fonts.from(drawn.start);
+            let mut x = 0.0;
+            for (at, unit, label) in units(&text, drawn.start, &self.fonts.replaced, false) {
+                let at = drawn.start + at;
+                long.starts.push((at, x));
+                x += match label {
+                    Some(label) => label.width,
+                    None => faced.advance(at, unit, x),
+                };
+            }
+            long.starts.push((drawn.end, x));
+        }
+        let starts = &long.starts;
+        // The first of the units starting there: a label between two
+        // characters comes after the offset it is at.
+        let at = starts.partition_point(|(start, _)| *start < offset);
+        let (start, x) = *starts.get(at)?;
+        (start == offset).then_some(x)
     }
 
     /// The whitespace display row `row` shows (`showWhitespaces`): each run
@@ -1293,13 +1489,14 @@ impl DisplayMap {
     /// and how wide it is.
     pub(crate) fn whitespace(&self, buffer: &Buffer, row: usize) -> Vec<Whitespace> {
         let info = self.row(row);
-        let text = slice_text(buffer.rope(), info.range.clone());
+        let drawn = self.drawn(buffer, row);
+        let text = slice_text(buffer.rope(), drawn.clone());
         let mut out: Vec<Whitespace> = Vec::new();
         let mut x = 0.0;
         // The previous grapheme was a space: a space extends its run.
         let mut after_space = false;
         let mut faced = self.fonts.from(info.range.start);
-        let include_end = self.row_is_last_of_line(row);
+        let include_end = drawn.end == info.range.end && self.row_is_last_of_line(row);
         for (at, unit, label) in units(&text, info.range.start, &self.fonts.replaced, include_end) {
             if let Some(label) = label {
                 after_space = false;
@@ -1360,7 +1557,7 @@ pub(crate) struct RowText {
     /// The text: the row's, with every tab as spaces and without its
     /// replaced ranges.
     pub(crate) text: String,
-    /// The buffer range the row shows.
+    /// The buffer range the row shows ([`DisplayMap::drawn`]).
     pub(crate) range: Range<usize>,
     /// The tabs and replaced ranges, in order: the only text whose
     /// display length differs.
@@ -1513,15 +1710,107 @@ fn layout_lines(
                 out.widths.push(f32::NAN);
             }
             Some(width) => {
-                scratch.clear();
-                for chunk in rope.byte_slice(range.clone()).chunks() {
-                    scratch.push_str(chunk);
-                }
-                wrap_line(fonts, width, line, range.start, scratch, out);
+                read_into(rope, range.clone(), scratch);
+                let start = range.start;
+                wrap_line(fonts, width, line, start, scratch, 0, &mut |_| false, out);
             }
         }
         line += 1;
     }
+}
+
+/// Whether `row` is the last of `rows` that shows its line.
+fn is_last_of_line(rows: &[Row], row: usize) -> bool {
+    rows.get(row + 1).is_none_or(|next| next.first)
+}
+
+/// The width of row `index` of `rows`, laid out from `rope`: its indent, its
+/// text as drawn and the mark after a cut. `text` is reused.
+fn measured_row(fonts: &Fonts, rows: &[Row], rope: &Rope, index: usize, text: &mut String) -> f32 {
+    let row = &rows[index];
+    let drawn = drawn_range(fonts, rope, &row.range);
+    let whole = drawn.end == row.range.end;
+    read_into(rope, drawn, text);
+    let include_end = whole && is_last_of_line(rows, index);
+    let width = row.indent.0 + fonts.row_width(row.range.start, text, include_end);
+    match whole {
+        true => width,
+        false => width + fonts.base.run_width(CUT_MARK),
+    }
+}
+
+/// The part of a row's `range` that is laid out and drawn
+/// ([`DisplayMap::drawn`]).
+fn drawn_range(fonts: &Fonts, rope: &Rope, range: &Range<usize>) -> Range<usize> {
+    if range.len() <= DRAWN_CHARS {
+        return range.clone();
+    }
+    range.start..cut_of(fonts, rope, range)
+}
+
+/// Where a row of more than [`DRAWN_CHARS`] bytes is cut, or its end: after
+/// that many characters as shown, between graphemes. A replaced range is one
+/// of them, its label, however long its text is.
+#[cold]
+fn cut_of(fonts: &Fonts, rope: &Rope, range: &Range<usize>) -> usize {
+    /// How far a grapheme's start is looked for.
+    const REACH: usize = 64;
+    let end = range.end.min(rope.len_bytes());
+    let labels = &fonts.replaced;
+    let labels = &labels[labels.partition_point(|m| m.range.start < range.start)..];
+    // The text after the labels passed, and how much of it is drawn.
+    let mut from = rope.byte_to_char(range.start.min(end));
+    let mut left = DRAWN_CHARS;
+    for label in labels.iter().take_while(|m| m.range.end <= end) {
+        let before = rope.byte_to_char(label.range.start) - from;
+        if before >= left {
+            break;
+        }
+        left -= before + 1;
+        from = rope.byte_to_char(label.range.end);
+    }
+    let last = rope.byte_to_char(end);
+    let at = from + left;
+    if at >= last {
+        return range.end;
+    }
+    let cut = rope.char_to_byte(at);
+    let near = rope.char_to_byte(at.saturating_sub(REACH).max(from));
+    let around = slice_text(rope, near..rope.char_to_byte((at + REACH).min(last)));
+    around
+        .grapheme_indices(true)
+        .map(|(offset, _)| near + offset)
+        .take_while(|&offset| offset <= cut)
+        .last()
+        .filter(|&offset| offset > near)
+        .unwrap_or(cut)
+}
+
+/// What `changes` replaced, as a range of the text after them; `None` for no
+/// change.
+fn changed_range(changes: &[Change]) -> Option<Range<usize>> {
+    let mut all: Option<Range<usize>> = None;
+    for change in changes {
+        let Range { start, end } = change.range;
+        let new_end = start + change.new_len;
+        all = Some(match all {
+            None => start..new_end,
+            Some(all) if all.end <= start => all.start..new_end,
+            Some(all) => {
+                let moved = match all.end >= end {
+                    true => all.end - (end - start) + change.new_len,
+                    false => new_end,
+                };
+                all.start.min(start)..moved
+            }
+        });
+    }
+    all
+}
+
+/// The bytes of the blanks `line` starts with.
+fn leading_blanks(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
 }
 
 /// The lines of a rope from a line's start on, as byte ranges without
@@ -1594,29 +1883,45 @@ impl Iterator for LineRanges<'_> {
 /// splits (its label is one unit, broken around as an object replacement
 /// character, [`last_break`]). Continuation rows start at the line's
 /// indentation unless that is over half the width.
-fn wrap_line(fonts: &Fonts, width: Points, line: usize, start: usize, text: &str, out: &mut Laid) {
+///
+/// The rows are laid out from the one starting `from` bytes into the line (0:
+/// all of them) until `stop` says so of the start of the next.
+#[allow(clippy::too_many_arguments)]
+fn wrap_line(
+    fonts: &Fonts,
+    width: Points,
+    line: usize,
+    start: usize,
+    text: &str,
+    from: usize,
+    stop: &mut dyn FnMut(usize) -> bool,
+    out: &mut Laid,
+) {
     if text.is_ascii() {
-        wrap::<true>(fonts, width, line, start, text, out);
+        wrap::<true>(fonts, width, line, start, text, from, stop, out);
     } else {
-        wrap::<false>(fonts, width, line, start, text, out);
+        wrap::<false>(fonts, width, line, start, text, from, stop, out);
     }
 }
 
 /// [`wrap_line`] for an ASCII line (`ASCII`) or another: a copy each, so
 /// the loop over an ASCII line's graphemes carries nothing of the search
 /// other lines need.
+#[allow(clippy::too_many_arguments)]
 fn wrap<const ASCII: bool>(
     fonts: &Fonts,
     width: Points,
     line: usize,
     start: usize,
     text: &str,
+    from: usize,
+    stop: &mut dyn FnMut(usize) -> bool,
     out: &mut Laid,
 ) {
     let width = width.0.max(1.0);
-    let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+    let lead = leading_blanks(text);
     let lead_width = fonts.run_width(start, &text[..lead]);
-    let mut faced = fonts.from(start);
+    let mut faced = fonts.from(start + from);
     let indent = if lead_width > width / 2.0 {
         0.0
     } else {
@@ -1632,18 +1937,19 @@ fn wrap<const ASCII: bool>(
         out.widths.push(row_indent + row_width);
     };
 
-    let mut row_start = 0;
-    let mut row_indent = 0.0;
-    let mut available = width;
+    let mut row_start = from;
+    let mut row_indent = if from == 0 { 0.0 } else { indent };
+    let mut available = width - row_indent;
     let mut x = 0.0;
     let ascii = ASCII;
     // An ASCII line's last break opportunity: after the last whitespace, and
     // the x there. Other lines look for theirs when a row overflows
     // ([`last_break`]): most lines fit, and pay nothing for it.
     let mut break_at: Option<(usize, f32)> = None;
-    let mut at_offset = 0;
+    let mut at_offset = from;
     let mut at_start_x = 0.0;
-    for (at, unit, label) in Units::new(text, ascii, start, &fonts.replaced, true) {
+    for (at, unit, label) in Units::new(&text[from..], ascii, start + from, &fonts.replaced, true) {
+        let at = from + at;
         if at != at_offset {
             at_offset = at;
             at_start_x = x;
@@ -1664,6 +1970,9 @@ fn wrap<const ASCII: bool>(
             };
             let (end, end_x) = found.unwrap_or((at, at_start_x));
             push(row_start..end, row_indent, end_x);
+            if stop(end) {
+                return;
+            }
             // The new row starts at `end`: what lies before `at` moves
             // along, and a tab among it advances from the new start.
             let moved = &text[end..at];
@@ -1745,19 +2054,22 @@ fn last_break(
     let last = replaced.partition_point(|m| m.range.start <= start + at);
     let mut labels = replaced[first..last]
         .iter()
-        .filter(|m| !m.range.is_empty() && m.range.end <= start + text.len())
+        .filter(|m| m.range.end <= start + text.len())
         .map(|m| m.range.start - start..m.range.end - start)
         .rev()
         .peekable();
     let mut bound = at;
     let mut inclusive = true;
-    // The unit at `at` is a label: the break before it is its own.
-    if let Some(label) = labels.next_if(|label| label.start == at) {
+    // A replacing label starting at `at`: the break before it is its own.
+    if let Some(label) = labels.next_if(|label| label.start == at && !label.is_empty()) {
         if at > floor && breaks_before_label(text, label) {
             return Some(at);
         }
         inclusive = false;
     }
+    // Inline (empty-range) labels at `at` bound `units`'s grapheme runs
+    // without replacing text or suppressing breaks at `at`.
+    while labels.next_if(|label| label.start == at).is_some() {}
     // Most rows of CJK text overflow between two ideographs, a break that
     // needs no context: UAX #14 always breaks between them, and they never
     // share a grapheme.
@@ -1780,6 +2092,15 @@ fn last_break(
         let label = label?;
         if label.end <= floor {
             return None;
+        }
+        if label.is_empty() {
+            inclusive = inclusive || label.end < bound;
+            bound = label.start;
+            while labels
+                .next_if(|l| l.start == bound && l.is_empty())
+                .is_some()
+            {}
+            continue;
         }
         if (inclusive || label.end < bound) && breaks_after_label(text, label.clone()) {
             return Some(label.end);
@@ -2171,28 +2492,26 @@ impl<'a> Iterator for Graphemes<'a> {
 }
 
 /// The units of `text` (at byte `base` of the buffer), with their byte
-/// offsets in it: its graphemes, and each range of `replaced` (sorted, the
-/// map's) that lies whole in it as one unit with its label. A range
-/// crossing the text's start or end, or overlapping an earlier one, is not
-/// replaced here.
-fn units<'a>(text: &'a str, base: usize, replaced: &'a [Replaced], include_end: bool) -> Units<'a> {
+/// offsets in it: each of the map's non-overlapping labels lying wholly
+/// in it as one unit, and the graphemes of the text between labels.
+pub(crate) fn units<'a>(
+    text: &'a str,
+    base: usize,
+    replaced: &'a [Replaced],
+    include_end: bool,
+) -> Units<'a> {
     Units::new(text, text.is_ascii(), base, replaced, include_end)
 }
 
-struct Units<'a> {
+pub(crate) struct Units<'a> {
     text: &'a str,
     base: usize,
+    ascii: bool,
+    /// Labels can start or end between scalars of one grapheme. Segment
+    /// only the visible text between them so each byte belongs to one unit.
+    run_start: usize,
     graphemes: Graphemes<'a>,
-    /// The next grapheme kept aside while yielding empty-range labels before it.
-    pending: Option<(usize, &'a str)>,
-    /// The replaced and inline-label ranges from the next unit on.
     replaced: &'a [Replaced],
-    /// The end of the last replaced range: the graphemes before it are in
-    /// it.
-    skip_to: usize,
-    /// Whether empty-range labels at `base + text.len()` are yielded after
-    /// the last grapheme.
-    include_end: bool,
 }
 
 impl<'a> Units<'a> {
@@ -2205,14 +2524,23 @@ impl<'a> Units<'a> {
         include_end: bool,
     ) -> Self {
         let from = replaced.partition_point(|m| m.range.start < base);
+        let replaced = &replaced[from..];
+        // The map's ranges do not overlap, so their ends are sorted too.
+        // Inline labels at a wrap belong to the following row.
+        let end = base + text.len();
+        let to = replaced
+            .partition_point(|m| m.range.end <= end && (include_end || m.range.start < end));
+        let replaced = &replaced[..to];
+        let first = replaced
+            .first()
+            .map_or(text.len(), |m| m.range.start - base);
         Units {
             text,
             base,
-            graphemes: Graphemes::new(text, ascii),
-            pending: None,
-            replaced: &replaced[from..],
-            skip_to: 0,
-            include_end,
+            ascii,
+            run_start: 0,
+            graphemes: Graphemes::new(&text[..first], ascii),
+            replaced,
         }
     }
 }
@@ -2221,66 +2549,18 @@ impl<'a> Iterator for Units<'a> {
     type Item = (usize, &'a str, Option<Label>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next_grapheme = match self.pending.take() {
-            Some(g) => Some(g),
-            None => loop {
-                match self.graphemes.next() {
-                    Some((at, _)) if at < self.skip_to => continue,
-                    other => break other,
-                }
-            },
-        };
-        let (at, grapheme) = match next_grapheme {
-            Some(g) => g,
-            None => {
-                if !self.include_end {
-                    return None;
-                }
-                let end_offset = self.base + self.text.len();
-                while self
-                    .replaced
-                    .first()
-                    .is_some_and(|m| m.range.start < end_offset)
-                {
-                    self.replaced = &self.replaced[1..];
-                }
-                if let Some(m) = self.replaced.first()
-                    && m.range.start == end_offset
-                    && m.range.end == end_offset
-                {
-                    let label = m.item;
-                    self.replaced = &self.replaced[1..];
-                    return Some((self.text.len(), "", Some(label)));
-                }
-                return None;
-            }
-        };
-        let offset = self.base + at;
-        while self
-            .replaced
+        if let Some((at, grapheme)) = self.graphemes.next() {
+            return Some((self.run_start + at, grapheme, None));
+        }
+        let (label, rest) = self.replaced.split_first()?;
+        self.replaced = rest;
+        let at = label.range.start - self.base;
+        self.run_start = label.range.end - self.base;
+        let end = rest
             .first()
-            .is_some_and(|m| m.range.start < offset)
-        {
-            self.replaced = &self.replaced[1..];
-        }
-        if let Some(m) = self.replaced.first()
-            && m.range.start == offset
-        {
-            if m.range.end == offset {
-                let label = m.item;
-                self.replaced = &self.replaced[1..];
-                self.pending = Some((at, grapheme));
-                return Some((at, "", Some(label)));
-            }
-            if m.range.end <= self.base + self.text.len() {
-                let end = m.range.end - self.base;
-                let label = m.item;
-                self.replaced = &self.replaced[1..];
-                self.skip_to = end;
-                return Some((at, &self.text[at..end], Some(label)));
-            }
-        }
-        Some((at, grapheme, None))
+            .map_or(self.text.len(), |m| m.range.start - self.base);
+        self.graphemes = Graphemes::new(&self.text[self.run_start..end], self.ascii);
+        Some((at, &self.text[at..self.run_start], Some(label.item)))
     }
 }
 
@@ -2298,10 +2578,16 @@ fn slice_text(rope: &Rope, range: Range<usize>) -> String {
     let end = range.end.min(rope.len_bytes());
     let start = range.start.min(end);
     let mut text = String::with_capacity(end - start);
-    for chunk in rope.byte_slice(start..end).chunks() {
+    read_into(rope, start..end, &mut text);
+    text
+}
+
+/// Makes `text` the text of `range` of `rope`.
+fn read_into(rope: &Rope, range: Range<usize>, text: &mut String) {
+    text.clear();
+    for chunk in rope.byte_slice(range).chunks() {
         text.push_str(chunk);
     }
-    text
 }
 
 /// `folds` sorted, without empty ones, ones past the last line and ones
@@ -2379,14 +2665,14 @@ mod tests {
 
     fn edit(buffer: &mut Buffer, map: &mut DisplayMap, range: Range<usize>, text: &str) {
         let selections = Selections::default();
-        buffer.edit(
+        let changes = buffer.edit(
             vec![(range, text.to_string())],
             &selections,
             &selections,
             EditKind::Other,
         );
         let span = buffer.last_line_span().expect("a span");
-        map.edited(buffer, span);
+        map.edited(buffer, span, &changes);
     }
 
     #[test]
@@ -3023,6 +3309,7 @@ mod tests {
                 old_count: 1,
                 new_count: 1,
             },
+            &[],
         );
         assert_same_as_rebuilt(&map, &buffer);
         assert_eq!(map.row_count(), 4);
@@ -3110,6 +3397,7 @@ mod tests {
         Font {
             family: "serif".into(),
             size: px(size),
+            weight: nsh_core::element::FontWeight::NORMAL,
             line_height: px(height),
         }
     }
@@ -3318,7 +3606,7 @@ mod tests {
         );
         map.carry_runs(&changes);
         let span = buffer.last_line_span().expect("a span");
-        map.edited(buffer, span);
+        map.edited(buffer, span, &changes);
     }
 
     /// Every other line of 300 a heading in a font 30 points tall.
@@ -3430,7 +3718,7 @@ mod tests {
         );
         map.carry_blocks(buffer, &changes);
         let span = buffer.last_line_span().expect("a span");
-        map.edited(buffer, span);
+        map.edited(buffer, span, &changes);
     }
 
     /// The rows' slots after an edit equal those laid out from scratch
@@ -3703,7 +3991,7 @@ mod tests {
             map.carry_runs(&changes);
             map.carry_blocks(buffer, &changes);
             let span = buffer.last_line_span().expect("a span");
-            map.edited(buffer, span);
+            map.edited(buffer, span, &changes);
         }
         let (mut buffer, mut map) = headings();
         with_blocks(&mut map, &buffer, &[(0, false, 15.0), (4, true, 25.0)]);
@@ -3810,5 +4098,352 @@ mod tests {
 
     fn map_for_text(buffer: &Buffer) -> DisplayMap {
         map(buffer, None, vec![])
+    }
+
+    /// The byte offsets that start a `Units` unit of `text` (at byte 0), plus
+    /// its end: the boundaries a row may break at.
+    fn unit_boundaries(text: &str, replaced: &[Replaced]) -> Vec<usize> {
+        let mut bounds: Vec<usize> = units(text, 0, replaced, true)
+            .map(|(at, _, _)| at)
+            .chain([text.len()])
+            .collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        bounds
+    }
+
+    /// Every row boundary of `map` is a `Units` boundary of `text` (at byte
+    /// 0): a row never breaks inside a grapheme, even one split by a label.
+    fn assert_rows_between_units(map: &DisplayMap, text: &str) {
+        let bounds = unit_boundaries(text, &map.fonts.replaced);
+        for range in ranges(map) {
+            assert!(
+                bounds.contains(&range.start) && bounds.contains(&range.end),
+                "{range:?} splits a unit of {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inline_label_inside_a_grapheme_breaks_at_unit_boundaries() {
+        // The inline label at byte 4 splits the 🇺🇸 pair: the visible runs are
+        // 🇺, [label], 🇸🇯, 🇵, x. A row must break at 12 (after 🇸🇯), never at 8
+        // (inside it), and its cached width must equal the measured one.
+        for size in [56.0, 120.0] {
+            let text = "🇺🇸🇯🇵x";
+            let buffer = Buffer::new(text);
+            let mut map = map(&buffer, Some(60.0), vec![]);
+            map.set_replaced(&buffer, vec![labeled(4..4, 30.0)]);
+            map.set_fonts(&buffer, vec![font(size, size)], vec![run(8..12, 0)], sized);
+            assert_eq!(ranges(&map), vec![0..12, 12..17], "font size {size}");
+            assert_rows_between_units(&map, text);
+            assert_row_widths(&map, text);
+            assert_eq!(map.widest_row(), px(60.0), "font size {size}");
+        }
+    }
+
+    #[test]
+    fn a_replacing_label_splitting_a_flag_keeps_the_break_after_the_next_grapheme() {
+        // "🇺" (0..4) replaced: the runs are [label], 🇸🇯, 🇵, x. The break at 12
+        // (after 🇸🇯) is valid and must not be rejected.
+        let text = "🇺🇸🇯🇵x";
+        let buffer = Buffer::new(text);
+        let mut map = map(&buffer, Some(60.0), vec![]);
+        map.set_replaced(&buffer, vec![labeled(0..4, 40.0)]);
+        assert_eq!(ranges(&map), vec![0..12, 12..17]);
+        assert_rows_between_units(&map, text);
+        assert_row_widths(&map, text);
+        assert_eq!(map.widest_row(), px(60.0));
+        assert_eq!(
+            crate::editor::line_break::text_break(text, 0, 4, 0, 12, true),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn inline_labels_keep_normal_breaks_at_their_boundaries() {
+        // An inline label at the space's boundary ("ab[hint] cd") or after it
+        // ("ab [hint]cd") must not stop the break after the space.
+        let text = "ab cd";
+        {
+            let buffer = Buffer::new(text);
+            let mut map = map(&buffer, Some(30.0), vec![]);
+            map.set_replaced(&buffer, vec![labeled(2..2, 10.0)]);
+            assert_eq!(ranges(&map), vec![0..3, 3..5]);
+            assert_rows_between_units(&map, text);
+            assert_row_widths(&map, text);
+            assert_eq!(map.widest_row(), px(40.0));
+        }
+        // The second label sits after the space.
+        {
+            let buffer = Buffer::new(text);
+            let mut map = map(&buffer, Some(30.0), vec![]);
+            map.set_replaced(&buffer, vec![labeled(3..3, 10.0)]);
+            assert_eq!(ranges(&map), vec![0..3, 3..5]);
+            assert_rows_between_units(&map, text);
+            assert_row_widths(&map, text);
+            assert_eq!(map.widest_row(), px(30.0));
+        }
+    }
+
+    #[test]
+    fn non_ascii_inline_labels_keep_normal_breaks_in_last_break() {
+        // Non-ASCII lines go through `last_break`; empty-range inline labels
+        // must bound grapheme runs without suppressing normal breaks at their
+        // byte offset (including stacked inline labels and replacing+inline).
+        let cases = [
+            ("é cd", 45.0, vec![labeled(3..3, 10.0)], vec![0..3, 3..5]),
+            ("中 xy", 55.0, vec![labeled(4..4, 10.0)], vec![0..4, 4..6]),
+            (
+                "中 xy",
+                55.0,
+                vec![labeled(4..4, 5.0), labeled(4..4, 5.0)],
+                vec![0..4, 4..6],
+            ),
+            ("a中文", 45.0, vec![labeled(4..4, 15.0)], vec![0..4, 4..7]),
+            ("中文xy", 65.0, vec![labeled(6..6, 15.0)], vec![0..6, 6..8]),
+            (
+                "a中文x",
+                45.0,
+                vec![labeled(1..4, 20.0), labeled(4..4, 15.0)],
+                vec![0..4, 4..8],
+            ),
+        ];
+        for (text, width, labels, expected) in cases {
+            let buffer = Buffer::new(text);
+            let mut map = map(&buffer, Some(width), vec![]);
+            map.set_replaced(&buffer, labels.clone());
+            assert_eq!(
+                ranges(&map),
+                expected,
+                "text={text:?} width={width} labels={labels:?}"
+            );
+            assert_rows_between_units(&map, text);
+            assert_row_widths(&map, text);
+        }
+    }
+
+    #[test]
+    fn weight_runs_measure_without_growing_rows() {
+        let buffer = Buffer::new("ab cd\nef");
+        let mut map = map(&buffer, None, vec![]);
+        let bold = Font {
+            weight: nsh_core::element::FontWeight::SEMIBOLD,
+            ..font(10.0, 20.0)
+        };
+        let measure = |f: &Font| -> Rc<dyn Fn(&str) -> Points> {
+            let w = if f.weight.0 >= 600 { 15.0 } else { 10.0 };
+            Rc::new(move |text: &str| px(text.chars().count() as f32 * w))
+        };
+        map.set_fonts(&buffer, vec![bold], vec![run(3..5, 0)], measure);
+        // `ab ` 10 points a char, bold `cd` 15 points a char -> 60 points total.
+        assert_eq!(map.x_of(&buffer, 4), px(45.0));
+        assert_eq!(map.x_of(&buffer, 5), px(60.0));
+        assert_eq!(map.widest_row(), px(60.0));
+        assert_eq!(map.offset_at(&buffer, 0, px(40.0)), 4);
+        // Weight alone keeps every row at the base line height with no row tops.
+        assert!(map.tops.is_empty());
+        assert_eq!(map.row_top(1), px(20.0));
+    }
+
+    /// 30 000 characters on one line, of code or of code and CJK text.
+    fn long_line(cjk: bool) -> String {
+        match cjk {
+            false => "let value = compute(1, 2);\t".repeat(1_200),
+            true => "let 值 = compute(一, 二)；\t注释 ".repeat(1_200),
+        }
+    }
+
+    #[test]
+    fn a_very_long_row_draws_its_start_only() {
+        for text in [
+            long_line(false),
+            long_line(true),
+            format!("{}{}", "a".repeat(DRAWN_CHARS - 1), "👩‍👩‍👧".repeat(9)),
+        ] {
+            let buffer = Buffer::new(&text);
+            let map = map(&buffer, None, vec![]);
+            assert_eq!(map.row(0).range, 0..text.len());
+            let drawn = map.drawn(&buffer, 0);
+            let chars = text[drawn.clone()].chars().count();
+            assert!((DRAWN_CHARS - 64..=DRAWN_CHARS).contains(&chars), "{chars}");
+            assert!(
+                text.grapheme_indices(true).any(|(at, _)| at == drawn.end),
+                "between graphemes"
+            );
+            assert_eq!(map.row_text(&buffer, 0).range, drawn);
+            // Everything past the cut is at it, and a press there before it.
+            let cut = map.x_of(&buffer, drawn.end);
+            assert_eq!(map.x_of(&buffer, text.len()), cut);
+            assert_eq!(map.x_of(&buffer, drawn.end + 200), cut);
+            assert_eq!(map.offset_at(&buffer, 0, px(1e9)), drawn.end);
+            assert_eq!(map.widest_row(), cut + measure()(CUT_MARK));
+            map.assert_widths_measured(&buffer);
+        }
+    }
+
+    #[test]
+    fn places_on_a_long_row_are_where_measuring_to_them_puts_them() {
+        for text in [long_line(false), long_line(true), "👩‍👩‍👧 ".repeat(200)] {
+            let mut buffer = Buffer::new(&text);
+            let mut map = map(&buffer, None, vec![]);
+            map.set_fonts(
+                &buffer,
+                vec![font(20.0, 20.0)],
+                vec![run(1_500..1_518, 0)],
+                sized,
+            );
+            let label = buffer.clip(2_000)..buffer.clip(2_030);
+            let inline = buffer.clip(2_500);
+            let labels = vec![labeled(label, 35.0), labeled(inline..inline, 15.0)];
+            map.set_replaced(&buffer, labels);
+            let check = |map: &DisplayMap, buffer: &Buffer| {
+                let drawn = map.drawn(buffer, 0);
+                for offset in (0..drawn.end).step_by(37).chain([inline, drawn.end]) {
+                    let offset = buffer.clip(offset);
+                    let inside = map
+                        .fonts
+                        .replaced
+                        .iter()
+                        .find(|m| m.range.start < offset && offset < m.range.end);
+                    let to = inside.map_or(offset, |m| m.range.start);
+                    let text = buffer.slice(0..to);
+                    assert_eq!(map.x_of(buffer, offset).0, map.fonts.run_width(0, &text));
+                }
+            };
+            check(&map, &buffer);
+            // An edit before them moves them all.
+            let selections = Selections::default();
+            let edits = vec![(0..0, "abc".to_string())];
+            let changes = buffer.edit(edits, &selections, &selections, EditKind::Other);
+            map.carry_runs(&changes);
+            map.adjust_replaced(&changes);
+            map.edited(&buffer, buffer.last_line_span().expect("a span"), &changes);
+            check(&map, &buffer);
+        }
+    }
+
+    #[test]
+    fn a_row_of_as_many_characters_as_are_drawn_is_whole() {
+        let text = "注".repeat(DRAWN_CHARS);
+        let buffer = Buffer::new(&text);
+        let map = map(&buffer, None, vec![]);
+        assert_eq!(map.drawn(&buffer, 0), 0..text.len());
+        assert_eq!(map.offset_at(&buffer, 0, px(1e9)), text.len());
+    }
+
+    #[test]
+    fn a_label_counts_as_one_character_drawn() {
+        let text = "a".repeat(DRAWN_CHARS * 3);
+        let buffer = Buffer::new(&text);
+        let mut map = map(&buffer, None, vec![]);
+        // Over the cut: the label shows, and what is left after it.
+        let label = DRAWN_CHARS - 5..DRAWN_CHARS + 5;
+        map.set_replaced(&buffer, vec![labeled(label, 30.0)]);
+        assert_eq!(map.drawn(&buffer, 0), 0..DRAWN_CHARS + 9);
+        // One that is the last character drawn, and one just past them.
+        map.set_replaced(
+            &buffer,
+            vec![labeled(DRAWN_CHARS - 1..DRAWN_CHARS + 5, 30.0)],
+        );
+        assert_eq!(map.drawn(&buffer, 0), 0..DRAWN_CHARS + 5);
+        map.set_replaced(&buffer, vec![labeled(DRAWN_CHARS..DRAWN_CHARS + 5, 30.0)]);
+        assert_eq!(map.drawn(&buffer, 0), 0..DRAWN_CHARS);
+        // A long text shown as a short label leaves the row whole.
+        map.set_replaced(&buffer, vec![labeled(5..text.len() - 5, 30.0)]);
+        assert_eq!(map.drawn(&buffer, 0), 0..text.len());
+        assert_eq!(map.row_text(&buffer, 0).text, "a".repeat(10));
+        assert_eq!(map.x_of(&buffer, text.len()), px(130.0));
+    }
+
+    #[test]
+    fn an_edit_wraps_a_long_line_again_around_it_only() {
+        for cjk in [false, true] {
+            let mut buffer = Buffer::new(&format!("before\n{}\nafter", long_line(cjk)));
+            let mut map = map(&buffer, Some(300.0), vec![]);
+            let (rows, len) = (map.row_count(), buffer.line_len(1));
+            let at = buffer.clip(buffer.line_start(1) + len / 2);
+            let selections = Selections::default();
+            let changes = buffer.edit(
+                vec![(at..at, "x y".to_string())],
+                &selections,
+                &selections,
+                EditKind::Other,
+            );
+            let (again, moved, laid) = map
+                .rewrap(&buffer, 1..2, 2, 1..rows - 1, &changes)
+                .expect("wrapped around the edit");
+            assert_eq!(moved, 3);
+            assert!(again.len() < 40 && laid.rows.len() < 40, "{again:?}");
+            map.edited(&buffer, buffer.last_line_span().expect("a span"), &changes);
+            assert_same_as_rebuilt(&map, &buffer);
+        }
+    }
+
+    #[test]
+    fn random_edits_of_a_long_line_lay_out_what_a_rebuild_does() {
+        let pool = [
+            "a",
+            " ",
+            "\t",
+            "words of code ",
+            "中",
+            "，",
+            "「文」",
+            "👩‍👩‍👧",
+            "\u{301}",
+            "\n",
+            "",
+        ];
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for cjk in [false, true] {
+            for width in [70.0, 300.0, 1_000.0] {
+                let line = long_line(cjk);
+                let line = &line[..line.floor_char_boundary(2 * LONG_LINE)];
+                let text = format!("one\n    {line}\nlast");
+                let mut buffer = Buffer::new(&text);
+                let mut map = map(&buffer, Some(width), vec![]);
+                for _ in 0..40 {
+                    // One to three edits, near each other, the line's ends
+                    // and its indentation among the places.
+                    let len = buffer.len();
+                    let mut at = match next() % 6 {
+                        0 => next() % 12,
+                        1 => len - next() % 12,
+                        _ => next() % len,
+                    };
+                    let mut edits = Vec::new();
+                    for _ in 0..next() % 3 + 1 {
+                        let from = buffer.clip(at.min(len));
+                        let to = buffer
+                            .clip((from + next() % 80 * (next() % 2)).min(len))
+                            .max(from);
+                        edits.push((from..to, pool[next() % pool.len()].to_string()));
+                        at = to + next() % 400;
+                    }
+                    let selections = Selections::default();
+                    let changes = buffer.edit(edits, &selections, &selections, EditKind::Other);
+                    if changes.is_empty() {
+                        continue;
+                    }
+                    let span = buffer.last_line_span().expect("a span");
+                    map.edited(&buffer, span, &changes);
+                    assert_same_as_rebuilt(&map, &buffer);
+                    if next() % 4 == 0
+                        && let Some((changes, _)) = buffer.undo()
+                    {
+                        let span = buffer.last_line_span().expect("a span");
+                        map.edited(&buffer, span, &changes);
+                        assert_same_as_rebuilt(&map, &buffer);
+                    }
+                }
+            }
+        }
     }
 }

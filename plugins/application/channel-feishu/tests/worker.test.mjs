@@ -710,7 +710,7 @@ function createFakeTimers(initialNow = 100_000) {
   return { timers, advance, flushMicrotasks };
 }
 
-test('worker closes half-open WebSocket with pong_timeout and reconnects, and stays alive when pong arrives', async () => {
+function createWorkerWithFakeTimers(submitInbound) {
   const wsHub = createMockWsHub();
   const { timers, advance, flushMicrotasks } = createFakeTimers(100_000);
   const statuses = [];
@@ -730,9 +730,7 @@ test('worker closes half-open WebSocket with pong_timeout and reconnects, and st
       statuses.push({ status, detail: detail ?? null });
       return { kind: 'applied' };
     },
-    async submitInbound() {
-      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
-    },
+    submitInbound,
     async pullOutbox() {
       return { kind: 'ready', items: [], feedback: [] };
     },
@@ -793,6 +791,40 @@ test('worker closes half-open WebSocket with pong_timeout and reconnects, and st
     timers,
   );
 
+  return { coordinator, wsHub, statuses, advance, flushMicrotasks };
+}
+
+test('worker deduplicates only admitted events and messages across redelivery', async () => {
+  const attempts = [];
+  const { coordinator, wsHub, flushMicrotasks } = createWorkerWithFakeTimers(async ({ text }) => {
+    attempts.push(text);
+    if (attempts.length === 1) throw new Error('temporary admission failure');
+    if (attempts.length === 2) return { outcome: 'backpressure' };
+    return { outcome: 'accepted', sequence: attempts.length, feedbackStage: 'accepted' };
+  });
+  try {
+    await coordinator.reconcileNow();
+    await flushMicrotasks();
+    const send = (seq, message, event) =>
+      wsHub.pushFrame(1, makeInboundEventFrame(seq, message, event, String(seq)));
+    send(1n, 'm1', 'a'); // Throws.
+    send(2n, 'm1', 'a'); // Retry receives backpressure.
+    send(3n, 'm1', 'b'); // Fresh event, same message, accepted.
+    send(4n, 'm1', 'c'); // Duplicate message must not reserve event c.
+    send(5n, 'm2', 'b'); // Duplicate event.
+    send(6n, 'm2', 'c');
+    send(7n, 'sentinel', 'end');
+    await waitFor(() => attempts.includes('7'));
+    assert.deepEqual(attempts, ['1', '2', '3', '6', '7']);
+  } finally {
+    await coordinator.cleanup();
+  }
+});
+
+test('worker closes half-open WebSocket with pong_timeout and reconnects, and stays alive when pong arrives', async () => {
+  const { coordinator, wsHub, statuses, advance, flushMicrotasks } = createWorkerWithFakeTimers(
+    async () => ({ outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' }),
+  );
   try {
     await coordinator.reconcileNow();
     await flushMicrotasks();
@@ -1277,6 +1309,9 @@ test('worker downloads inbound Feishu image/file via putMedia and delivers outbo
         uploadedEndpoints.push('files');
         return okJson({ code: 0, data: { file_key: 'file_uploaded_1' } });
       }
+      if (req.url.includes('/reactions')) {
+        return okJson({ code: 0, data: { reaction_id: 'rx_media_1' } });
+      }
       if (req.url.includes('/open-apis/im/v1/messages')) {
         sentMessages.push(JSON.parse(req.body ?? '{}'));
         return okJson({ code: 0, data: { message_id: 'om_sent' } });
@@ -1340,6 +1375,304 @@ test('worker downloads inbound Feishu image/file via putMedia and delivers outbo
     assert.equal(sentMessages[1].msg_type, 'image');
     assert.equal(sentMessages[2].msg_type, 'file');
     assert.equal(acks[0].outcome, 'delivered');
+  } finally {
+    await coordinator.cleanup();
+  }
+});
+
+test('ack reaction posts OnIt on Accepted, deletes reaction_id on Completed, and degrades permission error without blocking delivery', async () => {
+  const wsHub = createMockWsHub();
+  const okJson = (payload) => ({
+    status: 200,
+    ok: true,
+    headers: {},
+    body: JSON.stringify(payload),
+  });
+  const reactionCalls = [];
+  const sentMessages = [];
+  const acks = [];
+  const statuses = [];
+  let seq = 0;
+  let deliverCompleted = false;
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount({ config: { appId: 'cli_rx', domain: 'feishu', chatScope: 'p2p' } })];
+    },
+    async readCredential() {
+      return {
+        kind: 'found',
+        generation: 1,
+        secret: JSON.stringify({ version: 1, appSecret: 'sec_rx' }),
+      };
+    },
+    async reportStatus(_id, _gen, status, detail) {
+      statuses.push({ status, detail });
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      seq += 1;
+      return { outcome: 'accepted', sequence: seq, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      if (!deliverCompleted) return { kind: 'ready', items: [], feedback: [] };
+      deliverCompleted = false;
+      return {
+        kind: 'ready',
+        items: [
+          {
+            id: 777,
+            accountId: 'acc-1',
+            generation: 1,
+            inboxSequence: 2,
+            botOutboxSequence: 1,
+            chunkIndex: 0,
+            conversationId: 'oc_2',
+            senderId: 'ou_2',
+            replyTarget: {
+              chatId: 'oc_2',
+              receiveIdType: 'chat_id',
+              messageId: 'om_rx_2',
+              chatType: 'p2p',
+            },
+            text: 'Delivered despite reaction permission error',
+            attempts: 0,
+            updatedAt: 2,
+          },
+        ],
+        feedback: [
+          {
+            sequence: 1,
+            conversationId: 'oc_1',
+            senderId: 'ou_1',
+            replyTarget: {
+              chatId: 'oc_1',
+              receiveIdType: 'chat_id',
+              messageId: 'om_rx_1',
+              chatType: 'p2p',
+            },
+            stage: 'completed',
+            updatedAt: 2,
+          },
+          {
+            sequence: 2,
+            conversationId: 'oc_2',
+            senderId: 'ou_2',
+            replyTarget: {
+              chatId: 'oc_2',
+              receiveIdType: 'chat_id',
+              messageId: 'om_rx_2',
+              chatType: 'p2p',
+            },
+            stage: 'failed',
+            updatedAt: 3,
+          },
+        ],
+      };
+    },
+    async ackOutbox(input) {
+      acks.push(input);
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/callback/ws/endpoint')) {
+        return okJson({
+          code: 0,
+          data: {
+            URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=1',
+            ClientConfig: { PingInterval: 120 },
+          },
+        });
+      }
+      if (req.url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return okJson({ code: 0, tenant_access_token: 'tok-rx', expire: 7200 });
+      }
+      if (req.url.endsWith('/open-apis/bot/v3/info')) {
+        return okJson({ code: 0, bot: { app_name: 'RxBot', open_id: 'ou_bot' } });
+      }
+      if (req.url.includes('/reactions')) {
+        reactionCalls.push({
+          method: req.method,
+          url: req.url,
+          body: req.body ? JSON.parse(req.body) : null,
+        });
+        if (req.method === 'POST' && req.url.includes('/om_rx_2/reactions')) {
+          return {
+            status: 403,
+            ok: false,
+            headers: {},
+            body: JSON.stringify({ code: 99991672, msg: 'no reaction scope' }),
+          };
+        }
+        return okJson({ code: 0, data: { reaction_id: 'rx_feishu_1' } });
+      }
+      if (req.url.includes('/open-apis/im/v1/messages')) {
+        sentMessages.push(JSON.parse(req.body ?? '{}'));
+        return okJson({ code: 0, data: { message_id: 'om_sent' } });
+      }
+      throw new Error(`unexpected ${req.method} ${req.url}`);
+    },
+  };
+
+  const coordinator = new workerMod.FeishuRuntimeCoordinator(runtime, http, wsHub.client, {
+    outboxIdlePollMs: 15,
+  });
+  try {
+    await coordinator.reconcileNow();
+    await waitFor(() => statuses.some((s) => s.status === 'connected'));
+
+    wsHub.pushFrame(
+      1,
+      makeInboundEventFrame(601n, 'om_rx_1', 'evt_rx_1', 'hello 1', {
+        chatId: 'oc_1',
+        senderId: 'ou_1',
+      }),
+    );
+    wsHub.pushFrame(
+      1,
+      makeInboundEventFrame(602n, 'om_rx_2', 'evt_rx_2', 'hello 2', {
+        chatId: 'oc_2',
+        senderId: 'ou_2',
+      }),
+    );
+    await waitFor(() => reactionCalls.length >= 2);
+
+    deliverCompleted = true;
+    await waitFor(() => reactionCalls.length >= 3 && acks.length >= 1);
+
+    assert.equal(reactionCalls.length, 3);
+    assert.equal(reactionCalls[0].method, 'POST');
+    assert.deepEqual(reactionCalls[0].body, { reaction_type: { emoji_type: 'OnIt' } });
+    assert.equal(reactionCalls[1].method, 'POST');
+    assert.ok(reactionCalls[1].url.includes('/om_rx_2/reactions'));
+    assert.equal(reactionCalls[2].method, 'DELETE');
+    assert.ok(reactionCalls[2].url.endsWith('/om_rx_1/reactions/rx_feishu_1'));
+    assert.equal(sentMessages.length, 1);
+    assert.equal(acks[0].outcome, 'delivered');
+    assert.equal(
+      statuses.some((s) => s.status === 'error'),
+      false,
+    );
+  } finally {
+    await coordinator.cleanup();
+  }
+});
+
+test('ack reaction skips posting OnIt when Completed feedback arrives before submitInbound resolves', async () => {
+  const wsHub = createMockWsHub();
+  const okJson = (payload) => ({
+    status: 200,
+    ok: true,
+    headers: {},
+    body: JSON.stringify(payload),
+  });
+  const reactionCalls = [];
+  const statuses = [];
+  let resolveInbound;
+  let completedAcked = false;
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount({ config: { appId: 'cli_race', domain: 'feishu', chatScope: 'p2p' } })];
+    },
+    async readCredential() {
+      return {
+        kind: 'found',
+        generation: 1,
+        secret: JSON.stringify({ version: 1, appSecret: 'sec_race' }),
+      };
+    },
+    async reportStatus(_id, _gen, status, detail) {
+      statuses.push({ status, detail });
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      return await new Promise((resolve) => {
+        resolveInbound = () =>
+          resolve({ outcome: 'accepted', sequence: 55, feedbackStage: 'accepted' });
+      });
+    },
+    async pullOutbox() {
+      if (resolveInbound && !completedAcked) {
+        return {
+          kind: 'ready',
+          items: [],
+          feedback: [
+            {
+              sequence: 55,
+              conversationId: 'oc_1',
+              senderId: 'ou_1',
+              replyTarget: {
+                chatId: 'oc_1',
+                receiveIdType: 'chat_id',
+                messageId: 'om_race_1',
+                chatType: 'p2p',
+              },
+              stage: 'completed',
+              updatedAt: 2,
+            },
+          ],
+        };
+      }
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox() {
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback(_id, _gen, seq) {
+      if (seq >= 55) completedAcked = true;
+      return { kind: 'applied' };
+    },
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/callback/ws/endpoint')) {
+        return okJson({
+          code: 0,
+          data: {
+            URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=1',
+            ClientConfig: { PingInterval: 120 },
+          },
+        });
+      }
+      if (req.url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return okJson({ code: 0, tenant_access_token: 'tok-race', expire: 7200 });
+      }
+      if (req.url.endsWith('/open-apis/bot/v3/info')) {
+        return okJson({ code: 0, bot: { app_name: 'RaceBot', open_id: 'ou_bot' } });
+      }
+      if (req.url.includes('/reactions')) {
+        reactionCalls.push(req);
+        return okJson({ code: 0, data: { reaction_id: 'rx_should_not_fire' } });
+      }
+      throw new Error(`unexpected ${req.method} ${req.url}`);
+    },
+  };
+
+  const coordinator = new workerMod.FeishuRuntimeCoordinator(runtime, http, wsHub.client, {
+    outboxIdlePollMs: 10,
+  });
+  try {
+    await coordinator.reconcileNow();
+    await waitFor(() => statuses.some((s) => s.status === 'connected'));
+    wsHub.pushFrame(
+      1,
+      makeInboundEventFrame(701n, 'om_race_1', 'evt_race_1', '/baka', {
+        chatId: 'oc_1',
+        senderId: 'ou_1',
+      }),
+    );
+    await waitFor(() => Boolean(resolveInbound) && completedAcked);
+    resolveInbound();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reactionCalls.length, 0);
   } finally {
     await coordinator.cleanup();
   }

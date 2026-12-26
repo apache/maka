@@ -3,10 +3,9 @@
 //! `ANDROID_SERIAL` names, else the first `adb devices` lists).
 //! The host is built (for the device's ABI, as `nsh run`'s) and installed
 //! once; each `open` builds the entry, serves it in a dev server's test
-//! session of its own, forwards its port to the device and starts the host
-//! on it with a data directory of its own, empty when it starts (and kept
-//! when Android restores the activity after killing its process). The host's
-//! test agent takes the test's steps with `MotionEvent`s and `KeyEvent`s its
+//! session and starts the host with its own data directory, empty when it
+//! starts and kept when Android restores the activity after killing its
+//! process. The test agent takes steps with `MotionEvent`s and `KeyEvent`s its
 //! views get as a finger's and a keyboard's (`nsh-platform-android`'s
 //! `agent.rs`, `TestAgent.java`); the host is stopped when the test closes
 //! the app.
@@ -24,46 +23,79 @@ use nsh_dev::{
 use nsh_testing::{Host, HostOptions, StartHost};
 
 use crate::{
-    android::{Sdk, adb},
+    android::{DevRoute, Reverse, Sdk, adb},
+    headless::AndroidDevice,
     run::BUNDLE_ID,
 };
 
 /// How long the host may take to start and connect.
 const CONNECT: Duration = Duration::from_secs(90);
 
-/// Starts the apps tests open on `device` ([`crate::android::device`]),
-/// installing the development host there.
+/// Starts the apps tests open on `device` ([`crate::android::device`]), or
+/// with `headless` on one nothing shows ([`AndroidDevice::headless`]),
+/// installing the development host there; `fps` has each app log its
+/// performance monitor's readings ([`crate::run::ANDROID_FPS_EXTRA`]).
 pub(crate) fn starter(
     work: &Path,
+    fps: bool,
     device: Option<&str>,
+    headless: bool,
     release: bool,
 ) -> anyhow::Result<StartHost> {
-    let sdk = Arc::new(Sdk::find()?);
-    let serial = crate::android::device(&sdk, device)?;
-    let abis = crate::android::dev_abis(&sdk, &serial)?;
+    let sdk = Sdk::find()?;
+    let device = if headless {
+        AndroidDevice::headless(&sdk, device)?
+    } else {
+        AndroidDevice::connected(&sdk, device)?
+    };
+    // The steps reach the app's views only on a screen that shows them: a
+    // locked one fails every step as "not on screen". Checked before the
+    // host is built, so a lock only the user can open stops the run at once.
+    if crate::android::wake(&sdk, &device.serial)? {
+        anyhow::bail!(crate::android::locked_message(&device.serial));
+    }
+    // Runs at the same time build and install one host.
+    let _lock = crate::rust_app::lock_file(&work.join("android.lock"))?;
+    let abis = crate::android::dev_abis(&sdk, &device.serial)?;
     // Tests of many apps share the host: it takes their crates' Java
     // libraries, not one app's `nsh.json` ones: their placeholders are left
     // empty, with a warning.
+    let route = DevRoute::for_test(&sdk, &device.serial)?;
     crate::run::install_android_host(
         &sdk,
-        &serial,
+        &device.serial,
         work,
         &crate::runtime::test_android(&abis)?,
         &abis,
-        None,
+        crate::run::AndroidHost::Test(route),
     )?;
+    let target = Arc::new(TestTarget {
+        sdk,
+        device,
+        route,
+        fps,
+        release,
+    });
     Ok(Arc::new(move |entry: &Path, options: &HostOptions| {
-        start(&sdk, &serial, entry, options, release).map(|h| Box::new(h) as Box<dyn Host>)
+        start(&target, entry, options).map(|h| Box::new(h) as Box<dyn Host>)
     }))
+}
+
+/// Every app opened in the suite uses the route its host was built for.
+struct TestTarget {
+    sdk: Sdk,
+    device: AndroidDevice,
+    route: DevRoute,
+    fps: bool,
+    release: bool,
 }
 
 /// The development host running one app for a test.
 struct DeviceHost {
     server: DevServer,
-    sdk: Arc<Sdk>,
-    serial: String,
-    /// The forwarded port (`tcp:<port>`).
-    port: String,
+    /// Keep the device forwarding rule alive until the app stops.
+    _reverse: Option<Reverse>,
+    target: Arc<TestTarget>,
     /// The device's night mode before the test changed it, to restore.
     night: Mutex<Option<String>>,
 }
@@ -94,7 +126,8 @@ impl Host for DeviceHost {
 
 impl DeviceHost {
     fn adb(&self, args: &[&str]) -> Result<String, String> {
-        adb(&self.sdk, &self.serial, args).map_err(|e| format!("adb {}: {e:#}", args.join(" ")))
+        adb(&self.target.sdk, &self.target.device.serial, args)
+            .map_err(|e| format!("adb {}: {e:#}", args.join(" ")))
     }
 
     /// The device's night mode: `yes` or `no` (`auto` and `custom` say
@@ -117,7 +150,6 @@ impl Drop for DeviceHost {
         if let Some(before) = self.night.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = self.adb(&["shell", "cmd", "uimode", "night", &before]);
         }
-        let _ = self.adb(&["reverse", "--remove", &self.port]);
     }
 }
 
@@ -126,27 +158,26 @@ static NEXT_APP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 
 /// Builds `entry`, serves it in a test session and starts the host on it.
 fn start(
-    sdk: &Arc<Sdk>,
-    serial: &str,
+    target: &Arc<TestTarget>,
     entry: &Path,
     options: &HostOptions,
-    release: bool,
 ) -> Result<DeviceHost, String> {
-    let server = crate::test_host::serve(entry, options, release, crate::run::Target::Android)?;
-    let port = format!("tcp:{}", server.local_addr().port());
+    let sdk = &target.sdk;
+    let serial = &target.device.serial;
+    let server =
+        crate::test_host::serve(entry, options, target.release, crate::run::Target::Android)?;
+    let port = server.local_addr().port();
+    let reverse = target
+        .route
+        .forward(sdk, serial, port)
+        .map_err(|e| format!("{e:#}"))?;
     let host = DeviceHost {
         server,
-        sdk: sdk.clone(),
-        serial: serial.to_owned(),
-        port,
+        target: target.clone(),
+        _reverse: reverse,
         night: Mutex::new(None),
     };
-    // The device reaches the dev server on its own 127.0.0.1.
-    host.adb(&["reverse", &host.port, &host.port])?;
-    let url = format!(
-        "ws://127.0.0.1:{}{WS_PATH}",
-        host.server.local_addr().port()
-    );
+    let url = format!("ws://{}:{port}{WS_PATH}", target.route.host());
     let data = format!(
         "app-{}",
         NEXT_APP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -157,6 +188,14 @@ fn start(
         crate::android::dev_start("com.longbridge.nsh.host/com.longbridge.nsh.DevActivity");
     start.extend(["--es", "url", &url, "--es", "dataDir", &data]);
     start.extend(env.iter().map(String::as_str));
+    if target.fps {
+        start.extend(crate::run::ANDROID_FPS_EXTRA);
+    }
+    // Again for each app: the screen may have gone off while the host
+    // was built and installed, or between tests.
+    if crate::android::wake(sdk, serial).map_err(|e| format!("{e:#}"))? {
+        return Err(crate::android::locked_message(serial));
+    }
     host.adb(&start)?;
     let deadline = Instant::now() + CONNECT;
     while !host.server.has_tester() {

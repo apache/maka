@@ -1,6 +1,116 @@
 use super::run;
 
 #[test]
+fn buffer_utf16be_labels_use_big_endian_code_units() {
+    let out = run(r#"
+        import { Buffer } from 'buffer';
+        globalThis.out = ['utf16be', 'UTF-16BE'].map(label => {
+            const text = 'A中🌍';
+            const bytes = Buffer.from(text, label);
+            const target = Buffer.alloc(10, 'A', label);
+            const written = target.write(text, 1, 8, label);
+            return [Buffer.isEncoding(label), Buffer.byteLength(text, label),
+                bytes.toString('hex'), written, target.toString(label, 1, 9),
+                Buffer.from('utf16be').toString()];
+        });
+    "#);
+    let expected = r#"[true,8,"00414e2dd83cdf0d",8,"A中🌍","utf16be"]"#;
+    assert_eq!(out, format!("[{expected},{expected}]"));
+}
+
+#[test]
+fn buffer_byte_length_counts_utf16_code_units_for_all_utf16_labels() {
+    let out = run(r#"
+        import { Buffer } from 'buffer';
+        const labels = ['utf16le', 'utf-16le', 'ucs2', 'UCS-2', 'utf-16', 'utf16be', 'UTF-16BE'];
+        const results = labels.map((label) => {
+            const asciiLen = Buffer.byteLength('hello', label);
+            const cjkLen = Buffer.byteLength('你好', label);
+            const emojiLen = Buffer.byteLength('A中🌍', label);
+            const alloc = Buffer.alloc(asciiLen);
+            const written = alloc.write('hello', label);
+            return [
+                asciiLen,
+                Buffer.from('hello', label).byteLength,
+                cjkLen,
+                Buffer.from('你好', label).byteLength,
+                emojiLen,
+                written,
+                alloc.toString(label),
+            ];
+        });
+        const nonString = [
+            Buffer.byteLength(Buffer.alloc(3), 'utf16le'),
+            Buffer.byteLength(new Uint8Array(5), 'ucs2'),
+        ];
+        globalThis.out = { results, nonString };
+    "#);
+    let row = r#"[10,10,4,4,8,10,"hello"]"#;
+    let rows = [row; 7].join(",");
+    assert_eq!(out, format!(r#"{{"results":[{rows}],"nonString":[3,5]}}"#));
+}
+
+#[test]
+fn buffer_single_byte_labels_encode_and_decode_single_bytes() {
+    let out = run(r#"
+        import { Buffer } from 'buffer';
+        const latin1 = ['latin1', ' LAT1N1 '.replace('1N', 'IN'), 'iso-8859-1', 'l1'].map((label) => {
+            const fromText = Buffer.from('tést', label);
+            const raw = Buffer.from('\x00\x80\x9f\xff', label);
+            const round = [...raw.toString(label)].map((c) => c.charCodeAt(0));
+            const filled = Buffer.alloc(3, 'é', label);
+            const emptyFill = Buffer.alloc(2, '', label);
+            const target = Buffer.alloc(5);
+            const written = target.subarray(1, 4).write('tést', 0, 2, label);
+            return [
+                Buffer.byteLength('é', label),
+                Buffer.byteLength('tést', label),
+                Buffer.byteLength('A中🌍', label),
+                fromText.toString('hex'),
+                raw.toString('hex'),
+                round,
+                btoa(raw.toString(label)),
+                filled.toString('hex'),
+                emptyFill.toString('hex'),
+                written,
+                target.toString('hex'),
+                target.toString(label, 1, 3),
+                target.toString(label, 3, 1),
+            ];
+        });
+        const ascii = Buffer.from('tést\x80\xff', 'ascii');
+        const win = Buffer.from('€é“”', 'windows-1252');
+        const nonString = [
+            Buffer.byteLength(Buffer.alloc(3), 'latin1'),
+            Buffer.byteLength(new Uint8Array(5), 'ascii'),
+            Buffer.from([0x80, 0xe9], 'latin1').toString('hex'),
+        ];
+        globalThis.out = {
+            latin1,
+            ascii: [
+                Buffer.byteLength('tést', 'ascii'),
+                ascii.toString('hex'),
+                [...ascii.toString('ascii')].map((c) => c.charCodeAt(0)),
+            ],
+            win: [
+                Buffer.byteLength('€é“”', 'windows-1252'),
+                win.toString('hex'),
+                win.toString('windows-1252'),
+            ],
+            nonString,
+        };
+    "#);
+    let latin1_row = r#"[1,4,4,"74e97374","00809fff",[0,128,159,255],"AICf/w==","e9e9e9","0000",2,"0074e90000","té",""]"#;
+    let latin1_rows = [latin1_row; 4].join(",");
+    assert_eq!(
+        out,
+        format!(
+            r#"{{"latin1":[{latin1_rows}],"ascii":[4,"74e9737480ff",[116,105,115,116,0,127]],"win":[4,"80e99394","€é“”"],"nonString":[3,5,"80e9"]}}"#
+        )
+    );
+}
+
+#[test]
 fn buffers_round_trip_cjk_and_binary_without_losing_zero_bytes() {
     let out = run(r#"
         import { Buffer } from 'buffer';

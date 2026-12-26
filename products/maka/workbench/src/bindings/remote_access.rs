@@ -17,15 +17,15 @@
  * under the License.
  */
 
-use super::{ApplicationClient, ApplicationHost, Owner, execute};
+use super::{ApplicationHost, Owner, execute, roots::fleet_owner};
 use maka_app_client::ServerEnrollment;
 use maka_host_runtime::application::host::{
     PeerPairingOptions, default_host_name,
     protocol::{Request, Response},
     remote_access::{
-        BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerInvite,
-        BuiltinServerInviteRequest, BuiltinServerInviteRole, BuiltinServerState,
-        BuiltinServerStatus, JoinServer, RemoteAccessStatus, RemoteAccessUpdate, ServerTrust,
+        BuiltinServerConfig, BuiltinServerInvite, BuiltinServerInviteRequest,
+        BuiltinServerInviteRole, BuiltinServerState, BuiltinServerStatus, JoinServer,
+        RemoteAccessStatus, RemoteAccessUpdate, ServerTrust,
     },
 };
 use nsh_core::{JsonValue, prelude::Instance};
@@ -37,34 +37,35 @@ use serde_json::{json, to_value};
 struct DesktopRemoteAccessStatus {
     #[serde(flatten)]
     status: RemoteAccessStatus,
-    local_computer_name: String,
+    fleet: Option<maka_app_client::FleetServerStatus>,
 }
 
 pub(super) enum Action {
     Status {
         invite_id: Option<String>,
     },
-    Pair,
+    Pair(String),
     List,
     Revoke(String),
+    SetHostAdmin {
+        roster_id: uuid::Uuid,
+        peer_id: String,
+        enabled: bool,
+    },
     SetServerDeviceAccess {
         roster_id: uuid::Uuid,
         peer_id: String,
         allowed: bool,
     },
     Update(RemoteAccessUpdate),
-    BuiltinServerStatus,
     BuiltinServerInvite(BuiltinServerInviteRequest),
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JoinMakaServerInput {
-    server_url: String,
-    #[serde(default)]
-    server_urls: Vec<String>,
-    invite_token: String,
-    #[serde(default)]
+    invitation: String,
+    server_url: Option<String>,
     cert_sha256: Option<String>,
     #[serde(default)]
     display_name: Option<String>,
@@ -93,7 +94,7 @@ pub(super) fn parse_server_scope(raw: &str) -> Result<maka_app_client::ServerSco
 pub(super) async fn builtin_status(owner: &Owner) -> Result<BuiltinServerStatus, String> {
     match owner
         .client()
-        .local_owner_control(Request::BuiltinServerStatus)
+        .host_control(Request::BuiltinServerStatus)
         .await?
     {
         Response::BuiltinServerStatus(value) => value,
@@ -107,7 +108,7 @@ pub(super) async fn mint_builtin_invite(
 ) -> Result<BuiltinServerInvite, String> {
     match owner
         .client()
-        .local_owner_control(Request::BuiltinServerInvite(request))
+        .host_control(Request::BuiltinServerInvite(request))
         .await?
     {
         Response::BuiltinServerInvited(value) => value,
@@ -120,7 +121,7 @@ pub(super) async fn mint_builtin_invite(
 pub(super) async fn sync_builtin_fleet(owner: &Owner) -> Result<(), String> {
     let status = builtin_status(owner).await?;
     if status.state != BuiltinServerState::Running {
-        let _ = owner.fleet.disconnect_builtin_server().await;
+        owner.fleet.disconnect_builtin_server().await?;
         return Ok(());
     }
     attach_builtin_fleet(owner, &status).await
@@ -189,23 +190,26 @@ pub(super) async fn update_builtin_server(
 ) -> Result<JsonValue, String> {
     let parsed: BuiltinServerConfig =
         serde_json::from_value(config).map_err(|_| "invalid built-in Maka Server settings")?;
-    let owner = this
-        .with(|host| matches!(host.client, ApplicationClient::Root).then(|| host.owner.clone()))
-        .ok_or("Remote Access requires the desktop's local Host")?;
+    let owner = fleet_owner(&this)?;
     drop(this);
     let client = owner.client().clone();
     execute(owner.clone(), async move {
         let response = client
-            .local_owner_control(Request::UpdateBuiltinServer(parsed))
+            .host_control(Request::UpdateBuiltinServer(parsed))
             .await?;
         let status = match response {
             Response::BuiltinServerUpdated(value) => value?,
             _ => return Err("unexpected built-in server response".into()),
         };
+        if !owner.is_desktop_local_host().await {
+            return to_value(status).map_err(|error| error.to_string());
+        }
         // Always drop any prior ephemeral attachment when the built-in server configuration
         // is updated so switching state_dir on the same port cannot reuse stale credentials.
-        let _ = owner.fleet.disconnect_builtin_server().await;
-        let _ = sync_builtin_fleet(&owner).await;
+        owner.fleet.disconnect_builtin_server().await?;
+        if status.state == BuiltinServerState::Running {
+            attach_builtin_fleet(&owner, &status).await?;
+        }
         let _ = owner.fleet.refresh_directory().await;
         to_value(status).map_err(|error| error.to_string())
     })
@@ -224,12 +228,10 @@ pub(super) async fn builtin_server_invite(
 pub(super) async fn join_maka_server(
     this: Instance<ApplicationHost>,
     input: JsonValue,
-) -> Result<JsonValue, String> {
+) -> Result<(), String> {
     let parsed: JoinMakaServerInput =
         serde_json::from_value(input).map_err(|_| "invalid Maka Server join request")?;
-    let owner = this
-        .with(|host| matches!(host.client, ApplicationClient::Root).then(|| host.owner.clone()))
-        .ok_or("Remote Access requires the desktop's local Host")?;
+    let owner = fleet_owner(&this)?;
     drop(this);
     execute(owner.clone(), async move {
         let display_name = parsed
@@ -239,115 +241,101 @@ pub(super) async fn join_maka_server(
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(default_host_name);
+        let mut enrollment = match parsed.server_url {
+            Some(server_url) => ServerEnrollment {
+                server_url,
+                server_urls: Vec::new(),
+                invite_token: parsed.invitation,
+                cert_sha256: parsed.cert_sha256,
+                device_name: display_name,
+                allow_insecure_http: parsed.allow_insecure_http,
+            },
+            None => ServerEnrollment::from_invite(&parsed.invitation, display_name)
+                .map_err(|error| error.to_string())?,
+        };
+        enrollment.allow_insecure_http = parsed.allow_insecure_http;
+        let desktop = owner.is_desktop_local_host().await;
+        let has_fleet = desktop && owner.fleet.server_status().await?.server_url.is_some();
         if parsed.expose_as_host {
-            let trust = match parsed
-                .cert_sha256
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            let trust = match enrollment.cert_sha256.as_deref() {
                 Some(pin) => ServerTrust::LeafSha256(decode_sha256_pin(pin)?),
                 None => ServerTrust::System,
             };
-            let companion = owner
-                .fleet
-                .prepare_companion_device_join(&parsed.invite_token, Some(display_name.clone()))
-                .await?;
+            let companion_device = if !desktop || has_fleet {
+                None
+            } else {
+                Some(
+                    owner
+                        .fleet
+                        .prepare_companion_device_join(
+                            &enrollment.invite_token,
+                            Some(enrollment.device_name.clone()),
+                        )
+                        .await?,
+                )
+            };
             let response = owner
                 .client()
-                .local_owner_control(Request::JoinServer(JoinServer {
-                    server_url: parsed.server_url.clone(),
-                    server_urls: parsed.server_urls.clone(),
-                    invite: parsed.invite_token.clone(),
-                    name: Some(display_name),
+                .host_control(Request::JoinServer(JoinServer {
+                    server_url: enrollment.server_url,
+                    server_urls: enrollment.server_urls,
+                    invite: enrollment.invite_token,
+                    name: Some(enrollment.device_name),
                     trust,
                     no_mirror: parsed.no_mirror,
                     no_config_sync: parsed.no_config_sync,
                     allow_insecure_http: parsed.allow_insecure_http,
-                    companion_device: Some(companion),
+                    companion_device,
                 }))
                 .await?;
             let joined = match response {
                 Response::ServerJoined(value) => value?,
                 _ => return Err("unexpected Maka Server join response".into()),
             };
-            let mut client_attached = false;
-            if let Some(device_token) = joined.device_token.clone() {
+            if desktop && let Some(device_token) = joined.device_token {
                 owner
                     .fleet
                     .adopt_server_membership(
-                        joined.server_url.clone(),
-                        joined.server_urls.clone(),
-                        parsed.cert_sha256.clone(),
+                        joined.server_url,
+                        joined.server_urls,
+                        enrollment.cert_sha256,
                         device_token,
                         parsed.allow_insecure_http,
                     )
                     .await?;
-                let _ = owner.fleet.refresh_directory().await;
-                client_attached = true;
             }
-            Ok(json!({
-                "joined": joined,
-                "clientAttached": client_attached,
-            }))
         } else {
-            owner
-                .fleet
-                .enroll_server(ServerEnrollment {
-                    server_url: parsed.server_url,
-                    server_urls: parsed.server_urls,
-                    invite_token: parsed.invite_token,
-                    cert_sha256: parsed.cert_sha256,
-                    device_name: display_name,
-                    allow_insecure_http: parsed.allow_insecure_http,
-                })
-                .await?;
-            let _ = owner.fleet.refresh_directory().await;
-            Ok(json!({
-                "joined": null,
-                "clientAttached": true,
-            }))
+            if !desktop {
+                return Err("Device enrollment requires the primary desktop Host".into());
+            }
+            if has_fleet {
+                return Err("Desktop is already connected to a Maka Server".into());
+            }
+            owner.fleet.enroll_server(enrollment).await?;
         }
+        if desktop {
+            let _ = owner.fleet.refresh_directory().await;
+        }
+        Ok(())
     })
     .await
 }
 
-pub(super) async fn leave_maka_server(this: Instance<ApplicationHost>) -> Result<(), String> {
-    let owner = this
-        .with(|host| matches!(host.client, ApplicationClient::Root).then(|| host.owner.clone()))
-        .ok_or("Remote Access requires the desktop's local Host")?;
+pub(super) async fn leave_maka_server(
+    this: Instance<ApplicationHost>,
+    role: String,
+) -> Result<(), String> {
+    let owner = fleet_owner(&this)?;
     drop(this);
     execute(owner.clone(), async move {
-        let remote_status = match owner
-            .client()
-            .local_owner_control(Request::RemoteAccessStatus { invite_id: None })
-            .await?
-        {
-            Response::RemoteAccessStatus(value) => value?,
-            _ => return Err("unexpected Remote Access status response".into()),
-        };
-        let builtin_status = match owner
-            .client()
-            .local_owner_control(Request::BuiltinServerStatus)
-            .await?
-        {
-            Response::BuiltinServerStatus(value) => value?,
-            _ => return Err("unexpected built-in server status response".into()),
-        };
-        let needs_host_leave = remote_status.external_server.is_some()
-            || builtin_status.blocked_reason == Some(BuiltinServerBlockedReason::InvalidMembership);
-        if needs_host_leave {
-            match owner
-                .client()
-                .local_owner_control(Request::LeaveServer)
-                .await?
-            {
-                Response::ServerLeft(value) => value?,
-                _ => return Err("unexpected Maka Server leave response".into()),
-            }
+        match role.as_str() {
+            "host" => match owner.client().host_control(Request::LeaveServer).await? {
+                Response::ServerLeft(value) => value,
+                _ => Err("unexpected Maka Server leave response".into()),
+            },
+            "fleet" if owner.is_desktop_local_host().await => owner.fleet.leave_server().await,
+            _ => Err(format!("invalid Maka Server role: {role}")),
         }
-        owner.fleet.leave_server().await?;
-        Ok(())
     })
     .await
 }
@@ -387,21 +375,27 @@ pub(super) async fn control(
     this: Instance<ApplicationHost>,
     action: Action,
 ) -> Result<JsonValue, String> {
-    let owner = this
-        .with(|host| matches!(host.client, ApplicationClient::Root).then(|| host.owner.clone()))
-        .ok_or("Remote Access requires the desktop's local Host")?;
+    let owner = fleet_owner(&this)?;
     drop(this);
-    let client = owner.client().clone();
-    execute(owner, async move {
+    execute(owner.clone(), async move {
         let request = match action {
             Action::Status { invite_id } => Request::RemoteAccessStatus { invite_id },
-            Action::Pair => Request::PreparePeerPairing(PeerPairingOptions {
-                host_name: default_host_name(),
+            Action::Pair(host_name) => Request::PreparePeerPairing(PeerPairingOptions {
+                host_name,
                 label: None,
                 ttl_secs: None,
             }),
             Action::List => Request::ListPeerPairings,
             Action::Revoke(peer_id) => Request::RevokePeerAccess { peer_id },
+            Action::SetHostAdmin {
+                roster_id,
+                peer_id,
+                enabled,
+            } => Request::SetHostAdmin {
+                roster_id,
+                peer_id,
+                enabled,
+            },
             Action::SetServerDeviceAccess {
                 roster_id,
                 peer_id,
@@ -412,19 +406,19 @@ pub(super) async fn control(
                 allowed,
             },
             Action::Update(update) => Request::UpdateRemoteAccess(update),
-            Action::BuiltinServerStatus => Request::BuiltinServerStatus,
             Action::BuiltinServerInvite(req) => Request::BuiltinServerInvite(req),
         };
-        let response = client.local_owner_control(request).await?;
+        let response = owner.client().host_control(request).await?;
         match response {
             Response::RemoteAccessStatus(value) => to_value(DesktopRemoteAccessStatus {
-                status: value?,
-                local_computer_name: default_host_name(),
+                status: *value?,
+                fleet: if owner.is_desktop_local_host().await {
+                    Some(owner.fleet.server_status().await?)
+                } else {
+                    None
+                },
             }),
             Response::RemoteAccessUpdated(value) => to_value(value?),
-            Response::BuiltinServerStatus(value) | Response::BuiltinServerUpdated(value) => {
-                to_value(value?)
-            }
             Response::BuiltinServerInvited(value) => to_value(value?),
             Response::PeerPairingInvite(value) => to_value(value?),
             Response::PeerAccess(value) => to_value(
@@ -469,4 +463,48 @@ fn decode_sha256_pin(pin: &str) -> Result<[u8; 32], String> {
         out[idx] = (hi << 4) | lo;
     }
     Ok(out)
+}
+
+pub(super) fn project_host_build(entry: &mut JsonValue, capabilities: &[String]) {
+    let fact = |prefix: &str| {
+        capabilities
+            .iter()
+            .find_map(|cap| cap.strip_prefix(prefix).filter(|value| !value.is_empty()))
+    };
+    entry["version"] = json!(fact("maka-version:"));
+    entry["contractMismatch"] = fact("agent-contract:")
+        .is_some_and(|digest| digest != maka_agent_api::CONTRACT_DIGEST.as_str())
+        .into();
+}
+
+#[test]
+fn directory_distinguishes_missing_build_facts_from_different_contracts() {
+    for (facts, version, mismatch) in [
+        (vec!["native-peer".to_owned()], None, false),
+        (
+            vec!["maka-version:".into(), "agent-contract:".into()],
+            None,
+            false,
+        ),
+        (
+            vec![
+                "maka-version:1.0".into(),
+                format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+            ],
+            Some("1.0"),
+            false,
+        ),
+        (
+            vec!["maka-version:2.0".into(), "agent-contract:other".into()],
+            Some("2.0"),
+            true,
+        ),
+    ] {
+        let mut entry = json!({});
+        project_host_build(&mut entry, &facts);
+        assert_eq!(
+            entry,
+            json!({"version":version, "contractMismatch":mismatch})
+        );
+    }
 }

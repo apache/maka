@@ -19,6 +19,7 @@
 
 import { batch, signal } from 'nsh';
 import type { MirrorReply, MirrorRequest } from '../../../../plugins/shared/makaServer.ts';
+import type { HostUpdateRequest } from '../../workbench/app/HostUpdates';
 import {
   MakaServerApi,
   type DirectorySnapshot,
@@ -33,7 +34,6 @@ import {
   svgToDataUri,
 } from './lib/contentDigest';
 import { collectCapturedFile } from './lib/fileCapture';
-import { parseMarkdownLink } from './lib/markdownLink';
 import {
   SessionOperationStore,
   stageWebIntake,
@@ -45,6 +45,8 @@ import {
   MakaWebRpcClient,
   MutationUnsettledError,
   type MutationOperationReply,
+  directoryAfterDisconnect,
+  requireUpdateHost,
   jsonEqual,
   randomUuid,
 } from './lib/webRpc';
@@ -60,9 +62,9 @@ import {
 export {
   AttachmentPicker,
   ComposerInput,
-  LiveImage,
   MarkdownFileEditor,
   TerminalGrid,
+  TerminalView,
   type ComposerInputProps,
   type ComposerInputRef,
   type ComposerInputState,
@@ -92,8 +94,6 @@ type RpcStream<T> = {
 const STORAGE_TOKEN_KEY = 'maka.web.token';
 const STORAGE_RECENT_MODEL_KEY = 'maka.web.recentModel';
 const STORAGE_RECENT_WORKSPACES_KEY = 'maka.web.recentWorkspaces';
-
-export { parseMarkdownLink };
 
 const TOOL_IMAGE_PREFIX = 'asset:/tool-image/';
 const ATTACHMENT_IMAGE_PREFIX = 'asset:/attachment-image/';
@@ -586,6 +586,18 @@ class WebHostRuntime {
     return dir;
   }
 
+  async hostUpdate(
+    target: { authRevision: number; rootId: string; peerId: string },
+    request: HostUpdateRequest,
+  ) {
+    requireUpdateHost(
+      target.authRevision === this.authRevision() ? this.directory() : null,
+      target,
+    );
+    const rpc = await this.getRpc(target.rootId);
+    return rpc.hostUpdate(request);
+  }
+
   async getRpc(rootId: string): Promise<MakaWebRpcClient> {
     const epoch = this.authRevision();
     const live = this.liveClients.get(rootId);
@@ -594,12 +606,14 @@ class WebHostRuntime {
     if (pending) return pending;
     const api = this.api;
     if (!api) throw new HostOfflineError('disconnected', 'Sign in to connect.');
+    const host = this.directory()?.hosts.find((h) => h.rootId === rootId);
     const promise = MakaWebRpcClient.connect(api, rootId, {
       origin: this.origin,
-      onDisconnect: () => {
+      onDisconnect: (error) => {
         if (epoch !== this.authRevision()) return;
         this.liveClients.delete(rootId);
         this.rpcPool.delete(rootId);
+        this.directory.set(directoryAfterDisconnect(this.directory(), host, error));
       },
     })
       .then((client) => {
@@ -1014,7 +1028,6 @@ class WebHostRuntime {
         const rpc = await this.getRpc(resolveRoot());
         return resolveHostImageUri(rpc, uri);
       },
-      markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
       pdfViewerOrigin: () => getServerOrigin(),
       loadDiagramSvg: () => import('../../workbench/app/mermaid'),
@@ -1244,9 +1257,9 @@ class WebHostRuntime {
       requestSystemPermission: async () => {},
       openSystemPermissionSetup: () => {},
       revealPermissionApplication: () => {},
-      communityPlugins: async () => [],
-      communityPlugin: async () => {
-        throw new Error('Community plugin inspection is not supported in this client.');
+      canManageHost: async () => false,
+      setHostAdmin: async () => {
+        throw new Error('Host administration unavailable on web');
       },
       remoteAccessStatus: async () => null,
       updateRemoteAccess: async () => null,
@@ -1256,9 +1269,7 @@ class WebHostRuntime {
       setServerDeviceAccess: async () => {
         throw new Error('Changing device access requires the local Host.');
       },
-      builtinServerStatus: async () => null,
       builtinServerInvite: async () => null,
-      fleetServerStatus: async () => null,
       joinMakaServer: async () => null,
       leaveMakaServer: async () => null,
       normalizeRemoteRelayUrl: (url: string) => url,

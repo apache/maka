@@ -215,6 +215,15 @@ impl Part {
     }
 }
 
+/// The header colors resolved from a screen's `Part::Header` classes and
+/// inline style, cached so unchanged restyles do not resend `ScreenConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeaderColors {
+    pub(super) background: Option<Color>,
+    pub(super) title: Option<Color>,
+    pub(super) tint: Option<Color>,
+}
+
 /// What only some nodes have ([`super::Node`]'s `parts`).
 #[derive(Debug, Default)]
 pub(super) struct NodeParts {
@@ -232,6 +241,8 @@ pub(super) struct NodeParts {
     /// `contentClass`; a typed list has none): they are parsed again when
     /// the theme or the design tokens they read change.
     class_names: Vec<(Part, Box<str>)>,
+    /// The last resolved colors of [`Part::Header`].
+    header: Option<HeaderColors>,
     /// The group whose press it shows as a part (`Prop::ProjectedActive`).
     active_group: Option<&'static str>,
     /// It was last styled with that group's press.
@@ -379,6 +390,12 @@ impl<M: TextEngine> Core<M> {
         self.appearance.resolve(system) == ColorScheme::Dark
     }
 
+    /// The appearance the app asked for (`nsh.json` `"appearance"`, TS
+    /// `setColorScheme`, [`crate::element::set_color_scheme`]).
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
     /// The appearance the app asks for (`nsh.json` `"appearance"`, TS
     /// `setColorScheme`, [`crate::element::set_color_scheme`]): what
     /// `dark:` variants and the components' theme follow in place of the
@@ -416,12 +433,16 @@ impl<M: TextEngine> Core<M> {
         if env.platform != self.class_env.platform {
             self.resolved_styles.clear();
         }
+        let motion = env.reduce_motion != self.class_env.reduce_motion;
         self.class_env = env;
         if env.reduce_motion {
             self.clear_pressed_impulses();
         }
+        // Heroes link with nothing with reduced motion.
+        if motion && !self.shared.heroes.is_empty() {
+            self.all_hero_links_changed();
+        }
         self.restyle_where(changed);
-        self.parts_restyled();
     }
 
     /// The platform reports interaction states of view `id` (`active:`,
@@ -525,9 +546,15 @@ impl<M: TextEngine> Core<M> {
             .pressed_impulses
             .iter()
             .any(|&(k, imp_id, _)| k == key && imp_id == id);
-        let held = self.held_pressed() == Some(key) || impulse_held;
+        let held = self.components.touch.pressed.contains(&Some(id)) || impulse_held;
+        // Another state of a view the core blurred as it left the window,
+        // reported before the platform took the focus off it: no new focus.
+        let blurred = self.blur_told == Some(id) && self.out_of_window(key);
         let node = &mut self.nodes[key as usize];
         let mut new = node.states & !REPORTED | states & REPORTED;
+        if blurred {
+            new &= !state::FOCUSED;
+        }
         if held {
             new |= state::PRESSED;
         }
@@ -606,6 +633,7 @@ impl<M: TextEngine> Core<M> {
             let given_back = self.pointer_focus_back.take() == Some(id);
             self.focus_by_pointer = given_back || self.modality == Some(InputModality::Pointer);
             self.blur_held = false;
+            self.blur_told.take_if(|told| *told == id);
         } else if self.focus == Some((key, id)) {
             self.focus = None;
             self.blur_held = true;
@@ -785,6 +813,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn update_focus_within(&mut self) {
         self.focus_moved = false;
         self.blur_held = false;
+        self.disabled_focus = true;
         let focus = self
             .focus
             .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id));
@@ -801,11 +830,10 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // The focus inside a subtree taken out of the window but kept (a
-        // ref holds it): no platform reports it left, as it reports only
-        // another view taking it, so the core blurs it here (#4757).
-        if let (Some((key, id)), Some(&(top, top_id))) = (focus, chain.last())
-            && top != self.root
-            && !self.windows.contains_key(&top_id)
+        // ref holds it): not every platform reports it left, so the core
+        // blurs it here (#4757).
+        if let Some((key, id)) = focus
+            && self.out_of_window(key)
         {
             chain.clear();
             self.focus = None;
@@ -866,6 +894,38 @@ impl<M: TextEngine> Core<M> {
                 .push(JsEvent::Event(id, EventKind::Blur, EventPayload::None));
         }
         self.commands.push((id, Command::Blur));
+        self.blur_told = Some(id);
+    }
+
+    /// Whether the app is not to hear `event`, a focus or blur the platform
+    /// reports on view `id`, as the core blurred the view when it left the
+    /// window. Some platforms (UIKit, Android) report that blur too as the
+    /// native view goes, maybe after the app put the view back: only a new
+    /// focus in the window makes the next blur a new one. A focus reported
+    /// with the view out of the window is over already, as its blur is.
+    pub fn blur_told(&mut self, id: NodeId, event: EventKind) -> bool {
+        if self.blur_told != Some(id) {
+            return false;
+        }
+        match event {
+            EventKind::Blur => true,
+            EventKind::Focus => {
+                let out = self.key(id).is_ok_and(|key| self.out_of_window(key));
+                if !out {
+                    self.blur_told = None;
+                }
+                out
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `key` is in a subtree that no window shows.
+    pub(super) fn out_of_window(&self, mut key: Key) -> bool {
+        while self.nodes[key as usize].parent != NO_KEY {
+            key = self.nodes[key as usize].parent;
+        }
+        key != self.root && !self.windows.contains_key(&self.nodes[key as usize].id)
     }
 
     /// Whether the keyboard focus is on view `id` or a view inside it
@@ -875,37 +935,19 @@ impl<M: TextEngine> Core<M> {
             .is_ok_and(|k| self.nodes[k as usize].states & state::FOCUS_WITHIN != 0)
     }
 
-    /// The node whose pressed state the touch responder holds.
-    fn held_pressed(&self) -> Option<Key> {
-        self.components
-            .touch
-            .pressed
-            .and_then(|id| self.key(id).ok())
-    }
-
-    /// Holds the `active:` (and `group-active:`) state on the components'
-    /// touch responder `id` until its touches end (`None`): a drag that
-    /// leaves its view, which the platform stops reporting as pressed,
-    /// keeps it pressed, as CSS's `:active` holds until the button is
-    /// released. The one held before is released.
-    pub(super) fn hold_pressed(&mut self, id: Option<NodeId>) {
-        let before = self.held_pressed();
-        self.components.touch.pressed = id;
-        if let Some(key) = before {
-            let prev_id = self.nodes[key as usize].id;
-            let impulse_held = self
-                .pressed_impulses
-                .iter()
-                .any(|&(k, imp_id, _)| k == key && imp_id == prev_id);
-            if !impulse_held {
-                let node = &mut self.nodes[key as usize];
-                if node.states & state::PRESSED != 0 {
-                    node.states &= !state::PRESSED;
-                    self.states_changed(key);
-                }
-            }
+    /// Hold `active:` and `group-active:` across drags outside the responder.
+    /// Releasing one side leaves the other responder and tap feedback intact.
+    pub(super) fn hold_pressed(&mut self, side: super::touch::Side, id: Option<NodeId>) {
+        let previous = std::mem::replace(&mut self.components.touch.pressed[side as usize], id);
+        if let Some(previous) = previous
+            && let Ok(key) = self.key(previous)
+        {
+            let states = self.nodes[key as usize].states;
+            self.set_node_states(key, states & !state::PRESSED);
         }
-        if let Some(key) = self.held_pressed() {
+        if let Some(id) = id
+            && let Ok(key) = self.key(id)
+        {
             let node = &mut self.nodes[key as usize];
             if node.states & state::PRESSED == 0 {
                 node.states |= state::PRESSED;
@@ -924,6 +966,7 @@ impl<M: TextEngine> Core<M> {
             node.states &= !state::DISABLED;
         }
         if node.states != before {
+            self.disabled_focus |= disabled;
             if disabling_changes(node.events) {
                 self.mark(key, dirty::EVENTS);
             }
@@ -1104,6 +1147,10 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        if self.class_env.reduce_motion {
+            crate::transition::reduce_motion(&mut style);
+        }
+        style.borders.widths = self.used_borders(style.borders.widths);
         if !node.is_overlay()
             && node
                 .layout
@@ -1287,7 +1334,13 @@ impl<M: TextEngine> Core<M> {
         match part {
             Part::Header => {
                 if self.nodes[key as usize].kind == Kind::Screen {
-                    self.mark(key, dirty::SCREEN);
+                    let colors = self.header_colors(key);
+                    if let Some(parts) = self.nodes[key as usize].parts.as_deref_mut()
+                        && parts.header != colors
+                    {
+                        parts.header = colors;
+                        self.mark(key, dirty::SCREEN);
+                    }
                 }
             }
             Part::Content => {
@@ -1300,6 +1353,18 @@ impl<M: TextEngine> Core<M> {
             }
             _ => {}
         }
+    }
+
+    /// The background, title and tint colors resolved from `key`'s
+    /// `Part::Header` classes and inline style; `None` when it has neither.
+    pub(super) fn header_colors(&self, key: Key) -> Option<HeaderColors> {
+        let style = self.part_resolved(key, Part::Header)?;
+        let background = style.view.background_color;
+        Some(HeaderColors {
+            background: (background.0 & 0xff != 0).then_some(background),
+            title: style.text.color,
+            tint: style.view.tint_color,
+        })
     }
 
     /// The padding, gaps and cell alignment a list's `contentClass` sets.
@@ -1341,6 +1406,10 @@ impl<M: TextEngine> Core<M> {
         if classes.is_none() && inline.is_none() {
             return None;
         }
+        // Read `node.rtl` (not `resolved_rtl`) so a detached node stays in
+        // step with `update_direction`: if its final parent differs from
+        // `node.rtl`, `flip_direction` refreshes its parts on insert.
+        let rtl = node.rtl;
         let mut style = Style::default();
         let current = inline.and_then(|i| inline_color(i)).unwrap_or(Color::BLACK);
         if let Some(i) = inline {
@@ -1358,7 +1427,7 @@ impl<M: TextEngine> Core<M> {
                 let cx = Context {
                     env: self.class_env,
                     window: self.class_window(),
-                    rtl: node.rtl,
+                    rtl,
                     states: 0,
                     position: 0,
                     group: &group,
@@ -1368,20 +1437,39 @@ impl<M: TextEngine> Core<M> {
             }
             None => apply(&mut style),
         }
+        crate::style::apply_direction(
+            &mut style.layout,
+            &mut style.view,
+            &style.logical,
+            &style.pending.logical_overrides,
+            None,
+            rtl,
+        );
         Some(style)
     }
 
-    /// The parts whose classes resolve again when the environment changes
-    /// (a header's `dark:` colors).
-    fn parts_restyled(&mut self) {
-        let keys: Vec<(Key, Part)> = self
-            .nodes
-            .iter()
-            .filter_map(|(k, n)| Some((k as Key, n.parts.as_deref()?)))
-            .flat_map(|(k, p)| p.classes.iter().map(move |(part, _)| (k, *part)))
-            .collect();
-        for (key, part) in keys {
-            self.part_changed(key, part);
+    /// Re-applies `key`'s non-state parts (`Header`, `Content`) after its
+    /// layout direction changed. `Header` only reads colors (so it depends on
+    /// direction only through `rtl:` / `ltr:` variants), while `Content` also
+    /// reads logical padding utilities that do not set `deps::RTL`.
+    pub(super) fn parts_direction_changed(&mut self, key: Key) {
+        let Some(parts) = self.nodes[key as usize].parts.as_deref() else {
+            return;
+        };
+        let mut header = false;
+        let mut content = false;
+        for (part, classes) in &parts.classes {
+            match part {
+                Part::Header if classes.deps() & deps::RTL != 0 => header = true,
+                Part::Content => content = true,
+                _ => {}
+            }
+        }
+        if header {
+            self.part_changed(key, Part::Header);
+        }
+        if content {
+            self.part_changed(key, Part::Content);
         }
     }
 
@@ -1692,19 +1780,38 @@ impl<M: TextEngine> Core<M> {
         self.components.environment.window
     }
 
-    /// Restyles the nodes whose classes depend on any of `changed`.
+    /// Restyles the nodes and node parts whose classes depend on any of `changed`.
     pub(super) fn restyle_where(&mut self, changed: u16) {
         if changed == 0 {
             return;
         }
-        let keys: Vec<Key> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0))
-            .map(|(k, _)| k as Key)
-            .collect();
-        for key in keys {
-            self.restyle(key);
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        for (k, n) in self.nodes.iter() {
+            let classes = n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0);
+            let motion = changed & deps::MOTION != 0
+                && (n.view_style.transition.is_some() || n.view_style.animation.is_some());
+            if classes || motion {
+                keys.push((k as Key, classes, motion));
+            }
+            if let Some(node_parts) = n.parts.as_deref() {
+                for (part, classes) in &node_parts.classes {
+                    if classes.deps() & changed != 0 {
+                        parts.push((k as Key, *part));
+                    }
+                }
+            }
+        }
+        for (key, classes, motion) in keys {
+            if classes {
+                self.restyle(key);
+            }
+            if motion {
+                self.mark(key, dirty::VIEW);
+            }
+        }
+        for (key, part) in parts {
+            self.part_changed(key, part);
         }
     }
 
@@ -2351,7 +2458,12 @@ impl<M: TextEngine> Core<M> {
     /// The nearest ancestor of `key` that is `@container` `name` (`""`:
     /// any container).
     fn container_of(&self, key: Key, name: &str) -> Option<Key> {
-        let mut k = self.nodes[key as usize].parent;
+        self.container_from(self.nodes[key as usize].parent, name)
+    }
+
+    /// The nearest node from `k` upward (inclusive) that is `@container`
+    /// `name` (`""`: any container).
+    fn container_from(&self, mut k: Key, name: &str) -> Option<Key> {
         while k != NO_KEY {
             let node = &self.nodes[k as usize];
             if node.classes.as_ref().is_some_and(|c| {
@@ -2386,11 +2498,62 @@ impl<M: TextEngine> Core<M> {
         self.content_width(self.container_of(key, name)?)
     }
 
-    /// `key` was inserted: its classes and those under it were resolved
-    /// where it was (detached, before the insert, no container around), so
-    /// those reading a container now in an `@container` resolve again.
-    pub(super) fn container_moved(&mut self, key: Key) {
-        if self.container_of(key, "").is_none() {
+    /// Whether `k` or any ancestor of `k` is an `@container` or was detached
+    /// from one (`Node::left_container`).
+    fn has_container_or_left(&self, mut k: Key) -> bool {
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.left_container()
+                || node
+                    .classes
+                    .as_ref()
+                    .is_some_and(|c| !c.containers().is_empty())
+            {
+                return true;
+            }
+            k = node.parent;
+        }
+        false
+    }
+
+    fn set_left_container(&mut self, key: Key, on: bool) {
+        let node = &mut self.nodes[key as usize];
+        if node.left_container() != on {
+            node.positional.set(Positional::LEFT_CONTAINER, on);
+            if on {
+                self.left_containers += 1;
+            } else {
+                self.left_containers -= 1;
+            }
+        }
+    }
+
+    /// `key` was detached from `old_parent`: remember if it left an
+    /// `@container` subtree so the next insert resolves its `@*` classes
+    /// without restyling during detach, closing animations, or unmount.
+    pub(super) fn container_detached(&mut self, key: Key, old_parent: Key) {
+        if self.has_container_or_left(old_parent) {
+            self.set_left_container(key, true);
+        }
+    }
+
+    /// `key` moved from `old_parent` to its current parent: its classes and
+    /// those under it were resolved under its previous containers, so if it
+    /// was detached from a container, or either `old_parent` or its new parent
+    /// sits in an `@container`, those reading a container resolve again.
+    pub(super) fn container_moved(&mut self, key: Key, old_parent: Key) {
+        let new_parent = self.nodes[key as usize].parent;
+        if old_parent == new_parent {
+            return;
+        }
+        let left = self.nodes[key as usize].left_container();
+        if left {
+            self.set_left_container(key, false);
+        }
+        if !left
+            && !self.has_container_or_left(old_parent)
+            && self.container_from(new_parent, "").is_none()
+        {
             return;
         }
         if self.nodes[key as usize]
@@ -2608,7 +2771,10 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let positional = pos != 0 && node.parent != NO_KEY;
         let inherited_color = node.inherits.color;
-        let rtl = self.resolved_rtl(key);
+        // Read `node.rtl` (not `resolved_rtl`) so a detached node stays in
+        // step with `update_direction`: if its final parent differs from
+        // `node.rtl`, `flip_direction` refreshes its parts on insert.
+        let rtl = node.rtl;
         let cache_key = ResolvedKey::new(
             &classes,
             &self.class_env,
@@ -2669,17 +2835,12 @@ impl<M: TextEngine> Core<M> {
                 vertical_align,
                 direction: _,
                 logical,
-                pending,
+                mut pending,
                 perspective,
             } = style;
             let has_logical = !logical.is_empty();
-            let sticky = super::prepare_layout(
-                &mut layout,
-                &mut view,
-                &logical,
-                rtl,
-                pending.sticky_position,
-            );
+            let sticky = super::prepare_layout(&mut layout, &mut view, &logical, &mut pending, rtl);
+            self.prepare_borders(&mut layout, &view);
             // An input clips whatever it sets; inputs never reach here.
             super::clip_overflow(&mut layout, view.overflow_hidden);
             let layout = self.layout.share(layout);
@@ -2703,10 +2864,12 @@ impl<M: TextEngine> Core<M> {
                 rtl,
                 has_logical,
             });
-            if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
-                self.resolved_styles.clear();
+            if !self.restyling_bound {
+                if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
+                    self.resolved_styles.clear();
+                }
+                self.resolved_styles.insert(cache_key, entry.clone());
             }
-            self.resolved_styles.insert(cache_key, entry.clone());
             entry
         };
         self.finish_restyle_metadata(key, pos, positional);
@@ -2883,6 +3046,7 @@ impl<M: TextEngine> Core<M> {
             font.italic,
             font.font_variant,
             font.font_feature_settings,
+            font.font_variation_settings,
         );
         if let Some(&w) = self.zero_advances.get(&at) {
             return w;
@@ -2890,6 +3054,7 @@ impl<M: TextEngine> Core<M> {
         let mut text = crate::text::AttributedText::default();
         text.push("0", font);
         let prepared = self.text_engine.prepare(&text);
+        self.measure_cache.prepares += 1;
         let w = self.text_engine.measure(&prepared, None).width.0;
         // Fonts are few; a bound keeps scaled sizes from growing it.
         if self.zero_advances.len() >= 64 {
@@ -3297,7 +3462,7 @@ impl<M: TextEngine> Core<M> {
             .layout
             .map(|l| self.layout.style(l).padding)
             .or_else(|| node.rare().base_layout.as_deref().map(|s| s.padding));
-        let w = view.borders.widths;
+        let w = self.used_borders(view.borders.widths);
         let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
             border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))
         };
@@ -3315,5 +3480,631 @@ impl<M: TextEngine> Core<M> {
             bottom_left: inner(radii.bottom_left, bottom, left),
         };
         (corners, continuous)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Color, MountBatch, MountItem, Op, Prop, ROOT_ID, StylePatch, StyleValue, Tag,
+        geometry::{px, size},
+        style::Style,
+        text::ApproxTextEngine,
+    };
+
+    fn test_core() -> Core<ApproxTextEngine> {
+        Core::new(ApproxTextEngine, size(px(400.0), px(600.0)))
+    }
+
+    fn apply_ops(c: &mut Core<ApproxTextEngine>, ops: Vec<Op>) {
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+    }
+
+    fn set_direction(id: NodeId, dir: StyleValue<'_>) -> Op {
+        let mut style = Style::default();
+        let mut patch = StylePatch::default();
+        patch.set(&mut style, "direction", dir).unwrap();
+        Op::SetStyle {
+            id,
+            style: Box::new(style),
+            patch,
+        }
+    }
+
+    #[test]
+    fn list_content_class_applies_logical_padding_and_updates_on_direction_flip() {
+        let mut c = test_core();
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::ListContentClass("ps-4 pe-2".into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+
+        let padding = |c: &Core<ApproxTextEngine>, id: NodeId| {
+            let key = c.key(id).unwrap();
+            let p = c.nodes[key as usize].list.as_ref().unwrap().content.padding;
+            (p.left, p.right)
+        };
+
+        // 1. Plain LTR: ps-4 -> left 16pt, pe-2 -> right 8pt.
+        assert_eq!(padding(&c, 2), (px(16.0), px(8.0)));
+
+        // 2. Flip root direction to RTL and back to LTR.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(true),
+            }],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 2), (px(8.0), px(16.0)));
+
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(false),
+            }],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 2), (px(16.0), px(8.0)));
+
+        // 3. List's own direction style flips its contentClass padding.
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Str("rtl"))]);
+        c.commit();
+        assert_eq!(padding(&c, 2), (px(8.0), px(16.0)));
+
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Null)]);
+        c.commit();
+        assert_eq!(padding(&c, 2), (px(16.0), px(8.0)));
+
+        // 4. List created with contentClass before insertion into an RTL parent.
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 3,
+                    tag: Tag::View,
+                },
+                set_direction(3, StyleValue::Str("rtl")),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListContentClass("ps-4 pl-2".into()),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 4), (px(8.0), px(16.0)));
+
+        // Declaration order between logical and physical sides in LTR vs RTL.
+        apply_ops(
+            &mut c,
+            vec![
+                set_direction(3, StyleValue::Str("ltr")),
+                Op::Create {
+                    id: 5,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 5,
+                    prop: Prop::ListContentClass("pl-2 ps-4".into()),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 5,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 4), (px(8.0), px(0.0)));
+        assert_eq!(padding(&c, 5), (px(16.0), px(0.0)));
+
+        // 5. Direction variants (`ltr:` / `rtl:`) in contentClass follow flips too.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: 5,
+                prop: Prop::ListContentClass("ltr:pl-2 rtl:pl-6".into()),
+            }],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 5), (px(8.0), px(0.0)));
+
+        apply_ops(&mut c, vec![set_direction(3, StyleValue::Str("rtl"))]);
+        c.commit();
+        assert_eq!(padding(&c, 5), (px(24.0), px(0.0)));
+
+        // 6. Detached lists given contentClass while root is RTL, then inserted
+        //    into an explicit LTR container, must resolve as LTR (not stay stuck
+        //    on the detached root's RTL).
+        apply_ops(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: ROOT_ID,
+                    prop: Prop::LayoutDirection(true),
+                },
+                Op::Create {
+                    id: 6,
+                    tag: Tag::View,
+                },
+                set_direction(6, StyleValue::Str("ltr")),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 6,
+                    before: None,
+                },
+                Op::Create {
+                    id: 7,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 7,
+                    prop: Prop::ListContentClass("ps-4".into()),
+                },
+                Op::Create {
+                    id: 8,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 8,
+                    prop: Prop::ListContentClass("ltr:pl-2 rtl:pl-6".into()),
+                },
+                Op::Insert {
+                    parent: 6,
+                    child: 7,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 6,
+                    child: 8,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 7), (px(16.0), px(0.0)));
+        assert_eq!(padding(&c, 8), (px(8.0), px(0.0)));
+
+        // 7. Horizontal RTL list: ps-4 maps to physical right, which mirrored
+        //    layout places at the main-axis start (`blocks().body`).
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 9,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 9,
+                    prop: Prop::Horizontal(true),
+                },
+                Op::SetProp {
+                    id: 9,
+                    prop: Prop::ListContentClass("ps-4 pe-2".into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 9,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 9), (px(8.0), px(16.0)));
+        let key9 = c.key(9).unwrap();
+        let list9 = c.nodes[key9 as usize].list.as_ref().unwrap();
+        assert_eq!(list9.blocks().body, 16.0);
+    }
+
+    #[test]
+    fn screen_header_class_updates_on_direction_flip() {
+        let mut c = test_core();
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Stack,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Screen,
+                },
+                Op::SetProp {
+                    id: 3,
+                    prop: Prop::HeaderClass("ltr:bg-[#0000ff] rtl:bg-[#ff0000]".into()),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let header_bg = |batch: Option<MountBatch>| {
+            batch.and_then(|b| {
+                b.items.into_iter().rev().find_map(|item| match item {
+                    MountItem::ScreenConfig { id: 3, config } => config.background_color,
+                    _ => None,
+                })
+            })
+        };
+        let batch = c.commit();
+        assert_eq!(header_bg(batch), Some(Color::rgba(0, 0, 255, 255)));
+
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(true),
+            }],
+        );
+        let batch = c.commit();
+        assert_eq!(header_bg(batch), Some(Color::rgba(255, 0, 0, 255)));
+
+        // The screen's own direction override flips its headerClass back to LTR.
+        apply_ops(&mut c, vec![set_direction(3, StyleValue::Str("ltr"))]);
+        let batch = c.commit();
+        assert_eq!(header_bg(batch), Some(Color::rgba(0, 0, 255, 255)));
+    }
+
+    #[test]
+    fn horizontal_list_own_direction_flips_mirrored_and_scroll_config() {
+        let mut c = test_core();
+        let mirrored_of = |batch: Option<&MountBatch>, target: NodeId| {
+            batch.and_then(|b| {
+                b.items.iter().rev().find_map(|item| match item {
+                    MountItem::ScrollConfig { id, mirrored, .. } if *id == target => {
+                        Some(*mirrored)
+                    }
+                    _ => None,
+                })
+            })
+        };
+        let has_scroll_zero = |batch: Option<&MountBatch>, target: NodeId| {
+            batch.is_some_and(|b| {
+                b.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        MountItem::Command {
+                            id,
+                            command: crate::ops::Command::ScrollTo { x, y, animated: false },
+                        } if *id == target && *x == Points::ZERO && *y == Points::ZERO
+                    )
+                })
+            })
+        };
+
+        // 1. Horizontal list created with its own `direction: "rtl"` and logical
+        //    `contentClass="ps-4 pe-2"` under an LTR root.
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(true),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::ListContentClass("ps-4 pe-2".into()),
+                },
+                set_direction(2, StyleValue::Str("rtl")),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit();
+        assert_eq!(mirrored_of(batch.as_ref(), 2), Some(true));
+        let key2 = c.key(2).unwrap();
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            16.0,
+            "own direction: rtl must set list.mirrored so ps-4 lands at blocks().body"
+        );
+
+        // 2. Toggling its own direction to LTR updates ScrollConfig, resets scroll to 0,
+        //    and flips list.mirrored back to false.
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Str("ltr"))]);
+        let batch = c.commit();
+        assert_eq!(mirrored_of(batch.as_ref(), 2), Some(false));
+        assert!(has_scroll_zero(batch.as_ref(), 2));
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            16.0
+        );
+
+        // 3. Physical padding (`pl-4 pr-2`) swaps main-axis start when toggling own
+        //    direction LTR -> RTL -> LTR so left/right keep their visual sides.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::ListContentClass("pl-4 pr-2".into()),
+            }],
+        );
+        c.commit();
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            16.0
+        );
+
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Str("rtl"))]);
+        let batch = c.commit();
+        assert_eq!(mirrored_of(batch.as_ref(), 2), Some(true));
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            8.0,
+            "mirrored RTL horizontal list must place physical pr-2 at blocks().body"
+        );
+
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Str("ltr"))]);
+        let batch = c.commit();
+        assert_eq!(mirrored_of(batch.as_ref(), 2), Some(false));
+        assert!(has_scroll_zero(batch.as_ref(), 2));
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            16.0
+        );
+    }
+
+    #[test]
+    fn horizontal_scroll_view_own_direction_flips_mirror_and_scroll() {
+        let mut c = Core::new(ApproxTextEngine, size(px(200.0), px(100.0)));
+        let set_box = |id: NodeId, w: f32, h: f32, dir: Option<&'static str>| {
+            let mut s = Style::default();
+            let mut patch = StylePatch::default();
+            patch.set(&mut s, "width", StyleValue::Number(w)).unwrap();
+            patch.set(&mut s, "height", StyleValue::Number(h)).unwrap();
+            if let Some(d) = dir {
+                patch.set(&mut s, "direction", StyleValue::Str(d)).unwrap();
+            }
+            Op::SetStyle {
+                id,
+                style: Box::new(s),
+                patch,
+            }
+        };
+        let scroll_to_x = |batch: Option<&MountBatch>, target: NodeId| {
+            batch.and_then(|b| {
+                b.items.iter().rev().find_map(|item| match item {
+                    MountItem::Command {
+                        id,
+                        command: crate::ops::Command::ScrollTo { x, .. },
+                    } if *id == target => Some(x.0),
+                    _ => None,
+                })
+            })
+        };
+        let child_xs = |c: &Core<ApproxTextEngine>| -> [f32; 3] {
+            [3, 4, 5].map(|id| {
+                let k = c.key(id).unwrap();
+                c.nodes[k as usize].frame.origin.x.0
+            })
+        };
+
+        // Zero-padding, zero-border horizontal scroll view with explicit-LTR children
+        // so flipping the scroll view's own direction does not restyle the children.
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(true),
+                },
+                set_box(2, 200.0, 100.0, None),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::View,
+                },
+                set_box(3, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                set_box(4, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Create {
+                    id: 5,
+                    tag: Tag::View,
+                },
+                set_box(5, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 5,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(child_xs(&c), [0.0, 100.0, 200.0]);
+
+        // 1. Flip own style to RTL -> children mirror and scroll jumps to right end (100pt).
+        apply_ops(&mut c, vec![set_box(2, 200.0, 100.0, Some("rtl"))]);
+        let batch = c.commit();
+        assert_eq!(child_xs(&c), [200.0, 100.0, 0.0]);
+        assert_eq!(scroll_to_x(batch.as_ref(), 2), Some(100.0));
+
+        // 2. Flip own style back to LTR -> children un-mirror and scroll resets to 0.
+        apply_ops(&mut c, vec![set_box(2, 200.0, 100.0, Some("ltr"))]);
+        let batch = c.commit();
+        assert_eq!(child_xs(&c), [0.0, 100.0, 200.0]);
+        assert_eq!(scroll_to_x(batch.as_ref(), 2), Some(0.0));
+    }
+
+    #[test]
+    fn horizontal_scroll_view_inherited_direction_flips_mirror_and_scroll() {
+        let mut c = Core::new(ApproxTextEngine, size(px(200.0), px(100.0)));
+        let set_box = |id: NodeId, w: f32, h: f32, dir: Option<&'static str>| {
+            let mut s = Style::default();
+            let mut patch = StylePatch::default();
+            patch.set(&mut s, "width", StyleValue::Number(w)).unwrap();
+            patch.set(&mut s, "height", StyleValue::Number(h)).unwrap();
+            if let Some(d) = dir {
+                patch.set(&mut s, "direction", StyleValue::Str(d)).unwrap();
+            }
+            Op::SetStyle {
+                id,
+                style: Box::new(s),
+                patch,
+            }
+        };
+        let scroll_to_x = |batch: Option<&MountBatch>, target: NodeId| {
+            batch.and_then(|b| {
+                b.items.iter().rev().find_map(|item| match item {
+                    MountItem::Command {
+                        id,
+                        command: crate::ops::Command::ScrollTo { x, .. },
+                    } if *id == target => Some(x.0),
+                    _ => None,
+                })
+            })
+        };
+        let child_xs = |c: &Core<ApproxTextEngine>| -> [f32; 3] {
+            [3, 4, 5].map(|id| {
+                let k = c.key(id).unwrap();
+                c.nodes[k as usize].frame.origin.x.0
+            })
+        };
+
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(true),
+                },
+                set_box(2, 200.0, 100.0, None),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::View,
+                },
+                set_box(3, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                set_box(4, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Create {
+                    id: 5,
+                    tag: Tag::View,
+                },
+                set_box(5, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 5,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(child_xs(&c), [0.0, 100.0, 200.0]);
+
+        // 1. Inherited LTR -> RTL from root.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(true),
+            }],
+        );
+        let batch = c.commit();
+        assert_eq!(child_xs(&c), [200.0, 100.0, 0.0]);
+        assert_eq!(scroll_to_x(batch.as_ref(), 2), Some(100.0));
+
+        // 2. Inherited RTL -> LTR from root: children must un-mirror instead of
+        //    staying at their mirrored RTL x positions via `frames_stand`.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(false),
+            }],
+        );
+        let batch = c.commit();
+        assert_eq!(child_xs(&c), [0.0, 100.0, 200.0]);
+        assert_eq!(scroll_to_x(batch.as_ref(), 2), Some(0.0));
     }
 }

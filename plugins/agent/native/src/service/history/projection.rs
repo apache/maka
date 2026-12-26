@@ -63,9 +63,9 @@ pub(super) fn visible(fact: &Fact) -> bool {
         } => true,
         Fact::Cell {
             event: CellEvent::ChildObserved { reply, .. },
-        } => super::super::delivery::recorded_settlement(reply).is_some(),
+        } => maka_agent_facts::operation::recorded_settlement(reply).is_some(),
         Fact::OperationObserved { reply, .. } => {
-            super::super::delivery::recorded_settlement(reply).is_some()
+            maka_agent_facts::operation::recorded_settlement(reply).is_some()
         }
         Fact::Cell { .. } | Fact::ModelInterrupted { .. } => false,
         Fact::ExternalTaskObserved {
@@ -225,8 +225,7 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
 
     let slice = &input[..input.len().min(16)];
     let mut used_json = 0usize;
-    let mut items: Vec<(String, bool, Option<String>, Option<&str>)> =
-        Vec::with_capacity(slice.len());
+    let mut items = Vec::with_capacity(slice.len());
     for quote in slice {
         let (text, text_json) = prefix_bounded(&quote.text, EXCERPT_RAW_LIMIT, EXCERPT_JSON_LIMIT);
         let truncated = text.len() < quote.text.len();
@@ -241,21 +240,48 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
                 used_json += label_json;
                 bounded
             });
-        items.push((
+        let mut preview = wire::HistoryQuote {
             text,
-            truncated,
             label,
-            quote.note.as_ref().map(|note| note.as_str()),
-        ));
+            truncated,
+            note: None,
+            source_message_id: None,
+            source_turn_id: None,
+            source_session_id: None,
+        };
+        // Never truncate an identity or drop just its session qualifier. Reserve
+        // 512 bytes per quote (28 KiB / 16 minus excerpt and label), keys included.
+        if quote.source_message_id.is_some() || quote.source_turn_id.is_some() {
+            let session = quote.source.as_ref().map(|s| &s.session_id);
+            let ids = [
+                quote.source_message_id.as_ref(),
+                quote.source_turn_id.as_ref(),
+                session,
+            ];
+            let bytes: usize = ids
+                .into_iter()
+                .flatten()
+                .map(|id| 24 + json_str_len(id))
+                .sum();
+            if bytes <= TOTAL_JSON_BUDGET / 16 - EXCERPT_JSON_LIMIT - LABEL_JSON_LIMIT {
+                used_json += bytes;
+                preview
+                    .source_message_id
+                    .clone_from(&quote.source_message_id);
+                preview.source_turn_id.clone_from(&quote.source_turn_id);
+                preview.source_session_id = session.cloned();
+            }
+        }
+        items.push(preview);
     }
 
     // Water-fill the remaining JSON budget across all notes so short notes fit
     // in full and long notes share the leftover space fairly.
     let mut note_budgets = vec![0usize; items.len()];
-    let mut pending: Vec<(usize, usize)> = items
+    let mut pending: Vec<(usize, usize)> = slice
         .iter()
         .enumerate()
-        .filter_map(|(i, (_, _, _, note))| note.map(|n| (i, json_str_len(n))))
+        .filter_map(|(i, q)| q.note.as_ref().map(|n| (i, json_str_len(n.as_str()))))
         .collect();
     pending.sort_by_key(|&(_, need)| need);
     let mut remaining = TOTAL_JSON_BUDGET.saturating_sub(used_json);
@@ -267,25 +293,17 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
         remaining = remaining.saturating_sub(grant);
     }
 
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (text, truncated, label, note))| {
-            let note = note.map(|raw| {
-                let (preview, _) = prefix_bounded(raw, usize::MAX, note_budgets[idx]);
-                wire::HistoryNote {
-                    truncated: preview.len() < raw.len(),
-                    text: preview,
-                }
+    for (idx, item) in items.iter_mut().enumerate() {
+        if let Some(note) = &slice[idx].note {
+            let raw = note.as_str();
+            let (preview, _) = prefix_bounded(raw, usize::MAX, note_budgets[idx]);
+            item.note = Some(wire::HistoryNote {
+                truncated: preview.len() < raw.len(),
+                text: preview,
             });
-            wire::HistoryQuote {
-                text,
-                label,
-                truncated,
-                note,
-            }
-        })
-        .collect()
+        }
+    }
+    items
 }
 
 fn user(
@@ -496,21 +514,16 @@ pub(super) struct RunProjection<'a> {
     pub terminated: bool,
 }
 
+type RunViews = std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>;
+
 pub(super) async fn project(
     reader: &data::DataSource,
     item: &HistoryItem,
     address: &wire::HistoryRowAddress,
-    views: &mut std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>,
+    views: &mut RunViews,
     run: RunProjection<'_>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Row>, String> {
-    let RunProjection {
-        source,
-        executor,
-        final_attempt,
-        terminated,
-    } = run;
-    let turn = source.spec.turn_id.as_str();
     let ordinal = match address {
         wire::HistoryRowAddress::Live { item_index, .. }
         | wire::HistoryRowAddress::Snapshot { item_index, .. } => *item_index,
@@ -518,25 +531,40 @@ pub(super) async fn project(
             return Err("agent_history_canonical_address_invalid".into());
         }
     };
+    match &item.recorded.fact {
+        Fact::RunAdmitted { .. }
+        | Fact::StepPrepared { .. }
+        | Fact::ExternalTaskPrepared { .. } => {
+            project_input(reader, item, address, ordinal, run.source).await
+        }
+        Fact::ModelObserved { .. }
+        | Fact::LocalToolReturned { .. }
+        | Fact::HostToolResultRecorded { .. }
+        | Fact::ToolResultAccepted { .. }
+        | Fact::OperationObserved { .. } => project_model(reader, item, address, views, run).await,
+        _ => project_activity(reader, item, address, views, run, stop).await,
+    }
+}
+
+async fn project_input(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    address: &wire::HistoryRowAddress,
+    ordinal: u64,
+    source: &maka_agent_state::session_history::RunSource,
+) -> Result<Vec<Row>, String> {
+    let turn = source.spec.turn_id.as_str();
     let mut result = Vec::new();
-    if matches!(
-        item.recorded.fact,
-        Fact::RunAdmitted { .. } | Fact::StepPrepared { .. } | Fact::ExternalTaskPrepared { .. }
-    ) {
-        if let Some(message) = data::input(reader, item.sequence, ordinal).await? {
-            result.push(user(
-                item,
-                turn,
-                ordinal,
-                &message.message.content,
-                Some(message.message.message_id),
-                message.message.origin,
-                address,
-            )?);
-        }
-        if !result.is_empty() {
-            return Ok(result);
-        }
+    if let Some(message) = data::input(reader, item.sequence, ordinal).await? {
+        return Ok(vec![user(
+            item,
+            turn,
+            ordinal,
+            &message.message.content,
+            Some(message.message.message_id),
+            message.message.origin,
+            address,
+        )?]);
     }
     match &item.recorded.fact {
         Fact::RunAdmitted { .. } => {
@@ -604,6 +632,28 @@ pub(super) async fn project(
                 )?);
             }
         }
+        Fact::ExternalTaskPrepared { .. } => {}
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+async fn project_model(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    address: &wire::HistoryRowAddress,
+    views: &mut RunViews,
+    run: RunProjection<'_>,
+) -> Result<Vec<Row>, String> {
+    let RunProjection {
+        source,
+        final_attempt,
+        terminated,
+        ..
+    } = run;
+    let turn = source.spec.turn_id.as_str();
+    let mut result = Vec::new();
+    match &item.recorded.fact {
         Fact::ModelObserved {
             attempt,
             index,
@@ -912,7 +962,7 @@ pub(super) async fn project(
         }
         Fact::OperationObserved { tool: key, reply } => {
             let mut row = base(item, turn, 0, Role::ToolResult, address)?;
-            let settlement = super::super::delivery::recorded_settlement(reply);
+            let settlement = maka_agent_facts::operation::recorded_settlement(reply);
             tool(
                 &mut row,
                 super::super::delivery::tool_id(item.recorded.run, key),
@@ -928,12 +978,38 @@ pub(super) async fn project(
             {
                 result.settlement = settlement;
             }
+            if settlement.is_some() {
+                row.fields
+                    .push((SourceField::Result, Field::Receipt(Box::new(reply.clone()))));
+            }
             row.fields.push((
                 SourceField::Receipt,
                 Field::Receipt(Box::new(reply.clone())),
             ));
             result.push(row);
         }
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+async fn project_activity(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    address: &wire::HistoryRowAddress,
+    views: &mut RunViews,
+    run: RunProjection<'_>,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<Row>, String> {
+    let RunProjection {
+        source,
+        executor,
+        terminated,
+        ..
+    } = run;
+    let turn = source.spec.turn_id.as_str();
+    let mut result = Vec::new();
+    match &item.recorded.fact {
         Fact::ExternalEffect { event } => {
             use maka_agent_facts::external_effects::{
                 ExternalEffectEvent, StoredExternalEffectDescriptor,
@@ -1245,4 +1321,31 @@ pub(super) async fn project(
         _ => {}
     }
     Ok(result)
+}
+
+#[test]
+fn quote_preview_never_detaches_a_message_from_its_session() {
+    let mut quote: maka_agent_facts::input::QuoteRef = serde_json::from_value(serde_json::json!({
+        "text": "excerpt",
+        "sourceMessageId": "message",
+        "sourceTurnId": "turn",
+        "source": {
+            "sessionId": "other",
+            "sessionName": "Other",
+            "capturedAt": 1,
+            "truncated": false
+        }
+    }))
+    .unwrap();
+    let preview = serde_json::to_value(quotes(std::slice::from_ref(&quote))).unwrap();
+    assert_eq!(preview[0]["sourceSessionId"], "other");
+    assert_eq!(preview[0]["sourceMessageId"], "message");
+    assert_eq!(preview[0]["sourceTurnId"], "turn");
+
+    quote.source.as_mut().unwrap().session_id = "\x01".repeat(256);
+    let preview = serde_json::to_value(quotes(&[quote])).unwrap();
+    assert_eq!(preview[0]["text"], "excerpt");
+    assert!(preview[0].get("sourceMessageId").is_none());
+    assert!(preview[0].get("sourceTurnId").is_none());
+    assert!(preview[0].get("sourceSessionId").is_none());
 }

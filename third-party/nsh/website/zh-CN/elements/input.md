@@ -109,10 +109,10 @@ fn name_field() -> impl IntoElement {
 |---|---|---|---|
 | `placeholderColor` | `.placeholder_color(..)` | `placeholder:text-*` | 提示文字的颜色。 |
 | `caretColor` | `.caret_color(..)` | `caret-*` | 光标的颜色。 |
-| `selectionColor` | `.selection_color(..)` | `selection:text-*` | 选区高亮的颜色。 |
+| `selectionColor` | `.selection_color(..)` | `selection:bg-*` | 选区高亮的颜色：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮。Windows 上高亮会先与输入框背后的颜色（它自己的背景，或外层最近的背景）混合；iOS 上由 UIKit 把这个颜色作为输入框的 tint 来绘制高亮。 |
 
 ```tsx tabs
-<Input placeholder="搜索" class="text-zinc-900 placeholder:text-zinc-400 selection:text-blue-600" />
+<Input placeholder="搜索" class="text-zinc-900 placeholder:text-zinc-400 selection:bg-blue-600" />
 <Input placeholder="搜索" style={{ placeholderColor: "#9ca3af", caretColor: "#2563eb", selectionColor: "#93c5fd" }} />
 ```
 
@@ -218,6 +218,7 @@ view()
 
 - 在 macOS 上，单行文字、提示文字和光标使用原生输入框一致的字体度量，在内容区域内一起垂直居中。
   `lineHeight` 参与布局；多行编辑器同时用它控制段落行高。
+- 在 iOS 和 Mac Catalyst 上，多行输入框按 `onContentSizeChange` 量出的高度排每一行（包括 `lineHeight`），所以高度跟随文字的输入框在文字放得下时不会滚动。字体自带行间距（如 Times New Roman）又设了 `lineHeight` 时，第一行之后的行距等于第一行的高度，比 `Text` 里约近 1 点。
 - [滚动视图](./scroll.md#键盘)中的输入框会在原生侧自动避开键盘。其他位置请使用 [`env(keyboard-inset-height)`](./keyboard.md) 作为底部内边距或外边距。
 - `disabled` 除了应用禁用样式，还会禁用输入框（不能获得焦点）；`readonly` 的输入框仍可获得焦点和选择文本。
 - `inputAccessoryViewID` 在 iOS 上生效，那里的键盘有附件栏。

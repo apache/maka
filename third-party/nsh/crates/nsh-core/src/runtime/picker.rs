@@ -3,10 +3,10 @@
 //! desktops, `<input type=file>` in a browser) and for files of any type
 //! (iOS `UIDocumentPickerViewController`, Android's `ACTION_OPEN_DOCUMENT`,
 //! the same panel and input). What is picked reaches JS as `File`s whose
-//! bytes stay native ([`crate::picker`]). Needs the
-//! `picker` capability when the app declares capabilities: without it a
-//! pick rejects with `ERR_ACCESS_DENIED` (checked here, in the call; the
-//! core also refuses the picks of Rust components, which then get none).
+//! bytes stay native ([`crate::picker`]). Needs the `picker` capability
+//! when the app declares capabilities: without it a pick rejects with
+//! `ERR_ACCESS_DENIED` (checked here, in the call; the core also refuses
+//! the picks of Rust components, which then get none).
 
 use crate::{
     element::{
@@ -77,7 +77,7 @@ impl Picker {
         }
         Ok(Later::new(async move {
             let files = crate::prelude::pick_files(request).await;
-            Ok::<_, JsError>(files.into_iter().map(PickedDocument).collect())
+            picked_documents(files)
         }))
     }
 }
@@ -141,6 +141,39 @@ impl PickFilesOptions {
 
 /// A file the user picked with `pickFiles`.
 pub(crate) struct PickedDocument(PickedFile);
+
+fn picked_documents(files: Vec<PickedFile>) -> Result<Vec<PickedDocument>, JsError> {
+    use picker::PickedStatus::*;
+    files
+        .into_iter()
+        .map(|file| match file.status {
+            Failed(reason) => Err(JsError::Error(reason.into())),
+            OverLimit => {
+                Err(JsError::Error("Too many files selected".into()).with_code("PICK_LIMIT"))
+            }
+            Read | TooLarge => Ok(PickedDocument(file)),
+        })
+        .collect()
+}
+
+#[test]
+fn incomplete_selection_rejects_instead_of_returning_partial_files() {
+    use picker::PickedStatus::*;
+    for (status, code) in [
+        (Failed("unreadable"), None),
+        (OverLimit, Some("PICK_LIMIT")),
+    ] {
+        let files = vec![
+            PickedFile::default(),
+            PickedFile {
+                status,
+                ..Default::default()
+            },
+        ];
+        let result = picked_documents(files);
+        assert_eq!(result.err().unwrap().code(), code);
+    }
+}
 
 impl JsValue for PickedDocument {
     fn ts_type(types: &mut TsTypes) -> String {

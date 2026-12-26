@@ -344,18 +344,57 @@ mod windows_shortcuts {
             Storage::EnhancedStorage::PKEY_AppUserModel_ID,
             System::Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize, IPersistFile, STGM_READ, STGM_READWRITE,
+                CoTaskMemFree, CoUninitialize, IPersistFile, STGM, STGM_READ, STGM_READWRITE,
             },
             UI::Shell::{
-                IShellLinkW, PropertiesSystem::IPropertyStore, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT,
-                SHCNF_PATHW, SHChangeNotify, SLGP_RAWPATH, ShellLink,
+                GetCurrentProcessExplicitAppUserModelID, IShellLinkW,
+                PropertiesSystem::IPropertyStore, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW,
+                SHChangeNotify, SLGP_RAWPATH, ShellLink,
             },
         },
         core::{HSTRING, Interface, PCWSTR},
     };
 
-    const APP_USER_MODEL_ID: &str = "org.apache.maka.desktop";
+    const DEFAULT_APP_USER_MODEL_ID: &str = "org.apache.maka.desktop";
     const ICON_FILE_PREFIX: &str = "taskbar-";
+
+    fn current_app_user_model_id() -> String {
+        // SAFETY: Win32 allocates the returned PWSTR with the COM task allocator;
+        // we free it with CoTaskMemFree immediately after copying into a String.
+        unsafe {
+            if let Ok(raw) = GetCurrentProcessExplicitAppUserModelID()
+                && !raw.is_null()
+            {
+                let aumid = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0.cast()));
+                if let Some(aumid) = aumid
+                    && !aumid.is_empty()
+                {
+                    return aumid;
+                }
+            }
+        }
+        DEFAULT_APP_USER_MODEL_ID.to_owned()
+    }
+
+    fn icon_file_prefix(aumid: &str, exe: &str) -> String {
+        // Older ICO names lack installation identity and may still be referenced by other pins.
+        let scope = format!("{aumid}\0{exe}").to_ascii_lowercase();
+        format!(
+            "{ICON_FILE_PREFIX}install-{:016x}-",
+            fnv1a_64(scope.as_bytes())
+        )
+    }
+
+    fn is_scoped_ico_file(file_name: &str, prefix: &str) -> bool {
+        let Some(hash) = file_name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(".ico"))
+        else {
+            return false;
+        };
+        hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    }
 
     struct ComGuard(bool);
     impl ComGuard {
@@ -397,7 +436,7 @@ mod windows_shortcuts {
 
     fn normalize_windows_path(path: &Path) -> String {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        strip_verbatim_prefix(&canonical).to_ascii_lowercase()
+        strip_verbatim_prefix(&canonical)
     }
 
     fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -409,33 +448,39 @@ mod windows_shortcuts {
         hash
     }
 
-    fn candidate_shortcuts() -> Vec<PathBuf> {
+    fn candidate_shortcuts() -> Vec<io::Result<PathBuf>> {
+        fn add_if_present(paths: &mut Vec<io::Result<PathBuf>>, path: PathBuf) {
+            match path.try_exists() {
+                Ok(true) => paths.push(Ok(path)),
+                Ok(false) => {}
+                Err(error) => paths.push(Err(error)),
+            }
+        }
+
         let mut paths = Vec::new();
         if let Some(roaming) = dirs::config_dir() {
-            let start_menu = roaming.join(r"Microsoft\Windows\Start Menu\Programs\Maka.lnk");
-            if start_menu.is_file() {
-                paths.push(start_menu);
-            }
+            add_if_present(
+                &mut paths,
+                roaming.join(r"Microsoft\Windows\Start Menu\Programs\Maka.lnk"),
+            );
             let pinned_dir =
                 roaming.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-            if let Ok(entries) = fs::read_dir(pinned_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path
-                        .extension()
+            match fs::read_dir(pinned_dir) {
+                Ok(entries) => paths.extend(entries.filter_map(|entry| {
+                    let path = match entry {
+                        Ok(entry) => entry.path(),
+                        Err(error) => return Some(Err(error)),
+                    };
+                    path.extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
-                        && path.is_file()
-                    {
-                        paths.push(path);
-                    }
-                }
+                        .then_some(Ok(path))
+                })),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => paths.push(Err(error)),
             }
         }
         if let Some(desktop) = dirs::desktop_dir() {
-            let desktop_lnk = desktop.join("Maka.lnk");
-            if desktop_lnk.is_file() {
-                paths.push(desktop_lnk);
-            }
+            add_if_present(&mut paths, desktop.join("Maka.lnk"));
         }
         paths
     }
@@ -455,7 +500,7 @@ mod windows_shortcuts {
         }
     }
 
-    fn cleanup_stale_icos(dir: &Path, keep: Option<&Path>) {
+    fn cleanup_stale_icos(dir: &Path, prefix: &str, keep: Option<&Path>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -465,10 +510,7 @@ mod windows_shortcuts {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if name_str.starts_with(ICON_FILE_PREFIX)
-                && name_str.ends_with(".ico")
-                && keep_name != Some(name.as_os_str())
-            {
+            if is_scoped_ico_file(name_str, prefix) && keep_name != Some(name.as_os_str()) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -479,12 +521,17 @@ mod windows_shortcuts {
         String::from_utf16_lossy(&buf[..len])
     }
 
-    fn shortcut_matches(link: &IShellLinkW, expected_exe: &str) -> Result<bool, Error> {
+    fn shortcut_icon<'a>(
+        link: &IShellLinkW,
+        expected_exe: &'a str,
+        desired_icon: &'a str,
+        expected_aumid: &str,
+    ) -> windows::core::Result<Option<&'a str>> {
         let store: IPropertyStore = link.cast()?;
         // SAFETY: reading a standard shell property from a loaded IShellLinkW.
         let aumid = unsafe { store.GetValue(&PKEY_AppUserModel_ID)? }.to_string();
-        if !aumid.eq_ignore_ascii_case(APP_USER_MODEL_ID) {
-            return Ok(false);
+        if !aumid.eq_ignore_ascii_case(expected_aumid) {
+            return Ok(None);
         }
         let mut target_buf = [0u16; 1024];
         // SAFETY: target_buf is a valid writable UTF-16 buffer for GetPath.
@@ -493,12 +540,44 @@ mod windows_shortcuts {
         }
         let target = wide_to_string(&target_buf);
         if target.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(normalize_windows_path(Path::new(&target)) == expected_exe)
+        let target = normalize_windows_path(Path::new(&target));
+        if target.eq_ignore_ascii_case(expected_exe) {
+            return Ok(Some(desired_icon));
+        }
+
+        // Older taskbar pins launch through the sibling service but take their default
+        // icon from the desktop shell. Clearing IconLocation would expose the service icon.
+        if !expected_aumid.eq_ignore_ascii_case(DEFAULT_APP_USER_MODEL_ID)
+            || !Path::new(expected_exe)
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("maka-desktop-shell.exe"))
+            || !target.eq_ignore_ascii_case(
+                &Path::new(expected_exe)
+                    .with_file_name("maka-service.exe")
+                    .to_string_lossy(),
+            )
+        {
+            return Ok(None);
+        }
+        let mut args = [0u16; 1024];
+        // SAFETY: args is a writable UTF-16 buffer for GetArguments.
+        unsafe { link.GetArguments(&mut args)? };
+        if !matches!(
+            wide_to_string(&args).split_ascii_whitespace().next(),
+            Some("desktop" | r#""desktop""#)
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(if desired_icon.is_empty() {
+            expected_exe
+        } else {
+            desired_icon
+        }))
     }
 
-    fn read_icon_location(link: &IShellLinkW) -> Result<(String, i32), Error> {
+    fn read_icon_location(link: &IShellLinkW) -> windows::core::Result<(String, i32)> {
         let mut buf = [0u16; 1024];
         let mut index = 0i32;
         // SAFETY: buf is writable and index is a valid out pointer.
@@ -510,24 +589,36 @@ mod windows_shortcuts {
         current_index == 0 && current_icon.eq_ignore_ascii_case(desired_icon)
     }
 
-    fn update_shortcut_icon(
+    enum ShortcutState {
+        Unrelated,
+        Current,
+        NeedsUpdate,
+    }
+
+    fn sync_shortcut(
         lnk_path: &Path,
+        access: STGM,
         desired_icon: &str,
         expected_exe: &str,
-    ) -> Result<bool, Error> {
+        expected_aumid: &str,
+    ) -> windows::core::Result<ShortcutState> {
         // SAFETY: ShellLink is a standard in-proc shell COM class.
         let link: IShellLinkW =
             unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)? };
         let persist: IPersistFile = link.cast()?;
         let lnk_wide = HSTRING::from(lnk_path.as_os_str());
         // SAFETY: lnk_wide is NUL-terminated; STGM_READWRITE preserves existing property store entries.
-        unsafe { persist.Load(PCWSTR(lnk_wide.as_ptr()), STGM_READWRITE)? };
-        if !shortcut_matches(&link, expected_exe)? {
-            return Ok(false);
-        }
+        unsafe { persist.Load(PCWSTR(lnk_wide.as_ptr()), access)? };
+        let Some(desired_icon) = shortcut_icon(&link, expected_exe, desired_icon, expected_aumid)?
+        else {
+            return Ok(ShortcutState::Unrelated);
+        };
         let (cur_icon, cur_index) = read_icon_location(&link)?;
         if icon_matches_desired(&cur_icon, cur_index, desired_icon) {
-            return Ok(true);
+            return Ok(ShortcutState::Current);
+        }
+        if access == STGM_READ {
+            return Ok(ShortcutState::NeedsUpdate);
         }
         let icon_wide = HSTRING::from(desired_icon);
         // SAFETY: icon_wide and lnk_wide remain live across COM calls.
@@ -541,20 +632,22 @@ mod windows_shortcuts {
                 None,
             );
         }
-        Ok(true)
+        Ok(ShortcutState::Current)
     }
 
     pub(super) fn sync_shortcuts(
         dir: &Path,
         png: Option<&[u8]>,
-        shortcuts: &[PathBuf],
+        shortcuts: &[io::Result<PathBuf>],
         current_exe: &Path,
+        expected_aumid: &str,
     ) -> Result<(), Error> {
         if shortcuts.is_empty() {
             return Ok(());
         }
         let _com = ComGuard::init()?;
         let expected_exe = normalize_windows_path(current_exe);
+        let prefix = icon_file_prefix(expected_aumid, &expected_exe);
 
         // Compute the content-addressed target path in memory before scanning shortcuts so
         // the read-only pass can skip already-matching shortcuts without opening STGM_READWRITE
@@ -562,8 +655,9 @@ mod windows_shortcuts {
         let desired_ico = match png {
             Some(bytes) => {
                 let ico = wrap_png_as_ico(bytes)?;
-                // Content-addressed filename busts Explorer's per-path icon cache on icon switch.
-                let path = dir.join(format!("{ICON_FILE_PREFIX}{:016x}.ico", fnv1a_64(&ico)));
+                // Content-addressed filename busts Explorer's per-path icon cache on icon switch,
+                // and the prefix limits cleanup to this installation and channel.
+                let path = dir.join(format!("{prefix}{:016x}.ico", fnv1a_64(&ico)));
                 Some((ico, path))
             }
             None => None,
@@ -573,27 +667,38 @@ mod windows_shortcuts {
             .map(|(_, path)| strip_verbatim_prefix(path))
             .unwrap_or_default();
 
+        let sync = |path: &Path, access| {
+            sync_shortcut(path, access, &desired_icon, &expected_exe, expected_aumid)
+        };
         let mut matched_any = false;
+        let mut all_updated = true;
         let mut to_update = Vec::new();
-        for path in shortcuts {
-            if !path.is_file() {
-                continue;
-            }
-            // SAFETY: standard shell COM instantiation on an initialized thread.
-            let link: IShellLinkW =
-                unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)? };
-            let persist: IPersistFile = link.cast()?;
-            let lnk_wide = HSTRING::from(path.as_os_str());
-            let loaded = unsafe { persist.Load(PCWSTR(lnk_wide.as_ptr()), STGM_READ) };
-            if loaded.is_ok() && shortcut_matches(&link, &expected_exe).unwrap_or(false) {
-                matched_any = true;
-                let already_matches = read_icon_location(&link).is_ok_and(|(cur_icon, cur_idx)| {
-                    icon_matches_desired(&cur_icon, cur_idx, &desired_icon)
-                });
-                if !already_matches {
-                    to_update.push(path.clone());
+        for candidate in shortcuts {
+            let path = match candidate {
+                Ok(path) => path,
+                Err(error) => {
+                    all_updated = false;
+                    eprintln!(
+                        "maka-workbench: Windows shortcut discovery failed ({:?})",
+                        error.kind()
+                    );
+                    continue;
+                }
+            };
+            match sync(path, STGM_READ) {
+                Ok(ShortcutState::Unrelated) => continue,
+                Ok(ShortcutState::Current) => {}
+                Ok(ShortcutState::NeedsUpdate) => to_update.push(path),
+                Err(error) => {
+                    all_updated = false;
+                    eprintln!(
+                        "maka-workbench: Windows shortcut scan failed ({:?})",
+                        error.code()
+                    );
+                    continue;
                 }
             }
+            matched_any = true;
         }
         if !matched_any {
             return Ok(());
@@ -603,18 +708,25 @@ mod windows_shortcuts {
             ensure_taskbar_ico(dir, ico_path, ico)?;
         }
 
-        let mut all_updated = true;
-        for path in &to_update {
-            if let Err(error) = update_shortcut_icon(path, &desired_icon, &expected_exe) {
-                all_updated = false;
-                eprintln!(
-                    "maka-workbench: skipping Windows shortcut icon update for {}: {error}",
-                    path.display()
-                );
+        for path in to_update {
+            match sync(path, STGM_READWRITE) {
+                Ok(ShortcutState::Current) => {}
+                Ok(_) => all_updated = false,
+                Err(error) => {
+                    all_updated = false;
+                    eprintln!(
+                        "maka-workbench: Windows shortcut update failed ({:?})",
+                        error.code()
+                    );
+                }
             }
         }
         if all_updated {
-            cleanup_stale_icos(dir, desired_ico.as_ref().map(|(_, path)| path.as_path()));
+            cleanup_stale_icos(
+                dir,
+                &prefix,
+                desired_ico.as_ref().map(|(_, path)| path.as_path()),
+            );
         }
         Ok(())
     }
@@ -622,7 +734,8 @@ mod windows_shortcuts {
     pub(super) fn sync_applied_icon(dir: &Path, png: Option<&[u8]>) -> Result<(), Error> {
         let current_exe = std::env::current_exe()?;
         let shortcuts = candidate_shortcuts();
-        sync_shortcuts(dir, png, &shortcuts, &current_exe)
+        let expected_aumid = current_app_user_model_id();
+        sync_shortcuts(dir, png, &shortcuts, &current_exe, &expected_aumid)
     }
 }
 
@@ -857,9 +970,29 @@ mod tests {
         let icons = list(&empty)?;
         assert_eq!(icons.len(), 40);
         assert_eq!(icons[0].id, "default");
-        let native = if cfg!(windows) { 96 } else { 1024 };
-        for (_, art, thumb) in BUILT_INS {
-            assert_eq!(image::load_from_memory(art)?.dimensions(), (native, native));
+        let native = if cfg!(windows) { 256 } else { 1024 };
+        for (id, art, thumb) in BUILT_INS {
+            let native_img = image::load_from_memory(art)?;
+            assert_eq!(native_img.dimensions(), (native, native));
+            if cfg!(windows) {
+                let rgba = native_img.to_rgba8();
+                let (mut min_x, mut min_y, mut max_x, mut max_y) = (native, native, 0u32, 0u32);
+                for (x, y, pixel) in rgba.enumerate_pixels() {
+                    if pixel[3] > 0 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+                assert!(
+                    max_x >= min_x
+                        && max_x - min_x + 1 >= 230
+                        && max_y >= min_y
+                        && max_y - min_y + 1 >= 230,
+                    "Windows icon {id} should crop macOS outer margin to fill >=90% of 256px canvas",
+                );
+            }
             assert_eq!(image::load_from_memory(thumb)?.dimensions(), (96, 96));
         }
         let sky = BUILT_INS
@@ -900,7 +1033,8 @@ mod tests {
         let resolved = resolve_applied_png(TARGET, BUILT_INS, &custom_dir, &id)?
             .expect("imported JPEG resolves to PNG bytes");
         let decoded = image::load_from_memory(&resolved)?;
-        assert_eq!(decoded.dimensions(), (native, native));
+        let custom_native = if cfg!(windows) { 96 } else { 1024 };
+        assert_eq!(decoded.dimensions(), (custom_native, custom_native));
         if cfg!(windows) {
             assert_eq!(decoded.color(), image::ColorType::Rgba8);
         }
@@ -934,6 +1068,8 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn syncs_matching_windows_shortcuts_and_cleans_up_stale_icos() -> Result<(), Error> {
+        use std::os::windows::fs::OpenOptionsExt;
+
         use windows::{
             Win32::{
                 Storage::EnhancedStorage::PKEY_AppUserModel_ID,
@@ -947,11 +1083,17 @@ mod tests {
             core::{HSTRING, Interface, PCWSTR},
         };
 
-        fn create_shortcut(lnk: &Path, target: &Path, aumid: &str) -> Result<(), Error> {
+        fn create_shortcut(
+            lnk: &Path,
+            target: &Path,
+            aumid: &str,
+            args: &str,
+        ) -> Result<(), Error> {
             unsafe {
                 let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
                 let target_w = HSTRING::from(target.as_os_str());
                 link.SetPath(PCWSTR(target_w.as_ptr()))?;
+                link.SetArguments(&HSTRING::from(args))?;
                 let store: IPropertyStore = link.cast()?;
                 let val = PROPVARIANT::from(aumid);
                 store.SetValue(&PKEY_AppUserModel_ID, &val)?;
@@ -963,12 +1105,38 @@ mod tests {
             Ok(())
         }
 
-        fn read_shortcut(lnk: &Path) -> Result<(String, i32, String), Error> {
+        fn load_shortcut(lnk: &Path) -> Result<IShellLinkW, Error> {
             unsafe {
                 let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
                 let persist: IPersistFile = link.cast()?;
                 let lnk_w = HSTRING::from(lnk.as_os_str());
                 persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ)?;
+                Ok(link)
+            }
+        }
+
+        fn launch_info(lnk: &Path) -> Result<(Vec<u16>, Vec<u16>, String), Error> {
+            let link = load_shortcut(lnk)?;
+            let store: IPropertyStore = link.cast()?;
+            let mut target = vec![0; 1024];
+            let mut args = vec![0; 1024];
+            // SAFETY: the loaded link owns the property store and both output buffers are writable.
+            unsafe {
+                link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
+                link.GetArguments(&mut args)?;
+                target.truncate(target.iter().position(|&c| c == 0).unwrap_or(target.len()));
+                args.truncate(args.iter().position(|&c| c == 0).unwrap_or(args.len()));
+                Ok((
+                    target,
+                    args,
+                    store.GetValue(&PKEY_AppUserModel_ID)?.to_string(),
+                ))
+            }
+        }
+
+        fn read_shortcut(lnk: &Path) -> Result<(String, i32, String), Error> {
+            let link = load_shortcut(lnk)?;
+            unsafe {
                 let mut buf = [0u16; 1024];
                 let mut idx = 0i32;
                 link.GetIconLocation(&mut buf, &mut idx)?;
@@ -993,11 +1161,36 @@ mod tests {
             let matching = tmp.path().join("Maka.lnk");
             let matching_desktop = tmp.path().join("MakaDesktop.lnk");
             let foreign_aumid = tmp.path().join("Other.lnk");
-            let foreign_exe = tmp.path().join("DevMaka.lnk");
-            create_shortcut(&matching, &exe, "org.apache.maka.desktop")?;
-            create_shortcut(&matching_desktop, &exe, "org.apache.maka.desktop")?;
-            create_shortcut(&foreign_aumid, &exe, "com.example.other")?;
-            create_shortcut(&foreign_exe, &other_exe, "org.apache.maka.desktop")?;
+            let foreign_exe = tmp.path().join("OtherExeMaka.lnk");
+            let dev_pinned = tmp.path().join("MakaDevPinned.lnk");
+            let dev_exe = tmp.path().join("maka-desktop-shell-dev.exe");
+            fs::write(&dev_exe, b"")?;
+            const RELEASE_AUMID: &str = "org.apache.maka.desktop";
+            const DEV_AUMID: &str = "org.apache.maka.desktop.dev";
+            create_shortcut(&matching, &exe, RELEASE_AUMID, "")?;
+            create_shortcut(&matching_desktop, &exe, RELEASE_AUMID, "")?;
+            create_shortcut(&foreign_aumid, &exe, "com.example.other", "")?;
+            create_shortcut(&foreign_exe, &other_exe, RELEASE_AUMID, "")?;
+            create_shortcut(&dev_pinned, &dev_exe, DEV_AUMID, "")?;
+
+            let service = tmp.path().join("maka-service.exe");
+            fs::write(&service, b"")?;
+            let pinned = tmp.path().join("Pinned.lnk");
+            let host_command = tmp.path().join("Host.lnk");
+            create_shortcut(&host_command, &service, RELEASE_AUMID, "host")?;
+            let other_command = tmp.path().join("OtherCommand.lnk");
+            create_shortcut(
+                &pinned,
+                &service,
+                RELEASE_AUMID,
+                r#"desktop --root "C:\Maka Root""#,
+            )?;
+            create_shortcut(
+                &other_command,
+                &service,
+                RELEASE_AUMID,
+                r#""desktop"-other"#,
+            )?;
 
             let ink = BUILT_INS
                 .iter()
@@ -1010,35 +1203,112 @@ mod tests {
                 .map(|(_, art, _)| *art)
                 .unwrap();
 
-            let all = vec![
+            let all = [
+                pinned.clone(),
+                other_command.clone(),
+                host_command.clone(),
                 matching.clone(),
                 matching_desktop.clone(),
                 foreign_aumid.clone(),
                 foreign_exe.clone(),
-            ];
-            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &all, &exe)?;
+                dev_pinned.clone(),
+            ]
+            .map(Ok);
+            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &all, &exe, RELEASE_AUMID)?;
 
             let (icon1, idx1, aumid1) = read_shortcut(&matching)?;
             assert_eq!(idx1, 0);
-            assert_eq!(aumid1, "org.apache.maka.desktop");
+            assert_eq!(aumid1, RELEASE_AUMID);
             assert!(Path::new(&icon1).is_file(), "expected ICO file at {icon1}");
+            assert_eq!(Path::new(&read_shortcut(&pinned)?.0), Path::new(&icon1));
+            assert!(read_shortcut(&other_command)?.0.is_empty());
+            assert!(read_shortcut(&host_command)?.0.is_empty());
             assert_eq!(read_shortcut(&matching_desktop)?.0, icon1);
             assert_eq!(read_shortcut(&foreign_aumid)?.0, "");
             assert_eq!(read_shortcut(&foreign_exe)?.0, "");
+            assert_eq!(read_shortcut(&dev_pinned)?.0, "");
+
+            let second = tmp.path().join("Second Install");
+            fs::create_dir(&second)?;
+            let second_exe = second.join("maka-desktop-shell.exe");
+            let second_service = second.join("maka-service.exe");
+            fs::write(&second_exe, b"")?;
+            fs::write(&second_service, b"")?;
+            let second_pin = second.join("Pinned.lnk");
+            create_shortcut(
+                &second_pin,
+                &second_service,
+                RELEASE_AUMID,
+                r#""desktop" --root "C:\Second Root""#,
+            )?;
+            let launch = launch_info(&second_pin)?;
+            let both = [pinned.clone(), second_pin.clone()].map(Ok);
+            let legacy = dir.join("taskbar-1234567890abcdef.ico");
+            fs::copy(&icon1, &legacy)?;
+            windows_shortcuts::sync_shortcuts(
+                &dir,
+                Some(ink),
+                &both,
+                &second_exe,
+                &RELEASE_AUMID.to_ascii_uppercase(),
+            )?;
+            assert!(Path::new(&read_shortcut(&second_pin)?.0).is_file());
+            windows_shortcuts::sync_shortcuts(&dir, Some(gold), &both, &second_exe, RELEASE_AUMID)?;
+            assert_eq!(launch_info(&second_pin)?, launch);
+            let second_icon = read_shortcut(&second_pin)?.0;
+            assert!(Path::new(&second_icon).is_file());
+            assert_eq!(Path::new(&read_shortcut(&pinned)?.0), Path::new(&icon1));
+            assert!(Path::new(&icon1).is_file());
+            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &both, &exe, RELEASE_AUMID)?;
+            assert!(Path::new(&second_icon).is_file());
+            windows_shortcuts::sync_shortcuts(&dir, None, &both, &second_exe, RELEASE_AUMID)?;
+            assert!(Path::new(&icon1).is_file());
+            assert!(legacy.is_file());
+            assert_eq!(launch_info(&second_pin)?, launch);
+            assert!(!Path::new(&second_icon).exists());
+            assert_eq!(
+                fs::canonicalize(read_shortcut(&second_pin)?.0)?,
+                fs::canonicalize(&second_exe)?
+            );
+            assert_eq!(Path::new(&read_shortcut(&pinned)?.0), Path::new(&icon1));
+
+            // Dev channel sharing the same app-icons/ directory syncs its own pinned shortcut
+            // without touching release shortcuts or release ICO files.
+            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &all, &dev_exe, DEV_AUMID)?;
+            let (dev_icon1, dev_idx1, dev_aumid1) = read_shortcut(&dev_pinned)?;
+            assert_eq!(dev_idx1, 0);
+            assert_eq!(dev_aumid1, DEV_AUMID);
+            assert_ne!(dev_icon1, icon1);
+            assert!(Path::new(&dev_icon1).is_file());
+            assert!(
+                Path::new(&icon1).is_file(),
+                "dev sync must not remove release ICO"
+            );
+
+            // Switching dev icon cleans up only dev's stale ICO while preserving release's ICO.
+            windows_shortcuts::sync_shortcuts(&dir, Some(gold), &all, &dev_exe, DEV_AUMID)?;
+            let (dev_icon2, dev_idx2, dev_aumid2) = read_shortcut(&dev_pinned)?;
+            assert_eq!(dev_idx2, 0);
+            assert_eq!(dev_aumid2, DEV_AUMID);
+            assert_ne!(dev_icon2, dev_icon1);
+            assert!(Path::new(&dev_icon2).is_file());
+            assert!(!Path::new(&dev_icon1).exists());
+            assert!(Path::new(&icon1).is_file());
+            assert_eq!(read_shortcut(&matching)?.0, icon1);
 
             // Re-applying the same icon stays purely read-only even if a shortcut is read-only.
             let mut ro_perms = fs::metadata(&matching)?.permissions();
             ro_perms.set_readonly(true);
             fs::set_permissions(&matching, ro_perms)?;
-            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &all, &exe)?;
+            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &all, &exe, RELEASE_AUMID)?;
             assert!(Path::new(&icon1).is_file());
 
             // When one matched shortcut fails to update (read-only), keep the previous ICO on disk
             // so the un-updated shortcut does not end up pointing to a missing file.
-            windows_shortcuts::sync_shortcuts(&dir, Some(gold), &all, &exe)?;
+            windows_shortcuts::sync_shortcuts(&dir, Some(gold), &all, &exe, RELEASE_AUMID)?;
             let (icon2, idx2, aumid2) = read_shortcut(&matching_desktop)?;
             assert_eq!(idx2, 0);
-            assert_eq!(aumid2, "org.apache.maka.desktop");
+            assert_eq!(aumid2, RELEASE_AUMID);
             assert_ne!(icon1, icon2);
             assert!(Path::new(&icon2).is_file());
             assert_eq!(read_shortcut(&matching)?.0, icon1);
@@ -1047,7 +1317,8 @@ mod tests {
                 "stale ICO must be preserved when any shortcut fails to save"
             );
 
-            // Once all shortcuts are writable and succeed, stale ICOs are cleaned up.
+            // Once all shortcuts are writable and succeed, stale release ICOs are cleaned up
+            // while dev's active ICO remains intact.
             let mut rw_perms = fs::metadata(&matching)?.permissions();
             #[expect(
                 clippy::permissions_set_readonly_false,
@@ -1055,18 +1326,48 @@ mod tests {
             )]
             rw_perms.set_readonly(false);
             fs::set_permissions(&matching, rw_perms)?;
-            windows_shortcuts::sync_shortcuts(&dir, Some(gold), &all, &exe)?;
+            windows_shortcuts::sync_shortcuts(&dir, Some(gold), &all, &exe, RELEASE_AUMID)?;
             assert_eq!(read_shortcut(&matching)?.0, icon2);
             assert!(!Path::new(&icon1).exists());
+            assert!(
+                Path::new(&dev_icon2).is_file(),
+                "release cleanup must not remove dev ICO"
+            );
 
-            // Reverting to default (None) restores the executable's embedded icon and cleans up ICOs.
-            windows_shortcuts::sync_shortcuts(&dir, None, &all, &exe)?;
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&pinned)?;
+            windows_shortcuts::sync_shortcuts(&dir, None, &all, &exe, RELEASE_AUMID)?;
+            assert!(read_shortcut(&matching)?.0.is_empty());
+            drop(locked);
+            assert_eq!(Path::new(&read_shortcut(&pinned)?.0), Path::new(&icon2));
+            assert!(Path::new(&icon2).is_file());
+
+            windows_shortcuts::sync_shortcuts(&dir, None, &all, &exe, RELEASE_AUMID)?;
             let (icon3, idx3, aumid3) = read_shortcut(&matching)?;
             assert_eq!(icon3, "");
             assert_eq!(idx3, 0);
-            assert_eq!(aumid3, "org.apache.maka.desktop");
+            assert_eq!(aumid3, RELEASE_AUMID);
+            assert_eq!(
+                fs::canonicalize(read_shortcut(&pinned)?.0)?,
+                fs::canonicalize(&exe)?
+            );
             assert_eq!(read_shortcut(&matching_desktop)?.0, "");
             assert!(!Path::new(&icon2).exists());
+            assert!(
+                Path::new(&dev_icon2).is_file(),
+                "release reset must not remove dev ICO"
+            );
+            assert_eq!(read_shortcut(&dev_pinned)?.0, dev_icon2);
+
+            // Reverting dev to default restores dev's shortcut and cleans up dev's ICO.
+            windows_shortcuts::sync_shortcuts(&dir, None, &all, &dev_exe, DEV_AUMID)?;
+            let (dev_icon3, dev_idx3, dev_aumid3) = read_shortcut(&dev_pinned)?;
+            assert_eq!(dev_icon3, "");
+            assert_eq!(dev_idx3, 0);
+            assert_eq!(dev_aumid3, DEV_AUMID);
+            assert!(!Path::new(&dev_icon2).exists());
             Ok(())
         })();
         if should_uninit {

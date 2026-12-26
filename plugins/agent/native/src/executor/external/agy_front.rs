@@ -90,18 +90,58 @@ pub(super) async fn open(
     let mut command = tokio::process::Command::new(owner.helper_executable());
     #[cfg(unix)]
     command.process_group(0);
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
-        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
-    }
-    let mut child = match command
+    command
         .arg(FRONT_HELPER)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
+        .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    let spawned = {
+        use windows_sys::Win32::{
+            Foundation::ERROR_ACCESS_DENIED,
+            System::{
+                JobObjects::{
+                    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JobObjectExtendedLimitInformation, QueryInformationJobObject,
+                },
+                Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW},
+            },
+        };
+        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                // NULL queries the innermost Job of the calling process.
+                // SAFETY: writable, correctly sized output buffer for this info class.
+                let queried = unsafe {
+                    QueryInformationJobObject(
+                        std::ptr::null_mut(),
+                        JobObjectExtendedLimitInformation,
+                        (&raw mut limits).cast(),
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                // Never couple the supervisor to a kill-on-close Job, and if breakaway
+                // is already permitted, dropping the flag is not a remedy for an access
+                // denial (mirrors products/maka/updater/src/lib.rs).
+                let no_retry = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                    | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+                if queried == 0 || limits.BasicLimitInformation.LimitFlags & no_retry != 0 {
+                    Err(error)
+                } else {
+                    command.creation_flags(CREATE_NO_WINDOW);
+                    command.spawn()
+                }
+            }
+            result => result,
+        }
+    };
+    #[cfg(not(windows))]
+    let spawned = command.spawn();
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => return Err(OpenError::BeforeLaunch(Box::new(owner), provider(error))),
     };
@@ -226,6 +266,7 @@ fn provider(error: impl std::fmt::Display) -> Error {
     Error::Provider(error.to_string())
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum SessionState {
     Opening {
         open_request_id: Option<u64>,
@@ -233,10 +274,90 @@ enum SessionState {
     },
     Open {
         session_id: String,
+        pending_close_id: Option<u64>,
     },
     Closing {
         close_id: u64,
     },
+}
+
+impl SessionState {
+    fn on_host_frame(&mut self, msg: &Value, max_client_id: &mut u64) {
+        let Some(id) = msg["id"].as_u64() else {
+            return;
+        };
+        *max_client_id = (*max_client_id).max(id);
+        match self {
+            Self::Opening {
+                open_request_id,
+                resume_session_id,
+            } if matches!(
+                msg["method"].as_str(),
+                Some("session/new" | "session/resume")
+            ) =>
+            {
+                *open_request_id = Some(id);
+                *resume_session_id = msg
+                    .pointer("/params/sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|_| msg["method"] == "session/resume")
+                    .map(str::to_owned);
+            }
+            Self::Open {
+                session_id,
+                pending_close_id,
+            } if msg["method"].as_str() == Some("session/close")
+                && msg.pointer("/params/sessionId").and_then(Value::as_str)
+                    == Some(session_id.as_str()) =>
+            {
+                *pending_close_id = Some(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_agy_frame(&mut self, msg: &Value) -> bool {
+        if msg.get("method").is_some() {
+            return false;
+        }
+        let Some(id) = msg["id"].as_u64() else {
+            return false;
+        };
+        match self {
+            Self::Closing { close_id } if *close_id == id => true,
+            Self::Open {
+                pending_close_id: pending @ Some(_),
+                ..
+            } if *pending == Some(id) => {
+                if msg.get("result").is_some() {
+                    *self = Self::Opening {
+                        open_request_id: None,
+                        resume_session_id: None,
+                    };
+                } else {
+                    *pending = None;
+                }
+                false
+            }
+            Self::Opening {
+                open_request_id: Some(req_id),
+                resume_session_id,
+            } if *req_id == id && msg.get("result").is_some() => {
+                if let Some(sid) = msg
+                    .pointer("/result/sessionId")
+                    .and_then(Value::as_str)
+                    .or(resume_session_id.as_deref())
+                {
+                    *self = Self::Open {
+                        session_id: sid.to_owned(),
+                        pending_close_id: None,
+                    };
+                }
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 fn frames(read: impl AsyncRead) -> FramedRead<impl AsyncRead, LinesCodec> {
@@ -326,14 +447,10 @@ pub async fn serve_front() -> io::Result<()> {
         for arg in launch.args {
             cmd.arg(arg);
         }
-        #[cfg(windows)]
-        cmd.env(
-            agy::DISABLE_AUTO_UPDATE_ENV.0,
-            agy::DISABLE_AUTO_UPDATE_ENV.1,
-        );
         for (key, value) in launch.env {
             cmd.env(key, value);
         }
+        cmd.env(agy::DISABLE_AUTO_UPDATE_ENV, "true");
         for key in ["TMPDIR", "TMP", "TEMP"] {
             cmd.env(key, temp.path());
         }
@@ -434,7 +551,19 @@ pub async fn serve_front() -> io::Result<()> {
                     signal_received = true;
                     host_detached = true;
                     match &state {
-                        SessionState::Open { session_id } => {
+                        SessionState::Open {
+                            pending_close_id: Some(close_id),
+                            ..
+                        } => {
+                            close_deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
+                            state = SessionState::Closing {
+                                close_id: *close_id,
+                            };
+                        }
+                        SessionState::Open {
+                            session_id,
+                            pending_close_id: None,
+                        } => {
                             let close_id = max_client_id.saturating_add(1);
                             let close = json!({
                                 "jsonrpc": "2.0",
@@ -462,19 +591,7 @@ pub async fn serve_front() -> io::Result<()> {
                         write_line(&mut spool.input, &row).await?;
                         spool.input.flush().await?;
                         let msg: Value = serde_json::from_str(&row)?;
-                        if let Some(id) = msg["id"].as_u64() {
-                            max_client_id = max_client_id.max(id);
-                            if let SessionState::Opening { open_request_id, resume_session_id } = &mut state
-                                && matches!(msg["method"].as_str(), Some("session/new" | "session/resume"))
-                            {
-                                *open_request_id = Some(id);
-                                *resume_session_id = msg
-                                    .pointer("/params/sessionId")
-                                    .and_then(Value::as_str)
-                                    .filter(|_| msg["method"] == "session/resume")
-                                    .map(str::to_owned);
-                            }
-                        }
+                        state.on_host_frame(&msg, &mut max_client_id);
                         let mut write_fut = std::pin::pin!(write_line(&mut stdin, &row));
                         let written = loop {
                             tokio::select! {
@@ -515,7 +632,19 @@ pub async fn serve_front() -> io::Result<()> {
                     Some(Err(_)) | None => {
                         host_detached = true;
                         match &state {
-                            SessionState::Open { session_id } => {
+                            SessionState::Open {
+                                pending_close_id: Some(close_id),
+                                ..
+                            } => {
+                                close_deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
+                                state = SessionState::Closing {
+                                    close_id: *close_id,
+                                };
+                            }
+                            SessionState::Open {
+                                session_id,
+                                pending_close_id: None,
+                            } => {
                                 let close_id = max_client_id.saturating_add(1);
                                 let close = json!({
                                     "jsonrpc": "2.0",
@@ -548,27 +677,8 @@ pub async fn serve_front() -> io::Result<()> {
                 row = agy_out.next() => match row {
                     Some(Ok(row)) => {
                         let msg: Value = serde_json::from_str(&row)?;
-                        if let SessionState::Closing { close_id } = state
-                            && msg["id"].as_u64() == Some(close_id)
-                            && msg.get("method").is_none()
-                        {
+                        if state.on_agy_frame(&msg) {
                             break;
-                        }
-                        if let SessionState::Opening {
-                            open_request_id: Some(req_id),
-                            resume_session_id,
-                        } = &state
-                            && msg["id"].as_u64() == Some(*req_id)
-                            && msg.get("method").is_none()
-                            && msg.get("result").is_some()
-                            && let Some(sid) = msg
-                                .pointer("/result/sessionId")
-                                .and_then(Value::as_str)
-                                .or(resume_session_id.as_deref())
-                        {
-                            state = SessionState::Open {
-                                session_id: sid.to_owned(),
-                            };
                         }
                         if host_detached && msg.get("method").is_some() && let Some(id) = msg.get("id") {
                             let reply = json!({
@@ -654,4 +764,85 @@ pub async fn serve_front() -> io::Result<()> {
         result = result.and(Err(error));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_state_resets_to_opening_after_host_close_and_tracks_retry_resume() {
+        let mut state = SessionState::Opening {
+            open_request_id: None,
+            resume_session_id: None,
+        };
+        let mut max_id = 0u64;
+
+        state.on_host_frame(
+            &json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}),
+            &mut max_id,
+        );
+        assert_eq!(max_id, 2);
+        assert!(!state.on_agy_frame(&json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}})));
+        assert_eq!(
+            state,
+            SessionState::Open {
+                session_id: "s1".into(),
+                pending_close_id: None,
+            }
+        );
+
+        state.on_host_frame(
+            &json!({"jsonrpc":"2.0","id":3,"method":"session/close","params":{"sessionId":"s1"}}),
+            &mut max_id,
+        );
+        assert_eq!(max_id, 3);
+        assert_eq!(
+            state,
+            SessionState::Open {
+                session_id: "s1".into(),
+                pending_close_id: Some(3),
+            }
+        );
+
+        assert!(!state.on_agy_frame(&json!({"jsonrpc":"2.0","id":3,"result":{}})));
+        assert_eq!(
+            state,
+            SessionState::Opening {
+                open_request_id: None,
+                resume_session_id: None,
+            }
+        );
+
+        state.on_host_frame(
+            &json!({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":"s1","cwd":"/tmp"}}),
+            &mut max_id,
+        );
+        assert!(!state.on_agy_frame(&json!({"jsonrpc":"2.0","id":4,"result":{}})));
+        assert_eq!(
+            state,
+            SessionState::Open {
+                session_id: "s1".into(),
+                pending_close_id: None,
+            }
+        );
+
+        state.on_host_frame(
+            &json!({"jsonrpc":"2.0","id":5,"method":"session/close","params":{"sessionId":"s1"}}),
+            &mut max_id,
+        );
+        assert!(!state.on_agy_frame(
+            &json!({"jsonrpc":"2.0","id":5,"error":{"code":-32000,"message":"busy"}})
+        ));
+        assert_eq!(
+            state,
+            SessionState::Open {
+                session_id: "s1".into(),
+                pending_close_id: None,
+            }
+        );
+
+        state = SessionState::Closing { close_id: 6 };
+        assert!(state.on_agy_frame(&json!({"jsonrpc":"2.0","id":6,"result":{}})));
+    }
 }

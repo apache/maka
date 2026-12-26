@@ -71,6 +71,11 @@ const MIGRATIONS: &[Migration] = &[
         "repair legacy default host display names from active companion devices",
         include_str!("../../migrations/0006_repair_default_host_display_name.sql"),
     ),
+    Migration::sql(
+        7,
+        "identify each Host authorization",
+        include_str!("../../migrations/0007_host_authorization.sql"),
+    ),
 ];
 
 pub(super) mod config;
@@ -155,8 +160,17 @@ impl TokenHash {
 
 enum Principal {
     Admin,
-    Host,
-    Device(ServerDeviceRole),
+    Host(ServerPeerId),
+    Device(ServerDeviceRole, ServerPeerId),
+}
+
+impl Principal {
+    fn peer_id(&self) -> Option<&ServerPeerId> {
+        match self {
+            Self::Admin => None,
+            Self::Host(peer) | Self::Device(_, peer) => Some(peer),
+        }
+    }
 }
 
 fn random_token(prefix: &str) -> String {
@@ -283,17 +297,20 @@ fn authenticate(db: &Connection, token: TokenHash) -> DbResult<Principal> {
     if bool::from(admin.ct_eq(token.bytes())) {
         return Ok(Principal::Admin);
     }
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL)",
-        [token.bytes()],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Ok(Principal::Host);
+    if let Some(peer) = db
+        .query_row(
+            "SELECT peer_id FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+            [token.bytes()],
+            |row| peer_id(row, 0),
+        )
+        .optional()?
+    {
+        return Ok(Principal::Host(peer));
     }
     db.query_row(
-        "SELECT role FROM devices WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+        "SELECT role, peer_id FROM devices WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
         [token.bytes()],
-        |row| device_role(row, 0).map(Principal::Device),
+        |row| Ok(Principal::Device(device_role(row, 0)?, peer_id(row, 1)?)),
     )
     .optional()?
     .ok_or(Error::Unauthorized)
@@ -449,6 +466,11 @@ fn consume_invite(
     })
 }
 
+pub(super) enum HostJoinMode {
+    Invited,
+    BuiltinLocal,
+}
+
 pub(super) struct HostJoinParams<'a> {
     pub(super) request: HostJoinRequest,
     pub(super) invite: TokenHash,
@@ -456,7 +478,7 @@ pub(super) struct HostJoinParams<'a> {
     pub(super) companion: Option<(DeviceJoinRequest, TokenHash)>,
     pub(super) relays: &'a [RelayEndpoint],
     pub(super) now: u64,
-    pub(super) allow_rejoin_revoked: bool,
+    pub(super) mode: HostJoinMode,
 }
 
 pub(super) fn join_host(db: &Connection, params: HostJoinParams<'_>) -> DbResult<()> {
@@ -467,7 +489,7 @@ pub(super) fn join_host(db: &Connection, params: HostJoinParams<'_>) -> DbResult
         companion,
         relays,
         now,
-        allow_rejoin_revoked,
+        mode,
     } = params;
     let root = request.root_id.as_str();
     let peer = request.peer_id.as_str();
@@ -492,17 +514,18 @@ pub(super) fn join_host(db: &Connection, params: HostJoinParams<'_>) -> DbResult
             },
         )
         .optional()?;
+    let builtin_local = matches!(mode, HostJoinMode::BuiltinLocal);
     let mut host_idempotent = false;
+    let mut preserve_authorization = false;
     if let Some((registered_root, registered_peer, token, revoked)) = existing {
         if registered_root != root || registered_peer != peer {
             return Err(Error::Conflict("Host identity is already registered"));
         }
-        if revoked && !allow_rejoin_revoked {
+        if revoked && !builtin_local {
             return Err(Error::Forbidden);
         }
-        if !revoked && bool::from(token.ct_eq(member.bytes())) {
-            host_idempotent = true;
-        }
+        host_idempotent = !revoked && bool::from(token.ct_eq(member.bytes()));
+        preserve_authorization = builtin_local && !revoked;
     }
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE peer_id = ?1)",
@@ -540,7 +563,7 @@ pub(super) fn join_host(db: &Connection, params: HostJoinParams<'_>) -> DbResult
             )
             .optional()?;
         if let Some((dev_token, dev_revoked, linked_root)) = existing_dev {
-            if dev_revoked && !allow_rejoin_revoked {
+            if dev_revoked && !builtin_local {
                 return Err(Error::Forbidden);
             }
             if let Some(other_root) = linked_root.as_deref()
@@ -566,13 +589,17 @@ pub(super) fn join_host(db: &Connection, params: HostJoinParams<'_>) -> DbResult
     let device_role = consume_invite(db, invite, InviteRole::Host, now)?;
     let revision = advance(db)?;
     db.execute(
-        "INSERT INTO hosts (root_id, peer_id, token_hash, display_name, relay_urls_json, capabilities_json, joined_at_ms, revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6, ?7)
+        "INSERT INTO hosts (root_id, peer_id, token_hash, display_name, relay_urls_json, capabilities_json, joined_at_ms, revision, authorization_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6, ?7, lower(hex(randomblob(16))))
          ON CONFLICT (root_id) DO UPDATE SET token_hash = excluded.token_hash,
+         authorization_id = CASE WHEN ?8 THEN hosts.authorization_id ELSE excluded.authorization_id END,
          display_name = excluded.display_name, relay_urls_json = excluded.relay_urls_json,
          capabilities_json = '[]', last_heartbeat_at_ms = NULL, liveness_online = 0, revoked_at_ms = NULL,
          revision = excluded.revision",
-        params![root, peer, member.bytes(), request.display_name, serde_json::to_string(relays)?, now, revision],
+        params![
+            root, peer, member.bytes(), request.display_name, serde_json::to_string(relays)?,
+            now, revision, preserve_authorization,
+        ],
     )?;
     if let Some((dev, dev_member)) = companion {
         db.execute(
@@ -606,15 +633,20 @@ pub(super) fn heartbeat(
     now: u64,
     relay_urls: Vec<RelayEndpoint>,
     relay_auth_token: Option<String>,
-) -> DbResult<Heartbeat> {
+) -> DbResult<(Heartbeat, ServerPeerId, u64)> {
     let routes = serde_json::to_string(&request.relay_urls)?;
     let caps = serde_json::to_string(&request.capabilities)?;
-    let (routes_or_caps_changed, prev_heartbeat, was_liveness_online): (bool, Option<u64>, bool) =
-        db.query_row(
-            "SELECT relay_urls_json != ?2 OR capabilities_json != ?3, last_heartbeat_at_ms, liveness_online != 0
+    let (host_peer_id, routes_or_caps_changed, prev_heartbeat, was_liveness_online): (
+        ServerPeerId,
+        bool,
+        Option<u64>,
+        bool,
+    ) = db
+        .query_row(
+            "SELECT peer_id, relay_urls_json != ?2 OR capabilities_json != ?3, last_heartbeat_at_ms, liveness_online != 0
              FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
             params![token.bytes(), routes, caps],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((peer_id(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
         .ok_or(Error::Unauthorized)?;
@@ -673,18 +705,23 @@ pub(super) fn heartbeat(
     )?.query_map(params![since, token.bytes()], |row| peer_id(row, 0))?
         .collect::<rusqlite::Result<_>>()?;
     let revoked_hosts = revoked_hosts(db, since)?;
-    Ok(Heartbeat {
-        web_gateway: false,
-        update_kind,
-        directory_revision,
-        authorized_devices,
-        authorized_hosts,
-        revoked_peers,
-        revoked_hosts,
-        relay_urls,
-        server_urls: Vec::new(),
-        relay_auth_token,
-    })
+    Ok((
+        Heartbeat {
+            web_gateway: false,
+            update_kind,
+            directory_revision,
+            authorized_devices,
+            authorized_hosts,
+            revoked_peers,
+            revoked_hosts,
+            relay_urls,
+            server_urls: Vec::new(),
+            relay_auth_token,
+            relay_grants: std::collections::BTreeMap::new(),
+        },
+        host_peer_id,
+        now,
+    ))
 }
 
 pub(super) fn join_device(
@@ -742,10 +779,10 @@ pub(super) fn join_device(
     Ok(())
 }
 
-fn require_control(db: &Connection, token: TokenHash) -> DbResult<()> {
+pub(super) fn require_control(db: &Connection, token: TokenHash) -> DbResult<()> {
     if !matches!(
         authenticate(db, token)?,
-        Principal::Admin | Principal::Device(ServerDeviceRole::Control)
+        Principal::Admin | Principal::Device(ServerDeviceRole::Control, _)
     ) {
         return Err(Error::Forbidden);
     }
@@ -830,12 +867,13 @@ pub(super) fn snapshot(
     token: Option<TokenHash>,
     now: u64,
     relay_auth_token: Option<String>,
-) -> DbResult<ServerDirectorySnapshot> {
-    if let Some(token) = token {
-        authenticate(db, token)?;
-    }
+) -> DbResult<(ServerDirectorySnapshot, Option<ServerPeerId>, u64)> {
+    let caller_peer = match token {
+        Some(token) => authenticate(db, token)?.peer_id().cloned(),
+        None => None,
+    };
     let hosts = db.prepare_cached(
-        "SELECT root_id, peer_id, display_name, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision, liveness_online != 0
+        "SELECT root_id, peer_id, display_name, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision, liveness_online != 0, authorization_id
          FROM hosts WHERE revoked_at_ms IS NULL ORDER BY root_id",
     )?.query_map([], |row| {
         let last_heartbeat_at_ms = row.get(5)?;
@@ -847,6 +885,7 @@ pub(super) fn snapshot(
             relay_urls: json_column(row, 3)?,
             capabilities: json_column(row, 4)?,
             last_heartbeat_at_ms,
+            authorization_id: Some(row.get(9)?),
             joined_at_ms: row.get(6)?,
             revoked_at_ms: None,
             revision: row.get(7)?,
@@ -854,14 +893,19 @@ pub(super) fn snapshot(
         })
     })?.collect::<rusqlite::Result<_>>()?;
     let (devices, revoked_peers) = devices(db, 0)?;
-    Ok(ServerDirectorySnapshot {
-        directory_revision: revision(db)?,
-        hosts,
-        devices,
-        revoked_peers,
-        revoked_hosts: revoked_hosts(db, 0)?,
-        relay_auth_token,
-    })
+    Ok((
+        ServerDirectorySnapshot {
+            directory_revision: revision(db)?,
+            hosts,
+            devices,
+            revoked_peers,
+            revoked_hosts: revoked_hosts(db, 0)?,
+            relay_auth_token,
+            relay_grants: std::collections::BTreeMap::new(),
+        },
+        caller_peer,
+        now,
+    ))
 }
 
 pub(super) fn check_host_device(
@@ -980,6 +1024,97 @@ fn conversion(index: usize, error: Box<dyn std::error::Error + Send + Sync>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn builtin_local_restart_preserves_authorization_until_revocation_or_new_invite() {
+        use crate::{
+            TlsTrust,
+            maka_server::{MakaServer, MakaServerClient, MakaServerConfig},
+        };
+        use maka_remote_pairing::DeviceIdentity;
+
+        let dir = tempfile::tempdir().unwrap();
+        let addr = Some(([127, 0, 0, 1], 0).into());
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: crate::maka_server::ServerUpdates::Development,
+            state_dir: dir.path().to_owned(),
+            relay_http: addr,
+            relay_https: None,
+            quic: None,
+            api_http: addr,
+            api_https: None,
+            advertise_host: None,
+            extra_advertise_hosts: vec![],
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: vec![],
+            web_limits: Default::default(),
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+        let root: RegisteredRootId = "a".repeat(64).parse().unwrap();
+        let host = DeviceIdentity::generate().unwrap();
+        let join = async || {
+            server
+                .join_local_host(&host, root.clone(), "Desktop".into())
+                .await
+                .unwrap()
+        };
+        let authorization = |joined: &HostJoined| {
+            let id = joined.directory.hosts[0]
+                .authorization_id
+                .as_deref()
+                .unwrap();
+            let id = Uuid::parse_str(id).unwrap();
+            assert!(!id.is_nil());
+            id
+        };
+
+        let first = join().await;
+        let original = authorization(&first);
+        let restarted = join().await;
+        assert!(first.host_token != restarted.host_token);
+        assert_eq!(authorization(&restarted), original);
+
+        let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+        let admin = ready.admin_token.as_deref().unwrap();
+        assert!(
+            client
+                .revoke_host(admin, root.clone())
+                .await
+                .unwrap()
+                .revoked
+        );
+        let rejoined = authorization(&join().await);
+        assert_ne!(rejoined, original);
+
+        let invite = client
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: None,
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await
+            .unwrap();
+        let invited = client
+            .join_host(&invite.token, &host, root, "Desktop".into())
+            .await
+            .unwrap();
+        assert_ne!(authorization(&invited), rejoined);
+        server.shutdown().await.unwrap();
+    }
 
     #[test]
     fn migration_0006_repairs_legacy_default_host_name_from_companion_device() {

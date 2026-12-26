@@ -21,13 +21,14 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import {
   buildCli,
+  cargoPortableEnv,
   linuxSystemLibraryRustflags,
   parseCodesignIdentity,
   resolveCodesignIdentity,
@@ -80,13 +81,40 @@ function mockCodesign(t) {
   const execute = childProcess.execFileSync;
   const previous = process.env.MAKA_CODESIGN_IDENTITY;
   delete process.env.MAKA_CODESIGN_IDENTITY;
-  t.mock.method(childProcess, 'execFileSync', (command, args, options) =>
-    command === '/usr/bin/codesign'
-      ? Buffer.alloc(0)
-      : command === '/usr/bin/security'
-        ? ''
-        : execute(command, args, options),
-  );
+  const portableCalls = [];
+  t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    if (command === '/usr/bin/codesign') return Buffer.alloc(0);
+    if (command === '/usr/bin/security') return '';
+    if (command === 'cargo-portable') {
+      portableCalls.push({ args, options });
+      if (args[0] === 'env') {
+        const spec = args[args.indexOf('--target') + 1];
+        const triple = spec.replace(/\.\d+\.\d+$/u, '');
+        const upper = triple.toUpperCase().replace(/-/g, '_');
+        const lower = triple.replace(/-/g, '_');
+        return JSON.stringify({
+          env: {
+            [`CARGO_TARGET_${upper}_LINKER`]: `/portable/${spec}/cc`,
+            [`CC_${lower}`]: `/portable/${spec}/cc`,
+            [`CXX_${lower}`]: `/portable/${spec}/c++`,
+            [`CMAKE_TOOLCHAIN_FILE_${lower}`]: `/portable/${spec}/toolchain.cmake`,
+            [`BINDGEN_EXTRA_CLANG_ARGS_${lower}`]: `--target=${triple}`,
+            [`PKG_CONFIG_${lower}`]: `/portable/${spec}/pkg-config`,
+            [`PKG_CONFIG_LIBDIR_${lower}`]: '',
+            [`PKG_CONFIG_SYSROOT_DIR_${lower}`]: `/portable/sysroot/${spec}`,
+          },
+          path_prepend: [`/portable/${spec}/bin`],
+          path_append: [],
+        });
+      }
+      if (args[0] === 'sysroot') {
+        const spec = args[args.indexOf('--target') + 1];
+        return `/portable/sysroot/${spec}\n`;
+      }
+      if (args[0] === 'audit') return '';
+    }
+    return execute(command, args, options);
+  });
   syncBuiltinESMExports();
   t.after(() => {
     t.mock.restoreAll();
@@ -94,10 +122,11 @@ function mockCodesign(t) {
     if (previous === undefined) delete process.env.MAKA_CODESIGN_IDENTITY;
     else process.env.MAKA_CODESIGN_IDENTITY = previous;
   });
+  return { portableCalls };
 }
 
 test('CLI builds use the requested target and artifact path', async (t) => {
-  mockCodesign(t);
+  const { portableCalls } = mockCodesign(t);
   const root = await mkdtemp(join(tmpdir(), 'maka-build-cli-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const sourceRoot = join(root, 'extracted-source');
@@ -195,7 +224,11 @@ test('CLI builds use the requested target and artifact path', async (t) => {
         ['CFBundleDisplayName', 'Maka'],
         [
           'NSMicrophoneUsageDescription',
-          'Maka uses the microphone to transcribe speech into your message draft.',
+          'Maka uses the microphone for dictation and to share your voice when you turn on your microphone in a room.',
+        ],
+        [
+          'NSCameraUsageDescription',
+          'Maka shares your video when you turn on your camera in a room.',
         ],
         ['CFBundleExecutable', 'maka-desktop-shell'],
         ['CFBundleIconFile', 'Maka'],
@@ -234,6 +267,10 @@ test('CLI builds use the requested target and artifact path', async (t) => {
             { encoding: 'utf8' },
           ),
         );
+        assert.deepEqual(
+          parsed.CFBundleURLTypes.map((type) => type.CFBundleURLSchemes),
+          [['maka']],
+        );
         assert.deepEqual(parsed.NSAppTransportSecurity, {
           NSAllowsLocalNetworking: true,
           NSAllowsArbitraryLoadsInWebContent: true,
@@ -260,6 +297,7 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       assert.deepEqual(hostIcon, icon);
       assert.deepEqual(await readdir(join(host, 'Resources')), ['Maka.icns']);
       const hostPlist = await readFile(join(host, 'Info.plist'), 'utf8');
+      assert.doesNotMatch(hostPlist, /<key>CFBundleURLTypes<\/key>/u);
       for (const [key, value] of [
         ['CFBundleExecutable', 'maka-host-shell'],
         ['CFBundleIconFile', 'Maka'],
@@ -276,7 +314,7 @@ test('CLI builds use the requested target and artifact path', async (t) => {
     assert.equal(invocation.command, 'cargo');
     assert.equal(invocation.options.cwd, root);
     assert.deepEqual(invocation.args, [
-      linux ? 'zigbuild' : 'build',
+      'build',
       '--locked',
       '-p',
       'maka-cli',
@@ -285,11 +323,34 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       ...(macos ? ['-p', 'maka-host-shell'] : []),
       '-p',
       'maka-python-runtime',
+      '--bin',
+      'maka',
+      '--bin',
+      'maka-desktop-shell',
+      '--bin',
+      'maka-python-worker',
+      ...(macos ? ['--bin', 'maka-host-shell'] : []),
+      ...(triple.includes('-windows-') ? ['--bin', 'maka-service'] : []),
       '--release',
       '--timings',
-      ...(linux ? ['--target', triple + '.2.28'] : target ? ['--target', target] : []),
+      ...(target ? ['--target', target] : []),
       '--message-format=json',
     ]);
+    if (linux) {
+      const upper = triple.toUpperCase().replace(/-/g, '_');
+      assert.equal(
+        invocation.options.env[`CARGO_TARGET_${upper}_LINKER`],
+        `/portable/${triple}.2.28/cc`,
+      );
+      assert.ok(invocation.options.env.PATH.startsWith(`/portable/${triple}.2.28/bin`));
+      assert.deepEqual(
+        portableCalls.slice(-2).map((call) => call.args),
+        [
+          ['env', '--target', `${triple}.2.28`, '--cmake', '--bindgen', '--json'],
+          ['audit', '--target', `${triple}.2.28`, executable],
+        ],
+      );
+    }
     assert.equal(
       output,
       join(
@@ -301,9 +362,10 @@ test('CLI builds use the requested target and artifact path', async (t) => {
     );
   }
   for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
+    const before = portableCalls.length;
     await buildCli({ headless: true, profile: 'dist', target, repositoryRoot: root });
     assert.deepEqual(invocation.args, [
-      'zigbuild',
+      'build',
       '--locked',
       '-p',
       'maka-cli',
@@ -317,9 +379,16 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       '--profile',
       'dist',
       '--target',
-      target + '.2.28',
+      target,
       '--message-format=json',
     ]);
+    assert.deepEqual(
+      portableCalls.slice(before).map((call) => call.args),
+      [
+        ['env', '--target', `${target}.2.28`, '--cmake', '--bindgen', '--json'],
+        ['audit', '--target', `${target}.2.28`, executable],
+      ],
+    );
   }
   const development = join(root, process.env.CARGO_TARGET_DIR, 'debug');
   await mkdir(development, { recursive: true });
@@ -666,9 +735,123 @@ test('linuxSystemLibraryRustflags appends host system library dirs only to final
   assert.deepEqual(linuxSystemLibraryRustflags('x86_64-unknown-linux-gnu', {}, fedora), {
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-C link-arg=-L/usr/lib64 -C link-arg=-L/usr/lib ${shlib}`,
   });
+  assert.deepEqual(
+    linuxSystemLibraryRustflags(
+      'x86_64-unknown-linux-gnu',
+      { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-s' },
+      ubuntuX64,
+      { sysroot: '/cache/glibc-2.28' },
+    ),
+    {
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-L native=/cache/glibc-2.28 -C link-arg=-s -C link-arg=-L/usr/lib/x86_64-linux-gnu -C link-arg=-L/usr/lib ${shlib}`,
+    },
+  );
 });
 
-test('hardened desktop signing grants audio input only to the desktop shell', {
+test('cargoPortableEnv merges target env, handles native pkg-config, and pins sysroot before host libs', () => {
+  const calls = [];
+  const exec = (command, args, options) => {
+    calls.push({ command, args, options });
+    if (args[0] === 'env') {
+      return JSON.stringify({
+        env: {
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: '/portable/cc',
+          CC_x86_64_unknown_linux_gnu: '/portable/cc',
+          CXX_x86_64_unknown_linux_gnu: '/portable/c++',
+          CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_gnu: '/portable/toolchain.cmake',
+          BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_gnu: '--target=x86_64-unknown-linux-gnu',
+          PKG_CONFIG_x86_64_unknown_linux_gnu: '/portable/pkg-config',
+          PKG_CONFIG_LIBDIR_x86_64_unknown_linux_gnu: '',
+          PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_linux_gnu: '/cache/glibc-2.28',
+        },
+        path_prepend: ['/portable/bin'],
+        path_append: ['/portable/tail'],
+      });
+    }
+    throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+  };
+  const ubuntuX64 = (dir) => dir === '/usr/lib/x86_64-linux-gnu' || dir === '/usr/lib';
+  const baseEnv = {
+    PATH: '/usr/bin',
+    LIBCLANG_PATH: '/usr/lib/llvm-19/lib',
+    CARGO_PORTABLE_GXX: 'g++',
+  };
+
+  // Cross-compilation keeps cargo-portable's pkg-config isolation and skips host /usr/lib.
+  const cross = cargoPortableEnv('x86_64-unknown-linux-gnu', {
+    cwd: '/repo',
+    env: baseEnv,
+    native: false,
+    exec,
+    exists: ubuntuX64,
+  });
+  assert.deepEqual(calls[0].args, [
+    'env',
+    '--target',
+    'x86_64-unknown-linux-gnu.2.28',
+    '--cmake',
+    '--bindgen',
+    '--json',
+  ]);
+  assert.equal(cross.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER, '/portable/cc');
+  assert.equal(cross.LIBCLANG_PATH, '/usr/lib/llvm-19/lib');
+  assert.equal(cross.CARGO_PORTABLE_GXX, 'g++');
+  assert.equal(cross.PKG_CONFIG_LIBDIR_x86_64_unknown_linux_gnu, '');
+  assert.equal(cross.PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_linux_gnu, '/cache/glibc-2.28');
+  assert.equal(cross.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS, undefined);
+  assert.equal(cross.RUSTC_WRAPPER, undefined);
+  assert.equal(cross.RUSTC_WORKSPACE_WRAPPER, undefined);
+  assert.equal(cross.PATH, ['/portable/bin', '/usr/bin', '/portable/tail'].join(delimiter));
+
+  // Native Linux strips stub pkg-config overrides and puts glibc 2.28 sysroot ahead of host dirs.
+  const native = cargoPortableEnv('x86_64-unknown-linux-gnu', {
+    cwd: '/repo',
+    env: baseEnv,
+    native: true,
+    exec,
+    exists: ubuntuX64,
+  });
+  assert.equal(native.PKG_CONFIG_x86_64_unknown_linux_gnu, undefined);
+  assert.equal(native.PKG_CONFIG_LIBDIR_x86_64_unknown_linux_gnu, undefined);
+  assert.equal(native.PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_linux_gnu, undefined);
+  assert.equal(
+    native.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS,
+    '-L native=/cache/glibc-2.28 -C link-arg=-L/usr/lib/x86_64-linux-gnu -C link-arg=-L/usr/lib -C link-arg=-Wl,--allow-shlib-undefined',
+  );
+  assert.equal(calls.length, 2, 'reuses PKG_CONFIG_SYSROOT_DIR without an extra sysroot call');
+
+  // When caller pre-sets PKG_CONFIG_LIBDIR, env omits PKG_CONFIG_SYSROOT_DIR; fall back to sysroot.
+  const fallbackCalls = [];
+  const nativeFallback = cargoPortableEnv('aarch64-unknown-linux-gnu', {
+    cwd: '/repo',
+    env: { PATH: '/usr/bin', PKG_CONFIG_LIBDIR: '/custom/pkgconfig' },
+    native: true,
+    exec: (command, args) => {
+      fallbackCalls.push(args);
+      if (args[0] === 'env') {
+        return JSON.stringify({
+          env: { CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: '/portable/aarch64/cc' },
+          path_prepend: [],
+          path_append: [],
+        });
+      }
+      if (args[0] === 'sysroot') return '/cache/aarch64-glibc-2.28\n';
+      throw new Error(`unexpected: ${command} ${args.join(' ')}`);
+    },
+    exists: (dir) => dir === '/usr/lib/aarch64-linux-gnu' || dir === '/usr/lib',
+  });
+  assert.deepEqual(fallbackCalls, [
+    ['env', '--target', 'aarch64-unknown-linux-gnu.2.28', '--cmake', '--bindgen', '--json'],
+    ['sysroot', '--target', 'aarch64-unknown-linux-gnu.2.28'],
+  ]);
+  assert.equal(nativeFallback.PKG_CONFIG_LIBDIR, '/custom/pkgconfig');
+  assert.equal(
+    nativeFallback.CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS,
+    '-L native=/cache/aarch64-glibc-2.28 -C link-arg=-L/usr/lib/aarch64-linux-gnu -C link-arg=-L/usr/lib -C link-arg=-Wl,--allow-shlib-undefined',
+  );
+});
+
+test('hardened desktop signing grants audio input and camera only to the desktop shell', {
   skip: process.platform !== 'darwin',
 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'maka-microphone-signature-'));
@@ -712,7 +895,8 @@ test('hardened desktop signing grants audio input only to the desktop shell', {
   };
   const jit = 'com.apple.security.cs.allow-jit';
   const audio = 'com.apple.security.device.audio-input';
-  assert.deepEqual(rights(join(macos, names[0])), { [jit]: true, [audio]: true });
+  const camera = 'com.apple.security.device.camera';
+  assert.deepEqual(rights(join(macos, names[0])), { [jit]: true, [audio]: true, [camera]: true });
   assert.deepEqual(rights(join(macos, 'maka')), { [jit]: true });
   assert.deepEqual(rights(join(macos, 'maka-python-worker')), {});
   assert.deepEqual(

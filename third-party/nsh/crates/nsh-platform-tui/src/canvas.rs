@@ -35,7 +35,6 @@ use ratatui_core::{
 };
 use ratatui_widgets::canvas::{Canvas, Painter, Shape};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use self::path::{Dash, IDENTITY, Matrix, Outline, apply, distance, mean_scale, multiply};
 use crate::{
@@ -225,7 +224,7 @@ pub(crate) fn draw(
     // shows no dots, so its digits never read as part of a line.
     for label in &labels {
         let row = label.run.cells.top;
-        let width: i32 = label.text.graphemes(true).map(|g| g.width() as i32).sum();
+        let width = crate::text_width(label.text) as i32;
         let left = label.run.cells.left;
         for column in [left - 1, left + width] {
             if (0..i32::from(visible.width)).contains(&column)
@@ -245,7 +244,7 @@ pub(crate) fn draw(
         for grapheme in label.text.graphemes(true) {
             let text = crate::control::cell_text(grapheme);
             let column = label.run.cells.left.saturating_add(offset);
-            offset = offset.saturating_add(text.width() as i32);
+            offset = offset.saturating_add(crate::grapheme_width(&text) as i32);
             if !(0..i32::from(visible.width)).contains(&column) {
                 continue;
             }
@@ -819,6 +818,7 @@ impl<'a> Replay<'a> {
         for index in inside {
             if !self.clipped_out(index) {
                 self.dots.inks[index] = None;
+                self.dots.solid[index] = None;
             }
         }
     }
@@ -843,7 +843,7 @@ impl<'a> Replay<'a> {
         let mut text_end = 0;
         let mut width_cells = 0;
         for (start, grapheme) in text.grapheme_indices(true) {
-            let width = grapheme.width();
+            let width = crate::grapheme_width(grapheme);
             if width_cells + width > max_cells {
                 break;
             }
@@ -1074,5 +1074,65 @@ mod tests {
         assert_eq!(lit([2.0, 0.0], [2.0, 8.0]), vec![0, 8]);
         // Ending inside a dot lights it.
         assert_eq!(lit([0.0, 2.0], [17.0, 2.0]), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn clear_rect_clears_opaque_fills() {
+        let rect = |x, y, w, h| [Num::Const(x), Num::Const(y), Num::Const(w), Num::Const(h)];
+        let drawing = Drawing {
+            ops: vec![
+                CanvasOp::FillStyle(Paint::Color(nsh_core::Color(0xff00_00ff))),
+                CanvasOp::FillRect(rect(0.0, 0.0, 32.0, 32.0)),
+                // Clear the left half completely and the top half of Cell (2, 0).
+                CanvasOp::ClearRect(rect(0.0, 0.0, 16.0, 32.0)),
+                CanvasOp::ClearRect(rect(16.0, 0.0, 8.0, 8.0)),
+            ],
+            ..Drawing::default()
+        };
+        let canvas = CanvasView::new(Arc::new(drawing));
+        let visible = Rect::new(0, 0, 4, 2);
+        let bounds = CellBounds {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 2,
+        };
+        let mut buffer = Buffer::empty(visible);
+        let text_cells = vec![false; usize::from(visible.width * visible.height)];
+        let ground = Ground::page(
+            nsh_core::platform::ColorScheme::Dark,
+            crate::ColorDepth::TrueColor,
+        );
+        let mut hues = palette::Hues::default();
+        draw(
+            &canvas,
+            &mut buffer,
+            &text_cells,
+            bounds,
+            visible,
+            CellSize::default(),
+            ground,
+            &mut hues,
+        );
+        // Cleared left half: neither background nor braille/block remains.
+        for y in 0..2 {
+            for x in 0..2 {
+                let cell = &buffer[(x, y)];
+                assert_eq!(cell.bg, Color::Reset, "cell ({x}, {y}) bg must be cleared");
+                assert_eq!(cell.symbol(), " ", "cell ({x}, {y}) symbol must be blank");
+            }
+        }
+        // Top half of (2, 0) was cleared, leaving a bottom half-block.
+        assert_eq!(buffer[(2, 0)].bg, Color::Reset);
+        assert_eq!(buffer[(2, 0)].symbol(), "▄");
+        assert_ne!(buffer[(2, 0)].fg, Color::Reset);
+        // Untouched right-side Cells keep their opaque fill background.
+        for (x, y) in [(3, 0), (2, 1), (3, 1)] {
+            assert_ne!(
+                buffer[(x, y)].bg,
+                Color::Reset,
+                "cell ({x}, {y}) must keep its opaque fill"
+            );
+        }
     }
 }

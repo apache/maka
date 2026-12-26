@@ -20,9 +20,9 @@
 use maka_agent_facts::{
     i18n::channel_interactive as i18n,
     interaction::{
-        ComputerAppDecision, Decision, GrantCapability, GrantScope, InteractionAnswer,
-        InteractionQuestion, InteractionRecord, InteractionRequest, PermissionDecision,
-        PermissionScope, SessionApprovalAnswer, SystemPermissionGrant,
+        Decision, GrantCapability, GrantScope, InteractionAnswer, InteractionQuestion,
+        InteractionRecord, InteractionRequest, PermissionDecision, PermissionScope,
+        SessionApprovalAnswer, SystemPermissionGrant,
     },
     language::Language,
 };
@@ -246,7 +246,6 @@ pub(super) enum ConfirmationKind {
 pub(super) enum ApprovalHintScope {
     Basic,
     Session,
-    Always,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -369,7 +368,6 @@ pub(super) fn is_approval_request(request: &InteractionRequest) -> bool {
             | InteractionRequest::ServiceApproval { .. }
             | InteractionRequest::SessionApproval { .. }
             | InteractionRequest::ClientCapability { .. }
-            | InteractionRequest::ComputerApp { .. }
     )
 }
 
@@ -379,9 +377,9 @@ pub(super) fn prompt_category(request: &InteractionRequest) -> PromptCategory {
     }
     match request {
         InteractionRequest::Question { .. } => PromptCategory::Question,
-        InteractionRequest::Form { .. } | InteractionRequest::SystemPermission { .. } => {
-            PromptCategory::Desktop
-        }
+        InteractionRequest::Historical { .. }
+        | InteractionRequest::Form { .. }
+        | InteractionRequest::SystemPermission { .. } => PromptCategory::Desktop,
         _ => PromptCategory::Approval,
     }
 }
@@ -389,13 +387,6 @@ pub(super) fn prompt_category(request: &InteractionRequest) -> PromptCategory {
 fn approval_hint_scope(request: &InteractionRequest) -> ApprovalHintScope {
     match request {
         InteractionRequest::Permissions { .. } => ApprovalHintScope::Session,
-        InteractionRequest::ComputerApp { allow_always, .. } => {
-            if *allow_always {
-                ApprovalHintScope::Always
-            } else {
-                ApprovalHintScope::Session
-            }
-        }
         _ => ApprovalHintScope::Basic,
     }
 }
@@ -456,7 +447,6 @@ fn summarize_capability(
         GrantCapability::BrowserDownload => "browser_download",
         GrantCapability::BrowserHistory => "browser_history",
         GrantCapability::BrowserUpload => "browser_upload",
-        GrantCapability::ComputerUse => "computer_use",
         GrantCapability::ComputerAudio => "computer_audio",
         GrantCapability::DesktopMcp => "desktop_mcp",
         GrantCapability::Mcp => "mcp",
@@ -468,7 +458,6 @@ fn summarize_capability(
             server_id,
             tool_name,
         } => format!("{cap} ({server_id}.{tool_name})"),
-        GrantScope::ComputerApp { application_id, .. } => format!("{cap} ({application_id})"),
         GrantScope::Capability {} => {
             if tool_name.is_empty() {
                 cap.to_owned()
@@ -500,10 +489,6 @@ pub(super) fn summarize_child_approval(
             ) => {
                 return summarize_capability(target.capability, &target.scope, &target.tool_name);
             }
-            (
-                InteractionRequest::ComputerApp { display, .. },
-                SessionApprovalAnswer::ComputerApp { decision },
-            ) => return format!("{} ({decision:?})", display.name),
             (
                 InteractionRequest::Permissions { request, .. },
                 SessionApprovalAnswer::Permissions {
@@ -546,7 +531,6 @@ fn summarize_session_approval(answer: &SessionApprovalAnswer) -> String {
             )
         }
         SessionApprovalAnswer::ClientCapability { .. } => "client capability".to_owned(),
-        SessionApprovalAnswer::ComputerApp { decision } => format!("computer app ({decision:?})"),
     }
 }
 
@@ -574,7 +558,7 @@ fn candidate_summary(assigned: &AssignedPrompt) -> CandidateSummary {
             &summarize_capability(target.capability, &target.scope, &target.tool_name),
             80,
         ),
-        InteractionRequest::ComputerApp { display, .. } => truncate_single_line(&display.name, 80),
+        InteractionRequest::Historical { summary, .. } => truncate_single_line(summary, 80),
         InteractionRequest::Question { questions, .. } => questions
             .first()
             .map(|q| truncate_single_line(&q.question, 80))
@@ -601,7 +585,9 @@ pub(super) fn format_prompt(
     let mut lines = Vec::new();
     match &assigned.prompt.record.request {
         InteractionRequest::Question { .. } => lines.push(i18n::question_header(language, id)),
-        InteractionRequest::Form { .. } | InteractionRequest::SystemPermission { .. } => {
+        InteractionRequest::Historical { .. }
+        | InteractionRequest::Form { .. }
+        | InteractionRequest::SystemPermission { .. } => {
             lines.push(i18n::desktop_header(language, id));
         }
         _ => lines.push(i18n::approval_header(language, id)),
@@ -676,28 +662,7 @@ pub(super) fn format_prompt(
             lines.push(String::new());
             lines.push(i18n::approval_options_basic(language).to_owned());
         }
-        InteractionRequest::ComputerApp {
-            display,
-            allow_always,
-            ..
-        } => {
-            lines.push(i18n::app_line(
-                language,
-                &truncate_single_line(&display.name, SUMMARY_MAX_CHARS),
-            ));
-            if let Some(warning) = &display.warning {
-                lines.push(i18n::reason_line(
-                    language,
-                    &truncate_single_line(warning, SUMMARY_MAX_CHARS),
-                ));
-            }
-            lines.push(String::new());
-            if *allow_always {
-                lines.push(i18n::approval_options_app_always(language).to_owned());
-            } else {
-                lines.push(i18n::approval_options_once_session(language).to_owned());
-            }
-        }
+        InteractionRequest::Historical { summary, .. } => lines.push(summary.clone()),
         InteractionRequest::Question { questions, .. } => {
             for (q_idx, q) in questions.iter().enumerate() {
                 if questions.len() > 1 {
@@ -805,7 +770,6 @@ pub(super) fn format_non_response(decision: &ReplyDecision, language: Language) 
         ReplyDecision::NeedExplicitCommand { short_id, scope } => Some(match scope {
             ApprovalHintScope::Basic => i18n::ambiguous_approval(language, short_id),
             ApprovalHintScope::Session => i18n::ambiguous_approval_session(language, short_id),
-            ApprovalHintScope::Always => i18n::ambiguous_approval_always(language, short_id),
         }),
         ReplyDecision::NeedExplicitShortId { short_id } => {
             Some(i18n::need_explicit_short_id(language, short_id))
@@ -897,7 +861,6 @@ fn normalize_command(body: &str) -> String {
 enum ApprovalCommand {
     AllowOnce,
     AllowSession,
-    AllowAlways,
     Deny,
 }
 
@@ -914,12 +877,11 @@ fn parse_approval_command(body: &str) -> Option<ApprovalCommand> {
         | "session"
         | "allow session"
         | "allow for session"
+        | "本次对话允许"
+        | "对话允许"
         | "本次会话允许"
         | "会话允许"
         | "本次工作階段允許" => Some(ApprovalCommand::AllowSession),
-        "4" | "always" | "allow always" | "总是允许" | "一律允許" => {
-            Some(ApprovalCommand::AllowAlways)
-        }
         _ => None,
     }
 }
@@ -1052,9 +1014,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                 },
                 confirmation: ConfirmationKind::Denied,
             },
-            Some(ApprovalCommand::AllowAlways) | None => {
-                ReplyDecision::NeedExplicitCommand { short_id, scope }
-            }
+            None => ReplyDecision::NeedExplicitCommand { short_id, scope },
         },
         req @ InteractionRequest::ServiceApproval { .. }
             if is_desktop_only_settings_approval(req) =>
@@ -1124,47 +1084,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
             },
             _ => ReplyDecision::NeedExplicitCommand { short_id, scope },
         },
-        InteractionRequest::ComputerApp { allow_always, .. } => {
-            match parse_approval_command(body) {
-                Some(ApprovalCommand::AllowOnce) => ReplyDecision::Respond {
-                    session_id,
-                    request_id,
-                    short_id,
-                    answer: InteractionAnswer::ComputerApp {
-                        decision: ComputerAppDecision::Once,
-                    },
-                    confirmation: ConfirmationKind::Approved,
-                },
-                Some(ApprovalCommand::AllowSession) => ReplyDecision::Respond {
-                    session_id,
-                    request_id,
-                    short_id,
-                    answer: InteractionAnswer::ComputerApp {
-                        decision: ComputerAppDecision::Session,
-                    },
-                    confirmation: ConfirmationKind::Approved,
-                },
-                Some(ApprovalCommand::AllowAlways) if *allow_always => ReplyDecision::Respond {
-                    session_id,
-                    request_id,
-                    short_id,
-                    answer: InteractionAnswer::ComputerApp {
-                        decision: ComputerAppDecision::Always,
-                    },
-                    confirmation: ConfirmationKind::Approved,
-                },
-                Some(ApprovalCommand::Deny) => ReplyDecision::Respond {
-                    session_id,
-                    request_id,
-                    short_id,
-                    answer: InteractionAnswer::ComputerApp {
-                        decision: ComputerAppDecision::Deny,
-                    },
-                    confirmation: ConfirmationKind::Denied,
-                },
-                _ => ReplyDecision::NeedExplicitCommand { short_id, scope },
-            }
-        }
+        InteractionRequest::Historical { .. } => ReplyDecision::DesktopOnly { short_id },
         InteractionRequest::Question { questions, .. } => {
             match parse_question_answers(body, questions) {
                 Some(answers) => ReplyDecision::Respond {
@@ -1400,10 +1320,7 @@ mod tests {
     use maka_agent_facts::{
         capability::FormRequester,
         durable::{AuthorizationObligation, ExecutionIdentity, ModelAttemptId, RunId, ToolKey},
-        interaction::{
-            ComputerAppDisplay, GrantTarget, PermissionCommand, PermissionRequest,
-            PermissionSource, QuestionOption,
-        },
+        interaction::{PermissionCommand, PermissionRequest, PermissionSource, QuestionOption},
     };
     use maka_sandbox::{
         grant,
@@ -1551,16 +1468,18 @@ mod tests {
             other => panic!("unexpected allow decision: {other:?}"),
         }
 
-        match parse_inbound_reply("3", &active, &[], now) {
-            ReplyDecision::Respond {
-                answer:
-                    InteractionAnswer::Permissions {
-                        decision: PermissionDecision::Allow { scope, .. },
-                    },
-                confirmation: ConfirmationKind::Approved,
-                ..
-            } => assert_eq!(scope, PermissionScope::Session),
-            other => panic!("unexpected session allow decision: {other:?}"),
+        for session_cmd in ["3", "本次对话允许", "对话允许", "本次会话允许"] {
+            match parse_inbound_reply(session_cmd, &active, &[], now) {
+                ReplyDecision::Respond {
+                    answer:
+                        InteractionAnswer::Permissions {
+                            decision: PermissionDecision::Allow { scope, .. },
+                        },
+                    confirmation: ConfirmationKind::Approved,
+                    ..
+                } => assert_eq!(scope, PermissionScope::Session, "for {session_cmd:?}"),
+                other => panic!("unexpected session allow decision for {session_cmd:?}: {other:?}"),
+            }
         }
 
         match parse_inbound_reply("deny", &active, &[], now) {
@@ -1961,7 +1880,7 @@ mod tests {
     }
 
     #[test]
-    fn computer_app_allow_always_hint_and_prompt_formatting_are_complete() {
+    fn permission_prompt_formatting_is_complete() {
         let assigned = assign_short_ids(vec![build_pending_prompt(
             permission_record("s1", "req-fmt", Some("tu-1")),
             Some("Deploy API".into()),
@@ -1974,50 +1893,6 @@ mod tests {
         assert!(en.contains("1 / allow"));
         assert!(en.contains("2 / deny"));
         assert!(en.contains("3 / session"));
-
-        let app = assign_short_ids(vec![build_pending_prompt(
-            InteractionRecord {
-                execution: exec("s1", "t1"),
-                request_id: "req-app".into(),
-                created_at: 100,
-                request: InteractionRequest::ComputerApp {
-                    tool_use_id: "tu-app".into(),
-                    native_operation_id: "op-1".into(),
-                    target: GrantTarget {
-                        provider_id: "p".into(),
-                        contract_id: "c".into(),
-                        server_id: "s".into(),
-                        tool_name: "app".into(),
-                        capability: GrantCapability::ComputerUse,
-                        scope: GrantScope::Capability {},
-                    },
-                    basis: basis(),
-                    display: ComputerAppDisplay {
-                        name: "Terminal".into(),
-                        app_path: "/System/Applications/Utilities/Terminal.app".into(),
-                        risk: None,
-                        warning: None,
-                    },
-                    allow_always: true,
-                    authority_revision: 1,
-                },
-                outcome: None,
-            },
-            None,
-            None,
-            true,
-        )]);
-        let active_app = addressable(app.clone(), true, true);
-        let decision = parse_inbound_reply("maybe", &active_app, &[], Instant::now());
-        assert_eq!(
-            decision,
-            ReplyDecision::NeedExplicitCommand {
-                short_id: app[0].short_id.clone(),
-                scope: ApprovalHintScope::Always,
-            }
-        );
-        let msg = format_non_response(&decision, Language::EN).expect("always guidance");
-        assert!(msg.contains("4 / always"));
     }
 
     #[test]

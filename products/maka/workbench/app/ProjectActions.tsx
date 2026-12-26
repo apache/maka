@@ -18,7 +18,8 @@
  */
 
 import { cleanup, signal, Text } from 'nsh';
-import { Input, MenuItem, MenuSeparator } from 'nsh/base';
+import { MenuItem, MenuSeparator } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentProject, AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
 import { Icon } from './Icon';
@@ -32,14 +33,12 @@ import {
 } from './projectRegistration';
 import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import { SettingsButton } from './SettingsPage';
+import { modalInputStyle } from './SettingsField';
 import { errorText, renderText, type UiText } from './text';
 import {
   C,
   captionTextStyle,
   controlDisabledStyle,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -54,6 +53,7 @@ export function ProjectMenuItems(props: {
   canRemove: boolean;
   removeConfirms: boolean;
   onCreate(): void;
+  onImport?(): void;
   onMarkRead?(): void;
   onRename(): void;
   onRemove(): void;
@@ -94,6 +94,14 @@ export function ProjectMenuItems(props: {
           onSelect={props.onCreate}
         />
       </If>
+      <If when={Boolean(props.onImport)}>
+        <Item
+          label={tr('Import conversation into {name}…', { name: props.name })}
+          text={tr('Import conversation…')}
+          icon="download"
+          onSelect={() => props.onImport?.()}
+        />
+      </If>
       <If when={Boolean(props.canMarkRead && props.onMarkRead)}>
         <Item
           label={tr('Mark all conversations in {name} as read', { name: props.name })}
@@ -113,7 +121,10 @@ export function ProjectMenuItems(props: {
       </If>
       <If
         when={
-          (props.canCreate || Boolean(props.canMarkRead && props.onMarkRead) || props.canRename) &&
+          (props.canCreate ||
+            Boolean(props.onImport) ||
+            Boolean(props.canMarkRead && props.onMarkRead) ||
+            props.canRename) &&
           props.canRemove
         }
       >
@@ -184,16 +195,7 @@ export function ProjectRenameDialog(props: {
         onChange={({ value }) => name.set(value)}
         onSubmit={() => void submit()}
         placeholder={tr('Project name')}
-        style={{
-          height: 32,
-          color: C.text,
-          backgroundColor: C.background,
-          paddingHorizontal: 8,
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: inputBorderRadius(),
-          ...inputTextStyle,
-        }}
+        style={modalInputStyle(saving())}
         focusStyle={{ borderColor: C.accent }}
       />
       <If when={renderText(error())}>

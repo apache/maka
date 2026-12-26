@@ -148,15 +148,13 @@ impl Sink {
     }
 }
 
-/// What the terminal sent the program so far.
-fn sent(app: &mut Headless) -> String {
+/// The terminal sent the program `expected` so far, each a `Data` event's
+/// text, and nothing else. A busy runner may show the last of it late.
+#[track_caller]
+fn assert_sent(app: &mut Headless, expected: &[&str]) {
+    // What must not be sent has this long to come.
     app.wait(Duration::from_millis(30)).unwrap();
-    app.screen()
-        .texts()
-        .into_iter()
-        .find_map(|t| t.strip_prefix("Sent "))
-        .expect("the harness's record")
-        .to_owned()
+    app.wait_for(&format!("text:Sent {expected:?}")).unwrap();
 }
 
 fn cell() -> f32 {
@@ -192,11 +190,6 @@ fn the_input_follows_the_cursor_and_a_hidden_cursor_still_has_a_place() {
     app.wait_for("text:ka").unwrap();
 }
 
-/// `list` as the harness records it.
-fn record(list: &[&str]) -> String {
-    format!("{list:?}")
-}
-
 #[test]
 fn an_ios_composition_sends_only_what_it_commits() {
     // UIKit keeps the marked text in the field's text: each start or
@@ -210,15 +203,15 @@ fn an_ios_composition_sends_only_what_it_commits() {
     sink.change(&mut app, "ni");
     // Drawn at the cursor, not sent.
     app.wait_for("text:ni").unwrap();
-    assert_eq!(sent(&mut app), record(&[]));
+    assert_sent(&mut app, &[]);
     sink.change(&mut app, "你");
     sink.compose(&mut app, false, "");
-    assert_eq!(sent(&mut app), record(&["你"]));
+    assert_sent(&mut app, &["你"]);
     app.wait_for_gone("text:ni", Duration::from_secs(2))
         .unwrap();
     // Typing goes on from the committed text.
     sink.change(&mut app, "你a");
-    assert_eq!(sent(&mut app), record(&["你", "a"]));
+    assert_sent(&mut app, &["你", "a"]);
 }
 
 #[test]
@@ -229,9 +222,9 @@ fn an_ios_commit_of_the_marked_text_unchanged_is_sent_once() {
     sink.change(&mut app, "ni");
     // Return commits the letters: the same text again, then the end.
     sink.change(&mut app, "ni");
-    assert_eq!(sent(&mut app), record(&[]));
+    assert_sent(&mut app, &[]);
     sink.compose(&mut app, false, "");
-    assert_eq!(sent(&mut app), record(&["ni"]));
+    assert_sent(&mut app, &["ni"]);
 }
 
 #[test]
@@ -244,11 +237,11 @@ fn an_ios_cancelled_composition_sends_nothing() {
     // The marked text removed, then the end.
     sink.change(&mut app, "a");
     sink.compose(&mut app, false, "");
-    assert_eq!(sent(&mut app), record(&["a"]));
+    assert_sent(&mut app, &["a"]);
     app.wait_for_gone("text:ka", Duration::from_secs(2))
         .unwrap();
     sink.change(&mut app, "ab");
-    assert_eq!(sent(&mut app), record(&["a", "b"]));
+    assert_sent(&mut app, &["a", "b"]);
 }
 
 #[test]
@@ -264,11 +257,11 @@ fn a_desktop_composition_sends_its_commit_once_and_a_cancel_nothing() {
     app.wait_for("text:ni").unwrap();
     sink.change(&mut app, "a你");
     sink.compose(&mut app, false, "");
-    assert_eq!(sent(&mut app), record(&["a", "你"]));
+    assert_sent(&mut app, &["a", "你"]);
     // Escape cancels: the end alone.
     sink.compose(&mut app, true, "hao");
     sink.compose(&mut app, false, "");
-    assert_eq!(sent(&mut app), record(&["a", "你"]));
+    assert_sent(&mut app, &["a", "你"]);
 }
 
 #[test]
@@ -282,10 +275,10 @@ fn an_android_composition_sends_each_committed_part_once() {
     sink.compose(&mut app, true, "ご");
     sink.change(&mut app, "日本ご");
     // What part is committed is not reported: all of it waits for the end.
-    assert_eq!(sent(&mut app), record(&[]));
+    assert_sent(&mut app, &[]);
     sink.change(&mut app, "日本語");
     sink.compose(&mut app, false, "");
-    assert_eq!(sent(&mut app), record(&["日本語"]));
+    assert_sent(&mut app, &["日本語"]);
 }
 
 #[test]
@@ -298,7 +291,7 @@ fn a_cancel_that_removes_text_matching_what_was_sent_sends_nothing() {
     // Cancelled: the marked `c` removed, then the end.
     sink.change(&mut app, "abc");
     sink.compose(&mut app, false, "");
-    assert_eq!(sent(&mut app), record(&["abc"]));
+    assert_sent(&mut app, &["abc"]);
 }
 
 #[test]
@@ -308,9 +301,9 @@ fn an_empty_composition_holds_back_what_changes_during_it() {
     sink.change(&mut app, "a");
     sink.compose(&mut app, true, "");
     sink.change(&mut app, "ax");
-    assert_eq!(sent(&mut app), record(&["a"]));
+    assert_sent(&mut app, &["a"]);
     sink.compose(&mut app, false, "");
-    assert_eq!(sent(&mut app), record(&["a", "x"]));
+    assert_sent(&mut app, &["a", "x"]);
 }
 
 /// The terminal's cursor views on the first row at column `col`: a cell
@@ -354,14 +347,14 @@ fn the_cursor_is_hidden_while_a_composition_lasts() {
 fn typing_sends_each_character_and_a_composition_without_a_commit_nothing() {
     let mut app = start("$ abc");
     app.type_text("label:Shell", "ls").unwrap();
-    assert_eq!(sent(&mut app), record(&["l", "s"]));
+    assert_sent(&mut app, &["l", "s"]);
     // The driver's composition, ended with nothing committed.
     app.compose("label:Shell", "ni").unwrap();
     app.wait_for("text:ni").unwrap();
     app.compose("label:Shell", "").unwrap();
-    assert_eq!(sent(&mut app), record(&["l", "s"]));
+    assert_sent(&mut app, &["l", "s"]);
     app.type_text("label:Shell", " -a").unwrap();
-    assert_eq!(sent(&mut app), record(&["l", "s", " ", "-", "a"]));
+    assert_sent(&mut app, &["l", "s", " ", "-", "a"]);
 }
 
 /// A software keyboard's return submits the hidden input (Android's editor
@@ -381,10 +374,10 @@ fn a_software_keyboards_return_is_the_programs_enter() {
             count: sink.count,
         },
     );
-    assert_eq!(sent(&mut app), record(&["l", "s", "\r"]));
+    assert_sent(&mut app, &["l", "s", "\r"]);
     // Enter on a hardware keyboard is the key binding's, once.
     app.press_key("enter").unwrap();
-    assert_eq!(sent(&mut app), record(&["l", "s", "\r", "\r"]));
+    assert_sent(&mut app, &["l", "s", "\r", "\r"]);
 }
 
 /// A software keyboard's Delete edits the hidden input's text (no key the
@@ -402,10 +395,7 @@ fn a_software_keyboards_delete_is_the_programs_backspace() {
         EventKind::KeyPress,
         EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".to_owned()))]),
     );
-    assert_eq!(
-        sent(&mut app),
-        record(&["ab", "\u{7f}", "\u{7f}", "\u{7f}"])
-    );
+    assert_sent(&mut app, &["ab", "\u{7f}", "\u{7f}", "\u{7f}"]);
 }
 
 /// A hardware Backspace is the key binding's, sent once, also on an
@@ -416,5 +406,15 @@ fn a_hardware_backspace_is_sent_once() {
     app.type_text("label:Shell", "l").unwrap();
     app.press_key("backspace").unwrap();
     app.press_key("backspace").unwrap();
-    assert_eq!(sent(&mut app), record(&["l", "\u{7f}", "\u{7f}"]));
+    assert_sent(&mut app, &["l", "\u{7f}", "\u{7f}"]);
+}
+
+#[test]
+fn control_brackets_and_backslash_send_one_byte_each() {
+    let mut app = start("$ abc");
+    app.type_text("label:Shell", "l").unwrap();
+    app.press_key("ctrl+[").unwrap();
+    app.press_key("ctrl+\\").unwrap();
+    app.press_key("ctrl+]").unwrap();
+    assert_sent(&mut app, &["l", "\x1b", "\x1c", "\x1d"]);
 }

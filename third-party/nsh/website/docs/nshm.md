@@ -1,8 +1,8 @@
 ---
 title: nshm
 description: "nshm (NSH modules): packages of components, modules and classes that any Native Shell app installs with nsh add, as Rust crates or pure TSX; versions, the lock file, the shared installation, platform nshm, and how to write and publish one."
-order: 5.7
-group: start
+order: 20
+group: rust
 ---
 
 # nshm
@@ -10,7 +10,7 @@ group: start
 An **nshm** (NSH module) is a package that gives Native Shell apps components, modules and classes, as a crate gives Rust programs code. It comes in two kinds:
 
 - A **Rust nshm** is a Rust crate, published on crates.io or Git. An app uses it from Rust and from TSX: the same implementation, native on every platform.
-- A **TSX nshm** is TSX published as a Git repository with version tags. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
+- A **TSX nshm** is TSX, published as a Git repository with version tags or on crates.io. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
 
 [nsh-omarchy](https://github.com/native-shell/nsh-omarchy), for example, gives an app [Omarchy](https://omarchy.org)'s look: buttons, fields, menus, dialogs, tables and charts that follow the system's Omarchy theme as it changes.
 
@@ -126,7 +126,7 @@ A Rust nshm is also added to the `[dependencies]` of the app's own crate when it
 
 The hosts of an app whose Rust comes from nshm only are built with the nsh that runs the app: a release with its crates from crates.io, a nightly with those of its own commit, an `nsh` built in a checkout with the checkout's. `nsh-extra` is released together with nsh, so an app that asks for it by version gets the `nsh-extra` of that same nsh (an app with a crate of its own, the one of the nsh its crate uses), and `nsh.lock` records which. A requirement written for an earlier nsh (`"^0.7"` under nsh 0.8) takes this nsh's, and `nsh update` moves the requirement to that version; one for a later nsh is an error that names both and asks to upgrade nsh with `nsh upgrade`, as `bun upgrade` upgrades Bun. A `"path"`, `"github"` or `"git"` entry for it is used as written.
 
-An app with a crate of its own can also depend on a Rust nshm in its `Cargo.toml` alone, as on any other crate, from crates.io, Git (a crate in a subdirectory of the repository too) or a path. `nsh` finds the Rust nshm among the crate's dependencies, direct or not, and links them as it links those of `"dependencies"`: their `#[native_module]` entries run when the app starts, with the features the crate turns on, in `nsh run`, `nsh test` and the packages alike, and TSX imports them by their specifiers. One listed in `"dependencies"` too is linked once.
+An app with a crate of its own can also depend on a Rust nshm in its `Cargo.toml` alone, as on any other crate, from crates.io, Git (a crate in a subdirectory of the repository too) or a path. `nsh` finds the Rust nshm among the crate's dependencies, direct or not, and links them as it links those of `"dependencies"`: their `#[native_module]` entries run when the app starts, with the features the crate turns on, in `nsh run`, `nsh test` and the packages alike, and TSX imports them by their specifiers. A signed package lists those its bundle imports among the nshm it needs, as it lists those of `nsh.lock` ([Signed packages](./signed-packages.md)). One listed in `"dependencies"` too is linked once.
 
 A crate that holds several modules keeps each behind a Cargo feature, so an app turns on only those it uses and pays
 only their size, permissions and store declarations. `--features` turns them on, and the entry takes the object form:
@@ -179,10 +179,10 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 | Feature | TSX | What it does |
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
-| `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS and the web |
+| `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android, Windows and the web |
 | `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
-| `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS and the web |
+| `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS, Windows and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
 
 ### Camera
@@ -213,9 +213,10 @@ the camera's usage description on iOS (an app sets its own wording with `ios.inf
 ### Location
 
 `Location` reads the device's position once the user allows it: once with `current`, or each time it changes with
-`watch`, shaped as the browser's `navigator.geolocation`. macOS and iOS read it with CoreLocation, the web with the
-browser's `navigator.geolocation`; the system or the browser asks the user the first time the app reads it. Only while
-the app is in use: there is no background location.
+`watch`, shaped as the browser's `navigator.geolocation`. macOS and iOS read it with CoreLocation, Android with the
+system's `LocationManager` (its fused provider from Android 12, with no Google Play services needed), Windows with
+`Windows.Devices.Geolocation.Geolocator`, and the web with the browser's `navigator.geolocation`; the system or the
+browser asks the user the first time the app reads it. Only while the app is in use: there is no background location.
 
 ```sh
 nsh add nsh-extra --features location
@@ -237,26 +238,37 @@ if (await Location.available()) {
 }
 ```
 
-- `available()` resolves `true` on macOS and iOS apps packaged with the feature, and in browsers with
-  `navigator.geolocation`; `false` on Android, Windows, Linux, in a terminal, in headless runs, and in an Apple app
-  run as a bare binary (`nsh run --target macos`), whose missing `Info.plist` the system never asks for.
+- `available()` resolves `true` on macOS, iOS and Android apps built with the feature (`nsh run` included on Android),
+  on Windows, and in browsers with `navigator.geolocation`; `false` on Linux, in a terminal, in headless runs, and in an
+  Apple app run as a bare binary (`nsh run --target macos`), whose missing `Info.plist` the system never asks for.
 - `authorization()` resolves with what the user allows now, without asking: `"notDetermined"`, `"whenInUse"`,
   `"always"`, `"denied"` or `"restricted"`. The web knows only `"whenInUse"` (granted), `"denied"` and
   `"notDetermined"` (it will ask). `requestAuthorization()` asks the user and resolves with the answer; reading asks by
-  itself, so ask first only to choose the moment.
+  itself, so ask first only to choose the moment. On Android the user may allow a precise or an approximate position
+  (Android 12 and later), and either is `"whenInUse"`; after a first refusal Android lets the app ask once more, so
+  `authorization()` reads `"notDetermined"` until the user refuses again, then `"denied"`. On Windows the user
+  controls access in Settings > Privacy & security > Location.
 - `current({ accuracy, timeout })` resolves with a `Position` (`coords.latitude`, `longitude`, `accuracy` in metres,
   `altitude`, `altitudeAccuracy`, `heading`, `speed`, each `null` when the device does not know it, and `timestamp`
-  in milliseconds since the epoch). `accuracy` is `"best"`, `"high"`, `"balanced"` (the default) or `"low"`.
+  in milliseconds since the epoch). `altitude` is above sea level: on Android it is the sea level altitude a fix
+  carries from Android 14 (a fix's own altitude is above the WGS84 ellipsoid instead), and on Windows it is reported
+  when the fix uses the geoid reference system; without one it is `null`. A position read within the last ten seconds comes at once. `accuracy` is `"best"`, `"high"`, `"balanced"` (the default) or `"low"`.
 - `watch(listener, onError?, { accuracy, distanceFilter })` calls `listener` with each new position and returns a
   function that stops it. `onError` gets the failure that ends the watch.
 - A read fails with an `Error` whose `code` is `"EACCES"` (the user does not allow it), `"ETIMEDOUT"` (nothing came
   within `timeout`), `"ERR_POSITION_UNAVAILABLE"` (the device found no position) or
   `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` (no position here); options out of range throw a `RangeError`.
 
-The feature adds `NSLocationWhenInUseUsageDescription` to the app's `Info.plist` on iOS and macOS, and the location
-entitlement of a sandboxed macOS app. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
+The feature adds `NSLocationWhenInUseUsageDescription` to the app's `Info.plist` on iOS and macOS, the location
+entitlement of a sandboxed macOS app, and the `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` permissions to the
+Android manifest. Unpackaged Windows apps declare nothing. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
 `request_authorization().await`, `current(LocationRequest).await`, and `watch(LocationRequest)`, whose `next().await`
 gives each position (dropping it stops it).
+
+A Rust host can supply a `LocationBackend` with `nsh_extra::location::set_backend(Some(backend))` for all apps in the
+process. The backend handles permission prompts and timeouts and reports positions through a `LocationSink`.
+Its `start` method returns a `LocationControl` for each stream. The module stops that stream after the first result
+for `current` or when the app stops or drops a watch. `set_backend(None)` restores the platform service for new reads.
 
 ### Photos
 
@@ -432,7 +444,8 @@ does not say which notification it was, so it has no `id` or `threadId`).
 
 `Share` hands text, a link or local files to the system's share sheet, where the user sends them on: to another app, a
 message, a mail, AirDrop or a saved file. iOS shows `UIActivityViewController`, Android the chooser of
-`Intent.ACTION_SEND`, macOS the share menu (`NSSharingServicePicker`) and a browser `navigator.share`.
+`Intent.ACTION_SEND`, macOS the share menu (`NSSharingServicePicker`), Windows the share sheet
+(`DataTransferManager`) and a browser `navigator.share`.
 
 ```sh
 nsh add nsh-extra --features share
@@ -487,12 +500,15 @@ function ShareButton(props: { trip: string }) {
 ```
 
 - `show` resolves with what the user did: `"shared"` with the `target` the user shared with (an activity type on
-  iOS, an app's package on Android, a service's title on macOS, `null` where the platform does not say), or
+  iOS, an app's package on Android, a service's title on macOS, the chosen app's name or `AppUserModelId` on Windows,
+  `null` where the platform does not say), or
   `"dismissed"` when the user closed the sheet. A dismissal is the user's answer, not a failure. `"shared"` says as
   much as the platform knows: on iOS the target finished sharing (a cancelled mail is `"dismissed"`); on macOS the
   service reported that it finished, or it reported nothing and the user came back to the window the menu opened
   from (after copying or adding to a list, and also with a mail draft still open), while a service that reports a
-  cancel, or reports nothing while the user stays away for ten minutes, is `"dismissed"`; on Android the user chose
+  cancel, or reports nothing while the user stays away for ten minutes, is `"dismissed"`; on Windows the system
+  reported completion, or the user returned to the window (or the window closed) after choosing a target, while
+  cancelling, closing the sheet, or staying away for ten minutes is `"dismissed"`; on Android the user chose
   an app, and Android tells nothing of what the app does next; on the web `navigator.share` resolved.
 - `show` rejects with a `TypeError` for content with none of `text`, `url` and `files` (empty text counts as none),
   or a URL that does not parse, runs code (`javascript:`) or names a local file (`file:`; share it as `files`); a
@@ -501,13 +517,14 @@ function ShareButton(props: { trip: string }) {
   `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where there is no share sheet, or for content the platform does not share (a
   file outside an Android app's own storage, files in a browser, a browser that does not allow sharing here or still
   shows an earlier share's sheet).
-- A `show` while a sheet is open resolves the earlier promise `"dismissed"` at once. On iOS and macOS the new sheet
-  takes the earlier one's place; on Android and the web the earlier sheet stays until the user closes it, and a
+- A `show` while a sheet is open resolves the earlier promise `"dismissed"` at once. On iOS, macOS and Windows the new
+  sheet takes the earlier one's place; on Android and the web the earlier sheet stays until the user closes it, and a
   browser refuses the new share while it is open.
 - On an iPad and on macOS the sheet is a popover: give `anchor` the view that opened it (the share button, in a page,
   a header, a dialog or another window); without one it shows at the middle of the window.
-- `available()` resolves `true` on iOS, Android, macOS (AppKit windows) and in browsers with `navigator.share` whose
-  page allows `web-share`, when the app's capabilities grant it; `false` on Windows, Linux, in GPUI windows, in
+- `available()` resolves `true` on iOS, Android, macOS (AppKit windows), Windows (where the system supports the share
+  sheet) and in browsers with `navigator.share` whose
+  page allows `web-share`, when the app's capabilities grant it; `false` on Linux, in GPUI windows, in
   terminal apps and in headless runs until the test answers, where `show` rejects with
   `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, so the app can offer another way (copying the link, say).
 - An app that declares `"capabilities"` grants `Share` with [`"share": true`](./sandbox-and-capabilities.md#share),
@@ -519,6 +536,7 @@ function ShareButton(props: { trip: string }) {
 | iOS | `UIActivityViewController`; a popover on an iPad | Any file the app reads |
 | Android | The chooser of `ACTION_SEND` (`ACTION_SEND_MULTIPLE` for several files) | Files in the app's own storage (`process.dataDir`, the cache), as `content:` URIs |
 | macOS | The share menu, `NSSharingServicePicker` | Any file the app reads |
+| Windows | The share sheet, `DataTransferManager` | Any file the app reads |
 | Web | `navigator.share`, where the browser has it and the page allows `web-share` | Text and links |
 
 The feature needs no declaration. On iOS the sheet offers saving an image to Photos when the app says why it adds to
@@ -528,6 +546,12 @@ the photo library: `NSPhotoLibraryAddUsageDescription` in `ios.infoPlist`
 Rust code uses `nsh_extra::share`: `show(ShareRequest).await` resolves with a `ShareOutcome` (`action`, a
 `ShareAction`, and `target`) or a `ShareError` (`code`, `message`), and `available().await` tells whether a
 sheet shows here.
+
+A Rust host can supply a `ShareBackend` with `nsh_extra::share::set_backend(Some(backend))` for all apps in the
+process. The module checks the app's grants and content before calling the host. The host returns a
+`ShareFuture` that resolves when the user shares or dismisses the sheet, or the share fails.
+A later share in the same engine dismisses the earlier one and drops its pending future.
+`set_backend(None)` restores the platform sheet.
 
 | TS | Rust |
 |---|---|
@@ -654,7 +678,7 @@ function toggle() {
 - `start` returns the session at once. It reports, in this order: `start` when the microphone is on and the recognizer
   listens, `result` each time the transcript changes (`text` is always the whole transcript so far, so the app shows
   it as it is), and one `end`, after which nothing comes. `stop()` stops listening and lets the recognizer finish
-  what it heard: a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
+  what it heard: on success, a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
   error. One session runs at a time, as there is one microphone: starting another ends the one running. A new
   session of the same app in the same view ends it as `abort()` does, without an error; one that another app or
   view of the process starts (an embedding app's other `AppView`) ends it with `"audio-capture"`, as the microphone
@@ -669,6 +693,9 @@ function toggle() {
   dictation language and a microphone, in browsers with the Web Speech API (Chromium-based browsers such as Chrome
   and Edge, and Safari), and wherever the app gave the module a recognizer of its own. It is `false` on Linux and in
   terminal apps.
+- On iOS, an interruption or a change of audio device ends capture with `"audio-capture"`.
+  If recognition fails or `stop()` times out, check `end.error`: `end.text` can still contain interim text.
+  Only a `result` with `isFinal: true` confirms the transcript.
 - On the web the page needs a secure context (HTTPS, or `localhost` while developing) for the microphone, and a page
   that embeds the app in an iframe allows it (`allow="microphone"`). Chrome recognizes with its online service, so
   `"network"` reports a lost connection.
@@ -695,7 +722,7 @@ async fn dictate() -> String {
     let mut text = String::new();
     while let Some(event) = recognition.next().await {
         match event {
-            SpeechEvent::Result { text: heard, .. } => text = heard,
+            SpeechEvent::Result { text: heard, is_final: true } => text = heard,
             SpeechEvent::End { .. } => break,
             _ => {}
         }
@@ -788,6 +815,8 @@ Why `ext/` rather than a crate at the app's root (`"rust": "."`):
 - **Each crate on its own.** It has its own `Cargo.toml`, dependencies and tests (`cargo test` in its directory), and builds once, optimized, in `~/.nsh/builds` until it changes. The app's root stays a TSX project.
 - **Small interfaces.** TSX reaches the Rust only through what `#[native_module]` registers, with declarations generated from the Rust signatures (`.nsh/types/<crate>.d.ts`), so the boundary is typed and easy to see in review.
 
+Commit the crate's `Cargo.lock` with it: the first build in a checkout starts from the versions it pins. With several crates in `ext/`, make them members of one Cargo workspace so they share one lock; crates with a lock each start from none.
+
 Add another crate with `cargo new --lib ext/<name>`, give it a `#[native_module("<name>")]`, and run `nsh add --path ext/<name>`. Keep UI in TSX and put in Rust what needs native speed, the platform, or the crates.io ecosystem; a crate exports components too when a view must be native ([A Rust nshm](#a-rust-nshm)).
 
 ## Writing an nshm
@@ -844,6 +873,68 @@ The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-co
 
 [nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
 
+An app reports the Rust nshm it links by the crate each `#[native_module]` set comes from: its package name and
+version. Together with the runtime's version and the optional parts it serves (`plot`,
+`rich-editor`, the `zlib` module, `nsh-extra`'s `extra-camera`…), this is the app's host profile (`nsh_engine::host_profile`), which a package's needs
+are checked against before it runs ([Signed packages](./signed-packages.md)). Publish an nshm with a version that says
+what changed, as for any crate: an app linking `0.3.4` runs packages built against `0.3.0` up to `0.3.4`; publish
+`0.4.0` for a breaking change.
+`nsh-extra` and NSH's other own nshm go with the runtime's version, so a package's `minRuntime` covers them.
+
+### Recording its API
+
+A host links one version of an nshm and runs packages built against others, so each version of a Rust nshm says what it offers. `nsh compat record`, run in the nshm's crate, writes its API record:
+
+```text
+nsh-api/
+  types/my-gauge.d.ts   the declarations apps build against
+  since.txt             the version that first offered each declaration and member
+```
+
+```text
+my-gauge.d.ts: Gauge 0.1.0
+my-gauge.d.ts: GaugeProps 0.1.0
+my-gauge.d.ts: GaugeProps.size 0.2.0
+my-gauge.d.ts: GaugeProps.value 0.1.0
+```
+
+Record it after setting the version of a release, and commit it with the crate: a declaration keeps the version it was first recorded with, and a new one takes the crate's version. The record is part of the published crate, so a `Cargo.toml` `include` list names `nsh-api/`. The record describes the crate with all of its features, the API any app can link; `--features` names the ones to describe instead. The program that describes the crate is generated in its `.nsh/`, which stays out of version control as in an app.
+
+Apps read the record of the version they lock. `nsh publish` refuses a package that requires an older version than the
+one that first offered what the package uses (its components and their props, the members of its modules, its classes,
+and the types of what it passes and gets back), and `nsh check` warns when the app's `nsh.json` accepts such a version
+([Signed packages](./signed-packages.md#native-code-a-package-needs)). What the bundle cannot tell, such as props passed
+by a spread, counts as everything, and so do a class and an object a function returns, since the package may use any of
+their members. The record has no version of its own for a member declared inline (it counts as its export's) or for a
+value added to the type of an existing prop or parameter, and it does not describe behavior: the check cannot see
+changes there. An nshm from Git is told apart by its version alone: tag every version (`v0.3.0`) and bump the version
+after a tag, since `nsh publish` and `nsh check` warn when the locked commit is not the tag of its version.
+
+### Checking it in CI
+
+`nsh compat check`, run in the nshm's crate, fails when a release would break the packages built against the last one:
+
+1. **Fresh.** The committed `nsh-api/` is what `nsh compat record` writes from the sources now.
+2. **Shipped.** `cargo package` puts the record in the crate.
+3. **Compatible.** It compares the record with the one of the highest published version at or below the crate's. That version comes from crates.io, or from the version tags (`v0.3.1`) of the `repository` of a crate with `publish = false`, and is installed as `nsh add` installs nshm. Within a compatible version line, the one hosts accept (`0.3.0` to `0.3.4`), what shipped stays: nothing is removed, a declaration only widens (a union gains values, a parameter becomes optional), what apps pass in gains optional members only, and every name keeps its version. A new name has a version after the last release. A breaking version (`0.4.0`) lists what changed and does not fail. A removal made for security is listed in `nsh-api/closed.txt`, one `<name> -- <reason>` a line, with the name as the check reports it.
+
+It exits with 0 when the nshm is compatible or nothing is published to compare with, 1 when it breaks or the record is stale or left out, and 2 when no published version could be read (the registry or the network failed), so CI tells "unknown" from "broken". `--baseline 0.3.1` compares with that version, `--baseline <DIR>` with the crate in a directory, and `--format json` prints the result as JSON with stable codes.
+
+```yaml
+# .github/workflows/api.yml
+name: API
+on: [push, pull_request]
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: native-shell/setup-nsh@v1
+      - run: nsh compat check
+```
+
+A published version keeps the record it shipped, and a new name is dated with the crate's version when it is recorded. So set the version of the next release in `Cargo.toml` with its first API change, run `nsh compat record` and commit with each change, and publish.
+
 ### What the packaged app needs
 
 An nshm that uses a system feature declares what the packaged app needs in its `Cargo.toml`, under
@@ -871,7 +962,8 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlist` | Keys of the macOS app's `Info.plist`, as `nsh.json`'s `macos.infoPlist` |
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
-| `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`) |
+| `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`), either a string or `{ name, maxSdkVersion?, usesPermissionFlags? }` (for example `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`) |
+| `android.features` | `<uses-feature>` elements, by their full names, either a string (required) or `{ name, required? }`. An nshm that declares `CAMERA` and works without a camera adds `{ name = "android.hardware.camera", required = false }` and the same for `android.hardware.camera.autofocus`, which `CAMERA` also stands for, so Google Play goes on offering the app to devices without one ([Hardware features](./packaging.md#hardware-features)) |
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
@@ -889,11 +981,7 @@ the app's, set in its `nsh.json`. The version of an Android library two crates c
 the app lists in its own `android.libraries`. When two libraries define a resource of one name, a library the app
 lists wins, then the crate whose name sorts first ([Java code](./packaging.md#java-code)).
 
-The app's own `nsh.json` wins: a key it sets keeps its value, and arrays (such as `UIBackgroundModes`) are joined. When
-two crates set one key to different values (two usage descriptions of the camera), the app chooses by setting the key
-in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist` or `macos.entitlements`; until it does, packaging for that
-platform stops with an error naming both crates. Keys NSH sets itself (the bundle's identifier, version and the like)
-are not the crates'.
+The app's own `nsh.json` wins: a key it sets keeps its value, arrays (such as `UIBackgroundModes`) are joined, and any permission it lists in `android.permissions` keeps its own attributes (overriding crates and AAR libraries, except permissions NSH declares unconditionally for its own built-in features). Across crates and AAR libraries, the wider `maxSdkVersion` wins (leaving it out covers all API levels), and a feature is required when one of them requires it, unless the app lists it in `android.features`. When two crates set one key to different values (two usage descriptions of the camera, or different `usesPermissionFlags` for the same Android permission across crates or AAR libraries, including setting `"neverForLocation"` vs leaving it out), the app chooses by setting the key in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist`, `macos.entitlements` or `android.permissions`; until it does, Android builds (both packaging and `nsh run --target android`) or packaging for the affected Apple platform stop with an error naming both sources. Keys NSH sets itself (the bundle's identifier, version and the like) are not the crates'.
 
 A crate translates the keys the crates set in `ios.infoPlist` (`macos.infoPlist` in `macos.infoPlistStrings`), as
 they word them; a translation of a key no crate sets with the app's features (one of a feature that is off) is left out
@@ -960,7 +1048,7 @@ fn main() {
 
 ### A TSX nshm
 
-A TSX nshm is a Git repository whose `nsh.json` describes it: its package name and version, the NSH versions it works with, and what it exports, each specifier with its TSX entry file:
+A TSX nshm is a folder, usually a whole Git repository, whose `nsh.json` describes it: its package name and version, the NSH versions it works with, and what it exports, each specifier with its TSX entry file:
 
 ```json
 {
@@ -988,11 +1076,89 @@ export function Badge(props: { label: string }) {
 
 Its exports are its specifier or start with it (`acme-badge`, `acme-badge/icons`), and its files stay inside it. Apps import it as they import their own modules, and `nsh check` checks their TSX against its source. Publish a version by tagging it (`git tag v0.1.0 && git push --tags`); the tag's version must be the one its `nsh.json` says.
 
+`nsh add` reads the `nsh.json` at the root of a Git repository. If your nshm lives in a folder of a larger repository, or one repository holds several, publish each to crates.io from its own folder. Put a `Cargo.toml` and an empty `src/lib.rs` beside its `nsh.json`:
+
+```toml
+[package]
+name = "acme-badge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A rounded label for Native Shell apps"
+keywords = ["nshm"]
+include = ["nsh.json", "src/**"]
+```
+
+```json
+{
+  "nsh": ">=0.9",
+  "exports": { "acme-badge": "src/index.tsx" }
+}
+```
+
+Leave `name` and `version` out of this `nsh.json`: they come from the crate. Publish it with `cargo publish`, and apps install it with `nsh add acme-badge`. The crate only carries the TSX, so these apps still need no Rust. They need NSH 0.9 or later.
+
 A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` beside its `Cargo.toml`: TSX helpers written on top of its native module. Its name and version are then its crate's.
 
 ### Dependencies
 
 An nshm lists the nshm it needs in its `nsh.json` `"dependencies"`, in the app's form: from crates.io or Git, with a version requirement as wide as it works with, so that apps and the other nshm they use can agree on one version. A published nshm cannot depend on a directory, nor name `"targets"`: the app chooses where what it links goes ([Using an nshm](#using-an-nshm)). The app's own entry for a package decides where it comes from: an app can take an nshm its nshm depend on from a fork or a local directory while their version requirements still apply.
+
+An nshm's Rust can use another nshm's crate: a barcode scanner built on a camera nshm, for example. The scanner depends on the camera in its `Cargo.toml` as usual. It also lists the camera in an `nsh.json` beside that `Cargo.toml`, from the same source and with the same version requirement:
+
+```json
+{
+  "exports": {},
+  "dependencies": { "acme-camera": "^1" }
+}
+```
+
+An app that installs only the scanner then links both, and the camera's `#[native_module]` and `#[native_components]` entries run too. In an app with no crate of its own, the Cargo dependency alone is not enough. It builds in the camera's code but does not register its native components, so they stay empty.
+
+- **Keep `"exports"`, even empty.** Beside a `Cargo.toml`, `nsh` reads `nsh.json` as the nshm's own only when it has `"exports"` or `"platform"`. Any other `nsh.json` there counts as an app's, such as a demo of the nshm, and its `"dependencies"` are ignored.
+- **The Rust nshm you list needs a `#[native_module]` at its crate's root.** Leave the function empty when it exports nothing to TSX.
+- **Publish the `nsh.json` with the crate.** If `Cargo.toml` has an `include` list, add the file to it.
+
+### Build scripts
+
+When an app's crate, or an nshm it uses, asks for another NSH version than the `nsh` building it, nsh builds it
+*retargeted*: from a generated copy of its manifest in the build's own workspace, with the same sources, build script
+and features, and its NSH dependencies at this version. Cargo then gives the build script that generated folder as
+`CARGO_MANIFEST_DIR`, not the crate's, and no setting of Cargo's can change that. A build script that reads files
+relative to its crate (a file next to its `Cargo.toml`, the workspace's root manifest for the version) finds its folder
+in the file `nsh-source-dir` next to the generated manifest: its absolute path, as UTF-8. The file is there only in a
+retargeted build, so the script falls back to `CARGO_MANIFEST_DIR`:
+
+```rust
+// build.rs
+use std::path::PathBuf;
+
+/// The crate's own folder, also when nsh builds it retargeted.
+fn crate_dir() -> PathBuf {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
+        Err(_) => PathBuf::from(manifest),
+    }
+}
+
+fn main() {
+    let root = crate_dir().join("../../Cargo.toml");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let version = std::fs::read_to_string(&root).unwrap();
+    // …
+}
+```
+
+The script watches `nsh-source-dir` only when it is there: Cargo counts a watched file that does not exist as changed,
+and would run the script and rebuild the crate on every build. Once a build script prints any `cargo:rerun-if-changed`,
+Cargo no longer runs it again whenever a file in the package changes, only when a listed file does: list every file the
+script reads. Paths given to `cargo:rerun-if-changed` relative to the crate resolve against `CARGO_MANIFEST_DIR` too:
+give them as absolute paths, from `crate_dir()`. `include_str!` and `include_bytes!` in the crate's sources are
+relative to the source file and need nothing.
 
 ## Platform nshm
 

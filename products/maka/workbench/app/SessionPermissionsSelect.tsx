@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { Button, PILL, radius, stateLayer, textTooltip } from './ui';
-import { inputAction, Scroll, signal, Text, View } from 'nsh';
+import { Button, dropdownMotionProps, PILL, radius, textTooltip } from './ui';
+import { inputAction, platform, Scroll, signal, Text, View } from 'nsh';
 import { Popover } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type {
@@ -33,7 +33,7 @@ import { ChoiceIndicator } from './ChoiceIndicator';
 import { useToolbarCompact } from './composerToolbar';
 import { delayed } from './delayed';
 import { Icon } from './Icon';
-import { tr } from './locale';
+import { displayText, tr } from './locale';
 import {
   C,
   captionTextStyle,
@@ -43,12 +43,23 @@ import {
   composerToolbarIconSize,
   controlDisabledStyle,
   floatingStyle,
-  menuDetailTextStyle,
+  fontSizes,
+  fontWeights,
   menuLabelStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
 } from './ui';
+const optionRowStyle = () => ({
+  ...menuRowStyle(),
+  alignItems: 'flex-start' as const,
+  paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
+  borderRadius: radius(8),
+});
+const optionDescStyle = {
+  fontSize: fontSizes.caption,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 15,
+};
 
 const accessChoices: AgentWorkspaceAccess[] = [
   'read_only',
@@ -75,11 +86,13 @@ const accessIcon = {
 
 type MenuSnapshot = {
   session: AgentSession | null;
+  host: ReturnType<PendingComposerPermissions['host']> | null;
   permissions: { access: AgentWorkspaceAccess | null; requestPermissions: boolean | null };
 };
 type PermissionChange =
   | { kind: 'access'; value: AgentWorkspaceAccess }
-  | { kind: 'requests'; value: boolean };
+  | { kind: 'requests'; value: boolean }
+  | { kind: 'host'; name: 'desktop' | 'browser'; value: boolean };
 type MenuOwner = {
   pending(): boolean;
   error(): string;
@@ -120,11 +133,21 @@ export function SessionPermissionsSelect(props: {
             error: owner.error,
             snapshot: () => {
               const session = owner.snapshot();
-              return session ? { session, permissions: session.permissions } : null;
+              return session
+                ? {
+                    session,
+                    permissions: session.permissions,
+                    host: session.kind === 'agent' ? session : null,
+                  }
+                : null;
             },
             select: ({ snapshot, change }) => {
               const session = owner.snapshot() ?? snapshot.session;
               if (!session) return;
+              if (change.kind === 'host') {
+                void owner.select({ session, settings: session.permissions, capability: change });
+                return;
+              }
               const settings =
                 change.kind === 'access'
                   ? { ...session.permissions, access: change.value }
@@ -146,6 +169,7 @@ export function SessionPermissionsSelect(props: {
             error: () => '',
             snapshot: () => ({
               session: null,
+              host: owner.host(),
               permissions: {
                 access: owner.access(),
                 requestPermissions: owner.requestPermissions(),
@@ -158,7 +182,8 @@ export function SessionPermissionsSelect(props: {
               )
                 return;
               if (change.kind === 'access') owner.selectAccess(change.value);
-              else owner.selectRequests(change.value);
+              else if (change.kind === 'requests') owner.selectRequests(change.value);
+              else owner.selectHost(change.name, change.value);
             },
           };
           return <PermissionsMenu owner={menu} />;
@@ -194,6 +219,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
       align="start"
       offset={8}
       margin={8}
+      {...dropdownMotionProps('top', 'start')}
       style={{ minWidth: 0, flexShrink: iconOnly() ? 0 : 1, maxWidth: '100%' }}
       popupStyle={{
         ...floatingStyle(),
@@ -249,7 +275,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
     >
       <If when={owner.snapshot() !== null}>
         <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
-          <View>
+          <View style={{ gap: 1 }}>
             <Text style={menuLabelStyle()}>{tr('Sandbox')}</Text>
             <Each<AgentWorkspaceAccess>
               of={accessChoices}
@@ -271,22 +297,41 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                       snapshot: owner.snapshot()!,
                       change: { kind: 'access', value: access() },
                     })}
-                    style={menuRowStyle()}
+                    style={optionRowStyle()}
                     focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
-                    <Icon name={accessIcon[access()]} color={tone() ?? C.secondary} />
-                    <View style={[{ flex: 1, minWidth: 0, gap: 2 }, { pointerEvents: 'none' }]}>
-                      <Text style={{ ...captionTextStyle, color: tone() ?? C.text }}>
+                    <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                      <Icon
+                        name={accessIcon[access()]}
+                        size={14}
+                        color={tone() ?? (checked() ? C.accentText : C.secondary)}
+                      />
+                    </View>
+                    <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
+                      <Text
+                        style={{
+                          fontSize: fontSizes.small,
+                          lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                          fontWeight: fontWeights.medium,
+                          color: tone() ?? C.text,
+                        }}
+                      >
                         {accessLabel(access())}
                       </Text>
-                      <Text style={{ ...menuDetailTextStyle, color: tone() ?? C.muted }}>
+                      <Text style={{ ...optionDescStyle, color: tone() ?? C.muted }}>
                         {accessDetail(access())}
                       </Text>
                     </View>
-                    <View style={{ width: 16 }}>
+                    <View
+                      style={{
+                        width: 16,
+                        paddingTop: platform.idiom === 'terminal' ? 0 : 2,
+                        alignItems: 'center',
+                      }}
+                    >
                       <If when={checked()}>
-                        <Icon name="check" color={C.accentText} />
+                        <Icon name="check" size={14} color={C.accentText} />
                       </If>
                     </View>
                   </Button>
@@ -305,24 +350,123 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                 snapshot: owner.snapshot()!,
                 change: { kind: 'requests', value: !asking() },
               })}
-              style={menuRowStyle()}
+              style={optionRowStyle()}
               focusVisibleStyle={menuRowHoverStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Icon name="approval" color={C.secondary} />
-              <View style={[{ flex: 1, minWidth: 0, gap: 2 }, { pointerEvents: 'none' }]}>
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Ask for approval')}</Text>
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                  {tr('When off, anything outside the sandbox is blocked.')}
+              <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                <Icon name="approval" size={14} color={C.secondary} />
+              </View>
+              <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.small,
+                    lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                    fontWeight: fontWeights.medium,
+                    color: C.text,
+                  }}
+                >
+                  {tr('Ask for approval')}
+                </Text>
+                <Text style={{ ...optionDescStyle, color: C.muted }}>
+                  {displayText({
+                    fallback: 'Allow requests for additional workspace permissions.',
+                    translations: {
+                      'zh-CN': '允许申请额外的工作区权限。',
+                      'zh-TW': '允許申請額外的工作區權限。',
+                    },
+                  })}
                 </Text>
               </View>
-              <If
-                when={inherited()}
-                else={<ChoiceIndicator kind="switch" checked={asking()} disabled={disabled()} />}
-              >
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Default')}</Text>
-              </If>
+              <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                <If
+                  when={inherited()}
+                  else={<ChoiceIndicator kind="switch" checked={asking()} disabled={disabled()} />}
+                >
+                  <Text style={{ ...optionDescStyle, color: C.muted }}>{tr('Default')}</Text>
+                </If>
+              </View>
             </Button>
+            <If when={owner.snapshot()?.host}>
+              <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+              <Each<'desktop' | 'browser'> of={['desktop', 'browser']} key={(name) => name}>
+                {(name) => {
+                  const checked = () => owner.snapshot()?.host?.hostCapabilities?.[name()] === true;
+                  const locked = () =>
+                    disabled() ||
+                    access() === 'read_only' ||
+                    owner.snapshot()?.host?.hostCapabilityCeiling?.[name()] === false;
+                  const label = () =>
+                    name() === 'desktop'
+                      ? displayText({
+                          fallback: 'Desktop',
+                          translations: { 'zh-CN': '桌面', 'zh-TW': '桌面' },
+                        })
+                      : displayText({
+                          fallback: 'Browser',
+                          translations: {
+                            'zh-CN': '浏览器',
+                            'zh-TW': '瀏覽器',
+                          },
+                        });
+                  return (
+                    <Button
+                      selected={checked()}
+                      disabled={locked()}
+                      accessibilityLabel={tr('{label}: {state}', {
+                        label: label(),
+                        state: checked() ? tr('On') : tr('Off'),
+                      })}
+                      onPress={inputAction(owner.select, {
+                        snapshot: owner.snapshot()!,
+                        change: {
+                          kind: 'host',
+                          name: name(),
+                          value: !checked(),
+                        },
+                      })}
+                      style={optionRowStyle()}
+                      focusVisibleStyle={menuRowHoverStyle()}
+                      disabledStyle={controlDisabledStyle}
+                    >
+                      <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.small,
+                            lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                            fontWeight: fontWeights.medium,
+                            color: C.text,
+                          }}
+                        >
+                          {label()}
+                        </Text>
+                        <Text style={{ ...optionDescStyle, color: C.muted }}>
+                          {name() === 'desktop'
+                            ? displayText({
+                                fallback:
+                                  'Can control apps outside the workspace on this computer.',
+                                translations: {
+                                  'zh-CN': '可操作这台电脑上工作区以外的应用。',
+                                  'zh-TW': '可操作這台電腦上工作區以外的應用程式。',
+                                },
+                              })
+                            : displayText({
+                                fallback: 'Can control browser tabs on approved sites.',
+                                translations: {
+                                  'zh-CN': '可在获准的网站上操作浏览器标签页。',
+                                  'zh-TW': '可在已授權的網站操作瀏覽器分頁。',
+                                },
+                              })}
+                        </Text>
+                      </View>
+                      <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                        <ChoiceIndicator kind="switch" checked={checked()} disabled={locked()} />
+                      </View>
+                    </Button>
+                  );
+                }}
+              </Each>
+            </If>
             <Text style={noteStyle()}>
               {owner.snapshot()?.session
                 ? tr('Applies to this conversation; changing the sandbox clears earlier approvals.')
@@ -344,9 +488,10 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
 }
 
 const noteStyle = () => ({
-  ...menuDetailTextStyle,
+  fontSize: fontSizes.caption,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 15,
   color: C.muted,
   paddingHorizontal: 8,
   paddingTop: 4,
-  paddingBottom: 8,
+  paddingBottom: 6,
 });

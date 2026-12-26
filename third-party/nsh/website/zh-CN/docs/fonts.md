@@ -1,7 +1,7 @@
 ---
 title: 字体
 description: 系统字体与通用字体族、回退列表、从 Rust crate 的资源或 TSX 导入发布 .ttf、.otf、.woff 和 .woff2 文件、在应用运行时注册字体、含多个字重和斜体的字体族，以及在类型化样式和 Tailwind 类中使用字体。
-order: 37
+order: 80
 group: ui
 ---
 
@@ -187,7 +187,7 @@ text("Bold Inter").font_family(INTER.family).font_weight(FontWeight::BOLD)
 }
 ```
 
-列表中第一个非通用的字体族就是所用的字体；第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。字体也可以设置在容器上，内部的文字会继承它。
+完整的回退列表都会保留，与 `fontFamily` 一致（[回退列表](#回退列表)）；列表只包含通用无衬线/衬线字体族（`system-ui`、`sans-serif`、`serif`）时使用系统字体。字体也可以设置在容器上，内部的文字会继承它。
 
 ```tsx tabs
 import { mount, View } from "nsh";
@@ -223,14 +223,10 @@ pub fn Root() -> impl IntoElement {
 <Text style={{ fontFeatureSettings: '"liga" off, "ss01" 2' }}>Office</Text>
 ```
 
-Rust 中通过 `FontFeatureSettings::new` 传入类型化列表：
+Rust 中的 `font_feature_settings` 接受同样的文本（也接受由标签和数值构造的 `FontFeatureSettings`）：
 
 ```rust
-use nsh_core::{FontFeatureSettings, prelude::*};
-
-text("Office").font_feature_settings(
-    FontFeatureSettings::new(&[(*b"liga", 0), (*b"ss01", 2)]).unwrap(),
-)
+text("Office").font_feature_settings("'liga' off, 'ss01' 2")
 ```
 
 Tailwind：`font-features-['liga'_off,'ss01'_2]` 或 `font-features-[normal]`。
@@ -246,6 +242,36 @@ NSH 在 macOS、iOS、Android、Linux、Windows、GPUI 和 Web 上支持这些�
 
 在 macOS 和 iOS 的文字排版中，非零 `letterSpacing` 优先于 `"kern" 0`。
 在 Windows 上，`fontFeatureSettings` 适用于文字和输入框的占位文字，但不适用于原生 RichEdit 输入框中的可编辑文字。
+
+## 可变字体
+
+`fontWeight` 设置可变字体的字重轴（`wght`）。`fontVariationSettings` 用 CSS 的写法设置其他轴：字宽（`wdth`）、光学尺寸（`opsz`）、笔画粗细等级（`GRAD`），或字体自定义的轴。
+
+```tsx tabs
+<Text style={{ fontFamily: RobotoFlex, fontVariationSettings: "'GRAD' 150, 'wdth' 75" }}>Selected</Text>
+```
+
+```rust tabs
+text("Selected")
+    .font_family(ROBOTO_FLEX.family)
+    .font_variation_settings("'GRAD' 150, 'wdth' 75")
+```
+
+Tailwind：`[font-variation-settings:'GRAD'_150,'wdth'_75]`。提高 `GRAD` 会加粗笔画，但每个字符的宽度不变，因此悬停或选中的行可以突出显示，而文字不会移动：
+
+```tsx
+<View class="group">
+  <Text class="group-hover:[font-variation-settings:'GRAD'_150]">Inbox</Text>
+</View>
+```
+
+- 值为数字，超出轴的范围时取最近的端点。字体没有的轴不起作用；字体的文档会列出它支持的轴。
+- 设置沿文字树继承。新值整体替换继承的值；`normal` 清除设置。
+- 其中的 `wght` 优先于 `fontWeight`。
+- 改变立即生效：[过渡](./animation.md)不会为它们生成动画。
+- 与字体特性一样，NSH 在进程生命周期内保留每种不同的设置。
+
+NSH 在 macOS、iOS、Android、Linux、Windows 和 Web 上支持这些设置；GPUI 和终端忽略它们。在 Windows 上，它们适用于文字和输入框的占位文字，但不适用于输入框中的可编辑文字。
 
 ## 相关内容
 

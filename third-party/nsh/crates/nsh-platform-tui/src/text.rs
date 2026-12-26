@@ -6,7 +6,6 @@ use nsh_core::{
 };
 use ratatui_core::style::{Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::CellSize;
 
@@ -133,6 +132,7 @@ pub(crate) struct Glyph {
     background: Option<nsh_core::Color>,
     /// The underline's own color (`textDecorationColor`), when underlined.
     decoration: Option<nsh_core::Color>,
+    hidden: bool,
     attachment: Option<Attachment>,
 }
 
@@ -180,6 +180,9 @@ impl CellLayout {
 
 pub(crate) struct Row {
     pub(crate) indent: usize,
+    /// UTF-16 start offset of this row in the source text, kept even when
+    /// the row is empty.
+    start: u32,
     pub(crate) glyphs: Vec<Glyph>,
 }
 
@@ -245,7 +248,7 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
                 .enumerate()
                 .find(|(_, a)| a.index == start);
             let width = attachment.map_or_else(
-                || grapheme.width(),
+                || crate::grapheme_width(grapheme),
                 |(_, a)| (a.width / cells.width()).ceil() as usize,
             );
             let attachment = attachment.map(|(index, a)| {
@@ -266,6 +269,8 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
             });
             // A hidden run (`visibility: "hidden"`) keeps its Cells and
             // shows nothing in them: a terminal draws no transparent text.
+            // Keep the source grapheme until `layout()` materializes the
+            // displayed rows so line breaking matches the visible text.
             let hidden = span.is_some_and(|span| span.style.hidden);
             if hidden {
                 style = Style::default();
@@ -276,7 +281,7 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
             // break ends the row and is never drawn.
             let control = grapheme.chars().any(char::is_control) && !grapheme.contains('\n');
             Glyph {
-                text: if attachment.is_some() || hidden || control {
+                text: if attachment.is_some() || control {
                     Arc::from(" ".repeat(width))
                 } else {
                     Arc::from(grapheme)
@@ -292,6 +297,7 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
                 decoration: span
                     .filter(|span| span.style.decoration.underline)
                     .and_then(|span| span.style.decoration_color),
+                hidden,
                 attachment,
             }
         })
@@ -366,6 +372,7 @@ fn wrap(glyphs: &[Glyph], columns: usize, indent: usize) -> Vec<Row> {
         }
         rows.push(Row {
             indent: if first { indent } else { 0 },
+            start: glyphs[start].start,
             glyphs: glyphs[start..end].to_vec(),
         });
         // Only a row that ended at a line break is followed by a paragraph's
@@ -377,6 +384,7 @@ fn wrap(glyphs: &[Glyph], columns: usize, indent: usize) -> Vec<Row> {
     if glyphs.is_empty() || glyphs.last().is_some_and(|g| g.text.contains('\n')) {
         rows.push(Row {
             indent,
+            start: glyphs.last().map_or(0, |g| g.end),
             glyphs: Vec::new(),
         });
     }
@@ -412,7 +420,7 @@ impl CellTextEngine {
                 && matches!(text.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle)
                 && let Some(row) = rows.last_mut()
             {
-                let start = row.glyphs.first().map_or(0, |glyph| glyph.start);
+                let start = row.start;
                 row.glyphs = glyphs
                     .iter()
                     .filter(|glyph| glyph.start >= start && !glyph.text.contains('\n'))
@@ -443,7 +451,7 @@ impl CellTextEngine {
                 // indent takes its Cells from the box's width too.
                 let available = available.saturating_sub(row.indent);
                 if truncated || row.glyphs.iter().map(|g| g.width).sum::<usize>() > available {
-                    ellipsize(&mut row.glyphs, available, text.ellipsize);
+                    ellipsize(&mut row.glyphs, available, text.ellipsize, row.start);
                 }
             }
         }
@@ -546,30 +554,28 @@ impl TextEngine for CellTextEngine {
         Some(self.cells.height() * ascent as f32)
     }
 
+    fn shapes_across_paint_spans(&self) -> bool {
+        // Cell widths and line breaking run on the source graphemes; hidden
+        // characters are blanked only when materializing displayed rows.
+        true
+    }
+
     fn layout(&self, text: &Self::Prepared, size: Size<Points>) -> TextLayout {
         let rows = self.rows(text, Some(size.width));
-        let glyphs = &text.glyphs;
         let text = &text.text;
         let mut displayed = Vec::new();
         let mut metrics = Vec::new();
         let mut row_glyphs = Vec::new();
         let mut selection_glyphs = Vec::new();
-        let mut offset = 0;
         let mut top = 0;
         let mut attachments = vec![None; text.attachments.len()];
-        for row in rows {
+        for mut row in rows {
             let (ascent, descent) = row_extent(&row.glyphs);
             let baseline = top + ascent;
             let glyph_row = baseline - 1;
             let width = row.glyphs.iter().map(|g| g.width).sum::<usize>();
-            let start = row.glyphs.first().map_or(offset, |g| g.start);
+            let start = row.glyphs.first().map_or(row.start, |g| g.start);
             let end = row.glyphs.last().map_or(start, |g| g.end);
-            offset = glyphs
-                .binary_search_by_key(&end, |glyph| glyph.start)
-                .ok()
-                .and_then(|index| glyphs.get(index))
-                .filter(|glyph| glyph.text.contains('\n'))
-                .map_or(end, |glyph| glyph.end);
             let columns = (size.width / self.cells.width() + 0.01).floor() as usize;
             // An indented first row is shorter by its indent, and aligns
             // within what is left, as CSS aligns a `text-indent` line. The
@@ -621,17 +627,25 @@ impl TextEngine for CellTextEngine {
             while displayed.len() < glyph_row {
                 displayed.push(Row {
                     indent: 0,
+                    start,
                     glyphs: Vec::new(),
                 });
             }
+            for glyph in &mut row.glyphs {
+                if glyph.hidden {
+                    glyph.text = Arc::from(" ".repeat(glyph.width));
+                }
+            }
             displayed.push(Row {
                 indent,
+                start,
                 glyphs: row.glyphs,
             });
             top = baseline + descent;
             while displayed.len() < top {
                 displayed.push(Row {
                     indent: 0,
+                    start: end,
                     glyphs: Vec::new(),
                 });
             }
@@ -734,7 +748,7 @@ impl TextEngine for CellTextEngine {
     }
 }
 
-fn ellipsize(row: &mut Vec<Glyph>, columns: usize, mode: EllipsizeMode) {
+fn ellipsize(row: &mut Vec<Glyph>, columns: usize, mode: EllipsizeMode, fallback_offset: u32) {
     let marker = usize::from(mode != EllipsizeMode::Clip && columns > 0);
     let budget = columns.saturating_sub(marker);
     let original = std::mem::take(row);
@@ -768,9 +782,10 @@ fn ellipsize(row: &mut Vec<Glyph>, columns: usize, mode: EllipsizeMode) {
     row.extend_from_slice(&original[..left]);
     if marker > 0 {
         let at = original.get(left).or_else(|| original.last());
-        let offset = original
-            .get(left)
-            .map_or_else(|| original.last().map_or(0, |g| g.end), |g| g.start);
+        let offset = original.get(left).map_or_else(
+            || original.last().map_or(fallback_offset, |g| g.end),
+            |g| g.start,
+        );
         row.push(Glyph {
             text: "…".into(),
             start: offset,
@@ -780,6 +795,7 @@ fn ellipsize(row: &mut Vec<Glyph>, columns: usize, mode: EllipsizeMode) {
             color: at.and_then(|g| g.color),
             background: at.and_then(|g| g.background),
             decoration: at.and_then(|g| g.decoration),
+            hidden: at.is_some_and(|g| g.hidden),
             attachment: None,
         });
     }
@@ -926,27 +942,245 @@ mod tests {
             Points(0.0)
         );
     }
+
+    fn laid_out_rows_and_ranges(
+        content: &str,
+        max_lines: u32,
+        ellipsize: EllipsizeMode,
+        width: Points,
+    ) -> (Vec<String>, Vec<Range<u32>>, TextLayout) {
+        let engine = CellTextEngine::default();
+        let mut text = AttributedText {
+            max_lines,
+            ellipsize,
+            ..Default::default()
+        };
+        text.push(content, Default::default());
+        let layout = engine.layout(&engine.prepare(&text), Size::new(width, Points(64.0)));
+        let rows = layout
+            .downcast::<CellLayout>()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.glyphs.iter().map(|g| &*g.text).collect())
+            .collect();
+        let ranges = engine
+            .lines(&layout)
+            .into_iter()
+            .map(|line| line.start..line.end)
+            .collect();
+        (rows, ranges, layout)
+    }
+
+    #[test]
+    fn clamping_an_empty_line_preserves_its_utf16_offset() {
+        let engine = CellTextEngine::default();
+
+        // "abc\n\ndef": line 0 is 0..3, empty line 1 is 4..4, line 2 is 5..8.
+        let (rows, ranges, tail_layout) =
+            laid_out_rows_and_ranges("abc\n\ndef", 2, EllipsizeMode::Tail, Points(80.0));
+        assert_eq!(rows, ["abc", "…"]);
+        assert_eq!(ranges, [0..3, 4..4]);
+        let hit = engine.hit_test(&tail_layout, Point::new(Points(0.0), Points(20.0)));
+        assert_eq!(hit.offset, 4);
+        assert_eq!(
+            engine.caret_rect(&tail_layout, hit).unwrap().origin,
+            Point::new(Points(0.0), Points(16.0))
+        );
+        // Line 0's end caret must stay on line 0 rather than jumping to line 1.
+        assert_eq!(
+            engine
+                .caret_rect(&tail_layout, TextPosition::new(3, Affinity::Downstream))
+                .unwrap()
+                .origin,
+            Point::new(Points(24.0), Points::ZERO)
+        );
+
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("abc\n\ndef", 2, EllipsizeMode::Clip, Points(80.0));
+        assert_eq!(rows, ["abc", ""]);
+        assert_eq!(ranges, [0..3, 4..4]);
+
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("abc\n\ndef", 2, EllipsizeMode::Head, Points(80.0));
+        assert_eq!(rows, ["abc", "…def"]);
+        assert!(!rows[1].contains("abc"));
+        assert_eq!(ranges, [0..3, 5..8]);
+
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("abc\n\ndef", 2, EllipsizeMode::Middle, Points(24.0));
+        assert_eq!(rows, ["abc", "d…f"]);
+        assert!(!rows[1].contains("abc"));
+        assert_eq!(ranges, [0..3, 5..8]);
+
+        // Only newlines follow the clamped empty line: all modes keep 4..4.
+        for mode in [
+            EllipsizeMode::Tail,
+            EllipsizeMode::Head,
+            EllipsizeMode::Middle,
+        ] {
+            let (rows, ranges, _) = laid_out_rows_and_ranges("abc\n\n\n", 2, mode, Points(80.0));
+            assert_eq!(rows, ["abc", "…"], "{mode:?}");
+            assert_eq!(ranges, [0..3, 4..4], "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn clamping_empty_lines_after_non_bmp_and_leading_newlines() {
+        // "😀" is 2 UTF-16 code units: line 0 is 0..2, empty line 1 is 3..3, "end" is 4..7.
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("😀\n\nend", 2, EllipsizeMode::Tail, Points(80.0));
+        assert_eq!(rows, ["😀", "…"]);
+        assert_eq!(ranges, [0..2, 3..3]);
+
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("😀\n\nend", 2, EllipsizeMode::Head, Points(80.0));
+        assert_eq!(rows, ["😀", "…end"]);
+        assert!(!rows[1].contains('😀'));
+        assert_eq!(ranges, [0..2, 4..7]);
+
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("😀\n\nend", 2, EllipsizeMode::Middle, Points(24.0));
+        assert_eq!(rows, ["😀", "e…d"]);
+        assert!(!rows[1].contains('😀'));
+        assert_eq!(ranges, [0..2, 4..7]);
+
+        // Leading empty lines: "\n\ndef" has line 0 at 0..0, line 1 at 1..1, line 2 at 2..5.
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("\n\ndef", 2, EllipsizeMode::Tail, Points(80.0));
+        assert_eq!(rows, ["", "…"]);
+        assert_eq!(ranges, [0..0, 1..1]);
+
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("\n\ndef", 2, EllipsizeMode::Head, Points(80.0));
+        assert_eq!(rows, ["", "…def"]);
+        assert_eq!(ranges, [0..0, 2..5]);
+
+        let (rows, ranges, _) =
+            laid_out_rows_and_ranges("\n\ndef", 2, EllipsizeMode::Middle, Points(24.0));
+        assert_eq!(rows, ["", "d…f"]);
+        assert_eq!(ranges, [0..0, 2..5]);
+    }
+
+    #[test]
+    fn unclamped_empty_line_offsets_stay_monotonic() {
+        let (_, ranges, _) =
+            laid_out_rows_and_ranges("\n\n\n", 0, EllipsizeMode::Tail, Points(80.0));
+        assert_eq!(ranges, [0..0, 1..1, 2..2, 3..3]);
+
+        let (_, ranges, _) =
+            laid_out_rows_and_ranges("你好\n\n世界\n", 0, EllipsizeMode::Tail, Points(80.0));
+        assert_eq!(ranges, [0..2, 3..3, 4..6, 7..7]);
+
+        let (_, ranges, _) =
+            laid_out_rows_and_ranges("😀\n\nend\n", 0, EllipsizeMode::Tail, Points(80.0));
+        assert_eq!(ranges, [0..2, 3..3, 4..7, 8..8]);
+
+        // Trailing spaces consumed at wrap before a newline still advance to the newline's offset.
+        let (_, ranges, _) =
+            laid_out_rows_and_ranges("abc   \n", 0, EllipsizeMode::Tail, Points(24.0));
+        assert_eq!(ranges, [0..3, 6..6, 7..7]);
+    }
+
+    #[test]
+    fn hidden_newlines_and_words_wrap_identically_to_visible_text() {
+        let engine = CellTextEngine::default();
+        let split_text = |sample: &str, reveal_chars: usize, max_lines: u32| {
+            let mut text = AttributedText {
+                max_lines,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            let visible_style = nsh_core::ResolvedTextStyle::default();
+            let hidden_style = nsh_core::ResolvedTextStyle {
+                hidden: true,
+                ..Default::default()
+            };
+            let split = sample
+                .char_indices()
+                .nth(reveal_chars)
+                .map_or(sample.len(), |(i, _)| i);
+            if split > 0 {
+                text.push(&sample[..split], visible_style);
+            }
+            if split < sample.len() {
+                text.push(&sample[split..], hidden_style);
+            }
+            text
+        };
+        let line_shapes = |layout: &TextLayout| {
+            engine
+                .lines(layout)
+                .into_iter()
+                .map(|l| (l.start..l.end, l.x, l.y, l.width, l.height))
+                .collect::<Vec<_>>()
+        };
+
+        for (sample, max_width, max_lines) in [
+            ("Hello\nworld", Points(160.0), 0),
+            (
+                "Thank you for your order, we will send it today",
+                Points(160.0),
+                0,
+            ),
+            ("一二三四，五六", Points(64.0), 0),
+            (
+                "Thank you for your order, we will send it today",
+                Points(160.0),
+                1,
+            ),
+        ] {
+            let visible = split_text(sample, sample.chars().count(), max_lines);
+            let vp = engine.prepare(&visible);
+            let v_measured = engine.measure(&vp, Some(max_width));
+            let v_baseline = engine.first_baseline(&vp, max_width);
+            let v_layout = engine.layout(&vp, Size::new(max_width, v_measured.height));
+            let v_lines = line_shapes(&v_layout);
+
+            for reveal in 0..=sample.chars().count() {
+                let text = split_text(sample, reveal, max_lines);
+                let prepared = engine.prepare(&text);
+                let measured = engine.measure(&prepared, Some(max_width));
+                assert_eq!(
+                    measured, v_measured,
+                    "measure mismatch for {sample:?} at reveal={reveal}"
+                );
+                assert_eq!(
+                    engine.first_baseline(&prepared, max_width),
+                    v_baseline,
+                    "baseline mismatch for {sample:?} at reveal={reveal}"
+                );
+                let layout = engine.layout(&prepared, Size::new(max_width, measured.height));
+                assert_eq!(
+                    line_shapes(&layout),
+                    v_lines,
+                    "lines mismatch for {sample:?} at reveal={reveal}"
+                );
+                let cell_layout = layout.downcast::<CellLayout>().unwrap();
+                for row in &cell_layout.rows {
+                    for glyph in &row.glyphs {
+                        if glyph.hidden {
+                            assert!(
+                                glyph.text.chars().all(|c| c == ' '),
+                                "hidden glyph leaked text {:?} in {sample:?} reveal={reveal}",
+                                glyph.text
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod wrap_tests {
     use super::*;
 
-    fn glyphs(text: &str) -> Vec<Glyph> {
-        text.chars()
-            .enumerate()
-            .map(|(i, c)| Glyph {
-                text: Arc::from(c.to_string()),
-                start: i as u32,
-                end: i as u32 + 1,
-                width: unicode_width::UnicodeWidthChar::width(c).unwrap_or(0),
-                style: Style::default(),
-                color: None,
-                background: None,
-                decoration: None,
-                attachment: None,
-            })
-            .collect()
+    fn glyphs(s: &str) -> Vec<Glyph> {
+        let mut text = AttributedText::default();
+        text.push(s, Default::default());
+        super::glyphs(&text, CellSize::default(), &Default::default())
     }
 
     fn rows(text: &str, columns: usize) -> Vec<String> {

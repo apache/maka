@@ -45,6 +45,18 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Taffy 0.15 custom measure callbacks must delegate to `taffy::compute_leaf_layout`** and only compute the content size. Returning the
   content size directly skips resolving the leaf's own style (width / height / padding / min / max), so leaves such as
   `<Image style={{width: 48}}>` end up with a zero size.
+- **Taffy sizes a flex item with an `aspectRatio` across by its content, or by the size its style asks for**, not by the size it
+  is flexed to: `flex: 1` in a row was as tall as its content (an empty box had no height), and a `width` that grew kept
+  the height of the width before. `View::ratio_cross_size` (`core/layout_tree.rs`) answers with the ratio of the flexed
+  size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
+  column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
+  maximum along one whose size across is set, still follows Taffy.
+  - Taffy then takes that height for one the content gave, which percentages do not resolve against: a `100%` high photo in a
+    thumbnail kept its own height. `View::ratio_definite` marks it definite for the final layout.
+  - A minimum across written `auto` lets content enlarge the item, but not an image, a box with `overflow: "hidden"`, or an item
+    whose children take their size from it (`View::content_enlarges`).
+  - A column as wide as its content is measured with its items as they are before flexing, by the `height` in their style or by
+    their content, so it can be narrower than an item flexed in it, as in Chrome.
 - **Taffy 0.15's rounding pass is off; the core rounds layouts itself** (`rounded`, `Core::layout_origin`, the frame walk). Taffy rounds
   absolutely positioned nodes through their containing block's list of "hoisted" children, which it leaves stale: a childless node keeps
   the absolute child it last laid out, a hidden subtree's are never filled, a containing block served from the cache keeps its old ones.
@@ -52,7 +64,7 @@ Things that were found the hard way. Read the section of the area you change bef
   layout could round a node from stale values (a frame one point off from a layout from scratch). The core reaches every node through
   its parent, its containing block (there is no `position: static`), and sums the origins from the root down, in Taffy's order, so the
   `f32` sums and the rounding are Taffy's to the bit (`--trace` output is unchanged).
-- **Layout rounds to device pixels, not whole points** (`round`, `rounded` and `ceil_to_pixel` in `core/mod.rs`, at the
+- **Layout rounds to device pixels, not whole points** (`round`, `rounded` and `ceil_to_pixel` in `core/text_measure.rs`, at the
   environment's `pixelRatio`). Android's densities are not whole numbers (2.625 on a 420 dpi phone), and its views sit on whole
   pixels, each frame rounded in its parent (`Mounter.frame`): rounded to whole points, a box 4 points down (10.5 pixels) and 30
   tall was 78 pixels while a child as tall was 79, so a scroll view cut the child's last row of pixels off; and a text measured
@@ -100,6 +112,18 @@ Things that were found the hard way. Read the section of the area you change bef
   subtree (`Node::escapes`, which culled views keep too; without it a culled view placed absolutely further up kept its frame as the
   made view around it moved), an overlay's or a scroll bar's own placement, a right-to-left parent's mirroring. A subtree hidden, or
   made, forgets where it was emitted (`Node::emitted`) and is walked again (`culled_frames_kept_are_those_a_new_layout_gives`).
+- **Taffy adds up flex bases in definite space, not what the items come to.** An item that grows from 0 counts for nothing, one over
+  its maximum for all of its base, so a container could be measured at one size and laid out at another: a wrapping row was as tall as
+  its items had been measured, and they were laid out past it. `compute_flex_layout` works out the max-content size where an item
+  grows or has a maximum. Changing it, check the layout counts and `a_container_sized_by_its_items_holds_them_to_their_maximum`.
+- **An image's height gives a box its width back.** A column sized by its content asks a stretched item for its height in all of the
+  space offered; for an image that height is as large as the space, and so was the box. `View::fit_image` asks an item with an image in
+  it at the width its content gives it, and `compute_flex_layout` lays such a column out again at its final width. That width is worked
+  out without a known height, unless an image or an `aspectRatio` takes a percentage of it (`Images::read_height`): its width comes
+  from there. An image larger than the space is still fitted to it, where a browser lets it overflow. An answer that leaves out a known
+  size must not read the space on that axis either: the cache keys one or the other. A box with `IMAGE_WIDTHS` (3) boxes inside each
+  other in it that take a percentage of the width is laid out as if it held no image, or the layouts multiply with the depth
+  (`nested_boxes_around_an_image_do_not_multiply_layouts`): the image may fill the space there.
 - **List cells are independent Taffy roots** (not children of the list's Taffy node; their width follows the list's cross axis): scrolling only
   relays out dirty cells and only emits frames for relaid cell subtrees; when the main tree is clean, `compute_layout` and the frame walk of the
   main tree are skipped.
@@ -108,13 +132,38 @@ Things that were found the hard way. Read the section of the area you change bef
   and min sizes 0 (an unset or `auto` `minWidth` / `minHeight` is 0). Taffy's `auto` minimum is CSS's automatic minimum size (the
   min-content size); text has no cheap min-content and reports its natural width, so `flex: 1` text in a row could not shrink and
   overflowed instead of wrapping. Yoga has no automatic minimum.
+- **A container sized by its content works out its width first, then lays its items out at it** (`layout_tree::compute_flex_layout`), when
+  an item reads that width: a percentage in its size, limits, padding or margins, and in a row its `flexBasis` or the gap. In one pass
+  Taffy measures the height while the width is unknown, with the percentages as nothing or the content's own, and the items paint past
+  the container (`a_box_sized_by_its_content_holds_what_percentages_add`). Items that read nothing take the one pass as before,
+  and so does an image inside a box whose own width is still being worked out: its smaller height would come back as a smaller width
+  (`an_image_with_a_percentage_keeps_the_boxes_around_it`). An item of a row that has its height from its `aspectRatio` waits like an
+  image (`a_ratio_with_a_percentage_keeps_the_boxes_around_it`).
+  Such boxes nest (a thread of replies, each `maxWidth: "90%"`), and each lays out what is in it at a width of its own, so the layouts
+  would multiply with the depth (`nested_boxes_with_percentages_do_not_multiply_layouts`). Where more than `WIDTHS_IN` (3) of them are
+  inside each other, all of them take the one pass, and can be too short as above. Doing it for the innermost or the outermost three of
+  a deeper nest is no limit: their sizes then differ with the space, and the boxes around or in them are laid out again for each.
+  The boxes in a box are counted in its tree and the ones around it on the way down (`View::nest`), which is part of the cache's key.
+  Both stop at a box of a fixed size, as a change in there does not clear the caches above it
+  (`boxes_in_a_fixed_box_do_not_count_as_nested`), but not at `flex: 1`: that is a relayout boundary only in a parent of a definite
+  size.
 - **`MountItem::Insert` positions by sibling (`before`), not by index**: platforms insert their own subviews into containers
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's
   ScrollView clamps `scrollBy` to the child's current size. The core grows the content before a `ScrollBy` and scrolls
-  before shrinking it; Android sizes the content view at once in `setContentSize` (not at the next layout pass). What
-  a `scrollBy` or `scrollTo` (a command, an initial `contentOffset`) could not reach yet is owed on Android and paid as
-  the content grows (`ScrollBox.payOwed`), until the user scrolls: a pager's pages arriving after its offset.
+  before shrinking it; when a list's viewport and content grow together, the content goes before the frame, scroll or
+  not (an inverted list whose header grows with its viewport keeps its offset), as a frame grown over the old content
+  clamps the offset to it. Android sizes the content view at once in `setContentSize` (not at the next layout pass). What
+  a `scrollTo` (a command, an initial `contentOffset`) could not reach yet is owed on Android and paid as the content
+  grows (`ScrollBox.payOwed`), until a touch: a pager's pages arriving after its offset. While a layout animation
+  still moves the view to a smaller height, what a `scrollBy` or shrinking content (`oweShrinking`) loses to the clamp
+  is owed too, no further than the end at the laid-out height (`capOwed`).
+- **The platform's own clamp reaches the core late**: when a viewport grows (the keyboard goes away), the scroll view
+  clamps the offset itself, over the frame's animation, and its reports arrive after commits that follow at once (a phone
+  turned with the keyboard up). A relative `ScrollBy` from the offset before the clamp counts it twice, so a list that
+  follows its end, a bottom-aligned one too, takes itself for no further than the end it last anchored to
+  (`ListState::clamp_to_anchored_end`).
+  It sends no scroll for the growth itself: that would jump ahead of the frame's animation.
 - **Scroll reports can predate the core's own scrolls**: each report carries how many `ScrollBy` / list `ScrollTo` the view
   has applied (`EngineControl::scroll(.., applied)`), and the core adds the ones still pending; otherwise a stale offset
   moves the window (and fires `onLoadMore`) backwards.
@@ -306,7 +355,12 @@ Things that were found the hard way. Read the section of the area you change bef
   decoration updates still apply at once.
 - **Core Animation always draws `border` above sublayers**, while CSS borders are below children: non-clipping views use a stroke layer below
   the children; when clipping both look the same, so the layer's own border is used.
-- **A UIScrollView's sublayers scroll with its content** (`bounds.origin` is the scroll offset), so scroll views cannot use shape layers / masks.
+- **A UIScrollView's sublayers and `layer.mask` scroll with its content** (`bounds.origin` is the scroll offset): scroll views avoid
+  standalone shape/paint sublayers (using `cornerRadius` / `border`), and any NSH-owned viewport mask (`maskImage` / `clipPath`) uses a
+  top-left-anchored `layer.mask` that `NshScrollView::sync_mask` repositions in `setBounds:` (mirroring any running `bounds.origin`
+  animation). Shape borders, background `fill`, gradients, inset shadows, `outline` and the brightness veil go
+  into viewport-fixed overlays that `NshScrollView` keeps at the viewport in `setBounds:` (a backdrop blur view is
+  kept at the viewport the same way); inset shadows stay below content, as on a view.
 - **UIKit callbacks may fire synchronously while the Mounter applies a batch** (e.g. setting `contentOffset` triggers `scrollViewDidScroll`):
   when `EventTarget::with_mounter` cannot borrow, it defers to the next main-queue turn; never `borrow_mut` directly.
 - **Views with a transform must not set `frame`**: always use `bounds` + `center`, keeping the bounds origin (a scroll view's bounds origin is
@@ -340,6 +394,16 @@ Things that were found the hard way. Read the section of the area you change bef
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
   gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
   candidates are placed by its marked text's rect (`sink_text_rect`).
+- **A `UITextView`'s lines are TextKit's, not the core's**: TextKit lays a line out at the font's unrounded line height
+  (19.09 points for the 16-point system font, where CoreText, which measures the input, gives 19) and takes no
+  `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
+  empty composer's placeholder scrolled and bounced under a quick swipe (8 points on the iOS 18.6 simulator), and a
+  `lineHeight` left the lines packed at the top of the box. `Area` gives its text a paragraph style of the core's lines
+  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it, rounded up as the
+  text view rounds its content size up) and insets its text container by the core's space around the glyphs. A
+  negative inset lifts the glyphs but counts for nothing in the content size, and spacing between lines also goes
+  under an empty text view's line, so where the core steps later lines further apart than its first (a font with a
+  leading at a `lineHeight`) TextKit's lines stay a little closer instead.
 - **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
   or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
   so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
@@ -472,6 +536,10 @@ Things that were found the hard way. Read the section of the area you change bef
   comes once (the text system repeats on its own), so a binding that repeats needs a timer of its own
   (`keymap.rs`). A press's `responder` is the first responder it went to: presses bubbling up to the root view from
   an input were matched there already.
+- **iOS 27, a system menu and the first responder**: an open menu selects its items by typing, and UIKit gives the
+  first responder the software keyboard for it, though that responder edits nothing (the root view, a focused view). A
+  responder that only takes hardware keys answers `inputView` with an empty view while it is the first responder
+  (`keyboard.rs`, `no_software_keyboard`); `tests/menu_keyboard` checks it (`nsh test --target ios`).
 
 - **iOS, the screen scale**: a `UIView` that draws nothing itself keeps a `contentScaleFactor` of 1 on a 3x screen, and a
   drawn one raises it while zoomed, so neither is the screen's scale. Images decoded at it came out at a third of their
@@ -486,22 +554,54 @@ Things that were found the hard way. Read the section of the area you change bef
   recognizer requiring the secondary button recognized every tap, and as a tap recognizer it cancelled the presses inside
   (a `ContextMenu`'s trigger opened its menu instead of pressing). The `onContextMenu` recognizer allows only
   `UITouchTypeIndirectPointer` touches (`mount.rs`).
+- **iOS, a view removed under a layout animation**: JS releases what it removes at once, so the batch that starts the
+  `delete` phase's animation also deletes the view and everything in it. `Delete` took each view out of its superview,
+  so it vanished in one frame. `Mounter.leaving` keeps the slots deleted in a view that animates out (a nested stack
+  with its page, shaders and GPU views drawing on, media paused) and takes them down when it ends. Meanwhile `retire`
+  keeps touches, gestures, the focus and VoiceOver off it, as leaving the window did.
+- **iOS, VoiceOver passes over everything in a view without an area or out of sight**, though the views in it overflow
+  it and show: a view that only places absolute children (`DataTable`'s row origins) needs the size of what it holds;
+  1 × 1 works only until it is scrolled away. It also stops at views an ancestor clips away
+  (`native_view.rs` `cut_from_table` leaves out the rows a table keeps beyond its edges).
+- **iOS, VoiceOver's three-finger swipe asks each view up from the element** (`accessibilityScroll:`). A `DataTable`'s cells
+  are beside its scroll views, not in them, so UIKit finds nothing to scroll: a `grid` or `table` pages the scroll view
+  inside it (`native_view.rs` `page_inside`). A state is said only on an element, so what a selected row or cell holds
+  carries the selected trait (`in_selected`), except controls, which say their own.
 - **iOS, VoiceOver's increment / decrement**: VoiceOver calls `accessibilityIncrement` / `accessibilityDecrement`
   (swipe up / down) only on elements with `UIAccessibilityTraitAdjustable`, so an element with those actions gets the
   trait on top of its role's (`native_view.rs` `traits`; an image with them is announced as an adjustable image). It
   reads the element's value as soon as the call returns, while the new value comes from the engine thread in a later
   batch: a step whose value arrives after VoiceOver read the old one announces the new one (`NshView::late_step_value`),
   one that arrives before it asked is read by VoiceOver itself.
-- **iOS, a `UIVisualEffectView` takes its shape through `maskView` only**: UIKit's documentation of
-  `UIVisualEffectView` says a mask on the layer of an effect view, or of one of its superviews, breaks the effect.
-  UIKit copies the mask view when it is set, so changing the mask view's geometry afterwards does nothing: a new size
-  or shape needs the mask view set again. A backdrop blur or glass with unequal corner radii gets a new mask view,
-  configured whole before it is set, whenever its size or radii change (`visual.rs` `set_backdrop`); one with a
-  single radius uses the layer's corners. A view with `overflow: hidden` and unequal radii still masks its own layer
-  (`decor.rs`), which is its effect view's superview: the case the documentation names, not changed yet.
+- **iOS, a `UIVisualEffectView` takes its shape through `maskView` (blur) or `cornerConfiguration` (iOS 26 glass)**:
+  UIKit's documentation of `UIVisualEffectView` says a mask on the layer of an effect view, or of one of its superviews,
+  breaks the effect. UIKit copies the mask view when it is set, so changing the mask view's geometry afterwards does
+  nothing: a new size or shape needs the mask view set again. On iOS 26+, a `UIVisualEffectView` carrying `UIGlassEffect`
+  additionally derives its corners from `UIView.cornerConfiguration` (`UICornerConfiguration`): setting only
+  `layer.cornerRadius` leaves `cornerConfiguration` square, and UIKit resets the glass back to square corners when
+  re-laying out after interactive glass presses or dismissing a nested `MenuButton`'s `UIContextMenuInteraction`.
+  Glass views therefore shape themselves with `cornerConfiguration` (handling capsules, uniform radii and independent
+  corners natively without a `maskView`), while `UIBlurEffect` and pre-iOS 26 fallbacks keep `layer.cornerRadius` for a
+  shared radius and a fresh `maskView` for unequal radii (`visual.rs` `set_backdrop`). A view with `overflow: hidden`
+  and unequal radii still masks its own layer (`decor.rs`), which is its effect view's superview: the case the
+  documentation names, not changed yet.
+- **iOS, a horizontal scroll view in a pager**: UIKit hands a nested drag over only for zoomable scroll views. A drag
+  that starts at an inner view's edge and moves out goes to the pager (the inner pan does not begin), but one that
+  reaches the edge on the way rubber-bands the inner view, and UIKit passes only that rubber band on to the pager, which
+  bounces back as the finger lifts: the drag never pages. Turning `bounces` off does not help. `scroll_handoff.rs`
+  holds the inner view at its edge with `bounces` off for the rest of the drag and moves the pager itself, from where
+  it last left it, since UIKit may still move it too.
+  `UIPanGestureRecognizer.translationInView:` of a scroll view counts its own scrolling (its bounds' origin), so the
+  finger's movement is read in the window and turned by each view's scale, or moving the pager fed back into the drag.
 
 ## Android
 
+- **Android, thread-local keys**: Rust has no native thread-locals on Android (`rustc --print cfg` has no
+  `target_thread_local`), so std's `thread_local!` makes one `pthread_key_create` key per static, the first time any
+  thread reads it, and never frees it. The process has 128 keys (`PTHREAD_KEYS_MAX`), shared with ART, the system's
+  libraries and the graphics drivers; when they run out std aborts (`out of TLS keys`, SIGABRT in
+  `LazyKey::lazy_init`) at whichever static comes next, so the crash moves around. NSH's statics share one key
+  (`nsh_core::pooled_thread_local!`, see [engineering](engineering.md#code-conventions)).
 - **Android, the stack's `Toolbar` and the views it holds**: `Toolbar` lays its own title out before the views it
   holds, whatever their gravity, so a `headerLeft` added as a `START` view showed after a plain `title`. It measures
   the views it holds in child order but lays the `START` ones out in reverse in RTL, so no order of separate views puts
@@ -523,6 +623,20 @@ Things that were found the hard way. Read the section of the area you change bef
   to the new one, so nothing keeps the old activity. Windows of the activity's own (modal dialogs, alerts, menus,
   date pickers) must leave the old activity before it is destroyed, or they leak with it (`WindowLeaked`); code that
   needs the `Activity` unwraps the context (`SystemUi.activity`), never tests `instanceof Activity`.
+- **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
+  adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
+  canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or
+  it is made heavier twice. An input's paint then takes `typeface`: `TextView` thickens the glyphs of a registered font
+  where `TextLayouts` picks its heavier face, of another width than the engine measured.
+  `tests/bold-text/run.py` checks it on a device or emulator.
+- **Android, borders and paths on the render thread**: Skia draws a rectangle or a round rectangle (`drawRect`,
+  `drawRoundRect`, a path made by `addRoundRect`) as an analytic op, but any other path (an outer-minus-inner ring, a
+  continuous corner) as `TriangulatingPathOp`, antialiased through a path atlas that a page of them fills
+  (`Atlas full` in a `gfx` trace) on every frame it draws. `Decor.drawBorders` fills square solid sides of one color
+  as rectangles: a list row's separator or a table cell's border was such a ring. Opaque bands overlap at the corners
+  (no antialiased seam where they meet); a translucent color takes the bands for one side only. Dashed and
+  dotted borders whose sides differ are stroked side by side (a square single side directly with no clip, other
+  pattern sides clipped to their parts), not filled as a solid ring.
 - **Android, API levels and lint**: hosts that compile the Java runtime run Android Lint over it (NewApi,
   WrongConstant), while NSH's own build runs only javac. A class or helper reached only behind `SDK_INT >= N` carries
   `@TargetApi(N)`, as `Backdrop` does; a guard lint cannot see through (a helper that returns the check) is written at
@@ -547,6 +661,10 @@ Things that were found the hard way. Read the section of the area you change bef
   content changes come from the views' common ancestor, which has no focus), refreshes through
   `notifySubtreeAccessibilityStateChanged` (merged by the framework). Sending while
   `AccessibilityManager.isEnabled()` is false throws on the main thread.
+- **Android, logger**: NSH installs its logger as the first view is made, once the app's UI sets were built, so an
+  app's own (`log::set_logger` in its `#[native_module]`) comes first. Not in `JNI_OnLoad`: that code may need the
+  `Context`, which the first `NshView` brings. An error NSH can log before then uses `logger::early_error!`; other
+  `log` lines from before, those of the app's first `#[native_module]` run included, are dropped.
 - **Android, JNI**: cache classes and method ids in `JNI_OnLoad`; wrap every call from the (permanently attached) engine thread in
   a local frame (`java::with_env`), or local references pile up.
 - **Android, the native handle and `NshView.destroy`**: `destroy` frees the handle on the UI thread, and a view still
@@ -555,11 +673,17 @@ Things that were found the hard way. Read the section of the area you change bef
   on the UI thread (`Native.retain`) and gives it back after its last use (`Native.release`), so `destroy` never
   frees one it holds; a short call from any thread (`send`, a component's `emit` / `setSize`) reads and uses the
   handle under `NshView.hostLock`, which `destroy` holds while it clears the handle.
+- **Android, what the app shows in windows of its own**: a modal, an alert and a system menu are not in `NshView`'s tree,
+  so nothing takes them off with it, and once `destroy` cleared the handle nothing of the app can. `Mounter.closeModals`
+  does; a new kind of window goes there too, without an exit transition: the window it is over may go at once, and one
+  still on its way out then stays. `tests/destroyed-windows/run.py` checks alerts and menus on a device or emulator.
 - **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis: clip mode counts lines itself, and the view
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
   measures again. A layout of precomputed text does not draw `UnderlineSpan` / `StrikethroughSpan` (even ones set after
-  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. `Layout.Alignment` is relative to each
+  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. Text
+  that ends in an ellipsis after a hard break is neither measured nor laid out at its natural width: that is the line's own, with
+  no room for the ellipsis, and characters go. `Layout.Alignment` is relative to each
   paragraph's direction: absolute left / right alignment sets an `AlignmentSpan` per paragraph from its resolved direction.
   `StaticLayout.Builder.obtain` hands out pooled builders and, on Android 15, does not reset `useBoundsForWidth` or
   `shiftDrawingOffsetForStartOverhang`; a `TextView` (an `Input`'s `EditText`) of an app targeting 35 or later turns them
@@ -574,12 +698,48 @@ Things that were found the hard way. Read the section of the area you change bef
   return early on an unchanged value, `setCameraDistance` does not: it invalidates the view on every call. Animated
   values and transitions write a view's whole transform each frame, so `Mounter.setPerspective` sets it only when it
   moves (it was a fifth of the UI thread's time on the gallery's Animations demo).
+- **Android, ripples without bounds need a background above them**: a `RippleDrawable` with no mask is drawn past its
+  view, by projecting its render node onto the nearest background above it. Boxes, texts and images draw their
+  decoration themselves, without a `View` background (`Decor.decorate`), so such a ripple would land on a view further
+  up, under the fill of the box it is in. `Decor.UNBOUNDED_RIPPLE` gives the nearest one above the ripple its
+  background back, and a box that holds native views keeps its own, for their ripples. What a view shows under its
+  content is `Decor.under(view)`, not `getBackground()`.
 - **Android, transforms animated every frame and accessibility**: View's transform setters report a subtree change to
   accessibility whenever the value moves, so a transform set every frame keeps a screen reader receiving content
   changes (and `uiautomator dump` never finds the window idle) for as long as a spinner turns. The platform's own
   view animations report nothing per frame; `Mounter.transform` holds the frames' reports in NSH's view groups and
   sends them once the animations rest or after a batch. The transforms stay the views' own, so touches and the
   nodes' bounds follow them. `tests/transform-a11y/run.py` checks it on a device or emulator.
+- **Android, focus holders and screen readers**: TalkBack reads a node that only speaks (a plain text) as part of its
+  nearest focusable or clickable ancestor in the tree of views important for accessibility, and stops on it only when
+  it has none. `NshView` and a modal's container are focusable to hold the keyboard focus when no input does, so
+  they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
+  Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
+  must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, an input and its field**: services go to the `EditText`, which has the focus and the text, not to the
+  `InputBox` around it, so an input's `A11y` is on the field (`A11y.element`) and the box is not important for
+  accessibility. TalkBack reads a field as its text and then its hint text, and passes over its content description:
+  the name, the placeholder (while the field is empty or has no name) and the hint all go in the hint text, which is
+  also an empty field's text. The class stays `EditText` whatever the role, and the app's value is exposed only where
+  it is not the field's text (what a `Combobox` with `multiple` has chosen). A finger exploring the box's padding finds
+  the field, as a touch there does (`InputBox.dispatchHoverEvent`). An editor's hidden input keeps its `A11y` on the box, as its value is the whole document,
+  which a service would say at every key. `tests/input-accessibility/run.py` checks it on a device or emulator.
+- **Android, a menu button and the views beside it**: a `Box` holding `MenuButton`'s native button gives a screen reader
+  that button alone, so the content under it is not read twice (`Box.addChildrenForAccessibility`). It takes for
+  granted that the button's siblings are its content: flattened away (`nsh-core` `flatten.rs`), a `MenuButton` that
+  needed no view of its own (no testID, no decoration) put its button among the page's views and hid them all.
+  `Flattener` gives the box around the button a view. `tests/text-reach/run.py` checks this too.
+- **Android, per-view maps outlive a deleted view**: node ids are never reused, so an entry `Mounter` keeps per id is
+  freed only by `Mounter.delete`. Any map keyed by node id (or holding a view) needs its removal there. `effects`,
+  `stickyHosts` and `stickyOffsets` had none: a deleted `ScrollBox` with sticky cells (sticky headers, a built-in
+  scroll bar) stayed reachable with its scroller, content and spinner, 4 views per removed list (#6028).
+  `ScrollBox.forgetSticky` drops its cells' entries; `tests/delete-forgets/run.py` checks it on a device or emulator.
+  Ids are unique within one app only: an app that replaces another in the same `NshView` (a reload, a package started in
+  place) counts from the start again, and no delete follows for the old views. `Mounter.forgetViews` drops all entries
+  as the app stops; before it, a view of the new app stood turned by the angle a spinner of the same id had stopped at.
+  So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
+  `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
+  focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -614,6 +774,41 @@ Things that were found the hard way. Read the section of the area you change bef
   So does a box with a child drawn through a layer of its own (a `filter`, a blend mode: `Effects.layered`): hwui
   filters a layer again for every clip it is drawn under, and the seven pieces made the gallery's Aurora card (four
   blurred, drifting gradients) blur 28 times a frame, 75–85 % janky frames on a Pixel 10 Pro; 13–20 % in one layer.
+  While a transition moves the corners, the paths are new on every frame and nothing is kept: until it ends, content is
+  clipped by the outline of plain round corners (`Decor.clipsContinuous`), at most 1.3 % of the radius away.
+- **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
+  `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
+  sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
+  (`RenderNode::damageSelf`), and boxes draw their children unclipped, as CSS's `overflow: visible` does
+  (`setClipChildren(false)`, which sets every child's `clipToBounds`). A box therefore clips its children when all
+  of them draw only inside their bounds (no outer shadow, outline, filter or elevation) and lie inside it or under its
+  `overflow: hidden` (`Box.recheck`): that clips nothing. A canvas or an image does; a box does when its children
+  all do or it clips them; a text does when its glyphs, measured as its layout is set (`TextBox.measureInk`, each run
+  of one paint by `Paint.getTextBounds`), lie inside it (left to right, unjustified, without ellipsis, decorations
+  or shadow; otherwise it is not known to). An invalidation does not always reach the boxes above (`View.invalidate`
+  reports nothing from a view out of a window, or from an empty one: a DataTable's 0 × 0 box of cells placed outside
+  it), and a box clipping one whose descendants spilled would hide them, so a box or text whose inside-ness changes
+  tells its parent itself (`Box.reportInside`, `TextBox.setLayout`). A first version that counted boxes without
+  that report hid every DataTable cell. Still, one sibling that may draw outside (a button's outer shadow) keeps its
+  box from clipping any child: `setClipChildren` is all or none. Second, a node a frame reaches twice once it changed
+  damages without bounds (`RenderNode::prepareTreeImpl`, "We hit the same node a second time"), and
+  `drawInCorners` drew every child once per piece. Nested, those pieces also multiplied the nodes the RenderThread's
+  `prepareTree` walks each frame: the gallery's Styles page, its blurred cards in view, spent 1.7 s there per frame
+  while scrolled. Each piece now draws only the children that may draw in it
+  (`Box.childDrawsIn`, what the corners' test already asks), and a box records again when a child it left out
+  comes to draw there (`Box.recheckPieces`, and `drawsInCulledCorner` for the corners it left unclipped, where it
+  used to record again on any change inside), and after any layout under it, since a change there can come from a
+  view whose invalidation reports nothing.
+- **Android, a canvas's curves on every frame**: Skia's GPU backend fills a curve, and strokes most paths, from a
+  coverage mask it rasterizes on the CPU (on the hwuiTask threads) and uploads as a texture, and keeps that mask only
+  for the path it was made from: the key is the path's generation (`fAllowPathMaskCaching`; Android ignores the
+  fraction of a pixel it is moved by). A canvas replay builds its paths anew, so a canvas redrawn on every frame for
+  one animated value, the Stocks watchlist's sparklines each pulsing a ring at its newest point, rasterized and
+  uploaded all of its curves on every frame (~29 textures a frame on a Pixel 10 Pro). `CanvasPainter.stable` draws
+  the path a fill or stroke drew in the last replay when it is built of the same elements, and a path that is one
+  whole, unrotated circle or ellipse as an oval (`Path.addOval`), which Skia draws analytically: the ring, whose
+  radius changes on every frame, needs no mask either. A path that changed since the last replay draws as built
+  (an animated path changes again, and keeping a copy of it would cost more than it saves).
 - **Android, backdrop blur**: `Backdrop` records what lies behind the view into a `RenderNode` before every frame,
   and hwui draws that whole node into a layer and blurs it every frame. The node is recorded at the size where the
   blur's deviation is 4 px (Skia's GPU blur scales its input down to that before blurring anyway) and stretched
@@ -628,7 +823,17 @@ Things that were found the hard way. Read the section of the area you change bef
   blur (#4229). Software drawing cannot draw a WebView, a video, a view with a `RenderEffect` or on its own layer,
   nor the blur of a backdrop over this one; a backdrop holding any of those still records into the node directly
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
-  millisecond to draw in software (`Backdrop.COSTLY`). A blurred view's display list holds its
+  millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
+  (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
+  made the RenderThread walk its hundreds of views on every frame. A page scrolling under a blur changes on every
+  frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
+  (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
+  around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).
+  A view of no size reports no invalidation, so a view hidden in an empty box, or the box moving, is told by hand
+  (`Box.changedEmpty`), and only boxes that show where they are laid out are left out (`Backdrop.placesAsLaidOut`:
+  a skew and a shared element's scale are not in `getMatrix()`).
+  Box shadows go into the picture as the cached bitmaps a hardware canvas gets (`Decor.cachedShadows`): the
+  RenderThread draws it, and blurred each shadow layer again on every frame. A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
@@ -641,7 +846,12 @@ Things that were found the hard way. Read the section of the area you change bef
   on the RenderThread and shows in the blur too. The outline clip (`setClipToOutline`, a rounded `overflow:
   hidden`) is a property of a view's render node too: on the picture's software canvas every view draws without
   its node, and `View.draw` leaves out the node of each view the backdrop draws itself, so their children showed
-  square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there.
+  square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there. Android 12's
+  stretch overscroll (`EdgeEffect`, `TYPE_STRETCH`) draws only into a `RecordingCanvas`; drawn anywhere else it
+  ends itself, so a blur over a `<Scroll>` that recorded it into the picture snapped a held drag past the top back
+  on every frame (#7323). `ScrollBox`'s scroll views draw into a backdrop's picture without their edge effects
+  (`ScrollBox.drawWithoutEdgeEffects`): the blur shows the rows unstretched, and the stretch stays on screen.
+  `tests/scroll-stretch-backdrop/run.py` checks it on a device or emulator (API 31+).
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
@@ -658,6 +868,12 @@ Things that were found the hard way. Read the section of the area you change bef
   push) would otherwise cover the revealed one. A push or replace keeps the new top in front. The views' order does
   not matter to a `transitionShader`, which draws both pages itself. `tests/stack-pop-order/run.py` checks push, pop,
   a `setRoutes` two pages shorter, a pop during a push and the back button on a device or emulator.
+- **Android, a view removed under a layout animation**: JS releases what it removes at once, so the batch that starts
+  the `delete` phase's animation also deletes the view and everything in it. Deleting took each view down, which ended
+  the animation as it started: the view vanished in one frame. `Mounter.leaving` keeps the views deleted in one that
+  animates out in place, as `StackBox.keeps` does for a page (media silent, web views and components as stills), and
+  takes them down when it ends. Meanwhile it takes no touch or focus and screen readers pass over it.
+  `tests/exit-fade/run.py` checks it on a device or emulator.
 - **Android, animations out of sight**: HWUI draws the window again for any view whose properties change, seen or
   not. Native loops keep running on cards scrolled away (the gallery's Animations page: the hero's orbits, Aurora's
   drifting lights), and a still screen above them drew 120 frames a second on a Pixel 10 Pro (~4.5 ms of
@@ -666,6 +882,14 @@ Things that were found the hard way. Read the section of the area you change bef
   transform would never move back) and sets the latest values once it is, on the next animation tick or before
   the next frame draws (a scroll, a pop). The graph still steps, so ends and promises keep their time; the same
   screen draws no frame.
+- **Android, a disabled view and the focus**: an `EditText` knows nothing of NSH's `disabled`, and a view that is made
+  not focusable lets go only of its own focus. A field disabled while the user typed in it, or inside a view that was,
+  kept the focus and the text went on (#7828). The core blurs an input (`Core::blur_disabled_input`), but does not know
+  of a web page's field: `Mounter.releaseDisabledFocus` takes the focus from that, and from any other view a batch
+  disabled, as the batch ends. It leaves inputs alone: one that mounts with `autoFocus` takes the focus only after the
+  batch, and a blur before it makes the keyboard hide and come back.
+  A tap would focus a disabled field too, for the core to blur at once: its `EditText.requestFocus` refuses, by the
+  `disabled` prop of it and the views around it (`ViewProps::disabled`), not by an `accessibilityState` alone.
 - **Android, focusing a view that is not shown**: `requestFocus` fails on a view that is not shown, and a page's
   `focus()` (from a timer of the render, say) can arrive in the batch that pushes it, the engine merging a wake-up's
   commits into one batch, whose commands run before `finishNavigation` places the page (a transition shader also
@@ -674,7 +898,23 @@ Things that were found the hard way. Read the section of the area you change bef
   `Choreographer` callback, posted only while a request waits, not from the host's `ViewTreeObserver`: a dialog's
   content shows in the dialog's own window, whose tree the host's observer never hears from, while `Choreographer`
   frames reach every window of the thread.
-- **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades.
+- **Android, a redirect the engine follows**: on the redirect's head the engine cancels the hop and sends the next one.
+  `HttpURLConnection.disconnect` closes a connection whose body is not read to its end, so whether the next hop found
+  it in the pool was a race: 41 redirects to the same server took 2 to 9 connections, each a TCP and TLS handshake over
+  HTTPS. `Net.run` reads the redirect's body before it reports the head, up to 64 KB and for at most 100 ms, as long as
+  the system waits for one it follows itself. `tests/fetch-redirects/run.py` checks it on a device or emulator.
+- **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades. The alpha then reaches a `TextureView` in it directly, and the system draws an opaque one (the default) without blending, so it fades to black: `VideoBox`, like the shader and GPU views, calls `setOpaque(false)`.
+- **Android, outlines on clipped boxes**: a `Box` that clips its children and has a visible outline but no outer
+  shadow leaves `clipToOutline` off and clips its children by path in `drawChildren` (`outlinePathClip`), so `Decor`
+  draws the outline outside the border box without a content wrapper. Moving children into a wrapper on focus/active
+  outline changes would drop input focus and cancel touches. Because `clipToOutline` is also off for `onDraw` and
+  `dispatchDraw`, a `CanvasBox` picture and a `drawFrame` effect/transition frame clip to `decor.shape` themselves
+  when `outlinePathClip` is true.
+- **Android, an outline is a snapshot**: the system asks a view's `ViewOutlineProvider` again only when its size
+  changes or on `invalidateOutline`, though `Decor`'s reads the current corners. A transition that moved the corners
+  drew the background with them while the clip of `overflow: hidden` (and the Material shadow) kept the ones at its
+  end. Whatever changes `Decor.radii` calls `cornersChanged` (`Box`'s also hands them to the content wrapper of a
+  clipped box with a shadow); `tests/clip-corners/run.py` reads the clip off the screen.
 - **Android, JNI event maps intern their keys from a fixed list** (`Java_com_longbridge_nsh_Native_eventMap`): a new payload key must be
   added there or it is dropped silently.
 - **Android, inputs' `pointerEvents`**: `InputBox` is a `FrameLayout`, not a `Box`: it keeps `pointerEvents` itself and
@@ -690,6 +930,15 @@ Things that were found the hard way. Read the section of the area you change bef
   second enter. `ViewGroup` counts itself hovered whenever no child takes the hover, even while `box-none` ignores it,
   and when a child takes it sends the box a last move before the exit, so the move that would bring the listener in is
   held until the box's dispatch ends, and dropped if the exit follows. `tests/hover-routing/run.py` checks native and listener state on a device or emulator.
+- **Android, a table's rows and TalkBack**: `DataTable` draws its rows in a box that takes no pointer, under the scroll
+  view that takes the presses (`docs/dev/data-table.md` "Layers"). TalkBack scrolls a scroll view to its end before it
+  goes on to what is beside it, so it reached the last rows only, and its touch exploration, which is hovers, stopped at
+  the box over them, a button without a name. The body is therefore a `rowgroup` there, and `Box.rowsLayer` (a row
+  group with `pointerEvents` none) makes its rows the content of the vertical scroll view beside it for services
+  (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
+  to them; a mouse's go to the layer that takes the presses, as before. Any other inert box stays closed to both.
+  `tests/table-rows/run.py` checks it on a device or emulator. `adb shell input` does not reach touch exploration on
+  Android 17: a virtual touch screen (`adb shell uinput -`) does.
 - **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
   one takes it, so a press on a box that takes none itself (a sheet panel's text or padding) reached a pressable
   sibling under it (the dialog's backdrop, which closed the sheet, #3866). UIKit's hit test stops at the topmost view.
@@ -699,6 +948,15 @@ Things that were found the hard way. Read the section of the area you change bef
   with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
   other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
   emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, Samsung's S Pen side button**: with the button held, Samsung devices report the pen's
+  touches as actions 211 to 214 (down, up, move and cancel) instead of the standard actions. A
+  view group only routes a gesture that starts with `ACTION_DOWN`, so those touches stopped at
+  the window's root, no NSH view saw them and `TouchTracker`'s `barrel` stayed unset (holding
+  the side button did not erase). `SamsungPen` rewrites them in `AppActivity` and `DevActivity`'s
+  `dispatchTouchEvent` to the standard actions with `BUTTON_STYLUS_PRIMARY`, and ends the open
+  gesture with an up where the pen is when pressing or releasing the button while the pen is
+  down starts a new down. `tests/samsung-pen/run.py` checks the actions, button state, gesture
+  breaks and batched samples on a device or emulator.
 - **Android, `lifecycle()` and window focus**: the notification shade and system dialogs take the window's focus but
   leave the activity resumed, so `lifecycle()` also follows the focus (`WindowFocus`): inactive while no window of the
   app has it. NSH's own windows take it from the activity's too (a modal, an alert, a menu): each reports its focus
@@ -719,6 +977,22 @@ Things that were found the hard way. Read the section of the area you change bef
   activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
   (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
   from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
+- **Android, a window over a secure one**: `FLAG_SECURE` is each window's own. A modal's dialog and an alert are windows
+  beside the activity's, so over a host that forbids screenshots they were in them. `SystemUi.matchSecure` gives them
+  the flag of the window the view is in, which may be a dialog of the host's. A menu's popup is a child of that window,
+  and the system leaves it out with its parent. `tests/dialog-secure/run.py` checks all three on a device or emulator.
+- **Android, a backdrop in a modal**: a modal's content is in a dialog window of its own, and a view's
+  `getRootView()` is that window's root, which holds nothing of the app under it. A `backdropFilter` that records only
+  its own window's tree blurs an empty, transparent backdrop there, and the app shows through sharp. `Backdrop` draws
+  what `ModalHost.under` lists (the app's view, then the dialogs shown under it) first, into a picture, and an
+  invalidation in those windows invalidates the backdrop's view, which nothing else would draw again.
+  `Window.setBackgroundBlurRadius` is not used: it blurs the whole window rather than the view's shape, and the system
+  turns cross-window blur off on some devices and in battery saver. `tests/dialog-backdrop/run.py` checks it on a
+  device or emulator.
+- **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
+  brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
+  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
+  `tests/dialog-bars/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -729,6 +1003,10 @@ Things that were found the hard way. Read the section of the area you change bef
   edit, connection call and batch end, since keyboards start and end it in many ways (`setComposingRegion` included); a
   value JS sets meanwhile waits for its end (`setText` restarts the keyboard, which commits the pre-edit text), and is
   never applied from inside the text watcher.
+  `setSingleLine`, `setInputType` and `setKeyListener` restart the keyboard as well and drop the composing span, even
+  when they set what is already set: `InputBox.configure` calls them only as the type, `multiline` or `editable`
+  changes, so a field restyled while an input method composes keeps the composition
+  (`tests/input-composition/run.py`).
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on
@@ -743,10 +1021,26 @@ Things that were found the hard way. Read the section of the area you change bef
   whether a rectangle is visible. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
   input mode resize instead of panning: the system picks the mode at the first layout, before the app's content is mounted,
   and a mode set from code afterwards is overridden. Windows that ask for `adjustPan` are left to the system.
+- **Android, the keyboard's height below Android 11**: the system has no inset of the keyboard's own there. The bottom
+  one of `getSystemWindowInset*()` is the navigation bar's height, and the keyboard's, the bar behind it included, while
+  that is up. `SafeInsets` takes the two apart by the window's stable bottom inset, the bar's height alone, as AndroidX's
+  `WindowInsetsCompat` does; `NshView`, `ModalHost` and the tab bar all go through it, so none may read that system inset
+  itself: a safe area with the keyboard in it cancels the lift of a sheet (`popup::keyboard_lift` subtracts one from the
+  other). The stable inset comes from `getRootWindowInsets()`: `DecorView` consumes it before it hands the insets on, and
+  with the 0 a view is given the navigation bar would pass for a keyboard. The `navigation_bar_height` resource is no
+  substitute, as it holds the bar's height where the bar is at the side (landscape) too. Two more differences from
+  Android 11: every window that resizes gets the keyboard's inset, the activity's under a dialog too, and a window in
+  `adjustPan` or `adjustNothing` gets none, so the keyboard's height stays 0 in it.
 - **Android, the keyboard a gesture drives has no duration**: the back swipe that dismisses the keyboard (predictive back,
   seen on Android 16) moves it by hand, and its `WindowInsetsAnimation` reports `getDurationMillis()` as -1. `KeyboardAnimation` takes the
   keyboard's curve and duration from timed moves only: -1 kept as the duration makes `ValueAnimator.setDuration` throw
   when the next input is focused in a scroll view (`Mounter.revealFocused`).
+- **Android, `keyboardDismissMode="interactive"`** (`KeyboardDrag.java`, Android 11+): `ScrollBox` takes the keyboard with
+  `controlWindowInsetsAnimation` when the finger comes to its top edge, sets its height to the finger's on each move and
+  finishes it on release. The system hands it over asynchronously, so the finger may have lifted before `onReady`, and takes
+  it back at any time (`onCancelled`), after which the controller must not be used. It reports the keyboard's inset as 0 from
+  the moment it hands it over, which would drop a bar above the keyboard behind it: `KeyboardDrag.layoutHeight` keeps the
+  height for the app's layout until the release sends the keyboard away (as on iOS, which reports nothing during the drag).
 - **Android, passive press feedback**: `activeStyle` / `active:` and `android.ripple` observe a touch without
   consuming it. The root's `TouchTracker` feeds style-only views through `Pressable`; `Box` and leaf views take
   clicks for their press handlers or text spans. Feedback is cancelled when scrolling, panning, pinching or rotation
@@ -766,7 +1060,9 @@ Things that were found the hard way. Read the section of the area you change bef
   pan and end at all.
 - **Android, `Dialog` content placement**: `Box.place` lays a view out at its core frame directly, so the status bar offset of a
   non-translucent `Dialog` (no `statusBarTranslucent`) is a content view inside the Android dialog's container, not an offset applied to the root's layout; the dialog
-  copies the activity's bar appearance (light / dark icons).
+  copies the activity's bar appearance (light / dark icons). `ModalHost` reads its window's own `SafeInsets` for dialogs
+  and sheets. The visible bars can omit a display cutout. Below API 30 the keyboard is taken out of the bottom system
+  inset before merging the cutout, since only that inset includes it ("the keyboard's height below Android 11", above).
 - **Android, nested scrolling**: scroll views enable nested scrolling, or an outer vertical ScrollView intercepts every vertical
   drag meant for an inner one.
 - **Android, a zoomed scroll view in a pager**: `HorizontalScrollView` intercepts a move past the touch slop before the
@@ -797,7 +1093,11 @@ Things that were found the hard way. Read the section of the area you change bef
   unfocused view only hears it through `View.addOnUnhandledKeyEventListener` (API 28+, called by the decor view between
   the two, whatever has focus). A listener that takes the down gets the press's repeats and its release directly, before
   any view (`ViewRootImpl`'s `UnhandledKeyManager`), so the focus path never sees them: `NshView` hands them to
-  `KeyDispatch` for the raw `onKeyUp`.
+  `KeyDispatch` for the raw `onKeyUp`. From Android 13 a back gesture comes as a down and an up the window queues at once
+  (`ViewRootImpl.sendBackKeyEvent`, twice), and the up clears the listener's view before the down, which waits for the
+  input method, has set it: the next press would go to that view alone. `NshView.forgetBackKey` sends a second, cancelled
+  up through a `BaseInputConnection` to clear it. Keys sent from outside (`adb shell input keyevent`) never do this, a swipe
+  does: `tests/back-key/run.py`.
 - **Android, the back key with `OnBackInvokedCallback`** (13 and later, the packaged manifest's default): the window turns
   the release into `onBackInvoked` / `onBackCancelled` before any view (`ViewRootImpl`'s `doOnBackKeyEvent`). Android 13
   to 15 send the views neither the down nor the up; from Android 15 QPR1 the window sends the down on and, after the
@@ -827,10 +1127,16 @@ Things that were found the hard way. Read the section of the area you change bef
   not. Below API 30 a GIF plays from `android.graphics.Movie` (`MovieDrawable`): each view decodes its own, on the thread
   that draws it.
 - **Android widgets**: `MediaPlayer.setPlaybackParams` starts playback (set the rate only while playing) and a paused player draws nothing until
-  it seeks; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
-- **Android, negative letter spacing**: Minikin adds half the spacing on both sides of each glyph and trims the halves at line edges,
-  so a line is wider than its sum of advances; `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid
-  out at its natural width wraps (`tracking-tight`).
+  it seeks; a `MediaPlayer` in its error state answers `getDuration` and `start` with another error event, and can repeat the first one
+  for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
+  stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
+  hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+- **Android, letter spacing at line edges**: Minikin puts half the letter spacing on each side of a glyph, so a line starts half a
+  spacing in and is as wide as its advances with all their spacing. From API 35 on, a `StaticLayout` over plain spans and `TextView`
+  start at the first glyph and leave out the spacing at the line's edges; one over a `PrecomputedText` still does not. NSH draws text
+  with letter spacing from `SameLines` there (`TextLayouts.drawLayout`), except justified text. Boxes are measured alike on every
+  level: `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid out at its natural width wraps
+  (`tracking-tight`).
 
 - **Android, a hardware keyboard's keys** go to the input method first, then down the window's views
   (`dispatchKeyEvent`, the parents before the focused view): `NshView`, which holds the focus when no input does,
@@ -850,6 +1156,16 @@ Things that were found the hard way. Read the section of the area you change bef
   the first stop on screen (`ArrowEntry`, #2361). An embedded `NshView` can have host views beside it and host scroll
   views around it, which Android's handling of an unconsumed arrow reaches (`focusSearch` from `NshView`, a host
   `ScrollView`'s `arrowScroll`): `KeyDispatch.elsewhere` asks the same and leaves such an arrow to the host.
+- **Native chrome keeps the old display density.** A `Toolbar` reads its insets, its title's margins and its
+  navigation button's size from the theme in pixels when it is made, and has no way to read them again. The activity
+  keeps its views when the density changes (Settings' display size, a window moved to another display), so
+  `StackBox.ScreenBox` makes the toolbar again and applies its last configuration to it; a screen out of the window
+  does so as it comes back. `TabBarComponent` makes its tabs again for the same reason. `tests/header-density/run.py`
+  checks both on a device or emulator.
+- **An arrow key skips a text field between wide controls.** Android's directional search measures each view it could
+  go to by `getFocusedRect`, and `TextView` answers with its caret, a few pixels at one side, focused or not: a control
+  beyond the field, centred under the one the key leaves, comes out nearer. `InputBox`'s field answers with its bounds
+  until it has the focus. `nsh test`'s keys do not run that search; `tests/embedding-focus/run.py` checks it.
 - **Android, a GPU view's `TextureView` window, replaced**: Android destroys a `TextureView`'s `SurfaceTexture` when
   the app goes to the background or the view leaves its window, and makes a new one when it shows. A hand-rolled render
   thread that kept the old window, or set the new one up on a stale surface, left half the screen black after the app
@@ -876,10 +1192,18 @@ Things that were found the hard way. Read the section of the area you change bef
   its subtree, until its accessible state is `Hidden` (`access.rs`); GTK's AT-SPI bridge then leaves out the widget
   and its subtree (`gtk_accessible_should_present`; checked with an AT-SPI client on GTK 4.14).
 - **A text view ignores CSS `line-height`**: only labels apply it. An `Input`'s lines get their height from the view's
-  `pixels-above-lines`, `pixels-below-lines` and `pixels-inside-wrap` (`text_input.rs`'s `set_line_box`), which also keep
-  the caret at the font's height. These are added to a line's own height, so a line in a taller fallback font (CJK) comes
-  out taller than `lineHeight` by the difference. In a label a fallback font moves the line's baseline down instead, so
-  a multiline placeholder is placed by its baseline (`placeholder_lift`).
+  `pixels-above-lines`, `pixels-below-lines` and `pixels-inside-wrap` (`text_input.rs`'s `LineBoxes`), which also keep
+  the caret at the font's height. These are added to a line's own height, which leaves out the font's line gap and is
+  taller in a fallback font (CJK): a tag's `line-height`, a factor of each run's height, makes up the difference. One
+  factor for a whole paragraph squeezes its lines without the fallback font, so each font has its own. Do not make it
+  depend on the wrapped line a run is on: that takes a second layout of the text for each width, which doubled the
+  time of a resize. GTK gives an input method's composition no line height (`add_preedit_attrs`), so one in a taller
+  fallback font makes its own line taller until it is committed. A tag needs a character, so the empty line at the end
+  of the text only has the view's pixels, and a paragraph's height is rounded to whole pixels. GTK 4.14 (Ubuntu 24.04)
+  hints a text view's font metrics, so a font there is up to 2 px higher than in a text: measure the line with the text
+  engine's context (`text::line_height_and_gap`), never with the view's. In a label a fallback
+  font moves the line's baseline down instead, so a multiline placeholder is placed by its baseline
+  (`placeholder_lift`).
 - **A text view draws its caret with its own node's `caret-color`**, not its `text` child's: a rule that hides the caret
   has to name `textview` as well (`nsh-composing`).
 
@@ -902,6 +1226,9 @@ Things that were found the hard way. Read the section of the area you change bef
   draws the glyphs hinted with the baseline on the pixel grid, a pixel or so beyond. A view with text (or a text field)
   adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
   that (`ViewState::draw_overhang`).
+- **Glyphs reach past their text's frame**: with a `lineHeight` shorter than the font, in a taller fallback font, or in a
+  frame that rounding made a pixel shorter than the text. A browser draws them, so `text::vertical_overflow` widens the
+  view's clip and damage by as much; lines past the frame of a box too short for its text are still cut.
 - **WebKitGTK hands back keys a page did not use, except arrows**: `PageClientImpl::doneWithKeyEvent` puts unused key
   presses back into GTK (so the window's bubble-phase controllers see Escape), but always keeps arrow keys, so Alt+Left
   never reaches the window from a focused page. `native/web.rs` takes the history keys in a capture-phase controller on
@@ -990,6 +1317,10 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## macOS, AppKit
 
+- **AppKit clears the shadow of a view's own layer when the appearance changes**: a `setAppearance:` on the window or the application
+  (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
+  `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
+  own, which AppKit leaves alone.
 - **`performWindowDragWithEvent:` moves the window only from the event AppKit is delivering**: given a press whose
   drags a `nextEventMatchingMask:` tracking loop already took off the queue, the window stayed put (#2274); given a
   drag that loop dequeued, it stayed put as well. Called from the view's `mouseDragged:` with that event, the window
@@ -1010,10 +1341,29 @@ Things that were found the hard way. Read the section of the area you change bef
   has stderr on `/dev/null`, which is why its lines go there. In a non-interactive zsh (scripts, agents' shells) `log`
   is zsh's builtin, which `/etc/zshrc` disables only for interactive shells: call `/usr/bin/log`.
 
+- **AppKit takes the focus from a view that leaves its window without `resignFirstResponder`**: nothing reports the
+  blur, and the view's `FOCUSED` state stays set, so its next focus changes no state and is not heard either. Call
+  `input::end_focus` before `removeFromSuperview`. A view inserted into another parent of the same window without being
+  taken out first keeps the focus (`NshView::detach_for_same_window_insert`); one the batch removes and puts back
+  hears its blur from `Mounter::report_moved_blurs`. `tests/host/FocusMove.test.tsx` checks both.
+
+- **`NSWindow` moves the first responder only for a press whose `clickCount` is 1**: a repeated press goes to the view
+  under it as it is. When the focus moved elsewhere between two presses at the same place (a shortcut calling
+  `focus()`), the second counts 2 and an `NSTextView` takes it without the focus, so typing goes to the other view. A
+  text view NSH hosts takes the focus itself in `mouseDown:` (`text_input::focus_pressed`); an `NSTextField` does so on
+  its own. `tests/host/RepeatPress.test.tsx` checks both.
+
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's
   `NSMenuItem.h`); `chrome::set_icon` sets it, by `msg_send!` behind `respondsToSelector:` as objc2-app-kit has no
   binding and older systems no property.
+
+- **macOS 27.2 will not take a window out of captures a second time**: for an app started by LaunchServices or
+  launchd (not one run from a shell), once `NSWindow.sharingType` has left its default `.readOnly`, the getter reads
+  `.none` from then on, and after `.none` → `.readOnly`, WindowServer refuses `.none` again (`kCGWindowSharingState`
+  stays 1; even SkyLight's own setter returns success and changes nothing). So `capture: false` at open and a single
+  `true` → `false` work, but `false` → `true` → `false` leaves the window in captures. Read `kCGWindowSharingState`
+  (`CGWindowListCopyWindowInfo`), not the getter, to know where a window is (`tests/native/window_capture.rs`).
 
 - **TextKit 2 has no rect for text it has not laid out**: an `NSTextView` lays out only the text near its visible part,
   and `firstRectForCharacterRange:actualRange:` answers `NSZeroRect` for the rest, so input methods open their
@@ -1048,6 +1398,20 @@ Things that were found the hard way. Read the section of the area you change bef
   bar view and buttons) onto the main queue so placement runs after `_updateButtonPositions` exits `ignoreRentry:`, and
   places synchronously on `NSWindowDidResizeNotification` (which fires after `_updateButtonPositions` returns and before
   AppKit displays the resized frame) so live-resize frames stay aligned without flicker.
+
+- **AppKit's title bar view recomputes where it shows the traffic lights' hover marks only when it resizes** (macOS
+  26.6). The view the buttons are in (`NSTitlebarView`) shows their × – + marks while the pointer is in one tracking
+  area around the three, made from their frames in its `updateTrackingAreas`, which AppKit calls when that view's
+  geometry changes (a window resize, a new container height), not when a button moves inside it. Buttons moved alone
+  with `setFrameOrigin:` left the area at AppKit's place: with only a `controlsOffset` (the container keeps the
+  system's height) or a bar lower than the container, the pointer over the buttons showed no marks until the window
+  resized, so a window that was never resized never showed them; with a taller `height`, the container growing in the
+  same turn happened to recompute the area. `chrome::TrafficLights` has the view compute it again after each placement
+  that moves a button and after giving the buttons back (`track_hover`), since an area left at the app's place would
+  be wrong the other way. The theme frame (`NSThemeFrame`) keeps a group area of its own at AppKit's place, made again
+  there at each of AppKit's layouts; only the private `_updateMouseTracking` moves it. With the pointer at AppKit's
+  place the moved buttons show their marks, and a pointer crossing that place on its way onto them can leave them
+  without (straight down from the bar's top onto buttons at (19, 19)), with or without a `height`.
 
 - **`contentLayoutRect` lags the frame while a window resizes**: read in the resize (the root view's new size), it is
   still laid out for the old frame, so the frame's height minus its top is the bar plus the change in height (a
@@ -1088,6 +1452,14 @@ Things that were found the hard way. Read the section of the area you change bef
   it does not accept the first mouse, so in a window that never becomes key (a background test host) a press there
   is lost, while a key window hands it on to the content under it. The test hosts' window does that too
   (`window.rs` `NshWindow`).
+- **In a `FullSizeContentView` window, AppKit's `-[NSView _opaqueRectForWindowMoveWhenInTitlebar]` checks
+  `acceptsFirstResponder` before `mouseDownCanMoveWindow`** when computing the WindowServer draggable title-bar
+  region (`_resetDragMargins`). If a window's root `NshView` (including an app `<Window>` root whose node id is not
+  `ROOT_ID`) returns `false` from `acceptsFirstResponder`, AppKit skips `mouseDownCanMoveWindow` (`false`) on the
+  root and leaves non-key-stop (`focusable={false}`) views inside the system title-bar strip exposed to WindowServer
+  window dragging and delayed/dropped non-key clicks. Both `ROOT_ID` and `<Window>` roots must accept first responder
+  (without mutating input state during display cycles: `view.rs` `accepts_first_responder`), and `input::window_drag`
+  handles unclaimed hidden-title-bar drags for every window (`window::hidden_title_bar_top`).
 - `window.sendEvent:` delivers an event without making it `NSApp.currentEvent`, and synthesized mouse moves only arrive
   when the window accepts mouse moved events; a window-less `CGEvent`'s location is in screen coordinates. The test
   agent's input posts to the application's queue (`synth.rs`).
@@ -1193,17 +1565,19 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Child windows cover everything a window draws** (the "airspace" limit): web views are WebView2 composition
   controllers in the window's DirectComposition tree for this reason (`compose.rs`); native components that bring an
   `HWND` of their own still cover NSH content (one that brings a composition visual instead,
-  `NativeComponent::visual`, is stacked in order). Offscreen drawings of the window have no web views or composed
+  `NativeComponent::visual`, is stacked in order; an embedded `AppView` returned from `window()` likewise stacks in the
+  host's composition while its window keeps input, passing the pointer to the host where host content covers it). Offscreen drawings of the window have no web views or composed
   components: the test agent's screenshots capture them (`PrintWindow` with `PW_RENDERFULLCONTENT`). A window has one
   composition target below its child windows and one above them; a `Windows.UI.Composition` brush (the host backdrop
   of `windows={{ backdrop }}`) needs a target of its own, so NSH's tree moves above the child windows while one
   shows (`backdrop.rs`).
 - **`IDCompositionVisual::AddVisual(visual, TRUE, NULL)` puts the visual below all its siblings**, not on top: to
   stack bottom to top, insert each one above the one added before it (`compose.rs`).
-- **A focused WebView2 page has the keyboard in a window of its own** (`Chrome_WidgetWin_0`, a child of the
-  surface's window): the surface's window gets no keys until it takes the focus back, so alerts and dialogs take it
-  (`native::take_keyboard`), and the test agent's typing and keys post to that window while it has the focus. A
-  `MoveFocus` right after the click needs a few hundred milliseconds before typed characters reach the page.
+- **A focused WebView2 page has the keyboard in a window of its own** (`Chrome_WidgetWin_0`, a child of the window
+  showing the page — an app window's own HWND in `<Window>` apps, else the surface's window): that window gets no keys
+  until it takes the focus back, so alerts and modals take it (`native::take_keyboard`), and the test agent's typing
+  and keys post to that window while it has the focus. A `MoveFocus` right after the click needs a few hundred
+  milliseconds before typed characters reach the page.
 - **`std::fs::canonicalize` returns verbatim paths** (`\\?\C:\…`), which rolldown and path prefix comparisons do not
   take: the bundler and the CLI canonicalize with `dunce::canonicalize`, which keeps plain paths when they are valid;
   capability checks, trusted anchors and grant roots all go through `nsh_core::access::canonicalize`, which does the
@@ -1258,6 +1632,10 @@ Things that were found the hard way. Read the section of the area you change bef
   covers namespace imports without relying on multiple import maps. Regenerate `bootstrap.js` with the command
   in `docs/dev/web.md`; a module-mode minifier removes its strict directive, so the publisher restores the
   directive before loading the result as a classic script.
+- **Bundling drops a statement that only keeps an object alive**: `resource.js` held its accessor with `void read`,
+  which neither `bootstrap.js` nor a published app has, so a collection released a resource still in use and its next
+  cleanup threw `released resource`. Register for finalization an object the code reads anyway, and test lifetimes on
+  the generated `bootstrap.js` (`resource.test.mjs`).
 - **WebKit does not hand a `<link rel=preload as=fetch>` still in flight to the `fetch` of the same URL**: the
   `fetch` downloads the file again, and only once the preload has finished does it come from the HTTP cache (iOS 26.5
   Safari: the wasm twice in 4 of 11 cold loads on Wi-Fi, each time the runtime asked before the preload was done;
@@ -1289,6 +1667,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `onMouseEnter` came twice. `installMouse` takes no enter or leave whose `relatedTarget` is in the view, and
   `installHover` no such leave (`withinView`). `installMouse` drops the second enter of one input by its `timeStamp`,
   not by `_hoverIn`, which stays set on a view removed from under the mouse: it hears no `pointerleave` (Chrome 158).
+- **A `reading-flow` in content that `content-visibility: auto` skips from its first layout on crashes the page**: a
+  box with `content-visibility: auto`, clipped away or below the screen, that holds an element with
+  `reading-flow: source-order` or a flex box with `flex-visual` takes the renderer down as the page opens (Chrome 159
+  and Chromium 151, macOS; Chromium's headless shell does not crash). Content drawn once before it is skipped is
+  fine, as is `content-visibility: hidden`. A view that sleeps (`nsh-asleep`) with a scroll view in it did this, so
+  what is in it has no `reading-flow` until it wakes (`nsh-reading`).
 - **A clip with `corner-shape` corners breaks the backdrop filters inside it**: under a view with `overflow: clip`
   (or `hidden`), a radius and `corner-shape: superellipse(…)`, a descendant's `backdrop-filter` showed nothing, or
   blurred its whole box with its `mask-image` ignored (Chrome 156, headed and headless alike; the gallery's
@@ -1334,11 +1718,14 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Synthetic clicks on the Simulator / Catalyst windows go to whatever macOS window is on top at that point**: floating windows
   of other apps (e.g. a Slack huddle bar at window level 1001) silently swallow clicks over a band of the app. When a tap does
   nothing, list the windows at the point (`CGWindowListCopyWindowInfo`) before suspecting hit testing.
+- **Skew on Android is an animation matrix** (`Skew.java`), which `View.getMatrix` and ViewGroup's touch dispatch
+  leave out. Code that maps points between a view and its parent asks `Skew.matrix`; `Box` gives a skewed child its
+  touches itself.
 - **Not supported / not verifiable here**: keeping left and right unswapped right to left (left / right always swap right to left);
-  after switching direction at runtime UIKit keeps an existing back button's chevron; Android has no skew transforms
-  (as in React Native); Android's stylus handwriting mode (on by default on recent
+  after switching direction at runtime UIKit keeps an existing back button's chevron; Android's stylus handwriting mode (on by default on recent
   emulators) intercepts taps on inputs — turn it off with `adb shell settings put secure stylus_handwriting_enabled 0`.
 
 - **Windows RichEdit**: never set `TXTBIT_ADVANCEDINPUT` on a windowless RichEdit host; msftedit aborts (0x40000015) on focus. Enable TSF with `EM_SETEDITSTYLE SES_USECTF` instead.
+- **Windows RichEdit checks no spelling without key downs**: `IMF_SPELLCHECKING` alone does nothing for text that comes as `WM_CHAR` only: no underline, no correction, until any `WM_KEYDOWN` (a Backspace) reaches it, after which the next words are checked. Test spelling in a fresh field, with real keys and no edit key pressed. A correction ignores the length limit (`TxGetMaxLength`), so `char_input` undoes one that goes past `maxLength`.
 - **Windows RichEdit draws by GDI's DPI**: `TxDrawD2D` turns its client pixels into the target's units with the window DC's DPI (`richedit::dpi`, the system's DPI in a per-monitor aware process), not with the target's own DPI. On a monitor of another scale than the system's the two differ, and the text was drawn scaled from the target's origin, out of the field (typed text invisible, caret and placeholder in place). `InputState::record` scales the recording by `richedit::target_scale`.
 - **Windows RichEdit invalidates while it draws**: `TxDrawD2D` and the client-rectangle updates around it call `TxInvalidateRect` inside the window's `WM_PAINT`; a paint asked for there never comes back as another `WM_PAINT`, which left the surface waiting forever (typed text not shown until something else repainted). The field ignores what RichEdit invalidates while it is drawn (`Editor::drawing`), and `Surface::paint` asks again, once the frame is done, for what was requested during it.

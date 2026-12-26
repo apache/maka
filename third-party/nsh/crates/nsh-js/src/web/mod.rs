@@ -246,6 +246,14 @@ pub(crate) struct Web {
     ctors: Vec<V>,
     /// The intrinsic `Promise.prototype.then`.
     then: V,
+    /// The intrinsic `%IteratorPrototype%`.
+    iterator_proto: V,
+    /// The intrinsic getters `js::view` reads a DataView with.
+    data_view: Vec<V>,
+    /// The intrinsic `WeakRef` constructor.
+    weak_ref: V,
+    /// The intrinsic `WeakRef.prototype.deref`.
+    weak_ref_deref: V,
     pub(crate) blob_urls: blob::BlobUrls,
     /// Functions that are one per context (the strategies' `size`).
     cached: Vec<V>,
@@ -271,6 +279,10 @@ impl Web {
         self.protos.clear();
         self.ctors.clear();
         self.then = V::undefined();
+        self.iterator_proto = V::undefined();
+        self.data_view.clear();
+        self.weak_ref = V::undefined();
+        self.weak_ref_deref = V::undefined();
         self.blob_urls = Default::default();
         self.cached.clear();
         self.fetches.clear();
@@ -287,7 +299,7 @@ pub(crate) fn web<'a>(cx: Ctx) -> &'a mut Web {
 /// What an object's opaque points to.
 struct Slot(RefCell<Box<dyn Object>>);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The finalizers running on this thread: in a collection, or freeing
     /// an object whose last reference went (any release of a JS value may
     /// run one). No JS may run and no op be made until they return.
@@ -477,8 +489,21 @@ pub(crate) fn abort_signal(cx: Ctx, signal: Raw) -> R<()> {
 
 /// The intrinsic `Promise.prototype.then`.
 pub(crate) fn intrinsic_then(cx: Ctx) -> R<V> {
-    build(cx)?;
     Ok(web(cx).then.clone_ref())
+}
+
+/// A `WeakRef` to `target`, made with the intrinsic `WeakRef` constructor
+/// saved before app code ran.
+pub(crate) fn weak_ref(cx: Ctx, target: Raw) -> R<V> {
+    let ctor = web(cx).weak_ref.clone_ref();
+    js::construct(cx, ctor.raw(), &[target])
+}
+
+/// Dereferences `weak` with the intrinsic `WeakRef.prototype.deref` saved
+/// before app code ran.
+pub(crate) fn weak_deref(cx: Ctx, weak: Raw) -> R<V> {
+    let deref = web(cx).weak_ref_deref.clone_ref();
+    js::call(cx, deref.raw(), weak, &[])
 }
 
 /// The function cached at `index` (made on first use).
@@ -606,11 +631,6 @@ fn build(cx: Ctx) -> R<()> {
     if web(cx).built {
         return Ok(());
     }
-    web(cx).built = true;
-    let g = js::global(cx);
-    let promise = js::get(cx, g.raw(), "Promise")?;
-    let promise_proto = js::get(cx, promise.raw(), "prototype")?;
-    let then = js::get(cx, promise_proto.raw(), "then")?;
     let mut protos: Vec<Option<V>> = (0..CLASS_COUNT).map(|_| None).collect();
     let mut ctors: Vec<Option<V>> = (0..CLASS_COUNT).map(|_| None).collect();
     for spec in specs() {
@@ -619,20 +639,21 @@ fn build(cx: Ctx) -> R<()> {
         ctors[spec.class as usize] = Some(ctor);
     }
     // The iterators inherit `%IteratorPrototype%`'s helpers.
-    let array = js::new_array(cx, Vec::new())?;
-    let array_iterator = js::invoke(cx, array.raw(), "values", &[])?;
-    // SAFETY: live objects; the prototypes are borrowed.
-    unsafe {
-        let array_iterator_proto = V::own(cx, qjs::JS_GetPrototype(cx, array_iterator.raw()));
-        let iterator_proto = V::own(cx, qjs::JS_GetPrototype(cx, array_iterator_proto.raw()));
-        if let Some(p) = &protos[Class::Iterator as usize] {
-            qjs::JS_SetPrototype(cx, p.raw(), iterator_proto.raw());
+    let iterator_proto = web(cx).iterator_proto.clone_ref();
+    if let Some(p) = &protos[Class::Iterator as usize]
+        && js::is_object(iterator_proto.raw())
+    {
+        // SAFETY: live objects.
+        unsafe {
+            if qjs::JS_SetPrototype(cx, p.raw(), iterator_proto.raw()) < 0 {
+                return Err(Throw);
+            }
         }
     }
     let w = web(cx);
     w.protos = protos.into_iter().map(Option::unwrap_or_default).collect();
     w.ctors = ctors.into_iter().map(Option::unwrap_or_default).collect();
-    w.then = then;
+    w.built = true;
     Ok(())
 }
 
@@ -892,19 +913,66 @@ pub(crate) fn forget_dropped_fetches(cx: Ctx) {
     fetch::forget_dropped(cx);
 }
 
+/// Captures the intrinsics `build` and `js::upon` rely on, before app code runs.
+fn capture_intrinsics(cx: Ctx) -> R<(V, V)> {
+    let g = js::global(cx);
+    let promise = js::get(cx, g.raw(), "Promise")?;
+    let promise_proto = js::get(cx, promise.raw(), "prototype")?;
+    let then = js::get(cx, promise_proto.raw(), "then")?;
+    let array = js::new_array(cx, Vec::new())?;
+    let array_iterator = js::invoke(cx, array.raw(), "values", &[])?;
+    // SAFETY: live objects; the prototypes are checked for exceptions.
+    let iterator_proto = unsafe {
+        let array_iterator_proto = V::checked(cx, qjs::JS_GetPrototype(cx, array_iterator.raw()))?;
+        V::checked(cx, qjs::JS_GetPrototype(cx, array_iterator_proto.raw()))?
+    };
+    Ok((then, iterator_proto))
+}
+
 /// Defines the globals as accessors that make the classes on first use
 /// (an app that uses none pays nothing).
 pub(crate) fn install(cx: Ctx) -> rquickjs::Result<()> {
     format::install(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    let data_view = js::data_view_getters(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    let (then, iterator_proto) =
+        capture_intrinsics(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    {
+        let w = web(cx);
+        w.data_view = data_view;
+        w.then = then;
+        w.iterator_proto = iterator_proto;
+    }
     let g = js::global(cx);
+    let weak_ref = js::get(cx, g.raw(), "WeakRef").map_err(|Throw| rquickjs::Error::Exception)?;
+    let weak_ref_proto =
+        js::get(cx, weak_ref.raw(), "prototype").map_err(|Throw| rquickjs::Error::Exception)?;
+    let weak_ref_deref =
+        js::get(cx, weak_ref_proto.raw(), "deref").map_err(|Throw| rquickjs::Error::Exception)?;
+    {
+        let w = web(cx);
+        w.weak_ref = weak_ref;
+        w.weak_ref_deref = weak_ref_deref;
+    }
     for (i, name) in global_names().enumerate() {
         // SAFETY: new functions the property takes.
         unsafe {
             let get =
                 qjs::JS_NewCFunctionData(cx, Some(lazy_get), 0, i as c_int, 0, ptr::null_mut());
+            if qjs::JS_IsException(get) {
+                return Err(rquickjs::Error::Exception);
+            }
             let set =
                 qjs::JS_NewCFunctionData(cx, Some(lazy_set), 1, i as c_int, 0, ptr::null_mut());
+            if qjs::JS_IsException(set) {
+                qjs::JS_FreeValue(cx, get);
+                return Err(rquickjs::Error::Exception);
+            }
             let atom = qjs::JS_NewAtom(cx, name.as_ptr());
+            if atom == qjs::JS_ATOM_NULL {
+                qjs::JS_FreeValue(cx, get);
+                qjs::JS_FreeValue(cx, set);
+                return Err(rquickjs::Error::Exception);
+            }
             let r = qjs::JS_DefinePropertyGetSet(
                 cx,
                 g.raw(),

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, inputAction, platform, signal, Text, View } from 'nsh';
+import { cleanup, inputAction, signal, Text, View } from 'nsh';
 import { LoadingState } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsEditor } from './SettingsField';
@@ -30,17 +30,7 @@ import {
   type SessionActionTarget,
 } from './sessionLifecycle';
 import { createText, errorText } from './text';
-import {
-  Button,
-  C,
-  bodyTextStyle,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlHoverStyle,
-  controlStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-} from './ui';
+import { C, bodyTextStyle, captionTextStyle, isTouchIdiom } from './ui';
 
 type Form = {
   revision: number;
@@ -169,7 +159,8 @@ export function SessionSystemPrompt(props: {
             change={edit}
             composing={composing.set}
             disabled={pending()}
-            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
+            autoFocus={!isTouchIdiom()}
+            selectedRange={{ start: 0 }}
           />
         )}
       </Each>
@@ -181,18 +172,13 @@ export function SessionSystemPrompt(props: {
       <DialogFooter>
         <Each of={forms()} key={() => target.id}>
           {(value) => (
-            <Button
+            <SettingsButton
+              label={tr('Clear')}
+              tone="quiet"
               disabled={pending() || value().draft.length === 0}
               accessibilityLabel={tr('Clear session prompt')}
               onPress={inputAction(clear, null)}
-              style={controlStyle()}
-              hoverStyle={controlHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Clear')}</Text>
-            </Button>
+            />
           )}
         </Each>
         <View style={{ flex: 1 }} />

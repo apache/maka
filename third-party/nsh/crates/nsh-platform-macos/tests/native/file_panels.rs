@@ -14,11 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::{
-    file_dialog::{OpenDialog, SaveDialog},
-    picker::FilePickRequest,
-    prelude::*,
-};
+use nsh_core::{picker::FilePickRequest, prelude::*};
 use nsh_platform_macos as platform;
 use platform::{
     objc2::{MainThreadMarker, MainThreadOnly, rc::Retained},
@@ -27,7 +23,8 @@ use platform::{
 };
 
 /// The panel the app raises when it mounts: 1 the open panel
-/// (`pick_paths`), 2 the save panel (`pick_save_path`), 3 `Picker.pickFiles`.
+/// (`FileDialog::open_file`), 2 the save panel (`FileDialog::save_file`),
+/// 3 `Picker.pickFiles`.
 static KIND: AtomicUsize = AtomicUsize::new(0);
 
 /// Raises the panel [`KIND`] says, a moment after mounting.
@@ -37,8 +34,8 @@ fn Panel() -> impl IntoElement {
     set_timeout(Duration::from_millis(20), move || {
         spawn(async move {
             match kind {
-                1 => drop(pick_paths(OpenDialog::files()).await),
-                2 => drop(pick_save_path(SaveDialog::new()).await),
+                1 => drop(file_dialog().open_file().await),
+                2 => drop(file_dialog().save_file().await),
                 _ => drop(pick_files(FilePickRequest::new(false, 1)).await),
             }
         });

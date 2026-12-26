@@ -1,8 +1,8 @@
 ---
 title: 表单与键盘
 description: 用 input 元素输入文本：受控与非受控的值、键盘类型、回车键、焦点、选区、自动增高的多行输入框，以及让内容避开软键盘。
-order: 42
-group: ui
+order: 50
+group: interaction
 demo: guide-forms
 ---
 
@@ -121,6 +121,12 @@ pub fn App() -> impl IntoElement {
 ```
 
 既然值由你控制，就可以变换用户输入的内容：`.on_change(move |t: &str| tag.set(t.to_uppercase()))` 转为大写，`onChange={({ value }) => code.set(value.replace(/[^0-9]/g, ""))}` 只保留数字。
+
+写入 signal 后，输入框就会回到 signal 的值，写入的值和原来相同时也一样：在只保留数字的输入框里输入字母，字母会被去掉。没有写入 signal 时，输入框保留用户输入的内容，因此你可以晚一点（防抖或校验之后）再更新，也可以不处理这次编辑。
+
+`value` 读取的每个 signal 都是如此，而保存对象的 signal 算作一个整体：使用 `value={form().name}` 时，写入其他字段（`form.set({ ...form(), dirty: true })`）也会让输入框回到 `form().name`。如果要晚一点才处理某个输入框的编辑，请给它单独的 signal，或者在同一个处理函数里写入这次编辑。
+
+如果输入框的 props 由函数提供，例如 `<Input {...register("name")} />`，请让函数用 getter 提供 `value`：`{ get value() { return name(); }, ... }`。如果函数在调用时就读取了所有 signal（`{ value: name(), ... }`），NSH 无法判断一次写入对应哪个 prop，你拒绝的字母会留在输入框里。
 
 ### 输入法
 
@@ -247,11 +253,11 @@ input()
 | `onContentSizeChange` | `{ size }` | 文本尺寸（`size`）改变（多行时按输入框的宽度计算），随输入报告；输入框为空时报告一行空行的尺寸，与占位文字无关。 |
 | `onCompositionChange` | `{ composing, text }` | 输入法的组字开始、变化或结束（见[输入法](#输入法)）。 |
 
-输入框的样式与文本相同：`fontSize`、`color`、`fontFamily`、`textAlign`、`letterSpacing` 以及其余[文本样式](./text.md)，再加上边框、内边距和背景。焦点样式（Rust 中是 `.focus(|s| ..)`，TSX 中是 Tailwind 的 `focus:` 变体或 `focusStyle`）在输入框获得焦点时生效。占位文字的颜色是 `.placeholder_color(..)`（样式键 `placeholderColor`，`placeholder:text-*`），光标的颜色是 `.caret_color(..)`（`caretColor`，`caret-*`），选区高亮的颜色是 `.selection_color(..)`（`selectionColor`，`selection:text-*`）；UIKit 用同一种颜色绘制光标和选区，设置了光标颜色时以它为准：
+输入框的样式与文本相同：`fontSize`、`color`、`fontFamily`、`textAlign`、`letterSpacing` 以及其余[文本样式](./text.md)，再加上边框、内边距和背景。焦点样式（Rust 中是 `.focus(|s| ..)`，TSX 中是 Tailwind 的 `focus:` 变体或 `focusStyle`）在输入框获得焦点时生效。占位文字的颜色是 `.placeholder_color(..)`（样式键 `placeholderColor`，`placeholder:text-*`），光标的颜色是 `.caret_color(..)`（`caretColor`，`caret-*`），选区高亮的颜色是 `.selection_color(..)`（`selectionColor`，`selection:bg-*`：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮；Windows 上会先与输入框背后的颜色混合）；UIKit 用同一种颜色绘制光标和选区，设置了光标颜色时以它为准：
 
 ```tsx tabs
 <Input
-  class="rounded-lg border border-zinc-300 px-3 py-2 text-base focus:border-blue-500 placeholder:text-zinc-400 selection:text-blue-600"
+  class="rounded-lg border border-zinc-300 px-3 py-2 text-base focus:border-blue-500 placeholder:text-zinc-400 selection:bg-blue-600"
   placeholder="Search"
 />
 ```
@@ -557,6 +563,8 @@ view()
 输入框照常自己插入粘贴的文本：事件在该文本的 `onChange` 之前到达。图片和文件从不插入，因为输入框只容纳文本。`pasteBehavior` 为 `"report"` 时输入框什么都不插入，由应用决定粘贴的效果：把长文本作为附件发送，或插入整理后的版本。由于系统要求当场作答，输入框根据这个属性立即决定。
 
 这时事件在插入任何内容之前到达，应用可以放行、取消或改写这次粘贴。ref 的 `insertText`（Rust 的 `insert_text`）以用户编辑的方式用放行的文本替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，在 Linux、Windows 和 Web 上是输入框撤销历史中的一步，Ctrl+Z 一次即可撤回。设置新的 `value` 则是替换整段文本。
+
+在 macOS 上，失去焦点的输入框同样可以插入：文本替换它失焦前的选区，输入框保持失焦。菜单或按钮因此可以向用户刚才编辑的输入框插入内容。单行输入框只在有焦点时保留撤销历史，所以失焦时插入的内容无法在其中撤销。
 
 `insertText` 在 iOS、macOS、Linux、Windows、Android、Web 和无头测试（`nsh test`）中插入文本；在 GPUI 上目前不做任何事，只打印一条警告。请配合 `pasteBehavior="report"` 使用：`"insert"`（默认值）时输入框已经插入了这次粘贴，再调用 `insertText` 会插入第二遍。输入法正在组字时，`insertText` 不插入任何内容。Android 键盘大多数时候会把正在输入的词标成组字，所以在 Android 上会先按原样提交这个词，再插入文本。
 

@@ -195,7 +195,8 @@ fn indexed_guard(db: &Connection, work: &Work) -> Result<Guard, StoreError> {
         &serde_json::to_string(&cut.owner)?,
         &cut.session,
         Some(cut.through_sequence),
-    )?;
+    )
+    .map_err(crate::recall::index::CatchUpError::into_store)?;
     tx.commit()?;
     Ok(Guard {
         cut: cut.clone(),
@@ -616,6 +617,7 @@ fn inherited_memory_resumes_after_a_temporary_executor_without_replaying_history
     external.memory_admission = maka_agent_facts::memory::MemoryAdmission::Excluded;
     external.backend = BackendSpec::Executor {
         selection: maka_agent_facts::executor::Selection {
+            host_root_id: None,
             executor: "external".into(),
             settings: Default::default(),
         },
@@ -832,10 +834,46 @@ fn legacy_memory_conflicts_are_removed_without_losing_other_extraction_results()
         .filter(|m| m.version < 98)
         .collect();
     migration::run(&db, &old).unwrap();
-    let (_, spec) = admit_message(&db, true);
+    let run_owner = RunOwner {
+        deployment: Uuid::new_v4(),
+        namespace: InstanceId(vec![Uuid::new_v4()]),
+    };
+    let session_id = "checkpoint-session".to_string();
+    let basis = PermissionBasis {
+        boundary_revision: 0,
+        binding: BindingStamp {
+            id: Uuid::new_v4(),
+            permission_epoch: 0,
+        },
+    };
+    let configuration = json!({"workspace":{"id":basis.binding.id,"permissionEpochAtAttach":0,"metadataEpochAtAttach":0}, "boundary_revision":0, "backend":{"kind":"model"}});
+    db.execute(
+        "INSERT INTO workspace_bindings VALUES(?1,'scope','digest','{}',0,0)",
+        [basis.binding.id.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration) VALUES(?1,'fingerprint',1,0,0,0,?2)",
+        params![&session_id, configuration.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_creations(session_id,creation_id,fingerprint,ready) VALUES(?1,'creation','fingerprint',1)",
+        [&session_id],
+    )
+    .unwrap();
+    Set {
+        owner: run_owner.clone(),
+        session: session_id.clone(),
+        master_epoch: 0,
+        selection: Selection::Enable("project".into(), basis),
+        authority: std::sync::Arc::new(()),
+    }
+    .execute(&db)
+    .unwrap();
     let active = Uuid::new_v4();
     let pending = Uuid::new_v4();
-    let owner = serde_json::to_string(&spec.owner).unwrap();
+    let owner = serde_json::to_string(&run_owner).unwrap();
     let requested = Uuid::new_v4();
     for (id, mode, state, body) in [
         (active, "auto_recall", "active", "Original preference"),
@@ -874,12 +912,12 @@ fn legacy_memory_conflicts_are_removed_without_losing_other_extraction_results()
     ] {
         let result = json!({"kind":"committed","results":results});
         db.execute("INSERT INTO agent_memory_automatic_receipts(owner,session,after_sequence,through_sequence,outcome,attempts,result)
-            VALUES(?1,?2,?3,?3+1,'saved',1,?4)",params![owner,spec.session_id,after,result.to_string()]).unwrap();
+            VALUES(?1,?2,?3,?3+1,'saved',1,?4)",params![owner,session_id,after,result.to_string()]).unwrap();
     }
     migration::run(&db, &migrations).unwrap();
     let receipts = Status {
-        owner: spec.owner,
-        session: spec.session_id,
+        owner: run_owner,
+        session: session_id,
         master_epoch: 0,
         before_sequence: None,
     }

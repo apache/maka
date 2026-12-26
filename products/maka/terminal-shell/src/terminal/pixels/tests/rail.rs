@@ -177,7 +177,7 @@ fn check_marks(source: &str) {
                     continue;
                 }
                 let mut marks = Vec::new();
-                let mut previous = None;
+                let mut start = None;
                 for y in 0..height {
                     // Fractional zoom antialiases the stroke into its background.
                     let has_tick = (width - 24..width)
@@ -188,15 +188,15 @@ fn check_marks(source: &str) {
                                 && pixel[1] >= 36
                                 && pixel[1] <= 58
                                 && pixel[2] >= 39
-                                && pixel[2] <= 65
+                                && pixel[2] <= 75
                         })
                         .count()
                         >= 3;
                     if has_tick {
-                        if previous != Some(y - 1) {
-                            marks.push(y as f32 + 0.5);
-                        }
-                        previous = Some(y);
+                        start.get_or_insert(y);
+                    } else if let Some(top) = start.take() {
+                        // Hover feedback can tint the whole hit target during a zoom.
+                        marks.push((top + y) as f32 / 2.0);
                     }
                 }
                 if marks.len() == 6 {
@@ -269,10 +269,10 @@ fn check_marks(source: &str) {
                 platform.pump_with_draw(true);
                 for frame in frames.borrow_mut().drain(..) {
                     let width = frame.size().width.0 as usize;
-                    // The preview floats: matches DARK.surface (#1d2025), the dark `floating`
+                    // The preview floats: matches DARK.surface (#1e232e), the dark `floating`
                     // fill in products/maka/workbench/app/ui.tsx.
                     let preview = frame.pixels().as_chunks::<4>().0.iter().enumerate().any(
-                        |(index, pixel)| index % width < width - 48 && pixel[..3] == [29, 32, 37],
+                        |(index, pixel)| index % width < width - 48 && pixel[..3] == [30, 35, 46],
                     );
                     if preview == visible {
                         return;

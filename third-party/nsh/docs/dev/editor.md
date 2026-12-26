@@ -21,8 +21,10 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `definition.rs` | Go to definition and code actions: `onDefinitionRequest` (Mod over a word, Mod-click, F12), the link the app's answer underlines (`presentDefinitionLink`) and what hides it, `onCodeActionRequest` (Mod+.) |
 | `hooks.rs` | What language features are built on: hovers (`onHover` / `onHoverEnd`), `onTextPress`, the ref's geometry and scrolling (`caretBounds`, `rangeBounds`, `revealPosition`, `goToLine`, ...), where the editor is in the root view |
 | `layout.rs` | Sizing and scrolling: `EditorScrollBeyond`, the height of an editor growing with its text, the margin around the caret, scrolling while a drag is past the edges |
+| `line_numbers.rs` | The gutter's line numbers: `EditorLineNumbers` (`true`, `false` or a function), the texts a function gave for the lines made, the width that holds them |
 | `touch.rs` | Touch selection: taps, double taps and long presses, the range a touch made, its handles and their drags, the edit menu's `onContextMenu` (`EditorRect`) |
 | `buffer.rs` | The text: a `ropey::Rope`, edits as change lists, undo / redo with grouping, UTF-16 positions, the lines each change touched (`LineSpan`) |
+| `edit_log.rs` | `onChange`'s `edits`: the change lists since the last report as separate ranges of the text before them |
 | `types.rs` | `Point`, `Selection`, `Selections` (the primary one, the newest, kept apart), the trait `RowLayout` the moves use |
 | `movement.rs` | Graphemes, words and their parts (camelCase, snake_case), paragraphs, smart Home / End, vertical moves keeping their x, matching and enclosing brackets |
 | `commands.rs` | `Command`, `Editing`: every editing command at every selection, typing (auto-close, step-over, outdent), paste, copy, cut; `commands/selecting.rs` (the previous occurrence, splitting into lines) and `commands/transforms.rs` (sorting lines, case, trailing whitespace, block comments) |
@@ -69,7 +71,9 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
   what differs (the common prefix and suffix stay, so carets and folds away from the change stay put); the value
   `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
-  editor.
+  editor. After setting `value`, restore the view with the ref’s `setFolds` and `revealLineAtTop` in the same turn.
+  Every ref call first takes a pending `value`, so the folds and the line apply to the new text before the editor
+  sends the frame; the change events of that new text can fire inside the ref call.
 - **The language** (`language.rs`, static data) is found by name, alias, extension or file name, case-insensitive
   (`"rust"`, `"rs"`, `"main.rs"`, `"tsx"`, `"Dockerfile"`), among the engine's registered languages first
   (`languages.rs`, see "Highlighting"); anything else is plain text. It decides the comment
@@ -93,11 +97,19 @@ graphemes, never inside one. A replacing decoration's label is one unit that nev
 around an object replacement character (U+FFFC), except between ASCII neighbours, where the ASCII rule keeps it with
 the code beside it. A line's continuation rows start at its indentation unless that is over half the width. A folded line
 shows as one row and the
-lines it hides as none. An edit lays out only the lines it touched. A decoration's `fontFamily` / `fontSize` measure
+lines it hides as none. An edit lays out only the lines it touched. A decoration's `fontFamily`, `fontSize` and `fontWeight` measure
 its text in that font (as drawn, grown by `fontScale`), and a row is as tall as its largest text needs, never shorter
 than `lineHeight`; every place that turns rows into points (carets, selections, presses, the rows made, scrolling,
 `minRows` / `maxRows`, the overview ruler) asks the display map for a row's top and height rather than multiplying
 by the line height. New decorations lay out again only the lines whose fonts changed.
+
+A row draws at most 10 000 characters (`DRAWN_CHARS`, Monaco's `stopRenderingLineAfter`), as text engines lay a
+paragraph out whole: `DisplayMap::drawn` is the part of a row that is drawn, cut between graphemes and never inside a
+label (which counts as one character, however long its text), and a muted `⋯` follows it. Everything else keeps the
+whole row: the buffer, selections, copying, search and edits. What is placed past the cut (a caret, the end of a
+selection, a match revealed) is placed at it, and a press right of it puts the caret there. With `softWrap` an edit of
+a line longer than 10 000 bytes wraps again only from two rows before it to the first row that starts where one did
+(`DisplayMap::rewrap`).
 
 ### Rendering and virtualization
 
@@ -116,6 +128,24 @@ rows on another step would land on the Cell grid unevenly, a blank row every few
 tab, placed and sized by the display map (`DisplayMap::whitespace`), so the row's own text and its measuring stay as
 they are. `rulers` are 1 point lines at columns a space wide (`State::ruler_xs`), the rows' box's height.
 
+The line numbers are the buffer's lines from 1, or the texts of the app's function (`lineNumbers`, `line_numbers.rs`).
+A function is asked for the lines of the rows made, the first and the last, never for each line of the text: a scroll
+asks about the lines that came. A Rust function runs in a memo, so what it reads makes its texts again. A JS function is
+asked in the next JS turn with `Callback::call_async`, untracked as every function prop's calls are (`Calendar`'s
+`disabledMatcher`): as with Monaco's `lineNumbers`, other texts take another function (`lineNumbers={relative(caret())}`),
+which is asked about the whole window while each line keeps its text until the answer. A line that leaves is let go: its
+text is dropped, a later answer for it is ignored, and it is asked again as it comes back. A line a JS function throws
+for has no text, and the log says why, once per batch of lines.
+
+The gutter is as wide as the widest text the function gave (`Widest`), or the digits of the line count without one. That
+width only grows while the function is the same, the text has as many lines and they keep their texts. It must not
+follow the lines asked: with soft wrap, a wider gutter wraps the lines sooner, which moves the wide text out of the rows
+made, and a gutter narrowing for that brings it back, without end. Nor does it narrow while a JS function still owes
+texts, or a new line would move the text left and back. In a monospaced font a text's width is its characters times a digit's (`Ruler`);
+other fonts and characters are measured, the widths kept by text. The font is the editor's: a `styles.lineNumber` with
+a larger one does not fit, as with the editor's own numbers. Without soft wrap the text keeps its layout as the gutter's
+width changes (`follow_props`: only a new wrap width lays it out again).
+
 ### Sizing and scrolling
 
 `layout.rs` holds the arithmetic. `scrollBeyondLastLine` (`EditorScrollBeyond`: `true`, `false` or a number of rows)
@@ -126,6 +156,18 @@ the text scrolls. Moving the caret keeps `cursorSurroundingLines` rows around it
 of the viewport; never more than half of what the caret's row leaves). `scrollbarInset` is a scroll view's, measured
 from the editor's edges: the vertical scroll view takes it as it is; the horizontal one its sides along its bar and
 the bottom, the left less where the text area starts past the gutter (`layout::text_bar_inset`).
+
+`revealLineAtTop` puts a line at the top in the frame that shows the text. `scrollToLine` scrolls
+the nearest way (a scroll down leaves the line at the bottom), and the line's y is not the app's to know, for wrapping
+and blocks change it until the layout settles. The scroll the editor still owes is one slot (`Ed::owed`: a reveal asked
+for before the first layout, or the line at the top), so the last request wins: a reveal overwrites the line, a
+reveal made once laid out and `setScrollOffset` clear it. A new text also clears it and leaves the scroll offset where
+it is. The ref applies a pending `value` before a method runs. The line holds the buffer version from the request and
+the y it last scrolled to. At each layout that reaches `reveal_pending`, `Ed::place_top` scrolls to the line’s
+`State::top_line_y` (the first row’s text past the blocks above it, clamped to the content). The editor releases the
+held line when the buffer’s version changes, an interactive fold command changes the folds, or a scroll event moves
+the offset at least half a point from the held position. This tolerance covers device-pixel rounding of programmatic
+offsets. A text that ends before the line could be at the top shows its last rows.
 
 A drag that selects (`drag_to`) never jumps to the caret: while the pointer is near or past the viewport's top or
 bottom edge (from 16 points inside), or past the text area's left or right edge without soft wrap, a 16 ms
@@ -166,8 +208,13 @@ typed text. The row keeps its tokens and decorations, and the composed span take
 Marks drawn over the row after the caret (selections, matches, brackets, whitespace, diagnostics, links) move aside by
 the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
-A paste reaches the sink as a paste event (`PasteBehavior::Report`) and goes through `Editing::paste`; text copied
-from carets (whole lines) pastes back as whole lines.
+A press while an input method composes first ends the composition where it was typed, as in a native text field, and is
+made once the commit is in the text (`Ed::after_composition`).
+A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
+forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
+access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
+`pasteBehavior` is `Insert` (default); `Report` inserts nothing. Text copied from carets (whole lines) pastes back as
+whole lines.
 
 ### Keys
 
@@ -238,6 +285,16 @@ variables, `$0` and the escapes `\$`, `\}`, `\\`; a nested placeholder, a choice
 text (a variable without one nothing). The first stop is selected, Tab and Shift+Tab walk the stops by number (all
 the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
 Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
+
+`additionalTextEdits` uses the same `EditorEdit` values as the ref's `edit`. Typing filters these items
+locally too. The session keeps a shared snapshot of the request text and the changes since it. A provisional
+list keeps its own snapshot until the new answer arrives. On acceptance the editor checks the chosen item's
+UTF-16 positions against that snapshot and maps the ranges through the changes at all carets. A change through
+an extra edit, an invalid range, an overlap or a shared start cancels the whole acceptance, including
+`onCompletionAccept`. The editor applies the extra edits once alongside
+the primary and matching secondary replacements in `replace_in_one_step`. Snippet stops account for the byte length
+of earlier replacements after line ending normalization.
+
 The list is an overlay (`<Overlay>`, which never takes the focus) anchored to a 1 point view at the query's start on
 the caret's row, in the rows' box, so the core places it below (above without room) and follows the scrolling; it
 makes only the rows in view of its own scroll view (ten at most show), sized to the widest label and detail in the
@@ -309,7 +366,10 @@ tokens yet (pasted, or jumped to) show plain until the job or the guess brings t
 gpui-component's highlighters leave a long document's new text until their background parse. An edit shifts the tokens of the lines it
 touches with the text (`LineEdit`): typed text takes the color of the token it extends and the rest of the line keeps
 its colors until the highlighter gives the line new ones, so colors do not flicker. Lines not highlighted again keep
-the tokens they had. On WebAssembly there are no threads: jobs run in place, 4 ms per frame. `highlighting={false}`
+the tokens they had. Laying the same text out again (a font, the tab size, folds, wrapping) keeps every token, and
+highlights the lines it brought into view. The built-in highlighter gives a line of more than 20 000 characters no
+tokens and goes on after it from the state before it (`MAX_LINE_CHARS`, Monaco's `maxTokenizationLineLength`): a job
+ends between lines, so such a line held its thread for seconds at each edit. On WebAssembly there are no threads: jobs run in place, 4 ms per frame. `highlighting={false}`
 drops the highlighter (and never loads the syntaxes for it) while the language keeps deciding comments, brackets and
 indentation.
 
@@ -344,6 +404,9 @@ TextMate scopes onto the kinds. A registered highlighter for a built-in language
 `onChange` carries the text as a `SharedString`, built once per version of the buffer: the same text is not built
 again for the echo of a controlled `value`. Building it is the one cost of an edit that grows with the text.
 
+Its `edits` come from `edit_log.rs`: the `Change`s since the last report, merged into ranges of the text the app knew
+then, whose rope is kept (shared) for their lines and columns. A `value` the app sets starts the log again.
+
 ### Search
 
 `search` is a prop: its matches (at most 10 000) are found again on every change of it and every edit, highlighted
@@ -366,8 +429,11 @@ alone: a look-around (`^`, `$`, `\b`, `\A`, `\z`) sees one char past either end,
 which an edit of other lines leaves as it was. The matches before the lines stay, those after them move by the edit's
 length, and when the limit had cut the matches off and fewer are left, the search goes on from the last one
 (`search::Found::edited`). A search that can match a line break, a new query, and an edit of a text the matches were
-not found in just before search the whole text again. The matches are kept before `inSelection` keeps those in its
-scope, so a change of the scope alone searches nothing.
+not found in just before search the whole text again. With `inSelection`, `search::find_all` scans only the
+normalized scope ranges so the 10 000-match limit applies inside the selection (and `replaceAll` rescans only that
+scope without the limit when the scoped search hit the cap); edits keep the same incremental line-local rescan path
+by cutting the changed lines to the carried scope (falling back to a full scan of the scope if its edges moved outside
+the edited lines).
 
 ### Diagnostics and decorations
 
@@ -378,8 +444,8 @@ Kit draws it: the spans are cut at its bounds and carry the most serious severit
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its
 bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text (a range ending at a line's start, after the
-break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` the font
-the text is measured and drawn in (the innermost decoration's family and size, each on its own; fields rather than
+break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` / `fontWeight` the font
+the text is measured and drawn in (the innermost decoration's family, size and weight, each on its own; fields rather than
 classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations in two
 buckets (`app_highlight::near`): the short ones (at most `SHORT_LIMIT`, 256 bytes) by two binary searches over the
 marks (sorted by start), those starting from 256 bytes before the row up to its end, and the few long ones before
@@ -480,7 +546,8 @@ folds at nesting level `n`, `foldAll` every fold (nested ones too), `foldSelecti
 crossing a folded one's end is refused). Folding moves carets inside the fold to the end of its first line; a caret
 moving into a fold (a move, a search match, `scrollToLine`) unfolds every fold hiding it. The folds are reported with
 `onFoldChange` after each change and read and set with `folds()` / `setFolds()`, as the selections are: the editor owns
-them, the app restores them. `folding={false}` removes the markers and the folds.
+them and the app restores them with `setFolds()` after setting `value`. `folding={false}` removes the markers
+and the folds.
 
 ## Parts and their defaults
 
@@ -491,7 +558,7 @@ The defaults are the theme's tokens (`crate::theme()`), so a theme and the dark 
 |---|---|
 | root | `foreground` text in the editor's font: `fontFamily` (default the theme's `font-mono`, else the system's `monospace`), 13 points, rows of 20 points |
 | `gutter` | 12 points before the numbers, 4 after the markers |
-| `lineNumber` | Right-aligned, as wide as the widest number (at least 2 digits), `muted-foreground` |
+| `lineNumber` | Right-aligned, as wide as the widest number or text of `lineNumbers` (at least 2 digits), `muted-foreground` |
 | `activeLineNumber` | `foreground` |
 | `foldMarker` | `⌄` (open) or `›` (folded), a row's height wide, `muted-foreground` |
 | `content` | 4 points before the text |
@@ -526,8 +593,12 @@ texts keep the app's values, which the core grows. A row's text is one line, cli
 
 ## Accessibility
 
-The sink carries `accessibilityLabel`; the rows are real texts, read in order. A decoration's label reads as its
-range's text; an empty-range label emits no accessible node so screen readers skip inline hints (matching Monaco).
+The sink carries `accessibilityLabel` and the document's accessibility value: its whole text, the primary selection
+as UTF-16 offsets into that text, and the selection's rects relative to the sink, clipped to the rows in view (the
+caret's rect when empty, none when the selection is off-screen). Platforms use it to expose the editor as a document
+rather than the keyboard's context, and Windows keeps the document out of help text. The rows are real texts, read
+in order. A decoration's label reads as its range's text; an empty-range label emits no accessible node so screen
+readers skip inline hints (matching Monaco).
 
 ## From GPUI Kit
 
@@ -553,6 +624,8 @@ range's text; an empty-range label emits no accessible node so screen readers sk
   (parsed from 40 lines before them) until the parse reaches them, which can differ inside a long comment or string.
 - At most 10 000 search matches are found and 1000 undo steps kept.
 - On touch screens the sweep after a long press does not extend the selection: the handles do.
+- Without `softWrap`, the text of a line past its first 10 000 characters is not shown (`softWrap` shows all of it),
+  and a line of more than 20 000 has no built-in highlighting.
 - An end-of-line empty-range label never soft-wraps; a long one extends past the wrap column and forces horizontal scroll.
 - A block is as tall as the app gives it: its content is not measured, and what does not fit is clipped.
 - The text is the scroll views' content and moves in the frame they scroll; a scroll that outruns the rows made ahead

@@ -1,0 +1,30 @@
+---
+import BaseLayout from '../../../layouts/BaseLayout.astro';
+import EffectsWall from '../../../components/EffectsWall.astro';
+import Nav from '../../../components/Nav.astro';
+import SiteFooter from '../../../components/SiteFooter.astro';
+import { builtEffects } from '../../../lib/effects';
+import { url } from '../../../lib/site';
+
+// The wall alone: the effects' pages are English, so its tiles lead to the
+// English ones. A build without the effects (an older version's) has no wall.
+export function getStaticPaths() {
+  const effects = builtEffects();
+  return effects.length > 0 ? [{ params: { id: undefined }, props: { effects } }] : [];
+}
+
+const { effects } = Astro.props;
+---
+
+<BaseLayout
+  lang="zh-CN"
+  title="Effects"
+  description="用 Native Shell 做的动效与视觉效果，都可以直接运行并查看源代码：手势、弹簧和着色器，用在真实的界面里。"
+  alternates={{ en: '/effects', 'zh-CN': '/zh-CN/effects' }}
+>
+  <Nav lang="zh-CN" currentPath={Astro.url.pathname} langHref={url('effects')} />
+  <main id="main">
+    <EffectsWall effects={effects} lang="zh-CN" />
+  </main>
+  <SiteFooter lang="zh-CN" />
+</BaseLayout>

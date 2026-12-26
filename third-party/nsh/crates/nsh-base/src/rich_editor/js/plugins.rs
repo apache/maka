@@ -14,6 +14,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -30,8 +31,10 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::{
+    SessionParts,
     commands::{RichCommand, attrs_of, resolve},
     json::{AttrsJson, SliceJson, StateJson, TransactionJson},
+    node_views::{DecorationViewFn, JsNodeView, NodeViewFn},
 };
 use crate::rich_editor::{
     commands::{BoxCommand, base_keymap, command},
@@ -50,7 +53,7 @@ use crate::rich_editor::{
 
 // --- Calls from JS ---------------------------------------------------------
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// How deep the engine thread is in a synchronous call from JS into
     /// the editor's API: hooks are called on the spot only then.
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
@@ -92,13 +95,20 @@ type AppendHook = Callback<(Vec<TransactionJson>, StateJson), Option<Transaction
 pub(crate) struct Hooks {
     pub(crate) filter: Option<Callback<TransactionJson, bool>>,
     pub(crate) append: Option<AppendHook>,
-    pub(crate) keys: Option<Callback<String>>,
+    pub(crate) keys: Option<Callback<String, JsonValue>>,
+    /// The answer of `keys` to the last key it took, until the view that
+    /// had the press takes it ([`take_key_answer`]).
+    pub(crate) key_answer: Rc<RefCell<Option<KeyAnswer>>>,
     pub(crate) dispatch: Option<Callback<TransactionJson>>,
     /// The paste hooks (`transformPasted`, `handlePaste`).
     pub(crate) paste: PasteHooks,
 }
 
-thread_local! {
+// What a `captureKeys` handler returned (any value; a promise settled):
+// only `false` hands the key back.
+type KeyAnswer = nsh_core::element::Answer<Result<JsonValue, String>>;
+
+nsh_core::pooled_thread_local! {
     static HOOKS: RefCell<HashMap<u64, Hooks>> = RefCell::new(HashMap::new());
 }
 
@@ -191,6 +201,13 @@ impl PasteHooks {
 
 /// The paste hooks of `plugin`, when it is a JS plugin with some (on the
 /// thread that made them).
+/// The answer of `plugin`'s `captureKeys` handler to the key it just took,
+/// if it took one: the view awaits it to hand the key back.
+pub(crate) fn take_key_answer(plugin: &Plugin) -> Option<KeyAnswer> {
+    let hooks = plugin.__js_hooks()?.downcast::<HookRef>().ok()?;
+    hooks.get()?.key_answer.borrow_mut().take()
+}
+
 pub(crate) fn paste_hooks(plugin: &Plugin) -> Option<PasteHooks> {
     let hooks = plugin.__js_hooks()?.downcast::<HookRef>().ok()?;
     hooks.get().map(|h| h.paste).filter(PasteHooks::any)
@@ -680,18 +697,19 @@ pub(crate) fn resolve_plugins(
 pub(crate) struct RichDecoration {
     /// Where it starts.
     pub(crate) from: usize,
-    /// Where it ends (`from` for a widget).
+    /// Where it ends (`from` for a view).
     #[prop(skip_none)]
     pub(crate) to: Option<usize>,
     /// What it draws.
     pub(crate) kind: RichDecorationKind,
-    /// `inline` and `node`: the attributes it gives (`class`, `style`).
+    /// `inline` and `node`: the attributes it gives, `class` and `style`
+    /// (CSS declarations, `"color: #f00"`, over the classes).
     #[prop(skip_none)]
     pub(crate) attrs: Option<AttrsJson>,
-    /// `widget`: what the view makes the widget from.
+    /// `view`: the component drawn at `from`.
     #[prop(skip_none)]
-    pub(crate) widget: Option<String>,
-    /// `widget`: negative to stay before content inserted at its position.
+    pub(crate) view: Option<DecorationViewFn>,
+    /// `view`: negative to stay before content inserted at its position.
     #[prop(skip_none)]
     pub(crate) side: Option<i32>,
     /// `inline`: content inserted at its start joins it.
@@ -711,26 +729,37 @@ pub(crate) enum RichDecorationKind {
     /// Attributes on the inline content of the range.
     #[default]
     Inline,
-    /// A widget at `from`.
-    Widget,
+    /// A component drawn in the text at `from`.
+    View,
     /// Attributes on the node spanning the range.
     Node,
 }
 
 impl RichDecoration {
-    pub(crate) fn to_kernel(&self) -> Result<Decoration, String> {
+    /// The kernel's decoration, for an editor of `parts`.
+    fn to_kernel(&self, parts: impl FnOnce() -> SessionParts) -> Result<Decoration, String> {
         let attrs = attrs_of(&self.attrs)?.unwrap_or_default();
+        if attrs
+            .get("style")
+            .is_some_and(|v| !v.is_string() && !v.is_null())
+        {
+            log::warn!("a decoration's `style` is a string of CSS declarations");
+        }
         let to = self.to.unwrap_or(self.from);
         let decoration = match self.kind {
             RichDecorationKind::Inline => Decoration::inline(self.from, to, attrs).inclusive(
                 self.inclusive_start.unwrap_or(false),
                 self.inclusive_end.unwrap_or(false),
             ),
-            RichDecorationKind::Widget => Decoration::widget(
-                self.from,
-                self.widget.as_deref().unwrap_or_default(),
-                self.side.unwrap_or(0),
-            ),
+            RichDecorationKind::View => {
+                let Some(func) = &self.view else {
+                    return Err("a `view` decoration needs a `view`".into());
+                };
+                let js = JsNodeView::new(NodeViewFn(func.0.clone()), Value::Null, parts());
+                Decoration::view(self.from, self.side.unwrap_or(0), move |cx| {
+                    js.decoration(cx)
+                })
+            }
             RichDecorationKind::Node => Decoration::node(self.from, to, attrs),
         };
         Ok(match attrs_of(&self.spec)? {
@@ -772,6 +801,10 @@ impl PluginSpec for JsPlugin {
         _old: &EditorState,
         new: &EditorState,
     ) -> PluginState {
+        if let Some(decorations) = tr.get_meta_any::<Vec<Decoration>>(self.key.name()) {
+            return Arc::new(DecorationSet::create(new.doc(), decorations.to_vec()));
+        }
+        // A transaction the app made or changed as JSON.
         if let Some(Value::Array(items)) = tr
             .get_plugin_meta(&self.key)
             .and_then(|meta| meta.get("decorations"))
@@ -868,13 +901,13 @@ fn decoration_from_json(item: &Value) -> Option<Decoration> {
             .unwrap_or_default()
     };
     let decoration = match item.get("kind").and_then(Value::as_str).unwrap_or("inline") {
-        "widget" => Decoration::widget(
-            from,
-            item.get("widget")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            item.get("side").and_then(Value::as_i64).unwrap_or(0) as i32,
-        ),
+        "view" => {
+            log::warn!(
+                "RichEditor: a transaction made from JSON holds no component for its `view` \
+                 decorations; pass on the transaction itself or call setDecorations"
+            );
+            return None;
+        }
         "node" => Decoration::node(from, to, attrs("attrs")),
         _ => Decoration::inline(from, to, attrs("attrs")).inclusive(
             item.get("inclusiveStart")
@@ -893,13 +926,21 @@ fn decoration_from_json(item: &Value) -> Option<Decoration> {
     })
 }
 
-/// The JSON a transaction carries for a plugin's new decorations.
-pub(crate) fn decorations_json(decorations: &[RichDecoration]) -> Result<Value, String> {
-    let items = decorations
+/// Puts a plugin's new decorations in `tr`: as they are for the plugin, and
+/// as JSON for the app's hooks, which holds all but a view's component.
+pub(crate) fn set_decorations_meta(
+    tr: &mut Transaction,
+    key: &PluginKey,
+    decorations: &[RichDecoration],
+    parts: impl Fn() -> SessionParts,
+) -> Result<(), String> {
+    let kernel = decorations
+        .iter()
+        .map(|d| d.to_kernel(&parts))
+        .collect::<Result<Vec<_>, String>>()?;
+    let items: Vec<Value> = decorations
         .iter()
         .map(|d| {
-            // Checked here, so a bad one throws in the app's call.
-            d.to_kernel()?;
             let mut item = Map::new();
             item.insert("from".into(), json!(d.from));
             item.insert("to".into(), json!(d.to.unwrap_or(d.from)));
@@ -907,7 +948,7 @@ pub(crate) fn decorations_json(decorations: &[RichDecoration]) -> Result<Value, 
                 "kind".into(),
                 json!(match d.kind {
                     RichDecorationKind::Inline => "inline",
-                    RichDecorationKind::Widget => "widget",
+                    RichDecorationKind::View => "view",
                     RichDecorationKind::Node => "node",
                 }),
             );
@@ -915,9 +956,6 @@ pub(crate) fn decorations_json(decorations: &[RichDecoration]) -> Result<Value, 
                 if let Some(value) = value {
                     item.insert(key.into(), value.0.clone());
                 }
-            }
-            if let Some(widget) = &d.widget {
-                item.insert("widget".into(), json!(widget));
             }
             if let Some(side) = d.side {
                 item.insert("side".into(), json!(side));
@@ -928,10 +966,12 @@ pub(crate) fn decorations_json(decorations: &[RichDecoration]) -> Result<Value, 
             if let Some(end) = d.inclusive_end {
                 item.insert("inclusiveEnd".into(), json!(end));
             }
-            Ok(Value::Object(item))
+            Value::Object(item)
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(json!({ "decorations": items }))
+        .collect();
+    tr.set_plugin_meta(key, json!({ "decorations": items }));
+    tr.set_meta_any(key.name(), Arc::new(kernel));
+    Ok(())
 }
 
 /// A plugin whose behavior is the app's: keys it captures while it says so
@@ -1005,7 +1045,8 @@ impl RichEditorPlugin {
 
     /// Asks `hook` to handle a paste itself (ProseMirror's `handlePaste`):
     /// `true` when it did (the editor inserts nothing), with what the
-    /// clipboard held.
+    /// clipboard held. The slice has no `content` when there is nothing to
+    /// insert, such as an image pasted in a terminal.
     pub(crate) fn handle_paste(
         this: Instance<Self>,
         #[args(slice, clipboard)] hook: Callback<(SliceJson, RichClipboardContent), bool>,
@@ -1015,11 +1056,14 @@ impl RichEditorPlugin {
     }
 
     /// Consumes `keys` (`"ArrowUp"`, `"Enter"`, `"Mod-k"`) while the plugin
-    /// is capturing and tells `handler` which one was pressed, after.
+    /// is capturing and tells `handler` which one was pressed, after. A
+    /// handler that returns `false` hands the key back: the editor does
+    /// with it what it does with a key no plugin takes, unless the
+    /// document or selection changed meanwhile.
     pub(crate) fn capture_keys(
         this: Instance<Self>,
         keys: Vec<String>,
-        #[args(key)] handler: Callback<String>,
+        #[args(key)] handler: Callback<String, JsonValue>,
     ) -> Result<Instance<Self>, String> {
         let hooks = this.with(|p| p.hooks.clone());
         let bindings = keys
@@ -1030,9 +1074,10 @@ impl RichEditorPlugin {
                 let command: BoxCommand = command(move |_, dispatch| {
                     // Only the real press reports, not a dry run.
                     if dispatch.is_some()
-                        && let Some(keys) = hooks.get().and_then(|h| h.keys)
+                        && let Some(h) = hooks.get()
+                        && let Some(keys) = &h.keys
                     {
-                        keys.post(name.clone());
+                        *h.key_answer.borrow_mut() = Some(keys.call_async(name.clone()));
                     }
                     true
                 });

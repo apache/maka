@@ -554,18 +554,24 @@ fn parse_session_artifact_ref(
         .map_err(ToolError::Failed)
 }
 
-fn resolve_workspace_rel_path(raw: &str, workspace_root: &Path) -> Result<PathBuf, String> {
+fn resolve_workspace_rel_path(
+    raw: &str,
+    workspace_root: &Path,
+    workspace_dir: Option<&cap_std::fs::Dir>,
+) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("path must not be empty".into());
     }
-    let candidate = Path::new(trimmed);
+    let candidate = maka_fs_tools::normalize_system_alias(PathBuf::from(trimmed));
     let rel_input = if candidate.is_absolute() {
-        candidate
-            .strip_prefix(workspace_root)
-            .map_err(|_| "path must stay inside the selected workspace".to_owned())?
+        let stripped = match workspace_dir {
+            Some(dir) => maka_fs_tools::relative_to_captured(&candidate, workspace_root, dir),
+            None => candidate.strip_prefix(workspace_root).ok(),
+        };
+        stripped.ok_or_else(|| "path must stay inside the selected workspace".to_owned())?
     } else {
-        candidate
+        candidate.as_path()
     };
     let mut normalized = PathBuf::new();
     for component in rel_input.components() {
@@ -748,12 +754,15 @@ async fn load_video_source(
     let live = access.live_configuration().await?;
     let workspace = live.workspace;
     let raw_path = source.to_owned();
-    let (workspace_root, dir, _identity) =
-        tokio::task::spawn_blocking(move || maka_workspace_support::capture_selected(&workspace))
-            .await
-            .map_err(|e| ToolError::Failed(format!("Workspace capture failed: {e}")))?
+    let (workspace_root, dir, rel) = tokio::task::spawn_blocking(move || {
+        let (workspace_root, dir, _identity) = maka_workspace_support::capture_selected(&workspace)
             .map_err(|e| ToolError::Failed(format!("Workspace unavailable: {e}")))?;
-    let rel = resolve_workspace_rel_path(&raw_path, &workspace_root).map_err(ToolError::Failed)?;
+        let rel = resolve_workspace_rel_path(&raw_path, &workspace_root, Some(&dir))
+            .map_err(ToolError::Failed)?;
+        Ok::<_, ToolError>((workspace_root, dir, rel))
+    })
+    .await
+    .map_err(|e| ToolError::Failed(format!("Workspace capture failed: {e}")))??;
     let file_name = rel
         .file_name()
         .and_then(|n| n.to_str())
@@ -1157,5 +1166,53 @@ mod tests {
             }
             other => panic!("expected Json projection for metadata-only result, got {other:?}"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_workspace_rel_path_accepts_macos_tmp_alias() {
+        let root = Path::new("/private/tmp/demo-ws");
+        assert_eq!(
+            resolve_workspace_rel_path("/tmp/demo-ws/media/clip.mp4", root, None).unwrap(),
+            PathBuf::from("media/clip.mp4")
+        );
+        assert!(resolve_workspace_rel_path("/tmp/other/clip.mp4", root, None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_workspace_rel_path_accepts_windows_casing_and_verbatim_prefixes() {
+        use cap_std::{ambient_authority, fs::Dir};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = maka_sandbox::canonical_policy_path(temp.path()).unwrap();
+        let dir = Dir::open_ambient_dir(&workspace, ambient_authority()).unwrap();
+        let workspace_str = workspace.to_str().unwrap();
+
+        let lower = format!(r"{}\media\clip.mp4", workspace_str.to_ascii_lowercase());
+        let forward = format!(
+            "{}/media/clip.mp4",
+            workspace_str.to_ascii_lowercase().replace('\\', "/")
+        );
+        let verbatim = format!(r"\\?\{}\media\clip.mp4", workspace_str);
+
+        for candidate in [&lower, &forward, &verbatim] {
+            assert_eq!(
+                resolve_workspace_rel_path(candidate, &workspace, Some(&dir)).unwrap(),
+                PathBuf::from("media").join("clip.mp4"),
+                "candidate: {candidate}"
+            );
+        }
+
+        let verbatim_root = std::fs::canonicalize(temp.path()).unwrap();
+        assert_eq!(
+            resolve_workspace_rel_path(&lower, &verbatim_root, Some(&dir)).unwrap(),
+            PathBuf::from("media").join("clip.mp4")
+        );
+
+        let outside = workspace.parent().unwrap().join("other\\clip.mp4");
+        assert!(
+            resolve_workspace_rel_path(outside.to_str().unwrap(), &workspace, Some(&dir)).is_err()
+        );
     }
 }

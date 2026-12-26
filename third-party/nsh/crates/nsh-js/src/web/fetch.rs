@@ -175,6 +175,14 @@ fn fill_headers(cx: Ctx, h: Raw, init: Raw) -> R<()> {
     if js::is_iterable(cx, init)? {
         let mut pairs = Vec::new();
         js::for_each(cx, init, |pair| {
+            // WebIDL: each element of a `sequence<sequence<ByteString>>` is
+            // an object; a string would otherwise split into its characters.
+            if !js::is_object(pair.raw()) {
+                return Err(js::type_error(
+                    cx,
+                    "Each header pair must be an iterable object",
+                ));
+            }
             let mut items = Vec::new();
             js::for_each(cx, pair.raw(), |x| {
                 items.push(byte_string(cx, x.raw())?);
@@ -1352,14 +1360,55 @@ pub(crate) fn forget_dropped(cx: Ctx) {
     if ids.is_empty() {
         return;
     }
-    for id in &ids {
-        shared.net.borrow_mut().ops.push((*id, FetchOp::Cancel));
+    let mut bodies = Vec::new();
+    for id in ids {
+        match cancel_response(cx, id) {
+            Ok(Some(body)) => bodies.push(body),
+            Ok(None) => {}
+            Err(_) => js::report_exception(cx),
+        }
     }
-    let gone: Vec<Inflight> = ids
-        .iter()
-        .filter_map(|id| web(cx).fetches.remove(id))
-        .collect();
-    drop(gone);
+    if !bodies.is_empty() {
+        if queue_upload_cancellations(cx, bodies).is_err() {
+            js::report_exception(cx);
+        }
+        let wake = shared.system_wake.borrow().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+fn queue_upload_cancellations(cx: Ctx, bodies: Vec<V>) -> R<()> {
+    let cancel = js::closure(cx, bodies, |cx, bodies, _| {
+        for body in bodies {
+            if cancel_upload(cx, Some(body.clone_ref()), js::UNDEFINED).is_err() {
+                js::report_exception(cx);
+            }
+        }
+        Ok(V::undefined())
+    })?;
+    let tick = js::function(cx, c"nextTick", crate::standard::process::next_tick, 1)?;
+    js::call(cx, tick.raw(), js::UNDEFINED, &[cancel.raw()])?;
+    Ok(())
+}
+
+fn active_upload(cx: Ctx, entry: &Inflight) -> R<Option<V>> {
+    if !entry.body_reader.is_undefined()
+        && let Some(s) = readable::reader_stream_of(cx, entry.body_reader.raw())?
+        && readable::state_of(cx, s.raw())? == readable::State::Readable
+    {
+        return Ok(Some(s));
+    }
+    Ok(None)
+}
+
+fn cancel_upload(cx: Ctx, body: Option<V>, reason: Raw) -> R<()> {
+    if let Some(body) = body {
+        let canceled = readable::cancel_stream(cx, body.raw(), reason)?;
+        js::mark_handled(cx, canceled.raw());
+    }
+    Ok(())
 }
 
 /// The data: URL `url` as a response (`None`: not a valid one).
@@ -1590,10 +1639,9 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
 
 /// The request was aborted with `reason`.
 fn abort_fetch(cx: Ctx, id: RequestId, reason: Raw) -> R<()> {
-    let Some(entry) = web(cx).fetches.remove(&id) else {
+    if !web(cx).fetches.contains_key(&id) {
         return Ok(());
-    };
-    entry.done.set(true);
+    }
     // Not handed to the network yet: dropped from the queue.
     {
         let shared = crate::dom::shared(cx);
@@ -1608,31 +1656,24 @@ fn abort_fetch(cx: Ctx, id: RequestId, reason: Raw) -> R<()> {
             net.ops.push((id, FetchOp::Cancel));
         }
     }
-    if let Some(d) = &entry.deferred {
-        d.reject(cx, reason);
+    fail(cx, id, V::dup(cx, reason))
+}
+
+/// The body controller held by `strong` or `weak`, if it is alive.
+fn deref_controller(cx: Ctx, strong: &V, weak: &V) -> R<Option<V>> {
+    if !strong.is_undefined() {
+        return Ok(Some(strong.clone_ref()));
     }
-    if let Some(c) = controller(cx, &entry)? {
-        readable::error_controller(cx, c.raw(), reason)?;
+    if weak.is_undefined() {
+        return Ok(None);
     }
-    if !entry.body_reader.is_undefined() {
-        let s = readable::reader_stream_of(cx, entry.body_reader.raw())?;
-        if let Some(s) = s {
-            let _ = readable::cancel_stream(cx, s.raw(), reason);
-        }
-    }
-    Ok(())
+    let c = super::weak_deref(cx, weak.raw())?;
+    Ok((!c.is_undefined()).then_some(c))
 }
 
 /// The body controller of `entry`, if it is alive.
 fn controller(cx: Ctx, entry: &Inflight) -> R<Option<V>> {
-    if !entry.controller.is_undefined() {
-        return Ok(Some(entry.controller.clone_ref()));
-    }
-    if entry.weak_controller.is_undefined() {
-        return Ok(None);
-    }
-    let c = js::invoke(cx, entry.weak_controller.raw(), "deref", &[])?;
-    Ok((!c.is_undefined()).then_some(c))
+    deref_controller(cx, &entry.controller, &entry.weak_controller)
 }
 
 /// Delivers `event` of request `id`.
@@ -1652,7 +1693,7 @@ pub(crate) fn event(cx: Ctx, id: RequestId, event: FetchEvent) -> R<()> {
             if let Some(c) = controller(cx, &entry)? {
                 readable::close_controller(cx, c.raw())?;
             }
-            Ok(())
+            cancel_upload(cx, active_upload(cx, &entry)?, js::UNDEFINED)
         }
         FetchEvent::Failed(message) => {
             let e = network_error(cx, &message);
@@ -1693,7 +1734,7 @@ fn fail(cx: Ctx, id: RequestId, e: V) -> R<()> {
     if let Some(c) = controller(cx, &entry)? {
         readable::error_controller(cx, c.raw(), e.raw())?;
     }
-    Ok(())
+    cancel_upload(cx, active_upload(cx, &entry)?, e.raw())
 }
 
 /// Removes request `id` (completed): its entry.
@@ -1704,6 +1745,14 @@ fn finish(cx: Ctx, id: RequestId) -> R<Option<Inflight>> {
     entry.done.set(true);
     super::event::remove_algorithm(cx, entry.signal.raw(), entry.abort_algorithm)?;
     Ok(Some(entry))
+}
+
+fn cancel_response(cx: Ctx, id: RequestId) -> R<Option<V>> {
+    let Some(entry) = finish(cx, id)? else {
+        return Ok(None);
+    };
+    push_op(cx, id, FetchOp::Cancel);
+    active_upload(cx, &entry)
 }
 
 fn on_head(cx: Ctx, id: RequestId, head: HttpHead) -> R<()> {
@@ -1723,10 +1772,9 @@ fn on_head(cx: Ctx, id: RequestId, head: HttpHead) -> R<()> {
     };
     if redirect_error && is_redirect_status(head.status) {
         let e = network_error(cx, "the response was a redirect and redirect is \"error\"");
-        finish(cx, id)?;
-        push_op(cx, id, FetchOp::Cancel);
+        let upload = cancel_response(cx, id)?;
         deferred.reject(cx, e.raw());
-        return Ok(());
+        return cancel_upload(cx, upload, e.raw());
     }
     let list = head
         .headers
@@ -1750,19 +1798,15 @@ fn on_head(cx: Ctx, id: RequestId, head: HttpHead) -> R<()> {
             on_pull(cx, id, args.get(0))?;
             Ok(V::undefined())
         })?;
-        let cancel = js::closure(cx, Vec::new(), move |cx, _, _| {
+        let cancel = js::closure(cx, Vec::new(), move |cx, _, args| {
             let _ = &guard;
-            if let Some(entry) = finish(cx, id)? {
-                drop(entry);
-                push_op(cx, id, FetchOp::Cancel);
-            }
+            let upload = cancel_response(cx, id)?;
+            cancel_upload(cx, upload, args.get(0))?;
             Ok(V::undefined())
         })?;
         let (stream, controller) =
             readable::new_byte_stream(cx, Algo::native(pull), Algo::native(cancel), 0.0)?;
-        let g = js::global(cx);
-        let weak_ref = js::get(cx, g.raw(), "WeakRef")?;
-        let weak = js::construct(cx, weak_ref.raw(), &[controller.raw()])?;
+        let weak = super::weak_ref(cx, controller.raw())?;
         if let Some(e) = web(cx).fetches.get_mut(&id) {
             e.weak_controller = weak;
         }
@@ -1808,21 +1852,19 @@ fn on_pull(cx: Ctx, id: RequestId, c: Raw) -> R<()> {
 }
 
 fn on_data(cx: Ctx, id: RequestId, bytes: &[u8]) -> R<()> {
-    let entry_controller = {
+    let (strong, weak) = {
         let Some(e) = web(cx).fetches.get(&id) else {
             return Ok(());
         };
         if e.null_body {
             return Ok(());
         }
-        controller(cx, e)?
+        (e.controller.clone_ref(), e.weak_controller.clone_ref())
     };
-    let Some(c) = entry_controller else {
+    let Some(c) = deref_controller(cx, &strong, &weak)? else {
         // The response was collected unread.
-        if finish(cx, id)?.is_some() {
-            push_op(cx, id, FetchOp::Cancel);
-        }
-        return Ok(());
+        let upload = cancel_response(cx, id)?;
+        return cancel_upload(cx, upload, js::UNDEFINED);
     };
     readable::enqueue_bytes(cx, c.raw(), bytes)?;
     // Too much waits unread: pause until the next pull.
@@ -1847,38 +1889,33 @@ fn send_body_chunk(cx: Ctx, id: RequestId) -> R<()> {
         cx,
         Vec::new(),
         move |cx, _, chunk| {
-            // SAFETY: copied before any JS runs.
-            let bytes = (js::view(cx, chunk).is_some())
-                .then(|| unsafe { js::bytes_of(cx, chunk) }.map(<[u8]>::to_vec))
-                .flatten();
-            match bytes {
-                Some(b) => push_op(cx, id, FetchOp::Send(b)),
-                None => {
-                    let e = js::type_error_value(cx, "a request body chunk must be a Uint8Array");
-                    fail_request_body(cx, id, e.raw())?;
-                }
+            if !web(cx).fetches.contains_key(&id) {
+                return Ok(());
             }
+            // SAFETY: the kind is read inline and the bytes copied before running JS.
+            let bytes = unsafe {
+                let kind = rquickjs::qjs::JS_GetTypedArrayType(chunk);
+                (kind == rquickjs::qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as std::ffi::c_int)
+                    .then(|| js::bytes_of(cx, chunk))
+                    .flatten()
+            };
+            let Some(bytes) = bytes else {
+                let e = js::type_error_value(cx, "a request body chunk must be a Uint8Array");
+                return abort_fetch(cx, id, e.raw());
+            };
+            push_op(cx, id, FetchOp::Send(bytes.to_vec()));
             Ok(())
         },
         move |cx, _, _| {
+            if !web(cx).fetches.contains_key(&id) {
+                return Ok(());
+            }
             push_op(cx, id, FetchOp::Finish);
             Ok(())
         },
-        move |cx, _, e| fail_request_body(cx, id, e),
+        move |cx, _, e| abort_fetch(cx, id, e),
     )?;
     readable::default_reader_read(cx, reader.raw(), request)
-}
-
-/// The request body failed: the request fails with `e`.
-fn fail_request_body(cx: Ctx, id: RequestId, e: Raw) -> R<()> {
-    let Some(entry) = finish(cx, id)? else {
-        return Ok(());
-    };
-    push_op(cx, id, FetchOp::Cancel);
-    if let Some(d) = &entry.deferred {
-        d.reject(cx, e);
-    }
-    Ok(())
 }
 
 pub(crate) const SPECS: &[Spec] = &[

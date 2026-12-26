@@ -45,12 +45,18 @@ export function BrandIcon(props: { id: string; agent?: boolean; muted?: boolean;
   );
 }
 
-export function ModelSourceIcon(props: { choice: AgentModelChoice }) {
+export function ModelSourceIcon(props: { choice: AgentModelChoice; size?: number }) {
   const id = () => {
     const backend = props.choice.selection;
     return backend.kind === 'executor'
       ? (backend.selection.settings.runtime ?? '')
       : (props.choice.providerId ?? '');
   };
-  return <BrandIcon agent={props.choice.selection.kind === 'executor'} id={id()} size={16} />;
+  return (
+    <BrandIcon
+      agent={props.choice.selection.kind === 'executor'}
+      id={id()}
+      size={props.size ?? 16}
+    />
+  );
 }

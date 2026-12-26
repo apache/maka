@@ -355,6 +355,10 @@ impl RootOwner {
         &self.lock_path
     }
 
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.invalidated.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Call before root mutations. Detect path rebinding, marker replacement and lease unlinking.
     pub fn validate_current(&self) -> io::Result<()> {
         let result = (|| {

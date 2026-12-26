@@ -594,3 +594,179 @@ fn a_groups_help_line_is_read_on_each_radio() {
         Ok(None)
     );
 }
+
+/// A required set and a lone radio, both invalid once Submit is pressed:
+/// the group's `invalid` on one set, the radio's own on the other.
+#[component]
+fn InvalidPlans() -> impl IntoElement {
+    let error = signal(false);
+    view()
+        .child(
+            radio_group()
+                .accessibility_label("Plan")
+                .invalid(Prop::bind(move || error.get()))
+                .child(
+                    radio()
+                        .accessibility_label("Free")
+                        .child(text("Free option")),
+                )
+                .child(radio().accessibility_label("Pro").child(text("Pro option"))),
+        )
+        .child(
+            radio()
+                .accessibility_label("Alone")
+                .invalid(Prop::bind(move || error.get()))
+                .child(text("Alone option")),
+        )
+        .child(
+            radio()
+                .accessibility_label("Valid")
+                .child(text("Valid option")),
+        )
+        .child(
+            view()
+                .on_press(move |_: &()| error.set(true))
+                .child(text("Submit")),
+        )
+}
+
+#[test]
+fn invalid_reaches_each_radio_from_the_group_or_its_own_prop() {
+    let mut app = start::<InvalidPlans>();
+    let invalid = |app: &mut Headless, label: &str| {
+        app.screen()
+            .accessibility_state(&format!("label:{label}"))
+            .unwrap()
+            .invalid
+    };
+    for label in ["Free", "Pro", "Alone", "Valid"] {
+        assert!(!invalid(&mut app, label), "{label} starts valid");
+    }
+    app.press("text:Submit").unwrap();
+    for label in ["Free", "Pro", "Alone"] {
+        assert!(invalid(&mut app, label), "{label} is invalid");
+    }
+    assert!(
+        !invalid(&mut app, "Valid"),
+        "a radio left alone stays valid"
+    );
+    let state = app.screen().accessibility_state("label:Pro").unwrap();
+    assert!(state.checked.is_some(), "and its value stays");
+}
+
+fn local_direction_radios(axis: Option<Axis>, local_rtl: bool) -> impl IntoElement {
+    let plan = signal(None::<usize>);
+    let option = move |i: usize| {
+        radio()
+            .checked(move || plan.get() == Some(i))
+            .disabled(i == 2)
+            .accessibility_label(PLANS[i])
+            .on_change(move |checked: &bool| {
+                assert!(*checked, "a radio asks to be checked");
+                plan.set(Some(i));
+            })
+            .child(text(PLANS[i]))
+    };
+    view()
+        .w(px(390.0))
+        .child(
+            view()
+                .direction(if local_rtl {
+                    LayoutDirection::Rtl
+                } else {
+                    LayoutDirection::Ltr
+                })
+                .child(
+                    radio_group()
+                        .when_some(axis, |group, axis| group.axis(axis))
+                        .when(axis != Some(Axis::Vertical), |group| group.flex_row())
+                        .child(option(0))
+                        .child(option(1))
+                        .child(option(2))
+                        .child(option(3)),
+                ),
+        )
+        .child(text(move || {
+            format!("plan:{}", plan.get().map_or("none", |i| PLANS[i]))
+        }))
+}
+
+#[test]
+fn local_rtl_horizontal_radio_group_trades_left_and_right() {
+    #[component]
+    fn LocalRtlHorizontalRadios() -> impl IntoElement {
+        local_direction_radios(Some(Axis::Horizontal), true)
+    }
+    let mut app = launch_in(
+        nsh_testing::windowed_root::<LocalRtlHorizontalRadios>(),
+        false,
+    );
+    let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert!(bounds("role:radio[Plus]").left() < bounds("role:radio[Free]").left());
+    app.press_key("tab").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:plan:Enterprise").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+}
+
+#[test]
+fn local_rtl_unspecified_radio_group_trades_left_and_right_and_keeps_up_and_down() {
+    #[component]
+    fn LocalRtlAutoRadios() -> impl IntoElement {
+        local_direction_radios(None, true)
+    }
+    let mut app = launch_in(nsh_testing::windowed_root::<LocalRtlAutoRadios>(), false);
+    app.press_key("tab").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+}
+
+#[test]
+fn root_rtl_with_local_ltr_horizontal_radio_group_keeps_right_as_next() {
+    #[component]
+    fn LocalLtrInRtlRadios() -> impl IntoElement {
+        local_direction_radios(Some(Axis::Horizontal), false)
+    }
+    let mut app = launch_in(nsh_testing::windowed_root::<LocalLtrInRtlRadios>(), true);
+    let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert!(bounds("role:radio[Plus]").left() > bounds("role:radio[Free]").left());
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+}
+
+#[test]
+fn local_rtl_vertical_radio_group_keeps_up_and_down_and_ignores_left_and_right() {
+    #[component]
+    fn LocalRtlVerticalRadios() -> impl IntoElement {
+        local_direction_radios(Some(Axis::Vertical), true)
+    }
+    let mut app = launch_in(
+        nsh_testing::windowed_root::<LocalRtlVerticalRadios>(),
+        false,
+    );
+    app.press_key("tab").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+}

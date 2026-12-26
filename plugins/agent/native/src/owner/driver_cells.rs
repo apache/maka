@@ -28,7 +28,7 @@ use futures_util::future::BoxFuture;
 use maka_agent_engine::{
     RunError,
     cleanup::Evidence,
-    ports::{CellObservation, CellPorts},
+    ports::{CellObservation, CellPorts, HistoricalCellPort},
 };
 use maka_agent_facts::{
     artifact::{PublishedArtifact, ToolReturn},
@@ -50,7 +50,7 @@ use maka_agent_state::{
     Change, ContentBlob, Head, artifacts::ArtifactStore, cells::CellsStore, fold::tool_key,
 };
 use maka_capabilities::call::Identity;
-use maka_host_runtime::application::NativeRequest;
+use maka_host_runtime::application::{NativeRequest, NativeServices};
 use maka_plugin_core::operation::{OperationCleanup, OperationReply, Receipt};
 use maka_tools::{
     CellChange, CellContent, CellFuture, CellPersistence, ChildToolOutput, CodeCells, CodeExecutor,
@@ -289,6 +289,19 @@ impl RunCells {
     pub(super) fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
         self.workers.original_cleanup_signals()
     }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let publications = self
+            .publications
+            .lock()
+            .map(|publications| !publications.is_empty())
+            .unwrap_or(true);
+        let closures = self
+            .closures
+            .lock()
+            .map(|closures| !closures.is_empty())
+            .unwrap_or(true);
+        publications || closures
+    }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         self.coordinator.cancel();
         self.close_original_workers();
@@ -308,19 +321,9 @@ impl RunCells {
             .cloned()
             .collect();
         for original in publications {
-            if original.admission {
-                let _settling = original.settling.lock().await;
-                // This caller has ended. A barrier-confirmed absent T1 must not be revived as fresh permission.
-                self.observe_original(&original.changes)
-                    .await
-                    .map_err(RunError::Tool)?;
-                self.release_publication(&original)
-                    .map_err(RunError::Tool)?;
-            } else {
-                self.settle_publication(&original)
-                    .await
-                    .map_err(RunError::Tool)?;
-            }
+            self.settle_publication(&original)
+                .await
+                .map_err(RunError::Tool)?;
         }
         let closures: Vec<_> = self
             .closures
@@ -579,8 +582,9 @@ impl RunCells {
         original: &OriginalPublication,
     ) -> Result<PublicationOutcome, ToolError> {
         let mut settling = original.settling.lock().await;
+        let mut resubmitted = false;
         loop {
-            match &*settling {
+            let attempted = match &*settling {
                 PublicationState::Settled(outcome) => {
                     let outcome = outcome.clone();
                     self.release_publication(original)?;
@@ -604,22 +608,32 @@ impl RunCells {
                     self.release_publication(original)?;
                     return Ok(outcome);
                 }
-                PublicationState::Pending { attempted: true } => {
-                    if let Some(sequence) = self.observe_original(&original.changes).await? {
-                        let outcome = PublicationOutcome::Published { sequence };
-                        *settling = PublicationState::Settled(outcome.clone());
-                        self.release_publication(original)?;
-                        return Ok(outcome);
-                    }
+                PublicationState::Pending { attempted } => *attempted,
+            };
+            if attempted {
+                if let Some(sequence) = self.observe_original(&original.changes).await? {
+                    let outcome = PublicationOutcome::Published { sequence };
+                    *settling = PublicationState::Settled(outcome.clone());
+                    self.release_publication(original)?;
+                    return Ok(outcome);
                 }
-                PublicationState::Pending { attempted: false } => {}
+                if !original.admission {
+                    if resubmitted {
+                        return Err(persistence(
+                            "Original Cell publication outcome remains unknown",
+                        ));
+                    }
+                    resubmitted = true;
+                }
             }
             if original.admission {
-                return Err(persistence(
-                    "An ended Cell observer cannot re-admit original work",
-                ));
+                let outcome = PublicationOutcome::Rejected {
+                    message: "An ended Cell observer cannot re-admit original work".into(),
+                };
+                *settling = PublicationState::Settled(outcome.clone());
+                self.release_publication(original)?;
+                return Ok(outcome);
             }
-            // A previous attempt is retried only after its original FIFO proved no commit.
             *settling = PublicationState::Pending { attempted: true };
             let committed = match &original.local {
                 Some(local) => {
@@ -770,16 +784,18 @@ impl RunCells {
             .children
             .get(&operation)
             .ok_or_else(|| persistence("Cell child not recorded"))?;
-        let classified_error = crate::tools::workspace_operation_is_error(&reply);
+        let recovered = crate::tools::recovered_operation(&reply);
         let (recorded, material) = maka_agent_state::operation::prepare_reply(reply)
             .await
             .map_err(persistence)?;
         let observed_same = child.reference.as_ref() == Some(&recorded.reference)
             && child.reply.as_ref() == Some(&recorded);
-        let host_result = match classified_error {
-            Some(is_error) if child.provider_result.is_none() => {
-                let blob = maka_agent_state::operation::recovered_cell_return(&recorded, is_error)
-                    .map_err(persistence)?;
+        let host_result = match recovered {
+            Some((is_error, projection)) if child.provider_result.is_none() => {
+                let blob = maka_agent_state::operation::recovered_cell_return(
+                    &recorded, is_error, projection,
+                )
+                .map_err(persistence)?;
                 Some((is_error, blob))
             }
             _ => None,
@@ -941,14 +957,13 @@ impl RunCells {
             )
             .await
             .map_err(persistence)?;
-        let selected = selection
-            .selected_service(&self.owner.services, &self.owner.tool_basis, &child.name)
+        let Some(selected) = self
+            .owner
+            .child_service(&selection, &canonical, child)
             .map_err(ToolError::OutcomeUnknown)?
-            .ok_or_else(|| {
-                ToolError::OutcomeUnknown(
-                    "Cell child has no original selected native service".into(),
-                )
-            })?;
+        else {
+            return Ok(None);
+        };
         let operation_id = child_operation(cell, operation);
         let request = Arc::new(
             selected
@@ -968,20 +983,18 @@ impl RunCells {
             .map_err(persistence)?
             .push(request.clone());
         let result = async {
-            let id = crate::tools::operation_uuid(execution, &operation_id);
-            let intent = request
-                .lookup_intent(id)
-                .map_err(persistence)?
-                .await
-                .map_err(persistence)?
-                .ok_or_else(|| {
-                    ToolError::OutcomeUnknown("Original Cell CallerIntent is unavailable".into())
-                })?;
-            if intent.reference.operation != id
-                || child
-                    .reference
-                    .as_ref()
-                    .is_some_and(|reference| reference != &intent.reference)
+            let Some(intent) = child_intent(&request, execution, &operation_id).await? else {
+                if unbound_external_child(&canonical, child) {
+                    return Ok(None);
+                }
+                return Err(ToolError::OutcomeUnknown(
+                    "Original Cell CallerIntent is unavailable".into(),
+                ));
+            };
+            if child
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference != &intent.reference)
                 || child
                     .reply
                     .as_ref()
@@ -1155,6 +1168,8 @@ impl RunCells {
             at: self.now(),
             fact,
         };
+        let mut retained: Option<Arc<OriginalPublication>> = None;
+        let mut resubmitted = false;
         loop {
             // A risk decision never permits this old script to resume; nor may
             // its late observer reintroduce a second blocker for the same Cell.
@@ -1167,10 +1182,16 @@ impl RunCells {
                 if original.fact != change.fact {
                     return Err(persistence("Cell quarantine identity conflict"));
                 }
+                if let Some(original) = retained.take() {
+                    self.release_publication(&original)?;
+                }
                 return Ok(());
             }
             let view = self.access.original_frontier().await.map_err(persistence)?;
             if view.terminal.is_some() {
+                if let Some(original) = retained.take() {
+                    self.release_publication(&original)?;
+                }
                 return Ok(());
             }
             match self
@@ -1183,7 +1204,12 @@ impl RunCells {
                 )
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    if let Some(original) = retained.take() {
+                        self.release_publication(&original)?;
+                    }
+                    return Ok(());
+                }
                 Err(error)
                     if matches!(
                         error.underlying(),
@@ -1199,15 +1225,32 @@ impl RunCells {
                             | maka_event_log::StoreError::OperationUnknown
                     ) =>
                 {
-                    let original =
-                        self.retain_publication(vec![change.clone()], vec![], vec![], true, None)?;
+                    let original = match retained.clone() {
+                        Some(original) => original,
+                        None => {
+                            let original = self.retain_publication(
+                                vec![change.clone()],
+                                vec![],
+                                vec![],
+                                true,
+                                None,
+                            )?;
+                            retained = Some(original.clone());
+                            original
+                        }
+                    };
                     match self.observe_original(&original.changes).await? {
                         Some(_) => {
                             self.release_publication(&original)?;
                             return Ok(());
                         }
                         None => {
-                            self.release_publication(&original)?;
+                            if resubmitted {
+                                return Err(persistence(
+                                    "Cell quarantine publication outcome remains unknown",
+                                ));
+                            }
+                            resubmitted = true;
                             continue;
                         }
                     }
@@ -1298,10 +1341,12 @@ impl RunCells {
     }
     async fn publish_vm_gone(&self, original: &VmPublication) -> Result<(), ToolError> {
         let retained = original.batch.lock().map_err(persistence)?.clone();
-        let replay = if let Some((changes, _)) = retained {
+        let mut resubmitted = false;
+        let mut replay = if let Some((changes, _)) = retained {
             if self.observe_original(&changes).await?.is_some() {
                 return Ok(());
             }
+            resubmitted = true;
             // After the original writer proves no commit, resample the children
             // before late publication. The retained snapshot may have lost a head race.
             true
@@ -1430,7 +1475,16 @@ impl RunCells {
                 {
                     match self.observe_original(&changes).await? {
                         Some(_) => return Ok(()),
-                        None => continue,
+                        None => {
+                            if resubmitted {
+                                return Err(persistence(
+                                    "Original VM closure publication outcome remains unknown",
+                                ));
+                            }
+                            resubmitted = true;
+                            replay = true;
+                            continue;
+                        }
                     }
                 }
                 Err(error) => return Err(persistence(error)),
@@ -1459,34 +1513,11 @@ impl RunCells {
                 .clone()?;
             return Ok(true);
         }
-        let Some(vm) = &canonical.vm else {
+        let Some(binding) =
+            original_vm_binding(&self.cells, &self.access.execution().session_id, canonical)
+                .await?
+        else {
             return Ok(false);
-        };
-        let bytes = self
-            .cells
-            .content(
-                &self.access.execution().session_id,
-                canonical.id,
-                vm.descriptor.clone(),
-            )
-            .await
-            .map_err(persistence)?;
-        let descriptor: Value = match tokio::task::spawn_blocking(move || {
-            serde_json::from_slice(&bytes)
-        })
-        .await
-        .map_err(persistence)?
-        {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(cell=%canonical.id,%error,"Original Cell VM descriptor cannot be decoded");
-                return Ok(false);
-            }
-        };
-        let binding = maka_code_runtime::VmBinding {
-            runtime: vm.runtime.clone(),
-            version: vm.version,
-            descriptor,
         };
         match self.executor.observe_binding(&binding).await {
             maka_code_runtime::RuntimeVmObservation::Gone(proof) => {
@@ -1780,6 +1811,8 @@ impl NativeCellPort {
                 self.run.owned.lock().map_err(persistence)?.insert(*cell);
             }
         }
+        let mut retained: Option<Arc<OriginalPublication>> = None;
+        let mut resubmitted = false;
         loop {
             let view = self
                 .run
@@ -1792,11 +1825,19 @@ impl NativeCellPort {
                 || view.stopped
                 || view.terminal.is_some()
             {
+                if let Some(original) = retained.take() {
+                    self.run.release_publication(&original)?;
+                }
                 return Err(ToolError::Failed("Cell admission is stopped".into()));
             }
-            view.check_effect_admission().map_err(|error| {
-                ToolError::Failed(format!("Cell admission is quarantined: {error}"))
-            })?;
+            if let Err(error) = view.check_effect_admission() {
+                if let Some(original) = retained.take() {
+                    self.run.release_publication(&original)?;
+                }
+                return Err(ToolError::Failed(format!(
+                    "Cell admission is quarantined: {error}"
+                )));
+            }
             match self
                 .run
                 .state
@@ -1808,7 +1849,12 @@ impl NativeCellPort {
                 )
                 .await
             {
-                Ok(commit) => return Ok(commit.head.revision),
+                Ok(commit) => {
+                    if let Some(original) = retained.take() {
+                        self.run.release_publication(&original)?;
+                    }
+                    return Ok(commit.head.revision);
+                }
                 Err(error)
                     if matches!(
                         error.underlying(),
@@ -1824,20 +1870,32 @@ impl NativeCellPort {
                             | maka_event_log::StoreError::OperationUnknown
                     ) =>
                 {
-                    let original = self.run.retain_publication(
-                        changes.clone(),
-                        contents.clone(),
-                        vec![],
-                        true,
-                        None,
-                    )?;
+                    let original = match retained.clone() {
+                        Some(original) => original,
+                        None => {
+                            let original = self.run.retain_publication(
+                                changes.clone(),
+                                contents.clone(),
+                                vec![],
+                                true,
+                                None,
+                            )?;
+                            retained = Some(original.clone());
+                            original
+                        }
+                    };
                     match self.run.observe_original(&original.changes).await? {
                         Some(revision) => {
                             self.run.release_publication(&original)?;
                             return Ok(revision);
                         }
                         None => {
-                            self.run.release_publication(&original)?;
+                            if resubmitted {
+                                return Err(persistence(
+                                    "Cell admission publication outcome remains unknown",
+                                ));
+                            }
+                            resubmitted = true;
                             continue;
                         }
                     }
@@ -1889,13 +1947,25 @@ impl NativeCellPort {
             operation,
             input,
         };
+        let mut retained: Option<Arc<OriginalPublication>> = None;
+        let mut resubmitted = false;
         loop {
             if self.admission_closed.is_cancelled() || !self.run.cleanup.confirmed() {
+                if let Some(original) = retained.take() {
+                    self.run
+                        .release_publication(&original)
+                        .map_err(ChildAdmissionCommitError::Other)?;
+                }
                 return Err(ChildAdmissionCommitError::PolicyRejected(
                     "Cell admission is stopped".into(),
                 ));
             }
             if let Err(reason) = self.run.access.check_owner_live() {
+                if let Some(original) = retained.take() {
+                    self.run
+                        .release_publication(&original)
+                        .map_err(ChildAdmissionCommitError::Other)?;
+                }
                 return Err(ChildAdmissionCommitError::LifecycleClosed(reason));
             }
             match self
@@ -1910,6 +1980,11 @@ impl NativeCellPort {
                 .await
             {
                 Ok(maka_agent_state::CellChildAdmissionOutcome::Committed(commit)) => {
+                    if let Some(original) = retained.take() {
+                        self.run
+                            .release_publication(&original)
+                            .map_err(ChildAdmissionCommitError::Other)?;
+                    }
                     return Ok(commit
                         .facts
                         .last()
@@ -1917,6 +1992,11 @@ impl NativeCellPort {
                         .unwrap_or(commit.head.revision));
                 }
                 Ok(maka_agent_state::CellChildAdmissionOutcome::Rejected(reason)) => {
+                    if let Some(original) = retained.take() {
+                        self.run
+                            .release_publication(&original)
+                            .map_err(ChildAdmissionCommitError::Other)?;
+                    }
                     return Err(ChildAdmissionCommitError::PolicyRejected(reason));
                 }
                 Err(error)
@@ -1926,10 +2006,23 @@ impl NativeCellPort {
                             | maka_event_log::StoreError::OperationUnknown
                     ) =>
                 {
-                    let original = self
-                        .run
-                        .retain_publication(changes.clone(), contents.clone(), vec![], true, None)
-                        .map_err(ChildAdmissionCommitError::Other)?;
+                    let original = match retained.clone() {
+                        Some(original) => original,
+                        None => {
+                            let original = self
+                                .run
+                                .retain_publication(
+                                    changes.clone(),
+                                    contents.clone(),
+                                    vec![],
+                                    true,
+                                    None,
+                                )
+                                .map_err(ChildAdmissionCommitError::Other)?;
+                            retained = Some(original.clone());
+                            original
+                        }
+                    };
                     match self
                         .run
                         .observe_original(&original.changes)
@@ -1943,9 +2036,12 @@ impl NativeCellPort {
                             return Ok(revision);
                         }
                         None => {
-                            self.run
-                                .release_publication(&original)
-                                .map_err(ChildAdmissionCommitError::Other)?;
+                            if resubmitted {
+                                return Err(ChildAdmissionCommitError::Other(persistence(
+                                    "Cell child admission publication outcome remains unknown",
+                                )));
+                            }
+                            resubmitted = true;
                             continue;
                         }
                     }
@@ -2248,7 +2344,7 @@ impl NativeCellPort {
         let PreparedChildReturn {
             blob,
             value,
-            tool_provider_images,
+            projected_images,
             is_error,
             observed,
             material,
@@ -2322,20 +2418,20 @@ impl NativeCellPort {
         match value {
             ToolOutput::Operation(reply) => operation_output_with_images(
                 *reply,
-                tool_provider_images.map(OperationImageProjection::Prepared),
+                projected_images.map(OperationImageProjection::Prepared),
             ),
             value => Ok(ChildToolOutput::from(value)),
         }
     }
 }
 
-pub(super) enum ToolProviderImageProjection {
+pub(super) enum ProjectedImages {
     Ready(Vec<maka_agent_facts::tool_output::ImageOutput>),
     Failed,
 }
 
 pub(super) enum OperationImageProjection {
-    Prepared(ToolProviderImageProjection),
+    Prepared(ProjectedImages),
     Stored(maka_agent_facts::tool_output::OperationProjection),
 }
 
@@ -2345,9 +2441,9 @@ fn is_tool_provider_call(reply: &OperationReply) -> bool {
         && reply.reference.method == "callTool"
 }
 
-fn extract_tool_provider_images(
+fn extract_projected_images(
     projection: &maka_agent_facts::tool_output::DurableToolProjection,
-) -> Option<ToolProviderImageProjection> {
+) -> Option<ProjectedImages> {
     use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
     match projection {
         DurableToolProjection::Content { parts } => {
@@ -2358,9 +2454,9 @@ fn extract_tool_provider_images(
                     _ => None,
                 })
                 .collect();
-            Some(ToolProviderImageProjection::Ready(images))
+            Some(ProjectedImages::Ready(images))
         }
-        DurableToolProjection::Failure => Some(ToolProviderImageProjection::Failed),
+        DurableToolProjection::Failure => Some(ProjectedImages::Failed),
         _ => None,
     }
 }
@@ -2368,7 +2464,7 @@ fn extract_tool_provider_images(
 pub(super) struct PreparedChildReturn {
     pub(super) blob: ContentBlob,
     value: ToolOutput,
-    tool_provider_images: Option<ToolProviderImageProjection>,
+    projected_images: Option<ProjectedImages>,
     pub(super) is_error: bool,
     pub(super) observed: Option<maka_agent_facts::operation::RecordedOperationReply>,
     pub(super) material: Option<ContentBlob>,
@@ -2404,13 +2500,14 @@ pub(super) fn prepare_child_return(
         })
         .collect();
     let is_error = normalized.is_error;
-    let (blob, value, tool_provider_images, observed, material) = match normalized.output {
+    let (blob, value, projected_images, observed, material) = match normalized.output {
         ToolOutput::Operation(reply) => {
-            let tool_provider_images = if is_tool_provider_call(&reply) {
-                extract_tool_provider_images(&normalized.projection)
-            } else {
-                None
-            };
+            let projected_images =
+                if is_tool_provider_call(&reply) || crate::tools::computer::is_call(&reply) {
+                    extract_projected_images(&normalized.projection)
+                } else {
+                    None
+                };
             let (recorded, material) =
                 maka_agent_state::operation::record_reply((*reply).clone()).map_err(persistence)?;
             let blob = ContentBlob::json(&ToolReturn {
@@ -2428,7 +2525,7 @@ pub(super) fn prepare_child_return(
             (
                 blob,
                 ToolOutput::Operation(reply),
-                tool_provider_images,
+                projected_images,
                 Some(recorded),
                 material,
             )
@@ -2450,7 +2547,7 @@ pub(super) fn prepare_child_return(
     Ok(PreparedChildReturn {
         blob,
         value,
-        tool_provider_images,
+        projected_images,
         is_error,
         observed,
         material,
@@ -2590,6 +2687,28 @@ pub(super) fn operation_output_with_images(
             observation: Box::new(reply),
         });
     }
+    if crate::tools::computer::is_call(&reply) {
+        let images = match projection {
+            Some(OperationImageProjection::Prepared(images)) => Some(images),
+            Some(OperationImageProjection::Stored(
+                maka_agent_facts::tool_output::OperationProjection::Inline { projection },
+            )) => extract_projected_images(&projection),
+            Some(OperationImageProjection::Stored(_)) => None,
+            None => None,
+        };
+        return match images {
+            Some(ProjectedImages::Ready(images)) => {
+                let [image] = images
+                    .try_into()
+                    .map_err(|_| persistence("Expected one Computer frame"))?;
+                Ok(ChildToolOutput::computer_frame(Box::new(reply), image))
+            }
+            None => Ok(ChildToolOutput::from(ToolOutput::Operation(Box::new(
+                reply,
+            )))),
+            _ => Err(persistence("Invalid Computer frame projection")),
+        };
+    }
     if is_tool_provider_call(&reply) {
         let resolved_images = match projection {
             Some(OperationImageProjection::Prepared(images)) => Some(images),
@@ -2609,7 +2728,7 @@ pub(super) fn operation_output_with_images(
                 );
                 if has_images {
                     let resolved = stored.resolve(&reply).map_err(persistence)?;
-                    extract_tool_provider_images(&resolved)
+                    extract_projected_images(&resolved)
                 } else {
                     None
                 }
@@ -2637,7 +2756,7 @@ pub(super) fn operation_output_with_images(
                     Err(ToolError::Failed(message))
                 } else if !out.images.is_empty() {
                     match resolved_images {
-                        Some(ToolProviderImageProjection::Ready(images)) => {
+                        Some(ProjectedImages::Ready(images)) => {
                             if images.len() != out.images.len() {
                                 return Err(ToolError::Failed(
                                     "plugin tool returned invalid image output".into(),
@@ -2670,7 +2789,7 @@ pub(super) fn operation_output_with_images(
                                 images,
                             })
                         }
-                        Some(ToolProviderImageProjection::Failed) => Err(ToolError::Failed(
+                        Some(ProjectedImages::Failed) => Err(ToolError::Failed(
                             "plugin tool returned invalid image output".into(),
                         )),
                         None => Err(ToolError::OutcomeUnknown(
@@ -2786,6 +2905,187 @@ fn uncertain(error: &ToolError) -> bool {
             | ToolError::CleanupUnconfirmed(_)
             | ToolError::OperationCleanupUnconfirmed { .. }
     )
+}
+
+async fn original_vm_binding(
+    cells: &CellsStore,
+    session: &str,
+    cell: &CellView,
+) -> Result<Option<maka_code_runtime::VmBinding>, ToolError> {
+    let Some(vm) = &cell.vm else {
+        return Ok(None);
+    };
+    let bytes = cells
+        .content(session, cell.id, vm.descriptor.clone())
+        .await
+        .map_err(persistence)?;
+    let descriptor = match tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes))
+        .await
+        .map_err(persistence)?
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(cell=%cell.id,%error,"Original Cell VM descriptor cannot be decoded");
+            return Ok(None);
+        }
+    };
+    Ok(Some(maka_code_runtime::VmBinding {
+        runtime: vm.runtime.clone(),
+        version: vm.version,
+        descriptor,
+    }))
+}
+
+fn unbound_external_child(cell: &CellView, child: &CellChild) -> bool {
+    matches!(cell.owner, CellOwner::External { .. })
+        && child.reference.is_none()
+        && child.reply.is_none()
+        && child.local_result.is_none()
+        && child.provider_result.is_none()
+}
+
+async fn child_intent(
+    request: &NativeRequest,
+    execution: &ExecutionIdentity,
+    operation_id: &str,
+) -> Result<Option<maka_event_log::applications::intents::CallerIntent>, ToolError> {
+    let id = crate::tools::operation_uuid(execution, operation_id);
+    let intent = request
+        .lookup_intent(id)
+        .map_err(persistence)?
+        .await
+        .map_err(persistence)?;
+    if intent
+        .as_ref()
+        .is_some_and(|intent| intent.reference.operation != id)
+    {
+        return Err(ToolError::OutcomeUnknown(
+            "Cell CallerIntent differs from its original operation".into(),
+        ));
+    }
+    Ok(intent)
+}
+
+impl Owner {
+    fn child_service(
+        &self,
+        selection: &crate::tools::SelectionSnapshot,
+        cell: &CellView,
+        child: &CellChild,
+    ) -> Result<Option<(crate::tools::SelectedTool, NativeServices)>, String> {
+        let selected = selection.selected_service(&self.services, &self.tool_basis, &child.name)?;
+        if selected.is_some() {
+            return Ok(selected);
+        }
+        if unbound_external_child(cell, child)
+            && !selection.direct_only.contains(&child.name)
+            && !selection.internal_bindings.contains_key(&child.name)
+            && let Some(current) = self
+                .tools
+                .as_catalog()
+                .nested_prepared_definition(&child.name, child.semantics)
+            && selection.definitions.iter().any(|original| {
+                original.name == child.name && super::driver::same_tool_contract(original, current)
+            })
+        {
+            return Ok(None);
+        }
+        Err("Cell child has no original selected native service".into())
+    }
+
+    async fn confirm_child_gaps(&self, view: &RunView, cell: &CellView) -> Result<bool, RunError> {
+        if cell.children.is_empty() {
+            return Ok(true);
+        }
+        let selection = self
+            .selection_snapshot(&self.durable, view.run, &view.spec.tool_selection)
+            .await?;
+        let execution = ExecutionIdentity {
+            session_id: view.spec.session_id.clone(),
+            turn_id: view.spec.turn_id.clone(),
+            run_id: view.run,
+        };
+        for (&operation, child) in &cell.children {
+            if child.known() && child.physical_cleanup_confirmed() {
+                continue;
+            }
+            if !child.admitted || !unbound_external_child(cell, child) {
+                return Ok(false);
+            }
+            let services = match self.child_service(&selection, cell, child) {
+                Ok(Some((_, services))) => services,
+                Ok(None) => continue,
+                Err(diagnostic) => {
+                    tracing::warn!(cell=%cell.id, %operation, %diagnostic, "Original Cell child cannot be verified");
+                    return Ok(false);
+                }
+            };
+            let operation_id = child_operation(cell.id, operation);
+            let request = services
+                .request(
+                    Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                    self.stop.child_token(),
+                )
+                .map_err(ToolError::Failed)?;
+            let intent = child_intent(&request, &execution, &operation_id).await;
+            request
+                .finish()
+                .await
+                .map_err(ToolError::CleanupUnconfirmed)?;
+            if intent?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl HistoricalCellPort for Owner {
+    fn observe_interruption<'a>(
+        &'a self,
+        view: &'a RunView,
+        cell: &'a CellView,
+    ) -> BoxFuture<'a, Result<Option<CellInterruption>, RunError>> {
+        Box::pin(async move {
+            if view.spec.owner != self.run_owner() {
+                return Ok(None);
+            }
+            let Some(binding) =
+                original_vm_binding(&self.durable.cells(), &view.spec.session_id, cell).await?
+            else {
+                return Ok(None);
+            };
+            if binding.runtime != maka_code_runtime::JAVASCRIPT_VM {
+                return Ok(None);
+            }
+            let proof = match maka_code_runtime::observe_binding(&binding).await {
+                maka_code_runtime::RuntimeVmObservation::Gone(proof) => proof,
+                maka_code_runtime::RuntimeVmObservation::Alive => return Ok(None),
+                maka_code_runtime::RuntimeVmObservation::Unobservable { diagnostic } => {
+                    tracing::warn!(cell=%cell.id, %diagnostic, "Original Cell VM lifetime is unobservable");
+                    return Ok(None);
+                }
+            };
+            let Some(process) = proof.process() else {
+                return Ok(None);
+            };
+            if !self.confirm_child_gaps(view, cell).await? {
+                return Ok(None);
+            }
+            Ok(Some(CellInterruption {
+                cell: cell.id,
+                diagnostic: format!(
+                    "Original VM process is confirmed gone: {:?}",
+                    process.identity()
+                ),
+                children: cell.children.clone(),
+                prior_output: None,
+            }))
+        })
+    }
 }
 
 impl CellPorts for RunCells {

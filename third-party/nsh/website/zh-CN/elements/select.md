@@ -9,8 +9,10 @@ demo: el-select
 
 选择框从一组条目中选出一个值：一项设置、一个筛选条件、一个国家、一个时区。应用提供的触发元素打开列表，并按每种设备的习惯呈现：
 
-- 在桌面平台和桌面浏览器中，它是与触发元素一样宽的弹出层（应用的 `popupStyle` / `popupClass` 设置宽度时用它的，和 `gpui-component` 的 `menu_width` 一样），高度随行数增长，最多占满屏幕上的空间。在 macOS 上它盖在触发元素上打开，已选的行正好叠在触发元素上，所以已选的标题停在原处，和系统的弹出按钮一样（shadcn/ui 的 `item-aligned` 定位）；没有已选条目时它在触发元素下方打开。在 Windows、Linux 和浏览器中它在触发元素下方打开，和这些平台的下拉列表一样；`cover` 让它在每个桌面平台上都按同一种方式打开。键盘可以在条目间移动并选中一个。
+- 在桌面平台和桌面浏览器中，它是一个弹出层，至少和触发元素一样宽，并和标题最长的条目一样宽，高度随行数增长，两个方向都最多占满屏幕上的空间。`popupClass` / `popupStyle` 里的宽度可以改变它：`max-w-*` 限制它比触发元素宽出多少，`w-0` 让它和触发元素一样宽，`min-w-0` 加上一个宽度让它更窄。在 macOS 上它盖在触发元素上打开，已选的行正好叠在触发元素上，所以已选的标题停在原处，和系统的弹出按钮一样（shadcn/ui 的 `item-aligned` 定位）；没有已选条目时它在触发元素下方打开。在 Windows、Linux 和浏览器中它在触发元素下方打开，和这些平台的下拉列表一样；`cover` 让它在每个桌面平台上都按同一种方式打开。键盘可以在条目间移动并选中一个。
 - 在手机和平板上，它是屏幕底部、覆盖在背景层之上的 sheet。
+
+`presentation` 可以在任何设备上指定其中一种，供惯例与设备不同的宿主使用：`"popover"` 在手机和平板上也把列表锚定在触发元素处（例如沿用网页下拉列表习惯的移动网页），`"sheet"` 在桌面平台上也以 sheet 打开。默认的 `"auto"` 就是上面的方式。
 
 选择框负责行为：值（应用持有的，或它自己保存的）、打开状态、键盘、输入跳转、搜索、分组、高亮的行以及屏幕阅读器听到的内容。外观由应用决定：应用为触发元素、弹出层、列表、行、分组标题和搜索框设置样式，或者自己绘制行。
 
@@ -134,13 +136,13 @@ fn fruit_select() -> impl IntoElement {
 }
 ```
 
-`Select` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`select()` 创建一个选择框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.item_style(..)`），每个事件有一个监听方法（`.on_change(..)`）；`SelectItem::new(value, title)` 创建一个条目，可再用 `.disabled(..)` 和 `.group(..)`。
+`Select` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`select()` 创建一个选择框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.item_style(..)`），每个事件有一个监听方法（`.on_change(..)`）；`SelectItem::new(value, title)` 创建一个条目，可再用 `.keywords(..)`、`.disabled(..)` 和 `.group(..)`。
 
 <a id="items"></a>
 
 ## 条目
 
-`items` 是以数据形式给出的列表：每个条目有一个 `value`（在条目中唯一，选中它时值变为它）、一个 `title`（它的行显示的内容，也是搜索和输入跳转匹配的内容、屏幕阅读器读出的内容），以及可选的 `disabled` 和 `group`。相邻且 `group` 相同的条目组成一个分组，显示在以该名称为标题的分组标题下：
+`items` 是以数据形式给出的列表：每个条目有一个 `value`（在条目中唯一，选中它时值变为它）、一个 `title`（它的行显示的内容，也是搜索和输入跳转匹配的内容、屏幕阅读器读出的内容），以及可选的 `keywords`（搜索还会匹配的额外关键词，例如同义词或翻译后标题旁的英文名）、`disabled` 和 `group`。相邻且 `group` 相同的条目组成一个分组，显示在以该名称为标题的分组标题下：
 
 ```tsx
 <Select
@@ -206,7 +208,7 @@ fn fruit_select() -> impl IntoElement {
 
 ## 搜索
 
-`searchable` 在条目上方放一个搜索框：输入的内容按标题筛选条目（不区分大小写），没有匹配项的分组连同标题一起隐藏。高亮移到第一个匹配项，搜索框有键盘焦点时按键继续移动高亮，Return 选中它。`empty` 是没有任何匹配项时列表显示的内容：
+`searchable` 在条目上方放一个搜索框：输入的内容按标题和 `keywords` 筛选条目（不区分大小写），没有匹配项的分组连同标题一起隐藏。高亮移到第一个匹配项，搜索框有键盘焦点时按键继续移动高亮，Return 选中它。`empty` 是没有任何匹配项时列表显示的内容：
 
 ```tsx
 <Select
@@ -255,6 +257,20 @@ const split = (title: string, q: string) => {
 
 没有 `searchable` 时没有搜索框，也不会有搜索词筛选条目。
 
+<a id="header"></a>
+
+## 头部
+
+`header` 是应用放在搜索框和各行上方的元素：一个说明在选什么的标题，在触摸屏上尤其有用，因为那里的 sheet 会盖住触发元素。各行滚动时它保持不动。头部只放供阅读的内容：在桌面平台上键盘留在列表里，按 Tab 会关闭列表。
+
+```tsx
+<Select
+  items={cities}
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">城市</Text>}
+  trigger={trigger}
+/>
+```
+
 <a id="rows-the-app-draws"></a>
 
 ## 应用绘制的行
@@ -288,7 +304,7 @@ const split = (title: string, q: string) => {
 | `open` | `.open(..)` | `boolean` | 无 | 是否打开，由应用持有。 |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | 没有 `open` 时，初始是否打开。 |
 | `placeholder` | `.placeholder(..)` | `string` | 无 | 没有选中条目时触发元素显示的文字：终端里没有 `trigger` 时由触发元素显示，屏幕阅读器把它读作触发元素的值。 |
-| `searchable` | `.searchable(..)` | `boolean` | `false` | 条目上方的搜索框按标题筛选条目。 |
+| `searchable` | `.searchable(..)` | `boolean` | `false` | 条目上方的搜索框按标题和 `keywords` 筛选条目。 |
 | `searchPlaceholder` | `.search_placeholder(..)` | `string` | 无 | 搜索框的占位文字。 |
 | `searchAccessibilityLabel` | `.search_accessibility_label(..)` | `string` | 无 | 屏幕阅读器对搜索框的称呼：它搜索的是什么。 |
 | `searchTestID` | `.search_test_id(..)` | `string` | 无 | UI 测试查找搜索框所用的 id（`nsh/test` 的 `id:`），与 `testID` 指向选择框自己的视图一样。 |
@@ -298,7 +314,8 @@ const split = (title: string, q: string) => {
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 保持关闭：触发元素不接受按压和键盘焦点，并应用 `disabled:` 样式。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对它的称呼：这次选择是关于什么的。 |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述它的元素（错误或帮助文字），每次聚焦触发器时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
-| `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | 桌面：列表位于触发元素的哪一侧；只有另一侧放得下时放在另一侧。 |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | 列表的呈现方式：`"auto"` 在桌面平台上是弹出层、在手机和平板上是 sheet，`"popover"` 始终是触发元素处的弹出层，`"sheet"` 始终是底部 sheet 加背景层，与 [Menu](./menu.md) 的相同。打开时改变它，下次打开时生效。 |
+| `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | 作为弹出层时：列表位于触发元素的哪一侧；只有另一侧放得下时放在另一侧。 |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | 桌面：它如何与触发元素对齐。 |
 | `offset` | `.offset(..)` | `number` | `0` | 桌面：触发元素与列表之间的间距。 |
 | `margin` | `.margin(..)` | `number` | `0` | 桌面：它与安全区边缘保持的距离。 |
@@ -306,7 +323,8 @@ const split = (title: string, q: string) => {
 | `popupClass`、`popupStyle` | `.popup_class(..)`、`.popup_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 列表所在的弹出层（桌面）或 sheet（触摸屏）。 |
 | `popupStartingClass`、`popupStartingStyle` | `.popup_starting_class(..)`、`.popup_starting_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 桌面：弹出层第一帧的外观，叠加在它自己的外观之上：它的过渡从这里开始。 |
 | `popupEndingClass`、`popupEndingStyle` | `.popup_ending_class(..)`、`.popup_ending_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 桌面：弹出层关闭后的外观，叠加在它自己的外观之上：过渡播放期间它会保留。 |
-| `backdropClass`、`backdropStyle` | `.backdrop_class(..)`、`.backdrop_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 触摸屏：sheet 后面的背景层。 |
+| `popupMacos`、`popupWindows` | `.popup_macos(..)`、`.popup_windows(..)` | `MacOSProps`、`WindowsProps` | 无 | 弹出层（或 sheet）在该平台的视图属性，写法同视图的 `macos` / `windows`：`backdrop` 给它系统材质，macOS 上如 `{ material: "menu", blending: "behindWindow" }`，Windows 11 上如 `{ material: "blur" }`。弹出层的背景要半透明或不设，材质才看得见。 |
+| `backdropClass`、`backdropStyle` | `.backdrop_class(..)`、`.backdrop_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 作为 sheet 时：它后面的背景层。 |
 | `listClass`、`listStyle` | `.list_class(..)`、`.list_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 列表，即这些行所在的滚动视图。 |
 | `itemClass`、`itemStyle` | `.item_class(..)`、`.item_style(..)` | `string`、`StyleProp<TextStyle>` | 无 | 每个条目的行（文字样式由条目标题继承）：高亮时应用 `focus:`，选中时应用 `selected:`，禁用时应用 `disabled:`。 |
 | `groupClass`、`groupStyle` | `.group_class(..)`、`.group_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 每个分组的标题。 |
@@ -315,6 +333,7 @@ const split = (title: string, q: string) => {
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | 无 | 清除按钮的内容：一个叉号、一个图标。 |
 | `clearButtonAccessibilityLabel` | `.clear_button_accessibility_label(..)` | `string` | 无 | 屏幕阅读器对清除按钮的称呼。 |
 | `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 按下时打开列表的元素；列表依它定位。 |
+| `header` | `.header(..)` | `JSX.Element` | 无 | 弹出层或 sheet 在搜索框和各行上方显示的内容：一个标题。 |
 | `empty` | `.empty(..)` | `JSX.Element` | 无 | 没有任何条目显示时（搜索没有匹配项）列表显示的内容。 |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | 无 | 由应用根据条目本身绘制的条目行（状态是行的类）；不提供时显示条目的标题。 |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | 无 | 由应用绘制的分组标题；不提供时显示分组名称。 |
@@ -331,6 +350,7 @@ const split = (title: string, q: string) => {
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | 列表打开或关闭了，附带原因。设置 `open` 以跟随它。 |
 | `onOpen` | `.on_open(\|\| ..)` | 列表已显示；作为 sheet 时，在它完全进入之后。 |
 | `onClose` | `.on_close(\|\| ..)` | 列表已消失；作为 sheet 时，在它完全离开之后。应用关闭它时也会触发。 |
+| `onPosition` | `.on_position(\|e\| ..)` | 以弹出层呈现时：弹出层已放置：`placement`（它所在的一侧）、`bounds`（它的框）、`available`（那一侧的空间）。 |
 | `onCancel` | `.on_cancel(\|\| ..)` | 用户没有选择就关闭了列表（Escape 或返回、外部按压或按下背景层）。 |
 
 它们按这个顺序到来：选择时先是 `onChange`，没有选择就关闭时先是 `onCancel`，然后是 `onOpenChange`，列表显示或消失之后是 `onOpen` 或 `onClose`。
@@ -341,7 +361,7 @@ const split = (title: string, q: string) => {
 
 | 类型 | 成员 | 说明 |
 |---|---|---|
-| `SelectItem` | `value: string`、`title: string`、`disabled?: boolean`、`group?: string` | `items` 中的一个条目。 |
+| `SelectItem` | `value: string`、`title: string`、`keywords?: string[]`、`disabled?: boolean`、`group?: string` | `items` 中的一个条目。 |
 | `SelectEntry` | `value`、`title`、`disabled`、`group?`（条目的）、`index: number` | `renderItem` 收到的内容：条目本身和它在 `items` 中的序号，从不包含状态（状态是行的 `focus:`、`selected:` 和 `disabled:`）。 |
 | `SelectGroup` | `title: string` | `renderGroup` 收到的内容：分组的 `group`。 |
 
@@ -357,13 +377,14 @@ const split = (title: string, q: string) => {
 | 清除按钮 | 选择框的视图，触发元素之后（`cleanable`，有选中条目时） | `clearButtonClass`、`clearButtonStyle`；内容 `clearButton` |
 | 弹出层或 sheet | 位于所有内容之上，在触发元素处（桌面）或屏幕底部（触摸屏） | `popupClass`、`popupStyle` |
 | 背景层 | sheet 后面（触摸屏） | `backdropClass`、`backdropStyle` |
-| 搜索框 | 弹出层中的第一个（`searchable`） | `searchClass`、`searchStyle`、`searchPlaceholder`、`searchAccessibilityLabel`、`searchTestID` |
+| 头部 | 弹出层中的第一个（`header`） | 应用自己的元素 |
+| 搜索框 | 弹出层中，头部之后（`searchable`） | `searchClass`、`searchStyle`、`searchPlaceholder`、`searchAccessibilityLabel`、`searchTestID` |
 | 列表 | 弹出层中，搜索框之后 | `listClass`、`listStyle` |
 | 分组标题 | 列表中，分组的条目之前 | `groupClass`、`groupStyle`、`renderGroup` |
 | 条目的行 | 列表中 | `itemClass`、`itemStyle`、`renderItem`（其中用 `group-focus:`、`group-selected:`、`group-disabled:`，`itemClass` 里加 `group`） |
 | 空状态 | 弹出层中，没有条目显示时 | 它自己的元素（`empty`） |
 
-弹出层是一列：它的高度随搜索框和各行变化，列表在其中滚动。不加限制时，弹出层受触发器那一侧的空间约束：它开在能完整放下的一侧（两侧都放不下时开在空间更大的一侧），并且不会高过那一侧的空间。在 `popupClass` 上加 `max-h-*` 则改由它来封顶：弹出层在哪一侧都最多这么高，并按这个高度选择开在哪一侧，但不再受那一侧空间的约束，所以封顶的高度要低于小窗口能留出的空间。
+弹出层是一列：它的高度随头部、搜索框和各行变化，列表在其中滚动。不加限制时，弹出层受触发器那一侧的空间约束：它开在能完整放下的一侧（两侧都放不下时开在空间更大的一侧），并且不会高过那一侧的空间。在 `popupClass` 上加 `max-h-*` 则改由它来封顶：弹出层在哪一侧都最多这么高，并按这个高度选择开在哪一侧，但不再受那一侧空间的约束，所以封顶的高度要低于小窗口能留出的空间。
 
 <a id="keyboard"></a>
 
@@ -390,7 +411,7 @@ const split = (title: string, q: string) => {
 
 | | 桌面平台和桌面浏览器 | 手机和平板 |
 | --- | --- | --- |
-| 列表 | 在 macOS 上是盖在触发元素上的弹出层，已选的行在它上面（没有已选条目时在它下方），在 Windows、Linux 和浏览器中在触发元素下方（由 `cover` 选择），与触发元素一样宽，除非 `popupStyle` 设置了宽度，高度随行数增长，最多占满屏幕上的空间 | 屏幕底部、覆盖在背景层之上的 sheet，高度随行数增长，最高到状态栏 |
+| 列表 | 在 macOS 上是盖在触发元素上的弹出层，已选的行在它上面（没有已选条目时在它下方），在 Windows、Linux 和浏览器中在触发元素下方（由 `cover` 选择），至少与触发元素一样宽，并和标题最长的条目一样宽（除非 `popupStyle` / `popupClass` 设置了宽度），高度随行数增长，最多占满屏幕上的空间 | 屏幕底部、覆盖在背景层之上的 sheet，高度随行数增长，最高到状态栏 |
 | 关闭 | 一次选择、Escape、外部按压（按压继续作用于指针下的元素） | 一次选择、背景层、Android 返回键 |
 | 搜索 | 列表打开时搜索框获得键盘焦点 | 按下搜索框时键盘弹出 |
 | 选择 | 鼠标键按下时就选中，搜索框保持键盘焦点 | 轻点 |

@@ -23,10 +23,13 @@ pub(crate) mod channels;
 mod connections;
 pub mod contract;
 mod credential;
+pub mod dictation;
+pub mod model_shares;
 pub mod network;
 pub mod preferences;
 mod service;
 mod setup;
+mod shell_candidates;
 pub mod storage;
 pub mod usage;
 mod usage_cache;
@@ -65,6 +68,15 @@ pub fn provide_with_configuration_root(
     catalog: Arc<maka_providers::catalog::Catalog>,
     configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
 ) -> Result<(), String> {
+    provide_with_resources(registry, catalog, configuration_root, None)
+}
+
+pub fn provide_with_resources(
+    registry: &mut NativeRegistry,
+    catalog: Arc<maka_providers::catalog::Catalog>,
+    configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
+    model_shares: Option<Arc<dyn model_shares::ModelShareNetwork>>,
+) -> Result<(), String> {
     for (implementation, export, contract) in [
         (IMPLEMENTATION, EXPORT, contract::contract()),
         ("maka.settings.setup", "Setup", contract::setup_contract()),
@@ -76,12 +88,14 @@ pub fn provide_with_configuration_root(
     ] {
         let catalog = catalog.clone();
         let injected = configuration_root.clone();
+        let model_shares = model_shares.clone();
         registry.insert(
             implementation.into(),
             Arc::new(move |context, input| {
                 let contract = contract.clone();
                 let catalog = catalog.clone();
                 let injected = injected.clone();
+                let model_shares = model_shares.clone();
                 Box::pin(async move {
                     let opened = async {
                         let configuration: Configuration = serde_json::from_value(input)
@@ -107,6 +121,7 @@ pub fn provide_with_configuration_root(
                             configuration: store,
                             log: persistence.store().clone(),
                             storage_tracker_root_id,
+                            model_shares,
                             channel_deployment: Arc::new(channels::DeploymentIndex::new(
                                 persistence.plan(),
                             )),

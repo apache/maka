@@ -40,6 +40,16 @@ mount(
 
 /// The first frame of `app` on `os`.
 fn first_frame_of(app: &str, tag: &str, os: Os, idiom: Idiom) -> Vec<MountItem> {
+    first_frame_in(app, tag, os, idiom, Default::default())
+}
+
+fn first_frame_in(
+    app: &str,
+    tag: &str,
+    os: Os,
+    idiom: Idiom,
+    context: nsh_engine::EngineContext,
+) -> Vec<MountItem> {
     let dir = std::env::temp_dir().join(format!(
         "nsh-platform-{}-{tag}-{}-{idiom:?}",
         std::process::id(),
@@ -80,7 +90,7 @@ fn first_frame_of(app: &str, tag: &str, os: Os, idiom: Idiom) -> Vec<MountItem> 
         cache: nsh_engine::CacheOptions::off(),
         storage: None,
         clock: Default::default(),
-        context: Default::default(),
+        context,
         pinned: Default::default(),
         clipboard: None,
         host: Default::default(),
@@ -95,6 +105,31 @@ fn first_frame_of(app: &str, tag: &str, os: Os, idiom: Idiom) -> Vec<MountItem> 
     rx.recv_timeout(Duration::from_secs(5))
         .expect("first frame")
         .items
+}
+
+#[test]
+fn desktop_launch_matches_the_second_instance_payload() {
+    use nsh_core::single_instance::SecondInstance;
+
+    let launch = SecondInstance::new(vec!["--open".into(), "a b.txt".into()], "/home/u");
+    let items = first_frame_in(
+        r#"
+        import { Application, Window } from "nsh/desktop";
+        import { mount, Text } from "nsh";
+        Application.launch().args.pop();
+        mount(() => <Window id="main"><Text>{JSON.stringify(Application.launch())}</Text></Window>);
+    "#,
+        "launch",
+        Os::Linux,
+        Idiom::Desktop,
+        nsh_engine::EngineContext::default().with(launch.clone()),
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. }
+        if serde_json::from_str::<serde_json::Value>(&text.text).ok() == Some(launch.to_json())))
+    );
 }
 
 /// The first frame's texts and accessibility labels and hints on `os`.
@@ -903,6 +938,7 @@ fn a_window_resize_is_reported_after_its_layout() {
     };
     let engine =
         Engine::start_with(config, || ApproxTextEngine, RootResizeSink(tx), |_| {}).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let next = || rx.recv_timeout(Duration::from_secs(5)).expect("a message");
     // The tools window (the one in the main window) and its view.
     let mut window: Option<NodeId> = None;
@@ -1182,7 +1218,7 @@ fn macos_props_apply_on_macos_through_the_mount() {
 const GLASS_APP: &str = r#"import { mount, View } from "nsh";
 
 mount(() => (
-  <View>
+  <View style={{ glassContainerSpacing: 16 }}>
     <View style={{ backdropFilter: "blur(20px)", glassEffect: "clear interactive" }} />
     <View style={{ backdropFilter: "blur(20px)", glassEffect: "regular" }} />
   </View>
@@ -1194,12 +1230,16 @@ mount(() => (
 #[test]
 fn interactive_glass_reaches_ios_through_the_mount() {
     use nsh_core::GlassEffect;
-    let glass = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
+    let styles = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
         .into_iter()
         .filter_map(|item| match item {
             MountItem::ViewStyle { style, .. } => Some(*style),
             _ => None,
         })
+        .collect::<Vec<_>>();
+    assert!(styles.iter().any(|s| s.glass_container_spacing.0 == 16.0));
+    let glass = styles
+        .iter()
         .filter(|style| style.glass_effect != GlassEffect::None)
         .map(|style| (style.glass_effect, style.glass_interactive))
         .collect::<Vec<_>>();
@@ -1771,4 +1811,538 @@ mount(() => (
         "{texts2:?}"
     );
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// A window an app opened: its id, its root node and what it set
+/// `close_on_press` to.
+type OpenedWindow = (String, nsh_core::NodeId, Option<bool>);
+
+/// Starts `app`, whose windows each show a `ClosePresses` and count the
+/// close presses their JS listener hears (`js <window id> <count>`), and
+/// gives the windows.
+/// `ready` is the text that shows last.
+fn windows_hearing_close_presses(
+    app: &str,
+    ready: &str,
+) -> (
+    Engine,
+    crossbeam_channel::Receiver<nsh_core::MountBatch>,
+    Vec<OpenedWindow>,
+) {
+    use nsh_core::desktop::DesktopCommand;
+    let (engine, rx) = crate::components::start_with(
+        app,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut windows: Vec<OpenedWindow> = Vec::new();
+    let mut shown = false;
+    for b in crate::components::settle(&rx) {
+        shown |= crate::components::shows(&b, ready);
+        for item in b.items {
+            let MountItem::Command {
+                id,
+                command: Command::Desktop(command),
+            } = item
+            else {
+                continue;
+            };
+            match *command {
+                DesktopCommand::OpenWindow(open) => windows.push((
+                    open.options.id.clone(),
+                    id,
+                    open.options.attributes.close_on_press,
+                )),
+                DesktopCommand::SetAttributes(a) if a.close_on_press.is_some() => {
+                    if let Some(w) = windows.iter_mut().find(|w| w.1 == id) {
+                        w.2 = a.close_on_press;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(shown, "{ready:?} shows");
+    (engine, rx, windows)
+}
+
+/// The user asks to close window `id`.
+fn press_close(engine: &Engine, id: nsh_core::NodeId, reason: nsh_core::desktop::CloseReason) {
+    use nsh_core::desktop::WindowEvent;
+    engine.control().dispatch_event(
+        id,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::ClosePress { reason })),
+    );
+}
+
+/// The texts that changed until nothing comes any more, sorted.
+fn changed_texts(rx: &crossbeam_channel::Receiver<nsh_core::MountBatch>) -> Vec<String> {
+    let mut texts: Vec<String> = crate::components::settle(rx)
+        .into_iter()
+        .flat_map(|b| b.items)
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    texts.sort();
+    texts
+}
+
+/// A Rust component in the window `mount` opens for a plain root hears
+/// that window's close presses, once each, as the app's JS does.
+#[test]
+fn a_rust_component_in_a_plain_js_root_hears_close_presses() {
+    use nsh_core::desktop::CloseReason;
+    let (engine, rx, windows) = windows_hearing_close_presses(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { currentWindow } from "nsh/desktop";
+import { ClosePresses } from "test/ui";
+
+function App() {
+  const heard = signal(0);
+  const win = currentWindow();
+  win.on("closePress", () => heard.set(heard() + 1));
+  return <View><ClosePresses keep /><Text>{() => `js ${win.id} ${heard()}`}</Text></View>;
+}
+
+mount(() => <App />);
+"#,
+        "rust main 0",
+    );
+    let [(id, main, Some(false))] = &windows[..] else {
+        panic!("the first window opens and stays open on a press: {windows:?}");
+    };
+    assert_eq!(id, "main");
+    press_close(&engine, *main, CloseReason::CloseButton);
+    assert_eq!(changed_texts(&rx), ["js main 1", "rust main 1 CloseButton"]);
+    press_close(&engine, *main, CloseReason::Shortcut);
+    assert_eq!(changed_texts(&rx), ["js main 2", "rust main 2 Shortcut"]);
+}
+
+/// Two windows JS opened, one that stays open and one that closes: only
+/// the pressed one's listeners hear it, and the other closes as before.
+fn only_the_pressed_window_hears(app: &str) {
+    use nsh_core::desktop::{CloseReason, WindowCloseCause, WindowEvent};
+    let (engine, rx, windows) = windows_hearing_close_presses(app, "rust closes 0");
+    let window = |wanted: &str| {
+        windows
+            .iter()
+            .find(|(id, ..)| id == wanted)
+            .unwrap_or_else(|| panic!("{wanted} opens: {windows:?}"))
+    };
+    let (keeps, closes) = (window("keeps"), window("closes"));
+    assert_eq!(keeps.2, Some(false), "the component's: it stays open");
+    assert_ne!(closes.2, Some(false), "it closes on a press");
+    press_close(&engine, keeps.1, CloseReason::CloseButton);
+    assert_eq!(
+        changed_texts(&rx),
+        ["js keeps 1", "rust keeps 1 CloseButton"]
+    );
+    press_close(&engine, closes.1, CloseReason::Shortcut);
+    assert_eq!(
+        changed_texts(&rx),
+        ["js closes 1", "rust closes 1 Shortcut"]
+    );
+    // The platform closed it: its root goes, and the other one stays.
+    engine.control().dispatch_event(
+        closes.1,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::Closed {
+            cause: WindowCloseCause::ClosePress,
+        })),
+    );
+    let removed: Vec<_> = crate::components::settle(&rx)
+        .into_iter()
+        .flat_map(|b| b.items)
+        .filter_map(|item| match item {
+            MountItem::Remove { id } => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert!(removed.contains(&closes.1), "{removed:?}");
+    assert!(!removed.contains(&keeps.1), "{removed:?}");
+    press_close(&engine, keeps.1, CloseReason::Shortcut);
+    assert_eq!(changed_texts(&rx), ["js keeps 2", "rust keeps 2 Shortcut"]);
+}
+
+#[test]
+fn a_rust_component_in_a_window_element_hears_its_close_presses() {
+    only_the_pressed_window_hears(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+import { ClosePresses } from "test/ui";
+
+function Content(props: { keep?: boolean }) {
+  const heard = signal(0);
+  const win = currentWindow();
+  win.on("closePress", () => heard.set(heard() + 1));
+  return <View><ClosePresses keep={props.keep} /><Text>{() => `js ${win.id} ${heard()}`}</Text></View>;
+}
+
+mount(() => {
+  const open = signal(true);
+  return (
+    <>
+      <Window id="keeps">{() => <Content keep />}</Window>
+      <Window id="closes" open={open()} onOpenChange={(e) => open.set(e.open)}>{() => <Content />}</Window>
+    </>
+  );
+});
+"#,
+    );
+}
+
+#[test]
+fn a_rust_component_in_an_opened_window_hears_its_close_presses() {
+    only_the_pressed_window_hears(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+import { ClosePresses } from "test/ui";
+
+function Content(props: { keep?: boolean }) {
+  const heard = signal(0);
+  const win = currentWindow();
+  win.on("closePress", () => heard.set(heard() + 1));
+  return <View><ClosePresses keep={props.keep} /><Text>{() => `js ${win.id} ${heard()}`}</Text></View>;
+}
+
+mount(() => {
+  Window.open(() => <Content keep />, { id: "keeps" });
+  Window.open(() => <Content />, { id: "closes" });
+  return <Window id="main"><Text>main</Text></Window>;
+});
+"#,
+    );
+}
+
+/// The app root > a Rust component > a `<Window>`: a Rust component in it
+/// is in that window, not in the app root the outer one is in.
+#[test]
+fn a_rust_component_above_a_window_element_does_not_hide_the_window() {
+    use nsh_core::desktop::CloseReason;
+    let (engine, rx, windows) = windows_hearing_close_presses(
+        r#"import { mount, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { ClosePresses, Group } from "test/ui";
+
+mount(() => (
+  <Group><Window id="inner"><View><ClosePresses keep /></View></Window></Group>
+));
+"#,
+        "rust inner 0",
+    );
+    let [(id, inner, Some(false))] = &windows[..] else {
+        panic!("one window opens and stays open on a press: {windows:?}");
+    };
+    assert_eq!(id, "inner");
+    press_close(&engine, *inner, CloseReason::CloseButton);
+    assert_eq!(changed_texts(&rx), ["rust inner 1 CloseButton"]);
+}
+
+/// A `<Window>` > a Rust component > another `<Window>`: a Rust component
+/// in each hears the presses of its own and sets its own.
+#[test]
+fn a_rust_component_between_two_windows_hides_neither() {
+    use nsh_core::desktop::CloseReason;
+    let (engine, rx, windows) = windows_hearing_close_presses(
+        r#"import { mount, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { ClosePresses, Group } from "test/ui";
+
+mount(() => (
+  <Window id="outer">
+    <View>
+      <ClosePresses />
+      <Group><Window id="inner"><View><ClosePresses keep /></View></Window></Group>
+    </View>
+  </Window>
+));
+"#,
+        "rust inner 0",
+    );
+    let window = |wanted: &str| {
+        windows
+            .iter()
+            .find(|(id, ..)| id == wanted)
+            .unwrap_or_else(|| panic!("{wanted} opens: {windows:?}"))
+    };
+    let (outer, inner) = (window("outer"), window("inner"));
+    assert_eq!(inner.2, Some(false), "it stays open");
+    assert_ne!(outer.2, Some(false), "it closes on a press");
+    press_close(&engine, inner.1, CloseReason::CloseButton);
+    assert_eq!(changed_texts(&rx), ["rust inner 1 CloseButton"]);
+    press_close(&engine, outer.1, CloseReason::Shortcut);
+    assert_eq!(changed_texts(&rx), ["rust outer 1 Shortcut"]);
+}
+
+/// What a Rust component provides reaches the Rust components in a window
+/// JS opens in its children, the nearest first; only the window is their
+/// own. In a window Rust opens around JS children it is that one.
+#[test]
+fn windows_in_a_rust_component_keep_what_it_provides() {
+    let (engine, rx) = crate::components::start_with(
+        r#"import { mount, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { Provides, ProvidesWindow, ReadsProvided } from "test/ui";
+
+mount(() => (
+  <Provides value="far">
+    <ReadsProvided />
+    <Window id="first"><View><ReadsProvided /></View></Window>
+    <Window id="second">
+      <Provides value="near">
+        <ReadsProvided />
+        <Window id="third"><ReadsProvided /></Window>
+      </Provides>
+    </Window>
+    <ProvidesWindow><ReadsProvided /></ProvidesWindow>
+  </Provides>
+));
+"#,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    assert_eq!(
+        changed_texts(&rx),
+        [
+            "in first: far",
+            "in main: far",
+            "in rust: far",
+            "in second: near",
+            "in third: near",
+        ]
+    );
+    drop(engine);
+}
+
+/// What an app shows, followed batch by batch.
+#[derive(Default)]
+struct Shown {
+    parents: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId>,
+    texts: std::collections::HashMap<nsh_core::NodeId, String>,
+    presses: std::collections::HashSet<nsh_core::NodeId>,
+    windows: Vec<(String, nsh_core::NodeId)>,
+}
+
+impl Shown {
+    /// Takes the batches until nothing comes any more.
+    fn follow(&mut self, rx: &crossbeam_channel::Receiver<nsh_core::MountBatch>) {
+        for item in crate::components::settle(rx)
+            .into_iter()
+            .flat_map(|b| b.items)
+        {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    self.parents.insert(child, parent);
+                }
+                MountItem::Remove { id } | MountItem::Delete { id } => {
+                    self.parents.remove(&id);
+                }
+                MountItem::Text { id, text, .. } => {
+                    self.texts.insert(id, text.text.to_string());
+                }
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => {
+                    self.presses.insert(id);
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(command),
+                } => {
+                    if let nsh_core::desktop::DesktopCommand::OpenWindow(open) = *command {
+                        self.windows.push((open.options.id.clone(), id));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The nodes from the text that starts with `text` up to the top.
+    fn above(&self, text: &str) -> Vec<nsh_core::NodeId> {
+        let id = self
+            .texts
+            .iter()
+            .find_map(|(id, t)| t.starts_with(text).then_some(*id))
+            .unwrap_or_else(|| panic!("{text:?} shows: {:?}", self.texts));
+        std::iter::successors(Some(id), |id| self.parents.get(id).copied()).collect()
+    }
+
+    /// Presses what the text that starts with `text` is in.
+    fn press(
+        &mut self,
+        engine: &Engine,
+        rx: &crossbeam_channel::Receiver<nsh_core::MountBatch>,
+        text: &str,
+    ) {
+        let above = self.above(text);
+        let target = above.iter().find(|id| self.presses.contains(id));
+        let target = *target.unwrap_or_else(|| panic!("{text:?} takes presses"));
+        engine
+            .control()
+            .dispatch_event(target, EventKind::Press, EventPayload::None);
+        self.follow(rx);
+    }
+
+    /// The root node of window `id`.
+    fn window(&self, id: &str) -> nsh_core::NodeId {
+        let window = self.windows.iter().rev().find(|(i, _)| i == id);
+        window.unwrap_or_else(|| panic!("{id} opens")).1
+    }
+}
+
+/// A Rust component an app shows in a window and then in its main window
+/// (a panel popped out and docked again) goes on working there: a window
+/// that goes takes nothing with it that JS still shows. `around` is the
+/// component around both places; `platform`: the platform closes it.
+fn a_panel_outlives_its_window(around: &str, platform: bool) {
+    use nsh_core::desktop::{WindowCloseCause, WindowEvent};
+    let app = r#"import { mount, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { Counts, Provides } from "test/ui";
+
+function App() {
+  const out = signal(true);
+  const panel = <Counts />;
+  return (
+    <AROUND>
+      <View onPress={() => out.set(!out())}><Text>toggle</Text></View>
+      <If when={out()} else={<View>{panel}</View>}>
+        <Window id="pop" onOpenChange={(e) => out.set(e.open)}><View>{panel}</View></Window>
+      </If>
+    </AROUND>
+  );
+}
+
+mount(() => <Window id="main"><App /></Window>);
+"#
+    .replacen("<AROUND>", &format!("<{around}>"), 1)
+    .replace(
+        "</AROUND>",
+        &format!("</{}>", around.split(' ').next().unwrap()),
+    );
+    let (engine, rx) = crate::components::start_with(
+        &app,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut shown = Shown::default();
+    shown.follow(&rx);
+    let (main, pop) = (shown.window("main"), shown.window("pop"));
+    assert!(shown.above("counted 0").contains(&pop), "in its window");
+    shown.press(&engine, &rx, "counted 0");
+    assert!(shown.above("counted 1").contains(&pop));
+    if platform {
+        engine.control().dispatch_event(
+            pop,
+            EventKind::Window,
+            EventPayload::Window(Box::new(WindowEvent::Closed {
+                cause: WindowCloseCause::ClosePress,
+            })),
+        );
+        shown.follow(&rx);
+    } else {
+        shown.press(&engine, &rx, "toggle");
+    }
+    let above = shown.above("counted 1");
+    assert!(
+        above.contains(&main) && !above.contains(&pop),
+        "in the main window: {above:?}"
+    );
+    shown.press(&engine, &rx, "counted 1");
+    let above = shown.above("counted 2");
+    assert!(above.contains(&main), "it still counts: {above:?}");
+}
+
+#[test]
+fn a_panel_outlives_its_window_the_app_closes() {
+    a_panel_outlives_its_window("View", false);
+}
+
+#[test]
+fn a_panel_in_a_rust_component_outlives_its_window_the_app_closes() {
+    a_panel_outlives_its_window(r#"Provides value="around""#, false);
+}
+
+#[test]
+fn a_panel_outlives_its_window_the_platform_closes() {
+    a_panel_outlives_its_window("View", true);
+}
+
+#[test]
+fn a_panel_in_a_rust_component_outlives_its_window_the_platform_closes() {
+    a_panel_outlives_its_window(r#"Provides value="around""#, true);
+}
+
+/// A component mounted in a window after the component around it placed
+/// its children again reads what that one provides now, as one mounted
+/// next to the window does, and shares the window's ref with those before.
+#[test]
+fn a_component_mounted_later_in_a_window_reads_the_context_of_then() {
+    use nsh_core::desktop::CloseReason;
+    let (engine, rx) = crate::components::start_with(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { ClosePresses, ReadsRenewed, Renews } from "test/ui";
+
+function App() {
+  const more = signal(false);
+  return (
+    <View>
+      <View onPress={() => more.set(!more())}><Text>more</Text></View>
+      <Renews>
+        <ReadsRenewed tag="beside first" />
+        <If when={more()}><ReadsRenewed tag="beside later" /></If>
+        <Window id="side">
+          <View>
+            <ReadsRenewed tag="inside first" />
+            <ClosePresses />
+            <If when={more()}><View><ReadsRenewed tag="inside later" /><ClosePresses /></View></If>
+          </View>
+        </Window>
+      </Renews>
+    </View>
+  );
+}
+
+mount(() => <Window id="main"><App /></Window>);
+"#,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut shown = Shown::default();
+    shown.follow(&rx);
+    shown.above("beside first in main: Some(0)");
+    shown.above("inside first in side: Some(0)");
+    shown.press(&engine, &rx, "renew");
+    shown.press(&engine, &rx, "more");
+    shown.above("beside later in main: Some(1)");
+    shown.above("inside later in side: Some(1)");
+    press_close(&engine, shown.window("side"), CloseReason::CloseButton);
+    assert_eq!(
+        changed_texts(&rx),
+        ["rust side 1 CloseButton", "rust side 1 CloseButton"],
+        "both hear their window"
+    );
 }

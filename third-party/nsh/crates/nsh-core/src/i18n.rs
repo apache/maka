@@ -154,7 +154,7 @@ impl Translations {
 /// a text again with every render, and once is a line, not a stream).
 #[cfg(debug_assertions)]
 fn missing(locale: &str, key: &str) {
-    thread_local! {
+    crate::pooled_thread_local! {
         static SAID: std::cell::RefCell<std::collections::HashSet<(Box<str>, Box<str>)>> =
             Default::default();
     }
@@ -307,6 +307,28 @@ mod tests {
         assert_eq!(t.translate("zh-CN", "only.en", &[]), "English");
         assert_eq!(t.translate("fr", "missing", &[]), "fr.missing");
         assert_eq!(t.locales(), ["en", "zh", "zh-Hant"]);
+    }
+
+    #[test]
+    fn locale_fallback_skips_sibling_tags() {
+        use crate::platform::Locale;
+
+        let t = Translations::from_json(
+            r#"{
+                "zh-CN": {"hello": "你好"},
+                "en": {"hello": "Hello"}
+            }"#,
+        )
+        .unwrap();
+        let cn = Locale::parse("zh-CN").unwrap();
+        let en = Locale::parse("en").unwrap();
+        assert_eq!(t.pick([cn, en]), Some(cn));
+        assert_eq!(t.translate("zh-CN", "hello", &[]), "你好");
+
+        for tag in ["zh-Hans", "zh-Hans-CN", "zh-Hant"] {
+            assert_eq!(t.pick([Locale::parse(tag).unwrap(), en]), Some(en), "{tag}");
+            assert_eq!(t.translate(tag, "hello", &[]), "Hello", "{tag}");
+        }
     }
 
     #[test]

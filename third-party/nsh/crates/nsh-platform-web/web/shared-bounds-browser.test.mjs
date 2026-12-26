@@ -295,5 +295,153 @@ test('sharedBounds fade_out finishes without crashing and restacking keeps ifram
     </script>`);
     const result = await runPageInChrome(pathToFileURL(join(dir, 'index.html')).href);
     assert.equal(result, 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a shared element move clips its children, scales them on request, and lets go when it ends', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-shared-resize-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; } #app { width:400px; height:300px; }</style>
+    <div id="app"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      const close = (a, b) => Math.abs(a - b) < 0.5;
+      // Ends the card's move: its \`finish\` event comes after this turn.
+      const settle = async (el) => {
+        const a = el._frameAnimation;
+        a.finish();
+        await a.finished;
+        const deadline = performance.now() + 2000;
+        while (el._contentRun && performance.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+      };
+      try {
+        const p = new Player(document.querySelector('#app'), { history: false });
+        p.size = [400, 300];
+        p.root._id = 1;
+        p.views.set(1, p.root);
+        p.wasm = new Proxy({}, { get: () => () => -1 });
+        p.call = (f) => f(p.wasm);
+        p.reduceMotion = () => false;
+        p.apply([
+          ['c', 2, 'view'],
+          ['c', 3, 'view'],
+          ['i', 1, 2, null],
+          ['i', 2, 3, null],
+          ['f', 2, 0, 0, 100, 50],
+          ['f', 3, 200, 100, 0, 0],
+        ]);
+        const card = p.view(2);
+        const child = p.view(3);
+        const t = { duration: 1000, delay: 0, easing: 'linear', property: 'opacity' };
+        // Clip: the move clips the children, and no child animates.
+        p.apply([
+          ['la', null, null, null],
+          ['f', 2, 0, 0, 100, 50],
+          ['fc', 2, 0, 200, 200],
+          ['la', null, t, null],
+          ['f', 2, 0, 0, 200, 200],
+          ['la', null, null, null],
+        ]);
+        check(card.classList.contains('nsh-move-clip'), 'the move did not clip');
+        check(getComputedStyle(card).overflow === 'clip', 'overflow is ' + getComputedStyle(card).overflow);
+        check(child.getAnimations().length === 0, 'a clipping move animated a child');
+        await settle(card);
+        check(!card.classList.contains('nsh-move-clip'), 'the clip outlived the move');
+
+        // Scale: content laid out at 200 x 200 in bounds growing from 100 x 50.
+        p.apply([
+          ['la', null, null, null],
+          ['f', 2, 0, 0, 100, 50],
+          ['f', 3, 200, 100, 0, 0],
+          ['fc', 2, 1, 200, 200],
+          ['la', null, t, null],
+          ['f', 2, 0, 0, 200, 200],
+          ['la', null, null, null],
+        ]);
+        const [a] = child.getAnimations();
+        check(a, 'a scaling move did not animate its child');
+        a.pause();
+        a.currentTime = 0;
+        const cs = getComputedStyle(child);
+        // At the start: 100 / 200 = 0.5, the content 100 high centered in 50.
+        check(close(parseFloat(cs.scale), 0.5), 'scale ' + cs.scale);
+        const box = child.getBoundingClientRect();
+        const app = card.getBoundingClientRect();
+        check(close(box.left - app.left, 100) && close(box.top - app.top, 50 - 25),
+          'child at ' + [box.left - app.left, box.top - app.top]);
+        await settle(card);
+        check(child.getAnimations().length === 0, 'the scale outlived the move');
+        check(!card.classList.contains('nsh-move-clip'), 'the clip outlived the scaling move');
+
+        // A frame that does not animate drops what was said for it.
+        p.apply([
+          ['fc', 2, 1, 200, 200],
+          ['f', 2, 0, 0, 120, 120],
+        ]);
+        check(!card.classList.contains('nsh-move-clip'), 'a frame that does not animate clipped');
+        check(p.frameContent === null, 'the pending content outlived its frame');
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + (e?.stack || e?.message || e); }
+    </script>`);
+    const result = await runPageInChrome(pathToFileURL(join(dir, 'index.html')).href);
+    assert.equal(result, 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('an inset shadow inside a border fades in and out, and shows under an effect', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-inset-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const sheet=document.createElement('style'); sheet.textContent=KEYFRAMES; document.head.append(sheet);
+        const player=Object.create(Player.prototype);
+        player.heldClasses=new Set(); player.classPrefix='nsh-p1-'; player.updateAsleep=()=>{};
+        const border='border:5px solid #000;', moves='transition:box-shadow 100s linear;';
+        const css={ view:'opacity:1;', plain:border+moves, ring:border+'box-shadow:inset 0 0 0 9px #f00;'+moves,
+          still:border, stillRing:border+'box-shadow:inset 0 0 0 9px #f00;' };
+        for (const name in css) player.op_css(['css','nsh-t-'+name,css[name]]);
+        const el=document.createElement('div'); el.className='nsh-v'; el._kind='view'; el._animation={};
+        el.style.cssText='width:100px;height:60px;'; document.body.append(el);
+        player.views=new Map([[1,el]]);
+        const style=(name)=>{ player.batchCount=(player.batchCount??0)+1; player.op_s(['s',1,'nsh-t-view','nsh-t-'+name,null,null]); };
+        const fades=()=>(el._inset?.getAnimations() ?? []).filter((a)=>a.transitionProperty==='box-shadow');
+        // The view comes with its shadow: nothing to fade from.
+        style('ring');
+        if (fades().length) throw Error('the first style faded');
+        // It goes: from the whole shadow.
+        style('plain');
+        let [fade]=fades();
+        if (!fade) throw Error('it went at once');
+        fade.finish();
+        if (getComputedStyle(el._inset).boxShadow.includes('9px')) throw Error('it stays');
+        // Without a transition it goes and comes at once.
+        style('still');
+        if (el._inset) throw Error('its box stays');
+        style('stillRing');
+        if (fades().length) throw Error('it came with a fade');
+        style('still');
+        // It comes into a border already shown: from none.
+        style('plain'); style('ring');
+        [fade]=fades();
+        if (!fade) throw Error('it came at once');
+        if (fade.effect.getKeyframes()[0].boxShadow!=='none') throw Error('it came from '+fade.effect.getKeyframes()[0].boxShadow);
+        // An effect's canvas draws the border, and no shadows.
+        el.classList.add('nsh-fx');
+        const seen=(box)=>getComputedStyle(box).opacity;
+        if (seen(el._inset)+seen(el._border)!=='10') throw Error('under an effect: '+seen(el._inset)+seen(el._border));
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

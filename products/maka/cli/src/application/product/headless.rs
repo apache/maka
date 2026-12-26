@@ -87,6 +87,9 @@ pub(crate) struct OpenHostTimings {
 /// Product resources retain their Root until public I/O has been cancelled
 /// and joined, even when generic Host shutdown has already drained its store.
 pub(crate) struct ProductHost {
+    pub rooms: Option<Arc<maka_cli::room_protocol::GuestRooms>>,
+    pub model_shares: Option<Arc<maka_cli::model_share::ModelShareService>>,
+    pub direct_listener: Option<Arc<maka_cli::direct_listener::DirectAlpnListener>>,
     pub host: Arc<Host>,
     pub store: Arc<RootStore>,
     pub startup_timings: OpenHostTimings,
@@ -103,6 +106,9 @@ impl ProductHost {
         Self {
             host,
             store,
+            rooms: None,
+            model_shares: None,
+            direct_listener: None,
             startup_timings: OpenHostTimings::default(),
             catalog,
             _configuration_owner: None,
@@ -127,6 +133,12 @@ impl ProductHost {
         );
     }
     pub(crate) async fn stop_execution(&mut self) -> Result<(), HostError> {
+        if let Some(model_shares) = self.model_shares.take() {
+            model_shares.shutdown().await;
+        }
+        if let Some(direct_listener) = self.direct_listener.take() {
+            direct_listener.shutdown().await;
+        }
         if let Err(error) = self.catalog.shutdown().await {
             // Still drain the Host, but do not publish transferable stop evidence
             // when a process owned by the wider product failed cleanup.
@@ -138,6 +150,12 @@ impl ProductHost {
         Ok(())
     }
     pub(crate) async fn shutdown(&mut self) -> Result<(), HostError> {
+        if let Some(model_shares) = self.model_shares.take() {
+            model_shares.shutdown().await;
+        }
+        if let Some(direct_listener) = self.direct_listener.take() {
+            direct_listener.shutdown().await;
+        }
         let catalog = self.catalog.shutdown().await.map_err(HostError::from);
         let host = self.host.shutdown().await.map_err(HostError::from);
         catalog.and(host)
@@ -148,59 +166,6 @@ impl ProductHost {
     }
 }
 
-/// launchd starts Dock apps with a soft limit of 256 descriptors, which an idle
-/// Host nearly fills; a store that then fails to open a file stops the Host.
-#[cfg(unix)]
-fn raise_open_file_limit() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid rlimit for the duration of the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        eprintln!(
-            "open file limit unchanged: {}",
-            std::io::Error::last_os_error()
-        );
-        return;
-    }
-    let wanted = limit.rlim_max;
-    #[cfg(target_os = "macos")]
-    let wanted = {
-        let mut maximum: libc::c_int = 0;
-        let mut size = std::mem::size_of_val(&maximum);
-        // SAFETY: the named sysctl writes one c_int into `maximum`; no new value is supplied.
-        if unsafe {
-            libc::sysctlbyname(
-                c"kern.maxfilesperproc".as_ptr(),
-                (&raw mut maximum).cast(),
-                &raw mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
-            eprintln!(
-                "open file limit unchanged: cannot read kern.maxfilesperproc: {}",
-                std::io::Error::last_os_error()
-            );
-            return;
-        }
-        wanted.min(maximum as libc::rlim_t)
-    };
-    if wanted <= limit.rlim_cur {
-        return;
-    }
-    limit.rlim_cur = wanted;
-    // SAFETY: `limit` is a valid rlimit; its hard limit is unchanged.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        eprintln!(
-            "open file limit unchanged: cannot raise to {wanted}: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-}
-
 pub(crate) async fn open_host(
     owner: RootOwner,
     options: Options,
@@ -208,7 +173,7 @@ pub(crate) async fn open_host(
     router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
 ) -> Result<ProductHost, HostError> {
     #[cfg(unix)]
-    raise_open_file_limit();
+    maka_host_runtime::ipc::raise_open_file_limit();
     let open_store_started = tokio::time::Instant::now();
     let store = Arc::new(
         maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
@@ -249,6 +214,23 @@ pub(crate) async fn open_host(
             return Err(error);
         }
     };
+    let direct_listener = maka_cli::direct_listener::DirectAlpnListener::new();
+    let rooms = Arc::new(maka_cli::room_protocol::GuestRooms::new(
+        store.data_writer()?,
+        store.owned_root()?.canonical_path().into(),
+    ));
+    rooms.set_direct_listener(&direct_listener);
+    let share_config =
+        Arc::new(maka_config::ConfigurationStore::for_root(store.owned_root()?).await?);
+    let model_shares = maka_cli::model_share::ModelShareService::new(
+        share_config,
+        store.owned_root()?.canonical_path().into(),
+        rooms.grants(),
+    );
+    model_shares.set_direct_listener(&direct_listener);
+    if let Some(ref directory_router) = router {
+        model_shares.set_directory_router(directory_router.clone());
+    }
     let host_open_started = tokio::time::Instant::now();
     let result = async {
         let (loaded, selection) = prepare_res?;
@@ -264,6 +246,8 @@ pub(crate) async fn open_host(
                     state,
                     std::env::current_exe()?,
                     router,
+                    rooms.clone(),
+                    Some(model_shares.clone()),
                 )?,
                 Some(maka_host_js::factory(Default::default())),
                 selection,
@@ -279,7 +263,12 @@ pub(crate) async fn open_host(
     let host_open_elapsed = host_open_started.elapsed();
     match result {
         Ok(host) => {
+            rooms.set_host(&host);
+            model_shares.set_host(&host);
             let mut product = ProductHost::admitted(host, store, catalog);
+            product.rooms = Some(rooms);
+            product.model_shares = Some(model_shares);
+            product.direct_listener = Some(direct_listener);
             product.startup_timings = OpenHostTimings {
                 open_store: open_store_elapsed,
                 catalog: catalog_elapsed,
@@ -289,6 +278,11 @@ pub(crate) async fn open_host(
             Ok(product)
         }
         Err(error) => {
+            model_shares.shutdown().await;
+            direct_listener.shutdown().await;
+            drop(model_shares);
+            drop(direct_listener);
+            drop(rooms);
             let cleanup = catalog.shutdown().await;
             store.drain().await;
             cleanup.map_err(HostError::from)?;
@@ -306,7 +300,7 @@ pub(crate) async fn open_activation_host(
     mut resources: maka_agent_native::Resources,
 ) -> Result<ProductHost, maka_host_runtime::application::host::StartupFailure> {
     #[cfg(unix)]
-    raise_open_file_limit();
+    maka_host_runtime::ipc::raise_open_file_limit();
     let mut catalog = None;
     let mut cleanup = Ok(());
     let result: Result<_, HostError> = async {

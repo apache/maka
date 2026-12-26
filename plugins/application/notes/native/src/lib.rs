@@ -25,6 +25,8 @@
 //! Service-to-Tool projection.
 
 use base64::Engine as _;
+use cap_fs_ext::DirExt as _;
+use cap_std::fs::Dir;
 use futures_util::future::BoxFuture;
 use maka_host_runtime::application::{
     Context, Handler, HandlerError, HandlerResult, HandlerValue, NativeActivation, NativeContext,
@@ -708,38 +710,45 @@ impl NotesStore {
         let dir = self.notes_dir.clone();
         let src_clone = src_id.clone();
         let dst_clone = dst_id.clone();
+        let retitling = input.title.is_some();
         let note = tokio::task::spawn_blocking(move || {
+            let mut note = read_sync(&dir, &src_clone)?
+                .note
+                .ok_or_else(|| format!("notes_not_found: {src_clone}"))?;
             let src_path = note_path(&dir, &src_clone);
-            if !src_path.is_file() {
-                return Err(format!("notes_not_found: {src_clone}"));
-            }
-            if src_clone == dst_clone {
-                return read_sync(&dir, &src_clone)?
-                    .note
-                    .ok_or_else(|| format!("notes_not_found: {src_clone}"));
-            }
-            let content =
-                fs::read_to_string(&src_path).map_err(|e| format!("notes_read_failed: {e}"))?;
-            let meta = fs::metadata(&src_path).map_err(|e| format!("notes_stat_failed: {e}"))?;
             let dst_path = note_path(&dir, &dst_clone);
-            if dst_path.exists() {
-                return Err(format!(
-                    "notes_already_exists: target note `{dst_clone}` already exists"
-                ));
+            let updated = input
+                .title
+                .as_deref()
+                .map(|title| retitle(&note.content, title))
+                .transpose()?;
+            if src_clone != dst_clone {
+                if dst_path
+                    .try_exists()
+                    .map_err(|e| format!("notes_stat_failed: {e}"))?
+                    && !is_case_only_leaf_rename(&src_path, &dst_path)
+                {
+                    return Err(format!(
+                        "notes_already_exists: target note {dst_clone} already exists"
+                    ));
+                }
+                if let Some(parent) = dst_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+                }
+                fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
             }
-            if let Some(parent) = dst_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+            if let Some(content) = updated {
+                return write_note_sync(&dir, &dst_clone, &content).or_else(|error| {
+                    if src_clone != dst_clone {
+                        fs::rename(dst_path, src_path)
+                            .map_err(|e| format!("{error}; notes_move_rollback_failed: {e}"))?;
+                    }
+                    Err(error)
+                });
             }
-            fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
-            let title = extract_title(&content, "Untitled");
-            Ok::<_, String>(NoteDocument {
-                id: dst_clone.clone(),
-                title,
-                uri: note_uri(&dst_clone),
-                revision: revision_of(&content),
-                content,
-                updated_at: mtime_ms(&meta),
-            })
+            note.uri = note_uri(&dst_clone);
+            note.id = dst_clone;
+            Ok(note)
         })
         .await
         .map_err(|_| "notes_move_join_failed".to_owned())??;
@@ -749,6 +758,12 @@ impl NotesStore {
             let _ = self.events.send(WatchEvent::Moved {
                 from_id: src_id,
                 to_id: note.id.clone(),
+                revision: note.revision.clone(),
+            });
+        } else if retitling {
+            self.invalidate_summary(&src_id);
+            let _ = self.events.send(WatchEvent::Changed {
+                id: src_id,
                 revision: note.revision.clone(),
             });
         }
@@ -906,7 +921,13 @@ impl NotesStore {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "notes_move_target_id_required".to_owned())?
                     .to_owned();
-                let out = self.move_note(MoveInput { id, target_id }).await?;
+                let out = self
+                    .move_note(MoveInput {
+                        id,
+                        target_id,
+                        title: None,
+                    })
+                    .await?;
                 Ok(WriteOutput::Moved { note: out.note })
             }
         }
@@ -927,21 +948,49 @@ impl NotesStore {
     }
 
     async fn delete_folder(&self, input: DeleteFolderInput) -> Result<DeleteFolderOutput, String> {
+        if input.recursive && input.path.trim_start().starts_with('/') {
+            return Err(format!("notes_invalid_folder: {}", input.path));
+        }
         let clean = normalize_folder_path(&input.path)?;
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
-        let path_clone = clean.clone();
-        let deleted = tokio::task::spawn_blocking(move || {
-            let target = folder_path(&dir, &path_clone);
-            match fs::remove_dir(&target) {
-                Ok(()) => Ok(true),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(format!("notes_folder_not_empty: {err}")),
+        let cache = self.summary_cache.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut target = Dir::open_ambient_dir(dir, cap_std::ambient_authority())
+                .map_err(|e| format!("notes_read_dir_failed: {e}"))?;
+            for part in clean.split('/') {
+                target = match target.open_dir_nofollow(part) {
+                    Ok(child) => child,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(format!("notes_invalid_folder: {clean}: {e}")),
+                };
             }
+            let mut ids = Vec::new();
+            if input.recursive {
+                collect_folder_notes(&target, Some(&clean), &mut ids)?;
+                target
+                    .remove_open_dir_all()
+                    .map_err(|e| format!("notes_delete_failed: {e}"))?;
+                let mut cache = cache.lock().expect("notes summary cache poisoned");
+                for id in &ids {
+                    cache.remove(id);
+                }
+            } else {
+                target
+                    .remove_open_dir()
+                    .map_err(|e| format!("notes_folder_not_empty: {e}"))?;
+            }
+            Ok(Some((clean, ids)))
         })
         .await
         .map_err(|_| "notes_delete_folder_join_failed".to_owned())??;
-        Ok(DeleteFolderOutput { deleted })
+        let Some((path, deleted_ids)) = result else {
+            return Ok(DeleteFolderOutput { deleted: false });
+        };
+        let _ = self
+            .events
+            .send(WatchEvent::FolderDeleted { path, deleted_ids });
+        Ok(DeleteFolderOutput { deleted: true })
     }
 
     async fn move_folder(&self, input: MoveFolderInput) -> Result<MoveFolderOutput, String> {
@@ -962,7 +1011,12 @@ impl NotesStore {
                 return Err(format!("notes_folder_not_found: {src_clone}"));
             }
             let dst_dir = folder_path(&dir, &dst_clone);
-            if dst_dir.exists() {
+            if is_canonical_descendant(&src_dir, &dst_dir, &dir) {
+                return Err(format!(
+                    "notes_move_folder_invalid: cannot move `{src_clone}` into `{dst_clone}`"
+                ));
+            }
+            if dst_dir.exists() && !is_case_only_leaf_rename(&src_dir, &dst_dir) {
                 return Err(format!(
                     "notes_folder_already_exists: target folder `{dst_clone}` already exists"
                 ));
@@ -1511,12 +1565,94 @@ fn normalize_folder_path(raw: &str) -> Result<String, String> {
     Ok(segments.join("/"))
 }
 
+pub(crate) fn leaf_names_case_fold_equal(src: &Path, dst: &Path) -> bool {
+    let (Some(src_name), Some(dst_name)) = (
+        src.file_name().and_then(|n| n.to_str()),
+        dst.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    src_name != dst_name && src_name.to_lowercase() == dst_name.to_lowercase()
+}
+
+/// Returns `true` when `src` and `dst` share the same exact parent spelling,
+/// differ only in leaf name casing, are not symlinks, and resolve to the
+/// exact same on-disk entry (a case-only leaf rename on a case-insensitive
+/// filesystem such as NTFS or APFS).
+pub(crate) fn is_case_only_leaf_rename(src: &Path, dst: &Path) -> bool {
+    src != dst
+        && src.parent() == dst.parent()
+        && leaf_names_case_fold_equal(src, dst)
+        && fs::symlink_metadata(src).is_ok_and(|m| !m.file_type().is_symlink())
+        && fs::symlink_metadata(dst).is_ok_and(|m| !m.file_type().is_symlink())
+        && matches!(
+            (fs::canonicalize(src), fs::canonicalize(dst)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+fn is_canonical_descendant(src: &Path, dst: &Path, root: &Path) -> bool {
+    let Ok(src_canon) = fs::canonicalize(src) else {
+        return false;
+    };
+    let mut cur = dst.parent();
+    while let Some(ancestor) = cur {
+        if ancestor == root {
+            break;
+        }
+        if let Ok(canon) = fs::canonicalize(ancestor)
+            && canon == src_canon
+        {
+            return true;
+        }
+        cur = ancestor.parent();
+    }
+    false
+}
+
 fn folder_path(notes_dir: &Path, folder: &str) -> PathBuf {
     let mut out = notes_dir.to_path_buf();
     for seg in folder.split('/') {
         out.push(seg);
     }
     out
+}
+
+fn collect_folder_notes(
+    dir: &Dir,
+    prefix: Option<&str>,
+    ids: &mut Vec<String>,
+) -> Result<(), String> {
+    for entry in dir
+        .entries()
+        .map_err(|e| format!("notes_read_dir_failed: {e}"))?
+    {
+        let entry = entry.map_err(|e| format!("notes_read_dir_failed: {e}"))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("notes_stat_failed: {e}"))?;
+        let name = entry.file_name();
+        if kind.is_symlink() {
+            return Err(format!("notes_invalid_folder: symlink {name:?}"));
+        }
+        let visible = prefix.zip(name.to_str().filter(|s| !s.starts_with('.')));
+        if kind.is_dir() {
+            let child = dir
+                .open_dir_nofollow(name.as_os_str())
+                .map_err(|e| format!("notes_read_dir_failed: {e}"))?;
+            let path = visible.map(|(parent, leaf)| format!("{parent}/{leaf}"));
+            collect_folder_notes(&child, path.as_deref(), ids)?;
+        } else if kind.is_file()
+            && let Some((parent, leaf)) = visible
+            && let Some(stem) = leaf.strip_suffix(".md")
+        {
+            let id = format!("{parent}/{stem}");
+            if validate_id(&id).is_ok() {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_asset_id(id: &str) -> Result<(), String> {
@@ -2427,7 +2563,7 @@ fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
     let mut offset = 0usize;
     for line in rest.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed == "---" {
+        if trimmed == "---" || trimmed == "..." {
             let fm = &rest[..offset];
             let body = &rest[offset + line.len()..];
             return (Some(fm), body);
@@ -2437,52 +2573,390 @@ fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
     (None, normalized)
 }
 
+fn is_quote_token_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0
+        || matches!(
+            bytes[idx - 1],
+            b' ' | b'\t' | b',' | b'[' | b']' | b'{' | b'}' | b':'
+        )
+}
+
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && is_quote_token_boundary(bytes, i) {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && is_quote_token_boundary(bytes, i) {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return raw[..i].trim_end();
+        }
+        i += 1;
+    }
+    raw.trim_end()
+}
+
+fn split_yaml_flow_list(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && is_quote_token_boundary(bytes, i) {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && is_quote_token_boundary(bytes, i) {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            items.push(&inner[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    items.push(&inner[start..]);
+    items
+}
+
+fn find_closing_quote_byte(raw: &str, quote: u8, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                return Some(i);
+            }
+        } else if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unquote_yaml_scalar(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                match next {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return (out, true);
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return (inner.replace("''", "'"), true);
+    }
+    (trimmed.to_owned(), false)
+}
+
+fn is_yaml_block_header(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(style) = chars.next() else {
+        return false;
+    };
+    if style != '|' && style != '>' {
+        return false;
+    }
+    let rest: String = chars.collect();
+    matches!(
+        rest.as_bytes(),
+        [] | [b'+' | b'-']
+            | [b'1'..=b'9']
+            | [b'+' | b'-', b'1'..=b'9']
+            | [b'1'..=b'9', b'+' | b'-']
+    )
+}
+
+pub(crate) fn normalize_frontmatter_status(raw: &str, was_quoted: bool) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let lower = collapsed.to_lowercase();
+    if !was_quoted && matches!(lower.as_str(), "null" | "~") {
+        return String::new();
+    }
+    match lower.as_str() {
+        "idea" | "ideas" => "idea".into(),
+        "draft" => "draft".into(),
+        "todo" | "to-do" | "to do" | "to_do" => "todo".into(),
+        "active" => "active".into(),
+        "in-progress" | "in_progress" | "in progress" | "doing" => "in-progress".into(),
+        "done" | "completed" | "complete" => "done".into(),
+        "archive" | "archived" => "archived".into(),
+        _ => lower,
+    }
+}
+
 fn parse_frontmatter(raw: &str) -> ParsedMeta {
     let (fm, _) = split_frontmatter(raw);
-    let mut status = "todo".to_owned();
+    let mut status = String::new();
     let mut tags = Vec::new();
     let mut priority = None;
     let mut title = None;
 
     if let Some(fm) = fm {
+        let lines: Vec<&str> = fm.lines().collect();
         let mut in_tags = false;
-        for line in fm.lines() {
+        let mut i = 0usize;
+        while i < lines.len() {
+            let line = lines[i];
             let trimmed = line.trim();
             if in_tags {
                 if let Some(item) = trimmed.strip_prefix("- ") {
-                    let clean = item.trim().trim_matches(['"', '\'']);
-                    if !clean.is_empty() {
-                        tags.push(clean.to_owned());
+                    let (clean, _) = unquote_yaml_scalar(strip_yaml_inline_comment(item));
+                    if !clean.trim().is_empty() {
+                        tags.push(clean.trim().to_owned());
                     }
+                    i += 1;
                     continue;
                 } else if !trimmed.is_empty() {
                     in_tags = false;
                 }
             }
-            if let Some((key, val)) = trimmed.split_once(':') {
+            // Skip comments, blank lines, and indented nested mapping entries.
+            if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t']) {
+                i += 1;
+                continue;
+            }
+            if let Some((key, val)) = line.split_once(':') {
                 let k = key.trim().to_ascii_lowercase();
-                let v = val.trim();
+                let v = strip_yaml_inline_comment(val.trim());
                 match k.as_str() {
                     "title" => {
-                        let clean = v.trim_matches(['"', '\'']);
-                        if !clean.is_empty() {
+                        let (clean, was_quoted) = unquote_yaml_scalar(v);
+                        let clean = clean.trim();
+                        if !clean.is_empty()
+                            && (was_quoted
+                                || !matches!(clean.to_ascii_lowercase().as_str(), "null" | "~"))
+                        {
                             title = Some(clean.to_owned());
                         }
                     }
                     "status" => {
-                        let lower = v.trim_matches(['"', '\'']).to_ascii_lowercase();
-                        status = match lower.as_str() {
-                            "done" | "completed" | "complete" => "done".into(),
-                            "in-progress" | "in_progress" | "in progress" | "doing" | "active" => {
-                                "in-progress".into()
+                        let raw_val = val.trim();
+                        let first_byte = raw_val.as_bytes().first().copied();
+                        if matches!(first_byte, Some(b'"' | b'\'')) {
+                            let quote = first_byte.unwrap();
+                            if let Some(close) = find_closing_quote_byte(raw_val, quote, 1) {
+                                let (clean, _) = unquote_yaml_scalar(&raw_val[..=close]);
+                                status = normalize_frontmatter_status(&clean, true);
+                            } else {
+                                // Multiline quoted scalar: scan only indented/blank continuation lines.
+                                let mut combined = raw_val.to_owned();
+                                let mut closed_at = None;
+                                for (j, next) in lines.iter().enumerate().skip(i + 1) {
+                                    if !next.trim().is_empty() && !next.starts_with([' ', '\t']) {
+                                        break;
+                                    }
+                                    if let Some(close) = find_closing_quote_byte(next, quote, 0) {
+                                        combined.push(' ');
+                                        combined.push_str(next[..=close].trim_start());
+                                        closed_at = Some(j);
+                                        break;
+                                    }
+                                    combined.push(' ');
+                                    combined.push_str(next.trim());
+                                }
+                                if let Some(end_idx) = closed_at {
+                                    let (clean, _) = unquote_yaml_scalar(&combined);
+                                    status = normalize_frontmatter_status(&clean, true);
+                                    i = end_idx + 1;
+                                    continue;
+                                } else {
+                                    // Malformed unclosed quote: stay on this line only.
+                                    status = normalize_frontmatter_status(&raw_val[1..], true);
+                                }
                             }
-                            _ => "todo".into(),
-                        };
+                        } else if is_yaml_block_header(v) {
+                            let mut parts = Vec::new();
+                            let mut j = i + 1;
+                            while j < lines.len() {
+                                let next = lines[j];
+                                if next.starts_with([' ', '\t']) {
+                                    let piece = next.trim();
+                                    if !piece.is_empty() {
+                                        parts.push(piece);
+                                    }
+                                    j += 1;
+                                } else if next.trim().is_empty() {
+                                    let mut look = j + 1;
+                                    while look < lines.len() && lines[look].trim().is_empty() {
+                                        look += 1;
+                                    }
+                                    if look < lines.len() && lines[look].starts_with([' ', '\t']) {
+                                        j += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            status = normalize_frontmatter_status(&parts.join(" "), true);
+                            i = j;
+                            continue;
+                        } else if v.is_empty() {
+                            let mut probe = i + 1;
+                            while probe < lines.len() {
+                                let t = lines[probe].trim();
+                                if t.is_empty()
+                                    || (lines[probe].starts_with([' ', '\t']) && t.starts_with('#'))
+                                {
+                                    probe += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if probe < lines.len()
+                                && lines[probe].starts_with([' ', '\t'])
+                                && !lines[probe].trim().starts_with('#')
+                            {
+                                let (clean, was_quoted) = unquote_yaml_scalar(
+                                    strip_yaml_inline_comment(lines[probe].trim()),
+                                );
+                                status = normalize_frontmatter_status(&clean, was_quoted);
+                                i = probe + 1;
+                                continue;
+                            } else {
+                                status.clear();
+                            }
+                        } else {
+                            // Plain scalar (may fold across indented non-comment continuation lines when no inline comment).
+                            let had_inline_comment = v.len() < raw_val.len();
+                            let mut parts = vec![v];
+                            let mut end_idx = i;
+                            if !had_inline_comment {
+                                let mut j = i + 1;
+                                while j < lines.len() {
+                                    let next = lines[j];
+                                    let trimmed_next = next.trim();
+                                    if next.starts_with([' ', '\t'])
+                                        && !trimmed_next.is_empty()
+                                        && !trimmed_next.starts_with('#')
+                                    {
+                                        parts.push(trimmed_next);
+                                        end_idx = j;
+                                        j += 1;
+                                    } else if trimmed_next.is_empty() {
+                                        let mut look = j + 1;
+                                        while look < lines.len() && lines[look].trim().is_empty() {
+                                            look += 1;
+                                        }
+                                        if look < lines.len()
+                                            && lines[look].starts_with([' ', '\t'])
+                                            && !lines[look].trim().starts_with('#')
+                                        {
+                                            j += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            status = normalize_frontmatter_status(&parts.join(" "), false);
+                            if end_idx > i {
+                                i = end_idx + 1;
+                                continue;
+                            }
+                        }
                     }
                     "priority" => {
-                        let clean = v.trim_matches(['"', '\'']).trim();
-                        if !clean.is_empty() {
+                        let (clean, was_quoted) = unquote_yaml_scalar(v);
+                        let clean = clean.trim();
+                        if !clean.is_empty()
+                            && (was_quoted
+                                || !matches!(clean.to_ascii_lowercase().as_str(), "null" | "~"))
+                        {
                             priority = Some(clean.to_owned());
+                        } else {
+                            priority = None;
                         }
                     }
                     "tags" => {
@@ -2491,15 +2965,20 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                         } else if let Some(inner) =
                             v.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                         {
-                            for part in inner.split(',') {
-                                let clean = part.trim().trim_matches(['"', '\'']);
+                            for part in split_yaml_flow_list(inner) {
+                                let (clean, _) = unquote_yaml_scalar(part);
+                                let clean = clean.trim();
                                 if !clean.is_empty() {
                                     tags.push(clean.to_owned());
                                 }
                             }
                         } else {
-                            let clean = v.trim_matches(['"', '\'']);
-                            if !clean.is_empty() {
+                            let (clean, was_quoted) = unquote_yaml_scalar(v);
+                            let clean = clean.trim();
+                            if !clean.is_empty()
+                                && (was_quoted
+                                    || !matches!(clean.to_ascii_lowercase().as_str(), "null" | "~"))
+                            {
                                 tags.push(clean.to_owned());
                             }
                         }
@@ -2507,6 +2986,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                     _ => {}
                 }
             }
+            i += 1;
         }
     }
 
@@ -2516,6 +2996,62 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
         priority,
         title,
     }
+}
+
+fn retitle(raw: &str, title: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() || title.contains(['\n', '\r', '\0']) {
+        return Err("notes_invalid_title".into());
+    }
+    let (fm, body) = split_frontmatter(raw);
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut next = raw.to_owned();
+    let mut replaced = false;
+    if let Some(fm) = fm {
+        let mut start = raw.find('\n').unwrap() + 1;
+        let mut lines = fm.split_inclusive('\n');
+        while let Some(line) = lines.next() {
+            if line
+                .split_once(':')
+                .is_some_and(|(key, _)| key.trim_end().eq_ignore_ascii_case("title"))
+            {
+                let mut end = start + line.len();
+                for continuation in lines
+                    .take_while(|s| s.starts_with([' ', '\t']) && !s.trim_start().starts_with('#'))
+                {
+                    end += continuation.len();
+                }
+                let value = title.replace('\'', "''");
+                let suffix = &line[strip_yaml_inline_comment(line).len()..];
+                next.replace_range(start..end, &format!("title: '{value}'{suffix}"));
+                replaced = true;
+                break;
+            }
+            start += line.len();
+        }
+    }
+    if !replaced {
+        let offset = raw.len() - body.len();
+        let first = body.trim_start();
+        if first.starts_with("# ") || first.starts_with("#\t") {
+            let start = raw.len() - first.len();
+            next.replace_range(
+                start..start + first.lines().next().unwrap().len(),
+                &format!("# {title}"),
+            );
+        } else {
+            let gap = if fm.is_some() && !raw[..offset].ends_with('\n') {
+                eol
+            } else {
+                ""
+            };
+            next.insert_str(offset, &format!("{gap}# {title}{eol}{eol}"));
+        }
+    }
+    if next.len() > MAX_NOTE_BYTES {
+        return Err("notes_content_too_large".into());
+    }
+    Ok(next)
 }
 
 fn extract_title(raw: &str, fallback: &str) -> String {
@@ -2716,6 +3252,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recursive_delete_is_scoped_and_publishes_the_removed_subtree() {
+        let (_guard, store) = test_store();
+        for id in ["a/b/c", "a/d", "ab/e"] {
+            write_note_sync(&store.notes_dir, id, "# note").unwrap();
+        }
+        let hidden = store.notes_dir.join("a/.hidden");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("meta.md"), "# metadata").unwrap();
+        fs::write(store.notes_dir.join("a/._foo.md"), "metadata").unwrap();
+        let mut events = store.events.subscribe();
+        assert_eq!(
+            store
+                .list(ListInput { query: None })
+                .await
+                .unwrap()
+                .notes
+                .len(),
+            3
+        );
+        let input = serde_json::from_str(r#"{"path":"a"}"#).unwrap();
+        assert!(
+            store
+                .delete_folder(input)
+                .await
+                .unwrap_err()
+                .contains("notes_folder_not_empty")
+        );
+        let delete = |path: &str| {
+            store.delete_folder(DeleteFolderInput {
+                path: path.into(),
+                recursive: true,
+            })
+        };
+        for path in ["", "/", "..", "a/../ab", "/a", "assets", "ASSETS/sub"] {
+            assert!(delete(path).await.is_err());
+        }
+        #[cfg(unix)]
+        {
+            let link = store.notes_dir.join("a/link");
+            std::os::unix::fs::symlink(&store.notes_dir, &link).unwrap();
+            for path in ["a/link/ab", "a/link", "a"] {
+                assert!(delete(path).await.is_err());
+            }
+            let hidden_link = hidden.join("link");
+            fs::rename(link, &hidden_link).unwrap();
+            assert!(delete("a").await.is_err());
+            fs::remove_file(hidden_link).unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let opaque = store
+                .notes_dir
+                .join("a")
+                .join(std::ffi::OsStr::from_bytes(b"\xff"));
+            fs::create_dir(&opaque).unwrap();
+            fs::write(opaque.join("other.md"), "# opaque").unwrap();
+        }
+        assert!(delete("a").await.unwrap().deleted);
+        assert!(!delete("a").await.unwrap().deleted);
+        assert!(!store.notes_dir.join("a").exists());
+        assert!(store.notes_dir.join("ab/e.md").is_file());
+        assert_eq!(
+            store
+                .summary_cache
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["ab/e"]
+        );
+        let WatchEvent::FolderDeleted {
+            path,
+            mut deleted_ids,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected subtree deletion");
+        };
+        deleted_ids.sort();
+        assert_eq!(path, "a");
+        assert_eq!(deleted_ids, ["a/b/c", "a/d"]);
+        fs::create_dir(store.notes_dir.join("empty")).unwrap();
+        let empty = serde_json::from_str(r#"{"path":"empty"}"#).unwrap();
+        assert!(store.delete_folder(empty).await.unwrap().deleted);
+        assert!(!store.notes_dir.join("empty").exists());
+    }
+
+    #[tokio::test]
+    async fn rename_keeps_body_and_metadata_and_never_overwrites_another_note() {
+        let (_guard, store) = test_store();
+        let original = "\u{feff}---\r\ntags: [one]\r\ntitle: old # keep\r\n---\r\n# Body\r\n";
+        write_note_sync(&store.notes_dir, "a/id", original).unwrap();
+        write_note_sync(&store.notes_dir, "a/taken", "# Taken").unwrap();
+        let rename = |target: &str| {
+            store.move_note(MoveInput {
+                id: "a/id".into(),
+                target_id: target.into(),
+                title: Some("It's: new #1".into()),
+            })
+        };
+        assert!(
+            rename("a/taken")
+                .await
+                .unwrap_err()
+                .contains("notes_already_exists")
+        );
+        assert_eq!(
+            fs::read_to_string(store.notes_dir.join("a/id.md")).unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::read_to_string(store.notes_dir.join("a/taken.md")).unwrap(),
+            "# Taken"
+        );
+        let doc = rename("a/new").await.unwrap().note;
+        assert_eq!(doc.title, "It's: new #1");
+        assert_eq!(
+            fs::read_to_string(store.notes_dir.join("a/new.md")).unwrap(),
+            "\u{feff}---\r\ntags: [one]\r\ntitle: 'It''s: new #1' # keep\r\n---\r\n# Body\r\n"
+        );
+        assert!(!store.notes_dir.join("a/id.md").exists());
+        assert_eq!(retitle("\n# Old\nText", "New").unwrap(), "\n# New\nText");
+        assert_eq!(
+            retitle("---\ntags: []\n---\nText", "New").unwrap(),
+            "---\ntags: []\n---\n# New\n\nText"
+        );
+    }
+
+    #[tokio::test]
     async fn move_folder_is_atomic_and_rejects_collisions() {
         let (_guard, store) = test_store();
 
@@ -2902,5 +3567,173 @@ mod tests {
             let verbatim = PathBuf::from(format!(r"\\?\{}", sample.display()));
             assert_eq!(file_url_for_path(&verbatim).as_deref(), Some(url.as_str()));
         }
+    }
+
+    #[test]
+    fn parse_frontmatter_exposes_explicit_statuses_handles_dots_delimiter_and_ignores_nested_keys()
+    {
+        // Plain note without frontmatter returns empty status (not implicit "todo").
+        let plain = parse_frontmatter("# Plain Heading\n\nBody text");
+        assert_eq!(plain.status, "");
+        assert_eq!(plain.priority, None);
+        assert!(plain.tags.is_empty());
+
+        // YAML `...` closing delimiter stops before body `---` horizontal rule.
+        let with_dots = "---\ntitle: Roadmap\nstatus: idea # spark\npriority: P0\ntags: [ux, pool]\n...\n\n# Body\n\n---\n\nAfter HR\n";
+        let (fm, body) = split_frontmatter(with_dots);
+        assert!(fm.is_some());
+        assert_eq!(body, "\n# Body\n\n---\n\nAfter HR\n");
+        let parsed = parse_frontmatter(with_dots);
+        assert_eq!(parsed.title.as_deref(), Some("Roadmap"));
+        assert_eq!(parsed.status, "idea");
+        assert_eq!(parsed.priority.as_deref(), Some("P0"));
+        assert_eq!(parsed.tags, vec!["ux", "pool"]);
+
+        // Workflow statuses and custom values stay distinct; null/~ map to empty; nested keys ignored.
+        for (raw, expected) in [
+            ("---\nstatus: draft\n---\n", "draft"),
+            ("---\nstatus: todo\n---\n", "todo"),
+            ("---\nstatus: active\n---\n", "active"),
+            ("---\nstatus: In Progress\n---\n", "in-progress"),
+            ("---\nstatus: completed\n---\n", "done"),
+            ("---\nstatus: archived\n---\n", "archived"),
+            ("---\nstatus: needs-review\n---\n", "needs-review"),
+            ("---\nstatus: |2-\n  idea\n---\n", "idea"),
+            ("---\nstatus: null\n---\n", ""),
+            ("---\nstatus: ~\n---\n", ""),
+            ("---\nstatus: \"null\"\n---\n", "null"),
+            ("---\nmeta:\n  status: nested-only\n---\n", ""),
+            ("---\nstatus: draft\nstatus: active\n---\n", "active"),
+            ("---\nstatus: \"in\n  progress\"\n---\n", "in-progress"),
+            ("---\nstatus: in\n  progress\n---\n", "in-progress"),
+        ] {
+            assert_eq!(parse_frontmatter(raw).status, expected, "raw={raw:?}");
+        }
+
+        // Quoted flow-list tags with " # " and "," parse losslessly; unquoted null/~ tags stay empty.
+        let quoted_tags = parse_frontmatter(
+            "---\ntags: [ux, \"x # y\", \"a,b\", 中文] # trailing comment\n---\n# Body",
+        );
+        assert_eq!(quoted_tags.tags, vec!["ux", "x # y", "a,b", "中文"]);
+        assert!(parse_frontmatter("---\ntags: null\n---\n").tags.is_empty());
+        assert!(parse_frontmatter("---\ntags: ~\n---\n").tags.is_empty());
+        assert_eq!(
+            parse_frontmatter("---\ntags: \"null\"\n---\n").tags,
+            vec!["null"]
+        );
+
+        // Unclosed quote on status must not swallow subsequent top-level fields.
+        let unclosed = parse_frontmatter(
+            "---\nstatus: \"draft\nowner: Alice\ntitle: \"Keep me\"\ntags: [重要]\n---\n# Body",
+        );
+        assert_eq!(unclosed.title.as_deref(), Some("Keep me"));
+        assert_eq!(unclosed.tags, vec!["重要"]);
+    }
+
+    #[tokio::test]
+    async fn case_only_note_and_folder_renames_succeed_and_block_self_descendant() {
+        let (_guard, store) = test_store();
+        let notes_dir = store.notes_dir.clone();
+        store
+            .create(CreateInput {
+                id: Some("daily-plan".into()),
+                title: Some("Daily Plan".into()),
+                content: Some("# Daily Plan\n\nBody\n".into()),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("other".into()),
+                title: Some("Other".into()),
+                content: Some("# Other\n".into()),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("projects/roadmap".into()),
+                title: Some("Roadmap".into()),
+                content: Some("# Roadmap\n".into()),
+            })
+            .await
+            .unwrap();
+
+        // Case-only note rename succeeds and updates the actual on-disk filename.
+        let moved = store
+            .move_note(MoveInput {
+                title: None,
+                id: "daily-plan".into(),
+                target_id: "Daily-Plan".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved.note.id, "Daily-Plan");
+        let root_files: Vec<String> = fs::read_dir(&notes_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            root_files.iter().any(|name| name == "Daily-Plan.md"),
+            "expected Daily-Plan.md on disk, found {root_files:?}"
+        );
+
+        // Moving onto a genuinely different existing note is still rejected.
+        let err = store
+            .move_note(MoveInput {
+                title: None,
+                id: "Daily-Plan".into(),
+                target_id: "other".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("notes_already_exists"), "got {err}");
+
+        // Case-only folder rename succeeds and updates the actual on-disk directory name.
+        let moved_folder = store
+            .move_folder(MoveFolderInput {
+                path: "projects".into(),
+                target_path: "Projects".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved_folder.path, "Projects");
+        assert_eq!(moved_folder.moved_notes.len(), 1);
+        assert_eq!(moved_folder.moved_notes[0].from_id, "projects/roadmap");
+        assert_eq!(moved_folder.moved_notes[0].to_id, "Projects/roadmap");
+        let root_dirs: Vec<String> = fs::read_dir(&notes_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            root_dirs.iter().any(|name| name == "Projects"),
+            "expected Projects directory on disk, found {root_dirs:?}"
+        );
+
+        // Moving a folder into a case-folded descendant of itself is rejected on case-insensitive FS.
+        if is_case_only_leaf_rename(&notes_dir.join("Projects"), &notes_dir.join("projects")) {
+            let err = store
+                .move_folder(MoveFolderInput {
+                    path: "Projects".into(),
+                    target_path: "projects/sub".into(),
+                })
+                .await
+                .unwrap_err();
+            assert!(err.contains("notes_move_folder_invalid"), "got {err}");
+        }
+
+        // Different leaf names never qualify as a case-only rename even if they share a parent.
+        assert!(!is_case_only_leaf_rename(
+            &notes_dir.join("Daily-Plan.md"),
+            &notes_dir.join("other.md"),
+        ));
+        assert!(!is_case_only_leaf_rename(
+            &notes_dir.join("Daily-Plan.md"),
+            &notes_dir.join("DAILY-~1.md"),
+        ));
     }
 }

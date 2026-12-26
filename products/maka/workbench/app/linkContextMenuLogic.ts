@@ -17,6 +17,13 @@
  * under the License.
  */
 
+import { Buffer } from 'buffer';
+import type { TextViewDocument } from 'nsh/base';
+import { parseMarkdownLink } from './markdownLink.ts';
+import { visitDocumentLinks } from './documentLinks.ts';
+import { isMacOsAppBundlePath, localDesktop, type FileActions } from './fileActions.ts';
+import type { Host } from './host';
+
 export const COPY_LINK_URL_MENU_ID = 'copyLinkUrl';
 
 export type LinkMenuItemSpec = {
@@ -34,9 +41,67 @@ export function isCopyableLinkUrl(url: string | null | undefined): url is string
   return typeof url === 'string' && url.trim().length > 0;
 }
 
+function diskLink(url: string | null | undefined, os?: string) {
+  if (!isCopyableLinkUrl(url)) return;
+  try {
+    const link = parseMarkdownLink(url);
+    if (link.kind !== 'disk') return;
+    const path = Buffer.from(link.pathBytes, 'base64').toString('utf8');
+    const directory = /(?:^|[\\/])\.{1,2}$|[\\/]$/.test(path) || isMacOsAppBundlePath(path, os);
+    return { pathBytes: link.pathBytes, directory };
+  } catch {
+    return;
+  }
+}
+
+export function linkFileActions(
+  host: Host | null,
+  idiom: string,
+  sessionId: string | undefined,
+  url: string | null | undefined,
+  os?: string,
+): FileActions {
+  if (!host || !sessionId || !localDesktop(host, idiom)) return {};
+  const link = diskLink(url, os);
+  if (!link) return {};
+  const { pathBytes, directory } = link;
+  const resolve = () => host.query('agent', 'resolveFileLink', { sessionId, pathBytes });
+  const open = host.openWorkspaceFile;
+  return {
+    reveal: async () => host.revealWorkspaceFile(sessionId, await resolve()),
+    openInDefaultApp: !directory && open ? async () => open(sessionId, await resolve()) : undefined,
+  };
+}
+
+// NSH shares one context menu across all links in a TextView and reports the URL only on selection.
+export function markdownFileMenu(
+  host: Host,
+  markdown: string | null | undefined,
+  parse: (text: string) => TextViewDocument,
+  os?: string,
+): 'none' | 'reveal' | 'openAndReveal' {
+  if (!markdown || !/\][(:]|<(?:file:\/\/|a\s)/i.test(markdown)) return 'none';
+  let hasDisk = false;
+  let hasOther = false;
+  let canOpen = Boolean(host.openWorkspaceFile);
+  visitDocumentLinks(parse(markdown), (node) => {
+    if (hasOther || node.type !== 'link' || !isCopyableLinkUrl(node.url)) return;
+    const link = diskLink(node.url, os);
+    if (!link) {
+      hasOther = true;
+      return;
+    }
+    hasDisk = true;
+    if (link.directory) canOpen = false;
+  });
+  if (hasOther || !hasDisk) return 'none';
+  return canOpen ? 'openAndReveal' : 'reveal';
+}
+
 export function buildTextViewLinkMenuItems(options: {
   canOpen?: boolean;
   openLabel: string;
+  fileItems?: readonly LinkMenuItemSpec[];
   copyLabel: string;
   hasSelection?: boolean;
   copySelectionLabel?: string;
@@ -47,6 +112,7 @@ export function buildTextViewLinkMenuItems(options: {
   }
   if (options.canOpen !== false) {
     items.push({ id: 'openLink', label: options.openLabel });
+    for (const { id, label } of options.fileItems ?? []) items.push({ id, label, linkOnly: true });
   }
   items.push({ id: COPY_LINK_URL_MENU_ID, label: options.copyLabel, linkOnly: true });
   return items;

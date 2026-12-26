@@ -133,6 +133,24 @@ result.promiseBrand=Menu.popup([]) instanceof Promise;
 result.bufferBrand=Buffer.from('abc') instanceof Uint8Array;
 result.runs++;
 ''')
+        (root / "idle.js").write_text('''import {mount,signal,setTheme,setFontScale} from 'nsh';
+import {Checkbox} from 'nsh/base';
+import {setLocale} from 'nsh/i18n';
+import {element,prop,append,insert} from 'nsh:rt';
+const checked=signal(false);
+const writes={
+  component:()=>checked.set(true),
+  theme:()=>setTheme({cssVars:{light:{primary:'#ff0000'},dark:{primary:'#ff0000'}}}),
+  fontScale:()=>setFontScale(2),
+  locale:()=>setLocale('ar'),
+};
+window.writeLater=name=>setTimeout(writes[name],0);
+mount(()=>{const root=element('view');
+const box=element('view');prop(box,'testID','themed');prop(box,'class','bg-primary');prop(box,'style',{width:20,height:20});append(root,box);
+const text=element('text');prop(text,'testID','text');prop(text,'style',{fontSize:10});insert(text,'text');append(root,text);
+append(root,Checkbox({get checked(){return checked();},accessibilityLabel:'box'}));
+return root;});
+''')
         (root / "scroll.js").write_text('''import {mount,signal} from 'nsh';
 import {element,prop,append,insert} from 'nsh:rt';
 mount(()=>{const root=element('view');const scroll=element('scroll');
@@ -215,6 +233,27 @@ control({role:'combobox',accessibilityLabel:'Hinted',accessibilityHint:'Opens a 
 control({role:'adjustable',accessibilityLabel:'Volume',accessibilityValue:{min:0,max:100,now:40,text:'40 percent'}});
 return root;});
 ''')
+        (root / "inputs.js").write_text('''import {mount,signal} from 'nsh';
+import {element,prop,bindProp,append,insert,spread} from 'nsh:rt';
+import {Command} from 'nsh/base';
+mount(()=>{const root=element('view'),label=element('text'),heard=signal(0);
+prop(label,'testID','heard');insert(label,()=>String(heard()));append(root,label);
+const field=(name,first,change)=>{const value=signal(first),input=element('input');
+prop(input,'testID',name);prop(input,'style',{width:200,height:30});bindProp(input,'value',()=>value());
+prop(input,'onChange',e=>{heard.update(n=>n+1);change(value,e.value);});append(root,input);return value;};
+field('digits','',(value,typed)=>value.set(typed.replace(/[^0-9]/g,'')));
+field('short','',(value,typed)=>value.set(typed.slice(0,3)));
+const later=field('later','ok',()=>{});window.answer=()=>later.set('ok');
+const register=(name,change)=>{const value=signal(''),input=element('input');
+spread(input,()=>({testID:name,style:{width:200,height:30},get value(){return value();},get placeholder(){return 'edits: '+heard();},
+onChange:e=>{heard.update(n=>n+1);change(value,e.value);}}));append(root,input);};
+register('code',(value,typed)=>value.set(typed.replace(/[^0-9]/g,'')));
+register('draft',()=>{});
+const query=signal('');
+append(root,Command({testID:'search',items:[],searchStyle:{width:200,height:30},get query(){return query();},
+onQueryChange:e=>{heard.update(n=>n+1);query.set(e.query.replace(/[^0-9]/g,''));}}));
+return root;});
+''')
         (root / "touch.js").write_text('''import {mount} from 'nsh';
 import {element,prop} from 'nsh:rt';
 const fields=({pointerType,pressure,tiltX,tiltY})=>[pointerType,pressure,tiltX,tiltY];
@@ -225,6 +264,24 @@ mount(()=>{
   prop(view,'style',{width:240,height:120});
   prop(view,'onTouchMove',e=>parent.touchMoves.push([fields(e),e.touches.map(fields),e.changedTouches.map(fields)]));
   return view;
+});
+''')
+        (root / "context-menu.js").write_text('''import {mount} from 'nsh';
+import {element,prop,append} from 'nsh:rt';
+parent.menuEvents={};
+mount(()=>{
+  const root=element('view'), wrapper=element('view'), view=element('view');
+  prop(root,'style',{padding:160});
+  prop(wrapper,'style',{width:200,height:200,transform:parent.wrapperTransform});
+  prop(view,'testID','context-menu-area');
+  prop(view,'focusable',true);
+  prop(view,'style',{width:200,height:200,transform:parent.menuTransform});
+  for(const name of ['onMouseMove','onMouseUp','onContextMenu','onAuxClick']){
+    prop(view,name,e=>{
+      parent.menuEvents[name]={position:e.position,pagePosition:e.pagePosition,pointerType:e.pointerType,button:e.button,hasNative:'nativeButton' in e};
+    });
+  }
+  append(wrapper,view);append(root,wrapper);return root;
 });
 ''')
         (root / "file-drop.js").write_text('''import {mount} from 'nsh';
@@ -291,6 +348,38 @@ async def check_platform_props(page):
         "set": ["rgb(0, 255, 0)", "desktop"],
         "web emptied": ["rgba(0, 0, 0, 0)", "desktop"],
     }, seen
+
+
+async def check_idle_writes(page):
+    """What a browser timer writes shows without waiting for input, though the engine has nothing else to do."""
+    # `due`: whether the engine asked to be pumped again.
+    await page.evaluate('''()=>{
+      const schedule=player.schedule;
+      window.due=true;
+      player.schedule=function(delay){window.due=delay>=0;return schedule.call(this,delay);};
+      return player.runModule('./idle.js');
+    }''')
+    await page.locator("[data-testid=themed]").wait_for(state="attached")
+    shown = {
+        "component": "!!document.querySelector('[role=checkbox][aria-checked=true]')",
+        "theme": "getComputedStyle(document.querySelector('[data-testid=themed]')).backgroundColor === 'rgb(255, 0, 0)'",
+        "fontScale": "[...document.querySelectorAll('[data-testid=text], [data-testid=text] *')]"
+                     ".some(el => getComputedStyle(el).fontSize === '20px')",
+        "locale": "document.documentElement.lang === 'ar' || !!document.querySelector('[dir=rtl], [lang=ar]')",
+    }
+    late = []
+    for write, visible in shown.items():
+        await page.wait_for_function("!due && !player.pumpRequested", timeout=20000)
+        assert not await page.evaluate(visible), write
+        await page.evaluate("write => document.querySelector('iframe').contentWindow.writeLater(write)", write)
+        try:
+            await page.wait_for_function(visible, timeout=2000)
+        except TimeoutError:
+            late.append(write)
+            # Input pumps the engine, so the next write starts from an idle one.
+            await page.evaluate("player.requestPump()")
+    assert not late, f"not shown until the next input: {late}"
+    await page.evaluate("player.stop()")
 
 
 async def check_state_styles(page):
@@ -536,6 +625,63 @@ async def check_value_descriptions(page):
     await page.evaluate("player.stop()")
 
 
+async def check_rejected_typing(page):
+    """An input goes back to the value the app writes, the one it held too: with the edit its handler writes it for,
+    an input method's once it is done composing, and whenever the app writes it for one the handler left. So does the
+    input in a component written in Rust (`search`: a `Command`'s), whose text the app gives as a prop, and one with the
+    props a function gives (`code`), which keeps what the user types while only its other props change (`draft`)."""
+    await page.evaluate("errors.length=0; player.options.onError=e=>errors.push(e); player.runModule('./inputs.js')")
+    field = lambda name: page.locator(f"[data-testid={name}] input")
+    await field("later").wait_for()
+    cdp = await page.context.new_cdp_session(page)
+    seen, heard = {}, 0
+
+    async def shown(name):
+        # What an edit's handler changes shows together: its answer has reached the field once its count shows.
+        nonlocal heard
+        label = "Number(document.querySelector('[data-testid=heard]').textContent)"
+        await page.wait_for_function(f"n => {label} > n", arg=heard)
+        heard = await page.evaluate(label)
+        return await field(name).input_value()
+
+    typing = {"digits": "12a3", "short": "abcd", "search": "12a3", "code": "12a3", "draft": "abc", "later": "x"}
+    for name, keys in typing.items():
+        await field(name).click()
+        seen[name] = []
+        for key in keys:
+            await page.keyboard.press(key)
+            seen[name].append(await shown(name))
+
+    await field("digits").click()
+    seen["composing"] = []
+    for text in ["n", "ni"]:
+        await cdp.send("Input.imeSetComposition", {"text": text, "selectionStart": len(text), "selectionEnd": len(text)})
+        seen["composing"].append(await shown("digits"))
+    await cdp.send("Input.insertText", {"text": "\u4f60"})
+    seen["composed"] = await shown("digits")
+
+    # Nothing else changes with this write. Without the fix the text stays: the assertion below says so.
+    await page.evaluate("document.querySelector('iframe').contentWindow.answer()")
+    try:
+        await page.wait_for_function("document.querySelector('[data-testid=later] input').value === 'ok'", timeout=3000)
+    except TimeoutError:
+        pass
+    seen["answered"] = await field("later").input_value()
+    assert seen == {
+        "digits": ["1", "12", "12", "123"],
+        "short": ["a", "ab", "abc", "abc"],
+        "search": ["1", "12", "12", "123"],
+        "code": ["1", "12", "12", "123"],
+        "draft": ["a", "ab", "abc"],
+        "later": ["okx"],
+        "composing": ["123n", "123ni"],
+        "composed": "123",
+        "answered": "ok",
+    }, seen
+    assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
+    await page.evaluate("player.stop()")
+
+
 async def check_touch_pointer_fields(page):
     """Pointer events keep their metadata through Wasm and the realm bootstrap."""
     await page.evaluate("player.runModule('./touch.js')")
@@ -583,6 +729,63 @@ async def check_touch_pointer_fields(page):
                              (touch, ["touch", 0.75, 0, 0])]:
         assert actual == [expected, [expected], [expected]], (expected, actual)
     await page.evaluate("player.stop()")
+
+
+async def check_context_menu_coordinates(page):
+    """A right click and a mouse move at the same point use the same local coordinates."""
+    await page.evaluate("document.querySelector('#app').style.margin = '20px 0 0 40px'")
+    seen, expected = {}, {}
+    names = ("onMouseMove", "onMouseUp", "onContextMenu")
+    for name, scale, rotate, parent_scale, zoom, local in [
+        ("half scale", 0.5, "0deg", 1, 1, (50, 50)),
+        ("identity", 1, "0deg", 1, 1, (50, 50)),
+        ("double scale", 2, "0deg", 1, 1, (50, 50)),
+        ("rotated with nested scale and CSS zoom", 1, "90deg", 2, 1.25, (50, 150)),
+    ]:
+        await page.evaluate('''async ([scale,rotate,parentScale,zoom]) => {
+          window.menuTransform=[{scale},{rotate}];
+          window.wrapperTransform=[{scale:parentScale}];
+          document.querySelector('#app').style.zoom=zoom;
+          await player.runModule('./context-menu.js');
+        }''', [scale, rotate, parent_scale, zoom])
+        target = page.locator("[data-testid=context-menu-area]")
+        await target.wait_for()
+        box = await target.bounding_box()
+        x, y = box["x"] + box["width"] / 4, box["y"] + box["height"] / 4
+        root = await page.locator("#app").bounding_box()
+        page_position = {"x": (x - root["x"]) / zoom, "y": (y - root["y"]) / zoom}
+        await page.mouse.move(0, 0)
+        await page.mouse.move(x, y)
+        await page.mouse.click(x, y, button="right")
+        await page.wait_for_function("names => names.every(name => menuEvents[name])", arg=names)
+        events = await page.evaluate("menuEvents")
+        assert "onAuxClick" not in events, (name, events)
+        for event in events.values():
+            assert event["pagePosition"] == page_position, (name, event)
+        assert events["onContextMenu"]["pointerType"] == "mouse", events
+        await page.mouse.click(x, y, button="middle")
+        await page.wait_for_function("menuEvents.onAuxClick")
+        aux = await page.evaluate("menuEvents.onAuxClick")
+        assert aux["pagePosition"] == page_position and aux["button"] == "middle" and not aux["hasNative"], (name, aux)
+        assert (aux["position"]["x"], aux["position"]["y"]) == local, (name, aux, local)
+        seen[name] = {key: (events[key]["position"]["x"], events[key]["position"]["y"]) for key in names}
+        expected[name] = dict.fromkeys(names, local)
+
+    await target.focus()
+    for direction, key, anchor_x in [("ltr", "Shift+F10", box["x"]),
+                                     ("rtl", "ContextMenu", box["x"] + box["width"])]:
+        await target.evaluate("(view, dir) => { view.dir = dir; delete menuEvents.onContextMenu; }", direction)
+        await page.keyboard.press(key)
+        await page.wait_for_function("menuEvents.onContextMenu")
+        event = await page.evaluate("menuEvents.onContextMenu")
+        assert event == {
+            "position": {"x": (anchor_x - box["x"]) / zoom, "y": box["height"] / zoom},
+            "pagePosition": {"x": (anchor_x - root["x"]) / zoom, "y": (box["y"] + box["height"] - root["y"]) / zoom},
+            "pointerType": None,
+            "button": None,
+            "hasNative": False,
+        }, (direction, event)
+    assert seen == expected, seen
 
 
 async def check_file_drop(page):
@@ -1100,14 +1303,17 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                     if suite in ("all", "interaction"):
                         cases += [(name, test, ()) for name, test in [
                             ("platform-props", check_platform_props),
+                            ("idle-writes", check_idle_writes),
                             ("pointer-styles", check_state_styles),
                             ("slop-hover", check_slop_hover),
                             ("touch-pointer-fields", check_touch_pointer_fields),
+                            ("context-menu-coordinates", check_context_menu_coordinates),
                             ("file-drop", check_file_drop),
                             ("state-styles", check_other_states),
                             ("tooltip", check_tooltip_function),
                             ("scroll-content", check_scroll_content),
                             ("value-descriptions", check_value_descriptions),
+                            ("rejected-typing", check_rejected_typing),
                         ]]
                     passed = [await run_case(browser, url, directory, *case) for case in cases]
                     summary.update(passed=sum(passed), total=len(passed), status="passed" if all(passed) else "failed")

@@ -149,13 +149,17 @@ import type {
   DataTableSort,
   DialogProps,
   DiffAnnotation,
+  DiffDecoration,
   DiffFile,
   DiffHunk,
   DiffLineRange,
+  DiffRevealOptions,
   DiffSeparator,
   DiffStats,
   DiffViewProps,
   DiffViewRef,
+  DiffVisibleLines,
+  DiffVisibleRange,
   DockAreaLayout,
   DockNode,
   DockRegion,
@@ -270,6 +274,7 @@ walkthroughs, see the [Navigation guide](../docs/navigation.md) and [Forms and k
 | [`Collapsible`](../elements/collapsible.md) | `collapsible()` | A region whose content expands and collapses; the app owns `open` and its trigger. |
 | [`Accordion`](../elements/accordion.md), [`AccordionItem`](../elements/accordion.md), [`AccordionHeader`](../elements/accordion.md), [`AccordionTrigger`](../elements/accordion.md), [`AccordionPanel`](../elements/accordion.md) | `accordion()`, `accordion_item()`, `accordion_header()`, `accordion_trigger()`, `accordion_panel()` | Stacked sections that expand and collapse under their headings, one at a time or several (`multiple`); the app owns `value`, the open items. |
 | [`OtpInput`](../elements/otp-input.md) | `otp_input()` | A one-time code in cells the app styles; the app owns `value`, `onComplete` tells when it is full. |
+| [`ShortcutInput`](../elements/shortcut-input.md) | `shortcut_input()` | Records a keyboard shortcut as the keystroke text `keymap` takes; the app owns `value`. |
 | [`Pagination`](../elements/pagination.md) | `pagination()` | The pages of a set: Previous, the pages around the current one with ellipses, the app's children and Next; the app owns `page`. |
 | [`Command`](../elements/command.md) | `command()` | A command palette: a search field over the app's commands, filtered natively by label and keywords, in a virtualized list; Return or a press chooses (`onSelect`), in a `Dialog` for a Cmd+K palette. |
 | [`Tree`](../elements/tree.md) | `tree()` | Items that hold items, virtualized: expanded and collapsed, one selected, one stop of the keyboard focus; the app owns `expanded` and `selected` or the tree keeps its own. |
@@ -400,7 +405,8 @@ Values chosen from a list of items, as a select's list, filtered by typing into 
 one, or with `multiple` several, a choice then
 toggling the item while the list stays open. The value is an array the app owns (`value`, `onChange`) or leaves to
 the combobox (`defaultValue`); `onConfirm` tells it as the list closes. The query can be the app's (`query`,
-`onQueryChange`), a footer shows below the rows and a clear button empties the value. See
+`onQueryChange`), with `filterable={false}` and `loading` for a search the app answers itself; a footer shows below
+the rows and a clear button empties the value. See
 [Combobox](../elements/combobox.md).
 
 ### Calendar

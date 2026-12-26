@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  activateTrayMainWindow,
   addTrayMenuItem,
   buildNativeTrayMenu,
   canInsertTraySeparator,
@@ -30,7 +31,10 @@ import {
   moveTrayMenuItem,
   normalizeTrayMenuItems,
   removeTrayMenuItem,
+  resolveEffectiveTrayClickMode,
+  resolveTrayOnClick,
   sanitizeTrayMenuShortcut,
+  shouldSuppressTrayLauncherReopen,
   TRAY_MENU_CONFIG_VERSION,
 } from '../app/trayMenuCore.ts';
 import { resolveSettingsPage } from '../app/settingsSearch.ts';
@@ -424,4 +428,156 @@ test('sanitizeTrayMenuShortcut matches Shortcut::parse and buildNativeTrayMenu s
   const menu = buildNativeTrayMenu(items, ctx);
   assert.equal(menu[0].shortcut, undefined);
   assert.equal(menu[1].shortcut, undefined);
+});
+
+test('resolveEffectiveTrayClickMode and resolveTrayOnClick separate left-click actions from native menu mode', () => {
+  assert.equal(
+    resolveEffectiveTrayClickMode('menu', { appReady: true, quickToolsEnabled: true }),
+    'menu',
+  );
+  assert.equal(
+    resolveEffectiveTrayClickMode('focus', { appReady: false, quickToolsEnabled: false }),
+    'focus',
+  );
+  assert.equal(
+    resolveEffectiveTrayClickMode('quick-launcher', { appReady: true, quickToolsEnabled: true }),
+    'quick-launcher',
+  );
+  assert.equal(
+    resolveEffectiveTrayClickMode('quick-launcher', { appReady: false, quickToolsEnabled: true }),
+    'menu',
+  );
+  assert.equal(
+    resolveEffectiveTrayClickMode('quick-launcher', { appReady: true, quickToolsEnabled: false }),
+    'menu',
+  );
+
+  let windowClicks = 0;
+  let launcherClicks = 0;
+  const makeOnClick = (mode, overrides = {}) =>
+    resolveTrayOnClick(mode, {
+      appReady: true,
+      quickToolsEnabled: true,
+      toggleWindow: () => {
+        windowClicks += 1;
+      },
+      toggleLauncher: () => {
+        launcherClicks += 1;
+      },
+      ...overrides,
+    });
+
+  // menu mode omits onClick so macOS NSStatusItem keeps native press-drag-release menu tracking
+  assert.equal(makeOnClick('menu'), undefined);
+
+  // focus mode binds toggleWindow on primary click
+  const focusClick = makeOnClick('focus');
+  assert.equal(typeof focusClick, 'function');
+  focusClick();
+  assert.equal(windowClicks, 1);
+  assert.equal(launcherClicks, 0);
+
+  // quick-launcher mode binds toggleLauncher when ready and enabled
+  const launcherClick = makeOnClick('quick-launcher');
+  assert.equal(typeof launcherClick, 'function');
+  launcherClick();
+  assert.equal(windowClicks, 1);
+  assert.equal(launcherClicks, 1);
+
+  // quick-launcher falls back to omitting onClick (native menu) when unavailable
+  assert.equal(makeOnClick('quick-launcher', { quickToolsEnabled: false }), undefined);
+  assert.equal(makeOnClick('quick-launcher', { appReady: false }), undefined);
+});
+
+test('activateTrayMainWindow toggles only on macOS and always focuses on Windows and Linux', () => {
+  const macCases = [
+    { state: null, expected: 'focus' },
+    { state: { visible: false, minimized: false, focused: false }, expected: 'focus' },
+    { state: { visible: false, minimized: true, focused: false }, expected: 'focus' },
+    { state: { visible: true, minimized: false, focused: false }, expected: 'focus' },
+    { state: { visible: true, minimized: true, focused: true }, expected: 'focus' },
+    { state: { visible: true, minimized: false, focused: true }, expected: 'hide' },
+  ];
+
+  for (const { state, expected } of macCases) {
+    const calls = [];
+    activateTrayMainWindow(
+      {
+        state: () => state,
+        focus: () => calls.push('focus'),
+        hide: () => calls.push('hide'),
+      },
+      'macos',
+    );
+    assert.deepEqual(calls, [expected]);
+  }
+
+  // Linux (D-Bus Activate) and Windows (NIN_SELECT / NIN_KEYSELECT) always focus rather than hide
+  for (const os of ['windows', 'linux']) {
+    let stateRead = false;
+    const calls = [];
+    activateTrayMainWindow(
+      {
+        state: () => {
+          stateRead = true;
+          return { visible: true, minimized: false, focused: true };
+        },
+        focus: () => calls.push('focus'),
+        hide: () => calls.push('hide'),
+      },
+      os,
+    );
+    assert.deepEqual(calls, ['focus']);
+    assert.equal(stateRead, false);
+  }
+});
+
+test('shouldSuppressTrayLauncherReopen prevents immediate reopen after blur-dismissed tray click', () => {
+  assert.equal(shouldSuppressTrayLauncherReopen(null, 1000), false);
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1000), true);
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1050), true);
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1250), true);
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1350), false);
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 2000), false);
+  // Wall-clock moving backwards never falsely suppresses
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 999), false);
+});
+
+test('default tray menu includes restart above quit and gates it by canRestart and update installation', () => {
+  const defaults = defaultTrayMenuConfig('macos').items;
+  const restartIndex = defaults.findIndex(
+    (item) => item.kind === 'system' && item.id === 'restart',
+  );
+  const quitIndex = defaults.findIndex((item) => item.kind === 'system' && item.id === 'quit');
+  assert.ok(restartIndex >= 0);
+  assert.equal(restartIndex, quitIndex - 1);
+
+  // Available even before appReady when host supports restart
+  const preReady = makeContext({ appReady: false, canRestart: true });
+  const preReadyMenu = buildNativeTrayMenu(defaults, preReady.ctx);
+  assert.deepEqual(
+    preReadyMenu.map((item) => ('type' in item ? '---' : item.label)),
+    ['label:open-maka', '---', 'label:restart', 'label:quit'],
+  );
+  preReadyMenu[2].onSelect();
+  assert.deepEqual(preReady.ranSystem, ['restart']);
+
+  // Disabled while an update installation is in flight
+  const installing = makeContext({ canRestart: true, updateState: 'installing' });
+  const installingMenu = buildNativeTrayMenu(defaults, installing.ctx);
+  const restartItem = installingMenu.find(
+    (item) => 'label' in item && item.label === 'label:restart',
+  );
+  assert.deepEqual(restartItem, { label: 'label:restart', disabled: true });
+
+  // Preserved by normalizeTrayMenuItems and removable/reorderable like other non-protected items
+  const normalized = normalizeTrayMenuItems([
+    { kind: 'system', id: 'restart' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  assert.deepEqual(normalized, [
+    { kind: 'system', id: 'restart' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  assert.deepEqual(removeTrayMenuItem(normalized, 0), [{ kind: 'system', id: 'quit' }]);
 });

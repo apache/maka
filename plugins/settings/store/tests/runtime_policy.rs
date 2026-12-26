@@ -203,6 +203,7 @@ async fn prediction_settings_survive_reopening_the_store() {
         catch_up_sample_percent: 0.5,
         prompt: Some("Suggest one concrete next step.".into()),
         fallback_model: Some(maka_agent_facts::configuration::ModelSelection {
+            host_root_id: None,
             connection_id: "0194f3a8-7c1d-7a00-8b2e-111111111111".into(),
             model_id: "gpt-4.1-mini".into(),
             service_tier: None,
@@ -313,12 +314,14 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         DecisionPolicy {
             recommend_tools: true,
             recommend_skills: true,
+            computer_risk: false,
         }
     );
 
     let updated = DecisionPolicy {
         recommend_tools: false,
-        recommend_skills: true,
+        recommend_skills: false,
+        computer_risk: true,
     };
     assert!(matches!(
         store.set_decisions(99, updated).await.unwrap(),
@@ -340,14 +343,32 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
     );
     reopened.close().await.unwrap();
 
-    // Simulate a pre-0009 database lacking $.policy.decisions and migration 9.
+    let db = database(&owner);
+    db.execute(
+        "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions.computerRisk') WHERE singleton = 1",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM _sqlx_migrations WHERE version = 15", [])
+        .unwrap();
+    drop(db);
+    let upgraded = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        upgraded.runtime_policy().await.unwrap().policy.decisions,
+        DecisionPolicy {
+            computer_risk: false,
+            ..updated
+        }
+    );
+    upgraded.close().await.unwrap();
+
     let db = database(&owner);
     db.execute(
         "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions') WHERE singleton = 1",
         [],
     )
     .unwrap();
-    db.execute("DELETE FROM _sqlx_migrations WHERE version = 9", [])
+    db.execute("DELETE FROM _sqlx_migrations WHERE version IN (9, 15)", [])
         .unwrap();
     drop(db);
 
@@ -357,6 +378,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         DecisionPolicy {
             recommend_tools: true,
             recommend_skills: true,
+            computer_risk: false,
         }
     );
 }
@@ -527,6 +549,7 @@ async fn image_generation_policy_defaults_commits_validates_and_reads_legacy_doc
             .set_image_generation(
                 0,
                 ImageGenerationPolicy::Target {
+                    host_root_id: None,
                     connection_id: "  ".into(),
                     model_id: "gpt-image-2".into(),
                 }
@@ -536,6 +559,7 @@ async fn image_generation_policy_defaults_commits_validates_and_reads_legacy_doc
     ));
 
     let target = ImageGenerationPolicy::Target {
+        host_root_id: None,
         connection_id: "conn-magpie".into(),
         model_id: "codex/gpt-image-2".into(),
     };
@@ -667,6 +691,204 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
         .unwrap();
     let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(doc["policy"].get("storageLifecycle").is_none());
+}
+
+#[tokio::test]
+async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(
+        initial.policy.bot_choice_auto_expire,
+        BotChoiceAutoExpire::Off
+    );
+
+    for (rev, value) in [
+        (0, BotChoiceAutoExpire::After24h),
+        (1, BotChoiceAutoExpire::After3d),
+        (2, BotChoiceAutoExpire::After7d),
+    ] {
+        assert_eq!(
+            store.set_bot_choice_auto_expire(rev, value).await.unwrap(),
+            RuntimePolicyMutationResult::Committed { revision: rev + 1 }
+        );
+        assert_eq!(
+            store
+                .runtime_policy()
+                .await
+                .unwrap()
+                .policy
+                .bot_choice_auto_expire,
+            value
+        );
+    }
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .bot_choice_auto_expire,
+        BotChoiceAutoExpire::After7d
+    );
+    assert_eq!(
+        reopened
+            .set_bot_choice_auto_expire(3, BotChoiceAutoExpire::Off)
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 4 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(doc["policy"].get("botChoiceAutoExpire").is_none());
+}
+
+#[tokio::test]
+async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::{
+        DictationPolicy, DictationProtocol, DictationTarget,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    // Seed a legacy pre-dictation runtime_policy row without any "dictation" field
+    // and verify cold reopen decodes canonically with DictationPolicy::default().
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(initial.policy.dictation, DictationPolicy::default());
+    assert_eq!(
+        store
+            .set_memory(
+                0,
+                MemoryPolicy {
+                    enabled: true,
+                    agent_read_enabled: false,
+                },
+            )
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    store.close().await.unwrap();
+
+    {
+        let db = database(&owner);
+        let legacy_raw: String = db
+            .query_row(
+                "SELECT document FROM runtime_policy WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let legacy_doc: serde_json::Value = serde_json::from_str(&legacy_raw).unwrap();
+        assert!(legacy_doc["policy"].get("dictation").is_none());
+    }
+
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        store.runtime_policy().await.unwrap().policy.dictation,
+        DictationPolicy::default()
+    );
+
+    assert!(matches!(
+        store
+            .set_dictation(
+                1,
+                DictationPolicy {
+                    target: Some(DictationTarget::Connection {
+                        connection_id: "  ".into(),
+                        protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                        model: Some("whisper-1".into()),
+                    }),
+                    allow_loopback: false,
+                    language: None,
+                    prompt: None,
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .set_dictation(
+                1,
+                DictationPolicy {
+                    target: None,
+                    allow_loopback: false,
+                    language: Some("en\x00".into()),
+                    prompt: None,
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+
+    let custom = DictationPolicy {
+        target: Some(DictationTarget::Connection {
+            connection_id: "  conn-openai  ".into(),
+            protocol: DictationProtocol::OpenaiAudioTranscriptions,
+            model: Some("  gpt-4o-mini-transcribe  ".into()),
+        }),
+        allow_loopback: true,
+        language: Some("  zh  ".into()),
+        prompt: Some("  Maka, RFC 8174  ".into()),
+    };
+    assert_eq!(
+        store.set_dictation(1, custom).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 2 }
+    );
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened.runtime_policy().await.unwrap().policy.dictation,
+        DictationPolicy {
+            target: Some(DictationTarget::Connection {
+                connection_id: "conn-openai".into(),
+                protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                model: Some("gpt-4o-mini-transcribe".into()),
+            }),
+            allow_loopback: true,
+            language: Some("zh".into()),
+            prompt: Some("Maka, RFC 8174".into()),
+        }
+    );
+    assert_eq!(
+        reopened
+            .set_dictation(2, DictationPolicy::default())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 3 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(doc["policy"].get("dictation").is_none());
 }
 
 #[tokio::test]

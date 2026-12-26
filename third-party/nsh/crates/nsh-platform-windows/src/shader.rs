@@ -75,11 +75,13 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
+                    D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U,
+                    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                    D2D1_PIXEL_FORMAT,
                 },
                 D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
-                ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap1, ID2D1DeviceContext,
+                ID2D1Image,
             },
             Direct3D11::{
                 ID3D11Device1, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
@@ -138,7 +140,26 @@ pub(crate) struct ShaderState {
     readback: Readback,
     /// Where what is behind it is read back, kept for the next, and the
     /// picture of its box made of it.
-    backdrop: (Readback, Pixels),
+    backdrop: BackdropState,
+}
+
+/// Reusable state for [`take_backdrop`]: readback targets/pixels and an
+/// optional GPU-drawable copy of the window target sub-rectangle used when
+/// resampling transformed views (`target` carries `D2D1_BITMAP_OPTIONS_CANNOT_DRAW`).
+#[derive(Default)]
+struct BackdropState {
+    readback: Readback,
+    picture: Pixels,
+    copy: Option<BackdropCopy>,
+}
+
+struct BackdropCopy {
+    size: (u32, u32),
+    scale: u32,
+    format: u32,
+    alpha: u32,
+    generation: u64,
+    bitmap: ID2D1Bitmap1,
 }
 
 /// A frame as a Direct2D bitmap (a shader's, or a GPU view's:
@@ -348,7 +369,7 @@ impl ShaderState {
                         log::debug!(
                             "shader: cannot open a shared frame ({e}); reading frames back"
                         );
-                        UNSHARED.with(|u| u.borrow_mut().push((self.surface.clone(), id)));
+                        queue_unshared(&self.surface, id);
                         // The switch happens before the next frame: ask for it.
                         if let Some(surface) = self.surface.upgrade() {
                             surface.invalidate();
@@ -459,6 +480,17 @@ thread_local! {
     /// Shader views whose animated uniforms changed while they were not
     /// rendering ([`set_args`]).
     static PENDING: RefCell<Vec<NshView>> = RefCell::default();
+}
+
+fn queue_unshared(surface: &Weak<Surface>, id: NodeId) {
+    UNSHARED.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.iter().any(|(existing_surface, existing_id)| {
+            *existing_id == id && existing_surface.ptr_eq(surface)
+        }) {
+            u.push((surface.clone(), id));
+        }
+    });
 }
 
 pub(crate) fn clear_thread_cache() {
@@ -617,16 +649,28 @@ pub(crate) fn start_pending() {
     }
 }
 
+/// Display scale of the window `view` shows in.
+fn scale_of(surface: &Surface, view: &NshView) -> f32 {
+    crate::app_window::window_showing(surface, view).1
+}
+
 /// Its size changed: a frame of the new size is rendered, or retired
 /// synchronously when collapsed to zero area.
 pub(crate) fn resized(view: &NshView) {
+    let surface = {
+        let state = view.state();
+        let Some(shader) = state.shader.as_ref() else {
+            return;
+        };
+        shader.surface.upgrade()
+    };
+    let scale = surface.as_deref().map_or(1.0, |s| scale_of(s, view));
     let redraw = {
         let mut state = view.state_mut();
         let size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return;
         };
-        let scale = shader.surface.upgrade().map_or(1.0, |s| s.scale());
         match shader.view.update_size(size, scale) {
             nsh_engine::shader::SizeChange::Collapsed => {
                 *shader.drawn.get_mut() = None;
@@ -635,15 +679,30 @@ pub(crate) fn resized(view: &NshView) {
                 shader.pictured = None;
                 true
             }
-            nsh_engine::shader::SizeChange::Resized | nsh_engine::shader::SizeChange::Unchanged => {
+            nsh_engine::shader::SizeChange::Resized => {
+                // Re-capture children on the next paint so effects and
+                // transitions match the new pixel size or DPI scale.
+                shader.pictured = None;
                 false
             }
+            nsh_engine::shader::SizeChange::Unchanged => false,
         }
     };
     if redraw {
         view.redraw();
     } else {
         tick(view);
+    }
+}
+
+/// The display scale of the window showing `root` changed: every shader in its
+/// subtree updates its pixel size and renders a fresh frame at the new scale
+/// even when its DIP frame stayed the same.
+pub(crate) fn scale_changed(root: &NshView) {
+    resized(root);
+    let children = root.with_children(|children| children.to_vec());
+    for child in children {
+        scale_changed(&child);
     }
 }
 
@@ -675,11 +734,28 @@ fn whole((right, bottom): (u32, u32)) -> D2D_RECT_U {
 /// A shader transition starts ([`nsh_core::MountItem::ShaderTransition`],
 /// before the rest of its batch): what shows now becomes its `sample_from`,
 /// and `nsh.progress` goes from 0 to 1 over `duration`.
-pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: Duration) {
+pub(crate) fn start_transition(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    duration: Duration,
+    reverse: bool,
+) {
     let Some(view) = target(view) else {
         return;
     };
-    let scale = surface.scale();
+    // Back to the value the run left: it turns around from where it is.
+    if reverse
+        && view
+            .state_mut()
+            .shader
+            .as_mut()
+            .is_some_and(|s| s.view.reverse_transition(Instant::now()))
+    {
+        view.changed();
+        tick(&view);
+        return;
+    }
+    let scale = scale_of(surface, &view);
     let mut collapsed_redraw = false;
     let Some((running, o, frame)) = ({
         let mut s = view.state_mut();
@@ -905,7 +981,7 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
         }
         return Next::Done;
     }
-    let scale = surface.scale();
+    let scale = scale_of(surface, view);
     let draw = {
         let mut state = view.state_mut();
         let id = state.id;
@@ -959,6 +1035,19 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
     } else {
         Next::Done
     }
+}
+
+/// Whether a shader in sight in `view` waits for a picture that ends its
+/// drawing: it does not animate, or its pipeline still compiles.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn picture_due(surface: &Surface, view: &NshView) -> bool {
+    let waits = view
+        .state()
+        .shader
+        .as_ref()
+        .is_some_and(|s| s.view.wants_frame() && (!s.view.animates() || s.view.compiling()));
+    (waits && in_sight_on(surface, view))
+        || view.with_children(|children| children.iter().any(|c| picture_due(surface, c)))
 }
 
 /// Whether `view` may show: attached to its surface, with neither it nor
@@ -1049,8 +1138,59 @@ pub(crate) fn reveal() {
     }
 }
 
+/// True when `t` is a pure 2D translation (no scale, rotation, flip, or skew).
+fn is_pure_translation(t: &Matrix3x2) -> bool {
+    (t.M11 - 1.0).abs() < 1e-4
+        && t.M12.abs() < 1e-4
+        && t.M21.abs() < 1e-4
+        && (t.M22 - 1.0).abs() < 1e-4
+}
+
+/// The destination rect of a `px` bitmap in window DIPs, with its left and
+/// top on whole device pixels, when the view draws under a pure translation
+/// at the bitmap's own device-pixel size (`None` otherwise).
+fn snapped_bitmap_rect(
+    t: Matrix3x2,
+    frame: Size<Points>,
+    o: f32,
+    scale: f32,
+    px: (u32, u32),
+) -> Option<D2D_RECT_F> {
+    if !is_pure_translation(&t) || scale <= 0.0 || pixels_of(frame, o, scale) != Some(px) {
+        return None;
+    }
+    let left = ((t.M31 - o) * scale).round() / scale;
+    let top = ((t.M32 - o) * scale).round() / scale;
+    Some(rect_f(left, top, px.0 as f32 / scale, px.1 as f32 / scale))
+}
+
 /// Draws `bitmap` over the box of `frame` and `o` points around it.
+///
+/// A bitmap of exactly the destination's device pixels, drawn under a pure
+/// translation, is placed on whole device pixels with
+/// `NEAREST_NEIGHBOR`, so captured glyphs and crisp edges are not resampled
+/// by the bilinear filter at fractional positions.
 pub(crate) fn draw_bitmap(cx: &DrawCx<'_>, bitmap: &ID2D1Bitmap1, frame: Size<Points>, o: f32) {
+    let t = cx.transform.to_3x2();
+    // SAFETY: a COM query on the live bitmap.
+    let px = unsafe { bitmap.GetPixelSize() };
+    if let Some(dst) = snapped_bitmap_rect(t, frame, o, cx.scale, (px.width, px.height)) {
+        // SAFETY: COM calls on the live context and bitmap; the transform
+        // is put back.
+        unsafe {
+            cx.dc.SetTransform(&Matrix3x2::identity());
+            cx.dc.DrawBitmap(
+                bitmap,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+            cx.dc.SetTransform(&t);
+        }
+        return;
+    }
     let (w, h) = (frame.width.0 + 2.0 * o, frame.height.0 + 2.0 * o);
     // SAFETY: a COM call on the live context with a bitmap of its device.
     unsafe {
@@ -1324,29 +1464,27 @@ fn backdrop_area_for(
     if !in_sight(view) {
         return None;
     }
-    let world = view.to_root()?;
+    let world = view.to_window()?;
     if !world.is_affine() {
         return None;
     }
     let mut area: Option<D2D_RECT_F> = None;
     if let Some(o) = shader_overflow {
+        let t = world.to_3x2();
         let pad = o + 1.0;
-        let drawn = crate::compose::map_bounds(
-            &world.to_3x2(),
-            &rect_f(-pad, -pad, w + 2.0 * pad, h + 2.0 * pad),
-        );
-        // `take_backdrop` captures the untransformed `(w + 2*o, h + 2*o)` strip
-        // starting at the transformed origin of `(-o, -o, w + 2*o, h + 2*o)`;
-        // union both so scaled shaders (e.g. `scaleX(0.25)`) expand damage
-        // whenever either their rendered output or their read strip is touched.
-        let origin =
-            crate::compose::map_bounds(&world.to_3x2(), &rect_f(-o, -o, w + 2.0 * o, h + 2.0 * o));
-        let read = rect_f(
-            origin.left - 1.0,
-            origin.top - 1.0,
-            w + 2.0 * o + 2.0,
-            h + 2.0 * o + 2.0,
-        );
+        let drawn =
+            crate::compose::map_bounds(&t, &rect_f(-pad, -pad, w + 2.0 * pad, h + 2.0 * pad));
+        // `take_backdrop` reads the transformed `(-o, -o, w + 2*o, h + 2*o)`
+        // region padded by 1 device pixel for rounding and bilinear filtering;
+        // pad by 1 DIP in window space so scaled-down views still expand damage
+        // over every pixel they sample.
+        let mapped = crate::compose::map_bounds(&t, &rect_f(-o, -o, w + 2.0 * o, h + 2.0 * o));
+        let read = D2D_RECT_F {
+            left: mapped.left - 1.0,
+            top: mapped.top - 1.0,
+            right: mapped.right + 1.0,
+            bottom: mapped.bottom + 1.0,
+        };
         area = Some(crate::view::union(&drawn, &read));
     }
     if let Some(outset) = filter_outset
@@ -1371,6 +1509,155 @@ fn backdrop_area(view: &NshView, reach: f32) -> Option<D2D_RECT_F> {
     backdrop_area_for(view, (w, h), shader_overflow, filter_outset)
 }
 
+/// Window-space pixel region and resampling transform for capturing a shader's
+/// backdrop under an affine world transform `t`.
+///
+/// `source` is the sub-rectangle of the window target (in physical pixels,
+/// clamped to `window`) covering the transformed shader box plus a 1-pixel pad
+/// for bilinear filtering; `None` when the transformed box lies outside
+/// `window`.
+///
+/// `to_local` maps window DIPs `(wx, wy)` into the offscreen backdrop target's
+/// DIPs `[0, px.0 / scale] × [0, px.1 / scale]`, aligning local `(-o, -o)` with
+/// `(0, 0)` and `(frame.width + o, frame.height + o)` with
+/// `(px.0 / scale, px.1 / scale)` so `sample_backdrop(uv)` reads what is
+/// visually behind `uv` once `draw_bitmap` applies `t`.
+#[derive(Debug, Clone, Copy)]
+struct BackdropCapture {
+    source: Option<D2D_RECT_U>,
+    to_local: Matrix3x2,
+}
+
+fn backdrop_capture(
+    t: Matrix3x2,
+    frame: Size<Points>,
+    o: f32,
+    scale: f32,
+    px: (u32, u32),
+    window: (u32, u32),
+) -> Option<BackdropCapture> {
+    let (lw, lh) = (frame.width.0 + 2.0 * o, frame.height.0 + 2.0 * o);
+    if lw <= 0.0 || lh <= 0.0 || scale <= 0.0 || px.0 == 0 || px.1 == 0 {
+        return None;
+    }
+    let det = t.M11 * t.M22 - t.M12 * t.M21;
+    if !det.is_finite() || det.abs() <= 1e-9 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let i11 = t.M22 * inv_det;
+    let i12 = -t.M12 * inv_det;
+    let i21 = -t.M21 * inv_det;
+    let i22 = t.M11 * inv_det;
+    let i31 = -(t.M31 * i11 + t.M32 * i21);
+    let i32 = -(t.M31 * i12 + t.M32 * i22);
+
+    let sx = px.0 as f32 / (scale * lw);
+    let sy = px.1 as f32 / (scale * lh);
+    let to_local = Matrix3x2 {
+        M11: i11 * sx,
+        M12: i12 * sy,
+        M21: i21 * sx,
+        M22: i22 * sy,
+        M31: (i31 + o) * sx,
+        M32: (i32 + o) * sy,
+    };
+    if ![
+        to_local.M11,
+        to_local.M12,
+        to_local.M21,
+        to_local.M22,
+        to_local.M31,
+        to_local.M32,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    {
+        return None;
+    }
+
+    let bounds = crate::compose::map_bounds(&t, &rect_f(-o, -o, lw, lh));
+    if !bounds.left.is_finite()
+        || !bounds.top.is_finite()
+        || !bounds.right.is_finite()
+        || !bounds.bottom.is_finite()
+    {
+        return None;
+    }
+    let (ww, wh) = (window.0 as i64, window.1 as i64);
+    let left = ((bounds.left * scale).floor() as i64)
+        .saturating_sub(1)
+        .clamp(0, ww) as u32;
+    let top = ((bounds.top * scale).floor() as i64)
+        .saturating_sub(1)
+        .clamp(0, wh) as u32;
+    let right = ((bounds.right * scale).ceil() as i64)
+        .saturating_add(1)
+        .clamp(0, ww) as u32;
+    let bottom = ((bounds.bottom * scale).ceil() as i64)
+        .saturating_add(1)
+        .clamp(0, wh) as u32;
+    let source = (right > left && bottom > top).then_some(D2D_RECT_U {
+        left,
+        top,
+        right,
+        bottom,
+    });
+    Some(BackdropCapture { source, to_local })
+}
+
+/// Returns a reusable GPU-drawable bitmap of `size` pixels at `scale` matching
+/// `pixel_format` for copying out of the window target.
+fn backdrop_copy(
+    dc: &ID2D1DeviceContext,
+    slot: &mut Option<BackdropCopy>,
+    size: (u32, u32),
+    scale: f32,
+    pixel_format: D2D1_PIXEL_FORMAT,
+) -> windows::core::Result<ID2D1Bitmap1> {
+    let generation = crate::gfx::generation();
+    let scale_bits = scale.to_bits();
+    let format = pixel_format.format.0 as u32;
+    let alpha = pixel_format.alphaMode.0 as u32;
+    if let Some(cached) = slot.as_ref()
+        && cached.size == size
+        && cached.scale == scale_bits
+        && cached.format == format
+        && cached.alpha == alpha
+        && cached.generation == generation
+    {
+        return Ok(cached.bitmap.clone());
+    }
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: pixel_format,
+        dpiX: 96.0 * scale,
+        dpiY: 96.0 * scale,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    // SAFETY: a COM call on the live context with valid bitmap properties.
+    let bitmap = unsafe {
+        dc.CreateBitmap(
+            D2D_SIZE_U {
+                width: size.0,
+                height: size.1,
+            },
+            None,
+            0,
+            &props,
+        )
+    }?;
+    *slot = Some(BackdropCopy {
+        size,
+        scale: scale_bits,
+        format,
+        alpha,
+        generation,
+        bitmap: bitmap.clone(),
+    });
+    Ok(bitmap)
+}
+
 /// Reads what the pass drew so far under `view`'s box and overflow (what is
 /// behind it) back for its shader when it reads it, before the view draws
 /// anything: its own background is not behind it. Transparent where the
@@ -1389,21 +1676,23 @@ pub(crate) fn take_backdrop(cx: &mut DrawCx<'_>, view: &NshView) {
     };
     // A pass drawn offscreen holds nothing behind it: the last picture
     // stays.
-    if !cx.backdrop {
+    if !cx.backdrop || !cx.transform.is_affine() {
         return;
     }
     let scale = cx.scale;
     let Some(px) = pixels_of(frame, o, scale) else {
         return;
     };
-    let Some((x, y, _, _)) =
-        cx.transform
-            .bounds(-o, -o, frame.width.0 + 2.0 * o, frame.height.0 + 2.0 * o)
-    else {
+    let t = cx.transform.to_3x2();
+    if ![t.M11, t.M12, t.M21, t.M22, t.M31, t.M32]
+        .iter()
+        .all(|v| v.is_finite())
+    {
         return;
-    };
+    }
+    let gfx = cx.gfx;
     // Kept from the last read: no bitmap made and nothing allocated again.
-    let Some((mut readback, mut picture)) = view
+    let Some(mut backdrop) = view
         .state_mut()
         .shader
         .as_mut()
@@ -1411,55 +1700,148 @@ pub(crate) fn take_backdrop(cx: &mut DrawCx<'_>, view: &NshView) {
     else {
         return;
     };
-    // Layers pushed reach the target when they pop: it is read while they
-    // are closed.
-    let read = cx.flatten(|dc| {
-        // SAFETY: COM calls on the live context and its target; the
-        // pending drawing is flushed first.
-        let target = unsafe {
-            dc.Flush(None, None).ok()?;
-            dc.GetTarget().ok()?.cast::<ID2D1Bitmap1>().ok()?
-        };
-        // SAFETY: a COM call on a live bitmap.
-        let window = unsafe { target.GetPixelSize() };
-        let (x, y) = ((x * scale).round() as i64, (y * scale).round() as i64);
-        let left = x.clamp(0, window.width as i64);
-        let top = y.clamp(0, window.height as i64);
-        let right = (x + px.0 as i64).clamp(0, window.width as i64);
-        let bottom = (y + px.1 as i64).clamp(0, window.height as i64);
-        // Transparent beyond the window.
-        picture.width = px.0;
-        picture.height = px.1;
-        picture.data.clear();
-        picture.data.resize((px.0 * px.1 * 4) as usize, 0);
-        if right > left && bottom > top {
-            let read = readback
-                .read(
-                    dc,
-                    &target,
-                    D2D_RECT_U {
-                        left: left as u32,
-                        top: top as u32,
-                        right: right as u32,
-                        bottom: bottom as u32,
-                    },
-                )
-                .map_err(|e| log::debug!("shader: backdrop not read: {e}"))
-                .ok()?;
-            let row = read.width as usize * 4;
-            let (dx, dy) = ((left - x) as usize, (top - y) as usize);
-            for (i, line) in read.data.chunks(row).enumerate() {
-                let at = ((dy + i) * px.0 as usize + dx) * 4;
-                picture.data[at..at + row].copy_from_slice(line);
+    if is_pure_translation(&t) {
+        backdrop.copy = None;
+        let (x, y) = (t.M31 - o, t.M32 - o);
+        // Layers pushed reach the target when they pop: it is read while they
+        // are closed.
+        let read = cx.flatten(|dc| {
+            // SAFETY: COM calls on the live context and its target; the
+            // pending drawing is flushed first.
+            let target = unsafe {
+                dc.Flush(None, None).ok()?;
+                dc.GetTarget().ok()?.cast::<ID2D1Bitmap1>().ok()?
+            };
+            // SAFETY: a COM call on a live bitmap.
+            let window = unsafe { target.GetPixelSize() };
+            let (x, y) = ((x * scale).round() as i64, (y * scale).round() as i64);
+            let left = x.clamp(0, window.width as i64);
+            let top = y.clamp(0, window.height as i64);
+            let right = x.saturating_add(px.0 as i64).clamp(0, window.width as i64);
+            let bottom = y.saturating_add(px.1 as i64).clamp(0, window.height as i64);
+            // Transparent beyond the window.
+            backdrop.picture.width = px.0;
+            backdrop.picture.height = px.1;
+            backdrop.picture.data.clear();
+            backdrop.picture.data.resize((px.0 * px.1 * 4) as usize, 0);
+            if right > left && bottom > top {
+                let read = backdrop
+                    .readback
+                    .read(
+                        dc,
+                        &target,
+                        D2D_RECT_U {
+                            left: left as u32,
+                            top: top as u32,
+                            right: right as u32,
+                            bottom: bottom as u32,
+                        },
+                    )
+                    .map_err(|e| log::debug!("shader: backdrop not read: {e}"))
+                    .ok()?;
+                let row = read.width as usize * 4;
+                let (dx, dy) = ((left - x) as usize, (top - y) as usize);
+                for (i, line) in read.data.chunks(row).enumerate() {
+                    let at = ((dy + i) * px.0 as usize + dx) * 4;
+                    backdrop.picture.data[at..at + row].copy_from_slice(line);
+                }
             }
+            Some(())
+        });
+        if read.is_some() {
+            give(view, ShaderInput::Backdrop, &backdrop.picture);
         }
-        Some(())
-    });
-    if read.is_some() {
-        give(view, ShaderInput::Backdrop, &picture);
+    } else {
+        // Under scale, rotation, flip, or skew, copy the transformed window
+        // region out of `target` (`CANNOT_DRAW`) and resample it through the
+        // inverse world transform into the view's local picture so
+        // `sample_backdrop(uv)` matches what lies visually behind `uv`.
+        let copied = cx.flatten(|dc| {
+            // SAFETY: COM calls on the live context and its target; the
+            // pending drawing is flushed first.
+            let target = unsafe {
+                dc.Flush(None, None).ok()?;
+                dc.GetTarget().ok()?.cast::<ID2D1Bitmap1>().ok()?
+            };
+            // SAFETY: COM calls on a live bitmap.
+            let (window, pixel_format) =
+                unsafe { (target.GetPixelSize(), target.GetPixelFormat()) };
+            let capture = backdrop_capture(t, frame, o, scale, px, (window.width, window.height))?;
+            let Some(src_rect) = capture.source else {
+                return Some(None);
+            };
+            let size = (
+                src_rect.right - src_rect.left,
+                src_rect.bottom - src_rect.top,
+            );
+            let copy = backdrop_copy(dc, &mut backdrop.copy, size, scale, pixel_format)
+                .map_err(|e| log::debug!("shader: backdrop copy bitmap not created: {e}"))
+                .ok()?;
+            // SAFETY: COM call copying a clamped sub-rect of `target` into a
+            // same-format GPU bitmap of matching dimensions.
+            unsafe {
+                copy.CopyFromBitmap(Some(&D2D_POINT_2U { x: 0, y: 0 }), &target, Some(&src_rect))
+            }
+            .map_err(|e| log::debug!("shader: backdrop not copied: {e}"))
+            .ok()?;
+            Some(Some((copy, src_rect, capture.to_local)))
+        });
+        match copied {
+            Some(None) => {
+                // Transformed region lies completely outside the window.
+                backdrop.copy = None;
+                backdrop.picture.width = px.0;
+                backdrop.picture.height = px.1;
+                backdrop.picture.data.clear();
+                backdrop.picture.data.resize((px.0 * px.1 * 4) as usize, 0);
+                give(view, ShaderInput::Backdrop, &backdrop.picture);
+            }
+            Some(Some((copy, src_rect, to_local))) => {
+                match backdrop.readback.target(cx.dc, px, scale) {
+                    Ok(dst) => {
+                        let copy_rect = rect_f(
+                            src_rect.left as f32 / scale,
+                            src_rect.top as f32 / scale,
+                            (src_rect.right - src_rect.left) as f32 / scale,
+                            (src_rect.bottom - src_rect.top) as f32 / scale,
+                        );
+                        let drawn = crate::decor::layer::with_context(gfx, |off_dc| {
+                            // SAFETY: COM calls on a pooled offscreen context
+                            // of `gfx`'s device; `EndDraw` follows `BeginDraw`.
+                            unsafe {
+                                off_dc.SetTarget(&dst);
+                                off_dc.SetDpi(96.0 * scale, 96.0 * scale);
+                                off_dc.BeginDraw();
+                                off_dc.SetTransform(&Matrix3x2::identity());
+                                off_dc.Clear(None);
+                                off_dc.SetTransform(&to_local);
+                                off_dc.DrawBitmap(
+                                    &copy,
+                                    Some(&copy_rect),
+                                    1.0,
+                                    D2D1_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                    None,
+                                );
+                                off_dc.EndDraw(None, None).is_ok()
+                            }
+                        })
+                        .unwrap_or(false);
+                        if drawn {
+                            match backdrop.readback.read(cx.dc, &dst, whole(px)) {
+                                Ok(pixels) => give(view, ShaderInput::Backdrop, pixels),
+                                Err(e) => log::debug!("shader: backdrop not read: {e}"),
+                            }
+                        }
+                    }
+                    Err(e) => log::debug!("shader: backdrop target not created: {e}"),
+                }
+            }
+            None => {}
+        }
     }
     if let Some(shader) = view.state_mut().shader.as_mut() {
-        shader.backdrop = (readback, picture);
+        shader.backdrop = backdrop;
     }
 }
 
@@ -1780,6 +2162,7 @@ mod tests {
         apply(
             &surface,
             &[MountItem::ShaderTransition {
+                reverse: false,
                 id: 4,
                 duration: Duration::from_millis(300),
             }],
@@ -1828,7 +2211,7 @@ mod tests {
         set(&surface, &removed, None);
         mount(&surface, 6, ShaderRole::Screen);
         let transition = mount(&surface, 8, ShaderRole::Transition);
-        start_transition(&surface, &transition, Duration::from_secs(1));
+        start_transition(&surface, &transition, Duration::from_secs(1), false);
         let latest = fill(0.5, 0.0).unwrap();
         set(&surface, &current, Some(latest.clone()));
         let reader = mount(&surface, 10, ShaderRole::Fill);
@@ -2095,7 +2478,7 @@ mod tests {
         apply(&surface, &[MountItem::ShaderInput { id: 2 }]);
         assert!(picture(&fx), "the core says its pictures changed");
         assert!(!picture(&fx));
-        // A video's frame, a native component or the theme.
+        // The theme, say.
         surface.invalidate();
         assert!(picture(&fx), "the whole window draws again");
         assert!(!picture(&fx));
@@ -2452,7 +2835,7 @@ mod tests {
     }
 
     #[test]
-    fn scaled_shader_backdrop_reader_covers_untransformed_read_strip() {
+    fn scaled_and_rotated_shader_backdrop_reader_tracks_transformed_bounds() {
         let surface = surface();
         let panel = mount(&surface, 3, ShaderRole::Fill);
         {
@@ -2462,14 +2845,1012 @@ mod tests {
             transform.push(nsh_core::TransformKind::ScaleX, 0.25);
             s.style.transform = transform;
         }
-        let world = panel.to_root().expect("world");
-        let origin = crate::compose::map_bounds(&world.to_3x2(), &rect_f(0.0, 0.0, 100.0, 40.0));
+        let world = panel.to_window().expect("world");
+        let mapped = crate::compose::map_bounds(&world.to_3x2(), &rect_f(0.0, 0.0, 100.0, 40.0));
         let area = backdrop_area(&panel, 0.0).expect("area");
-        // `scaleX(0.25)` renders a 25pt strip, while `take_backdrop` captures
-        // the untransformed 100pt width starting at `origin.left`.
+        // `scaleX(0.25)` renders and reads only the transformed 25pt strip
+        // padded by 1 DIP in window space, not the old untransformed 100pt width.
         assert!(
-            area.left <= origin.left - 0.5 && area.right >= origin.left + 100.0,
-            "backdrop area must cover full untransformed read width: {area:?} vs origin {origin:?}"
+            (area.left - (mapped.left - 1.0)).abs() < 1e-3,
+            "{area:?} vs {mapped:?}"
         );
+        assert!(
+            (area.top - (mapped.top - 1.0)).abs() < 1e-3,
+            "{area:?} vs {mapped:?}"
+        );
+        assert!(
+            (area.right - (mapped.right + 1.0)).abs() < 1e-3,
+            "{area:?} vs {mapped:?}"
+        );
+        assert!(
+            (area.bottom - (mapped.bottom + 1.0)).abs() < 1e-3,
+            "{area:?} vs {mapped:?}"
+        );
+        assert!(
+            area.right < mapped.left + 50.0,
+            "scaled-down reader must not expand damage to untransformed width: {area:?}"
+        );
+
+        // `scale(2.0)` + `rotate(45deg)` must cover the full rotated, scaled AABB.
+        {
+            let mut s = panel.state_mut();
+            let mut transform = nsh_core::Transform::IDENTITY;
+            transform.push(nsh_core::TransformKind::Scale, 2.0);
+            transform.push(nsh_core::TransformKind::Rotate, 45.0);
+            s.style.transform = transform;
+        }
+        let world = panel.to_window().expect("world");
+        let mapped = crate::compose::map_bounds(&world.to_3x2(), &rect_f(0.0, 0.0, 100.0, 40.0));
+        let area = backdrop_area(&panel, 0.0).expect("area");
+        assert!(area.left <= mapped.left - 1.0 + 1e-3);
+        assert!(area.top <= mapped.top - 1.0 + 1e-3);
+        assert!(area.right >= mapped.right + 1.0 - 1e-3);
+        assert!(area.bottom >= mapped.bottom + 1.0 - 1e-3);
+    }
+
+    #[test]
+    fn app_window_shader_uses_its_own_windows_scale() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.without_shader_renderer();
+        let host_scale = surface.scale();
+        let target_scale = if (host_scale - 2.0).abs() > 0.1 {
+            2.0
+        } else {
+            1.5
+        };
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        crate::app_window::tests::set_test_scale(surface, 7, target_scale);
+        let win7 = crate::app_window::root_view(surface, 7).expect("app window 7");
+
+        let view = NshView::new(70, ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 40.0);
+        view.insert_before(&win7, None);
+        set(surface, &view, Some(layer(ShaderRole::Fill)));
+        resized(&view);
+
+        let change = view
+            .state_mut()
+            .shader
+            .as_mut()
+            .expect("shader state")
+            .view
+            .update_size(size(Points(80.0), Points(40.0)), target_scale);
+
+        // Moving window 7 to a monitor with a different DPI updates the shader
+        // even when its DIP frame is unchanged and invalidates cached children.
+        view.state_mut().shader.as_mut().unwrap().pictured = Some(42);
+        let next_scale = if (target_scale - 1.5).abs() > 0.1 {
+            1.5
+        } else {
+            1.25
+        };
+        crate::app_window::tests::set_test_scale(surface, 7, next_scale);
+        scale_changed(&win7);
+        let (pictured_after, change_after) = {
+            let mut state = view.state_mut();
+            let shader = state.shader.as_mut().expect("shader state");
+            (
+                shader.pictured,
+                shader
+                    .view
+                    .update_size(size(Points(80.0), Points(40.0)), next_scale),
+            )
+        };
+
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert_eq!(
+            change,
+            nsh_engine::shader::SizeChange::Unchanged,
+            "shader in app window 7 must size at its own window's scale ({target_scale}), not host scale ({host_scale})"
+        );
+        assert_eq!(
+            pictured_after, None,
+            "scale change must invalidate cached child readback"
+        );
+        assert_eq!(change_after, nsh_engine::shader::SizeChange::Unchanged);
+    }
+
+    #[test]
+    fn surface_resized_scale_change_updates_nested_shaders() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.without_shader_renderer();
+        let host_scale = surface.scale();
+        // Start from a known DIP size so changing scale preserves the exact DIP frame.
+        surface.resized(
+            (
+                (200.0 * host_scale).round() as u32,
+                (120.0 * host_scale).round() as u32,
+            ),
+            host_scale,
+        );
+
+        let view = NshView::new(72, ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 40.0);
+        view.insert_before(&surface.root, None);
+        set(surface, &view, Some(layer(ShaderRole::Fill)));
+        resized(&view);
+        view.state_mut().shader.as_mut().unwrap().pictured = Some(42);
+
+        let new_scale: f32 = if (host_scale - 2.0).abs() > 0.1 {
+            2.0
+        } else {
+            1.5
+        };
+        surface.resized(
+            (
+                (200.0 * new_scale).round() as u32,
+                (120.0 * new_scale).round() as u32,
+            ),
+            new_scale,
+        );
+
+        let (pictured_after, change_after) = {
+            let mut state = view.state_mut();
+            let shader = state.shader.as_mut().expect("shader state");
+            (
+                shader.pictured,
+                shader
+                    .view
+                    .update_size(size(Points(80.0), Points(40.0)), new_scale),
+            )
+        };
+
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert_eq!(
+            pictured_after, None,
+            "main-window scale change must invalidate cached child readback"
+        );
+        assert_eq!(
+            change_after,
+            nsh_engine::shader::SizeChange::Unchanged,
+            "Surface::resized scale change must resize nested shaders to {new_scale} even when DIP size is unchanged"
+        );
+    }
+
+    #[test]
+    fn app_window_shader_transition_and_frame_use_its_own_windows_scale() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        if !surface.wait_for_shader_renderer() {
+            // SAFETY: destroying the test app host window.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+            }
+            eprintln!("shader: no GPU, skipped");
+            return;
+        }
+        let host_scale = surface.scale();
+        let target_scale = if (host_scale - 2.0).abs() > 0.1 {
+            2.0
+        } else {
+            1.5
+        };
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        // SAFETY: show our test window without stealing focus so `in_sight_on` is true.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd7,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        crate::app_window::tests::set_test_scale(surface, 7, target_scale);
+        let win7 = crate::app_window::root_view(surface, 7).expect("app window 7");
+        win7.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 120.0);
+
+        let view = NshView::new(71, ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 40.0);
+        view.insert_before(&win7, None);
+        set(surface, &view, Some(layer(ShaderRole::Transition)));
+
+        start_transition(surface, &view, Duration::from_millis(250), false);
+        let expected_w = (80.0 * target_scale).round() as u32;
+        let expected_h = (40.0 * target_scale).round() as u32;
+        let captured = {
+            let state = view.state();
+            let shader = state.shader.as_ref().expect("shader state");
+            shader.start.as_ref().map(|(_, s)| (s.width, s.height))
+        };
+
+        // Stepping `frame()` must keep the shader sized at window 7's scale.
+        let _ = frame(surface, &view);
+        let frame_change = view
+            .state_mut()
+            .shader
+            .as_mut()
+            .expect("shader state")
+            .view
+            .update_size(size(Points(80.0), Points(40.0)), target_scale);
+
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert_eq!(
+            captured,
+            Some((expected_w, expected_h)),
+            "transition start capture must use window 7's scale ({target_scale}), not host scale ({host_scale})"
+        );
+        assert_eq!(
+            frame_change,
+            nsh_engine::shader::SizeChange::Unchanged,
+            "shader::frame must keep sizing at window 7's scale ({target_scale})"
+        );
+    }
+
+    #[test]
+    fn unshared_shader_in_app_window_switches_to_readback_on_window_frame() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd9 = crate::app_window::tests::open_test_window(surface, 9, None);
+        // SAFETY: show our test window without stealing focus.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd9,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        let id: NodeId = 90;
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                nsh_core::MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: 9,
+                    child: id,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(10.0, 10.0, 40.0, 30.0),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+        }
+        let view = surface.view(id).expect("mounted shader view");
+        set(surface, &view, Some(layer(ShaderRole::Transition)));
+        {
+            let mut s = view.state_mut();
+            let shader = s.shader.as_mut().expect("the view's shader state");
+            let shown = shader.view.frame().serial;
+            shader.start = Some((shown + 1, Pixels::default()));
+            assert!(!shader.starting());
+        }
+
+        UNSHARED.with(|u| u.borrow_mut().push((Rc::downgrade(surface), id)));
+        crate::app_window::tests::paint_test_window(surface, 9, (120, 80));
+
+        let switched = view
+            .state()
+            .shader
+            .as_ref()
+            .is_some_and(ShaderState::starting);
+        UNSHARED.with(|u| u.borrow_mut().clear());
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(
+            switched,
+            "window_frame must reveal an unshared shader view into read-back without a resize"
+        );
+    }
+
+    #[test]
+    fn snapped_bitmap_rect_aligns_translations_and_skips_scaled_bitmaps() {
+        let frame = size(Points(134.37), Points(18.0));
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let px = pixels_of(frame, 0.0, scale).expect("pixels");
+            let t = Matrix3x2::translation(41.5, 101.5);
+            let dst = snapped_bitmap_rect(t, frame, 0.0, scale, px).expect("snapped");
+            for edge in [dst.left * scale, dst.top * scale] {
+                assert!(
+                    (edge - edge.round()).abs() < 1e-4,
+                    "left and top land on whole device pixels at scale {scale}: {dst:?}"
+                );
+            }
+            assert!(
+                ((dst.right - dst.left) * scale - px.0 as f32).abs() < 1e-4,
+                "width matches the bitmap's pixel width at scale {scale}: {dst:?}"
+            );
+            assert!(
+                ((dst.bottom - dst.top) * scale - px.1 as f32).abs() < 1e-4,
+                "height matches the bitmap's pixel height at scale {scale}: {dst:?}"
+            );
+        }
+        // A bitmap of other pixel dimensions and a transformed view stay on
+        // the linear path.
+        let t = Matrix3x2::translation(10.0, 20.0);
+        assert!(snapped_bitmap_rect(t, frame, 0.0, 1.5, (100, 13)).is_none());
+        let scaled = Matrix3x2 {
+            M11: 1.2,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.2,
+            M31: 10.0,
+            M32: 20.0,
+        };
+        let px = pixels_of(frame, 0.0, 1.5).expect("pixels");
+        assert!(snapped_bitmap_rect(scaled, frame, 0.0, 1.5, px).is_none());
+        // A fractional translation is snapped, not moved to the next pixel.
+        let fractional = Matrix3x2::translation(10.3, 20.6);
+        let dst = snapped_bitmap_rect(
+            fractional,
+            frame,
+            0.0,
+            2.0,
+            pixels_of(frame, 0.0, 2.0).unwrap(),
+        )
+        .expect("snapped");
+        assert!((dst.left * 2.0 - 21.0).abs() < 1e-3, "{dst:?}");
+        assert!((dst.top * 2.0 - 41.0).abs() < 1e-3, "{dst:?}");
+    }
+
+    #[test]
+    fn backdrop_capture_transforms_scaled_rotated_and_flipped_regions() {
+        let map_pt = |m: &Matrix3x2, x: f32, y: f32| {
+            (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)
+        };
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+
+        // Scale 2x around center (50, 30) at (100, 100), with overflow 10 at 1.5x HiDPI.
+        let frame = size(Points(100.0), Points(60.0));
+        let o = 10.0;
+        let scale = 1.5;
+        let px = pixels_of(frame, o, scale).expect("pixels");
+        let world = Mat4::new()
+            .translate(150.0, 130.0)
+            .scale(2.0, 2.0)
+            .translate(-50.0, -30.0);
+        let t = world.to_3x2();
+        let cap = backdrop_capture(t, frame, o, scale, px, (600, 400)).expect("capture");
+        // Local (-10, -10) -> window (30, 50); local (110, 70) -> window (270, 210).
+        let src = cap.source.expect("in window");
+        assert_eq!(
+            (src.left, src.top, src.right, src.bottom),
+            (44, 74, 406, 316),
+            "clamped window pixels with 1px filter pad"
+        );
+        // Corners of `[-o, w + o] × [-o, h + o]` round-trip through `t` then `to_local`.
+        let (wx0, wy0) = map_pt(&t, -o, -o);
+        let (wx1, wy1) = map_pt(&t, frame.width.0 + o, frame.height.0 + o);
+        assert!(close(map_pt(&cap.to_local, wx0, wy0), (0.0, 0.0)));
+        assert!(close(
+            map_pt(&cap.to_local, wx1, wy1),
+            (px.0 as f32 / scale, px.1 as f32 / scale),
+        ));
+
+        // Rotate 90 deg CW around center (50, 50) at (100, 100):
+        // local (0, 0) lands at window (200, 100), so window (200, 100) maps to dst (0, 0).
+        let sq = size(Points(100.0), Points(100.0));
+        let sq_px = pixels_of(sq, 0.0, 1.0).expect("pixels");
+        let rot = Mat4::new()
+            .translate(150.0, 150.0)
+            .rotate(90.0)
+            .translate(-50.0, -50.0)
+            .to_3x2();
+        let cap = backdrop_capture(rot, sq, 0.0, 1.0, sq_px, (400, 400)).expect("capture");
+        assert!(close(map_pt(&cap.to_local, 200.0, 100.0), (0.0, 0.0)));
+        assert!(close(map_pt(&cap.to_local, 200.0, 200.0), (100.0, 0.0)));
+        assert!(close(map_pt(&cap.to_local, 100.0, 100.0), (0.0, 100.0)));
+        assert!(close(map_pt(&cap.to_local, 100.0, 200.0), (100.0, 100.0)));
+
+        // Horizontal flip (`scaleX(-1)`) maps window right to local left.
+        let flip = Mat4::new()
+            .translate(50.0, 50.0)
+            .scale(-1.0, 1.0)
+            .translate(-50.0, -50.0)
+            .to_3x2();
+        let cap = backdrop_capture(flip, sq, 0.0, 1.0, sq_px, (400, 400)).expect("capture");
+        assert!(close(map_pt(&cap.to_local, 100.0, 0.0), (0.0, 0.0)));
+        assert!(close(map_pt(&cap.to_local, 0.0, 0.0), (100.0, 0.0)));
+
+        // Completely outside the window returns `source: None` without failing.
+        let off = Mat4::new()
+            .translate(-500.0, -500.0)
+            .scale(2.0, 2.0)
+            .to_3x2();
+        let cap = backdrop_capture(off, sq, 0.0, 1.0, sq_px, (200, 200)).expect("capture");
+        assert!(cap.source.is_none());
+
+        // Huge finite translation saturates cleanly without integer overflow.
+        let huge = Mat4::new().translate(1e30, -1e30).scale(2.0, 2.0).to_3x2();
+        let cap = backdrop_capture(huge, sq, 0.0, 1.0, sq_px, (200, 200)).expect("capture");
+        assert!(cap.source.is_none());
+
+        // Singular transform (`scaleX(0)`) returns `None`.
+        let singular = Mat4::new().scale(0.0, 1.0).to_3x2();
+        assert!(backdrop_capture(singular, sq, 0.0, 1.0, sq_px, (200, 200)).is_none());
+    }
+
+    /// Real Direct2D/WARP verification that `take_backdrop` resamples the
+    /// transformed window region into the view's local UV space for scaled,
+    /// rotated, flipped, ancestor-transformed, overflow, off-window, and HiDPI
+    /// shader views.
+    #[test]
+    fn take_backdrop_resamples_scaled_rotated_flipped_and_hidpi_views() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        if !surface.wait_for_shader_renderer() {
+            return;
+        }
+        let backdrop_shader =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }")
+                .expect("valid shader");
+        let make_layer = |o: f32| {
+            let mut l = ShaderLayer::new(backdrop_shader.clone(), &[], &mut Vec::new());
+            l.role = ShaderRole::Fill;
+            Arc::new(l.with_overflow(Points(o)))
+        };
+
+        // Four-quadrant 240×240 DIP background:
+        //   TL [0..120, 0..120]   = Red    (BGRA 0, 0, 255, 255)
+        //   TR [120..240, 0..120] = Green  (BGRA 0, 255, 0, 255)
+        //   BL [0..120, 120..240] = Blue   (BGRA 255, 0, 0, 255)
+        //   BR [120..240,120..240]= Yellow (BGRA 0, 255, 255, 255)
+        const RED: [u8; 4] = [0, 0, 255, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [255, 0, 0, 255];
+        const YELLOW: [u8; 4] = [0, 255, 255, 255];
+        const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+        let quads = [
+            (
+                2u32,
+                crate::geom::rect(0.0, 0.0, 120.0, 120.0),
+                nsh_core::Color(0xff0000ff),
+            ),
+            (
+                3u32,
+                crate::geom::rect(120.0, 0.0, 120.0, 120.0),
+                nsh_core::Color(0x00ff00ff),
+            ),
+            (
+                4u32,
+                crate::geom::rect(0.0, 120.0, 120.0, 120.0),
+                nsh_core::Color(0x0000ffff),
+            ),
+            (
+                5u32,
+                crate::geom::rect(120.0, 120.0, 120.0, 120.0),
+                nsh_core::Color(0xffff00ff),
+            ),
+        ];
+        for (id, frame, color) in quads {
+            let v = NshView::new(id, ViewKind::View);
+            {
+                let mut s = v.state_mut();
+                s.frame = frame;
+                s.style.background_color = color;
+            }
+            v.insert_before(&surface.root, None);
+        }
+
+        let parent = NshView::new(10, ViewKind::View);
+        parent.state_mut().frame = crate::geom::rect(0.0, 0.0, 240.0, 240.0);
+        parent.insert_before(&surface.root, None);
+
+        let reader = NshView::new(11, ViewKind::View);
+        reader.insert_before(&parent, None);
+
+        let sample = |buf: &[u8], (w, h): (u32, u32), (u, v): (f32, f32)| -> [u8; 4] {
+            let x = ((u * w as f32).floor() as u32).min(w - 1);
+            let y = ((v * h as f32).floor() as u32).min(h - 1);
+            let at = ((y * w + x) * 4) as usize;
+            [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+        };
+        let assert_px = |got: [u8; 4], want: [u8; 4], label: &str| {
+            assert!(
+                got.iter()
+                    .zip(want.iter())
+                    .all(|(a, b)| a.abs_diff(*b) <= 2),
+                "{label}: got BGRA {got:?}, expected {want:?}"
+            );
+        };
+
+        for scale in [1.0f32, 1.5] {
+            let win_px = (
+                (240.0 * scale).round() as u32,
+                (240.0 * scale).round() as u32,
+            );
+            surface.resized(win_px, scale);
+            let target = crate::render::target_bitmap(&gfx.dc, win_px, scale).expect("target");
+
+            let capture_case = |parent_t: nsh_core::Transform,
+                                frame: nsh_core::Bounds<Points>,
+                                reader_t: nsh_core::Transform,
+                                o: f32|
+             -> (Vec<u8>, (u32, u32)) {
+                parent.state_mut().style.transform = parent_t;
+                {
+                    let mut s = reader.state_mut();
+                    s.frame = frame;
+                    s.style.transform = reader_t;
+                }
+                set(&surface, &reader, Some(make_layer(o)));
+                set_capture();
+                crate::render::draw_into_for_test(&surface, &gfx, &target, scale).expect("draw");
+                let mut captured = take_capture();
+                assert_eq!(captured.len(), 1, "reader captures once at scale {scale}");
+                let px = pixels_of(frame.size, o, scale).expect("pixels");
+                (captured.pop().unwrap(), px)
+            };
+
+            // 1. Scale up 2x: 60×60 centered at (120, 120) covers [60..180, 60..180].
+            // Old code copied [60..120, 60..120] (all RED).
+            let mut scale2 = nsh_core::Transform::IDENTITY;
+            scale2.push(nsh_core::TransformKind::Scale, 2.0);
+            let (buf, px) = capture_case(
+                nsh_core::Transform::IDENTITY,
+                crate::geom::rect(90.0, 90.0, 60.0, 60.0),
+                scale2,
+                0.0,
+            );
+            assert_px(sample(&buf, px, (0.25, 0.25)), RED, "scale(2) TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), GREEN, "scale(2) TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), BLUE, "scale(2) BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), YELLOW, "scale(2) BR");
+
+            // 2. Scale down 0.5x: 120×120 centered at (120, 120) covers [90..150, 90..150].
+            let mut scale_half = nsh_core::Transform::IDENTITY;
+            scale_half.push(nsh_core::TransformKind::Scale, 0.5);
+            let (buf, px) = capture_case(
+                nsh_core::Transform::IDENTITY,
+                crate::geom::rect(60.0, 60.0, 120.0, 120.0),
+                scale_half,
+                0.0,
+            );
+            assert_px(sample(&buf, px, (0.25, 0.25)), RED, "scale(0.5) TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), GREEN, "scale(0.5) TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), BLUE, "scale(0.5) BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), YELLOW, "scale(0.5) BR");
+
+            // 3. Rotate 90 deg CW around (120, 120):
+            // local TL -> window TR (GREEN), local TR -> window BR (YELLOW),
+            // local BL -> window TL (RED),   local BR -> window BL (BLUE).
+            let mut rot90 = nsh_core::Transform::IDENTITY;
+            rot90.push(nsh_core::TransformKind::Rotate, 90.0);
+            let (buf, px) = capture_case(
+                nsh_core::Transform::IDENTITY,
+                crate::geom::rect(80.0, 80.0, 80.0, 80.0),
+                rot90,
+                0.0,
+            );
+            assert_px(sample(&buf, px, (0.25, 0.25)), GREEN, "rotate(90) TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), YELLOW, "rotate(90) TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), RED, "rotate(90) BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), BLUE, "rotate(90) BR");
+
+            // 4. Rotate 45 deg CW around (120, 120):
+            // local (0.35, 0.15) rotates into window TR (GREEN),
+            // local (0.15, 0.35) stays in window TL (RED).
+            let mut rot45 = nsh_core::Transform::IDENTITY;
+            rot45.push(nsh_core::TransformKind::Rotate, 45.0);
+            let (buf, px) = capture_case(
+                nsh_core::Transform::IDENTITY,
+                crate::geom::rect(80.0, 80.0, 80.0, 80.0),
+                rot45,
+                0.0,
+            );
+            assert_px(
+                sample(&buf, px, (0.35, 0.15)),
+                GREEN,
+                "rotate(45) (0.35,0.15)",
+            );
+            assert_px(
+                sample(&buf, px, (0.15, 0.35)),
+                RED,
+                "rotate(45) (0.15,0.35)",
+            );
+            assert_px(
+                sample(&buf, px, (0.85, 0.65)),
+                YELLOW,
+                "rotate(45) (0.85,0.65)",
+            );
+            assert_px(
+                sample(&buf, px, (0.65, 0.85)),
+                BLUE,
+                "rotate(45) (0.65,0.85)",
+            );
+
+            // 5. Horizontal flip (`scaleX(-1)`): local TL -> window TR (GREEN),
+            // local TR -> window TL (RED).
+            let mut flip_x = nsh_core::Transform::IDENTITY;
+            flip_x.push(nsh_core::TransformKind::ScaleX, -1.0);
+            let (buf, px) = capture_case(
+                nsh_core::Transform::IDENTITY,
+                crate::geom::rect(80.0, 80.0, 80.0, 80.0),
+                flip_x,
+                0.0,
+            );
+            assert_px(sample(&buf, px, (0.25, 0.25)), GREEN, "scaleX(-1) TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), RED, "scaleX(-1) TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), YELLOW, "scaleX(-1) BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), BLUE, "scaleX(-1) BR");
+
+            // 6. Non-uniform scale + non-zero overflow (10pt) + transformed ancestor.
+            let mut ancestor_t = nsh_core::Transform::IDENTITY;
+            ancestor_t.push(nsh_core::TransformKind::Rotate, 90.0);
+            let mut non_uniform = nsh_core::Transform::IDENTITY;
+            non_uniform.push(nsh_core::TransformKind::ScaleX, 0.5);
+            non_uniform.push(nsh_core::TransformKind::ScaleY, 1.5);
+            let (buf, px) = capture_case(
+                ancestor_t,
+                crate::geom::rect(80.0, 80.0, 80.0, 80.0),
+                non_uniform,
+                10.0,
+            );
+            // Local (-5, -5) in overflow margin is at picture p = (5/100, 5/100) = (0.05, 0.05),
+            // which maps under scale + parent rotate(90) into window TR (GREEN).
+            assert_px(
+                sample(&buf, px, (0.05, 0.05)),
+                GREEN,
+                "ancestor+overflow TL",
+            );
+            assert_px(sample(&buf, px, (0.95, 0.95)), BLUE, "ancestor+overflow BR");
+
+            // 7. Partially out-of-window scaled view: negative coords are transparent,
+            // in-window coords capture RED.
+            let (buf, px) = capture_case(
+                nsh_core::Transform::IDENTITY,
+                crate::geom::rect(0.0, 0.0, 60.0, 60.0),
+                scale2,
+                0.0,
+            );
+            // Frame (0,0,60,60) with scale(2) around center (30,30) covers [-30..90, -30..90].
+            assert_px(
+                sample(&buf, px, (0.1, 0.1)),
+                CLEAR,
+                "partial offscreen outside",
+            );
+            assert_px(
+                sample(&buf, px, (0.8, 0.8)),
+                RED,
+                "partial offscreen inside",
+            );
+
+            // 8. Completely out-of-window scaled view captures all transparent.
+            // Give the reader a child and opacity < 1 so `draw_view_inner` does
+            // not cull it before `take_backdrop` exercises the empty-source path.
+            let off_child = NshView::new(12, ViewKind::View);
+            off_child.state_mut().frame = crate::geom::rect(0.0, 0.0, 10.0, 10.0);
+            off_child.insert_before(&reader, None);
+            reader.state_mut().style.opacity = 0.5;
+            let (buf, px) = capture_case(
+                nsh_core::Transform::IDENTITY,
+                crate::geom::rect(-200.0, -200.0, 60.0, 60.0),
+                scale2,
+                0.0,
+            );
+            reader.state_mut().style.opacity = 1.0;
+            off_child.unparent();
+            assert_eq!(buf.len(), (px.0 * px.1 * 4) as usize);
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "fully offscreen transformed backdrop must be transparent"
+            );
+        }
+    }
+
+    /// Real Direct2D/WARP verification that `take_backdrop` succeeds on a
+    /// default opaque window back buffer (`D2D1_ALPHA_MODE_IGNORE`,
+    /// `D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW`) for
+    /// untransformed (pure-translation) shader views, transformed views, and
+    /// same-size transitions between the two paths that reuse `Readback`.
+    #[test]
+    fn take_backdrop_reads_untransformed_and_transformed_views_on_opaque_target() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        if !surface.wait_for_shader_renderer() {
+            return;
+        }
+        let backdrop_shader =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }")
+                .expect("valid shader");
+        let make_layer = |o: f32| {
+            let mut l = ShaderLayer::new(backdrop_shader.clone(), &[], &mut Vec::new());
+            l.role = ShaderRole::Fill;
+            Arc::new(l.with_overflow(Points(o)))
+        };
+
+        const RED: [u8; 4] = [0, 0, 255, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [255, 0, 0, 255];
+        const YELLOW: [u8; 4] = [0, 255, 255, 255];
+        const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+        let quads = [
+            (
+                2u32,
+                crate::geom::rect(0.0, 0.0, 120.0, 120.0),
+                nsh_core::Color(0xff0000ff),
+            ),
+            (
+                3u32,
+                crate::geom::rect(120.0, 0.0, 120.0, 120.0),
+                nsh_core::Color(0x00ff00ff),
+            ),
+            (
+                4u32,
+                crate::geom::rect(0.0, 120.0, 120.0, 120.0),
+                nsh_core::Color(0x0000ffff),
+            ),
+            (
+                5u32,
+                crate::geom::rect(120.0, 120.0, 120.0, 120.0),
+                nsh_core::Color(0xffff00ff),
+            ),
+        ];
+        for (id, frame, color) in quads {
+            let v = NshView::new(id, ViewKind::View);
+            {
+                let mut s = v.state_mut();
+                s.frame = frame;
+                s.style.background_color = color;
+            }
+            v.insert_before(&surface.root, None);
+        }
+
+        let reader = NshView::new(11, ViewKind::View);
+        reader.insert_before(&surface.root, None);
+
+        let sample = |buf: &[u8], (w, h): (u32, u32), (u, v): (f32, f32)| -> [u8; 4] {
+            let x = ((u * w as f32).floor() as u32).min(w - 1);
+            let y = ((v * h as f32).floor() as u32).min(h - 1);
+            let at = ((y * w + x) * 4) as usize;
+            [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+        };
+        let assert_px = |got: [u8; 4], want: [u8; 4], label: &str| {
+            assert!(
+                got.iter()
+                    .zip(want.iter())
+                    .all(|(a, b)| a.abs_diff(*b) <= 2),
+                "{label}: got BGRA {got:?}, expected {want:?}"
+            );
+        };
+
+        for scale in [1.0f32, 1.5] {
+            let win_px = (
+                (240.0 * scale).round() as u32,
+                (240.0 * scale).round() as u32,
+            );
+            surface.resized(win_px, scale);
+            let props = crate::gfx::target_properties(scale, false);
+            // SAFETY: COM call on the live context with valid opaque target properties.
+            let target = unsafe {
+                gfx.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: win_px.0,
+                        height: win_px.1,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+            }
+            .expect("opaque target");
+
+            let capture_case = |frame: nsh_core::Bounds<Points>,
+                                reader_t: nsh_core::Transform,
+                                o: f32|
+             -> (Vec<u8>, (u32, u32)) {
+                {
+                    let mut s = reader.state_mut();
+                    s.frame = frame;
+                    s.style.transform = reader_t;
+                }
+                set(&surface, &reader, Some(make_layer(o)));
+                set_capture();
+                crate::render::draw_into_for_test(&surface, &gfx, &target, scale).expect("draw");
+                let mut captured = take_capture();
+                assert_eq!(
+                    captured.len(),
+                    1,
+                    "opaque target backdrop captures once at scale {scale}"
+                );
+                let px = pixels_of(frame.size, o, scale).expect("pixels");
+                (captured.pop().unwrap(), px)
+            };
+
+            // 1. Untransformed (pure translation) reads directly from the opaque
+            //    `D2D1_ALPHA_MODE_IGNORE` target and produces opaque BGRA pixels.
+            let (buf, px) = capture_case(
+                crate::geom::rect(80.0, 80.0, 80.0, 80.0),
+                nsh_core::Transform::IDENTITY,
+                0.0,
+            );
+            assert_px(sample(&buf, px, (0.25, 0.25)), RED, "opaque identity TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), GREEN, "opaque identity TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), BLUE, "opaque identity BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), YELLOW, "opaque identity BR");
+
+            // 2. Transformed (rotate 90 deg CW) at the exact same pixel size
+            //    switches `backdrop.readback` to its premultiplied resample target.
+            let mut rot90 = nsh_core::Transform::IDENTITY;
+            rot90.push(nsh_core::TransformKind::Rotate, 90.0);
+            let (buf, px) = capture_case(crate::geom::rect(80.0, 80.0, 80.0, 80.0), rot90, 0.0);
+            assert_px(sample(&buf, px, (0.25, 0.25)), GREEN, "opaque rot90 TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), YELLOW, "opaque rot90 TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), RED, "opaque rot90 BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), BLUE, "opaque rot90 BR");
+
+            // 3. Returning to untransformed at the exact same pixel size switches
+            //    `backdrop.readback` back from premultiplied to `IGNORE`.
+            let (buf, px) = capture_case(
+                crate::geom::rect(80.0, 80.0, 80.0, 80.0),
+                nsh_core::Transform::IDENTITY,
+                0.0,
+            );
+            assert_px(
+                sample(&buf, px, (0.25, 0.25)),
+                RED,
+                "opaque identity reuse TL",
+            );
+            assert_px(
+                sample(&buf, px, (0.75, 0.25)),
+                GREEN,
+                "opaque identity reuse TR",
+            );
+            assert_px(
+                sample(&buf, px, (0.25, 0.75)),
+                BLUE,
+                "opaque identity reuse BL",
+            );
+            assert_px(
+                sample(&buf, px, (0.75, 0.75)),
+                YELLOW,
+                "opaque identity reuse BR",
+            );
+
+            // 4. Scaled view on the same opaque target.
+            let mut scale2 = nsh_core::Transform::IDENTITY;
+            scale2.push(nsh_core::TransformKind::Scale, 2.0);
+            let (buf, px) = capture_case(crate::geom::rect(90.0, 90.0, 60.0, 60.0), scale2, 0.0);
+            assert_px(sample(&buf, px, (0.25, 0.25)), RED, "opaque scale(2) TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), GREEN, "opaque scale(2) TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), BLUE, "opaque scale(2) BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), YELLOW, "opaque scale(2) BR");
+
+            // 5. Partially off-window untransformed view keeps out-of-window
+            //    pixels transparent and in-window pixels opaque.
+            let (buf, px) = capture_case(
+                crate::geom::rect(-20.0, -20.0, 80.0, 80.0),
+                nsh_core::Transform::IDENTITY,
+                0.0,
+            );
+            assert_px(
+                sample(&buf, px, (0.1, 0.1)),
+                CLEAR,
+                "opaque partial offscreen outside",
+            );
+            assert_px(
+                sample(&buf, px, (0.75, 0.75)),
+                RED,
+                "opaque partial offscreen inside",
+            );
+        }
+    }
+
+    #[test]
+    fn picture_due_waits_for_still_and_compiling_shaders_only() {
+        let surface = Surface::new(Default::default());
+        if !surface.wait_for_shader_renderer() {
+            eprintln!("shader: no GPU, skipped");
+            return;
+        }
+        surface.resized((80, 60), 1.0);
+        let static_wgsl = "fn shade(uv: vec2f) -> vec4f { return vec4f(uv.x, uv.y, 0.0, 1.0); }";
+        let animated_wgsl =
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(abs(sin(nsh.time)), uv.y, 0.0, 1.0); }";
+        let mount = |id: NodeId, src: &str| {
+            let shader = Shader::compile(src).expect("shader compiles");
+            let layer = Arc::new(ShaderLayer::new(shader, &[], &mut Vec::new()));
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::geom::rect(0.0, 0.0, 40.0, 40.0),
+                    },
+                    MountItem::Shader {
+                        id,
+                        layer: Some(layer),
+                    },
+                ],
+            );
+        };
+
+        // 1. A non-animating shader waits until its first picture lands.
+        mount(2, static_wgsl);
+        assert!(
+            picture_due(&surface, &surface.root),
+            "still shader must mark picture_due before its first frame"
+        );
+        assert!(surface.animating());
+        let start = std::time::Instant::now();
+        let mut t = 1.0;
+        while picture_due(&surface, &surface.root)
+            && start.elapsed() < std::time::Duration::from_secs(10)
+        {
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !picture_due(&surface, &surface.root),
+            "still shader clears picture_due once rendered"
+        );
+        assert!(!surface.animating());
+
+        // 2. An animated shader stops marking picture_due once its pipeline is compiled.
+        mount(3, animated_wgsl);
+        let start = std::time::Instant::now();
+        // First step starts pipeline compilation (`compiling` is set by `render`).
+        surface.step_frame_clients_at(t);
+        t += 1.0 / 60.0;
+        while surface
+            .view(3)
+            .and_then(|v| v.state().shader.as_ref().map(|s| s.view.compiling()))
+            .unwrap_or(false)
+            && start.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+        }
+        let animated = surface.view(3).expect("animated shader view");
+        assert!(
+            animated
+                .state()
+                .shader
+                .as_ref()
+                .is_some_and(|s| s.view.animates() && s.view.wants_frame() && !s.view.compiling()),
+            "animated shader should remain live and compiled"
+        );
+        assert!(
+            !picture_due(&surface, &surface.root),
+            "compiled endless animated shader must not hold picture_due"
+        );
+        assert!(!surface.animating());
+
+        surface.stop();
     }
 }

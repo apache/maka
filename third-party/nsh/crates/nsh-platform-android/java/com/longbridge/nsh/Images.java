@@ -25,7 +25,8 @@ import java.util.function.LongSupplier;
  * cached in memory, with concurrent requests for the same image coalesced
  * (one download per URI, reporting progress) and downloads nobody waits
  * for cancelled. `Image.prefetch` / `getSize` keep the bytes they fetched
- * for the views that show them next. SVG images are drawn by the shared
+ * for the views that show them next, but not a file's, which may be written
+ * again ({@link #check}). SVG images are drawn by the shared
  * rasterizer ({@link Native#svg}) at the requested size; their size is their
  * intrinsic size in points. A decode that runs out of memory fails like one
  * of bytes that are no image. A pixel buffer ({@code ImageSrc::rgba}) is no
@@ -39,6 +40,9 @@ final class Images {
 
         /** Bytes downloaded so far, of {@code total} (0: unknown). */
         default void progress(long loaded, long total) {}
+
+        /** The file of the image it got has other contents since: {@link #request} has them now. */
+        default void changed(String uri) {}
     }
 
     /** The size of an image in pixels (an SVG's: in points), or an error. */
@@ -60,8 +64,21 @@ final class Images {
         private String cacheKey;
         /** The URI of the pixel buffer it shows (null: none): its cache entries go when the buffer does. */
         private String pixelSource;
+        /** The version of the file it was read from ({@link #stamp}); null for other images. */
+        private String stamp;
         private int owners;
         private long lease;
+
+        /**
+         * Whether its source has more pixels to show {@code side} pixels long (an SVG's shorter side) than it was
+         * decoded with.
+         */
+        boolean coarserThan(int side) {
+            boolean bitmap = content instanceof Bitmap;
+            int w = bitmap ? ((Bitmap) content).getWidth() : ((android.graphics.drawable.Drawable) content).getIntrinsicWidth();
+            int h = bitmap ? ((Bitmap) content).getHeight() : ((android.graphics.drawable.Drawable) content).getIntrinsicHeight();
+            return vector ? Math.min(w, h) < side : Math.max(w, h) < Math.min(side, Math.max(width, height));
+        }
 
         Image retain() {
             if (cacheKey != null) {
@@ -171,8 +188,26 @@ final class Images {
     /** The only {@code content:} URIs an image source reads: MediaStore items, as the core grants them. */
     private static final String MEDIA_STORE = "content://media/";
 
+    /**
+     * The stack of a {@link #POOL} thread. Reading and drawing an SVG recurses once per level, and one 1024 levels deep
+     * is still read ({@code MAX_DEPTH} in {@code nsh_core::svg}): a chain of patterns that long takes 4 to 6 MB in a
+     * release build, and a thread has 1 MB by default. Only the pages a decode touches take memory.
+     */
+    private static final long DECODE_STACK = 8 << 20;
+    /** Decodes, and reads of bytes the engine holds ({@code data:} URIs, blobs): work that never waits on I/O. */
     private static final ExecutorService POOL = Executors.newFixedThreadPool(4, r -> {
-        Thread t = new Thread(r, "nsh-images");
+        Thread t = new Thread(null, r, "nsh-images", DECODE_STACK);
+        t.setDaemon(true);
+        return t;
+    });
+    /**
+     * Downloads and file and asset reads, apart from {@link #POOL} as in the shared loader
+     * ({@code nsh_core::image::loader}, as many threads as its {@code DOWNLOADS}): a download can wait out its
+     * timeouts, and one sharing the decodes' threads would hold back every decode queued behind it, an icon
+     * whose bytes are in memory included.
+     */
+    private static final ExecutorService READS = Executors.newFixedThreadPool(6, r -> {
+        Thread t = new Thread(r, "nsh-image-reads");
         t.setDaemon(true);
         return t;
     });
@@ -183,6 +218,12 @@ final class Images {
             return bytes.length;
         }
     };
+    /**
+     * The version last seen of each file read ({@link #stamp}), by URI: its bitmaps are kept under it, so a file
+     * written again is not shown from the ones of before. One dropped here costs a decode. UI thread.
+     */
+    private static final LruCache<String, String> STAMPS = new LruCache<>(4096);
+
     /** Drops prefetched encoded bytes. Decoded bitmaps are trimmed by the shared Rust budget. */
     static void clearCaches() {
         DATA.evictAll();
@@ -205,6 +246,8 @@ final class Images {
         final String uri;
         final int maxPx, coverWidth, coverHeight, blurPx;
         final List<Callback> waiters = new ArrayList<>();
+        /** The version of the file its bytes are of, once read; null for other images. */
+        String stamp;
         /** A pixel buffer's copy into a bitmap ({@link #copyPixels}); null for other images, which download. */
         Future<?> task;
         /** The copy's own native handle, released once: by the copy, or by a cancel that comes first. */
@@ -230,6 +273,39 @@ final class Images {
          * 0).
          */
         final AtomicLong handle = new AtomicLong();
+        /** The version of the file it reads, taken before its bytes; null for other images. */
+        volatile String stamp;
+        /** The connection it is on, while it has one. */
+        private HttpURLConnection connection;
+        private boolean cancelled;
+
+        /** On its thread, before it connects: false when it was cancelled. */
+        synchronized boolean connecting(HttpURLConnection c) {
+            if (!cancelled) connection = c;
+            return !cancelled;
+        }
+
+        /** On its thread: it is done with its connection. */
+        synchronized void disconnected() {
+            connection = null;
+        }
+
+        synchronized boolean cancelled() {
+            return cancelled;
+        }
+
+        /**
+         * Ends it. An interrupt does not wake a thread waiting for a server, which would keep one of {@link #READS}
+         * from the images that show now for as long as the server takes: closing its connection does.
+         */
+        synchronized void cancel() {
+            cancelled = true;
+            task.cancel(true);
+            HttpURLConnection c = connection;
+            connection = null;
+            // Off the UI thread: it closes a socket.
+            if (c != null) POOL.execute(c::disconnect);
+        }
     }
 
     Images(AssetReader assets) {
@@ -267,9 +343,15 @@ final class Images {
      * drawn at its intrinsic size, a bitmap decoded to at most the display's longer side.
      */
     static final int UNSIZED = -1;
+    /**
+     * The size requested for a view that shows the image at its own size ({@code objectFit: none}), whatever the
+     * view's: an SVG drawn at its intrinsic size, a bitmap decoded pixel for pixel, as far as a bitmap may hold
+     * ({@link #pixelSample}).
+     */
+    static final int NATURAL = -2;
 
     static String key(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx) {
-        String size = coverWidth > 0 ? maxPx + "c" + coverWidth + "x" + coverHeight : String.valueOf(maxPx);
+        String size = coverWidth != 0 ? maxPx + "c" + coverWidth + "x" + coverHeight : String.valueOf(maxPx);
         return blurPx > 0 ? size + "@" + blurPx + "@" + uri : size + "@" + uri;
     }
 
@@ -295,8 +377,13 @@ final class Images {
      */
     Image request(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean pixels, Callback callback) {
         String key = key(uri, maxPx, coverWidth, coverHeight, blurPx, pixels);
-        Image cached = Native.cachedImage(key);
-        if (cached != null) return cached;
+        boolean file = !pixels && isFile(uri);
+        Image cached = Native.cachedImage(file ? stamped(key, STAMPS.get(uri)) : key);
+        if (cached != null) {
+            // Shown at once, whatever the file has now: the UI thread reads no disk.
+            if (file) check(uri, cached.stamp, java.util.Collections.singletonList(callback));
+            return cached;
+        }
         Inflight existing = inflight.get(key);
         if (existing != null) {
             existing.waiters.add(callback);
@@ -308,6 +395,43 @@ final class Images {
         if (pixels) copyPixels(request);
         else fetch(uri, request, null);
         return null;
+    }
+
+    /** Whether {@code uri} names a file of the device ({@link #read}'s last case), which may be written again. */
+    private static boolean isFile(String uri) {
+        return uri.startsWith("/") || uri.startsWith("file:");
+    }
+
+    /** The cache key of a file's image: a file written again has others. */
+    private static String stamped(String key, String stamp) {
+        return stamp == null ? key : key + "#" + stamp;
+    }
+
+    /** What tells the contents of file {@code uri} from those it had before; null when it cannot be read. */
+    private static String stamp(String uri) {
+        try {
+            android.system.StructStat stat = android.system.Os.stat(filePath(uri));
+            long nanos = android.os.Build.VERSION.SDK_INT >= 27 ? stat.st_mtim.tv_nsec : 0;
+            // The inode: a file moved over this one may be as long and as old.
+            return stat.st_size + ":" + stat.st_ino + ":" + stat.st_mtime + "." + nanos;
+        } catch (java.io.IOException | android.system.ErrnoException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Tells {@code shown}, which got the image of version {@code old} of file {@code uri}, when the file has another
+     * one. Not on {@link #READS}, where it would wait behind downloads. One that is gone leaves its image.
+     */
+    private void check(String uri, String old, List<Callback> shown) {
+        POOL.execute(() -> {
+            String now = stamp(uri);
+            if (now == null || now.equals(old)) return;
+            main.post(() -> {
+                STAMPS.put(uri, now);
+                for (Callback callback : shown) callback.changed(uri);
+            });
+        });
     }
 
     /** Copies the pixel buffer of {@code request} into a bitmap on the image threads, then finishes it. */
@@ -325,6 +449,7 @@ final class Images {
             } finally {
                 if (handle != 0) Native.release(handle);
             }
+            uploadSoon(image);
             Image result = image;
             String message = error;
             main.post(() -> finish(request, result, message));
@@ -362,6 +487,12 @@ final class Images {
         return sample;
     }
 
+    /** The sample size to decode a {@code width} × {@code height} image with, for a view as {@link CoverDecode#sample}'s. */
+    private static int sample(int width, int height, int maxPx, int coverWidth, int coverHeight) {
+        if (maxPx == NATURAL) return pixelSample(width, height);
+        return CoverDecode.sample(width, height, maxPx, coverWidth, coverHeight);
+    }
+
     /** `Image.getSize` / `prefetch`: the size of `uri` in pixels (an SVG's: in points), keeping its bytes. */
     void info(String uri, InfoCallback callback) {
         fetch(uri, null, callback);
@@ -380,11 +511,13 @@ final class Images {
             download.handle.set(retain.getAsLong());
             downloads.put(uri, download);
             Download started = download;
-            download.task = POOL.submit(() -> {
+            download.task = (inMemory(uri) ? POOL : READS).submit(() -> {
                 long handle = started.handle.getAndSet(0);
                 byte[] bytes = null;
                 String error = null;
                 try {
+                    // First: bytes written in between are then found to be newer.
+                    if (isFile(uri)) started.stamp = stamp(uri);
                     bytes = read(uri, started, handle);
                 } catch (Exception e) {
                     error = String.valueOf(e);
@@ -400,11 +533,19 @@ final class Images {
         if (info != null) download.infos.add(info);
     }
 
+    /** Bytes the engine holds ({@link #read}): reading them waits on no network or disk. */
+    private static boolean inMemory(String uri) {
+        return uri.startsWith("data:") || uri.startsWith("blob:");
+    }
+
     private void bytesReady(String uri, Download download, byte[] bytes, String error) {
         if (downloads.get(uri) != download) return;
         downloads.remove(uri);
-        if (bytes != null && !download.infos.isEmpty()) DATA.put(uri, bytes);
+        // A file is read again: that is no download, and it may have been written since.
+        if (bytes != null && !download.infos.isEmpty() && !isFile(uri)) DATA.put(uri, bytes);
+        if (download.stamp != null) STAMPS.put(uri, download.stamp);
         for (Inflight request : download.requests) {
+            request.stamp = download.stamp;
             if (bytes != null) serve(uri, bytes, request, null);
             else finish(request, null, error);
         }
@@ -417,31 +558,30 @@ final class Images {
     /** Decodes `bytes` for `request` (off the UI thread), or reads their size for `info`. */
     private void serve(String uri, byte[] bytes, Inflight request, InfoCallback info) {
         if (info != null) {
-            if (maybeSvg(bytes)) {
-                // An SVG's size takes parsing it: measured on the image threads.
-                POOL.submit(() -> {
-                    int[] size = new int[4];
-                    boolean svg;
-                    try {
-                        svg = Native.svg(bytes, -1, 0, size, new float[2]) != null;
-                    } catch (Throwable e) {
-                        String error = String.valueOf(e);
-                        main.post(() -> info.done(0, 0, error));
+            // An SVG's size takes parsing it, a photo's reading its EXIF orientation: measured on the image threads.
+            POOL.submit(() -> {
+                int[] size = new int[4];
+                try {
+                    if (maybeSvg(bytes) && Native.svg(bytes, -1, 0, size, new float[2]) != null) {
+                        main.post(() -> info.done(size[2], size[3], null));
                         return;
                     }
-                    main.post(() -> {
-                        if (svg) info.done(size[2], size[3], null);
-                        else infoOfBitmap(uri, bytes, info);
-                    });
+                } catch (Throwable e) {
+                    String error = String.valueOf(e);
+                    main.post(() -> info.done(0, 0, error));
+                    return;
+                }
+                int[] pixels = bitmapSize(bytes);
+                main.post(() -> {
+                    if (pixels != null) info.done(pixels[0], pixels[1], null);
+                    else info.done(0, 0, "cannot read the size of " + uri);
                 });
-                return;
-            }
-            infoOfBitmap(uri, bytes, info);
+            });
             return;
         }
         if (request == null || inflight.get(request.key) != request) return;
         boolean unsized = request.maxPx == UNSIZED;
-        int svgPx = unsized ? 0 : request.maxPx, blurPx = request.blurPx;
+        int svgPx = Math.max(request.maxPx, 0), blurPx = request.blurPx;
         int maxPx = unsized ? displayPx() : request.maxPx;
         int coverWidth = unsized ? 0 : request.coverWidth, coverHeight = unsized ? 0 : request.coverHeight;
         POOL.submit(() -> {
@@ -455,19 +595,29 @@ final class Images {
             } catch (Exception | OutOfMemoryError e) {
                 error = String.valueOf(e);
             }
+            uploadSoon(image);
             Image result = image;
             String message = error;
             main.post(() -> finish(request, result, message));
         });
     }
 
-    /** Answers {@code info} with the pixel size in a bitmap's header. */
-    private static void infoOfBitmap(String uri, byte[] bytes, InfoCallback info) {
+    /**
+     * Starts uploading a decoded bitmap on the render thread, which does it while the UI thread gets to the
+     * frame that shows it, instead of in that frame.
+     */
+    private static void uploadSoon(Image image) {
+        if (image != null && image.content instanceof Bitmap) ((Bitmap) image.content).prepareToDraw();
+    }
+
+    /** The pixel size in a bitmap's header, as the image is shown ({@link #decode}); null when it has none. */
+    private static int[] bitmapSize(byte[] bytes) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-        if (bounds.outWidth > 0 && bounds.outHeight > 0) info.done(bounds.outWidth, bounds.outHeight, null);
-        else info.done(0, 0, "cannot read the size of " + uri);
+        int width = bounds.outWidth, height = bounds.outHeight;
+        if (width <= 0 || height <= 0) return null;
+        return Picker.turned(orientation(bytes, bounds)) ? new int[] {height, width} : new int[] {width, height};
     }
 
     /** Download progress for the views waiting for `download`'s decodes. */
@@ -552,9 +702,10 @@ final class Images {
         android.graphics.drawable.Drawable d = android.graphics.ImageDecoder.decodeDrawable(source, (decoder, info, src) -> {
             size[0] = info.getSize().getWidth();
             size[1] = info.getSize().getHeight();
-            int[] exact = CoverDecode.size(size[0], size[1], maxPx, coverWidth, coverHeight);
+            // Its frames keep their sampled size where it does not fill the view: scaling each one costs every frame.
+            int[] exact = coverWidth > 0 ? CoverDecode.size(size[0], size[1], maxPx, coverWidth, coverHeight) : null;
             if (exact != null) decoder.setTargetSize(exact[0], exact[1]);
-            else decoder.setTargetSampleSize(CoverDecode.sample(size[0], size[1], maxPx, coverWidth, coverHeight));
+            else decoder.setTargetSampleSize(sample(size[0], size[1], maxPx, coverWidth, coverHeight));
         });
         return d instanceof android.graphics.drawable.AnimatedImageDrawable ? new Image(d, size[0], size[1]) : null;
     }
@@ -702,7 +853,7 @@ final class Images {
         if (download == null) return;
         download.requests.remove(request);
         if (download.requests.isEmpty() && download.infos.isEmpty()) {
-            download.task.cancel(true);
+            download.cancel();
             downloads.remove(uri);
             // A task cancelled before it started never takes its handle.
             long handle = download.handle.getAndSet(0);
@@ -715,9 +866,11 @@ final class Images {
         inflight.remove(request.key);
         if (image != null && image.content instanceof Bitmap) {
             // Another surface may have finished the same variant while this one decoded.
-            Image cached = Native.cachedImage(request.key);
+            String key = stamped(request.key, request.stamp);
+            Image cached = Native.cachedImage(key);
             if (cached != null) image = cached;
-            image.cacheKey = request.key;
+            image.cacheKey = key;
+            image.stamp = request.stamp;
             image.retain();
         }
         // Shown now: the encoded bytes are not needed any more.
@@ -736,12 +889,16 @@ final class Images {
         } finally {
             if (image != null) image.release();
         }
+        // The file may have been written since it was looked at: while it was read, or before a view joined the load.
+        if (image != null && request.stamp != null) {
+            check(request.uri, request.stamp, request.waiters);
+        }
     }
 
     /** Reads `uri` (off the UI thread) with the download's own native `handle` (0: none), reporting progress. */
     private byte[] read(String uri, Download download, long handle) throws Exception {
         // Their bytes are in the engine, which hands them over by URI.
-        if (uri.startsWith("data:") || uri.startsWith("blob:")) {
+        if (inMemory(uri)) {
             byte[] bytes = inline.bytes(handle, uri);
             if (bytes == null) {
                 throw new java.io.IOException(uri.startsWith("blob:")
@@ -772,6 +929,7 @@ final class Images {
                 // not granted is never requested.
                 for (int hops = 0; ; hops++) {
                     c = (HttpURLConnection) new URL(url).openConnection();
+                    if (!download.connecting(c)) throw new java.io.InterruptedIOException("cancelled");
                     c.setInstanceFollowRedirects(false);
                     c.setConnectTimeout(30_000);
                     c.setReadTimeout(60_000);
@@ -782,6 +940,7 @@ final class Images {
                     try {
                         code = c.getResponseCode();
                     } catch (java.io.IOException e) {
+                        if (download.cancelled()) throw e;
                         // Offline: a stale copy may serve.
                         byte[] stale = disk != null ? disk.complete(handle, uri, 0, null, null, null) : null;
                         if (stale != null) return stale;
@@ -828,6 +987,7 @@ final class Images {
                 if (disk != null) disk.complete(handle, uri, status, cacheHeaders(c), bytes, hops);
                 return bytes;
             } finally {
+                download.disconnected();
                 if (c != null) c.disconnect();
             }
         }
@@ -846,25 +1006,29 @@ final class Images {
                 return Net.readAll(in);
             }
         }
-        String path = uri;
-        if (path.startsWith("file:")) {
-            // A `file:` source reads the URL's decoded path, as the core
-            // checked it — never the raw string minus its scheme.
-            try {
-                java.net.URI parsed = new java.net.URI(path);
-                String host = parsed.getHost();
-                if (host != null && !host.isEmpty() && !host.equals("localhost")) {
-                    throw new java.io.FileNotFoundException(uri);
-                }
-                path = parsed.getPath();
-            } catch (java.net.URISyntaxException e) {
-                throw new java.io.IOException("malformed file URI: " + uri, e);
-            }
-            if (path == null) throw new java.io.FileNotFoundException(uri);
-        }
-        try (InputStream in = new FileInputStream(path)) {
+        try (InputStream in = new FileInputStream(filePath(uri))) {
             return Net.readAll(in);
         }
+    }
+
+    /** The path of file {@code uri}, a path or a {@code file:} URL. */
+    private static String filePath(String uri) throws java.io.IOException {
+        if (!uri.startsWith("file:")) return uri;
+        // A `file:` source reads the URL's decoded path, as the core
+        // checked it — never the raw string minus its scheme.
+        String path;
+        try {
+            java.net.URI parsed = new java.net.URI(uri);
+            String host = parsed.getHost();
+            if (host != null && !host.isEmpty() && !host.equals("localhost")) {
+                throw new java.io.FileNotFoundException(uri);
+            }
+            path = parsed.getPath();
+        } catch (java.net.URISyntaxException e) {
+            throw new java.io.IOException("malformed file URI: " + uri, e);
+        }
+        if (path == null) throw new java.io.FileNotFoundException(uri);
+        return path;
     }
 
     /** The headers of {@code c}'s response the disk cache reads, as names and values. */
@@ -890,22 +1054,50 @@ final class Images {
         return Math.max(1, Math.max(metrics.widthPixels, metrics.heightPixels));
     }
 
+    /** The least a contained image's decode is scaled down to save (bytes): icons keep their sampled size. */
+    private static final int SCALE_SAVES = 256 << 10;
+
+    /** The EXIF orientation of a still image whose header is {@code bounds}: GIF and BMP files have none. */
+    private static int orientation(byte[] bytes, BitmapFactory.Options bounds) {
+        String type = bounds.outMimeType;
+        return "image/gif".equals(type) || "image/bmp".equals(type) ? 1 : Picker.orientation(bytes);
+    }
+
+    /**
+     * A still image, upright: BitmapFactory leaves a photo as the camera stored it, which is on its side for a phone
+     * held up.
+     */
     private static Image decode(byte[] bytes, int maxPx, int coverWidth, int coverHeight, int blurPx) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        int orientation = orientation(bytes, bounds);
+        boolean turned = Picker.turned(orientation);
+        // As it is shown; the bitmap below is as it is stored until it is turned.
+        int width = turned ? bounds.outHeight : bounds.outWidth, height = turned ? bounds.outWidth : bounds.outHeight;
         BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = CoverDecode.sample(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
+        options.inSampleSize = sample(width, height, maxPx, coverWidth, coverHeight);
         Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
         if (bitmap == null) return null;
-        // A covering decode, past the view's longer side, is scaled from its power-of-two sample to the size it needs.
-        int[] exact = CoverDecode.size(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
-        if (exact != null && exact[0] < bitmap.getWidth() && exact[1] < bitmap.getHeight()) {
-            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, exact[0], exact[1], true);
-            if (scaled != bitmap) bitmap.recycle();
-            bitmap = scaled;
+        // Scaled from its power-of-two sample to the size it needs, where that is worth a second bitmap for a moment.
+        int[] exact = CoverDecode.size(width, height, maxPx, coverWidth, coverHeight);
+        if (exact != null) {
+            int w = turned ? exact[1] : exact[0], h = turned ? exact[0] : exact[1];
+            if (w < bitmap.getWidth() && h < bitmap.getHeight()
+                    && (coverWidth > 0 || bitmap.getByteCount() - 4L * w * h >= SCALE_SAVES)) {
+                Bitmap scaled = Bitmap.createScaledBitmap(bitmap, w, h, true);
+                if (scaled != bitmap) bitmap.recycle();
+                bitmap = scaled;
+            }
+        }
+        android.graphics.Matrix upright = Picker.orientationMatrix(orientation);
+        if (!upright.isIdentity()) {
+            Bitmap shown = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), upright, false);
+            if (shown != bitmap) bitmap.recycle();
+            bitmap = shown;
         }
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
-        return new Image(bitmap, bounds.outWidth, bounds.outHeight);
+        return new Image(bitmap, width, height);
     }
 }

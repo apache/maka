@@ -77,7 +77,9 @@ mod value;
 pub(crate) mod virtual_list;
 pub(crate) mod watch;
 
-pub(crate) use events::download_target;
+#[doc(hidden)]
+pub use events::scroll_landed;
+pub(crate) use events::{download_target, with_scroll_landed};
 
 /// Whether this build carries the text of declarations: the documentation
 /// and TypeScript of the specs, which only make `.nsh/types` (feature
@@ -107,24 +109,28 @@ pub use nsh_macros::{
     native_components, native_module,
 };
 
+pub(crate) use self::audio::audio_player_with;
 // The core's parts of `nsh_base`'s navigation and dialogs.
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
 #[cfg(test)]
 pub(crate) use self::system::{listener_task, started_task};
 #[doc(hidden)]
-pub use self::tokens::resolve_color_vars;
+pub use self::tokens::{
+    MAX_EXPR_DEPTH, NumberKind, TokenNumber, find_var_open, parse_var_call, resolve_color_vars,
+    resolve_number_vars,
+};
 #[allow(deprecated)]
 pub(crate) use self::{
     ambient::act,
-    animated::LiveNode,
+    animated::{LiveNode, spring_carry},
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
-    component::{AnyInstance, caught, panic_message},
+    component::{Above, AnyInstance, caught, panic_message},
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
-        NotificationAction,
+        MediaSessionRequest, NotificationRequest,
     },
 };
 pub use self::{
@@ -161,7 +167,8 @@ pub use self::{
     component::{
         Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
         HOST_PROPS, Method, MethodSpec, Methods, NoEvent, Param, PropDecode, PropKind, PropSpec,
-        Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, ValueSpec, declarations,
+        Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, SetCrate, ValueSpec,
+        declarations,
     },
     element_ref::{
         ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
@@ -175,7 +182,7 @@ pub use self::{
         Selection, ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo,
         VideoProgress, WebNavigation,
     },
-    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
+    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, loading, when},
     host::{
         CanvasArg, CanvasPaint, CanvasView, Dialog, GpuView, Input, InputAccessoryView,
         IntoUniform, NativeView, NavPage, NavStack, Orientation, Overlay, Painter, Scroll,
@@ -193,12 +200,14 @@ pub use self::{
     once::Scope,
     prop::{IntoProp, Prop},
     reactive::{
-        IntoReactive, Memo, Owner, Reactive, ReadSignal, Runtime, Signal, SignalEquals, Stored,
-        batch, cleanup, computed, create_root, effect, provide_context, signal, signal_with,
-        stored, untracked, use_context,
+        IntoReactive, LinkedSignal, Memo, Owner, Reactive, ReadSignal, Runtime, Signal,
+        SignalEquals, Stored, batch, cleanup, computed, create_root, effect, linked_signal,
+        provide_context, signal, signal_with, stored, untracked, use_context,
     },
     renderer::{__decoding_props_of, RenderValue, Rendered, Renderer},
-    resource::{Resource, ResourceInfo, ResourceState, resource, resource_with_value},
+    resource::{
+        Resource, ResourceInfo, ResourceState, async_computed, resource, resource_with_value,
+    },
     responder::{ClaimRequest, PanGesture, ResponderEvent, TouchClaim},
     rows::{RowAccessor, RowRef, RowText, Rows},
     scrollable::Scrollable,
@@ -232,20 +241,21 @@ pub use crate::geometry::{
     relative, rems, size,
 };
 pub use crate::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase,
-    BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor,
-    DialogButton, DialogButtonStyle, DialogInput, EdgeInsets, EllipsizeMode, EventKind,
-    EventPayload, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem,
-    HeaderTitleAlign, KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
-    KeyboardType, KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty,
-    LayoutTransition, ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop,
-    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Measurement, ModalAnimation,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill,
+    AuxClickButton, AuxClickEvent, BackPhase, BackProgressEvent, BackdropMaterial, BlendMode,
+    BoxShadow, CanDrop, ColorStop, ContextMenuEvent, Cursor, DialogButton, DialogButtonStyle,
+    DialogInput, DragEvent, DragValue, EdgeInsets, EllipsizeMode, EventKind, EventPayload, FpsMode,
+    Haptic, HapticImpact, HapticNotification, HeaderSystemItem, HeaderTitleAlign, KeyCapture,
+    KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType,
+    KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition,
+    ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop, MacOsBackdropBlending,
+    MacOsBackdropMaterial, MacOsBackdropState, MacOsViewProps, Measurement, ModalAnimation,
     ModalPresentation, MouseButton, MouseEvent, PanActivation, PanDirection, PanEdge,
     PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents, PointerType,
     PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScrollAlignment,
     ScrollEdge, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
     SubmitBehavior, TextShadow, TouchEvent, TransformKind, TransformOrigin, Viewability,
-    WheelDelta, WheelEvent,
+    WheelDelta, WheelEvent, WindowsViewProps,
     animation::{
         Curve, EaseMode, Easing, Extrapolate, Keyframe, KeyframeTiming, MotionChannel, MotionKind,
         MotionPreset, MotionSpec, Output as AnimationOutput, PlaybackDirection, StaggerFrom,

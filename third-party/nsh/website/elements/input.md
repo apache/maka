@@ -118,10 +118,10 @@ methods in Rust (UIKit tints the caret and the selection with one color, the car
 |---|---|---|---|
 | `placeholderColor` | `.placeholder_color(..)` | `placeholder:text-*` | The placeholder's color. |
 | `caretColor` | `.caret_color(..)` | `caret-*` | The caret's color. |
-| `selectionColor` | `.selection_color(..)` | `selection:text-*` | The selection highlight's color. |
+| `selectionColor` | `.selection_color(..)` | `selection:bg-*` | The selection highlight's color: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written. On Windows the highlight is blended over the color behind the field (its background, or the nearest one around it); on iOS UIKit draws it from this color, as the field's tint. |
 
 ```tsx tabs
-<Input placeholder="Search" class="text-zinc-900 placeholder:text-zinc-400 selection:text-blue-600" />
+<Input placeholder="Search" class="text-zinc-900 placeholder:text-zinc-400 selection:bg-blue-600" />
 <Input placeholder="Search" style={{ placeholderColor: "#9ca3af", caretColor: "#2563eb", selectionColor: "#93c5fd" }} />
 ```
 
@@ -227,6 +227,10 @@ view()
 
 - On macOS, single-line text, placeholders and carets share the native field's font metrics and are centered together
   inside the content box. `lineHeight` participates in layout; multiline editors also use it for paragraph spacing.
+- On iOS and Mac Catalyst, a multiline input lays its lines out as `onContentSizeChange` measures them, `lineHeight`
+  included, so an input as tall as its text does not scroll while the text fits. With a font that has a leading of its
+  own (Times New Roman) and a `lineHeight`, the lines after the first stay as far apart as the first is tall, about a
+  point closer than in a `Text`.
 - Inputs inside a [scroll view](./scroll.md#keyboard) are kept clear of the keyboard natively. Elsewhere use
   a bottom padding or margin of [`env(keyboard-inset-height)`](./keyboard.md).
 - `disabled` disables the input (no focus) as well as applying the disabled styles; a `readonly` input keeps its

@@ -88,7 +88,21 @@ pub(super) fn value(
 ) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(c.query_row("SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_session_values v JOIN contents c ON c.id=v.value_content_id WHERE v.session=? AND v.key=?",params![session,key],|r|r.get(0)).optional()?)
 }
-pub(super) fn loaded(c: &Connection, session: &str) -> Result<Vec<String>, StoreError> {
+pub(crate) fn seed_loaded(
+    c: &Connection,
+    session: &str,
+    id: FactId,
+    names: &[String],
+) -> Result<(), StoreError> {
+    if !names.is_empty() {
+        c.execute(
+            "INSERT INTO agent_session_loaded_tools(session,body,fact_id) VALUES(?,?,?)",
+            params![session, serde_json::to_string(names)?, id.to_string()],
+        )?;
+    }
+    Ok(())
+}
+pub(crate) fn loaded(c: &Connection, session: &str) -> Result<Vec<String>, StoreError> {
     let body: Option<String> = c
         .query_row(
             "SELECT body FROM agent_session_loaded_tools WHERE session=?",
@@ -599,10 +613,11 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
     }
     // Standalone sources record the Agent cursor visible in their original Root
     // transaction. This merges the two canonical owners in actual commit order.
-    let mut q=c.prepare_cached("SELECT source,payload FROM (
-        SELECT 0 AS source,f.sequence AS position,0 AS tie,maka_content_bytes(c.payload,c.encoding) AS payload
+    let mut q=c.prepare_cached("SELECT source,payload,adoption FROM (
+        SELECT 0 AS source,f.sequence AS position,0 AS tie,maka_content_bytes(c.payload,c.encoding) AS payload,
+        CASE WHEN f.revision=1 THEN (SELECT a.snapshot FROM agent_history_snapshot_adoptions a WHERE a.run=f.run) END AS adoption
         FROM agent_facts f JOIN agent_run_specs r ON r.run=f.run JOIN contents c ON c.id=f.body_content_id WHERE r.session=?1
-        UNION ALL SELECT 1 AS source,e.agent_cursor AS position,e.sequence AS tie,maka_content_bytes(c.payload,c.encoding) AS payload
+        UNION ALL SELECT 1 AS source,e.agent_cursor AS position,e.sequence AS tie,maka_content_bytes(c.payload,c.encoding) AS payload,NULL
         FROM agent_standalone_cell_events e JOIN contents c ON c.id=e.body_content_id WHERE e.session=?1
     ) ORDER BY position,source,tie")?;
     let mut rows = q.query([session])?;
@@ -611,6 +626,17 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
         let bytes: Vec<u8> = r.get(1)?;
         let (id, run, event) = if source == 0 {
             let fact: RecordedFact = serde_json::from_slice(&bytes)?;
+            if let Some(snapshot) = r.get::<_, Option<String>>(2)? {
+                let (spec, _) = crate::sql::spec(c, fact.run)?;
+                crate::session_history::snapshot::project_discovery(
+                    c,
+                    &spec,
+                    fact.run,
+                    fact.id,
+                    crate::sql::identity(snapshot)?,
+                )?;
+                continue;
+            }
             if matches!(&fact.fact, Fact::ContextCompacted { .. }) {
                 let spec: Vec<u8> = c.query_row(
                     "SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
@@ -696,56 +722,6 @@ pub(crate) fn read_cell(c: &Connection, run: RunId, cell: CellId) -> Result<Cell
         return Err(invalid("Cell belongs to another owner"));
     }
     Ok(view)
-}
-
-pub(crate) fn native_source_pending(
-    c: &Connection,
-    cell: CellId,
-    operation: uuid::Uuid,
-    execution: &ExecutionIdentity,
-    reference: &maka_plugin_core::operation::RecoveryRef,
-) -> Result<bool, StoreError> {
-    let view = read_cell(c, execution.run_id, cell)?;
-    let original: Vec<u8> = c.query_row(
-        "SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
-        [execution.run_id.to_string()],
-        |r| r.get(0),
-    )?;
-    let spec: RunSpec = serde_json::from_slice(&original)?;
-    let canonical = ExecutionIdentity {
-        session_id: spec.session_id,
-        turn_id: spec.turn_id,
-        run_id: execution.run_id,
-    };
-    if execution != &canonical {
-        return Err(invalid(
-            "Cell source execution differs from its canonical Run",
-        ));
-    }
-    let child = view
-        .children
-        .get(&operation)
-        .ok_or_else(|| invalid("Cell source child was not prepared"))?;
-    if child.reference.as_ref() != Some(reference) {
-        return Err(invalid(
-            "Cell source does not match original admitted operation",
-        ));
-    }
-    Ok(matches!(view.status, CellStatus::Running) && child.admitted && !child.known())
-}
-pub(crate) fn verify_native_source(
-    c: &Connection,
-    cell: CellId,
-    operation: uuid::Uuid,
-    execution: &ExecutionIdentity,
-    reference: &maka_plugin_core::operation::RecoveryRef,
-) -> Result<String, StoreError> {
-    if !native_source_pending(c, cell, operation, execution, reference)? {
-        return Err(invalid(
-            "Cell source is no longer an active original operation",
-        ));
-    }
-    Ok(format!("cell:{cell}:{operation}"))
 }
 
 pub(super) fn merge_loaded(

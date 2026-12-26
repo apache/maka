@@ -12,7 +12,9 @@
 //! from the options ([`WindowOptions`]), changes through requests
 //! ([`WindowRequest`]) and comes back as events ([`WindowEvent`]).
 
-use super::{DisplayId, TitleBarStyle, WindowLevel, WindowPlacement, WindowState};
+use super::{
+    DisplayId, TitleBarControls, TitleBarStyle, WindowLevel, WindowPlacement, WindowState,
+};
 use crate::{
     NodeId,
     element::{JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes},
@@ -126,8 +128,8 @@ pub enum WindowPointerEvents {
     /// still takes the pointer unless it is `box-none` (or `none`) itself;
     /// a background does not decide it. Needs the `windows` capability's
     /// `overlay`. Every desktop lets the pointer through this way; on
-    /// Linux a rotated or skewed view and a rounded `clipPath` count by the
-    /// box around them.
+    /// Linux a rotated or skewed view and a rounded or `polygon()`
+    /// `clipPath` count by the box around them.
     #[prop(rename = "box-none")]
     BoxNone,
 }
@@ -216,6 +218,12 @@ pub struct TitleBarOptions {
     /// inset header. GTK places its window buttons by the desktop's
     /// decoration layout, so on Linux it has no effect.
     pub controls_offset: Option<ControlsOffset>,
+    /// Who draws the window's buttons (close, minimize, maximize):
+    /// `System` keeps the platform's; `App` hides them for an app that
+    /// draws its own (with `windowControl` views), and the environment's
+    /// `title_bar` reports no area for them.
+    #[prop(default)]
+    pub controls: TitleBarControls,
 }
 
 /// How a window follows its content's laid-out size (`sizeToContent`).
@@ -539,6 +547,8 @@ attributes! {
     backdrop: Backdrop = "backdrop", plain;
     /// The system's shadow around it.
     shadow: bool = "shadow", plain;
+    /// It shows in screen captures and recordings.
+    capture: bool = "capture", plain;
     /// Progress on its taskbar button or the Dock's icon.
     progress: Option<WindowProgress> = "progress", nullable;
 }
@@ -575,6 +585,7 @@ impl WindowAttributes {
             transparent: Some(false),
             backdrop: Some(Backdrop::None),
             shadow: Some(true),
+            capture: Some(true),
             progress: Some(None),
         };
         match kind {
@@ -1082,8 +1093,10 @@ pub enum WindowRequest {
     /// keeps its value).
     SetBounds(super::WindowFrame),
     /// Sizes its content area (what its root view fills) to these, a side
-    /// left out keeping its size; its top left corner stays. What the core
-    /// sends for `sizeToContent`, having measured the content.
+    /// left out keeping its size; its top left corner stays unless a height
+    /// increase would push a window that was inside its display area past
+    /// the bottom edge, in which case it shifts up to keep the bottom in.
+    /// What the core sends for `sizeToContent`, having measured the content.
     SetContentSize {
         /// The content's width.
         width: Option<Points>,
@@ -1247,6 +1260,35 @@ mod tests {
     }
 
     #[test]
+    fn windows_show_in_captures_unless_the_app_says_not() {
+        // Every kind shows in screen captures by default: leaving a
+        // window out of them is the app's choice, never a kind's.
+        for kind in [
+            WindowKind::Normal,
+            WindowKind::Dialog,
+            WindowKind::Panel,
+            WindowKind::Popup,
+            WindowKind::Overlay,
+        ] {
+            assert_eq!(WindowAttributes::for_kind(kind).capture, Some(true));
+        }
+        let json = serde_json::json!({ "capture": false });
+        let a = crate::element::from_json::<WindowAttributes>(&json).unwrap();
+        assert_eq!(a.capture, Some(false));
+        assert_eq!(a.names(), ["capture"]);
+        let resolved = WindowAttributes::resolve(WindowKind::Overlay, &a);
+        assert_eq!(resolved.capture, Some(false));
+        // Only the change is sent to the platform.
+        let before = WindowAttributes::for_kind(WindowKind::Normal);
+        let diff = before.diff(&resolved).unwrap();
+        assert_eq!(diff.capture, Some(false));
+        assert!(
+            crate::element::from_json::<WindowAttributes>(&serde_json::json!({ "capture": "no" }))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_box_none_window_passes_the_pointer() {
         let json = serde_json::json!({ "pointerEvents": "box-none" });
         let a = crate::element::from_json::<WindowAttributes>(&json).unwrap();
@@ -1257,6 +1299,49 @@ mod tests {
         // The view's spelling only.
         let json = serde_json::json!({ "pointerEvents": "boxNone" });
         assert!(crate::element::from_json::<WindowAttributes>(&json).is_err());
+    }
+
+    #[test]
+    fn title_bars_say_who_draws_the_window_buttons() {
+        let read = |json: serde_json::Value| {
+            crate::element::from_json::<WindowAttributes>(&json).map(|a| a.title_bar)
+        };
+        // The system's by default, also in an object without it.
+        assert_eq!(
+            TitleBarOptions::default().controls,
+            TitleBarControls::System
+        );
+        let bar = read(serde_json::json!({ "titleBar": { "style": "hidden" } }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bar.style, TitleBarStyle::Hidden);
+        assert_eq!(bar.controls, TitleBarControls::System);
+        let bar = read(serde_json::json!({
+            "titleBar": { "style": "hidden", "height": 40, "controls": "app" }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(bar.controls, TitleBarControls::App);
+        assert_eq!(bar.height, Some(Points(40.0)));
+        let bar = read(serde_json::json!({ "titleBar": { "controls": "system" } }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bar.controls, TitleBarControls::System);
+        // Only the two words.
+        assert!(read(serde_json::json!({ "titleBar": { "controls": "none" } })).is_err());
+        assert!(read(serde_json::json!({ "titleBar": { "controls": true } })).is_err());
+        // nsh.json's first window takes it too.
+        let options = MainWindowOptions::from_json(
+            &serde_json::from_str::<crate::JsonValue>(
+                r#"{"titleBar":{"style":"hidden","controls":"app"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            options.attributes.title_bar.map(|b| b.controls),
+            Some(TitleBarControls::App)
+        );
     }
 
     #[test]

@@ -132,6 +132,45 @@ impl NodeViewCx {
     }
 }
 
+/// What a view decoration gets to render itself and act on the document
+/// ([`Decoration::view`]).
+pub struct DecorationViewCx {
+    /// The session the document is in: what changes go through.
+    pub session: EditorSession,
+    get_pos: Rc<dyn Fn() -> Option<usize>>,
+    /// As [`NodeViewCx::at`].
+    pub(crate) at: (nsh_core::NodeId, SharedString),
+    /// Reads what its position follows, for an effect that keeps it.
+    pub(crate) follow: Rc<dyn Fn()>,
+}
+
+impl DecorationViewCx {
+    pub(crate) fn new(
+        session: EditorSession,
+        get_pos: Rc<dyn Fn() -> Option<usize>>,
+        at: (nsh_core::NodeId, SharedString),
+        follow: Rc<dyn Fn()>,
+    ) -> Self {
+        Self {
+            session,
+            get_pos,
+            at,
+            follow,
+        }
+    }
+
+    /// Where it is in the current document (ProseMirror's `getPos`);
+    /// `None` once it is gone.
+    pub fn pos(&self) -> Option<usize> {
+        (self.get_pos)()
+    }
+
+    /// The position getter, to keep in the element's handlers.
+    pub fn get_pos(&self) -> Rc<dyn Fn() -> Option<usize>> {
+        self.get_pos.clone()
+    }
+}
+
 /// Native UI for the nodes of one type. Every method but `create` has a
 /// default.
 pub trait NodeView: Send + Sync {

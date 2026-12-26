@@ -45,7 +45,7 @@ const BODY_PART_BYTES: usize = 64 * 1024;
 const PUSH_PARTS: usize = 512;
 const PUSH_BODY_BYTES: usize = 1024 * 1024;
 const PUSH_WIRE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
-const MIRROR_AGENT_PROJECTION_VERSION: u32 = 2;
+const MIRROR_AGENT_PROJECTION_VERSION: u32 = 3;
 const MIRROR_ROOM_PROJECTION_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,8 +322,12 @@ impl Publisher<'_> {
                 .filter(|message| message.deleted_at.is_none())
             {
                 let role = match message.author {
-                    RoomAuthor::Human => "user",
-                    RoomAuthor::Session { .. } | RoomAuthor::Remote { .. } => "assistant",
+                    RoomAuthor::Human
+                    | RoomAuthor::RemoteHuman { .. }
+                    | RoomAuthor::GuestHuman { .. } => "user",
+                    RoomAuthor::Session { .. }
+                    | RoomAuthor::Remote { .. }
+                    | RoomAuthor::GuestAgent { .. } => "assistant",
                 };
                 let part = MirrorMessagePart {
                     message: MirrorMessage {
@@ -540,13 +544,14 @@ impl Query for RoomChange {
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let (through, revision) = db
-            .query_row(
+            .prepare_cached(
                 "SELECT COALESCE((SELECT MAX(sequence) FROM agent_room_messages
                 WHERE owner=?1 AND session=?2),0), revision
              FROM agent_rooms WHERE owner=?1 AND session=?2",
-                params![owner, self.session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            )?
+            .query_row(params![owner, self.session], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?
             .ok_or(StoreError::SessionNotFound)?;
         if let Some(old) = self
@@ -769,10 +774,10 @@ fn hex_digest(bytes: [u8; 32]) -> String {
     out
 }
 
-fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, HostError> {
+pub(super) fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, HostError> {
     let owner = serde_json::to_string(&cut.owner)?;
     let mut hasher = Sha256::new();
-    hasher.update(b"agent ");
+    hasher.update(b"agent\0");
     hasher.update(MIRROR_AGENT_PROJECTION_VERSION.to_le_bytes());
     hasher.update((session_id.len() as u64).to_le_bytes());
     hasher.update(session_id.as_bytes());
@@ -786,7 +791,7 @@ fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, Hos
 
 fn room_source_digest(session_id: &str, cut: &RoomCut) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"room ");
+    hasher.update(b"room\0");
     hasher.update(MIRROR_ROOM_PROJECTION_VERSION.to_le_bytes());
     hasher.update((session_id.len() as u64).to_le_bytes());
     hasher.update(session_id.as_bytes());

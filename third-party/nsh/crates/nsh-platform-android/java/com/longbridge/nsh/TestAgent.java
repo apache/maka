@@ -138,6 +138,99 @@ final class TestAgent {
         });
     }
 
+    /** The window the mouse hovers ({@link #hover}), null before it moved. */
+    private static View hovered;
+
+    /**
+     * The mouse moved to {@code x}, {@code y} in the window, with no button down: a mouse's hover
+     * events, as a tablet's or a Chromebook's mouse sends them. Into a window it was not over: an
+     * exit from the one it left, then an enter; within one: a move.
+     */
+    static void hover(NshView host, float x, float y) {
+        onMain(() -> {
+            View window = target(host);
+            if (window != hovered) {
+                if (hovered != null) hoverEvent(hovered, MotionEvent.ACTION_HOVER_EXIT, x, y);
+                hovered = window;
+                hoverEvent(window, MotionEvent.ACTION_HOVER_ENTER, x, y);
+            }
+            hoverEvent(window, MotionEvent.ACTION_HOVER_MOVE, x, y);
+            return null;
+        });
+    }
+
+    /**
+     * The mouse's secondary button pressed and released at {@code x}, {@code y} in the window, as a mouse reports
+     * it: the press ends a hover (an exit), the button comes with the down, and the mouse hovers again after the
+     * up.
+     */
+    static void rightClick(NshView host, float x, float y) {
+        onMain(() -> {
+            View window = target(host);
+            if (hovered == window) hoverEvent(window, MotionEvent.ACTION_HOVER_EXIT, x, y);
+            long down = SystemClock.uptimeMillis();
+            MotionEvent e = mouseEvent(down, MotionEvent.ACTION_DOWN, x, y, MotionEvent.BUTTON_SECONDARY);
+            window.dispatchTouchEvent(e);
+            e.recycle();
+            e = mouseEvent(down, MotionEvent.ACTION_UP, x, y, 0);
+            window.dispatchTouchEvent(e);
+            e.recycle();
+            hovered = window;
+            hoverEvent(window, MotionEvent.ACTION_HOVER_ENTER, x, y);
+            hoverEvent(window, MotionEvent.ACTION_HOVER_MOVE, x, y);
+            return null;
+        });
+    }
+
+    /**
+     * The mouse's wheel turned over {@code x}, {@code y} in the window so that a scroll view moves by {@code dx},
+     * {@code dy} pixels toward its end: the notches Android's scroll views turn into that distance.
+     */
+    static void wheel(NshView host, float x, float y, float dx, float dy) {
+        onMain(() -> {
+            View window = target(host);
+            android.view.ViewConfiguration c = android.view.ViewConfiguration.get(host.getContext());
+            MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
+            at.x = x;
+            at.y = y;
+            at.setAxisValue(MotionEvent.AXIS_HSCROLL, dx / c.getScaledHorizontalScrollFactor());
+            at.setAxisValue(MotionEvent.AXIS_VSCROLL, -dy / c.getScaledVerticalScrollFactor());
+            long now = SystemClock.uptimeMillis();
+            MotionEvent e = mouseEvent(now, MotionEvent.ACTION_SCROLL, at, 0);
+            window.dispatchGenericMotionEvent(e);
+            e.recycle();
+            return null;
+        });
+    }
+
+    private static void hoverEvent(View window, int action, float x, float y) {
+        MotionEvent e = mouseEvent(SystemClock.uptimeMillis(), action, x, y, 0);
+        window.dispatchGenericMotionEvent(e);
+        e.recycle();
+    }
+
+    /**
+     * A mouse's {@code action} at {@code x}, {@code y} with {@code buttons} down ({@code MotionEvent.BUTTON_*}), of
+     * the gesture that went down at {@code down}.
+     */
+    private static MotionEvent mouseEvent(long down, int action, float x, float y, int buttons) {
+        MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
+        at.x = x;
+        at.y = y;
+        at.pressure = buttons != 0 ? 1 : 0;
+        return mouseEvent(down, action, at, buttons);
+    }
+
+    private static MotionEvent mouseEvent(long down, int action, MotionEvent.PointerCoords at, int buttons) {
+        MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+        // The first pointer's id: the default, -1, is none, which a VelocityTracker refuses.
+        pointer.id = 0;
+        pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        return MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1, new MotionEvent.PointerProperties[] {pointer},
+                new MotionEvent.PointerCoords[] {at}, 0, buttons, 1, 1, 0, 0,
+                android.view.InputDevice.SOURCE_MOUSE, 0);
+    }
+
     /**
      * A finger's drag along ({@code xs}, {@code ys}): down at the first
      * point, a move to each next one a frame ({@code frameMs}) apart, up at
@@ -237,6 +330,7 @@ final class TestAgent {
             // The window's root hands the key down the focus path, as the
             // input stage does, so NshView / the modal's key dispatch sees it.
             View to = target(host);
+            leaveTouchMode(host, to);
             long now = SystemClock.uptimeMillis();
             KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta);
             // With Ctrl, a shortcut first, as the window's input stage
@@ -250,6 +344,21 @@ final class TestAgent {
     }
 
     /**
+     * A hardware key leaves touch mode before it is dispatched: the window's input stage
+     * (ViewRootImpl) does, and a view that holds the keyboard focus only out of touch mode (NshView's,
+     * {@code focusForKeyboard}) takes it then. A key handed to the window's root as a step skips that
+     * stage, so after a touch (the device's touch mode is global, and any real touch sets it) it would
+     * reach no view. Leaves it the public way: the focused view keeps the focus, and with none the
+     * surface's view (or the modal's window) takes it, as on leaving touch mode.
+     */
+    private static void leaveTouchMode(NshView host, View window) {
+        if (!window.isInTouchMode()) return;
+        View focus = window.findFocus();
+        View to = focus != null ? focus : window == host.getRootView() ? host : window;
+        to.requestFocusFromTouch();
+    }
+
+    /**
      * Presses the key `code` (`KeyEvent.KEYCODE_*`) with `meta` (`KeyEvent.META_*`) on a hardware
      * keyboard: the window's view hierarchy gets it from its root, as the window's input stage
      * (ViewRootImpl) hands it over after the input method: with Control as a shortcut first.
@@ -257,6 +366,7 @@ final class TestAgent {
     static void pressKeys(NshView host, int code, int meta) {
         onMain(() -> {
             View window = target(host);
+            leaveTouchMode(host, window);
             long now = SystemClock.uptimeMillis();
             KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta,
                     KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, android.view.InputDevice.SOURCE_KEYBOARD);
@@ -410,6 +520,12 @@ final class TestAgent {
             row.getLocationInWindow(at);
             return new float[] {at[0] + row.getWidth() / 2f, at[1] + row.getHeight() / 2f};
         });
+    }
+
+    /** Whether choosing the open menu's row labelled {@code label} leaves the menu open. */
+    static boolean menuKeepsOpen(String label) {
+        Boolean keeps = onMain(() -> SystemMenus.open != null && SystemMenus.open.keepsOpen(label));
+        return keeps != null && keeps;
     }
 
     /** The labels of the open menu's rows; empty when none is open. */

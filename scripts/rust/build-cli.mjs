@@ -22,7 +22,7 @@ import { constants, existsSync } from 'node:fs';
 import { release as osRelease } from 'node:os';
 import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import {
   chmod,
   copyFile,
@@ -69,15 +69,25 @@ const linuxMultiarchDirs = {
   'aarch64-unknown-linux-gnu': '/usr/lib/aarch64-linux-gnu',
 };
 
-// Zig treats glibc-versioned targets as cross-compilation and excludes host system
-// library directories; pass native dirs via `-C link-arg=-L...` (never `-L native=...`)
+const LINUX_GLIBC_FLOOR = '2.28';
+
+// cargo-portable links against a glibc 2.28 stub sysroot and excludes host system
+// library directories; pass host dirs via `-C link-arg=-L...` (never `-L native=...`)
 // so GTK/X11/Vulkan resolve at final link time without entering rustc's archive search
 // path ahead of crate OUT_DIRs (where host static libraries like Ubuntu's libsqlite3.a
-// silently shadow bundled -sys crates), while Zig keeps its glibc 2.28 stubs for libc.
+// silently shadow bundled -sys crates). Pass the glibc stub sysroot itself via
+// `-L native=<sysroot>` so rustc emits it ahead of crate-emitted native search paths
+// (such as x11's `cargo:rustc-link-search=native=/usr/lib/<multiarch>`) and ahead of
+// final link-args; without that, rust-lld would resolve `-lc` against host glibc.
 // Host .so files (e.g. Ubuntu's libvulkan.so) internally reference newer host glibc
 // symbols, so allow undefined symbols inside external shared libraries while still
 // requiring our own binary to satisfy 2.28.
-export function linuxSystemLibraryRustflags(triple, env = {}, exists = existsSync) {
+export function linuxSystemLibraryRustflags(
+  triple,
+  env = {},
+  exists = existsSync,
+  { sysroot } = {},
+) {
   const multiarch = linuxMultiarchDirs[triple];
   const candidates =
     multiarch && exists(multiarch) ? [multiarch, '/usr/lib'] : ['/usr/lib64', '/usr/lib'];
@@ -87,13 +97,65 @@ export function linuxSystemLibraryRustflags(triple, env = {}, exists = existsSyn
   const existing = env[key]?.trim() ?? '';
   const hasFlag = (flag) =>
     new RegExp(`(?:^|\\s)${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`).test(existing);
-  const desired = [
+  const sysrootFlag = sysroot ? `-L native=${sysroot}` : null;
+  const leading = sysrootFlag && !hasFlag(sysrootFlag) ? [sysrootFlag] : [];
+  const trailing = [
     ...dirs.map((dir) => `-C link-arg=-L${dir}`),
     '-C link-arg=-Wl,--allow-shlib-undefined',
-  ];
-  const added = desired.filter((flag) => !hasFlag(flag));
-  if (!added.length) return {};
-  return { [key]: existing ? `${existing} ${added.join(' ')}` : added.join(' ') };
+  ].filter((flag) => !hasFlag(flag));
+  if (!leading.length && !trailing.length) return {};
+  return {
+    [key]: [...leading, ...(existing ? [existing] : []), ...trailing].join(' '),
+  };
+}
+
+export function cargoPortableEnv(
+  triple,
+  { cwd = root, env = process.env, native = false, exec = execFileSync, exists = existsSync } = {},
+) {
+  const targetSpec = `${triple}.${LINUX_GLIBC_FLOOR}`;
+  const raw = exec(
+    'cargo-portable',
+    ['env', '--target', targetSpec, '--cmake', '--bindgen', '--json'],
+    { cwd, env, encoding: 'utf8' },
+  );
+  const {
+    env: portableVars = {},
+    path_prepend: pathPrepend = [],
+    path_append: pathAppend = [],
+  } = JSON.parse(raw);
+  const lower = triple.replace(/-/g, '_');
+  const pkgConfigSysrootKey = `PKG_CONFIG_SYSROOT_DIR_${lower}`;
+  let sysroot;
+  const filteredVars = { ...portableVars };
+  if (native) {
+    sysroot =
+      filteredVars[pkgConfigSysrootKey]?.trim() ||
+      exec('cargo-portable', ['sysroot', '--target', targetSpec], {
+        cwd,
+        env,
+        encoding: 'utf8',
+      }).trim() ||
+      undefined;
+    // Native Linux builds link host GTK/GLib/GStreamer/X11/Wayland packages via
+    // host pkg-config; drop cargo-portable's empty stub pkg-config overrides so
+    // host .pc files remain discoverable while keeping cross builds isolated.
+    delete filteredVars[`PKG_CONFIG_${lower}`];
+    delete filteredVars[`PKG_CONFIG_LIBDIR_${lower}`];
+    delete filteredVars[pkgConfigSysrootKey];
+  }
+  const merged = {
+    ...env,
+    ...filteredVars,
+    ...(pathPrepend.length || pathAppend.length
+      ? {
+          PATH: [...pathPrepend, ...(env.PATH ? [env.PATH] : []), ...pathAppend].join(delimiter),
+        }
+      : {}),
+  };
+  return native
+    ? { ...merged, ...linuxSystemLibraryRustflags(triple, merged, exists, { sysroot }) }
+    : merged;
 }
 
 export async function compileCli({
@@ -116,11 +178,10 @@ export async function compileCli({
   if (linuxRelease && !/^(x86_64|aarch64)-unknown-linux-gnu$/u.test(triple)) {
     throw new Error('Linux releases require an x86_64 or aarch64 GNU target');
   }
-  // Explicit Linux release targets use the distribution's glibc floor.
-  // Cargo writes the output under the Rust triple, without the glibc suffix.
-  const outputTarget = linuxRelease ? triple : target;
+  // Explicit Linux release targets pin the distribution's glibc floor via cargo-portable env
+  // so plain Cargo (including Forge) builds under the standard Rust triple.
   const args = [
-    linuxRelease ? 'zigbuild' : 'build',
+    'build',
     '--locked',
     '-p',
     'maka-cli',
@@ -130,20 +191,18 @@ export async function compileCli({
     'maka-python-runtime',
   ];
   if (headless) args.push('--no-default-features', '--bin', 'maka', '--bin', 'maka-python-worker');
-  else if (!isRelease && triple === host)
+  else if (desktop && isRelease) {
+    args.push('--bin', 'maka', '--bin', 'maka-desktop-shell', '--bin', 'maka-python-worker');
+    if (triple.includes('-apple-darwin')) args.push('--bin', 'maka-host-shell');
+    if (triple.includes('-windows-')) args.push('--bin', 'maka-service');
+  } else if (!isRelease && triple === host)
     args.push(...developmentFeatures(env, platform, releaseName));
   if (profile) args.push('--profile', profile);
   else if (release) args.push('--release');
   if (timings) args.push('--timings');
-  if (outputTarget) args.push('--target', linuxRelease ? `${triple}.2.28` : outputTarget);
-  // cargo-config2 in zigbuild misreads Cargo's empty wrapper configuration as a program.
+  if (target) args.push('--target', target);
   const buildEnv = linuxRelease
-    ? {
-        ...env,
-        RUSTC_WRAPPER: env.RUSTC_WRAPPER ?? '',
-        RUSTC_WORKSPACE_WRAPPER: env.RUSTC_WORKSPACE_WRAPPER ?? '',
-        ...(triple === host ? linuxSystemLibraryRustflags(triple, env) : {}),
-      }
+    ? cargoPortableEnv(triple, { cwd: repositoryRoot, env, native: triple === host })
     : env;
   const result = await cargoBuild(args, { cwd: repositoryRoot, env: buildEnv });
   const artifact = result.executables.get('maka');
@@ -152,6 +211,14 @@ export async function compileCli({
     throw new Error('Cargo did not report the Maka executable');
   if (result.code === 0 && !result.signal && !artifact.outDir)
     throw new Error('Cargo did not report the Maka build output directory');
+  if (result.code === 0 && !result.signal && linuxRelease) {
+    const builtBinaries = [...result.executables.values()].map((entry) => entry.path);
+    execFileSync(
+      'cargo-portable',
+      ['audit', '--target', `${triple}.${LINUX_GLIBC_FLOOR}`, ...builtBinaries],
+      { cwd: repositoryRoot, env: buildEnv, stdio: 'inherit' },
+    );
+  }
   if (result.code === 0 && !result.signal && desktop && triple.includes('-apple-darwin')) {
     const directory = dirname(binary);
     await stageDesktopBundle(
@@ -192,9 +259,20 @@ const desktopApp = {
   name: 'Maka',
   extra: [
     [
-      'NSMicrophoneUsageDescription',
-      'Maka uses the microphone to transcribe speech into your message draft.',
+      'CFBundleURLTypes',
+      [
+        {
+          CFBundleURLName: 'org.apache.maka.room-invite',
+          CFBundleTypeRole: 'Editor',
+          CFBundleURLSchemes: ['maka'],
+        },
+      ],
     ],
+    [
+      'NSMicrophoneUsageDescription',
+      'Maka uses the microphone for dictation and to share your voice when you turn on your microphone in a room.',
+    ],
+    ['NSCameraUsageDescription', 'Maka shares your video when you turn on your camera in a room.'],
     // macOS ATS treats `*.localhost` (e.g. local plugin sandboxes) outside
     // `NSAllowsLocalNetworking`; allow web content and loopback subdomains
     // without loosening native `URLSession` TLS on public hosts.
@@ -273,59 +351,17 @@ export async function stageDesktopBundle(
     }
     await copyFile(shell, executable, constants.COPYFILE_FICLONE);
     await chmod(executable, 0o755);
-    const signingFiles = await mkdtemp(join(dirname(stage), '.maka-entitlements-'));
-    try {
-      const jit = join(signingFiles, 'jit.plist');
-      const desktop = join(signingFiles, 'desktop.plist');
-      await writeFile(jit, jitEntitlementsPlist());
-      await writeFile(desktop, jitEntitlementsPlist({ microphone: true }));
-      const identity = resolveCodesignIdentity();
-      if (
-        identity === '-' &&
-        process.platform === 'darwin' &&
-        !process.env.CI &&
-        !process.env.MAKA_CODESIGN_IDENTITY?.trim() &&
-        process.stderr.isTTY
-      ) {
-        console.error(
-          "tip: run 'just setup-dev-signing' once to keep macOS TCC grants across rebuilds",
-        );
-      }
-      for (const extra of executables) {
-        const target = join(contents, 'MacOS', basename(extra));
-        await copyFile(extra, target, constants.COPYFILE_FICLONE);
-        await chmod(target, 0o755);
-        signMachO(target, `${app.id}.${basename(extra)}`, {
-          identity,
-          entitlements: basename(extra) === 'maka' ? jit : undefined,
-        });
-      }
-      await stageHostBundle(
-        join(dirname(shell), 'maka-host-shell'),
-        contents,
-        localizations,
-        icon,
-        { identity },
-      );
-      await chmod(stage, 0o755);
-      signBundle(stage, app.id, { identity, entitlements: desktop });
-      if (developerId(identity)) {
-        const signed = execFileSync(
-          '/usr/bin/codesign',
-          ['-d', '--entitlements', '-', '--xml', executable],
-          { stdio: ['ignore', 'pipe', 'pipe'] },
-        );
-        const json = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
-          input: signed,
-          encoding: 'utf8',
-        });
-        if (JSON.parse(json)['com.apple.security.device.audio-input'] !== true) {
-          throw new Error('Signed desktop shell requires audio input');
-        }
-      }
-    } finally {
-      await rm(signingFiles, { recursive: true, force: true });
+    for (const extra of executables) {
+      const target = join(contents, 'MacOS', basename(extra));
+      await copyFile(extra, target, constants.COPYFILE_FICLONE);
+      await chmod(target, 0o755);
     }
+    await stageHostBundle(join(dirname(shell), 'maka-host-shell'), contents, localizations, icon);
+    await chmod(stage, 0o755);
+    await signDesktopBundle(stage, {
+      development,
+      executables: executables.map((extra) => basename(extra)),
+    });
     await rm(destination, { recursive: true, force: true });
     await rename(stage, destination);
   } catch (error) {
@@ -339,7 +375,66 @@ export async function stageDesktopBundle(
  * a complete bundle signature: the linker signature does not bind its plist
  * or seal its resources, and carries a build-derived identifier.
  */
-async function stageHostBundle(hostShell, contents, localizations, icon, { identity } = {}) {
+export async function signDesktopBundle(
+  bundle,
+  { identity, development = false, executables = ['maka', 'maka-python-worker'] } = {},
+) {
+  const app = development
+    ? { ...desktopApp, id: 'org.apache.maka.desktop.dev', name: 'Maka Preview' }
+    : desktopApp;
+  const effectiveIdentity = identity ?? resolveCodesignIdentity();
+  if (
+    effectiveIdentity === '-' &&
+    process.platform === 'darwin' &&
+    !process.env.CI &&
+    !process.env.MAKA_CODESIGN_IDENTITY?.trim() &&
+    process.stderr.isTTY
+  ) {
+    console.error(
+      "tip: run 'just setup-dev-signing' once to keep macOS TCC grants across rebuilds",
+    );
+  }
+  const contents = join(bundle, 'Contents');
+  const executable = join(contents, 'MacOS', 'maka-desktop-shell');
+  const hostBundle = join(contents, 'Helpers', `${hostApp.name}.app`);
+  const signingFiles = await mkdtemp(join(dirname(bundle), '.maka-entitlements-'));
+  try {
+    const jit = join(signingFiles, 'jit.plist');
+    const desktop = join(signingFiles, 'desktop.plist');
+    await writeFile(jit, jitEntitlementsPlist());
+    await writeFile(desktop, jitEntitlementsPlist({ media: true }));
+    for (const name of executables) {
+      const target = join(contents, 'MacOS', name);
+      signMachO(target, `${app.id}.${name}`, {
+        identity: effectiveIdentity,
+        entitlements: name === 'maka' ? jit : undefined,
+      });
+    }
+    signBundle(hostBundle, hostApp.id, { identity: effectiveIdentity });
+    signBundle(bundle, app.id, { identity: effectiveIdentity, entitlements: desktop });
+    if (developerId(effectiveIdentity)) {
+      const signed = execFileSync(
+        '/usr/bin/codesign',
+        ['-d', '--entitlements', '-', '--xml', executable],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      const json = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
+        input: signed,
+        encoding: 'utf8',
+      });
+      const rights = JSON.parse(json);
+      for (const device of ['audio-input', 'camera']) {
+        if (rights[`com.apple.security.device.${device}`] !== true) {
+          throw new Error(`Signed desktop shell requires ${device}`);
+        }
+      }
+    }
+  } finally {
+    await rm(signingFiles, { recursive: true, force: true });
+  }
+}
+
+async function stageHostBundle(hostShell, contents, localizations, icon) {
   const metadata = await lstat(hostShell);
   if (!metadata.isFile() || metadata.size === 0) {
     throw new Error(`Host shell is not a regular file: ${hostShell}`);
@@ -367,7 +462,6 @@ async function stageHostBundle(hostShell, contents, localizations, icon, { ident
   const executable = join(host, 'MacOS', 'maka-host-shell');
   await copyFile(hostShell, executable, constants.COPYFILE_FICLONE);
   await chmod(executable, 0o755);
-  signBundle(dirname(host), hostApp.id, { identity });
 }
 
 export const LOCAL_DEV_CODESIGN_IDENTITY = 'Maka Local Dev';
@@ -410,7 +504,7 @@ export function resolveCodesignIdentity({
   }
 }
 
-function jitEntitlementsPlist({ microphone = false } = {}) {
+function jitEntitlementsPlist({ media = false } = {}) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -418,7 +512,14 @@ function jitEntitlementsPlist({ microphone = false } = {}) {
     '<dict>',
     '  <key>com.apple.security.cs.allow-jit</key>',
     '  <true/>',
-    ...(microphone ? ['  <key>com.apple.security.device.audio-input</key>', '  <true/>'] : []),
+    ...(media
+      ? [
+          '  <key>com.apple.security.device.audio-input</key>',
+          '  <true/>',
+          '  <key>com.apple.security.device.camera</key>',
+          '  <true/>',
+        ]
+      : []),
     '</dict>',
     '</plist>',
     '',
@@ -488,7 +589,14 @@ function infoPlist({
   const plistValue = (value, indent) => {
     if (typeof value === 'boolean') return `${indent}<${value}/>`;
     if (typeof value === 'string') return `${indent}<string>${escape(value)}</string>`;
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if (Array.isArray(value)) {
+      return [
+        `${indent}<array>`,
+        ...value.map((item) => plistValue(item, `${indent}  `)),
+        `${indent}</array>`,
+      ].join('\n');
+    }
+    if (value && typeof value === 'object') {
       return [
         `${indent}<dict>`,
         ...Object.entries(value).map(([k, v]) => plistEntry(k, v, `${indent}  `)),
@@ -517,10 +625,7 @@ function infoPlist({
       ['CFBundleVersion', build],
       ['LSMinimumSystemVersion', '11.0'],
     ].map(([key, value]) => `  <key>${key}</key>\n  <string>${escape(value)}</string>`),
-    '  <key>CFBundleLocalizations</key>',
-    '  <array>',
-    ...localizations.map((locale) => `    <string>${escape(locale)}</string>`),
-    '  </array>',
+    plistEntry('CFBundleLocalizations', localizations, '  '),
     '  <key>NSHighResolutionCapable</key>',
     '  <true/>',
     ...extra.map(([key, value]) => plistEntry(key, value, '  ')),

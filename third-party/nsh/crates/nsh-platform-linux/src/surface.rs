@@ -299,9 +299,19 @@ pub(crate) struct Surface {
     draining: Cell<bool>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
-    /// The app's appearance (`nsh.json`, `setColorScheme`): the color
-    /// scheme is the system's resolved with it ([`crate::system`]).
+    /// The app's appearance (`nsh.json`, `setColorScheme`): what is drawn
+    /// follows it over the environment's color scheme, which stays the
+    /// system's ([`crate::system::dark`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// Whether the running app set `appearance` itself. Until then it is the
+    /// launch value (`AppOptions::appearance`, or what an app before it
+    /// left), which the engine does not know: it hears that one as the
+    /// system's.
+    pub(crate) appearance_set: Cell<bool>,
+    /// The embedding app's light or dark mode
+    /// ([`crate::AppView::set_appearance`]), which stands in for the
+    /// system's (`None`: the system's).
+    pub(crate) host_dark: Cell<Option<bool>>,
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
@@ -360,6 +370,11 @@ pub(crate) struct Surface {
     /// test --target linux`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<Arc<nsh_testing::agent::Model>>>,
+    /// How far the animation clock is from GLib's monotonic one: what the
+    /// test's holds of the app's clock left on it, in seconds
+    /// ([`Surface::clock`]).
+    #[cfg(feature = "dev")]
+    held_by: Cell<f64>,
     /// Whether a test drives the app (`nsh test --target linux`), not only an
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
@@ -469,6 +484,8 @@ impl Surface {
             draining: Cell::new(false),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            appearance_set: Cell::new(false),
+            host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
@@ -489,6 +506,8 @@ impl Surface {
             on_hot_update_failed: RefCell::new(None),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
+            #[cfg(feature = "dev")]
+            held_by: Cell::new(0.0),
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
             shader_renderer: std::cell::OnceCell::new(),
@@ -550,11 +569,14 @@ impl Surface {
             }
         });
         let weak = Rc::downgrade(&surface);
-        root.connect_unmap(move |_| {
+        root.connect_unmap(move |root| {
+            crate::popup::close_menus(root.upcast_ref());
             if let Some(surface) = weak.upgrade() {
+                crate::chrome::close_bar_menus(&surface);
                 surface.ensure_ticking();
             }
         });
+        crate::popup::watch(&surface, &surface.root);
         crate::input::install(&surface);
         crate::text_input::install_keyboard(&surface);
         crate::scroll::install_keyboard(&surface);
@@ -666,13 +688,24 @@ impl Surface {
     }
 
     /// Starts `config`'s app, replacing what ran.
-    pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
+    pub(crate) fn start(self: &Rc<Self>, config: EngineConfig) {
+        let _ = self.try_start(config);
+    }
+
+    /// Starts `config`'s app, replacing what ran, returning any engine startup error.
+    pub(crate) fn try_start(self: &Rc<Self>, mut config: EngineConfig) -> Result<(), String> {
         self.stop();
         *self.access.borrow_mut() = Arc::new(match &config.app {
             nsh_engine::App::Js(bundle) => bundle.policy.access(),
             nsh_engine::App::Rust(_) => nsh_engine::Policy::default().access(),
         });
-        let env = self.environment.get();
+        let mut env = self.environment.get();
+        // The app that ran may have left an appearance it forced, which is a
+        // launch value to the one that starts.
+        if self.appearance_set.replace(false) {
+            env.color_scheme = self.appearance.get().resolve(env.color_scheme);
+            self.environment.set(env);
+        }
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
         // A test session's app: the test's storage, network and trace.
@@ -728,8 +761,13 @@ impl Surface {
                 // Makes the widgets of the first frame while the engine
                 // builds it.
                 crate::view::warm_spares();
+                Ok(())
             }
-            Err(err) => log::error!("cannot start the engine: {err}"),
+            Err(err) => {
+                let message = format!("cannot start the engine: {err}");
+                log::error!("{message}");
+                Err(message)
+            }
         }
     }
 
@@ -762,6 +800,7 @@ impl Surface {
         // the view is alive. The mounter unparenting it under the overlay
         // and dropping it left the overlay a freed child (#4690).
         crate::system::clear(self);
+        crate::media_session::clear(self);
         crate::window::clear(self);
         self.mounter.borrow_mut().clear();
         self.native.clear();
@@ -979,8 +1018,7 @@ impl Surface {
         self.event(ROOT_ID, EventKind::UrlScheme, url_payload(url.to_owned()));
     }
 
-    /// Shows fatal app errors with `f` (development hosts).
-    #[cfg(feature = "dev")]
+    /// Shows fatal app errors with `f` (development and `<PluginSurface>` hosts).
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
@@ -995,8 +1033,13 @@ impl Surface {
     pub(crate) fn set_environment(&self, mut environment: Environment) {
         // The embedding app's settings over the system's.
         self.host_environment.get().apply(&mut environment);
-        if self.environment.replace(environment) != environment {
+        let previous = self.environment.replace(environment);
+        if previous != environment {
+            if previous.color_scheme != environment.color_scheme {
+                self.nav.borrow().refresh_background(self);
+            }
             self.control(|c| c.set_environment(environment));
+            crate::native::sync_plugin_environment(self, environment);
             crate::system::environment_applied(self);
         }
     }
@@ -1333,7 +1376,7 @@ impl Surface {
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
                 id,
-                command: Command::Focus,
+                command: Command::Focus | Command::FocusInPlace,
             } = item
             {
                 deferred = None;
@@ -1469,7 +1512,52 @@ impl Surface {
     /// GLib's monotonic time. Never before the last frame, whose time the
     /// clock may have set a little ahead.
     fn now(&self) -> f64 {
-        monotonic().max(self.last_frame.get())
+        self.clock(monotonic()).max(self.last_frame.get())
+    }
+
+    /// The animation clock at `real` on GLib's monotonic clock (seconds).
+    /// While a test holds the app's clock (`nsh test`'s `clock.pause()`,
+    /// [`Surface::held_clock`]), it is the engine's clock from where it was
+    /// held: the animations stand still until the test moves the clock, and
+    /// go on from where they stood once it lets go, the real time that
+    /// passed meanwhile not counting ([`Surface::held_by`]).
+    fn clock(&self, real: f64) -> f64 {
+        #[cfg(not(feature = "dev"))]
+        {
+            real
+        }
+        #[cfg(feature = "dev")]
+        {
+            let model = self.test_model.borrow();
+            if let Some(model) = model.as_ref() {
+                if let Some(held) = self.held_clock(model) {
+                    return held;
+                }
+                if let Some(released) = model.take_release() {
+                    // The holds ended where the engine's clock got to: what
+                    // it moved through them counts, the real time does not.
+                    self.held_by.set(self.held_by.get() + released.by());
+                }
+            }
+            real + self.held_by.get()
+        }
+    }
+
+    /// The animation clock while a test holds the app's manual clock
+    /// (`model`): where this one stood when the hold began, plus what the
+    /// engine's clock did since, which is only what the test moved it
+    /// (`clock.runFor`). Where this one stood includes what the holds before
+    /// it left, which no frame has taken yet. `None` when no test holds it.
+    /// When the hold began is read on GLib's monotonic clock, not on the time
+    /// a frame is given: the frame clock may time a frame ahead of it, and
+    /// the held time would move by that from one caller to the next.
+    #[cfg(feature = "dev")]
+    fn held_clock(&self, model: &nsh_testing::agent::Model) -> Option<f64> {
+        let held = model.hold()?;
+        let began = monotonic() - held.at.elapsed().as_secs_f64();
+        let then = began + self.held_by.get() + model.release_by();
+        let now = model.clock()?.now();
+        Some(then + now.saturating_duration_since(held.clock).as_secs_f64())
     }
 
     /// Whether mounted view `id` is effectively visible in the live tree.
@@ -1569,7 +1657,7 @@ impl Surface {
             }
             // GDK frame times are microseconds; the animation graph runs on
             // seconds. Never before a frame a deadline ran meanwhile.
-            let now = clock.frame_time() as f64 / 1_000_000.0;
+            let now = surface.clock(clock.frame_time() as f64 / 1_000_000.0);
             surface.frame(now.max(surface.last_frame.get()), true);
             // The frame may have moved the callback to another clock.
             if surface.tick_id.get() != id {
@@ -1705,6 +1793,7 @@ impl Drop for Surface {
     fn drop(&mut self) {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
+        crate::media_session::clear(self);
         let key = self.key;
         crate::text_input::disposed(key);
         let _ = SURFACES.try_with(|s| s.borrow_mut().remove(&key));
@@ -2128,6 +2217,10 @@ mod tests {
                         before: None,
                     },
                     focusable_props(2),
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
                     MountItem::Command {
                         id: 2,
                         command: Command::Focus,
@@ -2155,6 +2248,10 @@ mod tests {
                         before: None,
                     },
                     focusable_props(3),
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
                     MountItem::Delete { id: 2 },
                 ],
             });
@@ -2671,6 +2768,10 @@ mod tests {
                     MountItem::ViewProps {
                         id,
                         props: Box::new(props.clone()),
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
                     },
                 ],
             };

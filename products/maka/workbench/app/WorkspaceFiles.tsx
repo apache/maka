@@ -18,15 +18,15 @@
  */
 
 import { Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { InlineCallout, RegionEmptyError } from './Feedback';
-import { NativeFileTree } from './NativeFileTree';
+import { type FileDrag, NativeFileTree } from './NativeFileTree';
 import { Icon } from './Icon';
 import { Button, C, captionTextStyle, quietFocusStyle, quietHoverStyle } from './ui';
 import { tr } from './locale';
 import type { WorkspaceFilesModel } from './workspaceFileState';
 
-export function WorkspaceFiles(props: { model: WorkspaceFilesModel }) {
+export function WorkspaceFiles(props: { model: WorkspaceFilesModel; dragFile?: FileDrag }) {
   const model = props.model;
   const status = () =>
     model.error() ||
@@ -97,6 +97,8 @@ export function WorkspaceFiles(props: { model: WorkspaceFilesModel }) {
               expanded={model.expanded()}
               setExpanded={model.setExpanded}
               open={model.open}
+              dragFile={props.dragFile}
+              actions={model.actions}
               demand={model.demand}
               detail={(id) => (
                 <If when={!!model.note(id)}>

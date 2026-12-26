@@ -5,6 +5,9 @@
 //! And what soft-wrapping one costs (`bench_wrap_200k`, the same way), and
 //! `DiffView`'s wrapping of the same lines (`bench_diff_wrap_200k`).
 //!
+//! And what one very long line costs, as a minified bundle's
+//! (`bench_long_line`, the same way), wrapped and not.
+//!
 //! The text is this repository's own code, Rust and TSX, repeated to
 //! 200 000 lines. The controller's task is played as it runs: each pass's
 //! job one after another (on a blocking thread there), the lines in view
@@ -23,6 +26,7 @@ use super::{
     commands::{EditOptions, Outcome},
     display::DisplayMap,
     highlight::{GUESS_CONTEXT, LOOKAHEAD, SLICE},
+    movement,
     state::{Font, State},
     types::{Selection, Selections},
 };
@@ -78,6 +82,7 @@ fn state(text: &str, language: &str) -> State {
     let font = Font {
         family: "monospace".into(),
         size: px(13.0),
+        weight: nsh_core::element::FontWeight::NORMAL,
         line_height: px(20.0),
     };
     let measure: std::rc::Rc<dyn Fn(&str) -> Points> =
@@ -642,4 +647,129 @@ fn bench_local_folding_200k() {
         "fold_recursive_after_edit",
         median(&mut rec_times)
     );
+}
+
+/// A frame's work for the rows in view: the text area's size, the rows'
+/// spans, the caret, its line and brackets. Returns the chars the rows
+/// hand the platform to lay out.
+fn draw(st: &State, wrapped: bool, head: usize) -> usize {
+    let row = st.display.locate(&st.buffer, head).0;
+    let first = row.saturating_sub(VIEW / 2);
+    let rows = first..(first + VIEW).min(st.display.row_count());
+    if !wrapped {
+        std::hint::black_box(st.content_size());
+    }
+    std::hint::black_box(st.caret_points(rows.clone()));
+    std::hint::black_box(st.active_rows(rows.clone()));
+    std::hint::black_box(st.bracket_rects(rows.clone()));
+    std::hint::black_box(st.selection_rects(rows.clone()));
+    rows.map(|row| {
+        let content = st.row_content(row, None);
+        content.spans.iter().map(|s| s.text.len()).sum::<usize>()
+    })
+    .sum()
+}
+
+/// One line of 1.36 MB (nsh#7749): opened, drawn, typed in at its start,
+/// middle and end, the caret moved, scrolled, a press at its end and its
+/// highlighting.
+#[test]
+#[ignore]
+fn bench_long_line() {
+    let ascii = "const value = compute(1, 2);".repeat(48_571);
+    let cjk = "const 值 = compute(1, 二);".repeat(48_571);
+    let ordinary = corpus("rs", &["crates/nsh-base/src/editor"], 20_000);
+    for (name, text) in [
+        ("ascii", &ascii),
+        ("cjk", &cjk),
+        ("20 000 lines", &ordinary),
+    ] {
+        for wrapped in [false, true] {
+            eprintln!("{name}, softWrap {wrapped}, {} bytes", text.len());
+            let start = Instant::now();
+            let mut st = state(text, "javascript");
+            if wrapped {
+                st.display.set_wrap_width(Some(px(800.0)));
+                st.display.rebuild(&st.buffer);
+            }
+            let open = start.elapsed();
+            let start = Instant::now();
+            let chars = draw(&st, wrapped, 0);
+            eprintln!(
+                "  open {open:.2?}, first draw {:.2?}, {chars} bytes drawn",
+                start.elapsed()
+            );
+            let len = st.buffer.len();
+            for (place, at) in [("start", 0), ("middle", len / 2), ("end", len)] {
+                let at = st.buffer.clip(at);
+                st.selections = Selections::single(Selection::caret(at));
+                let mut times = Vec::new();
+                for _ in 0..15 {
+                    let start = Instant::now();
+                    if let Outcome::Edited(changes) = st.editing(40, |e| e.insert("x")) {
+                        st.changed(&changes);
+                    }
+                    let edit = start.elapsed();
+                    std::hint::black_box(draw(&st, wrapped, st.primary_head()));
+                    times.push((start.elapsed(), edit));
+                }
+                times.sort();
+                eprintln!(
+                    "  type at the {place}: median {:.2?} (edit {:.2?}), longest {:.2?}",
+                    times[7].0, times[7].1, times[14].0
+                );
+            }
+            let len = st.buffer.len();
+            let mut timed = |what: &str, heads: &dyn Fn(&State, usize) -> usize| {
+                let mut times: Vec<Duration> = (0..15)
+                    .map(|i| {
+                        let start = Instant::now();
+                        let head = heads(&st, i);
+                        st.selections = Selections::single(Selection::caret(head));
+                        std::hint::black_box(draw(&st, wrapped, head));
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                eprintln!(
+                    "  {what}: median {:.2?}, longest {:.2?}",
+                    times[7], times[14]
+                );
+            };
+            timed("move the caret at the end", &|st, i| match i % 2 {
+                0 => movement::prev_grapheme(&st.buffer, len),
+                _ => len,
+            });
+            timed("scroll", &|st, i| st.buffer.clip(len / 15 * i));
+            let start = Instant::now();
+            let at = Point::new(px(1e9), st.display.rows_height() - px(1.0));
+            std::hint::black_box(st.offset_at(at));
+            eprintln!("  press at the end {:.2?}", start.elapsed());
+            st.search = Some(super::EditorSearch {
+                query: "const".into(),
+                ..Default::default()
+            });
+            st.find();
+            for (place, at) in [("start", 0), ("end", len)] {
+                let row = st.display.locate(&st.buffer, at).0;
+                let first = row.saturating_sub(VIEW / 2);
+                let rows = first..(first + VIEW).min(st.display.row_count());
+                let start = Instant::now();
+                let count = st.match_rects(rows).len();
+                eprintln!(
+                    "  {count} matches in view at the {place} {:.2?}",
+                    start.elapsed()
+                );
+            }
+            st.search = None;
+            st.find();
+            let passes = passes(&mut st, 0..1, 0);
+            let start = Instant::now();
+            std::hint::black_box(draw(&st, wrapped, 0));
+            eprintln!(
+                "  highlighting {passes}, draw with it {:.2?}",
+                start.elapsed()
+            );
+        }
+    }
 }

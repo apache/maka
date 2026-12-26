@@ -3,6 +3,7 @@
 //! ```text
 //! dist/nsh/bin/nsh                                             the CLI
 //! dist/nsh/runtime/ios/iphoneos/nsh-ios-app                    packaged app runner
+//! dist/nsh/runtime/ios/iphoneos/nsh-ios-host                   development host (devices)
 //! dist/nsh/runtime/ios/iphonesimulator/{nsh-ios-app,nsh-ios-host}
 //! dist/nsh/runtime/ios/maccatalyst/nsh-ios-host                development host
 //! dist/nsh/runtime/macos/{nsh-macos-host,nsh-macos-app}        development host, packaged app runner
@@ -102,10 +103,8 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     }
     if cfg!(target_os = "macos") {
         let package = "nsh-macos-host";
-        // With the official nshm a TSX app runs without building Rust
-        // (`nsh-cli` `runtime_nshm.rs`).
         cargo(
-            &["build", "--release", "-p", package, "--features", "nshm"],
+            &["build", "--release", "-p", package],
             "the development host for macOS",
         )?;
         copy_executable(
@@ -256,7 +255,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         .into_iter()
         .filter(|_| android)
     {
-        let built = android::build(true, dev, &abis)?;
+        let built = android::build(true, dev, &abis, false, None)?;
         let dest = out.join("runtime/android").join(name);
         copy(&built.join("classes.dex"), &dest.join("classes.dex"))?;
         for abi in &abis {
@@ -283,7 +282,8 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         crate::ios::xcframeworks(
             &out.join("embed/ios"),
             &out.join("work"),
-            crate::ios::Options::default(),
+            &crate::ios::Options::default(),
+            None,
         )?;
         fs::remove_dir_all(out.join("work"))?;
     }
@@ -466,7 +466,17 @@ fn ios_runtimes(release: &Path, out: &Path) -> anyhow::Result<()> {
             &out.join("runtime/ios").join(dir).join("nsh-ios-app"),
         )?;
     }
-    for (triple, dir) in [(IOS_SIM, "iphonesimulator"), (CATALYST, "maccatalyst")] {
+    let hosts: &[(&str, &str)] = if WITH_IOS_DEVICES {
+        // The device's: `nsh run`/`nsh test --target ios --device <paired>`.
+        &[
+            (IOS, "iphoneos"),
+            (IOS_SIM, "iphonesimulator"),
+            (CATALYST, "maccatalyst"),
+        ]
+    } else {
+        &[(IOS_SIM, "iphonesimulator"), (CATALYST, "maccatalyst")]
+    };
+    for &(triple, dir) in hosts {
         cargo(
             &[
                 "build",
@@ -588,7 +598,7 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
     let built = release.join("release");
     let runner = built.join(package);
     if !cfg!(target_arch = "aarch64") {
-        // No link kit to drop the official nshm with: built without them.
+        // No link kit: built as is.
         cargo(&["build", "--release", "-p", package], what)?;
         return copy_executable(&runner, &runtime.join(package));
     }
@@ -612,9 +622,6 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
             package,
             "--bin",
             package,
-            // The official nshm as parts (`nsh-cli` `runtime_nshm.rs`).
-            "--features",
-            "nshm",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -648,39 +655,7 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
         .context("no libLLVM.dylib in the toolchain's lib/ for rust-lld")?;
     copy(&lld, &kit.join("linker/bin/rust-lld"))?;
     copy(&llvm, &kit.join("linker/lib/libLLVM.dylib"))?;
-    nshm_metadata(&kit)?;
     step.done("made the macOS runner's link kit");
-    Ok(())
-}
-
-/// What the official nshm the runner links as parts declare for the
-/// package (`[package.metadata.nsh]`: each module's `Info.plist` keys and
-/// entitlements), into the kit's `nshm.json`, `{ "<package>": <metadata> }`:
-/// `nsh package` merges the sections of the features an app turns on
-/// without asking Cargo (`nsh-cli` `runtime_nshm.rs`).
-fn nshm_metadata(kit: &Path) -> anyhow::Result<()> {
-    let out = crate::cargo::command("metadata")
-        .current_dir(android::root())
-        .args(["--format-version", "1", "--no-deps"])
-        .output()
-        .context("cargo metadata")?;
-    anyhow::ensure!(
-        out.status.success(),
-        "cargo metadata: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    let mut nshm = serde_json::Map::new();
-    for package in json["packages"].as_array().into_iter().flatten() {
-        if package["name"] == "nsh-extra" {
-            nshm.insert("nsh-extra".into(), package["metadata"]["nsh"].clone());
-        }
-    }
-    anyhow::ensure!(
-        nshm.contains_key("nsh-extra"),
-        "cargo metadata has no nsh-extra"
-    );
-    fs::write(kit.join("nshm.json"), serde_json::to_string_pretty(&nshm)?)?;
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 ---
 title: Native Components
 description: Use views of the host app (maps, players, any UIView or Android View) inside an NSH app, with props, events, commands and sizing.
-order: 18
-group: platforms
+order: 30
+group: rust
 ---
 
 # Native Components
@@ -19,8 +19,8 @@ there is no layering problem, it clips, scrolls and receives touches like a `<Vi
 > [!NOTE]
 > Native components are registered by the app that embeds NSH ([iOS](./ios.md), [Android](./android.md),
 > [macOS](./macos.md#embedding-in-a-mac-app), [Linux](./linux.md#embedding-in-a-gtk-app),
-> [Windows](./windows.md#embedding-in-a-win32-app), and web pages:
-> [Registering on the web](#registering-on-the-web-javascript)), or on Windows, macOS, Linux, iOS and Android by the app's own Rust crate,
+> [Windows](./windows.md#embedding-in-a-win32-app), [GPUI](./gpui.md#embedding-in-a-gpui-app), and web pages:
+> [Registering on the web](#registering-on-the-web-javascript)), or on Windows, macOS, Linux, iOS, Android and in the terminal by the app's own Rust crate,
 > whose components the development host and the packaged app (`nsh package`) register
 > ([Registering from the app's crate](#registering-from-the-apps-crate)). A name nothing registered renders an empty
 > view (the name is logged once as unknown).
@@ -287,6 +287,37 @@ The container is laid out like a `<View>`:
 Report the size in points (iOS) or dp (Android) whenever the content changes. The badge above measures its label each
 time `text` changes and reports the label's size plus padding, so `alignSelf: "flex-start"` makes the badge exactly as
 wide as its text.
+
+## Keyboard focus
+
+A component is not a Tab stop by default. Set `focusable` on its element to put it in the Tab order:
+
+```tsx
+<DatePicker focusable value={date} />
+```
+
+When NSH's keyboard focus reaches the component, the Rust `NativeComponent::focus(direction)` is called (Java:
+`NshComponent.focus(int direction)`). `direction` is `FocusDirection::Forward` for Tab, `Backward` for Shift + Tab and
+`Programmatic` for `ref.focus()` or a press. A component with native controls of its own focuses its first, last or
+current control and returns `true`. `blur()` is called when the focus leaves it.
+
+While one of its own controls has the keys, the component hands the focus back when Tab leaves its last control:
+`ComponentContext::focus_next()` moves NSH's focus to the stop after the component, `focus_previous()` to the one before
+it (Java: `NshComponentContext.focusNext()` / `focusPrevious()`). Both work from any thread.
+
+```rust
+impl NativeComponent for DatePicker {
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        // Windows: SetFocus on the first or last field of the picker's window.
+        self.focus_field(direction == FocusDirection::Backward);
+        true
+    }
+}
+// In the picker's own Tab handling, past its last field:
+// self.context.focus_next();
+```
+
+On Android the Rust methods also take the `JNIEnv`, as the other methods of its trait do.
 
 ## Registering on iOS (Swift)
 
@@ -618,6 +649,43 @@ as on iOS. Register before `AppView::load`. A registry belongs to one `AppView` 
 
 ## Registering on Windows (Rust)
 
+For middle-button panning, implement `hit` over the viewport and check
+`Pointer::button` in `pointer`. Return `true` on middle-button down to keep
+receiving moves outside the viewport until release or cancellation. Return
+`false` on other non-primary presses to keep the view's usual handling.
+
+A component that returns a child window from `window()` can implement
+`window_placed(&mut self, at: Option<WindowPlacement>)`. NSH calls it when the placement
+changes. The full `bounds` and the clipped rectangle `visible` are in the parent window's
+client pixels. Divide by `scale` for points. The host rounds the corners by `radius` pixels.
+Pause the renderer on `None` and resume on `Some`. NSH moves and clips the window itself.
+
+A composed component (`composed()` / `visual()` / `placed(&mut self, at: Option<Placement>)`)
+receives `Placement::size`, `clip` and `radii` in physical pixels already, so no scale is
+needed to size a swap chain. When a composed component needs the window's points-to-pixels
+scale (for text, line widths or mapping `Pointer` positions from points to pixels), pass it
+as a prop from `currentWindow()` with `pixelRatio()` as the fallback (in Rust:
+`current_window().state()` / `scale_factor`, falling back to `pixel_ratio()`), or read
+`nsh_platform_windows::element_bounds(node)` inside a function passed to `run_on_main_thread`
+(where `node` is the element's `ref` node passed in by the app):
+
+```tsx
+import { pixelRatio } from "nsh";
+import { currentWindow } from "nsh/desktop";
+
+function Preview() {
+  const win = currentWindow(); // while rendering
+  return <MyComponent scale={win.state()?.scaleFactor ?? pixelRatio()} />;
+}
+```
+
+`currentWindow()` follows the tree, so each window reports its own scale and `state()` updates
+when the window moves to a monitor with another scale. In an embedded `AppView` (and before a
+window first shows), `state()` is `null`, so `pixelRatio()` supplies the view's scale instead.
+If the host app sets an interface zoom (`set_ui_scale`), `pixelRatio()` includes it while
+`element_bounds` returns the scale without it. Because the prop can arrive a frame before or
+after `placed`, redraw when `set_prop("scale", ..)` changes.
+
 On Windows NSH draws every view itself with Direct2D, so a component either draws into its container with Direct2D
 (`draw`) or brings a window of its own (`window`: a map control, a third-party view), registered on the
 [`AppView`](./windows.md#embedding-in-a-win32-app) of `nsh-platform-windows`:
@@ -748,6 +816,121 @@ impl NativeComponent for ImageView {
 }
 ```
 
+## Registering on Android (Rust)
+
+On Android the component is a `View` made over JNI, registered on the `Components` of
+[the app's crate](#registering-from-the-apps-crate). To run an app of its own in it, such as a mini app, a component
+holds an `AppView`, the Rust side of an [`NshView`](./android.md#nshview):
+
+```rust
+use nsh::{
+    jni::{objects::GlobalRef, JNIEnv},
+    AppView, Bundle, ComponentContext, NativeComponent, SurfaceOptions,
+};
+use nsh_core::JsonValue;
+
+struct MiniApp {
+    app: AppView,
+}
+
+impl MiniApp {
+    fn new(context: &ComponentContext) -> nsh::jni::errors::Result<MiniApp> {
+        let options = SurfaceOptions::default();
+        // The mini app's `host.call("greet", { name })`.
+        options.host.handle("greet", |call| {
+            let name = call.data()["name"].as_str().unwrap_or_default().to_owned();
+            call.resolve(format!("hello {name}").into());
+        });
+        let app = context.with_env(|env| AppView::new(env, context.android_context().as_obj(), options))?;
+        Ok(MiniApp { app })
+    }
+}
+
+impl NativeComponent for MiniApp {
+    fn view(&self) -> &GlobalRef {
+        self.app.view()
+    }
+
+    fn set_prop(&mut self, _: &mut JNIEnv<'_>, name: &str, value: Option<&JsonValue>) {
+        if let ("bundle", Some(path)) = (name, value.and_then(|v| v.as_str())) {
+            match Bundle::read(path.as_ref()) {
+                Ok(bundle) => self.app.load(bundle),
+                Err(err) => log::error!("cannot read {path}: {err}"),
+            }
+        }
+    }
+}
+```
+
+`SurfaceOptions` also sets the mini app's limits, granted capabilities, data and cache directories and native
+components, and `AppView` has `run` (a Rust app's root), `set_theme_overrides`, `set_locale`, `set_font_scale` and
+`set_additional_safe_area_insets`. Make, use and drop it on the UI thread, where a component's methods run. Dropping it
+stops the app.
+
+## Registering on GPUI (Rust)
+
+In a GPUI app the component is GPUI content: `render` returns the element to draw, laid out at the container's box and
+painted where NSH draws the container. Register it on the [`AppView`](./gpui.md#embedding-in-a-gpui-app) of
+`nsh-platform-gpui`:
+
+```rust
+use std::rc::Rc;
+use nsh_platform_gpui::{
+    AppView, ComponentContext, NativeComponent,
+    gpui::{
+        AnyElement, App, InteractiveElement, IntoElement, ParentElement,
+        StatefulInteractiveElement, Styled, Window, div, rgb,
+    },
+};
+use serde_json::{Value as JsonValue, json};
+
+struct Badge {
+    context: ComponentContext,
+    text: String,
+}
+
+impl NativeComponent for Badge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        let context = self.context.clone();
+        Some(
+            div()
+                .id("badge")
+                .size_full()
+                .bg(rgb(0x8250df))
+                .text_color(rgb(0xffffff))
+                .child(self.text.clone())
+                .on_click(move |_, _, _| context.emit("tap", json!({})))
+                .into_any_element(),
+        )
+    }
+
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>, _window: &mut Window, _cx: &mut App) {
+        if name == "text" {
+            self.text = value.and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            self.context.set_size(120.0, 40.0);
+            self.context.redraw();
+        }
+    }
+}
+
+fn register(app: &AppView) {
+    app.register_component(
+        "embed.badge",
+        Rc::new(|context: ComponentContext| -> Box<dyn NativeComponent> {
+            Box::new(Badge { context, text: String::new() })
+        }),
+    );
+}
+```
+
+`render` runs on every frame of the surface while the container is visible; call `ComponentContext::redraw` when what
+it shows changes (an `Entity` the element shows redraws by itself when notified). `set_prop` and `command` get the
+component's `Window` and `App`, so a component can wrap an existing view `Entity` and update it there. A component that
+takes the keyboard returns its `focus_handle()` to join the Tab order; a display-only one returns `false` from
+`takes_pointer()` so the NSH content above it keeps the mouse. `emit`, `set_size` and `redraw` work from any thread.
+Register the component before the app creates its elements: `register_component` applies only to elements created
+after the call. Each `AppView` has its own registry.
+
 ## Registering from the app's crate
 
 An app with a Rust crate of its own (`nsh.json` `"rust"`, [Rust](./rust.md)) registers native components in that
@@ -792,6 +975,26 @@ nsh-platform-android = { version = "0.6", default-features = false }
 
 The host registers the crate's components when it makes each view, before the code holding the view registers its
 own: a name registered on the view after that (`AppView::register_component`) replaces the crate's.
+
+An nshm built on another nshm's native component lists that nshm in its own `nsh.json`, so that every app registers
+the component ([Dependencies](./nshm.md#dependencies)).
+
+In the [terminal](./tui.md) (`nsh run --target tui`, `nsh test --target tui`, `nsh package --target tui`) the platform
+is `tui` and the components are those of `nsh_platform_tui`: a `NativeComponent` draws a ratatui widget into the Cells
+of its area. The terminal runs on Linux, macOS and Windows, so this function compiles on all three, beside the
+desktop's own: give it a name of its own, and depend on `nsh-platform-tui` there:
+
+```rust
+#[native_components(tui)]
+fn tui_components(components: &nsh_platform_tui::Components) {
+    components.register("embed.badge", Box::new(|| Box::new(TerminalBadge::default())));
+}
+```
+
+```toml
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nsh-platform-tui = { version = "0.6", default-features = false }
+```
 
 ## Rules and limits
 

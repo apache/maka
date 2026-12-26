@@ -265,9 +265,9 @@ pub struct AccessibilityValue {
     #[doc(hidden)]
     pub text_selection: Option<(u32, u32)>,
     /// Where [`AccessibilityValue::text_selection`] is drawn, relative to
-    /// the element's own origin (the sink moves with the caret and the
-    /// scroll, so scrolling changes neither): the caret's rect for an
-    /// empty selection, else one rect per line of it.
+    /// the element's own origin: the caret's rect for an empty selection,
+    /// else one rect per selected line. When the sink is held at a viewport
+    /// edge, scrolling moves these rects relative to it.
     #[doc(hidden)]
     pub text_selection_rects: Arc<[crate::geometry::Bounds<crate::geometry::Points>]>,
 }
@@ -505,6 +505,11 @@ pub struct ViewProps {
     /// recycles its cells, so in the tree they are not in their rows'
     /// order. Scroll views read their content so without it.
     pub screen_order: Option<crate::geometry::Axis>,
+    /// The `disabled` prop. `accessibility.state.disabled` says it too, but
+    /// also what the app only tells assistive technologies
+    /// (`accessibilityState`). Set by the core.
+    #[doc(hidden)]
+    pub disabled: bool,
     /// Which touches the view and its subtree receive.
     pub pointer_events: PointerEvents,
     /// Extends the touch area beyond the view's bounds.
@@ -579,18 +584,36 @@ pub struct ViewProps {
     /// selection, from text to text ([`crate::selection`]); an area inside
     /// another is part of the outer one. Texts outside areas select alone.
     pub selectable_view: bool,
-    /// The app's items of a selectable view's selection menu, after the
-    /// system's (`selectionMenu`): plain items and separators, each
-    /// action's `id` reported as the root's `Menu` event when chosen. The
-    /// selection's menu takes the items of the outermost selectable view
-    /// around it ([`crate::desktop::MenuItem::selection_menu`]).
-    pub selection_menu: Arc<[crate::desktop::MenuItem]>,
+    /// The app's menu of a selectable view's selection menu (`contextMenu`):
+    /// plain items and separators, plus Copy / Select All roles with the
+    /// system's labels and actions on the selection. Each app action's `id`
+    /// is reported as the root's `Menu` event when chosen. `None` keeps the
+    /// platform's own menu; `Some`
+    /// replaces it entirely (an empty list shows no menu). The selection's
+    /// menu takes the value of the outermost selectable view around it
+    /// ([`crate::desktop::MenuItem::context_menu`]).
+    pub context_menu: Option<Arc<[crate::desktop::MenuItem]>>,
     /// The text continues the text before it in document order, as a long
     /// line's next wrapped part (`Element::continues_text`): in a
     /// selectable view a copy joins the two with nothing between them,
     /// and a double or triple click selects across them
     /// ([`crate::selection::SelectionTexts::continues`]).
     pub continues_text: bool,
+    /// Horizontal auto margins `(left, right)` placing a text box inside its
+    /// container, in the view's points: expands the text's hit box for
+    /// selection without stretching its drawn frame
+    /// ([`crate::selection::SelectionTexts::hit_frame`]).
+    #[doc(hidden)]
+    pub selection_margins: (Points, Points),
+    /// Every line of the code a selectable view shows, when it mounts only
+    /// those in view (`Element::__selection_document`): what a selection
+    /// and its copy cover. Hidden: only components set it.
+    #[doc(hidden)]
+    pub selection_document: Option<crate::selection::SelectionDocument>,
+    /// The line of its area's `selection_document` the text shows
+    /// ([`crate::selection::DocumentLine::id`]).
+    #[doc(hidden)]
+    pub document_line: Option<u32>,
     /// `ios={{ scrollEdgeElement }}`: the scroll view the view floats
     /// over and the edge of it the view sits at. Resolved by the core from
     /// the element the app names; `None` when it names none or that element
@@ -686,6 +709,32 @@ impl PanEdge {
     }
 }
 
+/// iOS-only bounds and view-local edge exclusion for a single-finger horizontal pan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwipeX {
+    /// Minimum bound of the pan value, in points.
+    pub min: Points,
+    /// Maximum bound of the pan value, in points.
+    pub max: Points,
+    /// Excluded width at each edge of the view, in points.
+    pub inset: Points,
+}
+
+impl SwipeX {
+    /// Whether a single touch at the view-local coordinate can start the pan.
+    #[doc(hidden)]
+    pub fn admits(self, x: Points, width: Points, touches: usize) -> bool {
+        touches == 1 && x >= self.inset && x <= width - self.inset
+    }
+
+    /// Clamp a value and rebase the gesture so reversing immediately moves it.
+    #[doc(hidden)]
+    pub fn apply(self, start: Points, translation: Points) -> (Points, Points) {
+        let value = (start + translation).clamp(self.min, self.max);
+        (value, value - translation)
+    }
+}
+
 /// When the pans on a view activate (`panActivation`; react-native-gesture-
 /// handler's `activeOffsetX` / `failOffsetY`), decided by the platform on
 /// the main thread as the fingers move: once the finger has moved further
@@ -728,6 +777,8 @@ pub struct PanActivation {
     /// its swipe back. On Android, the system's back gesture keeps the left
     /// and right edges under gesture navigation.
     pub edge: Option<PanEdge>,
+    /// iOS-only single-finger horizontal pan bounds and view-local edge exclusion.
+    pub swipe_x: Option<SwipeX>,
 }
 
 impl PanActivation {
@@ -814,6 +865,7 @@ impl PanActivation {
             fail_offset_y: Some(fail),
             direction: None,
             edge: None,
+            swipe_x: None,
         }
     }
 
@@ -827,6 +879,7 @@ impl PanActivation {
             fail_offset_y: None,
             direction: None,
             edge: None,
+            swipe_x: None,
         }
     }
 
@@ -936,9 +989,10 @@ pub enum LayoutCurve {
     /// A spring's physics ([`LayoutTransition::spring`]): it times itself,
     /// lasting until it settles ([`Spring::settle_ms`]), and moves the same
     /// on every platform. The transition's `duration_ms` is not used. Its
-    /// `velocity` and `frame_rate` are not either: a layout moves from rest
-    /// at the screen's rate. JS names it with a `type: "spring"` phase's
-    /// `stiffness`, `damping` or `mass`.
+    /// `velocity` and `frame_rate` are not either: a layout moves from rest,
+    /// or at the speed of a spring it interrupts, at the screen's rate. JS
+    /// names it with a `type: "spring"` phase's `stiffness`, `damping` or
+    /// `mass`.
     ///
     /// [`Spring::settle_ms`]: crate::element::Spring::settle_ms
     Spring(crate::element::Spring),
@@ -1062,4 +1116,31 @@ impl LayoutAnimation {
         )),
         delete: Some(LayoutTransition::new(LayoutCurve::Linear, 700.0)),
     };
+}
+
+#[cfg(test)]
+mod swipe_x_tests {
+    use super::*;
+
+    #[test]
+    fn edge_and_single_touch_and_reversal_at_both_bounds() {
+        for max in [0.0, 72.0] {
+            let swipe = SwipeX {
+                min: px(-144.0),
+                max: px(max),
+                inset: px(24.0),
+            };
+            assert!(!swipe.admits(px(23.9), px(300.0), 1));
+            assert!(swipe.admits(px(24.0), px(300.0), 1));
+            assert!(swipe.admits(px(276.0), px(300.0), 1));
+            assert!(!swipe.admits(px(276.1), px(300.0), 1));
+            assert!(!swipe.admits(px(150.0), px(300.0), 2));
+            let (value, start) = swipe.apply(px(0.0), px(-200.0));
+            assert_eq!(value, px(-144.0));
+            assert_eq!(swipe.apply(start, px(-199.0)).0, px(-143.0));
+            let (value, start) = swipe.apply(px(0.0), px(200.0));
+            assert_eq!(value, px(max));
+            assert_eq!(swipe.apply(start, px(199.0)).0, px(max - 1.0));
+        }
+    }
 }

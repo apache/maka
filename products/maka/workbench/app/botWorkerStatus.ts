@@ -69,7 +69,55 @@ export function parseWorkerPillTitle(title: string): WorkerPillTitle {
   };
 }
 
-export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
+/** Strip inline Markdown markers so single-line worker pills never leak raw backticks or formatting tokens. */
+export function stripWorkerPillMarkdown(text: string): string {
+  const codeSpans: string[] = [];
+  const protectedText = text.replace(/`+([^`\n]*)`*/g, (_, code: string) => {
+    const index = codeSpans.push(code) - 1;
+    return `\uE000${index}\uE001`;
+  });
+  const cleaned = protectedText
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)/gm, '')
+    .replace(/(?<!\w)\*\*(?=\S)((?:(?!\*\*).)*?)(?<=\S)\*\*(?!\w)/g, '$1')
+    .replace(/(?<![\w.])__(?=\S)((?:(?!__).)*?)(?<=\S)__(?![\w.])/g, '$1')
+    .replace(/(?<!\w)~~(?=\S)((?:(?!~~).)*?)(?<=\S)~~(?!\w)/g, '$1')
+    .replace(/(?<!\w)\*(?=\S)([^*\n]*?)(?<=\S)\*(?!\w)/g, '$1')
+    .replace(/(?<![\w.])_(?=\S)([^_\n]*?)(?<=\S)_(?![\w.])/g, '$1');
+  return cleaned
+    .replace(/\uE000(\d+)\uE001/g, (_, idx: string) => codeSpans[Number(idx)] ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+type WorkerMessage =
+  | 'Completed'
+  | 'Failed'
+  | 'Run cancelled'
+  | 'Waiting to retry'
+  | 'Waiting for access to be restored'
+  | 'Worker blocked'
+  | 'Waiting for approval'
+  | 'Awaiting form'
+  | 'Awaiting permission'
+  | 'Awaiting reply'
+  | 'Waiting'
+  | 'Worker thinking'
+  | 'Generating answer…'
+  | 'Running tests'
+  | 'Building'
+  | 'Inspecting repository'
+  | 'Running a command'
+  | 'Running {detail}'
+  | 'Editing {detail}'
+  | 'Reading {detail}'
+  | 'Worker running';
+
+export function workerStatus(
+  worker: ActiveWorker,
+  tr: (key: WorkerMessage, values?: { detail: string }) => string,
+) {
   const { activity, progress } = worker;
   const detail = progress?.detail;
   switch (activity) {
@@ -124,11 +172,35 @@ export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
     case 'read':
       if (detail) return tr('Reading {detail}', { detail });
       break;
-    case 'summary':
-      if (detail) return detail;
+    case 'summary': {
+      const cleaned = detail ? stripWorkerPillMarkdown(detail) : '';
+      if (cleaned) return cleaned;
       break;
+    }
   }
   return tr('Worker running');
+}
+
+export function workerPillStatus(
+  worker: ActiveWorker,
+  tr: (key: WorkerMessage, values?: { detail: string }) => string,
+) {
+  switch (worker.activity) {
+    case 'completed':
+      return tr('Completed');
+    case 'failed':
+      return tr('Failed');
+    case 'cancelled':
+      return tr('Run cancelled');
+    case 'blocked':
+      return tr('Worker blocked');
+    case 'retrying':
+    case 'awaitingAccess':
+    case 'waiting':
+      return tr('Waiting');
+    default:
+      return worker.progress?.kind === 'thinking' ? tr('Worker thinking') : tr('Worker running');
+  }
 }
 
 export function workerLabel(worker: ActiveWorker, tr: typeof translate) {
@@ -170,4 +242,50 @@ export function insertWorkerReferenceDraft(
   const next =
     draft === '' ? `${token} ` : /\s$/.test(draft) ? `${draft}${token} ` : `${draft} ${token} `;
   return { next, inserted: true };
+}
+
+export type WorkerGridSlot =
+  | { readonly kind: 'worker'; readonly key: string; readonly worker: ActiveWorker }
+  | { readonly kind: 'toggle'; readonly key: '__toggle__' }
+  | { readonly kind: 'spacer'; readonly key: string };
+
+export type WorkerGridRow = {
+  readonly index: number;
+  readonly slots: readonly WorkerGridSlot[];
+};
+
+export function workerGridColumns(containerWidth: number, idiom: string): 1 | 2 | 3 {
+  if (idiom === 'phone') {
+    return containerWidth > 0 && containerWidth < 300 ? 1 : 2;
+  }
+  if (containerWidth <= 0) return 3;
+  if (containerWidth >= 560) return 3;
+  if (containerWidth >= 320) return 2;
+  return 1;
+}
+
+export function buildWorkerGridRows(
+  workers: readonly ActiveWorker[],
+  columns: number,
+  showToggle: boolean,
+): WorkerGridRow[] {
+  const cols = Math.max(1, Math.floor(columns));
+  const items: WorkerGridSlot[] = workers.map((worker) => ({
+    kind: 'worker' as const,
+    key: worker.id,
+    worker,
+  }));
+  if (showToggle) {
+    items.push({ kind: 'toggle', key: '__toggle__' });
+  }
+  const rows: WorkerGridRow[] = [];
+  for (let i = 0; i < items.length; i += cols) {
+    const rowIndex = rows.length;
+    const slots = items.slice(i, i + cols);
+    while (slots.length < cols) {
+      slots.push({ kind: 'spacer', key: 'spacer-' + rowIndex + '-' + slots.length });
+    }
+    rows.push({ index: rowIndex, slots });
+  }
+  return rows;
 }

@@ -20,7 +20,12 @@
 //! needs the user's permission, and Android has no count to set (launchers
 //! mark an app that has notifications showing).
 
-use crate::element::PropEnum;
+use rustc_hash::FxHashMap;
+
+use crate::{
+    EventPayload, ImageSource, PayloadValue,
+    element::{ImageSrc, JsObject, PropEnum},
+};
 
 /// Whether the user lets the app show notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -61,7 +66,7 @@ impl NotificationPermission {
 }
 
 /// A notification to show.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Notification {
     /// The app's name for it: showing another with the same id replaces
@@ -78,6 +83,58 @@ pub struct Notification {
     /// over it, and a platform that cannot play it plays the default. See
     /// [`Self::sound`].
     pub sound: Option<String>,
+    /// The image beside its text, such as the sender's photo. See
+    /// [`Self::icon`].
+    pub icon: Option<ImageSource>,
+    /// Its buttons, in order, the most important first: systems show only
+    /// the first few. See [`Self::action`].
+    pub actions: Vec<NotificationAction>,
+}
+
+/// A button of a notification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct NotificationAction {
+    /// What `press` reports as its `action`: the app's name for it, never
+    /// the label, which changes with the app's language.
+    pub id: String,
+    /// What it says.
+    pub label: String,
+}
+
+/// A press of a notification or of one of its buttons.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct NotificationPress {
+    /// The notification's `id`.
+    pub id: String,
+    /// The pressed button's `id`, or `null` for the notification itself.
+    #[prop(nullable)]
+    pub action: Option<String>,
+}
+
+impl NotificationPress {
+    /// A press of the notification called `id`, on its button `action` or on
+    /// the notification itself.
+    #[doc(hidden)]
+    pub fn new(id: impl Into<String>, action: Option<String>) -> Self {
+        Self {
+            id: id.into(),
+            action,
+        }
+    }
+
+    /// The payload a platform reports it with
+    /// ([`EventKind::Notification`](crate::EventKind::Notification)).
+    #[doc(hidden)]
+    pub fn into_payload(self) -> EventPayload {
+        let mut fields = vec![(NotificationEvent::PRESSED, PayloadValue::Str(self.id))];
+        if let Some(action) = self.action {
+            fields.push((NotificationEvent::ACTION, PayloadValue::Str(action)));
+        }
+        EventPayload::Map(fields)
+    }
 }
 
 impl Notification {
@@ -89,7 +146,24 @@ impl Notification {
             body: body.into(),
             silent: false,
             sound: None,
+            icon: None,
+            actions: Vec::new(),
         }
+    }
+
+    /// Adds a button saying `label`, which a press reports as `id`
+    /// ([`NotificationPress::action`]). Buttons show in the order they are
+    /// added, the first few of them: put the important ones first. Pressing
+    /// one brings the app to the front and removes the notification, as
+    /// pressing the notification does. Where the system shows none (the web,
+    /// a Linux daemon without the `actions` capability) the notification
+    /// shows without them.
+    pub fn action(mut self, id: impl Into<String>, label: impl Into<String>) -> Self {
+        self.actions.push(NotificationAction {
+            id: id.into(),
+            label: label.into(),
+        });
+        self
     }
 
     /// Shows it without a sound or vibration ([`Self::silent`]).
@@ -110,6 +184,22 @@ impl Notification {
         let path = path.strip_prefix("asset:").unwrap_or(&path);
         let path = path.trim_start_matches('/');
         self.sound = (!path.is_empty()).then(|| path.to_owned());
+        self
+    }
+
+    /// The image beside its text, such as the sender's photo: a file the app
+    /// ships (`asset!`), a file path, a `data:` URI or a URL, which the app
+    /// may load as it may an image view's. An empty one is none.
+    ///
+    /// macOS and iOS show it as a thumbnail beside the app's own icon,
+    /// Android as the large icon, Windows before the text; a Linux desktop
+    /// may show it, or not, or in place of the app's icon, and Safari shows
+    /// none.
+    ///
+    /// The notification waits for its image, so one from the network shows
+    /// it later. One that does not load leaves the notification without it.
+    pub fn icon(mut self, src: impl Into<ImageSrc>) -> Self {
+        self.icon = src.into().menu_icon();
         self
     }
 
@@ -154,7 +244,7 @@ impl Notification {
 /// [`crate::Command::Notification`]). Sent only where
 /// [`Environment::notifications`](crate::platform::Environment::notifications)
 /// holds, but for [`Self::SetBadge`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum NotificationCommand {
     /// Report the permission as request `id`; with `ask`, ask the user
@@ -202,11 +292,87 @@ impl NotificationEvent {
     pub const SHOWN: &'static str = "shown";
     /// The id of the notification the user pressed.
     pub const PRESSED: &'static str = "pressed";
+    /// With [`Self::PRESSED`], the id of the button the user pressed; absent
+    /// for the notification itself.
+    pub const ACTION: &'static str = "action";
+}
+
+/// The notifications waiting for their icons ([`Notification::icon`]), for
+/// the backends that load them: one that the app has shown again, or closed,
+/// since is not shown once its icon arrives. No API of apps'.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct WaitingIcons {
+    next: u64,
+    /// The load that shows each notification, by its id.
+    latest: FxHashMap<String, u64>,
+}
+
+impl WaitingIcons {
+    /// The notification `id` waits for an icon, in place of one that
+    /// waited before: the load that shows it.
+    pub fn wait(&mut self, id: &str) -> u64 {
+        self.next += 1;
+        self.latest.insert(id.to_owned(), self.next);
+        self.next
+    }
+
+    /// Whether `load` still shows the notification `id`.
+    pub fn is_waiting(&self, id: &str, load: u64) -> bool {
+        self.latest.get(id) == Some(&load)
+    }
+
+    /// The icon of `load` arrived, or failed: whether it still shows the
+    /// notification `id`, which no longer waits.
+    pub fn take(&mut self, id: &str, load: u64) -> bool {
+        let waiting = self.is_waiting(id, load);
+        if waiting {
+            self.latest.remove(id);
+        }
+        waiting
+    }
+
+    /// The notification `id` is closed, or shown without an icon: none
+    /// that waited shows.
+    pub fn forget(&mut self, id: &str) {
+        self.latest.remove(id);
+    }
+
+    /// Every notification is closed.
+    pub fn clear(&mut self) {
+        self.latest.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_icon_is_an_image_source() {
+        let n = Notification::new("a", "T", "").icon("asset:/ada.png");
+        assert_eq!(&*n.icon.unwrap().uri, "asset:/ada.png");
+        assert_eq!(Notification::new("a", "T", "").icon("").icon, None);
+        let inline = Notification::new("a", "T", "").icon("data:image/svg+xml,%3Csvg/%3E");
+        assert!(inline.icon.unwrap().data.is_some(), "decoded once, here");
+    }
+
+    #[test]
+    fn only_the_last_icon_of_an_id_shows_it() {
+        let mut waiting = WaitingIcons::default();
+        let first = waiting.wait("a");
+        let second = waiting.wait("a");
+        let other = waiting.wait("b");
+        assert!(!waiting.take("a", first), "shown again since");
+        assert!(waiting.is_waiting("a", second));
+        assert!(waiting.take("a", second));
+        assert!(!waiting.take("a", second), "once");
+        waiting.forget("b");
+        assert!(!waiting.take("b", other), "closed");
+        let last = waiting.wait("c");
+        waiting.clear();
+        assert!(!waiting.take("c", last), "all closed");
+    }
 
     #[test]
     fn a_sound_is_an_asset_path_that_silent_overrides() {
@@ -216,6 +382,25 @@ mod tests {
         assert_eq!(n.clone().silent(true).sound_path(), None);
         assert_eq!(Notification::new("a", "T", "").sound("").sound, None);
         assert_eq!(Notification::sound_file_name("sounds/Ding.caf"), "Ding.caf");
+    }
+
+    #[test]
+    fn a_press_names_its_button_only_when_there_is_one() {
+        let n = Notification::new("a", "T", "")
+            .action("reply", "Reply")
+            .action("mute", "Mute");
+        let ids: Vec<_> = n.actions.iter().map(|a| (&*a.id, &*a.label)).collect();
+        assert_eq!(ids, [("reply", "Reply"), ("mute", "Mute")]);
+        let id = (NotificationEvent::PRESSED, PayloadValue::Str("a".into()));
+        let action = (NotificationEvent::ACTION, PayloadValue::Str("reply".into()));
+        assert_eq!(
+            NotificationPress::new("a", None).into_payload(),
+            EventPayload::Map(vec![id.clone()])
+        );
+        assert_eq!(
+            NotificationPress::new("a", Some("reply".into())).into_payload(),
+            EventPayload::Map(vec![id, action])
+        );
     }
 
     #[test]

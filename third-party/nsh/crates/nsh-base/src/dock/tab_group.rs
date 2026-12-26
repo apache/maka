@@ -20,6 +20,7 @@
 //! the drag ([`AreaCx::start_drag`]): every registered group's tab bar,
 //! tabs and content frame are measured in the root view's coordinates (the
 //! touches' `page`), in one task whose answers come with the next commit.
+//! A strip that scrolls shifts its tab bounds by the actual scroll delta.
 //! Each move resolves the target from those bounds
 //! ([`AreaCx::drag_to`]): over a tab bar, the slot between the tabs the
 //! pointer is past (counted without the dragged tab, which is where
@@ -37,6 +38,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 
 use nsh_core::{
@@ -50,12 +52,13 @@ use nsh_core::{
 use super::{
     area::Group,
     dock_area::{
-        AreaCx, DockAreaEvent, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, TabDrag,
-        Zone,
+        AreaCx, DockAreaEvent, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, Strip,
+        TabDrag, Zone,
     },
     drag::{DropPlaceholderBounds, split_placement_at},
     layout::{InsertTarget, NodeId, PanelId},
 };
+use crate::autoscroll::{AUTOSCROLL_INNER_ZONE, AUTOSCROLL_PERIOD_MS, edge_speed};
 
 /// How far the pointer moves on a tab before it drags it.
 pub(crate) const DRAG_SLOP: Points = px(4.0);
@@ -138,14 +141,19 @@ fn bar_part(
 /// scroll view is as wide as its tabs and shrinks to the room the bar
 /// leaves it. Its laid-out width goes to `width`, for the displayed tab
 /// to come back into view when the bar narrows.
-pub(crate) fn tab_strip(width: Signal<Option<Points>>, tabs: impl IntoElement) -> AnyElement {
+pub(crate) fn tab_strip(
+    refs: &GroupRefs,
+    width: Signal<Option<Points>>,
+    tabs: impl IntoElement,
+) -> AnyElement {
     scroll()
+        .element_ref(&refs.strip)
         .horizontal()
         .scrollbar(false)
         .flex_shrink(1.0)
         .min_w(px(0.0))
         .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
-        .child(view().flex_row().child(tabs))
+        .child(view().element_ref(&refs.row).flex_row().child(tabs))
         .into_element()
 }
 
@@ -162,12 +170,7 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
             .collect::<Vec<_>>()
     });
     let shown = computed(move || group.with(|g| g.as_ref().and_then(|g| shown_of(a, g))));
-    let refs = GroupRefs {
-        group: Some(node),
-        bar: element_ref(),
-        content: Some(element_ref()),
-        tabs: Rc::default(),
-    };
+    let refs = GroupRefs::new(Some(node));
     a.register(refs.clone());
     let tab_refs = refs.tabs.clone();
     let strip = signal(None::<Points>);
@@ -187,6 +190,7 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
                 .inline_style(a.props.tab_bar_style)
                 .child(prefix(a, group))
                 .child(tab_strip(
+                    &refs,
                     strip,
                     each(
                         move || tabs.get(),
@@ -395,7 +399,9 @@ fn indicator_overlay(
     effect(move || {
         let now = place();
         let before = shown.replace(now);
-        if before != now && !terminal {
+        // Follow a scrolling strip directly. Easing each scroll step
+        // would leave the line chasing the slot under the pointer.
+        if before != now && !terminal && untracked(|| a.scroll_step()).is_none() {
             animate_indicator(before.is_none());
         }
     });
@@ -454,7 +460,7 @@ pub(crate) fn tab(
     let can_drag = move || {
         untracked(|| match source {
             Some(node) => a.draggable(node),
-            None => !a.props.locked.get(),
+            None => a.droppable(),
         })
     };
     let selected = move || value.with(|v| v.as_ref().is_some_and(|v| v.active));
@@ -627,6 +633,7 @@ fn slot_line(
     }
 }
 
+/// Watch the strips and bind Escape only for the lifetime of a drag.
 /// Escape cancels a drag of one of `a`'s tabs, as a desktop's own drags
 /// do: the drop indicator goes and the release moves nothing. The key is
 /// the area's only while a drag runs (in a text field, or over a focused
@@ -635,12 +642,13 @@ fn slot_line(
 /// before every binding: the compact drawer's cancels the drag itself
 /// (`compact`), while an area inside another overlay with `onCancel` (a
 /// dialog, a sheet) loses Escape to it, which closes it and drops nothing.
-pub(crate) fn cancel_drag_on_escape(a: AreaCx) {
+pub(crate) fn watch_drag(a: AreaCx) {
     let dragging = computed(move || a.drag.with(|d| d.is_some()));
     effect(move || {
         if !dragging.get() {
             return;
         }
+        a.measure_groups();
         on_key_with(
             "escape",
             KeyOptions {
@@ -651,6 +659,36 @@ pub(crate) fn cancel_drag_on_escape(a: AreaCx) {
             move |_| a.cancel_drag(),
         );
     });
+
+    // Only the transition into or out of an edge starts or stops the
+    // clock. A stationary pointer keeps scrolling as the tabs pass it.
+    let scrolling = computed(move || a.scroll_step().is_some());
+    effect(move || {
+        if scrolling.get() {
+            let tick = set_interval(Duration::from_millis(AUTOSCROLL_PERIOD_MS), move || {
+                if let Some((strip, x)) = untracked(|| a.scroll_step()) {
+                    strip.scroll_to(Point::new(x, Points::ZERO), false);
+                }
+            });
+            cleanup(move || tick.cancel());
+        }
+    });
+}
+
+impl Strip {
+    fn step(self, pointer: Point<Points>) -> Option<(ElementRef, Points)> {
+        if !self.viewport.contains(&pointer) || self.limit <= Points::ZERO {
+            return None;
+        }
+        // A slower ramp gives the user time to aim between narrow tabs.
+        let dx = edge_speed(
+            pointer.x - self.viewport.left(),
+            self.viewport.size.width,
+            AUTOSCROLL_INNER_ZONE,
+        ) * 0.25;
+        let x = (self.offset + dx).max(Points::ZERO).min(self.limit);
+        (x != self.offset).then_some((self.view, x))
+    }
 }
 
 impl AreaCx {
@@ -672,13 +710,20 @@ impl AreaCx {
 
     /// A tab's drag began at `pointer`: the groups are measured.
     pub(crate) fn start_drag(self, panel: PanelId, source: Option<NodeId>, pointer: Point<Points>) {
+        if !untracked(|| self.droppable()) {
+            return;
+        }
+        self.zones.replace(Vec::new());
         self.drag.set(Some(TabDrag {
             panel,
             source,
             pointer,
             target: None,
+            scroll: None,
         }));
-        self.zones.replace(Vec::new());
+    }
+
+    fn measure_groups(self) {
         let compact = self.compact.get_untracked();
         let refs: Vec<GroupRefs> = self.refs.with(|all| {
             all.iter()
@@ -686,6 +731,10 @@ impl AreaCx {
                 .cloned()
                 .collect()
         });
+        for group in &refs {
+            let view = group.strip;
+            watch_scroll(move || view.node(), move |e| self.strip_scrolled(view, e));
+        }
         spawn(async move {
             let pending: Vec<_> = refs
                 .iter()
@@ -699,14 +748,21 @@ impl AreaCx {
                     (
                         r.group,
                         r.bar.measure(),
+                        (r.strip, r.strip.measure(), r.row.measure()),
                         r.content.map(|c| c.measure()),
                         tabs,
                     )
                 })
                 .collect();
             let mut zones = Vec::with_capacity(pending.len());
-            for (group, bar, content, tabs) in pending {
+            for (group, bar, (view, viewport, row), content, tabs) in pending {
                 let bar = bar.await.map(page_bounds);
+                let strip = viewport.await.zip(row.await).map(|(viewport, row)| Strip {
+                    view,
+                    viewport: page_bounds(viewport),
+                    offset: viewport.page.x - row.page.x,
+                    limit: row.frame.size.width - viewport.frame.size.width,
+                });
                 let content = match content {
                     Some(content) => content.await.map(page_bounds),
                     None => None,
@@ -720,16 +776,54 @@ impl AreaCx {
                 zones.push(Zone {
                     group,
                     bar,
+                    strip,
                     content,
                     tabs: measured,
                 });
             }
-            self.zones.replace(zones);
-            let pointer = self.drag.with_untracked(|d| d.as_ref().map(|d| d.pointer));
-            if let Some(pointer) = pointer {
-                self.drag_to(pointer);
+            if !untracked(|| self.droppable()) {
+                return;
             }
+            let Some(pointer) = self.drag.with_untracked(|d| d.as_ref().map(|d| d.pointer)) else {
+                return;
+            };
+            self.zones.replace(zones);
+            self.drag_to(pointer);
         });
+    }
+
+    fn scroll_step(self) -> Option<(ElementRef, Points)> {
+        self.drag.with(|drag| drag.as_ref().and_then(|d| d.scroll))
+    }
+
+    /// Keep the measured tabs in page coordinates even when the strip
+    /// was already scrolled at the start of the drag.
+    fn strip_scrolled(self, view: ElementRef, event: &ScrollEvent) {
+        let Some(pointer) = self.drag.with_untracked(|d| d.as_ref().map(|d| d.pointer)) else {
+            return;
+        };
+        let moved = self.zones.with(|zones| {
+            for zone in zones {
+                let Some(strip) = zone.strip.as_mut().filter(|s| s.view == view) else {
+                    continue;
+                };
+                let dx = strip.offset - event.offset.x;
+                let limit = event.content_size.width - event.size.width;
+                if dx == Points::ZERO && strip.limit == limit {
+                    return false;
+                }
+                strip.offset = event.offset.x;
+                strip.limit = limit;
+                for (_, tab) in &mut zone.tabs {
+                    tab.origin.x += dx;
+                }
+                return true;
+            }
+            false
+        });
+        if moved {
+            self.drag_to(pointer);
+        }
     }
 
     /// The pointer moved to `pointer`: where the drag would land.
@@ -737,16 +831,29 @@ impl AreaCx {
         let Some(drag) = self.drag.get_untracked() else {
             return;
         };
-        let target = untracked(|| self.resolve(&drag, pointer));
+        if !untracked(|| self.droppable()) {
+            self.cancel_drag();
+            return;
+        }
+        let (target, scroll) = self.zones.with(|zones| {
+            let target = untracked(|| self.resolve(zones, &drag, pointer));
+            let scroll = zones.iter().find_map(|zone| zone.strip?.step(pointer));
+            (target, scroll)
+        });
         self.drag.set(Some(TabDrag {
             pointer,
             target,
+            scroll,
             ..drag
         }));
     }
 
     /// The pointer lifted at `pointer`: the panel moves where it lands.
     pub(crate) fn drop_at(self, pointer: Point<Points>) {
+        if !untracked(|| self.droppable()) {
+            self.cancel_drag();
+            return;
+        }
         self.drag_to(pointer);
         let Some(drag) = self.drag.get_untracked() else {
             return;
@@ -811,11 +918,7 @@ impl AreaCx {
     }
 
     /// Where `drag` would land with the pointer at `at`.
-    fn resolve(self, drag: &TabDrag, at: Point<Points>) -> Option<DropAt> {
-        if self.props.locked.get() {
-            return None;
-        }
-        let zones = self.zones.get();
+    fn resolve(self, zones: &[Zone], drag: &TabDrag, at: Point<Points>) -> Option<DropAt> {
         if let Some(zone) = zones
             .iter()
             .find(|z| z.bar.is_some_and(|bar| bar.contains(&at)))
@@ -823,9 +926,6 @@ impl AreaCx {
             return self
                 .resolve_bar(drag, zone, at)
                 .filter(|t| !self.is_own_slot(drag, t));
-        }
-        if !self.droppable() {
-            return None;
         }
         zones.iter().find_map(|zone| {
             let (group, content) = (zone.group?, zone.content?);
@@ -876,21 +976,27 @@ impl AreaCx {
             (false, _) => LINE_THICKNESS,
         };
         let frames: Vec<Bounds<Points>> = others.iter().map(|(_, b)| *b).collect();
-        let line = Some(slot_line(bar, &frames, index, thickness));
+        let mut slot = slot_line(bar, &frames, index, thickness);
+        if let Some(strip) = zone.strip
+            && strip.limit > Points::ZERO
+            && !is_vertical(bar)
+        {
+            slot.origin.x = slot
+                .origin
+                .x
+                .min(strip.viewport.right() - thickness)
+                .max(strip.viewport.left());
+        }
+        let line = Some(slot);
         let others: Vec<PanelId> = others.into_iter().map(|(p, _)| p.clone()).collect();
         match zone.group {
-            Some(group) => {
-                if !self.droppable() {
-                    return None;
-                }
-                Some(DropAt {
-                    group,
-                    side: None,
-                    index: Some(index),
-                    content: zone.content.unwrap_or(bar),
-                    line,
-                })
-            }
+            Some(group) => Some(DropAt {
+                group,
+                side: None,
+                index: Some(index),
+                content: zone.content.unwrap_or(bar),
+                line,
+            }),
             None => {
                 let (neighbor, after) = match others.get(index) {
                     Some(next) => (next.clone(), false),

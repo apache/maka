@@ -1,7 +1,7 @@
 ---
 title: Web
 description: Build web apps in TSX or Rust with Native Shell components rendered as HTML and CSS, develop in the browser, and publish to any static host or CDN.
-order: 16
+order: 80
 group: platforms
 demo: counter
 ---
@@ -76,7 +76,8 @@ HTTP requests through the same network stack as JS's `fetch` (the browser's here
 
 The build needs the Rust target and a clang that compiles to WebAssembly, as the runtime's own build does:
 `rustup target add wasm32-unknown-unknown`, plus `clang` and `llvm-ar` (on macOS, an LLVM toolchain such as
-Homebrew's `llvm`, through `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`).
+Homebrew's `llvm`, through `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`). On Windows, LLVM installed in
+`C:\Program Files\LLVM\` is found without adding it to `PATH`.
 
 ### Browser APIs from Rust
 
@@ -98,6 +99,10 @@ wasm-bindgen = "=0.2.129"
 web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent"] }
 futures-channel = "0.3"
 ```
+
+Pin it this way in the app's own crate. A crate published for other apps, such as an [nshm](./nshm.md), asks for
+`0.2.129` without the `=`: an exact version there conflicts with any other version the app's lock already holds, and
+Cargo then fails to select a version.
 
 The browser's callbacks (a message arriving, a timer of the page's) wake the app's tasks, which run at once:
 
@@ -286,7 +291,7 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-
 serves it as it is, and `nsh package` prints what it needs:
 
 ```text
-✓ packaged .nsh/out/Sports, 5.1 MB
+✓ Packaged .nsh/out/Sports, 5.1 MB
   under a Content-Security-Policy it needs script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:
 ```
 
@@ -314,7 +319,7 @@ nsh run App.tsx --target web       # a TSX app
 
 starts the dev server and prints its page's address, `http://127.0.0.1:8790/`: open it in any browser. The page is a development host
 like the others: it runs each build of the app, shows build errors and runtime errors over the app, and sends the app's
-logs to the terminal. A change to a Rust app's crate builds its runtime again and the open page loads it by itself;
+logs to the terminal. Its tab shows the app's `icon` from `nsh.json`. A change to a Rust app's crate builds its runtime again and the open page loads it by itself;
 TSX edits are applied in place (hot updates). Phones on the same network open the
 address `nsh run` prints under it (`on this network: http://192.168.…:8790/`). `nsh dev` serves the same page once the
 web runtime is there (in the distribution, always).
@@ -402,6 +407,7 @@ const player = await createPlayer(document.querySelector("#phone"), {
   // dialogs: "viewport",   // Dialog, Sheet and AlertDialog over the whole browser window; by default over the container
   // overlays: "viewport",  // popovers, menus, tooltips and other anchored overlays over the whole browser window; by default inside the container
   // embedded: true,        // swipes the app does not take scroll the page; by default only in an iframe
+  // uiScale: 1.25,         // the page's interface zoom over the app (0.5 to 3); 1 by default
 });
 await player.runModule(new URL("./bundle.js", location.href).href);
 ```
@@ -412,7 +418,7 @@ await player.runModule(new URL("./bundle.js", location.href).href);
 
 `player.runSource(code, { name, sourceMap, capabilities, appId })` runs an ES module given as source text, with the same options. With `nsh-playground.wasm`, `player.compileAndRun(tsx, name, options)` compiles TSX first, runs it with `runSource`'s options and resolves to the compile error, or `null`; `player.compile(tsx)` returns `{ code }` or `{ error }`.
 
-The container's size is the app's window (`windowSize()`); resizing the container resizes the app. `player.setDark(true)` switches the appearance at run time, which apps observe through `colorScheme()` and `dark:` classes.
+The container's size is the app's window (`windowSize()`); resizing the container resizes the app. `player.setDark(true)` switches the appearance at run time, which apps observe through `colorScheme()` and `dark:` classes, and `player.setUiScale(1.25)` the [interface zoom](./device-and-environment.md#interface-zoom).
 
 The app's lifecycle is the page's. An app that listens to quit requests (`Application.on("quitRequest")`,
 [Quitting](../modules/nsh-desktop.md#quitting)) is asked as the user leaves the page it is embedded in, and the browser
@@ -580,7 +586,11 @@ downloaded the first time the component is made; until then it shows nothing, an
 handlers it was given. What it shares with the first screen stays in `nsh.wasm`. On the other platforms `by_name`
 makes the component as `c()` does.
 
-This works for the components of `nsh/base` (`RichEditor`, the pickers) and for those of the app's own UI set that
+A Rust web app can load even the basic `nsh/base` controls this way. For example, making `Button` by name
+loads its code on first use. A text-only app leaves out the unused controls. Related controls such as
+`Accordion` and `AccordionItem` load together.
+
+This also works for components of the app's own UI set that
 its `#[native_module]` function registers in a statement of their own ([Only the components the app imports](./rust.md#only-the-components-the-app-imports)).
 A component the app also makes by type stays in `nsh.wasm`. A screen of the app's own is usually the larger part, as
 it brings what it makes by type with it:

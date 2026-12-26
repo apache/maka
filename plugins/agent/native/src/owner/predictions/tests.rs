@@ -195,6 +195,7 @@ async fn last_completed_turn(fx: &Boundary, session: &str) -> String {
 
 fn codex_selection() -> ExecutorSelection {
     ExecutorSelection {
+        host_root_id: None,
         executor: "external".into(),
         settings: ExecutorSettings {
             model: None,
@@ -335,6 +336,7 @@ async fn commit_executor_run_with_task(
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         },
+        host_capabilities: Default::default(),
         network_approval_ceiling: None,
         filesystem_approval_ceiling: None,
         backend: BackendSpec::Executor {
@@ -911,6 +913,7 @@ async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessi
     assert_eq!(seen_predictions.lock().await.len(), 0);
 
     let fallback = ModelSelection {
+        host_root_id: None,
         connection_id: fx.connection_id.clone(),
         model_id: MODEL.into(),
         service_tier: None,
@@ -976,6 +979,7 @@ async fn external_executor_handles_high_fact_stream_failed_retries_failed_histor
         &fx,
         false,
         Some(ModelSelection {
+            host_root_id: None,
             connection_id: fx.connection_id.clone(),
             model_id: MODEL.into(),
             service_tier: None,
@@ -1128,6 +1132,7 @@ async fn fallback_model_unavailable_or_unauthorized_silently_returns_none() {
         &fx,
         false,
         Some(ModelSelection {
+            host_root_id: None,
             connection_id: "00000000-0000-4000-8000-000000000000".into(),
             model_id: MODEL.into(),
             service_tier: None,
@@ -1171,6 +1176,7 @@ async fn fallback_model_unavailable_or_unauthorized_silently_returns_none() {
         &fx,
         false,
         Some(ModelSelection {
+            host_root_id: None,
             connection_id: unauth_conn.connection_id,
             model_id: MODEL.into(),
             service_tier: None,
@@ -1184,6 +1190,7 @@ async fn fallback_model_unavailable_or_unauthorized_silently_returns_none() {
         &fx,
         false,
         Some(ModelSelection {
+            host_root_id: None,
             connection_id: fx.connection_id.clone(),
             model_id: MODEL.into(),
             service_tier: None,

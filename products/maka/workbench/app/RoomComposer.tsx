@@ -23,9 +23,9 @@ import {
   computed,
   effect,
   keymap,
-  Overlay,
   Scroll,
   signal,
+  Storage,
   Text,
   View,
   windowSize,
@@ -33,7 +33,7 @@ import {
   type ScrollRef,
   type ViewRef,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   AgentCreated,
   AgentRoomMember,
@@ -65,17 +65,20 @@ import {
   restoreSend,
   pendingSends,
   type SendOperation,
+  type Output,
 } from './host';
 import { createAttachmentDraft } from './attachmentDraft';
 import { projectComposerAttachments } from './composerSession';
 import { createComposerPaste } from './composerPaste';
 import { DraftAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
-import { SkillInput } from './SkillInput';
+import { RichInput } from './RichInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
+import { RoomAvatar } from './RoomAvatar';
 import { isObservationCancelled } from './text';
 import {
+  AnimatedOverlay,
   Button,
   actionFocusStyle,
   actionHoverStyle,
@@ -85,15 +88,15 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  composerIconSlot,
   controlFocusStyle,
-  controlStyle,
   floatingStyle,
   inputTextStyle,
   isTouchIdiom,
-  layered,
   lineWidth,
   PILL,
   radius,
+  sheetElevation,
   stateLayer,
   composerFieldStyle,
   composerTrayStyle,
@@ -102,17 +105,17 @@ import {
 } from './ui';
 import { tr } from './locale';
 import {
+  appendRoomPrompt,
   buildRoomMentionChoices,
   extractInlineMentionIds,
   extractInlineRoleMentions,
   formatInlineMention,
   formatInlineRoleMention,
   formatRoomPreviewText,
+  formatRoomQuote,
   replaceInlineRoleMention,
-  roomAuthorSession,
+  roomAuthorMember,
   roomMemberId,
-  roomAvatarColor,
-  roomAvatarInitial,
   roomMentionAt,
   roomResult,
   stripInlineMention,
@@ -132,6 +135,8 @@ export type RoomComposerPromptAction = {
 
 export type RoomComposerHandle = {
   flush(): Promise<void>;
+  hasUnsavedDraft(): boolean;
+  mention(id: string): void;
   reply(message: AgentRoomMessage): void;
   deliverPrompt(action: RoomComposerPromptAction): boolean;
 };
@@ -146,6 +151,7 @@ function choiceSection(entry: RoomMentionChoice): MentionSection {
 }
 
 export function RoomComposer(props: {
+  guest?: Output<'agent', 'joinedRooms'>['rooms'][number];
   sessionId: string;
   workspacePath?(): string | undefined;
   activeStageContext?(sessionId: string): StageActiveContext | null;
@@ -155,6 +161,7 @@ export function RoomComposer(props: {
   streamError?(): string;
   retryStream?(): void;
   name(id: string): string;
+  avatarId?(id: string): string | undefined;
   resolveNames(ids: string[]): Promise<void>;
   message(id: string): AgentRoomMessage | undefined;
   searchSessions(query: string): Promise<AgentSession[]>;
@@ -167,7 +174,9 @@ export function RoomComposer(props: {
   attach(handle: RoomComposerHandle | null): void;
 }) {
   const host = useHost();
-  const client = host.session(props.sessionId);
+  const guest = props.guest;
+  const client = guest ? null : host.session(props.sessionId);
+  const draftKey = guest && 'maka.room.draft.' + guest.membershipId;
   const text = signal('');
   // Extra explicit mentions (e.g. from reply) in addition to inline [@Title](maka://session/<id>) tokens.
   const extraMentions = signal<string[]>([]);
@@ -198,6 +207,7 @@ export function RoomComposer(props: {
   let revision = 0;
   let dirty = false;
   let saving: Promise<void> | null = null;
+  let posting: Promise<void> | null = null;
   let searchGeneration = 0;
   let pickerScroll: ScrollRef | undefined;
   let pickerScrollY = 0;
@@ -205,27 +215,31 @@ export function RoomComposer(props: {
   const rowBounds = new Map<string, { y: number; height: number }>();
 
   const describe = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
-  const attachments = createAttachmentDraft({
-    sessionId: props.sessionId,
-    client,
-    changed,
-    focus: () => editor()?.focus(),
-  });
-  const projection = projectComposerAttachments(attachments, host);
-  const pasteOwner = {
+  const attachments =
+    client &&
+    createAttachmentDraft({
+      sessionId: props.sessionId,
+      client,
+      changed,
+      focus: () => editor()?.focus(),
+    });
+  const projection = attachments && projectComposerAttachments(attachments, host);
+  const pasteOwner = projection && {
     sessionId: props.sessionId,
     draft: text,
     editable: () => ready() && !busy() && pending() === null,
     attachments: projection,
   };
-  const paste = createComposerPaste({
-    owner: () => pasteOwner,
-    active: () => true,
-    editor,
-    selection,
-    composing: () => editor()?.composing() ?? false,
-    dismiss: () => dismissPicker(),
-  });
+  const paste =
+    pasteOwner &&
+    createComposerPaste({
+      owner: () => pasteOwner,
+      active: () => true,
+      editor,
+      selection,
+      composing: () => editor()?.composing() ?? false,
+      dismiss: () => dismissPicker(),
+    });
 
   // Single source of truth for effective mentions: inline tokens in text + explicit extra chips.
   const effectiveMentions = () => {
@@ -250,7 +264,6 @@ export function RoomComposer(props: {
     text: text(),
     mentions: effectiveMentions(),
     replyTo: replyTo(),
-    ...attachments.snapshot(),
   });
 
   function changed() {
@@ -269,9 +282,16 @@ export function RoomComposer(props: {
         dirty = false;
         const edit = snapshot();
         try {
-          const saved = await saveDraft(client, revision, edit);
-          revision = saved.revision;
-          attachments.saved(edit);
+          if (draftKey) {
+            if (edit.text || edit.replyTo || edit.mentions.length)
+              await Storage.setItem(draftKey, JSON.stringify(edit));
+            else await Storage.removeItem(draftKey);
+          } else {
+            const files = attachments!.snapshot();
+            const saved = await saveDraft(client!, revision, { ...edit, ...files });
+            revision = saved.revision;
+            attachments!.saved(files);
+          }
         } catch (reason) {
           dirty = true;
           throw reason;
@@ -298,26 +318,35 @@ export function RoomComposer(props: {
     }
     if (!alive) return;
     hydrationPending = false;
-    void attachments.start();
+    void attachments?.start();
   };
 
   const restore = async () => {
-    const [draft, operations] = await Promise.all([loadDraft(client), pendingSends(client)]);
-    if (!alive) return;
-    revision = draft.revision;
-    const inlineIds = new Set(extractInlineMentionIds(draft.text));
-    const extras = (draft.mentions ?? []).filter((id) => !inlineIds.has(id));
-    batch(() => {
-      text.set(draft.text);
-      extraMentions.set(extras);
-      replyTo.set(draft.replyTo ?? null);
-      attachments.restore(draft.attachments);
-      pending.set(operations[0] ?? null);
+    if (draftKey) {
+      const raw = await Storage.getItem(draftKey);
+      if (!alive) return;
+      if (raw) applyText(JSON.parse(raw));
       ready.set(true);
-    });
-    void props.resolveNames(draft.mentions ?? []).catch(() => {});
+    } else {
+      const [draft, operations] = await Promise.all([loadDraft(client!), pendingSends(client!)]);
+      if (!alive) return;
+      batch(() => {
+        applyDraft(draft);
+        pending.set(operations[0] ?? null);
+        ready.set(true);
+      });
+      void props.resolveNames(draft.mentions ?? []).catch(() => {});
+    }
     await hydrateRestoredDraft();
   };
+  function applyText(draft: { text: string; mentions?: string[]; replyTo?: string | null }) {
+    const inlineIds = new Set(extractInlineMentionIds(draft.text));
+    text.set(draft.text);
+    extraMentions.set((draft.mentions ?? []).filter((id) => !inlineIds.has(id)));
+    replyTo.set(draft.replyTo ?? null);
+    if (!draft.replyTo) replyQuote.set(null);
+  }
+
   void restore().catch((reason) => {
     if (alive) error.set(describe(reason));
   });
@@ -338,39 +367,37 @@ export function RoomComposer(props: {
   };
 
   const formatRoomPromptBlock = (action: RoomComposerPromptAction): string => {
-    const parts: string[] = [];
-    for (const quote of action.quotes ?? []) {
-      const header = quote.label ? `> **${quote.label}**\n` : '';
-      const quoted = quote.text
-        .split(/\r?\n/)
-        .map((line) => `> ${line}`)
-        .join('\n');
-      const block = quote.note ? `${header}${quoted}\n\n${quote.note}` : `${header}${quoted}`;
-      parts.push(block);
-    }
+    const parts = action.quotes?.map(formatRoomQuote) ?? [];
     if (action.text?.trim()) parts.push(action.text.trim());
     return parts.join('\n\n');
   };
 
   const handle: RoomComposerHandle = {
-    flush,
+    flush: () => posting ?? flush(),
+    hasUnsavedDraft: () => dirty || saving !== null || posting !== null,
+    mention(id) {
+      if (!ready() || busy() || pending()) return;
+      addExtraMention(id);
+      editor()?.focus();
+    },
     reply(message) {
-      if (!ready()) return;
+      if (!ready() || busy() || pending()) return;
       replyTo.set(message.id);
       replyQuote.set(message);
-      const sender = roomAuthorSession(message);
-      if (sender) addExtraMention(sender);
+      const sender = roomAuthorMember(message, Boolean(guest));
+      if (sender && (!guest || props.members().some((member) => roomMemberId(member) === sender)))
+        addExtraMention(sender);
       changed();
       editor()?.focus();
     },
     deliverPrompt(action) {
-      if (!ready() || busy() || pending() !== null) return false;
+      if (!attachments || !ready() || busy() || pending() !== null) return false;
       const incoming = formatRoomPromptBlock(action);
       const fileList = action.files ?? [];
       if (!incoming && fileList.length === 0) return false;
-      const existing = text().trim();
+      const existing = text();
       const hasExistingDraft =
-        existing.length > 0 ||
+        existing.trim().length > 0 ||
         attachments.files().length > 0 ||
         replyTo() !== null ||
         extraMentions().length > 0;
@@ -387,7 +414,7 @@ export function RoomComposer(props: {
         );
       }
       if (incoming) {
-        text.set(existing ? `${existing}\n\n${incoming}` : incoming);
+        text.set(appendRoomPrompt(existing, incoming));
         changed();
       }
       // Only auto-send in a Room when the incoming payload explicitly addresses a member/role,
@@ -409,6 +436,7 @@ export function RoomComposer(props: {
   };
   let roleWatch: { close(): Promise<void> } | null = null;
   void (async () => {
+    if (guest) return;
     let reconnects = 0;
     while (alive) {
       let stream: Awaited<ReturnType<typeof host.subscribe<'agent', 'watchRoles'>>> | null = null;
@@ -461,27 +489,24 @@ export function RoomComposer(props: {
   });
 
   const refreshPending = async () => {
+    if (!client) return;
     const operations = await pendingSends(client);
     if (alive) pending.set(operations[0] ?? null);
   };
 
-  const applyDraft = (draft: Awaited<ReturnType<typeof loadDraft>>) => {
-    const inlineIds = new Set(extractInlineMentionIds(draft.text));
+  function applyDraft(draft: Awaited<ReturnType<typeof loadDraft>>) {
     batch(() => {
       revision = draft.revision;
-      text.set(draft.text);
-      extraMentions.set((draft.mentions ?? []).filter((id) => !inlineIds.has(id)));
-      replyTo.set(draft.replyTo ?? null);
-      if (!draft.replyTo) replyQuote.set(null);
+      applyText(draft);
       delivery.set('steer');
-      attachments.restore(draft.attachments);
+      attachments!.restore(draft.attachments);
     });
-  };
+  }
 
   const reloadDraft = async () => {
     // Typing kept during a failed confirm must be saved before the reload reads the draft back.
     await flush();
-    const draft = await loadDraft(client);
+    const draft = await loadDraft(client!);
     if (alive) applyDraft(draft);
   };
 
@@ -489,7 +514,11 @@ export function RoomComposer(props: {
     const result = roomResult<AgentSendResult>(reply);
     if (result.kind !== 'posted')
       throw new Error(result.kind === 'rejected' ? result.reason : result.kind);
-    if (reload) await reloadDraft();
+    if (guest) {
+      batch(() => applyText({ text: '' }));
+      dirty = true;
+      await flush();
+    } else if (reload) await reloadDraft();
     if (!alive) return;
     batch(() => {
       pending.set(null);
@@ -583,6 +612,12 @@ export function RoomComposer(props: {
     }
   };
 
+  const postGuest = async () => {
+    await flush();
+    const { reply } = await host.control('roomPost', { sessionId: props.sessionId, ...snapshot() });
+    await accept(reply);
+  };
+
   const send = async () => {
     if (!canSend()) return;
     busy.set(true);
@@ -591,7 +626,15 @@ export function RoomComposer(props: {
       id: 'sending',
       sequence: 0,
       at: Date.now(),
-      author: { kind: 'human' },
+      author: guest
+        ? {
+            kind: 'guest_human',
+            membershipId: guest.membershipId,
+            displayName:
+              props.members().find((m) => m.sessionId === `guest_human_${guest.membershipId}`)
+                ?.title || guest.name,
+          }
+        : { kind: 'human' },
       content: { text: text(), attachments: [] },
       replyTo: replyTo(),
       mentions: [],
@@ -603,6 +646,11 @@ export function RoomComposer(props: {
     };
     show();
     try {
+      if (!client) {
+        posting = postGuest();
+        await posting;
+        return;
+      }
       await materializeRoleMentions();
       show();
       await flush();
@@ -627,6 +675,7 @@ export function RoomComposer(props: {
       if (alive) error.set(describe(reason));
       await refreshPending();
     } finally {
+      posting = null;
       if (alive) {
         batch(() => {
           busy.set(false);
@@ -639,7 +688,7 @@ export function RoomComposer(props: {
 
   const recover = async () => {
     const original = pending();
-    if (!original || busy()) return;
+    if (!client || !original || busy()) return;
     busy.set(true);
     error.set('');
     try {
@@ -676,7 +725,7 @@ export function RoomComposer(props: {
   // into the editor, merged with anything typed since.
   const editPending = async () => {
     const original = pending();
-    if (!original || busy()) return;
+    if (!client || !original || busy()) return;
     busy.set(true);
     try {
       await flush();
@@ -696,7 +745,7 @@ export function RoomComposer(props: {
 
   const removePending = async () => {
     const original = pending();
-    if (!original || busy()) return;
+    if (!client || !original || busy()) return;
     busy.set(true);
     try {
       await dismissSend(client, original.id);
@@ -753,7 +802,7 @@ export function RoomComposer(props: {
     choice.set(0);
     // Sessions are filtered by the Host, unlike local members and roles.
     choices.set([]);
-    if (!opened) {
+    if (!opened || guest) {
       searching.set(false);
       pickerScrollY = 0;
       pickerViewportHeight = 0;
@@ -962,7 +1011,7 @@ export function RoomComposer(props: {
   };
 
   const hasBusyTarget = () => {
-    const memberMap = new Map(props.members().map((m) => [m.sessionId, m.activity]));
+    const memberMap = new Map(props.members().map((m) => [roomMemberId(m), m.activity]));
     return effectiveMentions().some((id) => memberMap.get(id) === 'working');
   };
 
@@ -977,7 +1026,7 @@ export function RoomComposer(props: {
     return counts;
   };
 
-  const attachmentBlock = () => attachments.blocked();
+  const attachmentBlock = () => attachments?.blocked() ?? null;
   const attachmentWarning = () => {
     const block = attachmentBlock();
     return block?.kind === 'draft' ? block.message : '';
@@ -988,7 +1037,7 @@ export function RoomComposer(props: {
     !confirming() &&
     pending() === null &&
     attachmentBlock() === null &&
-    (Boolean(text().trim()) || attachments.ids().length > 0);
+    (Boolean(text().trim()) || Boolean(attachments?.ids().length));
 
   const streamError = () => props.streamError?.() ?? '';
   const waiting = () => props.waitingMembers?.() ?? [];
@@ -1038,6 +1087,17 @@ export function RoomComposer(props: {
     props.retryStream?.();
   };
 
+  const lastPickerChoices = signal<RoomMentionChoice[]>([]);
+  const lastPickerChoosing = signal(false);
+  effect(() => {
+    if (pickerOpen()) {
+      lastPickerChoosing.set(choosing());
+      lastPickerChoices.set(visibleChoices());
+    }
+  });
+  const shownChoosing = () => (pickerOpen() ? choosing() : lastPickerChoosing());
+  const shownChoices = () => (pickerOpen() ? visibleChoices() : lastPickerChoices());
+
   return (
     <View
       style={{
@@ -1046,288 +1106,286 @@ export function RoomComposer(props: {
         alignSelf: 'center',
         gap: 6,
         paddingHorizontal: 24,
-        paddingBottom: 20,
+        paddingBottom: 13,
       }}
     >
-      <If when={pickerOpen() && composerCard() !== null}>
-        <Overlay
-          anchor={composerCard()!}
-          placement="top"
-          align="start"
-          offset={8}
-          margin={16}
-          onPressOutside={() => dismissPicker()}
-          onCancel={cancelPicker}
-          accessibilityLabel={tr('Mention a session')}
-          style={{
-            ...floatingStyle(),
-            width: Math.min(460, Math.max(240, windowSize().width - 48)),
-            maxHeight: Math.min(380, Math.max(160, windowSize().height - 120)),
-            padding: 8,
-            gap: 4,
-          }}
-        >
-          <If when={choosing()}>
-            <View
+      <AnimatedOverlay
+        open={pickerOpen() && composerCard() !== null}
+        anchor={composerCard()}
+        placement="top"
+        align="start"
+        offset={8}
+        margin={8}
+        onPressOutside={() => dismissPicker()}
+        onCancel={cancelPicker}
+        onClosed={() => {
+          if (!pickerOpen()) {
+            lastPickerChoosing.set(false);
+            lastPickerChoices.set([]);
+          }
+        }}
+        accessibilityLabel={tr('Mention a session')}
+        style={{
+          ...floatingStyle(),
+          width: Math.min(440, Math.max(240, windowSize().width - 32)),
+          maxHeight: Math.min(380, Math.max(160, windowSize().height - 120)),
+          padding: 4,
+          gap: 2,
+        }}
+      >
+        <If when={shownChoosing()}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderBottomWidth: lineWidth(),
+              borderBottomColor: C.lineSoft,
+              marginBottom: 4,
+            }}
+          >
+            <Icon name="search" size={14} color={C.muted} />
+            <Input
+              ref={(node) => searchField.set(node)}
+              onFocus={() => searchFocused.set(true)}
+              onBlur={() => searchFocused.set(false)}
+              autoFocus={!isTouchIdiom()}
+              accessibilityLabel={tr('Search sessions…')}
+              placeholder={tr('Search sessions…')}
+              value={query()}
+              onChange={({ value }) => query.set(value)}
+              onSubmit={() => {
+                const item = visibleChoices()[choice()];
+                if (item) void selectChoice(item);
+              }}
               style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                paddingHorizontal: 8,
+                ...inputTextStyle,
+                color: C.text,
+                placeholderColor: C.muted,
+                flex: 1,
                 paddingVertical: 4,
-                borderBottomWidth: 1,
-                borderBottomColor: C.lineSoft,
-                marginBottom: 4,
               }}
-            >
-              <Icon name="search" size={14} color={C.muted} />
-              <Input
-                ref={(node) => searchField.set(node)}
-                onFocus={() => searchFocused.set(true)}
-                onBlur={() => searchFocused.set(false)}
-                autoFocus={!isTouchIdiom()}
-                accessibilityLabel={tr('Search sessions…')}
-                placeholder={tr('Search sessions…')}
-                value={query()}
-                onChange={({ value }) => query.set(value)}
-                onSubmit={() => {
-                  const item = visibleChoices()[choice()];
-                  if (item) void selectChoice(item);
-                }}
-                style={{ ...inputTextStyle, color: C.text, flex: 1, paddingVertical: 4 }}
-              />
-            </View>
-          </If>
-          <If when={searching() && visibleChoices().length === 0}>
-            <View style={{ padding: 10 }}>
-              <LoadingIndicator />
-            </View>
-          </If>
-          <If when={visibleChoices().length > 0}>
-            <Scroll
-              ref={(node) => {
-                pickerScroll = node;
-              }}
-              style={{
-                maxHeight: Math.min(310, Math.max(120, windowSize().height - 190)),
-                minHeight: 0,
-                flexShrink: 1,
-                flexGrow: 0,
-              }}
-              contentStyle={{ gap: 2 }}
-              onLayout={({ bounds }) => {
-                pickerViewportHeight = bounds.size.height;
-              }}
-              onScroll={(event) => {
-                pickerScrollY = event.offset.y;
-                pickerViewportHeight = event.size.height;
-              }}
-            >
-              <Each of={visibleChoices()} key={(entry) => entry.id}>
-                {(entry, index) => {
-                  const sectionHeader = () => {
-                    const section = choiceSection(entry());
-                    if (section === 'all') return null;
-                    const prev = index() > 0 ? visibleChoices()[index() - 1] : undefined;
-                    if (prev && choiceSection(prev) === section) return null;
-                    if (section === 'members') return tr('Room members');
-                    if (section === 'roles') return tr('Roles');
-                    if (section === 'rooms') return tr('Rooms');
-                    return tr('Other conversations');
-                  };
-                  const roleMeta = () => {
-                    const cur = entry();
-                    if (cur.kind === 'agent') return cur.roleName ?? null;
-                    if (cur.kind !== 'role') return null;
-                    const parts: string[] = [];
-                    if (cur.backendLabel) parts.push(cur.backendLabel);
-                    if (cur.permissions === 'read_only') parts.push(tr('Read-only'));
-                    if (cur.workspace === 'worktree') parts.push(tr('Worktree'));
-                    return parts.join(' · ') || cur.description || null;
-                  };
-                  const duplicateWorkspace = () => {
-                    const cur = entry();
-                    if (cur.kind === 'all' || cur.kind === 'role' || !cur.workspacePath) return '';
-                    return (duplicateTitles().get(`${cur.kind}:${cur.title}`) ?? 0) > 1
-                      ? workspaceTailName(cur.workspacePath)
-                      : '';
-                  };
-                  const activity = () => {
-                    const cur = entry();
-                    return cur.kind === 'agent' ? cur.activity : 'idle';
-                  };
-                  return (
-                    <View
-                      style={{ gap: 2 }}
-                      onLayout={({ bounds }) => {
-                        rowBounds.set(entry().id, {
-                          y: bounds.origin.y,
-                          height: bounds.size.height,
-                        });
+            />
+          </View>
+        </If>
+        <If when={searching() && shownChoices().length === 0}>
+          <View style={{ padding: 10 }}>
+            <LoadingIndicator />
+          </View>
+        </If>
+        <If when={shownChoices().length > 0}>
+          <Scroll
+            ref={(node) => {
+              pickerScroll = node;
+            }}
+            style={{
+              maxHeight: Math.min(310, Math.max(120, windowSize().height - 190)),
+              minHeight: 0,
+              flexShrink: 1,
+              flexGrow: 0,
+            }}
+            contentStyle={{ gap: 2 }}
+            onLayout={({ bounds }) => {
+              pickerViewportHeight = bounds.size.height;
+            }}
+            onScroll={(event) => {
+              pickerScrollY = event.offset.y;
+              pickerViewportHeight = event.size.height;
+            }}
+          >
+            <Each of={shownChoices()} key={(entry) => entry.id}>
+              {(entry, index) => {
+                const sectionHeader = () => {
+                  const section = choiceSection(entry());
+                  if (section === 'all') return null;
+                  const prev = index() > 0 ? shownChoices()[index() - 1] : undefined;
+                  if (prev && choiceSection(prev) === section) return null;
+                  if (section === 'members') return tr('Room members');
+                  if (section === 'roles') return tr('Roles');
+                  if (section === 'rooms') return tr('Rooms');
+                  return tr('Other conversations');
+                };
+                const roleMeta = () => {
+                  const cur = entry();
+                  if (cur.kind === 'agent') return cur.roleName ?? null;
+                  if (cur.kind !== 'role') return null;
+                  const parts: string[] = [];
+                  if (cur.backendLabel) parts.push(cur.backendLabel);
+                  if (cur.permissions === 'read_only') parts.push(tr('Read-only'));
+                  if (cur.workspace === 'worktree') parts.push(tr('Worktree'));
+                  return parts.join(' · ') || cur.description || null;
+                };
+                const duplicateWorkspace = () => {
+                  const cur = entry();
+                  if (cur.kind === 'all' || cur.kind === 'role' || !cur.workspacePath) return '';
+                  return (duplicateTitles().get(`${cur.kind}:${cur.title}`) ?? 0) > 1
+                    ? workspaceTailName(cur.workspacePath)
+                    : '';
+                };
+                const activity = () => {
+                  const cur = entry();
+                  return cur.kind === 'agent' ? cur.activity : 'idle';
+                };
+                return (
+                  <View
+                    style={{ gap: 2 }}
+                    onLayout={({ bounds }) => {
+                      rowBounds.set(entry().id, {
+                        y: bounds.origin.y,
+                        height: bounds.size.height,
+                      });
+                    }}
+                  >
+                    <If when={sectionHeader() !== null}>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: C.muted,
+                          paddingHorizontal: 10,
+                          paddingTop: index() > 0 ? 6 : 4,
+                        }}
+                      >
+                        {sectionHeader()!}
+                      </Text>
+                    </If>
+                    <Button
+                      accessibilityLabel={entry().title}
+                      onPress={() => void selectChoice(entry())}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 10,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: radius(8),
+                        backgroundColor: index() === choice() ? stateLayer('hover') : 'transparent',
                       }}
+                      focusVisibleStyle={controlFocusStyle()}
                     >
-                      <If when={sectionHeader() !== null}>
-                        <Text
+                      <If
+                        when={entry().kind === 'all'}
+                        else={
+                          <If
+                            when={entry().kind === 'role'}
+                            else={
+                              <If
+                                when={entry().kind === 'room'}
+                                else={
+                                  <RoomAvatar
+                                    id={() => entry().id}
+                                    name={() => entry().title}
+                                    size={22}
+                                    fontSize={fontSizes.caption}
+                                    sessionId={props.sessionId}
+                                    avatarId={() => props.avatarId?.(entry().id)}
+                                  />
+                                }
+                              >
+                                <View
+                                  style={{
+                                    width: 22,
+                                    height: 22,
+                                    borderRadius: radius(6),
+                                    backgroundColor: C.surface,
+                                    borderWidth: lineWidth(),
+                                    borderColor: C.line,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  }}
+                                >
+                                  <Icon name="symbol" size={12} color={C.secondary} />
+                                </View>
+                              </If>
+                            }
+                          >
+                            <View
+                              style={{
+                                width: 22,
+                                height: 22,
+                                borderRadius: radius(6),
+                                backgroundColor: C.surface,
+                                borderWidth: lineWidth(),
+                                borderColor: C.line,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <Icon name="bot" size={12} color={C.accentText} />
+                            </View>
+                          </If>
+                        }
+                      >
+                        <View
                           style={{
-                            ...captionTextStyle,
-                            color: C.muted,
-                            paddingHorizontal: 10,
-                            paddingTop: index() > 0 ? 6 : 4,
+                            width: 22,
+                            height: 22,
+                            borderRadius: 11,
+                            backgroundColor: C.accent,
+                            alignItems: 'center',
+                            justifyContent: 'center',
                           }}
                         >
-                          {sectionHeader()!}
-                        </Text>
+                          <Icon name="rooms" size={12} color={C.onAccent} />
+                        </View>
                       </If>
-                      <Button
-                        accessibilityLabel={entry().title}
-                        onPress={() => void selectChoice(entry())}
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 10,
-                          paddingHorizontal: 10,
-                          paddingVertical: 8,
-                          borderRadius: radius(8),
-                          backgroundColor:
-                            index() === choice() ? stateLayer('hover') : 'transparent',
-                        }}
-                        focusVisibleStyle={controlFocusStyle()}
-                      >
-                        <If
-                          when={entry().kind === 'all'}
-                          else={
-                            <If
-                              when={entry().kind === 'role'}
-                              else={
-                                <If
-                                  when={entry().kind === 'room'}
-                                  else={
-                                    <View
-                                      style={{
-                                        width: 22,
-                                        height: 22,
-                                        borderRadius: 11,
-                                        backgroundColor: roomAvatarColor(entry().id),
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                      }}
-                                    >
-                                      <Text
-                                        style={{
-                                          fontSize: fontSizes.caption,
-                                          fontWeight: fontWeights.semibold,
-                                          color: '#FFFFFF',
-                                        }}
-                                      >
-                                        {roomAvatarInitial(entry().title)}
-                                      </Text>
-                                    </View>
-                                  }
-                                >
-                                  <View
-                                    style={{
-                                      width: 22,
-                                      height: 22,
-                                      borderRadius: radius(6),
-                                      backgroundColor: C.surface,
-                                      borderWidth: lineWidth(),
-                                      borderColor: C.line,
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                    }}
-                                  >
-                                    <Icon name="symbol" size={12} color={C.secondary} />
-                                  </View>
-                                </If>
-                              }
-                            >
-                              <View
-                                style={{
-                                  width: 22,
-                                  height: 22,
-                                  borderRadius: radius(6),
-                                  backgroundColor: C.surface,
-                                  borderWidth: lineWidth(),
-                                  borderColor: C.line,
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                }}
-                              >
-                                <Icon name="bot" size={12} color={C.accentText} />
-                              </View>
-                            </If>
-                          }
-                        >
-                          <View
-                            style={{
-                              width: 22,
-                              height: 22,
-                              borderRadius: 11,
-                              backgroundColor: C.accent,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            <Icon name="rooms" size={12} color={C.onAccent} />
-                          </View>
-                        </If>
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                            <Text
-                              style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}
-                            >
-                              {entry().title}
-                            </Text>
-                            <If when={Boolean(roleMeta())}>
-                              <Text
-                                style={[
-                                  { ...captionTextStyle, color: C.muted, flexShrink: 1 },
-                                  { numberOfLines: 1 },
-                                ]}
-                              >
-                                {roleMeta()!}
-                              </Text>
-                            </If>
-                          </View>
-                          <If when={Boolean(duplicateWorkspace())}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                            {entry().title}
+                          </Text>
+                          <If when={Boolean(roleMeta())}>
                             <Text
                               style={[
-                                { ...captionTextStyle, color: C.muted },
+                                { ...captionTextStyle, color: C.muted, flexShrink: 1 },
                                 { numberOfLines: 1 },
                               ]}
                             >
-                              {duplicateWorkspace()}
+                              {roleMeta()!}
                             </Text>
                           </If>
                         </View>
-                        <If when={activity() !== 'idle'}>
-                          <View
-                            style={{
-                              width: 7,
-                              height: 7,
-                              borderRadius: 4,
-                              backgroundColor: activity() === 'waiting' ? C.warning : C.accent,
-                            }}
-                          />
+                        <If when={Boolean(duplicateWorkspace())}>
+                          <Text
+                            style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                          >
+                            {duplicateWorkspace()}
+                          </Text>
                         </If>
-                      </Button>
-                    </View>
-                  );
-                }}
-              </Each>
-            </Scroll>
-          </If>
-          <If when={!searching() && visibleChoices().length === 0}>
-            <Text style={{ ...captionTextStyle, color: C.muted, padding: 10 }}>
-              {tr('No matching sessions')}
-            </Text>
-          </If>
-        </Overlay>
-      </If>
+                      </View>
+                      <If when={activity() !== 'idle'}>
+                        <View
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 4,
+                            backgroundColor: activity() === 'waiting' ? C.warning : C.accent,
+                          }}
+                        />
+                      </If>
+                    </Button>
+                  </View>
+                );
+              }}
+            </Each>
+          </Scroll>
+        </If>
+        <If when={!searching() && shownChoices().length === 0}>
+          <Text style={{ ...captionTextStyle, color: C.muted, padding: 10 }}>
+            {tr('No matching sessions')}
+          </Text>
+        </If>
+      </AnimatedOverlay>
 
-      <View style={{ flexShrink: 0, ...composerTrayStyle(20) }}>
+      <View
+        style={{
+          flexShrink: 0,
+          ...(hasFailure() || hasAttachmentWarning() || hasWaiting() ? composerTrayStyle(18) : {}),
+        }}
+      >
         <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
-          <ComposerShelf inset={20}>
+          <ComposerShelf inset={18}>
             <If when={hasFailure()}>
               <ComposerShelfRow
                 tone="danger"
@@ -1385,10 +1443,19 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            ...composerFieldStyle(),
-            borderRadius: radius(20),
-            padding: 16,
-            gap: 12,
+            ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
+              ? composerFieldStyle(editorFocused())
+              : {
+                  backgroundColor: C.sheet,
+                  borderWidth: lineWidth(),
+                  borderColor: editorFocused() ? C.line : C.lineSoft,
+                  ...sheetElevation(),
+                }),
+            borderRadius: radius(18),
+            paddingHorizontal: 10,
+            paddingTop: 11,
+            paddingBottom: 10,
+            gap: 8,
           }}
         >
           <If when={replyTo() !== null}>
@@ -1397,9 +1464,11 @@ export function RoomComposer(props: {
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
+                marginHorizontal: 6,
                 borderLeftWidth: 2,
                 borderLeftColor: C.accent,
                 paddingLeft: 10,
+                paddingVertical: 2,
               }}
             >
               <Text
@@ -1417,9 +1486,15 @@ export function RoomComposer(props: {
                   replyQuote.set(null);
                   changed();
                 }}
-                style={controlStyle()}
+                style={{
+                  width: isTouchIdiom() ? 32 : 24,
+                  height: isTouchIdiom() ? 32 : 24,
+                  borderRadius: radius(6),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
               >
-                <Icon name="close" color={C.muted} />
+                <Icon name="close" size={12} color={C.muted} />
               </Button>
             </View>
           </If>
@@ -1430,7 +1505,7 @@ export function RoomComposer(props: {
               return extraMentions().some((id) => !inline.has(id));
             })()}
           >
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 6 }}>
               <Each
                 of={(() => {
                   const inline = new Set(extractInlineMentionIds(text()));
@@ -1441,6 +1516,7 @@ export function RoomComposer(props: {
                 {(id) => (
                   <Button
                     accessibilityLabel={tr('Remove mention {name}', { name: props.name(id()) })}
+                    disabled={busy() || pending() !== null}
                     onPress={() => removeMention(id())}
                     style={{
                       flexDirection: 'row',
@@ -1455,22 +1531,14 @@ export function RoomComposer(props: {
                     fill={C.surface}
                     focusVisibleStyle={controlFocusStyle()}
                   >
-                    <View
-                      style={{
-                        width: 14,
-                        height: 14,
-                        borderRadius: 7,
-                        backgroundColor: roomAvatarColor(id()),
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Text
-                        style={{ fontSize: 9, fontWeight: fontWeights.semibold, color: '#FFFFFF' }}
-                      >
-                        {roomAvatarInitial(props.name(id()))}
-                      </Text>
-                    </View>
+                    <RoomAvatar
+                      id={id}
+                      name={() => props.name(id())}
+                      size={14}
+                      fontSize={9}
+                      sessionId={props.sessionId}
+                      avatarId={() => props.avatarId?.(id())}
+                    />
                     <Text style={{ ...captionTextStyle, color: C.accentText }}>
                       @{props.name(id())}
                     </Text>
@@ -1481,13 +1549,16 @@ export function RoomComposer(props: {
             </View>
           </If>
 
-          <DraftAttachments
-            draft={projection}
-            preview={props.preview}
-            openAttachment={props.openAttachment}
-          />
-
-          <SkillInput
+          <If when={projection}>
+            <View style={{ paddingHorizontal: 6 }}>
+              <DraftAttachments
+                draft={projection!}
+                preview={props.preview}
+                openAttachment={props.openAttachment}
+              />
+            </View>
+          </If>
+          <RichInput
             ref={(node) => editor.set(node)}
             testID="room-message-input"
             accessibilityLabel={tr('Message room')}
@@ -1495,7 +1566,7 @@ export function RoomComposer(props: {
             readonly={!ready() || busy() || pending() !== null}
             placeholder={tr('Message this room…')}
             autoFocus={false}
-            style={{ minHeight: 48, maxHeight: 200 }}
+            style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200, paddingHorizontal: 6 }}
             onChange={({ value }) => {
               text.set(value);
               changed();
@@ -1511,43 +1582,60 @@ export function RoomComposer(props: {
               else if (!pickerOpen() || !searching()) void send();
             }}
             onEscape={() => dismissPicker()}
-            onPaste={(event) => paste.paste(pasteOwner, event)}
-            onFileDrop={(event) => paste.drop(pasteOwner, event)}
+            onPaste={paste ? (event) => paste.paste(pasteOwner!, event) : undefined}
+            onFileDrop={paste ? (event) => paste.drop(pasteOwner!, event) : undefined}
             onFocus={() => {
               if (choosing()) dismissPicker();
               editorFocused.set(true);
-              paste.focus(pasteOwner);
+              paste?.focus(pasteOwner!);
             }}
             onBlur={() => {
               editorFocused.set(false);
-              paste.blur(pasteOwner);
+              paste?.blur(pasteOwner!);
             }}
           />
 
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <If when={attachments}>
+              <Button
+                pressScale="icon"
+                accessibilityLabel={tr('Attach files…')}
+                onPress={() =>
+                  attachments!.open({ owner: props.sessionId, value: !attachments!.picker() })
+                }
+                disabled={!ready() || busy() || pending() !== null}
+                style={{
+                  ...composerIconSlot,
+                  borderRadius: radius(PILL),
+                }}
+                focusVisibleStyle={controlFocusStyle()}
+              >
+                <Icon name="plus" size={15} color={C.muted} />
+              </Button>
+            </If>
             <Button
-              accessibilityLabel={tr('Attach files…')}
-              onPress={() =>
-                attachments.open({ owner: props.sessionId, value: !attachments.picker() })
-              }
-              disabled={!ready() || busy() || pending() !== null}
-              style={controlStyle()}
-              focusVisibleStyle={controlFocusStyle()}
-            >
-              <Icon name="plus" color={C.secondary} />
-            </Button>
-            <Button
+              pressScale="icon"
               accessibilityLabel={tr('Mention a session')}
               onPress={openPicker}
               disabled={!ready() || busy() || pending() !== null}
-              style={controlStyle()}
+              style={{
+                ...composerIconSlot,
+                borderRadius: radius(PILL),
+                backgroundColor: choosing() ? stateLayer('selected') : 'transparent',
+              }}
               focusVisibleStyle={controlFocusStyle()}
             >
-              <Text style={{ ...bodyTextStyle, color: choosing() ? C.accentText : C.secondary }}>
+              <Text
+                style={{
+                  fontSize: fontSizes.body,
+                  fontWeight: fontWeights.medium,
+                  color: choosing() ? C.accentText : C.muted,
+                }}
+              >
                 @
               </Text>
             </Button>
-            <If when={hasBusyTarget()}>
+            <If when={!guest && hasBusyTarget()}>
               <Button
                 accessibilityLabel={
                   delivery() === 'queue' ? tr('Queue delivery') : tr('Steer delivery')
@@ -1558,26 +1646,22 @@ export function RoomComposer(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
+                  height: isTouchIdiom() ? 34 : 26,
+                  paddingHorizontal: 8,
                   borderRadius: radius(PILL),
-                  backgroundColor: delivery() === 'queue' ? C.surface : 'transparent',
-                  borderWidth: lineWidth(),
-                  borderColor: delivery() === 'queue' ? C.accent : C.line,
+                  backgroundColor: delivery() === 'queue' ? stateLayer('selected') : 'transparent',
                 }}
-                surface={delivery() === 'queue' ? 'filled' : 'quiet'}
-                fill={C.surface}
                 focusVisibleStyle={controlFocusStyle()}
               >
                 <Icon
                   name={delivery() === 'queue' ? 'queue' : 'activity'}
-                  size={13}
-                  color={delivery() === 'queue' ? C.accentText : C.secondary}
+                  size={12}
+                  color={delivery() === 'queue' ? C.accentText : C.muted}
                 />
                 <Text
                   style={{
                     ...captionTextStyle,
-                    color: delivery() === 'queue' ? C.accentText : C.secondary,
+                    color: delivery() === 'queue' ? C.accentText : C.muted,
                   }}
                 >
                   {delivery() === 'queue' ? tr('Queue delivery') : tr('Steer delivery')}
@@ -1595,10 +1679,7 @@ export function RoomComposer(props: {
                   : undefined
               }
               style={{
-                width: 34,
-                height: 34,
-                alignItems: 'center',
-                justifyContent: 'center',
+                ...composerIconSlot,
                 borderRadius: radius(PILL),
                 backgroundColor: canSend() ? C.action : stateLayer('hover'),
               }}
@@ -1611,7 +1692,7 @@ export function RoomComposer(props: {
             >
               <If
                 when={busy()}
-                else={<Icon name="send" color={canSend() ? C.onAction : C.muted} />}
+                else={<Icon name="send" size={14} color={canSend() ? C.onAction : C.muted} />}
               >
                 <LoadingIndicator color={C.muted} />
               </If>

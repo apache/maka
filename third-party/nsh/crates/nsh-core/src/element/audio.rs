@@ -507,7 +507,11 @@ async fn decode(
         },
     };
     let (sink, mut events) = crate::audio::channel();
-    executor.act(Action::Audio(AudioAction::Open { command, sink }));
+    executor.act(Action::Audio(AudioAction::Open {
+        command,
+        sink,
+        blob: None,
+    }));
     let unload = || {
         executor.act(Action::Audio(AudioAction::Command(AudioCommand::Unload {
             id,
@@ -706,13 +710,24 @@ impl std::fmt::Debug for AudioPlayer {
     }
 }
 
-/// Makes a player of `src` (a bundled asset, a relative path, `file:` or
-/// `http(s)`), loading nothing until [`AudioPlayer::play`] or
+/// Makes a player of `src` (a bundled asset, a relative path, `file:`,
+/// `data:` or `http(s)`; a `blob:` URL is the TS `AudioPlayer`'s alone),
+/// loading nothing until [`AudioPlayer::play`] or
 /// [`AudioPlayer::preload`]. Its events come from [`AudioPlayer::next`];
 /// the first is [`AudioEvent::Failed`] (and then nothing) when the app's
 /// capabilities do not grant `audio` or the source, or where nothing plays
 /// sound.
 pub fn audio_player(src: &str, settings: PlayerSettings) -> AudioPlayer {
+    audio_player_with(src, settings, None)
+}
+
+/// [`audio_player`] with the media type and bytes of the `blob:` URL `src`,
+/// which only the app's VM resolves.
+pub(crate) fn audio_player_with(
+    src: &str,
+    settings: PlayerSettings,
+    blob: Option<(String, ImageData)>,
+) -> AudioPlayer {
     let executor = executor();
     let id = crate::audio::ids();
     let (sink, events) = crate::audio::channel();
@@ -723,6 +738,7 @@ pub fn audio_player(src: &str, settings: PlayerSettings) -> AudioPlayer {
             settings,
         },
         sink,
+        blob,
     }));
     AudioPlayer {
         id,
@@ -771,8 +787,16 @@ impl AudioPlayer {
         self.settings.get()
     }
 
-    /// Changes its settings (volume and rate clamped to their ranges).
+    /// Changes its settings (volume and rate clamped to their ranges, a NaN
+    /// one taken as the default, as [`Sound::play`] does).
     pub fn set_settings(&self, mut settings: PlayerSettings) {
+        // `f32::clamp` passes NaN through, and a NaN never equals itself.
+        if settings.volume.is_nan() {
+            settings.volume = 1.0;
+        }
+        if settings.rate.is_nan() {
+            settings.rate = 1.0;
+        }
         settings.volume = settings.volume.clamp(0.0, 1.0);
         settings.rate = settings.rate.clamp(0.5, 2.0);
         if settings == self.settings.get() {
@@ -806,6 +830,35 @@ impl Drop for AudioPlayer {
 #[cfg(test)]
 mod tests {
     use super::asset_uri;
+
+    /// A NaN volume or rate is the default, not stored: it would reach the
+    /// platform unclamped and never equal the settings it replaces.
+    #[test]
+    fn nan_settings_are_the_default() {
+        use super::{AudioPlayer, PlayerSettings, Weak};
+        let (_sink, events) = crate::audio::channel();
+        let player = AudioPlayer {
+            id: 0,
+            events,
+            executor: Weak::new(),
+            settings: std::cell::Cell::new(PlayerSettings::default()),
+        };
+        player.set_settings(PlayerSettings {
+            volume: f32::NAN,
+            rate: f32::NAN,
+            ..PlayerSettings::default()
+        });
+        assert_eq!(player.settings(), PlayerSettings::default());
+        player.set_settings(PlayerSettings {
+            volume: 7.0,
+            rate: 0.0,
+            ..PlayerSettings::default()
+        });
+        assert_eq!(
+            (player.settings().volume, player.settings().rate),
+            (1.0, 0.5)
+        );
+    }
 
     #[test]
     fn relative_paths_are_assets() {

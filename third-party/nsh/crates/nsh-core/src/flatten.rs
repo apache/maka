@@ -11,10 +11,20 @@
 //! inserted under another `View` (real or flat), and the batch that creates
 //! it has no item about it other than `Create`, `Insert`, `Remove`,
 //! `Delete`, `Frame`, `Overflow` and `TreeOrder`. Anything else about a flat
-//! node in a later batch (a style, events, props, a command, a move under a
-//! parent that is not a `View`) promotes it first: its view is created and
-//! put in its place, and its real descendants move under it. Promotion is
-//! one way, and moves views: a platform keeps the focus of a moved view.
+//! node in a later batch (a style, events, props, a command) promotes it at
+//! the start of that batch: its view is created and put in its place at the
+//! frames of the batch before, and its real descendants move under it. The
+//! batch's own items follow, so the frames it changes move from where the
+//! views are, as one move each: under a layout animation a view moved after
+//! its frame started animating would lose that animation. A move under a
+//! parent that is not a `View` promotes the node where the move is.
+//! Promotion is one way, and moves views: a platform keeps the focus of a
+//! moved view.
+//!
+//! A node holding a `MenuButton`'s native button is real, or promoted when
+//! the button is mounted later: Android's `Box.addChildrenForAccessibility`
+//! hides that button's siblings from screen readers, as they are the content
+//! it stands for. In the host it would hide the page's other views.
 //!
 //! Hit testing needs nothing: a flat node has no handlers, so a press falls
 //! through to the host as it did through the container. Its `Overflow` area
@@ -30,12 +40,13 @@
 //! the rewritten one. Design and measurements: longbridge/nsh-docs
 //! `dev/android.md`, "Fewer views".
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     geometry::{Bounds, Point, Points, Size},
     mount::{MountBatch, MountItem, ViewKind},
     ops::NodeId,
+    platform::MENU_BUTTON_COMPONENT,
 };
 
 #[derive(Debug)]
@@ -48,15 +59,28 @@ struct Node {
     /// While flat: the `Overflow` area last mounted for it, sent if it is
     /// promoted.
     overflow: Option<Bounds<Points>>,
+    /// The frame last sent for it while real, in its host's coordinates.
+    sent: Option<Bounds<Points>>,
+}
+
+/// What a batch says of a node ([`Flattener::choose`]).
+#[derive(Debug, Default)]
+struct Mention {
+    /// Created in the batch, as this kind.
+    created: Option<ViewKind>,
+    /// Inserted somewhere already: only the first place decides.
+    inserted: bool,
+    /// First inserted where a flat node can be.
+    fits: bool,
+    /// An item other than those a flat node takes is about it.
+    needs_view: bool,
 }
 
 /// Keeps the logical tree of one root's views and rewrites its batches so
 /// layout-only nodes get no native view (module docs).
 #[derive(Debug, Default)]
 pub struct Flattener {
-    nodes: HashMap<NodeId, Node>,
-    /// The frame last sent for a real view, in its host's coordinates.
-    sent: HashMap<NodeId, Bounds<Points>>,
+    nodes: FxHashMap<NodeId, Node>,
 }
 
 impl Flattener {
@@ -92,10 +116,10 @@ impl Flattener {
 
     /// Rewrite `batch` in place for the platform.
     pub fn rewrite(&mut self, batch: &mut MountBatch) {
-        let flat = self.choose(&batch.items);
+        let (flat, around_buttons) = self.choose(&batch.items);
         // A released subtree's children need not leave their parent's list
         // one by one (quadratic for a large one): the parent goes too.
-        let deleting: HashSet<NodeId> = batch
+        let deleting: FxHashSet<NodeId> = batch
             .items
             .iter()
             .filter_map(|i| match i {
@@ -105,37 +129,48 @@ impl Flattener {
             .collect();
         let items = std::mem::take(&mut batch.items);
         let mut out = Vec::with_capacity(items.len());
+        // Before the batch's own items (module docs).
+        for id in items.iter().filter_map(promoted_by).chain(around_buttons) {
+            if self.is_flat(id) {
+                self.promote(id, &mut out);
+            }
+        }
         for item in items {
             self.apply(item, &flat, &deleting, &mut out);
         }
         batch.items = out;
     }
 
-    /// The nodes this batch creates that can be flat.
-    fn choose(&self, items: &[MountItem]) -> HashSet<NodeId> {
-        let mut kinds: HashMap<NodeId, ViewKind> = HashMap::new();
-        let mut disqualified: HashSet<NodeId> = HashSet::new();
-        let mut candidates: HashSet<NodeId> = HashSet::new();
-        let mut inserted: HashSet<NodeId> = HashSet::new();
+    /// The nodes this batch creates that can be flat, and those it inserts
+    /// a `MenuButton`'s native button into, which cannot (module docs).
+    fn choose(&self, items: &[MountItem]) -> (FxHashSet<NodeId>, Vec<NodeId>) {
+        let mut mentions: FxHashMap<NodeId, Mention> = FxHashMap::default();
+        let mut buttons: FxHashSet<NodeId> = FxHashSet::default();
         let mut animating_inserts = false;
         for item in items {
             match item {
+                MountItem::Component { id, name } if **name == *MENU_BUTTON_COMPONENT => {
+                    buttons.insert(*id);
+                }
                 MountItem::Create { id, kind } => {
-                    kinds.insert(*id, *kind);
+                    mentions.entry(*id).or_default().created = Some(*kind);
                 }
                 MountItem::Insert { parent, child, .. } => {
-                    if !inserted.insert(*child) || !kinds.contains_key(child) {
+                    let mention = mentions.entry(*child).or_default();
+                    if std::mem::replace(&mut mention.inserted, true)
+                        || mention.created != Some(ViewKind::View)
+                        || animating_inserts
+                    {
                         continue;
                     }
-                    let parent_kind = kinds
+                    let parent_kind = mentions
                         .get(parent)
-                        .copied()
+                        .and_then(|m| m.created)
                         .or_else(|| self.nodes.get(parent).map(|n| n.kind));
-                    if kinds[child] == ViewKind::View
-                        && parent_kind == Some(ViewKind::View)
-                        && !animating_inserts
+                    if parent_kind == Some(ViewKind::View)
+                        && let Some(mention) = mentions.get_mut(child)
                     {
-                        candidates.insert(*child);
+                        mention.fits = true;
                     }
                 }
                 MountItem::LayoutAnimation(animation) => {
@@ -148,20 +183,35 @@ impl Flattener {
                 | MountItem::TreeOrder(_) => {}
                 other => {
                     if let Some(id) = subject(other) {
-                        disqualified.insert(id);
+                        mentions.entry(id).or_default().needs_view = true;
                     }
                 }
             }
         }
-        candidates.retain(|id| !disqualified.contains(id));
-        candidates
+        let mut around_buttons = Vec::new();
+        if !buttons.is_empty() {
+            for item in items {
+                if let MountItem::Insert { parent, child, .. } = item
+                    && buttons.contains(child)
+                {
+                    mentions.entry(*parent).or_default().needs_view = true;
+                    around_buttons.push(*parent);
+                }
+            }
+        }
+        let flat = mentions
+            .into_iter()
+            .filter(|(_, m)| m.fits && !m.needs_view)
+            .map(|(id, _)| id)
+            .collect();
+        (flat, around_buttons)
     }
 
     fn apply(
         &mut self,
         item: MountItem,
-        flat: &HashSet<NodeId>,
-        deleting: &HashSet<NodeId>,
+        flat: &FxHashSet<NodeId>,
+        deleting: &FxHashSet<NodeId>,
         out: &mut Vec<MountItem>,
     ) {
         match item {
@@ -176,9 +226,9 @@ impl Flattener {
                         children: Vec::new(),
                         frame: None,
                         overflow: None,
+                        sent: None,
                     },
                 );
-                self.sent.remove(&id);
                 if !is_flat {
                     out.push(MountItem::Create { id, kind });
                 }
@@ -201,7 +251,6 @@ impl Flattener {
                 } else {
                     self.detach(id);
                 }
-                self.sent.remove(&id);
                 if let Some(node) = self.nodes.remove(&id) {
                     for child in node.children {
                         if let Some(c) = self.nodes.get_mut(&child) {
@@ -239,14 +288,8 @@ impl Flattener {
                 order.retain(|id| !self.is_flat(*id));
                 out.push(MountItem::TreeOrder(order));
             }
-            other => {
-                if let Some(id) = subject(&other)
-                    && self.is_flat(id)
-                {
-                    self.promote(id, out);
-                }
-                out.push(other);
-            }
+            // A flat node it names was promoted as the batch began.
+            other => out.push(other),
         }
     }
 
@@ -427,10 +470,13 @@ impl Flattener {
             },
             size: frame.size,
         };
-        if !force && self.sent.get(&id) == Some(&placed) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if !force && node.sent == Some(placed) {
             return;
         }
-        self.sent.insert(id, placed);
+        node.sent = Some(placed);
         out.push(MountItem::Frame { id, frame: placed });
     }
 
@@ -482,6 +528,21 @@ impl Flattener {
     }
 }
 
+/// The node an item promotes when that node is flat: the one it is about,
+/// unless the item is one a flat node takes (module docs).
+fn promoted_by(item: &MountItem) -> Option<NodeId> {
+    match item {
+        MountItem::Create { .. }
+        | MountItem::Insert { .. }
+        | MountItem::Remove { .. }
+        | MountItem::Delete { .. }
+        | MountItem::Frame { .. }
+        | MountItem::Overflow { .. }
+        | MountItem::TreeOrder(_) => None,
+        other => subject(other),
+    }
+}
+
 /// The view an item is about, for the items that name one.
 fn subject(item: &MountItem) -> Option<NodeId> {
     use MountItem as M;
@@ -492,6 +553,8 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::Remove { id }
         | M::Delete { id }
         | M::Frame { id, .. }
+        | M::FrameFrom { id, .. }
+        | M::FrameContent { id, .. }
         | M::Overflow { id, .. }
         | M::ViewStyle { id, .. }
         | M::Text { id, .. }

@@ -196,6 +196,26 @@ impl PreparedAgentSend {
         }
         Ok(queued)
     }
+
+    pub(super) fn execute_for_bot_choice(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> Result<(Prepared<maka_agent_state::queue::QueueCommit>, bool), StoreError> {
+        self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
+        let (mut queued, steered) = self.queue.execute_for_bot_choice(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
+        if let Some(completion) = &self.completion {
+            let registered = completion.execute(connection)?;
+            queued.changed |= registered.changed;
+            queued.notification = queued.notification.combine(registered.notification);
+        }
+        Ok((queued, steered))
+    }
 }
 
 impl Statement for PreparedAgentSend {
@@ -364,15 +384,19 @@ impl Owner {
         if selection.is_none()
             && let Some(caller) = parent.identity.agent()
         {
-            selection = self
-                .return_route(caller)
-                .await
-                .ok()
-                .map(|route| route.backend.preference());
+            selection = if caller.is_automation() {
+                self.automation_backend(&caller.session_id).await?
+            } else {
+                self.return_route(caller)
+                    .await
+                    .ok()
+                    .map(|route| route.backend.preference())
+            };
         }
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
         let (model, executor, input_modalities) = match selection {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
@@ -383,6 +407,7 @@ impl Owner {
                     self.catalog.clone(),
                     self.credentials.clone(),
                     ModelSelection {
+                        host_root_id,
                         connection_id,
                         model_id,
                         service_tier,
@@ -416,10 +441,8 @@ impl Owner {
         let running_external_cli = executor
             .as_ref()
             .is_some_and(|executor| is_external_selection(&executor.selection));
-        if !running_external_cli
-            && let Some(native_access) = mcp_configuration.native_access_before_external
-        {
-            mcp_configuration.permissions.access = native_access;
+        if !running_external_cli {
+            Owner::apply_native_access(&mut mcp_configuration);
         }
         let mcp_floor = self
             .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
@@ -499,35 +522,30 @@ impl Owner {
         } else {
             None
         };
-        let prompt_tools: Option<Vec<String>> = allowed_tools.as_ref().map(|tools| {
-            if automatic_memory_epoch.is_some() {
-                tools.clone()
-            } else {
-                let excluded: Vec<&str> = self.memory_extraction_tool_names().collect();
-                tools
-                    .iter()
-                    .filter(|name| !excluded.contains(&name.as_str()))
-                    .cloned()
-                    .collect()
-            }
-        });
+        let core = if is_bot {
+            bot::bot_prompt(
+                language,
+                allowed_tools.as_deref().unwrap_or_default(),
+                input_modalities,
+            )
+        } else {
+            bot::ordinary_prompt(
+                language,
+                &self.settings,
+                allowed_tools.as_deref(),
+                self.settings.bot && self.inherits_bot_history(id).await?,
+            )
+        };
         let behavior = self
-            .bot_behavior(
-                id,
-                self.capture_behavior(
-                    (!host_bridge).then_some(&session.configuration.workspace),
-                    Some(&session.configuration.workspace),
-                    &snapshot,
-                    language,
-                    session.configuration.applied_role.as_ref(),
-                    session.configuration.system_prompt.as_deref(),
-                    advertise_roles,
-                )
-                .await?,
+            .capture_behavior(
+                core,
+                (!host_bridge).then_some(&session.configuration.workspace),
+                Some(&session.configuration.workspace),
                 &snapshot,
                 language,
-                prompt_tools.as_deref(),
-                input_modalities,
+                session.configuration.applied_role.as_ref(),
+                session.configuration.system_prompt.as_deref(),
+                advertise_roles,
             )
             .await?;
         let memory = match pinned {
@@ -596,16 +614,22 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?
         {
+            if input.on_complete.is_some()
+                && parent
+                    .identity
+                    .agent()
+                    .is_some_and(|source| source.is_automation())
+            {
+                self.completion_request(parent, &input.session_id, input.on_complete)
+                    .await?;
+            }
             return self.send_room(input, operation, parent).await;
         }
         if !input.mentions.is_empty() || input.reply_to.is_some() {
             return Err("agent_room_message_required".into());
         }
         let key = self.send_key(operation, &input.session_id);
-        match self
-            .prepare_user_send(input, &key, operation, parent)
-            .await?
-        {
+        match box_future(|| self.prepare_user_send(input, &key, operation, parent)).await? {
             PreparedSend::Returned(value) => Ok(NativeMutation::Returned(value)),
             PreparedSend::Ready { value, statement } => {
                 let revision = statement
@@ -624,25 +648,40 @@ impl Owner {
 
     pub(super) async fn prepare_user_send(
         self: &Arc<Self>,
+        input: Send,
+        key: &str,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        parent: &maka_capabilities::call::Scope,
+    ) -> Result<PreparedSend, String> {
+        self.prepare_user_send_with_display_text(input, None, key, operation, parent)
+            .await
+    }
+
+    pub(super) async fn prepare_user_send_with_display_text(
+        self: &Arc<Self>,
         mut input: Send,
+        display_text: Option<String>,
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
     ) -> Result<PreparedSend, String> {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
+        message.display_text = display_text.filter(|text| !text.trim().is_empty());
         message.quotes = (!input.quotes.is_empty()).then(|| std::mem::take(&mut input.quotes));
         message.stage_context = input.stage_context.take();
         let copy_prefix = format!("{}_send_att", self.operation_id(operation));
         let artifacts = self.durable.artifacts();
-        let (attachments, _, copies) = Box::pin(self.prepare_message_attachments(
-            &input.session_id,
-            std::mem::take(&mut input.attachments),
-            parent,
-            &copy_prefix,
-            now(),
-            &artifacts,
-            false,
-        ))
+        let (attachments, _, copies) = box_future(|| {
+            self.prepare_message_attachments(
+                &input.session_id,
+                std::mem::take(&mut input.attachments),
+                parent,
+                &copy_prefix,
+                now(),
+                &artifacts,
+                false,
+            )
+        })
         .await?;
         message.attachments = attachments;
         let prepared_copies = if copies.is_empty() {
@@ -662,7 +701,7 @@ impl Owner {
             None => None,
         };
         let mut prepared =
-            Box::pin(self.prepare_agent_send(input, message, origin, key, operation, parent))
+            box_future(|| self.prepare_agent_send(input, message, origin, key, operation, parent))
                 .await?;
         if let PreparedSend::Ready { statement, .. } = &mut prepared {
             statement.copies = prepared_copies;
@@ -704,7 +743,19 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let delivery = delivery.unwrap_or(SendDelivery::Steer);
+        let delivery = if self.bot.is(&id) {
+            match origin {
+                Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }) => {
+                    SendDelivery::Queue
+                }
+                Some(MessageOrigin::Session { .. }) if self.settings.bot => {
+                    delivery.unwrap_or(SendDelivery::Queue)
+                }
+                _ => delivery.unwrap_or(SendDelivery::Steer),
+            }
+        } else {
+            delivery.unwrap_or(SendDelivery::Steer)
+        };
         if !unprepared.has_content() {
             return Err("agent_message_invalid".into());
         }
@@ -740,7 +791,9 @@ impl Owner {
                 }));
             }
         }
-        if latest.as_ref().is_some_and(|view| view.blocks_followup()) {
+        if let Some(view) = &latest
+            && self.followup_blocked(view).await?
+        {
             return Ok(PreparedSend::Returned(SendResult::Rejected {
                 session_id: id,
                 reason: SendRejection::OriginalOperationUnsettled,
@@ -794,9 +847,10 @@ impl Owner {
         } else {
             PinCapture::NewRun
         };
-        let mut basis = match self
-            .capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
-            .await
+        let mut basis = match box_future(|| {
+            self.capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
+        })
+        .await
         {
             Ok(basis) => basis,
             Err(error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable)) => {
@@ -918,7 +972,9 @@ impl Owner {
                     }));
                 }
             }
-            if latest.as_ref().is_some_and(|view| view.blocks_followup()) {
+            if let Some(view) = &latest
+                && self.followup_blocked(view).await?
+            {
                 return Ok(PreparedSend::Returned(SendResult::Rejected {
                     session_id: id,
                     reason: SendRejection::OriginalOperationUnsettled,

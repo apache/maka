@@ -1042,6 +1042,22 @@ fn frontmatter() {
     assert_eq!(blocks(source)[0], Block::Rule);
 }
 
+/// Front matter that nothing closes is a rule and the Markdown after it, as
+/// without the option.
+#[test]
+fn frontmatter_that_nothing_closes() {
+    for source in ["---\n   1. item\n> # Head", "---\ntext\n- a\n- b"] {
+        let doc = Parser::new()
+            .options(MarkdownOptions {
+                frontmatter: true,
+                ..options()
+            })
+            .markdown(source);
+        assert_eq!(doc.blocks[0], Block::Rule, "{source:?}");
+        assert_eq!(doc.blocks, blocks(source), "{source:?}");
+    }
+}
+
 #[test]
 fn html_in_markdown() {
     let doc = md("Press <kbd>Ctrl</kbd> + <b>x</b>, E=mc<sup>2</sup><br>next");
@@ -1526,6 +1542,35 @@ fn streamed_markers_never_flash_empty_items_or_headings() {
 }
 
 #[test]
+fn streamed_heading_markers_never_flash_empty_headings() {
+    // `#` markers alone: no heading until its text arrives, then the
+    // heading of their level, after a paragraph and after a closed fence.
+    for (source, level) in [("Intro\n\n### Title", 3), ("```\ncode\n```\n## Title", 2)] {
+        for (prefix, doc) in streamed_prefixes(source) {
+            let headings: Vec<_> = doc
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Heading { level, content, .. } => Some((*level, content.len())),
+                    _ => None,
+                })
+                .collect();
+            let expected = if prefix.contains("# T") {
+                vec![(level, 1)]
+            } else {
+                vec![]
+            };
+            assert_eq!(headings, expected, "{prefix:?}: {doc:?}");
+        }
+    }
+    // Finished, CommonMark as written.
+    assert!(matches!(
+        &blocks("###")[..],
+        [Block::Heading { level: 3, content, .. }] if content.is_empty()
+    ));
+}
+
+#[test]
 fn streamed_fences_never_flash_empty_code_or_their_closer() {
     // A fence's info string and its closer being typed: no block of code
     // before its opening line ends, and no backtick of the closer in the
@@ -1670,6 +1715,82 @@ fn deep_nesting_past_the_bound_is_read_as_text() {
             // `markdown-rs` takes seconds to parse them this deep).
             let doc = md(&format!("{}deep", "> - ".repeat(2_500)));
             assert!(format!("{doc:?}").contains("deep"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A wide header does not fill every row with as many empty cells.
+#[test]
+fn rows_far_shorter_than_the_header_stay_short() {
+    let table = |columns: usize, rows: usize| {
+        let source = format!(
+            "{}\n{}\n{}",
+            "|a".repeat(columns),
+            "|-".repeat(columns),
+            "|b|\n".repeat(rows)
+        );
+        let [Block::Table(table)] = &blocks(&source)[..] else {
+            panic!("one table");
+        };
+        table.clone()
+    };
+    assert_eq!(table(3, 1).rows[0].len(), 3);
+    assert_eq!(table(65, 1).rows[0].len(), 65);
+    let wide = table(1_000, 1_000);
+    assert_eq!(wide.columns(), 1_000);
+    assert!(wide.rows.iter().all(|row| row.len() == 1));
+}
+
+/// Containers inside others, and lines of a tag that is text each starting
+/// the next, are read to a depth: past it they are text, on the stack of a
+/// small thread too.
+#[test]
+fn deep_containers_and_unknown_tags_are_read_as_text() {
+    fn depth(blocks: &[Block]) -> usize {
+        blocks
+            .iter()
+            .map(|b| match b {
+                Block::Custom(node) => 1 + depth(&node.children),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let notes = Parser::new().extension(MarkdownExtension::container("note", "note"));
+            let nested = |n: usize| {
+                let fences = |i: usize| ":".repeat(3 + n - i);
+                let open: String = (0..n).map(|i| format!("{}note\n", fences(i))).collect();
+                let close: String = (0..n).rev().map(|i| fences(i) + "\n").collect();
+                format!("{open}deep\n{close}after\n")
+            };
+            for (n, read) in [(3, 3), (32, 32), (40, 32)] {
+                let doc = notes.markdown(&nested(n));
+                assert_eq!(depth(&doc.blocks), read, "{n}");
+                assert!(format!("{doc:?}").contains("deep"), "{n}");
+                assert_eq!(doc.blocks.last(), Some(&p(vec![t("after")])), "{n}");
+            }
+            let doc = notes.markdown(&":::note\n".repeat(5_000));
+            assert_eq!(depth(&doc.blocks), 32);
+
+            // The levels of both count together.
+            let mixed = format!("{}<x>\n", ":::note\n".repeat(20)).repeat(20);
+            assert!(depth(&notes.markdown(&mixed).blocks) <= 32);
+
+            let headings = |n: usize| {
+                let blocks = blocks(&"<x>\n# a\n".repeat(n));
+                let read = |b: &&Block| matches!(b, Block::Heading { .. });
+                (blocks.iter().filter(read).count(), blocks.len())
+            };
+            assert_eq!(headings(10), (10, 20));
+            let (read, all) = headings(500);
+            assert!((20..=32).contains(&read), "{read}");
+            // The rest is one paragraph, as written.
+            assert_eq!(all, 2 * read + 1);
         })
         .unwrap()
         .join()
@@ -2468,4 +2589,11 @@ fn markdown_inside_an_aligned_div_takes_its_alignment() {
             a("After.", ColumnAlign::None),
         ]
     );
+}
+
+/// Text `markdown-rs` panics on is shown as it is.
+#[test]
+fn a_text_the_parser_fails_on_is_shown_as_its_source() {
+    let source = "- | a |\n  | --- |\n- <";
+    assert_eq!(blocks(source), [p(vec![t("- | a |   | --- | - <")])]);
 }

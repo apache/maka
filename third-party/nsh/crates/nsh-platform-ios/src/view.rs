@@ -6,7 +6,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use nsh_engine::{App, Bundle, Root};
+use nsh_engine::{App, AppError, AppErrorKind, Bundle, Root};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_core_foundation::CGRect;
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
@@ -29,8 +29,10 @@ pub(crate) struct Inner {
     state: RefCell<State>,
 }
 
-/// Receives fatal app errors.
+/// Receives the app's errors as text.
 type ErrorHandler = Rc<dyn Fn(&str)>;
+/// Receives the app's errors with their parts.
+type AppErrorHandler = Rc<dyn Fn(&AppError)>;
 
 struct State {
     surface: Option<Surface>,
@@ -42,6 +44,7 @@ struct State {
     /// Font files the embedding app registers.
     fonts: Vec<Vec<u8>>,
     on_error: Option<ErrorHandler>,
+    on_app_error: Option<AppErrorHandler>,
     /// URLs opened ([`AppView::open_url`]) before any app was loaded.
     urls: Vec<String>,
     #[cfg(feature = "dev")]
@@ -69,6 +72,7 @@ impl AppView {
                     host_tokens: None,
                     fonts: Vec::new(),
                     on_error: None,
+                    on_app_error: None,
                     urls: Vec::new(),
                     #[cfg(feature = "dev")]
                     dev: None,
@@ -208,6 +212,13 @@ impl AppView {
         }
     }
 
+    /// Where the apps this view loads keep their data
+    /// ([`SurfaceOptions::support_dir`]).
+    #[cfg(feature = "embed")]
+    pub(crate) fn support_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.state.borrow().options.support_dir.clone()
+    }
+
     /// The directory the storage (`nsh/storage`) of the apps this view loads
     /// is kept in (`storage.json` in it), overriding each app's own in
     /// [`SurfaceOptions::support_dir`] (`None`: theirs). A change applies from
@@ -215,6 +226,23 @@ impl AppView {
     pub fn set_storage_directory(&self, dir: Option<std::path::PathBuf>) {
         if self.inner.state.borrow().options.storage != dir {
             self.reconfigure(|options| options.storage = dir);
+        }
+    }
+
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    ///
+    /// [`Appearance::Light`]: nsh_core::platform::Appearance::Light
+    /// [`Appearance::Dark`]: nsh_core::platform::Appearance::Dark
+    /// [`Appearance::System`]: nsh_core::platform::Appearance::System
+    pub fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        crate::system::set_host_appearance(appearance, &self.inner.container);
+        if let Some(surface) = &self.inner.state.borrow().surface {
+            surface.host_appearance_changed();
         }
     }
 
@@ -234,6 +262,21 @@ impl AppView {
     /// system's again.
     pub fn set_font_scale(&self, scale: Option<f32>) {
         self.set_host(|host| host.font_scale = scale);
+    }
+
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        self.set_host(|host| host.ui_scale = Some(scale));
     }
 
     /// The embedding app's theme overrides: a theme file of shadcn/ui's
@@ -284,11 +327,21 @@ impl AppView {
         self.inner.reconfigure(change);
     }
 
-    /// Receives fatal app errors (bundle failed to load, uncaught JS
-    /// exceptions) on the main thread. They are always logged; development
-    /// builds also show them over the app.
+    /// Receives the app's errors as text (the bundle failed to load, an
+    /// uncaught JS exception, which the app outlives, a stopped VM) on the
+    /// main thread. They are always logged; development builds also show
+    /// them over the app. [`AppView::on_app_error`] tells them apart.
     pub fn set_error_handler(&self, handler: impl Fn(&str) + 'static) {
         self.inner.state.borrow_mut().on_error = Some(Rc::new(handler));
+    }
+
+    /// Receives the app's errors with their parts on the main thread: what
+    /// went wrong ([`AppError::kind`]; [`AppError::is_fatal`] when the app
+    /// cannot go on, where a host falls back to another build), the message
+    /// and the stack. A handler of [`AppView::set_error_handler`] hears the
+    /// same errors, first. The handler may load another app in this view.
+    pub fn on_app_error(&self, handler: impl Fn(&AppError) + 'static) {
+        self.inner.state.borrow_mut().on_app_error = Some(Rc::new(handler));
     }
 
     /// Loads bundles from a `nsh dev` server (`ws://host:port/ws`) and
@@ -339,7 +392,8 @@ impl Inner {
                 drop(state);
                 let message = format!("failed to start the engine: {err}");
                 log::error!("{message}");
-                return Rc::clone(this).report_error(&message);
+                let error = AppError::new(AppErrorKind::Load, &message);
+                return Rc::clone(this).report(&error);
             }
         };
         surface.view().setAutoresizingMask(
@@ -351,9 +405,9 @@ impl Inner {
         #[cfg(feature = "dev")]
         surface.set_test_model(state.test_model.clone());
         let weak: Weak<Inner> = Rc::downgrade(this);
-        surface.set_error_handler(move |message| {
+        surface.on_app_error(move |error| {
             if let Some(inner) = weak.upgrade() {
-                inner.report_error(message);
+                inner.report(error);
             }
         });
         #[cfg(feature = "dev")]
@@ -412,19 +466,38 @@ impl Inner {
         self.state.borrow().surface.as_ref()?.with_mounter(f)
     }
 
+    /// Whether `nsh test` drives the apps this view runs.
+    #[cfg(feature = "dev")]
+    pub(crate) fn tested(&self) -> bool {
+        self.state.borrow().test_model.is_some()
+    }
+
+    /// The channel with the apps this view runs ([`AppView::host`]).
+    #[cfg(feature = "dev")]
+    pub(crate) fn host(&self) -> nsh_engine::HostChannel {
+        self.state.borrow().options.host.clone()
+    }
+
     #[cfg(feature = "dev")]
     pub(crate) fn dev(&self) -> std::cell::Ref<'_, Option<crate::dev::DevSession>> {
         std::cell::Ref::map(self.state.borrow(), |s| &s.dev)
     }
 
-    fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
+        let message = error.to_string();
+        // Handlers may configure or reload this same view: neither runs
+        // while the state is borrowed.
         let handler = self.state.borrow().on_error.clone();
         if let Some(handler) = handler {
-            handler(message);
+            handler(&message);
+        }
+        let handler = self.state.borrow().on_app_error.clone();
+        if let Some(handler) = handler {
+            handler(error);
         }
         #[cfg(feature = "dev")]
         if let Some(dev) = &self.state.borrow().dev {
-            dev.show_error(&self.container, "Uncaught error", message);
+            dev.show_error(&self.container, "Uncaught error", &message);
         }
     }
 }

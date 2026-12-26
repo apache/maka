@@ -59,7 +59,8 @@ crates/
                        Blob / FormData, URL, encoding, events), native classes; the standard modules' VM side (`standard/`:
                        the catalog and its loader, LLRT's `buffer` / `crypto` / `path` / `url` / `zlib`, `console`,
                        the globals `WebSocket`, `process` and `nextTick`); the TypeScript declarations of all of it
-                       (`declarations.rs`, from the declaration next to each export and spec)
+                       (`declarations.rs`, from the declaration next to each export and spec) and the rules that
+                       compare two surfaces (`surface.rs`, shared by `nsh-compat` and `nsh compat`)
   nsh-engine/          Engine thread: drives nsh-js + nsh-core and hands one MountBatch per frame to the platform;
                        feature `shader`: the native backends' shader renderer (`shader.rs`: shader views' WGSL rendered with
                        wgpu offscreen, read back asynchronously, never blocking the main thread; docs/dev/shaders.md), and
@@ -70,10 +71,10 @@ crates/
   nsh-updater/          App self-update: manifests and their signatures, verified downloads, replacing the installed app on the desktop (docs/dev/updater.md); `nsh-core`'s `runtime/updater.rs` is its JS face, `nsh/updater`
   nsh-extra/           NSH's official modules, an nshm apps install with `nsh add nsh-extra --features <name>`: one Cargo feature
                        per module (`camera`: `Camera`, photos from the system's camera on iOS and Android; `location`: `Location`, the
-                       device's position on macOS, iOS and the web; `photos`:
+                       device's position on macOS, iOS, Android, Windows and the web; `photos`:
                        `Photos`, the recent photos of the user's library on iOS; `push`: `Push`,
                        remote notifications on iOS and, through a push service's binding, Android; `share`: `Share`,
-                       the system's share sheet on iOS, Android, macOS and the web; `speech`:
+                       the system's share sheet on iOS, Android, macOS, Windows and the web; `speech`:
                        `Speech`, speech recognized as the user talks on macOS, iOS, Android, Windows and the web), its code in
                        `src/<name>/` on the platform crates' extension points, what the packaged app needs under
                        `[package.metadata.nsh.features.<name>]` (merged into packages by `nsh-cli`'s `module_meta.rs`)

@@ -215,9 +215,37 @@ impl RequestBinding for ImageGenBinding {
                 .runtime_policy()
                 .await
                 .map_err(|_| ToolError::Failed("settings_store_unavailable".into()))?;
+            let mut remote_host_root_id: Option<String> = None;
             let resolved = match &policy.policy.image_generation {
                 ImageGenerationPolicy::Disabled => None,
-                ImageGenerationPolicy::Target { connection_id, .. } => {
+                ImageGenerationPolicy::Target {
+                    host_root_id: Some(root_id),
+                    connection_id,
+                    model_id,
+                } => {
+                    remote_host_root_id = Some(root_id.clone());
+                    Some(ImageCandidate {
+                        connection_id: connection_id.clone(),
+                        connection_name: owner
+                            .remote_inference
+                            .peer_name(root_id)
+                            .unwrap_or_else(|| root_id.clone()),
+                        provider_package_id: "remote".into(),
+                        provider_name: "remote".into(),
+                        model_id: model_id.clone(),
+                        display_name: model_id.clone(),
+                        wire: maka_providers::image_generation::ImageWire::OpenAiImages,
+                        supports_edits: true,
+                        supports_mask: true,
+                        supports_quality: true,
+                        supports_background: true,
+                    })
+                }
+                ImageGenerationPolicy::Target {
+                    host_root_id: None,
+                    connection_id,
+                    ..
+                } => {
                     let catalog = owner
                         .configuration
                         .model_catalog(Some(connection_id))
@@ -307,6 +335,7 @@ impl RequestBinding for ImageGenBinding {
                     owner,
                     access,
                     candidate,
+                    remote_host_root_id,
                 })),
                 None => BoundTool::Unavailable,
             };
@@ -320,6 +349,7 @@ struct BoundGenerator {
     owner: Arc<Owner>,
     access: Arc<RunAccess>,
     candidate: ImageCandidate,
+    remote_host_root_id: Option<String>,
 }
 
 impl ToolPreparer for BoundGenerator {
@@ -337,6 +367,7 @@ impl ToolPreparer for BoundGenerator {
         let owner = self.owner.clone();
         let access = self.access.clone();
         let candidate = self.candidate.clone();
+        let remote_host_root_id = self.remote_host_root_id.clone();
         Box::pin(async move {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
@@ -381,6 +412,7 @@ impl ToolPreparer for BoundGenerator {
                 owner,
                 access,
                 candidate,
+                remote_host_root_id,
                 session_id: context.execution.session_id,
                 origin: context.call.origin,
                 prompt: parsed.prompt,
@@ -403,6 +435,7 @@ struct ExecuteGenerateImage {
     owner: Arc<Owner>,
     access: Arc<RunAccess>,
     candidate: ImageCandidate,
+    remote_host_root_id: Option<String>,
     session_id: String,
     origin: ToolOrigin,
     prompt: String,
@@ -449,19 +482,41 @@ impl ExecuteGenerateImage {
                 None => None,
             };
 
-            let response = invoke_with_refresh(
-                &self.owner,
-                &self.candidate,
-                &self.session_id,
-                &self.prompt,
-                ref_bytes,
-                mask_bytes,
-                self.aspect_ratio,
-                self.quality,
-                self.background,
-                &cancellation,
-            )
-            .await?;
+            let response = if let Some(host_root_id) = self.remote_host_root_id.as_deref() {
+                let router = self.owner.remote_inference.router().ok_or_else(|| {
+                    ToolError::Failed("remote host routing is unavailable".into())
+                })?;
+                let (_meta, response) = crate::remote_inference::model::generate_remote_image(
+                    &router,
+                    host_root_id,
+                    &self.candidate.connection_id,
+                    &self.candidate.model_id,
+                    &self.prompt,
+                    ref_bytes,
+                    mask_bytes,
+                    self.aspect_ratio,
+                    self.quality,
+                    self.background,
+                    &cancellation,
+                )
+                .await
+                .map_err(ToolError::Failed)?;
+                response
+            } else {
+                invoke_with_refresh(
+                    &self.owner,
+                    &self.candidate,
+                    &self.session_id,
+                    &self.prompt,
+                    ref_bytes,
+                    mask_bytes,
+                    self.aspect_ratio,
+                    self.quality,
+                    self.background,
+                    &cancellation,
+                )
+                .await?
+            };
 
             let mut saved_path_str = None;
             if let Some(rel_path) = self.output_path.as_ref()
@@ -545,6 +600,67 @@ struct OAuthRetry {
     definition: Arc<Definition>,
     connection: Connection,
     network: maka_network::Policy,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_local(
+    owner: &Arc<Owner>,
+    connection_id: &str,
+    model_id: &str,
+    session_id: &str,
+    prompt: &str,
+    reference_images: Vec<ImageInputBytes>,
+    mask: Option<ImageInputBytes>,
+    aspect_ratio: Option<AspectRatio>,
+    quality: Option<ImageQuality>,
+    background: Option<ImageBackground>,
+    cancellation: &CancellationToken,
+) -> Result<
+    (
+        ImageCandidate,
+        maka_model::image_generation::ImageGenerationResponse,
+    ),
+    String,
+> {
+    let catalog = owner
+        .configuration
+        .model_catalog(Some(connection_id))
+        .await
+        .map_err(|_| "settings_store_unavailable".to_owned())?;
+    let snapshot = owner
+        .catalog
+        .snapshot
+        .read()
+        .await
+        .clone()
+        .map_err(|e| e.to_string())?;
+    let policy = ImageGenerationPolicy::Target {
+        host_root_id: None,
+        connection_id: connection_id.to_owned(),
+        model_id: model_id.to_owned(),
+    };
+    let candidate = maka_providers::image_generation::resolve(
+        &policy,
+        &catalog.connections,
+        None,
+        Some(&snapshot),
+    )
+    .ok_or_else(|| format!("image generation model '{model_id}' is unavailable on this Host"))?;
+    let response = invoke_with_refresh(
+        owner,
+        &candidate,
+        session_id,
+        prompt,
+        reference_images,
+        mask,
+        aspect_ratio,
+        quality,
+        background,
+        cancellation,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    Ok((candidate, response))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1103,10 +1219,12 @@ mod tests {
                 sandbox: maka_sandbox::Sandbox::Disabled,
                 approval: maka_sandbox::Approval::Never,
             },
+            host_capabilities: Default::default(),
             network_approval_ceiling: None,
             filesystem_approval_ceiling: None,
             backend: BackendSpec::Executor {
                 selection: executor::Selection {
+                    host_root_id: None,
                     executor: "fixture".into(),
                     settings: Default::default(),
                 },
@@ -1396,10 +1514,12 @@ mod tests {
                 sandbox: maka_sandbox::Sandbox::Disabled,
                 approval: maka_sandbox::Approval::Never,
             },
+            host_capabilities: Default::default(),
             network_approval_ceiling: None,
             filesystem_approval_ceiling: None,
             backend: BackendSpec::Executor {
                 selection: executor::Selection {
+                    host_root_id: None,
                     executor: "fixture".into(),
                     settings: Default::default(),
                 },

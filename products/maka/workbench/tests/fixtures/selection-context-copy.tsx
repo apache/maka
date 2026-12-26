@@ -32,17 +32,14 @@ import {
 import { Input } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
+import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
 import { SideNotes } from '../../app/SideQuestionCard';
-import {
-  canAskDraftQuotes,
-  isRunningQuote,
-  resolveDraftQuotesAnchor,
-} from '../../app/sideQuestionAnchors';
+import { isRunningQuote } from '../../app/sideQuestionAnchors';
 import { DraftQuotes } from '../../../../../plugins/agent/composer/ui/DraftQuotes';
 import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
@@ -82,8 +79,7 @@ const ROOM_PLAIN_TEXT =
   'Room one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty';
 const ROOM_AGENT_TEXT =
   'Agent **bold** mercury venus earth mars jupiter saturn uranus neptune pluto ceres eris haumea makemake mercury venus earth mars jupiter saturn uranus neptune';
-const BOT_TEXT =
-  'Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango nectarine orange papaya quince raspberry strawberry tangerine';
+const BOT_TEXT = 'Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
@@ -280,20 +276,6 @@ mount(() => {
   const botActionState = signal('idle');
   const botOpenedSide = signal('none');
   const botDraftQuotes = signal<QuoteRef[]>([]);
-  const botAnchorRows = [
-    {
-      position: { kind: 'live' as const, sequence: 1, fact: 'bf1', itemIndex: 0 },
-      field: 'body',
-      turnId: 't0',
-      messageId: 'u0',
-    },
-    {
-      position: { kind: 'live' as const, sequence: 2, fact: 'bf2', itemIndex: 0 },
-      field: 'tool_result',
-      turnId: 't1',
-      messageId: 'b1',
-    },
-  ];
   const botSideQuestions = [
     {
       id: 'side-matched',
@@ -317,6 +299,7 @@ mount(() => {
   const readingMode = signal<'chat' | 'trajectory'>('chat');
   const quickQaEnabled = signal(true);
   const rejectQuickQaOpen = signal(false);
+  const slowNextSample = signal(false);
   const launcherOpened = signal(false);
   const launcherActiveEntry = signal<string | null>(null);
   const launcherCloseCount = signal(0);
@@ -324,8 +307,11 @@ mount(() => {
   const quickQaPanel = signal<{ id: number; viewId: string; params?: unknown } | null>(null);
   const quickQaHandle = signal<QuickToolHandle | null>(null);
   const lastSamplePrompt = signal('none');
+  const lastSampleSystemKind = signal('none');
+  const lastSampleLang = signal('none');
   const staleCancelled = signal(false);
   const completedSamples = signal(0);
+  const hotReloads = signal(0);
   let releaseSlowStream: (() => void) | null = null;
 
   const agentService: UiService = {
@@ -354,10 +340,29 @@ mount(() => {
     },
     beginMutation: async (method: string, input: unknown) => {
       if (method !== 'sample') throw new Error('unexpected beginMutation: ' + method);
-      const payload = input as { messages?: Array<{ role: string; content: string }> };
+      const payload = input as {
+        system?: string;
+        messages?: Array<{ role: string; content: string }>;
+      };
       const last = payload.messages?.at(-1)?.content ?? '';
       lastSamplePrompt.set(last.replace(/\n/g, '|'));
-      const isSlow = last.includes('Slow question');
+      const system = payload.system ?? '';
+      lastSampleSystemKind.set(
+        system.includes('selected this text for a quick lookup')
+          ? 'selection'
+          : system.includes("Answer the user's question")
+            ? 'default'
+            : 'other',
+      );
+      lastSampleLang.set(
+        system.includes('Respond in Simplified Chinese (zh-CN).')
+          ? 'zh-CN'
+          : system.includes('Respond in English')
+            ? 'en'
+            : 'default',
+      );
+      const isSlow = slowNextSample() || last.includes('Slow question');
+      if (slowNextSample()) slowNextSample.set(false);
       let step = 0;
       return {
         cancel() {
@@ -433,25 +438,28 @@ mount(() => {
     },
   };
 
-  const quickQaModule = activateQuickQa({
-    services: { agent: [agentService] },
-    application: {
-      query: host.query,
-      mutation: async () => ({ reply: {} }),
-      beginMutation: async () => {
-        throw new Error('unused');
-      },
-      subscribe: async () => {
-        throw new Error('unused');
-      },
-    } as never,
-  } as never);
-  const quickQaToolExport = quickQaModule.exports.tool as {
-    render(props: { input: QuickToolInput }): JSX.Element;
+  const activateQuickQaExports = () => {
+    const mod = activateQuickQa({
+      services: { agent: [agentService] },
+      application: {
+        query: host.query,
+        mutation: async () => ({ reply: {} }),
+        beginMutation: async () => {
+          throw new Error('unused');
+        },
+        subscribe: async () => {
+          throw new Error('unused');
+        },
+      } as never,
+    } as never);
+    return {
+      tool: mod.exports.tool as { render(props: { input: QuickToolInput }): JSX.Element },
+      panel: mod.exports.question as { render(props: { input: QuickPanelInput }): JSX.Element },
+    };
   };
-  const quickQaPanelExport = quickQaModule.exports.question as {
-    render(props: { input: QuickPanelInput }): JSX.Element;
-  };
+  const initialExports = activateQuickQaExports();
+  const quickQaToolExport = initialExports.tool;
+  let quickQaPanelExport = initialExports.panel;
   const closeLauncher = () => {
     quickQaPanel.set(null);
     launcherOpened.set(false);
@@ -600,7 +608,7 @@ mount(() => {
               }),
             );
           } else {
-            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Maka' }));
+            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Baka' }));
           }
         }
         return resolved;
@@ -618,9 +626,9 @@ mount(() => {
 
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
+        <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
         <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
           <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
-          <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
           <Button
             accessibilityLabel="Toggle bot side notes"
             onPress={() => botShowSideNotes.set(!botShowSideNotes())}
@@ -648,9 +656,9 @@ mount(() => {
         </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
-          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
+          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|reloads=${hotReloads()}|system=${lastSampleSystemKind()}|lang=${lastSampleLang()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
         </View>
-        <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           <Button
             accessibilityLabel="Switch session"
             onPress={() => activeSession.set(activeSession() === 's1' ? 's2' : 's1')}
@@ -682,6 +690,18 @@ mount(() => {
           >
             <Text>Toggle reject open</Text>
           </Button>
+          <Button accessibilityLabel="Arm slow stream" onPress={() => slowNextSample.set(true)}>
+            <Text>Arm slow stream</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Switch locale zh-CN"
+            onPress={() => currentLocale.set('zh-CN')}
+          >
+            <Text>zh-CN</Text>
+          </Button>
+          <Button accessibilityLabel="Switch locale en" onPress={() => currentLocale.set('en')}>
+            <Text>en</Text>
+          </Button>
           <Button
             accessibilityLabel="Show QA history"
             onPress={() => {
@@ -701,6 +721,18 @@ mount(() => {
             }}
           >
             <Text>Release stale stream</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Hot reload Quick Q&A"
+            onPress={() => {
+              const current = quickQaPanel();
+              if (!current) return;
+              quickQaPanelExport = activateQuickQaExports().panel;
+              quickQaPanel.set({ ...current, id: ++nextQuickQaPanelId });
+              hotReloads.set(hotReloads() + 1);
+            }}
+          >
+            <Text>Hot reload</Text>
           </Button>
           <View
             onFocusIn={() => siblingFocused.set(true)}
@@ -761,12 +793,12 @@ mount(() => {
             canAskSelection={() =>
               assistantSideEnabled() &&
               !botDraftQuotes().some((q) =>
-                isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+                isRunningQuote(q, 's1', [], botActiveTurn() ? 't1' : null),
               )
             }
             multiSelect={batchExport.selection}
             multiSelectId={() => historySelectionId('a1')}
-            finalActions={(row, ownerKey, menu, selection, exporter) => (
+            finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
               <FinalActions
                 row={row}
                 ownerKey={ownerKey}
@@ -775,13 +807,14 @@ mount(() => {
                 menu={menu}
                 selection={selection}
                 exporter={exporter}
+                trailingIcons={trailingIcons}
                 quote={() => true}
                 comment={() => true}
                 side={{
                   canAsk: () =>
                     assistantSideEnabled() &&
                     !botDraftQuotes().some((q) =>
-                      isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+                      isRunningQuote(q, 's1', [], botActiveTurn() ? 't1' : null),
                     ),
                   ask: (_row, passage) => {
                     if (rejectAssistantAsk()) return false;
@@ -890,24 +923,6 @@ mount(() => {
               removeQuote: (index) =>
                 botDraftQuotes.set(botDraftQuotes().filter((_, i) => i !== index)),
               setQuoteNote: () => true,
-              canAskSideWithQuotes: () =>
-                canAskDraftQuotes(
-                  botDraftQuotes(),
-                  's1',
-                  botAnchorRows,
-                  botActiveTurn() ? 't1' : null,
-                ),
-              askSideWithQuotes: () => {
-                const anchor = resolveDraftQuotesAnchor(
-                  botDraftQuotes(),
-                  's1',
-                  botAnchorRows,
-                  botActiveTurn() ? 't1' : null,
-                  (positions) => positions.at(-1)!,
-                );
-                if (anchor && anchor.kind === 'live')
-                  botActionState.set(`draft-ask:${anchor.fact}`);
-              },
             }}
             focusEditor={() => primaryInput?.focus()}
           />

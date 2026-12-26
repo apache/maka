@@ -1,8 +1,8 @@
 ---
 title: 网页视图与视频
 description: 用 WebView 显示网页、用 Video 播放视频：来源、页面与应用之间的消息、导航、播放控制、ref 以及能力声明。
-order: 45
-group: ui
+order: 80
+group: interaction
 ---
 
 # 网页视图与视频
@@ -12,7 +12,7 @@ Web 视图和视频播放器把平台自己的网页引擎和媒体播放器作�
 | 组件 | iOS | Android | macOS | Linux | Windows |
 |---|---|---|---|---|---|
 | `WebView` | WKWebView | `android.webkit.WebView` | WKWebView | WebKitGTK 6.0 的 `WebKitWebView` | WebView2，位于子窗口中 |
-| `Video` | AVPlayerLayer；设置 `controls` 时为 AVPlayerViewController | TextureView 上的 MediaPlayer；设置 `controls` 时为 MediaController | AVPlayerLayer；设置 `controls` 时为 AVKit 的 AVPlayerView | `GtkPicture` 中的 GTK 媒体流（GStreamer）；设置 `controls` 时为 `GtkVideo` | Media Foundation 媒体引擎，画面用 Direct2D 绘制；设置 `controls` 时为 NSH 自己的控制栏 |
+| `Video` | AVPlayerLayer；设置 `controls` 时为 AVPlayerViewController | TextureView 上的 MediaPlayer；设置 `controls` 时为 NSH 自己的控制栏 | AVPlayerLayer；设置 `controls` 时为 AVKit 的 AVPlayerView | `GtkPicture` 中的 GTK 媒体流（GStreamer）；设置 `controls` 时为 `GtkVideo` | Media Foundation 媒体引擎，画面用 Direct2D 绘制；设置 `controls` 时为 NSH 自己的控制栏 |
 
 它们背后的框架（WebKit、AVFoundation）在应用第一次用到时才加载，所以从不显示网页或视频的应用不会在启动时为它们付出代价。
 
@@ -27,8 +27,8 @@ Web 视图和视频播放器把平台自己的网页引擎和媒体播放器作�
 GStreamer 插件；不支持 `rate`（始终以 1× 播放），`onEnd` 只对不循环的视频触发。
 
 在 [Windows](./windows.md) 上，Web 视图是位于子窗口中的 WebView2 控件，跟随它的视图移动：它会被父视图和圆角裁剪，但绘制在它上方的
-NSH 内容（对话框、sheet）会被它遮住。它需要 WebView2 Runtime（Windows 11 自带，Windows 10 上随 Edge 安装），否则显示占位视图；
-不支持 HTML 的 `baseUrl`、`scrollable` 和 `allowsBackForwardNavigationGestures`。视频是普通内容（像其他视图一样被裁剪、
+NSH 内容（对话框、sheet）会被它遮住。它需要 WebView2 Runtime（Windows 11 自带，Windows 10 上随 Edge 安装），否则显示占位视图。
+视频是普通内容（像其他视图一样被裁剪、
 变换和遮挡），能播放哪些格式取决于已安装的 Media Foundation 解码器；`rate` 可用，开启 `controls` 时控制栏始终显示。
 
 ## WebView
@@ -69,6 +69,8 @@ pub fn App() -> impl IntoElement {
 
 在 Rust 中，`web_view(url)` 显示网页，`web_view_html(html, base_url)` 显示 HTML（`base_url` 是 `Option<&str>`）；URL 和 HTML 都可以是 signal 或闭包，它读取的值变化时页面会重新加载。改变 `src` 或 `html` 会加载新的页面。
 
+新的 `html` 无论改动多小都是一个新页面：它从顶部开始显示，脚本重新运行，图片可能会重新请求。要在原页面上更新内容（例如实时预览用户正在写的内容），保持 `html` 不变，在 `onLoad` 报告页面加载完成后，用 ref 的 [`postMessage`](#页面与应用之间的消息) 把新内容发给页面，由页面里的脚本显示。
+
 ### 属性
 
 在 Rust 中，每个属性是一个蛇形命名的构建方法（`injected_java_script`、`java_script_enabled`、`scrollable`、`user_agent`、`incognito`；`injectedJavaScriptBeforeContentLoaded` 对应 `injected_java_script_before_content`，iOS 的 `allowsBackForwardNavigationGestures` 对应 `back_forward_gestures`），每个事件是一个 `on_…` 方法（`on_navigation_state_change`），其监听函数收到 `WebNavigation`（`url`、`title`、`loading`、`can_go_back`、`can_go_forward`），`on_error` 和 `on_message` 收到 `&str`。Rust 还可以用 `url_scheme` 向页面提供应用自己的资源（[见下文](#应用提供的资源)）。
@@ -77,13 +79,13 @@ pub fn App() -> impl IntoElement {
 |---|---|---|---|
 | `src` | `string` | | 要显示的页面的 URL。 |
 | `html` | `string` | | 内联 HTML，代替 `src` 显示。 |
-| `baseUrl` | `string` | | `html` 中相对 URL 的解析基准。它需要与该地址的页面相同的授权（`webview.hosts`）；未授权时 HTML 不带基准 URL 加载，`onError` 报告 `ERR_ACCESS_DENIED`。 |
+| `baseUrl` | `string` | | `html` 中相对 URL 的解析基准。它需要与该地址的页面相同的授权（`webview.hosts`，或网页视图[提供的 scheme](#应用自带的页面)）；未授权时 HTML 不带基准 URL 加载，`onError` 报告 `ERR_ACCESS_DENIED`。 |
 | `allowOrigin` | `string` | | 除 `webview.hosts` 之外，这个网页视图还可以显示和导航到的一个源，用于应用运行时才知道的源（例如用户填写的服务器）：`scheme://host[:port]`，`http` 或 `https`，精确匹配（相同的 scheme、主机和端口，不包括子域名）。需要在 [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview) 中声明 `"runtimeOrigin": true`；其他值会被拒绝并给出提示。与 `src` 在同一次渲染中设置时，对这个 `src` 生效；之后再改，从下一次导航开始生效。其他网页视图和页面打开的窗口都没有它。 |
 | `allowNavigation` | `string[]` | | 收窄这个网页视图可以显示和导航到的主机，写法与 `webview.hosts` 相同（`*`、`*.example.com` 或主机名）。不在其中的页面在发出请求前就被拒绝，并通过 `onError` 报告，`code` 为 `ERR_ACCESS_DENIED`，带上 `url`。它不会放宽应用的授权；空列表拒绝所有网页；无法解析的模式会被拒绝并给出提示。其他 scheme（`about:blank`、应用自己的文件和 URL scheme）仍按应用自己的规则。 |
 | `injectedJavaScript` | `string` | | 每个页面加载完成后运行。 |
-| `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自己的脚本之前运行。 |
+| `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自己的脚本之前运行。请通过 `window` 与页面共享名称（`window.bridge = {…}`）：在 Android 和 Windows 上，顶层的 `const`、`let`、`class` 只在这段脚本内有效。在 Android 9 之前的系统或旧版 Android System WebView 上，从 URL 加载的页面可能在自己最早的脚本之后才运行它。 |
 | `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。 |
-| `scrollable` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。 |
+| `scrollable` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有用到的拖动（页面自己的滚动区域在滚动，或用 `preventDefault`、`touch-action: none` 占用的除外）会滚动这个 `Scroll`，与 iOS 一致。 |
 | `userAgent` | `string` | | 浏览器的 user agent 字符串。 |
 | `incognito` | `boolean` | `false` | 页面的网站数据只与网页视图同存亡，各平台的做法见[下文](#网站数据)。在网页视图创建时读取。 |
 | `zoomable` | `boolean` | `false` | 用户可以双指缩放页面，也可以超出页面 viewport 的缩放限制：Android 上是内置缩放（不显示缩放按钮），iOS 上忽略 viewport 的缩放限制，macOS 上是放大。关闭时保持各平台自己的行为（Android 和 macOS 不缩放，iOS 在 viewport 允许的范围内缩放，Windows 可以缩放）。在网页视图创建时读取。 |
@@ -349,6 +351,43 @@ URL 请写成 `scheme://host/path` 的形式（`app-image://img/42`）：所有�
 读取它，因为 WebView2 不放行来自该页面不透明来源、带 `Origin` 头的请求；页面的脚本需要读取 scheme 时，请给页面
 一个 base URL。
 
+### 应用自带的页面
+
+同一个 scheme 也能提供整个页面，因此打包在应用里的网页不需要启动本地服务器。让网页视图指向它，并像应答脚本和样式
+一样应答页面本身：
+
+```rust
+fn serve(request: WebResourceRequest) {
+    let path = request.url().trim_start_matches("app-assets://app/");
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let (mime, bytes): (_, &[u8]) = match path {
+        "main.js" => ("text/javascript", include_bytes!("../web/main.js")),
+        "style.css" => ("text/css", include_bytes!("../web/style.css")),
+        // 页面本身，无论处于哪个路由。
+        _ => ("text/html", include_bytes!("../web/index.html")),
+    };
+    request.respond(WebResource::new(mime, bytes));
+}
+
+web_view("app-assets://app/").url_scheme("app-assets", serve).flex_1()
+```
+
+页面从根路径引用自己的文件（`<script type="module" src="/main.js">`），这样处于任何路由都能加载。
+页面有自己的源 `app-assets://app`，每次运行都相同。它是安全上下文，`localStorage`、`history.pushState`、ES 模块、
+相对 URL 和页面之间的链接都像在 `https` 网站上一样工作。访问其他源的请求和普通网站一样是跨源请求，需要对方服务器
+通过 CORS 允许。
+
+不需要在 `webview.hosts` 中列出它；`nsh.json` 声明了 `"capabilities"` 时只需要有 `webview`
+（`"webview": { "hosts": [] }` 就够）。应用显示了该 scheme 的页面后，这个 scheme 才开放：通过 `src`、以它为 base URL 的内联
+HTML，或 ref 的 `load`。此后这个页面以及由它跳转到的页面都可以在该 scheme 内导航，直到应用显示别的内容。如果网页视图只用
+某个 scheme 提供资源，其中的远程页面永远不能导航到它。
+
+如果页面链接到 `webview.hosts` 中的网站，那个网站可以带着任意的查询参数和片段跳回该 scheme，所以请把两者都当作不可信的
+输入。来自应用之外的文件（例如邮件的附件）请用另一个 scheme 提供，不要与页面共用，这样它们就不会在页面的源中运行。
+
+在 Windows 上，请像上文那样把 scheme 交给应用最先显示的网页视图：之后才出现的 scheme 不会被注册，它的页面会被拒绝。Android 和 Web
+不提供 `url_scheme`，会拒绝这样的页面并报告 `ERR_ACCESS_DENIED`。
+
 ### 已登录的页面：请求头
 
 要显示应用已登录的某个服务的页面，把凭据放在页面请求的请求头里，而不是 URL 里：URL 会留在历史记录、日志和 `Referer` 中。ref 的 `load` 加载一个页面，并只给这一个请求带上请求头：
@@ -408,7 +447,7 @@ fn search(web: &ElementRef) {
 
 可信输入带有用户激活（它可以打开窗口、写入剪贴板、打开系统的文件面板，或按下页面的确认按钮），所以它是一项单独的能力：应用需要在 `nsh.json` 的 `capabilities` 中声明 `"webview": { "input": true }`（见 [`webview`](./sandbox-and-capabilities.md#webview)），没有声明任何能力的应用也一样，否则核心会丢弃这次调用。
 
-和点击一样，`sendInput` 会把键盘焦点交给网页视图，应用自己的 `Input` 随之失去焦点。页面按自己的节奏处理输入：点击的事件在下一次调用开始时可能仍在途中，所以点击后先等它生效（大约一帧）再输入。目前由 macOS 和 Windows 投递这些输入。Windows 上点击走 WebView2 自身的鼠标输入，文本和按键走浏览器的按键通道，`KeyboardEvent.code` 按美式键盘布局命名（美式键盘打不出的字符为空）。Linux（WebKitGTK 无法在不移动系统指针的前提下给页面可信输入）、iOS 和 Android 暂时忽略。
+和点击一样，`sendInput` 会把键盘焦点交给网页视图，应用自己的 `Input` 随之失去焦点。页面按自己的节奏处理输入：点击的事件在下一次调用开始时可能仍在途中，所以点击后先等它生效（大约一帧）再输入。目前由 macOS、Windows 和 Android 投递这些输入。Windows 上点击走 WebView2 自身的鼠标输入，文本和按键走浏览器的按键通道，`KeyboardEvent.code` 按美式键盘布局命名（美式键盘打不出的字符为空）。Android 上点击是手指的轻点（先有触摸事件，再有点击），点进输入框会像用户轻点一样弹出键盘；美式键盘打不出的字符按输入法上屏的方式提交（`code` 为空）。Linux（WebKitGTK 无法在不移动系统指针的前提下给页面可信输入）和 iOS 暂时忽略。
 
 在提供依赖它的功能之前，先确认它在当前环境下可用：`web_input_available()`（`WebView.inputAvailable()`）只有在平台会投递输入、并且应用拥有 `webview.input` 授权时才得到 `true`；在忽略这个调用的平台上，或者应用没有这项授权时，结果都是 `false`。
 
@@ -463,7 +502,7 @@ web_view("https://example.com/preview").incognito(true).flex_1()
 }
 ```
 
-检查覆盖网页视图的 `src` 以及页面发起的每一次顶层导航（链接、重定向、修改 `location`）；它在平台询问能否继续导航时由原生决定。页面自己的子资源（脚本、图片、iframe）属于网页内容自身的事情，不做检查。`*.example.com` 只匹配子域名；要包括裸域名，还需列出 `example.com`。没有 `"capabilities"` 键的应用可以显示任何页面。见[沙箱与能力声明](./sandbox-and-capabilities.md)。
+检查覆盖网页视图的 `src` 以及页面发起的每一次顶层导航（链接、重定向、修改 `location`）；它在平台询问能否继续导航时由原生决定。页面自己的子资源（脚本、图片、iframe）属于网页内容自身的事情，不做检查。`*.example.com` 只匹配子域名；要包括裸域名，还需列出 `example.com`。没有 `"capabilities"` 键的应用可以显示任何页面。[应用提供的 scheme](#应用自带的页面) 的页面不需要列出主机。见[沙箱与能力声明](./sandbox-and-capabilities.md)。
 
 ### 没有网页引擎时
 
@@ -504,11 +543,17 @@ function Preview(props: { url: string }) {
 }
 ```
 
+### 检查页面
+
+应用在开发宿主（`nsh run`、`nsh dev`）里运行时，页面可以用网页引擎的开发者工具检查：Windows 上按 F12 或用右键菜单的「检查」，macOS
+（13.3 起）和 iOS（16.4 起）用 Safari 的「开发」菜单，Linux 用右键菜单的「检查元素」，Android 用 `chrome://inspect`。打包后的应用，
+页面不能被检查，已登录页面的 cookie、存储和脚本，以及它与应用之间的桥，用户都碰不到。
+
 ### 页面的进程结束时
 
 网页视图的页面运行在单独的进程里，这个进程可能在应用运行时结束：它崩溃了，或系统回收了它的内存。应用继续运行，网页视图不再显示页面；它的
 `onError` 触发，`code` 为 `"ERR_NSH_WEBVIEW_TERMINATED"`（Rust 中为 `.on_process_terminated`，参数为消息）。ref 的 `reload()`、
-`load()` 或新的 `src` / `html` 会重新显示页面（Android 会为此新建一个 WebView）。iOS、macOS、Linux 和 Android 会报告它。
+`load()` 或新的 `src` / `html` 会重新显示页面（Android 会为此新建一个 WebView）。iOS、macOS、Linux、Windows 和 Android 会报告它。
 
 ```tsx
 import { WebView, type WebViewRef } from "nsh";
@@ -612,13 +657,13 @@ pub fn player() -> impl IntoElement {
 }
 ```
 
-播放由属性控制：用 signal 设置 `paused`、`muted`、`volume` 和 `rate`，播放器随之变化。已播放到结尾的视频，取消暂停后从头再播。ref 提供 `seek(seconds)`。
+播放由属性控制：用 signal 设置 `paused`、`muted`、`volume` 和 `rate`，播放器随之变化。已播放到结尾的视频，取消暂停后从头再播。ref 提供 `seek(seconds)`。在视频加载完成前调用时，会在加载完成后跳转；更换 `src` 会取消它。
 
 在 Rust 中，`video(url)` 创建播放器（URL 可以是值、signal 或闭包），每个属性是一个蛇形命名的构建方法（`paused`、`repeat(true)`、`object_fit(ResizeMode::Contain)`，`progressUpdateInterval` 对应 `progress_interval`）；`on_load` 收到 `VideoInfo`（`duration`、`size`），`on_progress` 收到 `VideoProgress`（`current_time`、`duration`），`on_buffer` 收到 `bool`。
 
 | 属性 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `src` | `string` | | 视频的 URL。 |
+| `src` | `string` | | 视频的 URL，也可以是 `blob:` URL（`URL.createObjectURL`）或 `data:` URI。`onLoad` 之后就可以撤销 `blob:` URL。 |
 | `poster` | `string` | | 视频加载时显示的图片，直到第一帧就绪。 |
 | `paused` | `boolean` | `false` | 暂停播放。 |
 | `muted` | `boolean` | `false` | 静音。 |

@@ -9,21 +9,26 @@
 //! Native animation items stay in Rust ([`crate::animation::UiAnimation`]); the DOM
 //! gets their results each frame.
 
-use std::{cell::RefCell, fmt::Write as _};
+use std::{cell::RefCell, fmt::Write as _, sync::Arc};
 
 use nsh_core::{
-    BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
+    BorderStyle, ClipPath, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
     GradientKind, GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition,
     MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
-    Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
-    element::PropEnum,
+    ViewKind, ViewProps, ViewStyle, WebSource,
+    canvas::FillRule,
+    element::{PropEnum, Spring},
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
+    shader::ShaderLayer,
 };
 use rustc_hash::FxHashMap;
 
 use crate::text::{WebLayout, css_font, font_variant_numeric};
 
 mod input;
+mod transform;
+
+pub(crate) use transform::{css_transform, inline_transform};
 
 /// JSON output.
 pub(crate) struct Out {
@@ -114,6 +119,20 @@ impl Out {
     /// An animation output: `["a", id, prop, value]`.
     pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
         self.item("a").num(id).str(prop).str(value).end();
+    }
+
+    /// A view's bound opacity and transform handed to the compositor:
+    /// `["w", id, start, ms, keyframes]`, sampled from `start` (the frame
+    /// time, ms) for `ms`; `ms` 0 cancels it.
+    pub(crate) fn handoff(&mut self, id: u32, start: f64, ms: f64, keyframes: &str) {
+        self.item("w").num(id).num(start).num(ms);
+        self.s.push(',');
+        self.s.push_str(if keyframes.is_empty() {
+            "null"
+        } else {
+            keyframes
+        });
+        self.end();
     }
 }
 
@@ -467,7 +486,7 @@ fn push_events(s: &mut String, events: EventMask) {
     s.push(']');
 }
 
-fn push_str(out: &mut String, v: &str) {
+pub(crate) fn push_str(out: &mut String, v: &str) {
     out.push('"');
     for c in v.chars() {
         match c {
@@ -520,31 +539,6 @@ fn kebab(name: &str) -> String {
 
 fn enum_name(v: &impl PropEnum) -> &'static str {
     v.js_name()
-}
-
-/// The CSS transform functions of a transform list (`value(i)` overrides
-/// entry `i`).
-pub(crate) fn css_transform(t: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {
-    let mut out = String::new();
-    for (i, op) in t.ops().iter().enumerate() {
-        let v = value(i).unwrap_or(op.value);
-        let _ = match op.kind {
-            TransformKind::TranslateX => write!(out, "translateX({v}px) "),
-            TransformKind::TranslateY => write!(out, "translateY({v}px) "),
-            TransformKind::TranslateXFraction => write!(out, "translateX({}%) ", v * 100.0),
-            TransformKind::TranslateYFraction => write!(out, "translateY({}%) ", v * 100.0),
-            TransformKind::Scale => write!(out, "scale({v}) "),
-            TransformKind::ScaleX => write!(out, "scaleX({v}) "),
-            TransformKind::ScaleY => write!(out, "scaleY({v}) "),
-            TransformKind::Rotate => write!(out, "rotate({v}deg) "),
-            TransformKind::RotateX => write!(out, "rotateX({v}deg) "),
-            TransformKind::RotateY => write!(out, "rotateY({v}deg) "),
-            TransformKind::SkewX => write!(out, "skewX({v}deg) "),
-            TransformKind::SkewY => write!(out, "skewY({v}deg) "),
-            TransformKind::Perspective => write!(out, "perspective({v}px) "),
-        };
-    }
-    out
 }
 
 fn origin(o: DefiniteLength) -> String {
@@ -653,13 +647,14 @@ fn filters(list: &[Filter]) -> String {
     out
 }
 
-fn bezier(e: [f32; 4]) -> String {
-    format!("cubic-bezier({},{},{},{})", e[0], e[1], e[2], e[3])
-}
+use motion::{bezier, sampled_easing};
+mod motion;
 
 /// The CSS of a view's visual style, and of its border overlay (drawn
 /// over the children, as UIKit draws layer borders; also keeps borders
-/// out of the content box, which layout already placed).
+/// out of the content box, which layout already placed). The overlay's has
+/// the inset shadows too, which `nsh.js` draws under the children
+/// (`placeInset`).
 pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     let mut css = String::new();
     if !s.background_color.is_transparent() {
@@ -690,9 +685,17 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if s.overflow_hidden {
         css.push_str("overflow:clip;");
     }
-    let mut shadows = Vec::new();
+    let bordered = s.borders.widths.any(|&w| w > Points::ZERO);
+    // Inset shadows of a view with a border go with it: CSS draws them
+    // inside the border, and the view's own element has none.
+    let (mut shadows, mut inner_shadows) = (Vec::new(), Vec::new());
     if let Some(effects) = &s.effects {
         for b in &effects.box_shadows {
+            let shadows = if b.inset && bordered {
+                &mut inner_shadows
+            } else {
+                &mut shadows
+            };
             shadows.push(format!(
                 "{}{}px {}px {}px {}px {}",
                 if b.inset { "inset " } else { "" },
@@ -706,6 +709,10 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         if !effects.background_images.is_empty() {
             let images: Vec<String> = effects.background_images.iter().map(gradient).collect();
             let _ = write!(css, "background-image:{};", images.join(","));
+        }
+        if effects.background_clip_text {
+            // `-webkit-` for WebKit, which still needs the prefix.
+            css.push_str("background-clip:text;-webkit-background-clip:text;");
         }
         if !effects.filters.is_empty() {
             let _ = write!(css, "filter:{};", filters(&effects.filters));
@@ -755,60 +762,12 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if cursor != "auto" {
         let _ = write!(css, "cursor:{cursor};");
     }
-    let mut border_transition = String::new();
-    if let Some(t) = &s.transition {
-        let mut props = Vec::new();
-        let p = t.properties;
-        if p.has(TransitionProps::COLORS) {
-            // `color`: a text's, on its element (`op_t`).
-            props.extend(["background-color", "outline-color", "color"]);
-        }
-        if p.has(TransitionProps::OPACITY) {
-            props.push("opacity");
-        }
-        if p.has(TransitionProps::TRANSFORM) {
-            props.push("transform");
-        }
-        if p.has(TransitionProps::SHADOW) {
-            props.push("box-shadow");
-        }
-        if p.has(TransitionProps::SHAPE) {
-            props.extend(["border-radius", "outline-width"]);
-        }
-        if p.has(TransitionProps::CLIP_PATH) {
-            props.push("clip-path");
-        }
-        if p.has(TransitionProps::FILTER) {
-            props.push("filter");
-        }
-        let easing = match t.spring {
-            // It times itself: its progress over the time it settles in.
-            Some(spring) => sampled_easing(|x| {
-                if x >= 1.0 {
-                    1.0
-                } else {
-                    spring.progress(x * spring.settle_ms())
-                }
-            }),
-            None => bezier(t.easing),
-        };
-        let timing = format!(
-            "transition-duration:{}ms;transition-delay:{}ms;transition-timing-function:{easing};",
-            t.run_ms(),
-            t.delay,
-        );
-        let _ = write!(css, "transition-property:{};{timing}", props.join(","));
-        // The overlay draws the border.
-        let mut border = Vec::new();
-        if p.has(TransitionProps::COLORS) {
-            border.push("border-color");
-        }
-        if p.has(TransitionProps::SHAPE) {
-            border.extend(["border-width", "border-radius"]);
-        }
-        if !border.is_empty() {
-            border_transition = format!("transition-property:{};{timing}", border.join(","));
-        }
+    let border_transition = motion::transitions(s, &mut css);
+    if s.additional_transitions.is_none()
+        && let Some(t) = &s.transition
+        && let Some([zeta, omega]) = t.spring.and_then(oscillator)
+    {
+        let _ = write!(css, "/*spring {zeta} {omega} {} {}*/", t.run_ms(), t.delay);
     }
     if let Some(a) = &s.animation {
         let name = match a.keyframes {
@@ -831,7 +790,7 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         );
     }
     let b = &s.borders;
-    let border = if b.widths.any(|&w| w > Points::ZERO) {
+    let border = if bordered {
         let style = border_style(b.style);
         let sides = ["top", "right", "bottom", "left"];
         let mut out = String::new();
@@ -844,6 +803,9 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
             );
         }
         out.push_str(&radius);
+        if !inner_shadows.is_empty() {
+            let _ = write!(out, "box-shadow:{};", inner_shadows.join(","));
+        }
         out.push_str(&border_transition);
         Some(out)
     } else {
@@ -852,22 +814,39 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     (css, border)
 }
 
-/// CSS's `inset()` of a clip path: each edge its points plus its fraction
-/// of the box (`calc()` when it has both, as an interpolated inset does),
-/// then the corners' radii.
-fn clip_path(clip: &ClipInset) -> String {
-    let edge = |o: Points, f: Percentage| match (o.0 != 0.0, f.0 != 0.0) {
+/// A clip path in CSS. Each edge or coordinate is its points plus its
+/// fraction of the box (`calc()` when it has both).
+fn clip_path(clip: &ClipPath) -> String {
+    let length = |o: Points, f: Percentage| match (o.0 != 0.0, f.0 != 0.0) {
         (true, true) => format!("calc({}px + {}%)", o.0, f.0 * 100.0),
         (false, true) => format!("{}%", f.0 * 100.0),
         _ => format!("{}px", o.0),
     };
+    let clip = match clip {
+        ClipPath::Inset(clip) => clip,
+        ClipPath::Polygon {
+            fill_rule, points, ..
+        } => {
+            let mut css = String::from(match fill_rule {
+                FillRule::NonZero => "polygon(nonzero",
+                FillRule::EvenOdd => "polygon(evenodd",
+            });
+            for (f, o) in points.iter() {
+                let _ = write!(css, ",{} {}", length(o.x, f.x), length(o.y, f.y));
+            }
+            css.push(')');
+            return css;
+        }
+        // `#[non_exhaustive]`: core has no other shape.
+        _ => return "none".into(),
+    };
     let (o, f, r) = (clip.offsets, clip.fractions, clip.radii);
     format!(
         "inset({} {} {} {} round {}px {}px {}px {}px)",
-        edge(o.top, f.top),
-        edge(o.right, f.right),
-        edge(o.bottom, f.bottom),
-        edge(o.left, f.left),
+        length(o.top, f.top),
+        length(o.right, f.right),
+        length(o.bottom, f.bottom),
+        length(o.left, f.left),
         r.top_left.0,
         r.top_right.0,
         r.bottom_right.0,
@@ -899,6 +878,7 @@ fn kind_name(kind: ViewKind) -> &'static str {
         ViewKind::WebView => "web",
         ViewKind::Native => "native",
         ViewKind::Video => "video",
+        ViewKind::PluginSurface => "plugin",
     }
 }
 
@@ -972,13 +952,20 @@ fn text_css(
     if let Some(numeric) = font_variant_numeric(style.font_variant) {
         let _ = write!(css, "font-variant-numeric:{numeric};");
     }
-    // The font shorthand resets font-feature-settings to normal, including
-    // on inherited styles and when an existing run changes class.
+    // The font shorthand resets both settings to normal, including on
+    // inherited styles and when an existing run changes class.
     if style.font_feature_settings != Default::default() {
         let _ = write!(
             css,
             "font-feature-settings:{};",
             style.font_feature_settings.css()
+        );
+    }
+    if style.font_variation_settings != Default::default() {
+        let _ = write!(
+            css,
+            "font-variation-settings:{};",
+            style.font_variation_settings.css()
         );
     }
     // An explicit reset also overrides smoothing inherited from the host page.
@@ -1120,6 +1107,11 @@ fn props_json(p: &ViewProps) -> String {
     if a.hidden {
         s.push_str(",\"hidden\":true");
     }
+    // No element of its own: a view that takes presses is then no button
+    // (`updateAria`), as on the other platforms.
+    if a.accessible == Some(false) {
+        s.push_str(",\"accessible\":false");
+    }
     if let Some(t) = &p.test_id {
         let _ = write!(s, ",\"testID\":{}", json_str(t));
     }
@@ -1203,19 +1195,38 @@ fn input_json(c: &InputConfig) -> String {
     if c.select_text_on_focus {
         s.push_str(",\"selectTextOnFocus\":true");
     }
+    // Its `::selection` takes `--nsh-selection` (`field_css`); without it
+    // the browser's highlight stays.
+    if c.selection_color.is_some() {
+        s.push_str(",\"selectionColor\":true");
+    }
     s.push('}');
     s
 }
 
 /// The CSS of a field's text: its style, alignment, line height, the
-/// placeholder's color (`--ph`) and the caret's.
+/// placeholder's color (`--ph`), the caret's and the selection's
+/// (`--nsh-selection`).
 fn field_css(c: &InputConfig) -> String {
     let mut css = text_css(&c.style, None, false);
-    match c.align {
-        nsh_core::TextAlign::Center => css.push_str("text-align:center;"),
-        nsh_core::TextAlign::Right => css.push_str("text-align:right;"),
-        _ => css.push_str("text-align:left;"),
-    }
+    // `Left` and `Right` come already flipped for the node's direction;
+    // `Auto` is the direction's start, as on the other platforms: right in
+    // a right-to-left layout (`Justify`, never spread in a field, too). The
+    // field's own direction follows the node's, not the page's, so a
+    // left-to-right field in a right-to-left app types as written. The
+    // placeholder takes both.
+    css.push_str(match c.align {
+        nsh_core::TextAlign::Center => "text-align:center;",
+        nsh_core::TextAlign::Right => "text-align:right;",
+        nsh_core::TextAlign::Left => "text-align:left;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify if c.rtl => "text-align:right;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify => "text-align:left;",
+    });
+    css.push_str(if c.rtl {
+        "direction:rtl;"
+    } else {
+        "direction:ltr;"
+    });
     if c.style.line_height.0 > 0.0 {
         let _ = write!(css, "line-height:{}px;", c.style.line_height.0);
     }
@@ -1225,8 +1236,24 @@ fn field_css(c: &InputConfig) -> String {
     if let Some(c) = c.caret_color {
         let _ = write!(css, "caret-color:{};", css_color(c));
     }
+    // As a text's: a translucent color as written, an opaque one a tint at
+    // the other platforms' 30%.
+    if let Some(c) = c.selection_color {
+        let _ = write!(
+            css,
+            "--nsh-selection:{};",
+            css_color(nsh_core::selection::highlight_color(
+                c,
+                nsh_core::geometry::percentage(0.3)
+            ))
+        );
+    }
     if input::shows_nothing(c) {
-        css.push_str("opacity:0;");
+        // Not a scroll container the user can scroll either: a textarea's
+        // `overflow: auto` makes each sink (narrow, so its text overflows)
+        // a composited scroller, three layers apiece in Chrome (nsh#6214). Hidden, the browser still scrolls it to keep the
+        // caret in view for the input method.
+        css.push_str("opacity:0;overflow:hidden;");
     }
     css
 }
@@ -1234,7 +1261,7 @@ fn field_css(c: &InputConfig) -> String {
 fn behavior_json(b: &ScrollBehavior) -> String {
     let offsets: Vec<String> = b.snap_offsets.iter().map(|o| o.0.to_string()).collect();
     format!(
-        "{{\"paging\":{},\"snapInterval\":{},\"snapOffsets\":[{}],\"snapAlignment\":{},\"enabled\":{},\"bounces\":{},\"inset\":[{},{},{},{}],\"bar\":[{},{},{},{}],\"minZoom\":{},\"maxZoom\":{},\"bouncesZoom\":{},\"pinch\":{},\"centerContent\":{},\"refreshIndicator\":{}}}",
+        "{{\"paging\":{},\"snapInterval\":{},\"snapOffsets\":[{}],\"snapAlignment\":{},\"enabled\":{},\"bounces\":{},\"inset\":[{},{},{},{}],\"bar\":[{},{},{},{}],\"fade\":[{},{}],\"minZoom\":{},\"maxZoom\":{},\"bouncesZoom\":{},\"pinch\":{},\"centerContent\":{},\"refreshIndicator\":{}}}",
         b.paging,
         b.snap_interval.0,
         offsets.join(","),
@@ -1249,6 +1276,8 @@ fn behavior_json(b: &ScrollBehavior) -> String {
         b.scrollbar_inset.right.0,
         b.scrollbar_inset.bottom.0,
         b.scrollbar_inset.left.0,
+        b.fading_edge.start.0,
+        b.fading_edge.end.0,
         b.min_zoom,
         b.max_zoom,
         b.bounces_zoom,
@@ -1263,6 +1292,18 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
     match t {
         None => "null".to_owned(),
         Some(t) => {
+            // What the player goes on from when it interrupts one
+            // (`nsh.js` `op_f`).
+            let spring = match t.curve {
+                LayoutCurve::Spring(spring) => oscillator(spring),
+                LayoutCurve::FittedSpring { damping_ratio } if t.duration_ms > 0.0 => {
+                    let spring = fitted_spring(damping_ratio);
+                    // It settles in the duration instead of in its own time.
+                    let faster = spring.settle_ms() / t.duration_ms;
+                    oscillator(spring).map(|[zeta, omega]| [zeta, omega * faster])
+                }
+                _ => None,
+            };
             // UIKit's curves, which CSS's keywords are.
             let easing = match t.curve {
                 LayoutCurve::Linear => "linear".to_owned(),
@@ -1284,58 +1325,100 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
                 }),
             };
             format!(
-                "{{\"duration\":{},\"delay\":{},\"easing\":{},\"property\":{}}}",
+                "{{\"duration\":{},\"delay\":{},\"easing\":{},\"property\":{},\"spring\":{}}}",
                 t.run_ms(),
                 t.delay_ms,
                 json_str(&easing),
-                json_str(&kebab(&format!("{:?}", t.property)))
+                json_str(&kebab(&format!("{:?}", t.property))),
+                spring.map_or("null".to_owned(), |[zeta, omega]| format!(
+                    "[{zeta},{omega}]"
+                ))
             )
         }
     }
 }
 
-/// A damped spring from 0 to 1 at `x` (the fraction of the duration), its
-/// stiffness chosen so that it settles by the end, as UIKit's
+/// A spring of the damping ratio `damping` as a CSS easing, its stiffness
+/// chosen so that it settles by the end, as UIKit's
 /// `usingSpringWithDamping` fits a spring into the given duration (the
-/// Linux backend's curve).
-fn spring(damping: f32, x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    // The envelope falls to 1/1000 by the end.
-    const SETTLE: f32 = 6.907_755; // ln(1000)
-    let zeta = damping.clamp(0.05, 1.0);
-    if zeta > 0.999 {
-        // Critically damped: (1 + w x) e^(-w x) reaches 1/1000 at w = 9.23.
-        let w = 9.233;
-        return 1.0 - (1.0 + w * x) * (-w * x).exp();
-    }
-    let w = SETTLE / zeta;
-    let wd = w * (1.0 - zeta * zeta).sqrt();
-    let envelope = (-zeta * w * x).exp();
-    1.0 - envelope * ((wd * x).cos() + zeta * w / wd * (wd * x).sin())
-}
-
-/// Samples of the spring as a CSS `linear()` easing (piecewise linear,
-/// enough points that the overshoot keeps its shape).
+/// desktops' curve).
 fn spring_easing(damping: f32) -> String {
-    sampled_easing(|x| spring(damping, x))
+    let spring = fitted_spring(damping);
+    sampled_easing(|x| {
+        if x >= 1.0 {
+            1.0
+        } else {
+            spring.progress(x * spring.settle_ms())
+        }
+    })
 }
 
-/// Samples of `curve` (progress at a fraction of the duration, from 0 to
-/// 1) as a CSS `linear()` easing.
-fn sampled_easing(curve: impl Fn(f32) -> f32) -> String {
-    const SAMPLES: usize = 48;
-    let mut out = String::from("linear(0");
-    for i in 1..=SAMPLES {
-        let v = curve(i as f32 / SAMPLES as f32);
-        let _ = write!(out, ",{}", (v * 1000.0).round() / 1000.0);
+/// The spring whose curve, over the time it settles in, is fitted into a
+/// duration ([`spring_easing`]).
+fn fitted_spring(damping: f32) -> Spring {
+    Spring::from_stiffness(1.0).damping_ratio(damping.clamp(0.05, 1.0))
+}
+
+/// A physical spring's damping ratio and natural angular frequency (radians
+/// per ms); `None` for one that never settles.
+fn oscillator(spring: Spring) -> Option<[f32; 2]> {
+    (spring.settle_ms() > 0.0).then(|| {
+        [
+            spring.damping / (2.0 * (spring.stiffness * spring.mass).sqrt()),
+            (spring.stiffness / spring.mass).sqrt() / 1000.0,
+        ]
+    })
+}
+
+/// The last shader snapshot sent to each DOM view. A changed constant
+/// needs neither another copy of the GLSL nor a replay of animated slots.
+#[derive(Default)]
+pub(crate) struct ShaderLayers(FxHashMap<u32, Arc<ShaderLayer>>);
+
+impl ShaderLayers {
+    /// Writes `["sh", id, word, bits, ...]` for changed constants. Returns
+    /// false for a full mount, including layers awaiting the shader gate.
+    pub(crate) fn update(&mut self, out: &mut Out, item: &MountItem) -> bool {
+        let (id, layer) = match item {
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => (*id, layer),
+            MountItem::Shader { id, layer: None } | MountItem::Delete { id } => {
+                self.0.remove(id);
+                return false;
+            }
+            _ => return false,
+        };
+        if !crate::shader::available() {
+            return false;
+        }
+        let Some(previous) = self.0.insert(id, layer.clone()) else {
+            return false;
+        };
+        // Usually the core has released the previous snapshot. When
+        // several batches flush at once they can still share it. Even
+        // then the program and words stay shared; only nonempty lists
+        // of animated slots and nodes need a copy. Use layer equality
+        // to include every setting; a new revision needs a full mount too.
+        let mut previous = Arc::unwrap_or_clone(previous);
+        let words = std::mem::replace(&mut previous.uniforms, layer.uniforms.clone());
+        if previous.source_revision != layer.source_revision
+            || previous != **layer
+            || words.len() != layer.uniforms.len()
+            || words == layer.uniforms
+        {
+            return false;
+        }
+        out.item("sh").num(id);
+        for (i, (&old, &new)) in words.iter().zip(layer.uniforms.iter()).enumerate() {
+            if old != new {
+                let _ = write!(out.s, ",{i},{new}");
+            }
+        }
+        out.end();
+        true
     }
-    out.push(')');
-    out
 }
 
 /// Appends `item` (all but the animation items, which the caller keeps).
@@ -1362,6 +1445,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         MountItem::Remove { id } => out.item("r").num(*id).end(),
         MountItem::Delete { id } => {
             out.forget_view(*id);
+            crate::gpu::forget(*id);
             out.item("d").num(*id).end();
         }
         MountItem::Frame { id, frame } => {
@@ -1371,6 +1455,28 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(frame.origin.y.0)
                 .num(frame.size.width.0)
                 .num(frame.size.height.0)
+                .end();
+        }
+        MountItem::FrameFrom { id, from, by } => {
+            out.item("ff").num(*id).num(*from).num(match by.side {
+                None => 0,
+                Some(nsh_core::geometry::Axis::Horizontal) => 1,
+                Some(nsh_core::geometry::Axis::Vertical) => 2,
+            });
+            for rate in by.rates {
+                out.num(rate);
+            }
+            out.end();
+        }
+        MountItem::FrameContent { id, resize, size } => {
+            out.item("fc")
+                .num(*id)
+                .num(match resize {
+                    nsh_core::SharedResize::Scale => 1,
+                    _ => 0,
+                })
+                .num(size.width.0)
+                .num(size.height.0)
                 .end();
         }
         MountItem::ViewStyle { id, style } => {
@@ -1430,11 +1536,19 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .collect()
             });
             CLASSES.with(|c| c.borrow_mut().end_texts(*id, classes.len()));
+            // A translucent `selectionColor` is drawn as written, as on the
+            // other platforms; an opaque one is a tint, at their 30%.
             let selection = match text.selection_color {
                 Some(c) => out.class(
                     *id,
                     Part::Selection,
-                    &format!("--nsh-selection:{};", css_color(c)),
+                    &format!(
+                        "--nsh-selection:{};",
+                        css_color(nsh_core::selection::highlight_color(
+                            c,
+                            nsh_core::geometry::percentage(0.3)
+                        ))
+                    ),
                 ),
                 None => out.no_class(*id, Part::Selection),
             };
@@ -1475,26 +1589,34 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     out.s.push(']');
                 }
+                let spread = run.word_spacing > 0.0;
+                let joined = run.join != 0;
                 if !run.after.is_empty() {
                     out.s.push(',');
                     push_str(&mut out.s, &run.after);
-                } else if run.line_height.is_some() {
+                } else if run.line_height.is_some() || run.rtl || spread || joined {
                     out.s.push_str(",null");
                 }
                 // Its line's height, when not its own.
                 if let Some(height) = run.line_height {
                     let _ = write!(out.s, ",{height}");
+                } else if run.rtl || spread || joined {
+                    out.s.push_str(",null");
                 }
                 // An odd resolved level shapes the whole run right to left,
                 // including strong LTR characters under an override.
-                if run.rtl {
-                    if run.after.is_empty() && run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
-                    if run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
-                    out.s.push_str(",true");
+                if run.rtl || spread || joined {
+                    let _ = write!(out.s, ",{}", run.rtl);
+                }
+                // What a justified line adds to each of its spaces.
+                if spread {
+                    let _ = write!(out.s, ",{}", run.word_spacing);
+                } else if joined {
+                    out.s.push_str(",null");
+                }
+                // Synthetic U+200D at run edges that join cursively across styles.
+                if joined {
+                    let _ = write!(out.s, ",{}", run.join);
                 }
                 out.s.push(']');
             }
@@ -1528,7 +1650,10 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             // A text a line limit cut is named by all of it, as iOS and
             // macOS name theirs, not by the lines left (`op_t`).
             let label = layout.spoken_label(text);
-            let label_sent = label.is_some();
+            // One with inline views is named by the words around them, which
+            // the page joins with theirs, and has them where they are read.
+            let views = layout.inline_views(text);
+            let label_sent = label.is_some() || !views.is_empty();
             if !layout.backgrounds.is_empty() || !text.links.is_empty() || copies_sent || label_sent
             {
                 // Span backgrounds: `[x, y, width, height, radius, color]`.
@@ -1569,9 +1694,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 out.s.push(']');
             }
             if copies_sent || label_sent {
-                // `[offset, text, run, before]`: the copy text goes after
-                // that run's characters (before its line's break), or
-                // before them (`before` 1).
+                // `[offset, text, run, before]` (plus attachment `slot` when
+                // the text holds no runs, so multi-line attachment-only text
+                // maps selected child elements back to UTF-16 offsets): the
+                // copy text goes after that run's characters (before its
+                // line's break), or before them (`before` 1).
                 out.s.push_str(",[");
                 for (i, (copy, (run, before))) in copies.iter().enumerate() {
                     if i > 0 {
@@ -1579,11 +1706,51 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     let _ = write!(out.s, "[{},", copy.index);
                     push_str(&mut out.s, &copy.text);
-                    let _ = write!(out.s, ",{run},{}]", u8::from(*before));
+                    let _ = write!(out.s, ",{run},{}", u8::from(*before));
+                    if layout.runs.is_empty()
+                        && let Some(slot) =
+                            text.attachments.iter().position(|a| a.index == copy.index)
+                    {
+                        let _ = write!(out.s, ",{slot}");
+                    }
+                    out.s.push(']');
                 }
                 out.s.push(']');
             }
-            if let Some(label) = &label {
+            if !views.is_empty() {
+                // The text before, between and after its inline views, then
+                // the views: `[x, y, run, side]`, where each is in the text's
+                // view (as its frame is) and among the runs (`RunSide`), or
+                // null for one cut off.
+                out.s.push_str(",[");
+                let spoken = text.visible_text();
+                let words = spoken.trim_end().split(nsh_core::ATTACHMENT_CHAR);
+                for (i, words) in words.enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    push_str(&mut out.s, words);
+                }
+                out.s.push_str("],[");
+                for (i, view) in views.iter().enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    let Some(v) = view else {
+                        out.s.push_str("null");
+                        continue;
+                    };
+                    let _ = write!(
+                        out.s,
+                        "[{},{},{},{}]",
+                        content.origin.x.0 + v.x,
+                        content.origin.y.0 + v.y,
+                        v.run,
+                        v.side as u8
+                    );
+                }
+                out.s.push(']');
+            } else if let Some(label) = &label {
                 out.s.push(',');
                 push_str(&mut out.s, label);
             }
@@ -1673,10 +1840,15 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .raw(&crate::canvas::encode(drawing))
                 .end();
         }
-        MountItem::ShaderTransition { id, duration } => {
+        MountItem::ShaderTransition {
+            id,
+            duration,
+            reverse,
+        } => {
             out.item("sht")
                 .num(*id)
                 .num(duration.as_secs_f64() * 1000.0)
+                .num(u8::from(*reverse))
                 .end();
         }
         MountItem::ShaderInput { id } => {
@@ -1695,9 +1867,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(ms)
                 .end();
         }
-        // GPU views draw nothing on this backend yet
-        // (`docs/dev/gpu-views.md`).
-        MountItem::GpuView { .. } => {}
+        // A GPU view's renderer goes to the runtime `nsh-gpu` installs; the
+        // page gives the view a canvas while one runs it (`crate::gpu`).
+        MountItem::GpuView { id, source } => {
+            let drawn = crate::gpu::set(*id, source.as_ref());
+            out.item("gpu").num(*id).bool(drawn).end();
+        }
         MountItem::Shader { id, layer } => {
             #[cfg(feature = "rust-parts")]
             crate::shader::note(item);
@@ -1709,7 +1884,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         MountItem::Gestures { id, values } => {
             out.item("g")
                 .num(*id)
-                .bool(values.pan_x.is_some() || values.pan_y.is_some())
+                // The axes with a value (1: x, 2: y): the browser scrolls along the other.
+                .num(u32::from(values.pan_x.is_some()) | (u32::from(values.pan_y.is_some()) << 1))
                 .bool(values.pinch.is_some())
                 .bool(values.rotation.is_some())
                 .end();
@@ -1760,6 +1936,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             };
             out.str(match config.animation {
                 ScreenAnimation::Default => "default",
+                ScreenAnimation::Slide => "slide",
                 // A page fades around its shared elements.
                 ScreenAnimation::Fade | ScreenAnimation::Shared => "fade",
                 ScreenAnimation::None => "none",
@@ -1772,6 +1949,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(*id)
                 .str(enum_name(&config.animation))
                 .bool(config.close_on_escape)
+                .bool(config.closing)
                 .end();
         }
         MountItem::NativeProps { id, props } => match props {
@@ -1809,12 +1987,32 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .num(v.progress_interval_ms)
                     .end();
             }
+            NativeProps::PluginSurface(p) => {
+                out.item("plugin")
+                    .num(*id)
+                    .opt_str(p.source.as_deref())
+                    .opt_str(p.content_hash.as_deref());
+                match p.limits.heap_mb {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                match p.limits.stack_kb {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                match p.limits.cpu_budget_ms {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                out.end();
+            }
         },
         MountItem::Command { id, command } => encode_command(out, *id, command),
         MountItem::Component { id, name } => out.item("comp").num(*id).str(name).end(),
         // `nsh.js` hands each to the component's `setProp`: `[name, value]`,
         // `[name]` for one removed.
         MountItem::ComponentProps { id, props } => {
+            crate::gpu::set_props(*id, props);
             let props: Vec<serde_json::Value> = props
                 .iter()
                 .map(|(name, value)| match value {
@@ -1830,9 +2028,22 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // Browsers hit-test what overflows a box themselves; the keymap
         // stays in Rust (`nsh_key`). Web components take no slots (they
         // draw their own content).
-        MountItem::ComponentPropSlots { .. }
-        | MountItem::Keymap(_)
-        | MountItem::TreeOrder(_)
+        // A GPU view's animated props, by slot (`crate::gpu::set_animated`).
+        MountItem::ComponentPropSlots { id, names } => crate::gpu::set_slots(*id, names),
+        // Tab's order where `zIndex` changed the DOM's (`op_tord`, #6276).
+        MountItem::TreeOrder(nodes) => {
+            out.item("tord");
+            out.s.push_str(",[");
+            for (i, id) in nodes.iter().enumerate() {
+                if i > 0 {
+                    out.s.push(',');
+                }
+                let _ = write!(out.s, "{id}");
+            }
+            out.s.push(']');
+            out.end();
+        }
+        MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
@@ -1842,8 +2053,17 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
 
 fn encode_command(out: &mut Out, id: u32, command: &Command) {
     match command {
-        Command::Focus => out.item("cmd").num(id).str("focus").end(),
+        // The page's `focus()` never scrolls a view into view
+        // (`preventScroll`): in place, as the pointer's focus asks.
+        Command::Focus | Command::FocusInPlace => out.item("cmd").num(id).str("focus").end(),
         Command::Blur => out.item("cmd").num(id).str("blur").end(),
+        Command::SetPointerLock(locked) => {
+            out.item("cmd")
+                .num(id)
+                .str("pointerLock")
+                .bool(*locked)
+                .end();
+        }
         Command::ClearSelection => out.item("cmd").num(id).str("clearSelection").end(),
         Command::SelectAll => out.item("cmd").num(id).str("selectAll").end(),
         Command::ScrollTo { x, y, animated } => {
@@ -1868,6 +2088,14 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .str("setSelection")
                 .num(*start)
                 .num(*end)
+                .end();
+        }
+        Command::SetSelectionAt(at) => {
+            out.item("cmd")
+                .num(id)
+                .str("setSelectionAt")
+                .num(at.x.0)
+                .num(at.y.0)
                 .end();
         }
         Command::InsertText(text) => {
@@ -1927,6 +2155,22 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         Command::GoBack => out.item("cmd").num(id).str("goBack").end(),
         Command::GoForward => out.item("cmd").num(id).str("goForward").end(),
         Command::PostMessage(m) => out.item("cmd").num(id).str("postMessage").str(m).end(),
+        Command::PluginMessage(data) => {
+            let json = serde_json::to_string(data).unwrap_or_else(|_| "null".into());
+            out.item("cmd")
+                .num(id)
+                .str("pluginMessage")
+                .raw(&json)
+                .end();
+        }
+        Command::PluginBinary(bytes) => {
+            let handle = crate::store_plugin_binary(bytes.clone());
+            out.item("cmd")
+                .num(id)
+                .str("pluginBinary")
+                .num(handle)
+                .end();
+        }
         Command::InjectJavaScript(s) => {
             out.item("cmd").num(id).str("injectJavaScript").str(s).end();
         }
@@ -1991,6 +2235,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                     .str(&notification.title)
                     .str(&notification.body)
                     .bool(notification.silent)
+                    .opt_str(image_uri(&notification.icon))
                     .end(),
                 N::Close(name) => out
                     .item("cmd")
@@ -2008,6 +2253,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
             }
         }
         Command::Audio(command) => crate::encode_audio_command(out, id, command),
+        Command::MediaSession(command) => crate::encode_media_session_command(out, id, command),
         Command::OpenUrl { id: request, url } => out
             .item("cmd")
             .num(id)
@@ -2194,6 +2440,56 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
     }
 }
 
+/// A media-session command as `mediaSession*` items for `nsh.js`.
+pub(crate) fn encode_media_session(
+    out: &mut Out,
+    id: u32,
+    command: &nsh_core::media_session::MediaSessionCommand,
+) {
+    use nsh_core::media_session::MediaSessionCommand as M;
+    match command {
+        M::SetMetadata(None) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionMetadata")
+                .raw("null")
+                .end();
+        }
+        M::SetMetadata(Some(meta)) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionMetadata")
+                .str(&meta.title);
+            match &meta.artist {
+                Some(artist) => out.str(artist),
+                None => out.raw("null"),
+            };
+            match &meta.album {
+                Some(album) => out.str(album),
+                None => out.raw("null"),
+            };
+            out.end();
+        }
+        M::SetPlaybackState(state) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionPlaybackState")
+                .str(state.as_str())
+                .end();
+        }
+        M::SetActions(actions) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionActions")
+                .bool(actions.play)
+                .bool(actions.pause)
+                .bool(actions.stop)
+                .end();
+        }
+        _ => {}
+    }
+}
+
 /// An audio command as `audio*` / `player*` items for `nsh.js` (durations in
 /// seconds). `Load`'s bytes cross as base64: only `data:` sources have
 /// them, and every other source is fetched by the page (`LoadUrl`).
@@ -2323,9 +2619,147 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
+    use nsh_core::{
+        TransformKind, Transition,
+        desktop::{DesktopCommand, WindowAttributes, WindowRequest},
+    };
 
     use super::*;
+
+    /// The player goes on at a spring's speed from these numbers
+    /// (`nsh.js` `springAt`), so they must give the curve it is sent.
+    #[test]
+    fn a_spring_says_its_damping_ratio_and_frequency() {
+        let physical = Spring::from_stiffness(400.0).damping_ratio(0.5);
+        let layout = |curve| transition_json(&Some(LayoutTransition::new(curve, 300.0)));
+        assert!(layout(LayoutCurve::Spring(physical)).ends_with(",\"spring\":[0.5,0.02]}"));
+        assert!(layout(LayoutCurve::EaseIn).ends_with(",\"spring\":null}"));
+        // Fitted into 300 ms, the curve is the spring's own over the time it
+        // settles in, also just under critical damping, where that is longer.
+        for damping_ratio in [0.5, 0.98, 1.0] {
+            let fitted = layout(LayoutCurve::FittedSpring { damping_ratio });
+            let omega: f32 = fitted
+                .strip_suffix("]}")
+                .and_then(|json| json.rsplit(',').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{fitted}"));
+            let own = Spring::from_stiffness(1.0).damping_ratio(damping_ratio);
+            let settles = own.settle_ms() / 1000.0;
+            assert!((omega * 300.0 - settles).abs() < 1e-4 * settles, "{fitted}");
+        }
+
+        let mut transition = Transition::default();
+        transition.spring = Some(physical);
+        let mut style = ViewStyle {
+            transition: Some(transition),
+            ..ViewStyle::default()
+        };
+        let ms = physical.settle_ms();
+        assert!(
+            view_css(&style)
+                .0
+                .contains(&format!("/*spring 0.5 0.02 {ms} 0*/"))
+        );
+        style.transition = Some(Transition::default());
+        assert!(!view_css(&style).0.contains("spring"));
+    }
+
+    #[test]
+    fn gestures_name_the_axes_with_a_value() {
+        use nsh_core::GestureValues;
+
+        for (pan_x, pan_y, axes) in [
+            (None, None, 0),
+            (Some(7), None, 1),
+            (None, Some(8), 2),
+            (Some(7), Some(8), 3),
+        ] {
+            let mut out = Out::new();
+            encode(
+                &mut out,
+                &MountItem::Gestures {
+                    id: 5,
+                    values: GestureValues {
+                        pan_x,
+                        pan_y,
+                        ..GestureValues::default()
+                    },
+                },
+            );
+            assert_eq!(out.finish(), format!("[[\"g\",5,{axes},false,false]]"));
+        }
+    }
+
+    #[cfg(feature = "shader")]
+    #[test]
+    fn shader_uniform_updates_send_one_patch_until_the_layer_changes() {
+        use nsh_core::shader::{
+            Shader,
+            UniformValue::{Animated, Number},
+        };
+
+        crate::shader::nsh_feature_shader();
+        let shader = Shader::compile(
+            "struct Uniforms { x: f32, y: f32, z: f32 }\n\
+             fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x, uniforms.y, uniforms.z, 1.0); }",
+        ).unwrap();
+        let fill = |revision, x, y, z| {
+            let mut layer = ShaderLayer::new(
+                shader.clone(),
+                &[
+                    ("x".into(), Number(x)),
+                    ("y".into(), y),
+                    ("z".into(), Number(z)),
+                ],
+                &mut Vec::new(),
+            );
+            layer.source_revision = revision;
+            MountItem::Shader {
+                id: 2,
+                layer: Some(Arc::new(layer)),
+            }
+        };
+        let mut layers = ShaderLayers::default();
+        let mut out = Out::new();
+        let first = fill(1, 0.0, Animated(7), 0.0);
+        assert!(!layers.update(&mut out, &first));
+        // The first batch may still hold the previous layer.
+        assert!(layers.update(&mut out, &fill(1, 1.0, Animated(7), -0.0)));
+        assert_eq!(out.finish(), r#"[["sh",2,0,1065353216,2,2147483648]]"#);
+        let mut out = Out::new();
+        // An identical snapshot is a forced remount, not an empty patch.
+        assert!(!layers.update(&mut out, &fill(1, 1.0, Animated(7), -0.0)));
+        assert!(!layers.update(&mut out, &fill(1, 2.0, Animated(8), 0.0)));
+        assert!(!layers.update(&mut out, &fill(1, 3.0, Number(1.0), 0.0)));
+        assert!(!layers.update(&mut out, &fill(2, 4.0, Number(1.0), 0.0)));
+        for (clear, x) in [
+            (MountItem::Shader { id: 2, layer: None }, 5.0),
+            (MountItem::Delete { id: 2 }, 6.0),
+        ] {
+            assert!(!layers.update(&mut out, &clear));
+            assert!(!layers.update(&mut out, &fill(2, x, Number(1.0), 0.0)));
+        }
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn background_clip_text_clips_to_glyphs() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "backgroundImage",
+                nsh_core::StyleValue::Str("linear-gradient(to right, red, blue)"),
+            )
+            .unwrap();
+        assert!(!view_css(&style.view).0.contains("background-clip"));
+        style
+            .set("backgroundClip", nsh_core::StyleValue::Str("text"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("background-clip:text;-webkit-background-clip:text;"),
+            "{css}"
+        );
+    }
 
     #[test]
     fn font_features_follow_the_font_and_variant() {
@@ -2346,6 +2780,81 @@ mod tests {
         let css = text_css(&style, None, false);
         assert!(!css.contains("small-caps"));
         assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
+    }
+
+    #[test]
+    fn font_variations_follow_the_font() {
+        let mut style = nsh_core::ResolvedTextStyle::default();
+        assert!(!text_css(&style, None, false).contains("font-variation-settings:"));
+        style.font_variation_settings =
+            nsh_core::FontVariationSettings::parse("'wdth' 75, 'GRAD' 150").unwrap();
+        assert!(
+            text_css(&style, None, false)
+                .contains("font-variation-settings:\"GRAD\" 150, \"wdth\" 75;")
+        );
+    }
+
+    /// An editor's text sink (a field that shows nothing) is no scroller
+    /// the user can scroll: a textarea's own `overflow: auto` made each one
+    /// three composited layers in Chrome (nsh#6214). A field that shows its
+    /// text keeps the browser's overflow, so a TextArea still scrolls.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_sink_does_not_scroll_by_itself() {
+        let mut config = InputConfig::default();
+        config.multiline = true;
+        assert!(!field_css(&config).contains("overflow"));
+        config.caret_hidden = true;
+        config.style.color = Color(0);
+        let css = field_css(&config);
+        assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
+    }
+
+    /// A field's `selectionColor` is its `::selection`'s background, by
+    /// the rule every platform draws a selection with: a translucent color
+    /// as written, an opaque one at 30%. Without one the browser's stays.
+    #[test]
+    fn an_input_selection_color_is_its_selection_background() {
+        let mut config = InputConfig::default();
+        assert!(!field_css(&config).contains("--nsh-selection"));
+        assert!(!input_json(&config).contains("selectionColor"));
+        config.selection_color = Some(Color(0x2563_eb33));
+        assert!(
+            field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.200);"),
+            "{}",
+            field_css(&config)
+        );
+        assert!(input_json(&config).contains("\"selectionColor\":true"));
+        config.selection_color = Some(Color(0x2563_ebff));
+        assert!(
+            field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.302);"),
+            "{}",
+            field_css(&config)
+        );
+    }
+
+    /// A field without an alignment starts at the writing direction's
+    /// start: right in a right-to-left layout, as GTK's `xalign` and the
+    /// Apple platforms' natural alignment do; explicit sides stay.
+    #[test]
+    fn an_input_auto_alignment_follows_rtl() {
+        use nsh_core::TextAlign;
+        let css = |align, rtl| {
+            field_css(&InputConfig {
+                align,
+                rtl,
+                ..Default::default()
+            })
+        };
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;"));
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;direction:ltr;"));
+        assert!(css(TextAlign::Auto, true).contains("text-align:right;direction:rtl;"));
+        assert!(css(TextAlign::Justify, true).contains("text-align:right;"));
+        assert!(css(TextAlign::Justify, false).contains("text-align:left;"));
+        // Explicit sides arrive already flipped for the node's direction.
+        assert!(css(TextAlign::Left, true).contains("text-align:left;"));
+        assert!(css(TextAlign::Right, false).contains("text-align:right;"));
+        assert!(css(TextAlign::Center, true).contains("text-align:center;"));
     }
 
     #[test]
@@ -2376,6 +2885,42 @@ mod tests {
     }
 
     #[test]
+    fn inset_shadows_go_with_the_border_that_goes_around_them() {
+        let mut style = nsh_core::Style::default();
+        let shadow = "inset 0 0 0 4px #ff0000, 1px 2px 3px #0000ff";
+        style
+            .set("boxShadow", nsh_core::StyleValue::Str(shadow))
+            .unwrap();
+        style
+            .set(
+                "transitionProperty",
+                nsh_core::StyleValue::Str("box-shadow"),
+            )
+            .unwrap();
+        // No border: the view's element draws both.
+        let (css, border) = view_css(&style.view);
+        assert!(css.contains("box-shadow:inset 0px 0px 0px 4px "), "{css}");
+        assert_eq!(css.matches("px 3px 0px ").count(), 1, "{css}");
+        assert_eq!(border, None);
+        style
+            .set("borderWidth", nsh_core::StyleValue::Number(5.0))
+            .unwrap();
+        let (css, border) = view_css(&style.view);
+        let border = border.expect("a border");
+        assert!(css.contains("box-shadow:1px 2px 3px 0px "), "{css}");
+        assert!(!css.contains("inset"), "{css}");
+        assert!(
+            border.contains("box-shadow:inset 0px 0px 0px 4px "),
+            "{border}"
+        );
+        assert_eq!(border.matches("inset").count(), 1, "{border}");
+        assert!(
+            border.contains("transition-property:box-shadow;"),
+            "{border}"
+        );
+    }
+
+    #[test]
     fn a_clip_path_is_css_clip_path_and_transitions_by_name() {
         let mut style = nsh_core::Style::default();
         style
@@ -2394,18 +2939,29 @@ mod tests {
         );
         assert!(css.contains("transition-property:clip-path;"), "{css}");
         // Between a length and a percentage, an edge is both: `calc()`.
-        let half = ClipInset::new()
+        let half = nsh_core::ClipInset::new()
             .bottom(nsh_core::geometry::percentage(1.0))
-            .lerp(&ClipInset::new().bottom(Points(10.0)), 0.5);
+            .lerp(&nsh_core::ClipInset::new().bottom(Points(10.0)), 0.5);
         assert_eq!(
-            clip_path(&half),
+            clip_path(&half.into()),
             "inset(0px 0px calc(5px + 50%) 0px round 0px 0px 0px 0px)"
+        );
+        style
+            .set(
+                "clipPath",
+                nsh_core::StyleValue::Str("polygon(evenodd, 0 0, calc(100% - 16px) 0, 100% 50%)"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("clip-path:polygon(evenodd,0px 0px,calc(-16px + 100%) 0px,100% 50%);"),
+            "{css}"
         );
         // `none` writes nothing.
         style
             .set("clipPath", nsh_core::StyleValue::Str("none"))
             .unwrap();
-        assert!(!view_css(&style.view).0.contains("clip-path:inset"));
+        assert!(!view_css(&style.view).0.contains("clip-path:"));
     }
 
     #[test]
@@ -2414,6 +2970,16 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_view_that_is_no_element_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("accessible"));
+        props.accessibility.accessible = Some(true);
+        assert!(!props_json(&props).contains("accessible"));
+        props.accessibility.accessible = Some(false);
+        assert!(props_json(&props).contains(r#","accessible":false"#));
     }
 
     #[test]
@@ -2522,32 +3088,16 @@ mod tests {
     /// command the page ignores: nothing is drawn and nothing is logged.
     #[test]
     fn the_apps_tokens_are_no_unsupported_command() {
-        use std::sync::Mutex;
-
-        static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        struct Capture;
-        impl log::Log for Capture {
-            fn enabled(&self, _: &log::Metadata) -> bool {
-                true
-            }
-            fn log(&self, record: &log::Record) {
-                if record.level() == log::Level::Warn {
-                    WARNINGS.lock().unwrap().push(record.args().to_string());
-                }
-            }
-            fn flush(&self) {}
-        }
-        log::set_logger(&Capture).expect("no other logger in these tests");
-        log::set_max_level(log::LevelFilter::Warn);
-
-        let mut out = Out::new();
-        encode_command(
-            &mut out,
-            nsh_core::ROOT_ID,
-            &Command::Tokens(std::sync::Arc::new(nsh_core::element::Tokens::default())),
-        );
-        assert_eq!(out.finish(), "[]");
-        assert_eq!(*WARNINGS.lock().unwrap(), Vec::<String>::new());
+        let warnings = crate::test_log::warnings_of(|| {
+            let mut out = Out::new();
+            encode_command(
+                &mut out,
+                nsh_core::ROOT_ID,
+                &Command::Tokens(std::sync::Arc::new(nsh_core::element::Tokens::default())),
+            );
+            assert_eq!(out.finish(), "[]");
+        });
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     #[test]

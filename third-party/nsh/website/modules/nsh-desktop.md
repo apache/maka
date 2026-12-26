@@ -197,9 +197,9 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Group | Attribute | Description |
 |---|---|---|
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controlsOffset` (`{ x, y? }`) places macOS's traffic lights in a hidden title bar (omitting `y` keeps them vertically centered in `height`); on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controls: "app"` hides the system's window buttons in a hidden title bar, for an app that draws its own ([below](#window-buttons-of-your-own)); `"system"` (the default) keeps them. `controlsOffset` (`{ x, y? }`) places macOS's traffic lights in a hidden title bar (omitting `y` keeps them vertically centered in `height`); on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
-| Size | `minSize`, `maxSize` | The least and largest content size the user may give it, `{ width, height }` in points; `null` clears it. |
+| Size | `minSize`, `maxSize` | The least and largest content size the user or `sizeToContent` may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
 | | `sizeToContent` | `true`, `"width"` or `"height"`: the window follows its content's laid-out size, natively, without JS on the path. |
 | Behavior | `resizable`, `movable`, `minimizable`, `maximizable`, `closable` | What the user may do with it. The app's requests are not limited by them. |
@@ -214,6 +214,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
 | | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11 22H2's Mica and Acrylic); on earlier Windows and on Linux, the window keeps its own background. |
 | | `shadow` | The system's shadow around it. |
+| | `capture` | It shows in screen captures and recordings (`true`, the default). `false` leaves it, with the overlays of [`nsh/base`](./nsh-base.md) in it (popovers, menus, tooltips), out of screenshots, recordings and screen sharing, for a HUD or a window with private content: macOS's `NSWindowSharingNone`, Windows 10 2004 and later's `WDA_EXCLUDEFROMCAPTURE`. The system's own menus (this module's `Menu`) and dialogs do not take the setting and may still show in captures. Elsewhere, and on earlier Windows, the window still shows in captures. On macOS 27.2, once a window has been set back to `true`, a later `false` may not take effect: open a window that must stay private with `capture: false`. |
 | Taskbar | `progress` | `{ value?, state? }` or `null`: progress on its taskbar button or the Dock's icon; `value` from 0 to 1, `state` `"normal"`, `"indeterminate"`, `"paused"` or `"error"`. |
 
 For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
@@ -257,7 +258,7 @@ The window's root is `box-none`, as a view's: its views follow their own `pointe
 |---|---|
 | macOS (AppKit and GPUI apps) | Clicks, wheels and hovers outside the views go to the window or desktop below. The window follows a layout change at once and a pointer move as it comes; a press keeps going to the window it started in until its button comes up. |
 | Windows (Win32 and GPUI apps) | The same: clicks, wheels and hovers outside the views go to the window or desktop below, a layout change takes effect at once, and a press keeps going to the window it started in until its button comes up. The window follows the pointer about once a frame while it shows. |
-| Linux (GTK and GPUI apps, Wayland and X11) | The window takes clicks only within its views, updated with every layout change; everything else goes to the window below. A rotated or skewed view and a rounded `clipPath` count by the box around them. |
+| Linux (GTK and GPUI apps, Wayland and X11) | The window takes clicks only within its views, updated with every layout change; everything else goes to the window below. A rotated or skewed view and a rounded or `polygon()` `clipPath` count by the box around them. |
 | iOS, Android, Web, terminal | No windows: no effect. |
 
 ### currentWindow
@@ -418,10 +419,12 @@ An app without `"capabilities"` in nsh.json may open windows of every kind excep
 const Application: {
   quit(): void;
   restart(): void;
+  launch(): { args: string[]; cwd: string };
   launchAtLogin(): Promise<boolean>;
   setLaunchAtLogin(enabled: boolean): Promise<void>;
   on(event: "secondInstance", listener: (launch: { args: string[]; cwd: string }) => void): () => void;
   on(event: "openFiles", listener: (files: { paths: string[] }) => void): () => void;
+  on(event: "openText", listener: (text: { text: string; subject: string }) => void): () => void;
   on(event: "quit", listener: () => void): () => void;
   on(event: "quitRequest", listener: () => void): () => void;
   on(event: "reopen", listener: () => void): () => void;
@@ -434,13 +437,15 @@ const Application: {
 |---|---|---|
 | `quit()` | `quit()` | Quits the app, as the application menu's Quit item (`{ role: "quit" }`) and the platform's quit key do. |
 | `restart()` | `restart()` | Quits the app as `quit()` does, then starts it again with the same arguments. |
+| `launch()` | `launch()` | The first launch, in the same form as [`secondInstance`](#single-instance). |
 | `launchAtLogin()` | `launch_at_login()` | Whether the system opens the app when the user logs in ([Opening at login](#opening-at-login)). |
 | `setLaunchAtLogin(enabled)` | `set_launch_at_login(enabled)` | Turns opening the app at login on or off. |
 | `on("secondInstance", listener)` | `next_second_instance()` | The app was launched again while it runs ([Single instance](#single-instance)). |
 | `on("openFiles", listener)` | `next_open_files()` | The system opened the app with files of the types it declares ([Opening files](#opening-files)). |
+| `on("openText", listener)` | `next_open_text()` | Another app shared text to this one ([Shared text](#shared-text)). |
 | `on("quit", listener)` | `on_app_quit(f)` | The app is quitting: its cleanup runs ([Quitting](#quitting)). |
 | `on("quitRequest", listener)` | `on_quit_request(f)` | The user asked to quit; while it listens, the app decides when to quit ([Quitting](#quitting)). |
-| `on("reopen", listener)` | `on_reopen(f)` | The OS asked the app to show itself: a macOS Dock/Finder reopen, or a later launch on Windows and Linux. The app opens or focuses the window it wants; nothing shows implicitly. |
+| `on("reopen", listener)` | `on_reopen(f)` | The OS asked the app to show itself: a macOS Dock/Finder reopen, a later launch on Windows and Linux, or a notification press on Linux. The app opens or focuses the window it wants; nothing shows implicitly. |
 | `on("lastWindowClosed", listener)` | `on_last_window_closed(f)` | The app's last window closed, after its own close path. Rust listeners run synchronously before the mode acts; JS listeners are posted asynchronously, after the decision. An app that stays alive with no windows sets `quitMode: "explicit"` at startup. |
 | `setQuitMode(quitMode)` | `set_quit_mode(QuitMode)` | When closing the last window quits: `"platform"` (macOS stays; Windows and Linux quit), `"lastWindowClosed"` (every platform quits), `"explicit"` (the app decides) ([Quitting](#quitting)). |
 
@@ -482,7 +487,7 @@ or calls `Application.setQuitMode`. The app sets it with `Application.setQuitMod
 `Application.on("lastWindowClosed")` hears the last window go, after its close path. Rust listeners run synchronously
 before the quit mode acts; JS listeners run in a later commit, after the decision.
 
-A macOS Dock or Finder reopen, or a later launch on Windows and Linux, reaches `Application.on("reopen")` (Rust:
+A macOS Dock or Finder reopen, a later launch on Windows and Linux, or a notification press on Linux reaches `Application.on("reopen")` (Rust:
 `on_reopen`): the app opens or focuses the window it wants. NSH never shows a window of its own.
 
 The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q, Ctrl+Q) quit at once while nothing
@@ -611,7 +616,7 @@ Application.on("openFiles", ({ paths }) => {
 | --- | --- |
 | `name` | What the system calls the kind of file (`"Video"`). Required. |
 | `extensions` | The extensions, without the dot (`["mp4", "mov"]`). |
-| `mimeTypes` | The MIME types (`["video/mp4"]`): Linux lists the app for them, and Android lists it in the share sheet (wildcards such as `image/*` work there). |
+| `mimeTypes` | The MIME types (`["video/mp4"]`): Linux lists the app for them, and Android lists it in the share sheet and Open with (wildcards such as `image/*` work there). |
 | `contentTypes` | Uniform Type Identifiers (`["public.movie"]`): iOS lists the app for them. |
 | `role` | `"viewer"` (the default) or `"editor"`. |
 
@@ -625,29 +630,129 @@ NSH takes opened files only for an app that declares file types.
 | iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
 | Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
-| Android | The share sheet: `SEND` and `SEND_MULTIPLE` intent filters for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared stream into the app's cache and hands the app the copy's path |
+| Android | The share sheet and Open with (a file manager, a mail app's attachments, Downloads): `SEND` and `SEND_MULTIPLE` intent filters and a `VIEW` filter of `content:` URIs for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared or opened stream into the app's cache and hands the app the copy's path |
 | Web | Not declared; `fileTypes` is left out of its packages |
 
-On Android the app receives the files other apps share to it (Share, Send to), when a type names `mimeTypes`: only
-`content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per share), and a running app
-keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
+On Android the app receives the files other apps share to it (Share, Send to) or open with it (Open with), when a type
+names `mimeTypes`: only `content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per
+share), and a running app keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
 NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
 
-### Local files
+#### Opening folders
 
-`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
-manager (Finder, File Explorer, the desktop's file manager), `moveToTrash(path)` moves it to the trash (the Recycle Bin
-on Windows), and `pickSavePath(options)` shows the system's save dialog and resolves with the absolute path the user
-chose, or `null` when they cancelled. They are imported from `nsh/desktop`; Rust code awaits `open_path`,
-`reveal_path`, `move_to_trash` and `pick_save_path` of `nsh_core::prelude`, which they call.
+An app that opens folders (an editor that opens a project, a file browser) adds a type for them: `contentTypes`
+`public.folder` (macOS) and `mimeTypes` `inode/directory` (Linux); Windows takes either. A folder comes to `openFiles`
+like a file, as its absolute path, and the app tells the two apart itself. Without such a type, Linux and Windows drop
+folders; macOS hands the app whatever Launch Services opens it with (`open -a`), and its folder paths may end in `/`.
+
+```json
+{
+  "fileTypes": [
+    { "name": "Folder", "contentTypes": ["public.folder"], "mimeTypes": ["inode/directory"] }
+  ]
+}
+```
+
+| Platform | How the app opens folders |
+| --- | --- |
+| macOS | `public.folder` in `LSItemContentTypes`: a folder dropped on the app's icon in the Dock, or `open -a <App> <folder>` |
+| Windows | An `Open with <name>` entry on folders' context menu in File Explorer (`HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\<app id>`, written at startup and removed when the app stops declaring folders; on Windows 11 under "Show more options"), and a folder given as an argument. MSIX packages do not declare it |
+| Linux | `inode/directory` in the desktop entry's `MimeType`: the file manager's Open With, and a folder given as an argument |
+| iOS, Android | Not supported: the systems hand apps no folders |
+
+### Shared text
+
+Text another app shares comes to `Application.on("openText")`: what the user selected in a browser, a message, a note.
+It is Android's share sheet today, so the app takes it there when it lists `text/plain` among its `fileTypes`'
+`mimeTypes`; the text arrives with the subject the sender gave it, `""` for none. Text that came while nothing
+listened, the share that launched the app included, goes to the next listener at once (up to 16, the oldest dropped).
+A share that carries files too reports them apart, on [`openFiles`](#opening-files).
+
+```json
+{ "fileTypes": [{ "name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"] }] }
+```
 
 ```tsx
-import { openPath, pickSavePath, revealPath } from "nsh/desktop";
-import { writeFile } from "fs/promises";
+import { Application } from "nsh/desktop";
 
-const path = await pickSavePath({
+Application.on("openText", ({ text, subject }) => compose(text, subject));
+```
+
+Rust code awaits `next_open_text()` of `nsh_core::prelude`, whose `SharedText` has `text` and `subject`. The text is
+another app's input: keep it as text, never as markup or a command.
+
+### FileDialog
+
+`FileDialog` shows the desktop's native open and save file and folder dialogs (`NSOpenPanel` / `NSSavePanel` on macOS,
+`IFileOpenDialog` / `IFileSaveDialog` on Windows, `GtkFileDialog` / XDG FileChooser portal on Linux) and resolves with
+the local absolute path(s) the user chose. Nothing is read or created by the dialog itself; use `fs/promises` on the
+returned path(s). Rust code uses `file_dialog()` (`nsh_core::prelude::FileDialog`).
+
+```ts
+const FileDialog: {
+  openFile(options?: OpenFileOptions): Promise<string | null>;
+  openFiles(options?: OpenFileOptions): Promise<string[]>;
+  openFolder(options?: OpenFolderOptions): Promise<string | null>;
+  openFolders(options?: OpenFolderOptions): Promise<string[]>;
+  saveFile(options?: SaveFileOptions): Promise<string | null>;
+};
+
+interface FileFilter {
+  name: string;
+  extensions: string[];
+}
+
+interface OpenFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  filters?: FileFilter[];
+}
+
+interface OpenFolderOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+}
+
+interface SaveFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  fileName?: string;
+  filters?: FileFilter[];
+}
+```
+
+Single-selection dialogs (`openFile`, `openFolder`, `saveFile`) resolve with `null` when the user cancels;
+multi-selection dialogs (`openFiles`, `openFolders`) resolve with `[]`.
+
+For the rest of the run, `fs/promises` automatically receives minimal access to what the user explicitly chose
+(still bounded by any narrower host grant):
+
+- `openFile` / `openFiles`: read access to the exact chosen file path(s).
+- `openFolder` / `openFolders`: read access to the chosen folder(s) and everything below them; writing still needs
+  `capabilities.fs.write`.
+- `saveFile`: write and read access to the exact chosen destination file path (so `writeFile` and `revealPath` work
+  without declaring broad `capabilities.fs.write`). Sibling paths stay out of reach, so the "write `name.tmp` next to
+  it, then rename" pattern is refused for the temporary file: write the chosen path directly, or declare
+  `capabilities.fs.write` for the folder when the app needs atomic saves.
+
+```tsx
+import { FileDialog, revealPath } from "nsh/desktop";
+import { readdir, writeFile } from "fs/promises";
+
+const workspace = await FileDialog.openFolder({
+  title: "Open Workspace",
+  buttonLabel: "Open",
+});
+if (workspace) {
+  const entries = await readdir(workspace);
+}
+
+const path = await FileDialog.saveFile({
   fileName: "Report.md",
   filters: [{ name: "Markdown", extensions: ["md"] }],
 });
@@ -657,25 +762,33 @@ if (path) {
 }
 ```
 
-`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a file the user picked, pasted
-or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `pickSavePath` needs `"picker": true`. The save dialog does
-not create the file, and writing it with `fs/promises` still needs `capabilities.fs.write` to cover it. `openUrl` opens
+All five methods require `"picker": true` when the app declares capabilities (`ERR_ACCESS_DENIED` otherwise), reject
+with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web, reject with a `TypeError` for a relative
+`directory`, and reject with a `RangeError` for a filter without extensions. For cross-platform photo and attachment
+picking (including mobile and web), use [`Picker`](./nsh.md#picker) in `nsh`.
+
+### Local files
+
+`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
+manager (Finder, File Explorer, the desktop's file manager) and `moveToTrash(path)` moves it to the trash (the Recycle
+Bin on Windows). They are imported from `nsh/desktop`; Rust code awaits `open_path`, `reveal_path` and
+`move_to_trash` of `nsh_core::prelude`, which they call.
+
+`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a path the user picked, saved,
+pasted or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `openUrl` opens
 no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
 the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
-so it needs `capabilities.fs.write` to cover the absolute path (a file the user picked is read-only, and does not
-count). It resolves with where the item went when the system says (macOS) and `null` otherwise; a link is moved
-itself, not what it points to. All four reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the
-web.
-
-| Option of `pickSavePath` | Description |
-| --- | --- |
-| `fileName` | The file name suggested (`"Untitled.md"`). |
-| `filters` | `{ name, extensions }` groups the file may have, the first chosen. |
-| `title` | The dialog's title. |
-| `buttonLabel` | The label of the button that confirms (`"Export"`). |
-| `directory` | The absolute folder the dialog starts in. |
+so it needs `capabilities.fs.write` to cover the absolute path (or a path chosen in `FileDialog.saveFile`). It resolves
+with where the item went when the system says (macOS) and `null` otherwise; a link is moved itself, not what it points
+to. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
 
 ### Single instance
+
+`Application.launch()` (Rust: `nsh_core::element::desktop::launch()`) reads the arguments after the program name
+and the working directory of the first launch, even without `singleInstance`. Resolve relative paths against
+`cwd` (empty if unknown). Under `nsh run`, only arguments [after `--`](../docs/cli.md#nsh-run) reach the app.
+On macOS a Finder or Dock launch has no arguments; documents arrive through `openFiles`. In an embedded view,
+in headless tests and outside the three desktop platforms the result is `{ args: [], cwd: "" }`.
 
 A desktop app usually runs once: opening it again asks the running app to show itself. An app opts in with
 `"singleInstance": true` in nsh.json. A second launch then hands its command line to the running app and exits before it
@@ -690,10 +803,13 @@ it chooses:
 ```tsx
 import { Application } from "nsh/desktop";
 
-Application.on("secondInstance", ({ args, cwd }) => {
+function openLaunch({ args, cwd }: ReturnType<typeof Application.launch>) {
   const file = args.find((arg) => !arg.startsWith("-"));
   if (file) openDocument(resolve(cwd, file));
-});
+}
+
+openLaunch(Application.launch());
+Application.on("secondInstance", openLaunch);
 ```
 
 Rust code awaits `next_second_instance()` of `nsh_core::prelude`, a `SecondInstance` with `args` and `cwd`. A launch that
@@ -851,6 +967,30 @@ A window without a frame (`frame: "none"`) or with its title bar hidden can draw
 </View>
 ```
 
+### Window buttons of your own
+
+With the title bar hidden, the system's window buttons stay over the app's bar. An app that draws its own with `windowControl` views turns them off with `controls: "app"`:
+
+```tsx
+win.set({ titleBar: { style: "hidden", height: 40, controls: "app" } });
+```
+
+```rust
+let mut bar = TitleBarOptions::default();
+bar.style = TitleBarStyle::Hidden;
+bar.controls = TitleBarControls::App;
+```
+
+The platform then draws no window buttons, and `titleBar()` reports `left` and `right` as 0 (its `height` stays the bar's). `closable`, `minimizable` and `maximizable` keep their meaning: the app's `windowControl` views follow them as the system's buttons would, and the close key and the window menu still work. It is a switch of its own rather than following whether the bar holds `windowControl` views, so the system's buttons do not come and go with the app's state. It applies to a hidden title bar only: the system's title bar keeps its buttons.
+
+| | With `controls: "app"` |
+|---|---|
+| macOS | The traffic lights are hidden (also in full screen); `controlsOffset` has no effect. |
+| Windows | NSH draws no caption buttons, so Windows 11's snap layouts show only over an app's `windowControl: "maximize"` view. |
+| Linux | No GTK window buttons are added over the app. The window keeps its client-side frame: shadow, rounded corners and resize edges. |
+
+The GPUI backend does not support it yet: its windows keep the buttons it draws.
+
 ### titleBar
 
 ```ts
@@ -870,6 +1010,8 @@ The hidden title bar's area of the current window, in points (reactive): its `he
 | macOS | `height`, else the title bar's (28 or 32, by macOS version) | The traffic lights' width | 0 |
 | Windows | `height`, else 32 | 0 | The three caption buttons (138) |
 | Linux | `height`, else the header bar's | The window buttons at the start (the desktop's button layout) | The window buttons at the end |
+
+With [`controls: "app"`](#window-buttons-of-your-own), `left` and `right` are 0 on every platform.
 
 On macOS the traffic lights are centered in `height` and the window keeps the corners of a window with a plain title bar. On Windows the caption buttons are drawn by NSH in Windows 11's style and follow the app's appearance; hovering the maximize button shows Windows 11's snap layouts. The window keeps its resize borders, shadow and rounded corners on every platform. An embedding app's existing toolbar keeps its own height, which `titleBar()` reports.
 
@@ -964,6 +1106,7 @@ The desktops report the windows' state and the displays. On iOS, Android and the
 ```ts
 const Menu: {
   setApplicationMenu(items: MenuItem[] | null): void;
+  setDockMenu(items: MenuItem[] | null): void;
   setMenuBar(mode: "shown" | "autoHide"): void;
   perform(role: MenuRole): void;
   popup(items: MenuItem[], at?: Point): Promise<void>;
@@ -973,6 +1116,7 @@ const Menu: {
 | Member | Description |
 |---|---|
 | `setApplicationMenu(items)` | Sets the application menu: one submenu per top-level item (`File`, `Edit`, ...). On macOS it is the menu bar, whose first menu is the app menu (AppKit titles it with the app's name). On Windows it is the menu bar of each normal window (not of dialogs, panels, popups or overlays), except while the window's title bar is hidden or it is in full screen, and window roles such as `close` act on the window whose menu, or whose shortcut, was used. Window model v2 does not yet show it on Linux: there the menu goes to the app host, so draw the app's own controls (a `⋯` button opening `Menu.popup`) and bind their shortcuts with `keymap`. `null` restores the platform's default menu. |
+| `setDockMenu(items)` | Sets the menu of the app's Dock icon on macOS, shown above the items the system adds (Options, Show All Windows, Hide, Quit): a "New Window" item for a multi-window app, say. Items are those of the application menu, and a chosen item's `onSelect` runs in the running app. `null` removes it. Other platforms have no such menu, so it does nothing there. Rust: `set_dock_menu(items)`. |
 | `setMenuBar(mode)` | On Windows and Linux in GPUI apps, where the window draws the application menu as a bar above the app: `"shown"` (the default) shows it always; `"autoHide"` shows it after Alt is pressed and released alone, until Alt alone hides it again, as in Windows and GNOME apps. F10 and Alt with a menu's initial open a menu either way, and the bar shows while it is open. macOS's menu bar is the system's. Rust: `set_menu_bar(mode)`. |
 | `perform(role)` | Runs `role` as the application menu's item of that role does: `"copy"`, `"paste"` and the other edit roles act on the focused field, window roles on the focused window, and `"quit"` asks as the Quit item does. For menus the app draws itself. Standalone desktop apps; elsewhere it does nothing. Rust: `perform_menu_role(role)`. |
 | `popup(items, at?)` | Shows a context menu with its top left corner at `at` (the window's coordinates, in points: an `onContextMenu`'s `e.pagePosition`), or at the pointer. The promise resolves once the menu closes, whether an item was chosen or not: a button that opened it can stay pressed until then. |
@@ -1027,7 +1171,7 @@ type MenuItem =
 |---|---|
 | `label` | What the item shows. A role's item has a label of its own without it. |
 | `onSelect` | Called when the item is chosen, by a click or its shortcut. |
-| `shortcut` | Its keyboard shortcut: modifiers and one key joined by `+`, such as `"mod+n"`, `"mod+shift+z"`, `"alt+f4"` or `"f11"`. The modifiers are in the table below. Keys are letters, digits and punctuation, written as the character the key types on a US keyboard without Shift (`,`, `/`; `"shift+/"` for `?`), or a name: `plus` (the `=` / `+` key, also `=`), `minus` (also `-`), `space`, `enter` (`return`), `escape` (`esc`), `tab`, `backspace`, `delete` (`del`), `insert`, the arrows `up`, `down`, `left`, `right` (`arrowup`, …), `home`, `end`, `pageup`, `pagedown`, `f1`–`f24`. Case does not matter (`"Mod+Shift+N"` is `"mod+shift+n"`; a capital letter is the same key, not Shift), and lowercase is the recommended style. An invalid shortcut (`"mod-n"`, `"mod++"`, `"mod+?"`) throws an error that gives the right spelling. `keymap` takes the same keystrokes. Menus show it in the platform's own style (`⇧⌘N` on macOS, `Ctrl+Shift+N` on Windows). |
+| `shortcut` | Its keyboard shortcut: modifiers and one key joined by `+`, such as `"mod+n"`, `"mod+shift+z"`, `"alt+f4"` or `"f11"`. The modifiers are in the table below. Keys are letters, digits and punctuation, written as the character the key types on a US keyboard without Shift (`,`, `/`; `"shift+/"` for `?`), or a name: `plus` (the `=` / `+` key, also `=`), `minus` (also `-`), `space`, `enter` (`return`), `escape` (`esc`), `tab`, `backspace`, `delete` (`del`), `insert`, the arrows `up`, `down`, `left`, `right` (`arrowup`, …), `home`, `end`, `pageup`, `pagedown`, `printscreen` (`print`; a global shortcut or menu key only, not for `keymap`), `f1`–`f24`. Case does not matter (`"Mod+Shift+N"` is `"mod+shift+n"`; a capital letter is the same key, not Shift), and lowercase is the recommended style. An invalid shortcut (`"mod-n"`, `"mod++"`, `"mod+?"`) throws an error that gives the right spelling. `keymap` takes the same keystrokes. Menus show it in the platform's own style (`⇧⌘N` on macOS, `Ctrl+Shift+N` on Windows). |
 | `when` | When the shortcut chooses the item while a text field has the keyboard focus, on the GPUI backend: `"always"` (the default), `"auto"` (unless the field uses the key itself: keys that type, move the caret or delete, and the editing shortcuts, as with [`keymap`](./nsh.md#keymap)'s bindings) or `"notEditing"`. A key the item leaves goes to the field. |
 | `disabled` | `true` grays the item out (default `false`). |
 | `checked` | Set (to `true` or `false`) for an item with a check mark. |
@@ -1175,6 +1319,7 @@ interface TrayModule {
 | `title` | Text beside the icon, as runs `{ text, color? }`, each in its own color (a CSS color; without one, the menu bar's text color): what the app keeps in sight, such as a price. macOS's menu bar shows it in the menu bar's font. Linux's panels that show AppIndicator labels (GNOME's AppIndicator extension, Unity, MATE, Budgie) show its text right of the icon, in the panel's color; Plasma, Waybar and Windows' notification area show the icon alone. |
 | `titlePlacement` | Which side of the icon the title shows on: `"right"` (the default) or `"left"`. macOS only; Linux's panels always draw the title right of the icon. |
 | `menu` | Its menu, made of the same items as `Menu`'s. A secondary click opens it, and so does a primary one when there is no `onClick`. |
+| `onMenuOpen` | Runs just before the menu opens. Call `Tray.set` synchronously to update this opening, including the handler again for future openings. Promises are not awaited. On Linux the panel must send `AboutToShow`. |
 | `onClick` | Called when the icon is clicked with the primary button (on Windows, Enter or Space on the icon too), with `{ bounds }`: where the icon is ([below](#a-window-at-the-icon)). |
 
 Call `set` again to change it; inside an `effect` it follows the signals it reads.

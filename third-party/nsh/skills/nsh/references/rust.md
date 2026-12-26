@@ -9,7 +9,7 @@ a whole app in Rust. A whole Rust app is native code, no JavaScript VM ships wit
 - [rust-recipe.md](rust-recipe.md): a complete app (store, pages, list, dialog, tests).
 
 Start with the bundled [rust-recipe.md](rust-recipe.md) for a complete app. For a specific
-component, use [rust-ui.md](rust-ui.md) and `https://nsh.dev/elements/{name}.md`,
+component, use [rust-ui.md](rust-ui.md) and `https://nsh.dev/elements/{kebab-case-name}.md`,
 then confirm the API against the project’s resolved crate source. In an NSH checkout,
 `examples/gallery-rs/native/src` and `crates/nsh-base/tests/base` provide more compiled uses.
 
@@ -355,7 +355,8 @@ fn Totals() -> impl IntoElement {
 - `effect` is for leaving the graph: saving, logging, calling a platform service, starting a task. **Do not use it to
   copy one signal into another**; that is a `computed`. An effect writing a signal it reads will loop.
 - `cleanup(|| ..)` inside an effect runs before the effect's next run and when its owner goes. In a body, it runs when
-  the component goes.
+  the component goes. It still reads and writes the signals made there: they go after it. A write to
+  one of them there updates no `computed` and wakes nothing.
 
 ### dynamic, when, each
 
@@ -783,10 +784,13 @@ Create the directory before writing.
 Do not guess these APIs; read the doc first.
 
 - Title bars and window functions: `website/docs/rust.md`, "Desktop title bars", and `website/modules/nsh-desktop.md`.
-- File dialogs and paths (`pick_paths`, `pick_save_path`, `open_path`, `reveal_path`, `move_to_trash`):
+- File dialogs and paths (`file_dialog()` / `FileDialog`, `open_path`, `reveal_path`, `move_to_trash`):
   `website/docs/rust.md`, "Files and folders". They answer an error on iOS, Android and the web.
 - Exporting components, modules and classes to TSX: `website/docs/rust.md`, "Extending a Rust app with TSX", and
   `examples/rust-exports`.
+- Shipping your own Windows executable (`src/main.rs` calling `nsh_platform_windows::run_app`):
+  `website/docs/windows.md`, "Using your own Rust executable" (manifest and resources, `std::process::exit` cleanup in
+  `on_app_quit`, `--nsh-unregister`).
 
 ## Before finishing
 

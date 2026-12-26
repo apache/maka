@@ -32,9 +32,9 @@ mod sql;
 pub(crate) use loaded::apply_tools_loaded;
 mod standalone;
 pub(crate) use sql::{
-    CellApprovalValidation, clear_run, clear_session_loaded_tools, load_run, native_source_pending,
+    CellApprovalValidation, clear_run, clear_session_loaded_tools, load_run, loaded,
     notifications as read_notifications, persist_view, project_side_tables, read_cell, rebuild_run,
-    replay, validate_event, verify_native_source,
+    replay, seed_loaded, validate_event,
 };
 pub use standalone::{StandaloneBatch, StandaloneEvent};
 

@@ -30,9 +30,10 @@ use std::rc::Rc;
 
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
-    AttributedText, Bounds, LayoutAnimation, Matrix, Points, TransformKind, ViewKind, ViewStyle,
+    AttributedText, Bounds, LayoutAnimation, Matrix, Points, SharedResize, Size, TransformKind,
+    ViewKind, ViewStyle,
     canvas::Damage,
-    transition::{self, Extra},
+    transition::{self, CarriedFrame, Extra},
 };
 
 use crate::{
@@ -104,8 +105,11 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // deadline: the agent of `nsh test` does not wait for them, or no
         // step would end.
         let mut looping = false;
+        // Whether any tick of this run changed hit-test geometry (frame,
+        // transform or clip-path), so settling schedules one coalesced repick.
+        let mut geometry_moved = false;
         surface.add_frame_callback(move |surface, now| {
-            let next = tick(surface, &view, now * 1000.0);
+            let next = tick(surface, &view, now * 1000.0, &mut geometry_moved);
             if matches!(next, Next::Frame) != looping {
                 looping = !looping;
                 surface.cosmetic_frame(looping);
@@ -164,6 +168,12 @@ pub(crate) fn removing(
     true
 }
 
+/// Whether `view` is in the tree only as its removal, or that of a view
+/// around it, animates.
+pub(crate) fn animating_out(view: &NshView) -> bool {
+    view.state().live.as_ref().is_some_and(|l| l.dying()) || ancestor_dying(view)
+}
+
 /// `view` is deleted and does not animate out: its animations end with it.
 /// A keyframe `animation` repeats for good, and its frame callback would
 /// keep the deleted view and the display frames going.
@@ -177,11 +187,17 @@ pub(crate) fn frame_target(view: &NshView) -> Option<Bounds<Points>> {
 }
 
 /// `view`'s frame changed from `old` (the new one is in its state).
+///
+/// `content`: a shared element's move (`MountItem::FrameContent`), whose
+/// children are clipped to its moving frame, or scaled to it, while it
+/// animates ([`Live::follow_content`]): [`crate::view::ViewState::clips`]
+/// says so, and [`NshView::moved`] scales its container's sublayers.
 pub(crate) fn frame_changed(
     surface: &Rc<Surface>,
     view: &NshView,
     old: Bounds<Points>,
     animation: Option<&LayoutAnimation>,
+    content: Option<(SharedResize, Size<Points>)>,
 ) {
     // A view's first frame (from the zero rect) does not animate.
     let update = animation
@@ -189,15 +205,49 @@ pub(crate) fn frame_changed(
         .filter(|_| old != Bounds::default() && !reduce_motion(surface) && !navigated(view));
     let Some(t) = update else {
         // The new frame applies at once, stopping a running animation.
-        if let Some(live) = view.state_mut().live.as_deref_mut() {
+        let followed = view.state_mut().live.as_deref_mut().is_some_and(|live| {
+            let followed = live.clips_content();
             live.stop_frame();
+            followed
+        });
+        // Its children show as its style says again.
+        if followed {
+            view.moved();
         }
         return;
     };
     // The old frame shows until the first frame of the animation.
     let to = std::mem::replace(&mut view.state_mut().frame, old);
-    animate(surface, view, |live| live.move_frame(old, to, t));
+    animate(surface, view, |live| {
+        live.move_frame(old, to, t);
+        if let Some((resize, size)) = content {
+            live.follow_content(resize, size);
+        }
+    });
     view.moved();
+}
+
+/// `view` goes on with a move it took over ([`resume_frame`]), a shared
+/// element's: its children follow the frame as [`frame_changed`] says.
+/// Nothing when its frame does not animate.
+pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Points>) {
+    if let Some(live) = view.state_mut().live.as_deref_mut() {
+        live.follow_content(resize, size);
+    }
+    view.moved();
+}
+
+/// `view` goes on with the move `carried` of the view whose place it takes at
+/// `start` (`MountItem::FrameFrom`), which its frame already shows.
+pub(crate) fn resume_frame(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    carried: CarriedFrame,
+    start: Bounds<Points>,
+) {
+    if !reduce_motion(surface) && !navigated(view) {
+        animate(surface, view, |live| live.resume_frame(carried, start));
+    }
 }
 
 /// Properties macOS currently animates per frame. Foreground `filter: blur()`
@@ -267,19 +317,26 @@ fn ancestor_dying(view: &NshView) -> bool {
 
 /// One frame (`now` in ms, a display frame's or a deadline's) of
 /// `view`'s animations: what it has left, its next end in seconds.
-fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bool) -> Next {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let step = {
+    let (step, deadline, repick) = {
         let mut s = view.state_mut();
         let s = &mut *s;
+        if s.live.is_none() {
+            return Next::Done;
+        }
+        let old_frame = s.frame;
+        let old_transform = s.transform();
+        let old_clip = s.style().clip_path().cloned();
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
+        let had_frame = live.frame_target().is_some();
         if inherited {
             live.leave_with_ancestor();
         }
@@ -293,13 +350,23 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         if was_none && !step.restyled {
             s.style = None;
         }
+        let frame_settled = had_frame && live.frame_target().is_none();
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);
         }
-        (step, deadline)
+        if s.frame != old_frame
+            || s.transform() != old_transform
+            || s.style().clip_path() != old_clip.as_ref()
+        {
+            *geometry_moved = true;
+        }
+        let repick = (step.finished || frame_settled) && *geometry_moved;
+        if repick {
+            *geometry_moved = false;
+        }
+        (step, deadline, repick)
     };
-    let (step, deadline) = step;
 
     if step.removed {
         view.unparent();
@@ -312,6 +379,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     if step.restyled {
         // Text and canvas drawings may use the style (tint).
         view.redraw();
+    }
+    if repick {
+        // Re-evaluate hover and cursor once animated geometry lands, so views
+        // that slid under (or out from under) a stationary pointer update
+        // without mid-animation hit testing.
+        crate::input::content_moved(surface, None);
     }
     // Endless keyframes are cosmetic drawing work. While the view cannot
     // be seen, park the run without touching its wall-clock start: logical
@@ -356,7 +429,7 @@ pub(crate) fn shown(view: &NshView) {
     let Some(surface) = view.surface() else {
         return;
     };
-    let now = objc2_quartz_core::CACurrentMediaTime() * 1000.0;
+    let now = surface.now() * 1000.0;
     let step = {
         let mut state = view.state_mut();
         let state = &mut *state;

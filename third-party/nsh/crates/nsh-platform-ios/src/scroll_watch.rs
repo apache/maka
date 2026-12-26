@@ -331,7 +331,11 @@ impl ScrollHandle {
         let max_y = (size.height + inset.bottom - bounds.height).max(-inset.top);
         let x = (offset.x + dx).clamp(-inset.left, max_x);
         let y = (offset.y + dy).clamp(-inset.top, max_y);
-        s.setContentOffset_animated(CGPoint::new(x, y), animated);
+        let to = CGPoint::new(x, y);
+        match self.0.target.load() {
+            Some(target) => target.set_offset(&s, to, animated),
+            None => s.setContentOffset_animated(to, animated),
+        }
     }
 
     /// Ends a fling or an animated scroll where it is; nothing at rest.

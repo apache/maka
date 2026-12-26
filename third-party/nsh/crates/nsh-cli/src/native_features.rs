@@ -67,8 +67,9 @@ const MEDIA_EXPORTS: &[&str] = &["Sound", "AudioPlayer", "Video"];
 pub(crate) struct RustCodeUse {
     /// It may make a web view (#2377).
     pub web_view: bool,
-    /// It may make a GPU view, which needs the `shader` feature.
-    pub gpu_view: bool,
+    /// It may make a shader or GPU view, which needs the `shader` feature:
+    /// one its UI sets' components mount, which the bundle never spells.
+    pub shader: bool,
     /// It may load a sound.
     pub sound: bool,
     /// It may load a sound, or make an audio player or a video.
@@ -87,7 +88,16 @@ pub(crate) fn choose(
     keep: &[String],
     rust: RustCodeUse,
 ) -> Vec<Choice> {
-    let gates = linked_gates(uses);
+    choose_by(&linked_gates(uses), uses, keep, rust)
+}
+
+/// [`choose`] for a bundle that links `gates`.
+fn choose_by(
+    gates: &[String],
+    uses: Option<&nsh_bundler::NativeUse>,
+    keep: &[String],
+    rust: RustCodeUse,
+) -> Vec<Choice> {
     let named = |f: &str| keep.iter().any(|k| k == f);
     let mut out = Vec::new();
     for (feature, why) in ALWAYS {
@@ -99,10 +109,10 @@ pub(crate) fn choose(
     }
     for (feature, need) in BY_GATE {
         let hit = need.iter().find(|g| gates.iter().any(|x| x == *g));
-        // A GPU view made by the app's Rust code needs the shader compiler
-        // as one imported from its bundle does.
-        let by_rust = (*feature == "shader" && rust.gpu_view)
-            .then_some("the app's Rust code may make a GPU view");
+        // A shader or GPU view made by the app's Rust code needs the shader
+        // compiler as one imported from its bundle does.
+        let by_rust = (*feature == "shader" && rust.shader)
+            .then_some("the app's Rust code may make a shader or GPU view");
         out.push(match (hit, named(feature), uses.is_none()) {
             (_, _, true) => Choice {
                 feature,
@@ -225,6 +235,73 @@ pub(crate) fn choose(
     out
 }
 
+/// The specifier apps import `nsh-extra`'s modules from, its package's
+/// name.
+pub(crate) const EXTRA_SPECIFIER: &str = "nsh-extra";
+
+/// Each export of `nsh-extra` and the feature that makes it.
+pub(crate) const EXTRA_EXPORTS: &[(&str, &str)] = &[
+    ("Camera", "camera"),
+    ("Location", "location"),
+    ("Photos", "photos"),
+    ("PhotosPicker", "photos"),
+    ("Push", "push"),
+    ("Share", "share"),
+    ("Speech", "speech"),
+    ("SpeechSession", "speech"),
+];
+
+/// The gate a bundle links a part a host reports by
+/// (`nsh_engine::HOST_PARTS`): `nsh_std_<module>` for a standard module,
+/// `nsh_part_<part>` for `nsh/base`'s parts and `nsh-extra`'s modules
+/// (`rich-editor`: `nsh_part_rich_editor`; `extra-camera`:
+/// `nsh_part_extra_camera`).
+pub(crate) fn gate_of(part: &str) -> String {
+    let name = part.replace('-', "_");
+    if ["zlib", "crypto"].contains(&part) {
+        format!("nsh_std_{name}")
+    } else {
+        format!("nsh_part_{name}")
+    }
+}
+
+/// The parts a host reports (`nsh_engine::HOST_PARTS`) whose modules a
+/// bundle using `uses` imports by name: `zlib` and `crypto` imported,
+/// `nsh/base/plot`, `nsh/base`'s parts by the exports imported (`editor`
+/// for an `Editor`, `diff` for a `DiffView`) and `nsh-extra`'s modules by
+/// theirs (`extra-speech` for `Speech`). What [`choose`] keeps on guesses
+/// is left out: a computed `import()`, the global `crypto`, and
+/// `nsh/base` or `nsh-extra` taken whole.
+pub(crate) fn imported_parts(uses: &nsh_bundler::NativeUse) -> Vec<&'static str> {
+    let mut named = uses.clone();
+    named.computed_import = false;
+    named.global_crypto = false;
+    named.global_websocket = false;
+    if matches!(
+        named.imports.get(nsh_base::SPECIFIER),
+        Some(nsh_bundler::Imported::All)
+    ) {
+        named.imports.remove(nsh_base::SPECIFIER);
+    }
+    let gates = linked_gates(Some(&named));
+    let mut parts: Vec<&'static str> = nsh_engine::HOST_PARTS
+        .iter()
+        .copied()
+        .filter(|part| gates.contains(&gate_of(part)))
+        .collect();
+    if let Some(nsh_bundler::Imported::Names(names)) = uses.imports.get(EXTRA_SPECIFIER) {
+        for (export, module) in EXTRA_EXPORTS {
+            let part = nsh_engine::HOST_PARTS
+                .iter()
+                .find(|p| p.strip_prefix("extra-") == Some(*module));
+            if let Some(part) = part.filter(|p| names.contains(*export) && !parts.contains(p)) {
+                parts.push(part);
+            }
+        }
+    }
+    parts
+}
+
 /// The features that are parts of `nsh/base` of their own: a Windows
 /// or macOS runner linked for an app ([`crate::runner_link`]) has a part when
 /// [`choose`] keeps its feature.
@@ -299,6 +376,40 @@ mod tests {
         }
     }
 
+    /// The parts a host reports (`nsh_engine::HOST_PARTS`) other than
+    /// `nsh-extra`'s are those whose gates the load-failing features here
+    /// (`PART_FEATURES`, `zlib`, `crypto`) need, one part per gate: what a
+    /// package's `parts` lists for the gates its bundle links.
+    #[test]
+    fn host_parts_are_named_after_their_gates() {
+        let gates: Vec<&str> = BY_GATE
+            .iter()
+            .filter(|(feature, _)| {
+                PART_FEATURES
+                    .iter()
+                    .chain(&["zlib", "crypto"])
+                    .any(|f| f == feature)
+            })
+            .flat_map(|(_, gates)| gates.iter().copied())
+            .collect();
+        let parts = nsh_engine::HOST_PARTS
+            .iter()
+            .filter(|p| !p.starts_with("extra-"));
+        for part in parts.clone() {
+            let gate = gate_of(part);
+            assert!(
+                gates.contains(&gate.as_str()),
+                "no feature links `{gate}` of part `{part}`"
+            );
+        }
+        for gate in gates {
+            assert!(
+                parts.clone().any(|p| gate_of(p) == gate),
+                "a host does not report the part of `{gate}`"
+            );
+        }
+    }
+
     fn kept(choices: &[Choice]) -> Vec<&'static str> {
         choices
             .iter()
@@ -336,12 +447,12 @@ mod tests {
         assert!(kept(&choose(Some(&by_import), &[], RustCodeUse::default())).contains(&"shader"));
         // A view the app's Rust code makes: no import tells.
         let button = bundle("import { Button } from 'nsh/base'; Button;");
-        let made = |gpu_view| {
+        let made = |shader| {
             let c = choose(
                 Some(&button),
                 &[],
                 RustCodeUse {
-                    gpu_view,
+                    shader,
                     ..Default::default()
                 },
             );
@@ -349,6 +460,34 @@ mod tests {
         };
         assert!(made(true));
         assert!(!made(false));
+    }
+
+    /// An app that imports one of its own UI sets keeps `shader` only when
+    /// its Rust code may make a shader or GPU view: a set of plain
+    /// components does not ship the GPU stack (`wgpu`, Windows'
+    /// `dxcompiler.dll`).
+    #[test]
+    fn an_app_set_keeps_the_shader_feature_only_by_its_rust_code() {
+        let mut badge = nsh_bundler::NativeUse::default();
+        badge.add("import { Badge } from 'app/ui'; Badge;", |s| s == "app/ui");
+        let set = crate::web::AppSet {
+            specifier: "app/ui".into(),
+            ..Default::default()
+        };
+        let gates = crate::web::linked_gates_of(Some(&badge), &[set]);
+        let shader = |rust| {
+            choose_by(&gates, Some(&badge), &[], rust)
+                .into_iter()
+                .find(|c| c.feature == "shader")
+                .unwrap()
+        };
+        let plain = shader(RustCodeUse::default());
+        assert!(!plain.keep, "{plain:?}");
+        let drawn = shader(RustCodeUse {
+            shader: true,
+            ..Default::default()
+        });
+        assert!(drawn.keep, "{drawn:?}");
     }
 
     #[test]

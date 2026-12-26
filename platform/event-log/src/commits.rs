@@ -36,6 +36,7 @@ pub enum CommitTopic {
     MessageCompletions,
     BotWatches,
     SessionGroups,
+    Interactions,
 }
 
 #[derive(Clone)]
@@ -52,6 +53,7 @@ struct Hub {
     message_completions: watch::Sender<()>,
     bot_watches: watch::Sender<()>,
     session_groups: watch::Sender<()>,
+    interactions: watch::Sender<()>,
     sessions: Mutex<HashMap<String, Weak<Registration>>>,
 }
 struct Registration {
@@ -118,6 +120,7 @@ impl CommitHub {
             message_completions: watch::channel(()).0,
             bot_watches: watch::channel(()).0,
             session_groups: watch::channel(()).0,
+            interactions: watch::channel(()).0,
             sessions: Mutex::new(HashMap::new()),
         }))
     }
@@ -143,6 +146,7 @@ impl CommitHub {
             CommitTopic::MessageCompletions => &self.0.message_completions,
             CommitTopic::BotWatches => &self.0.bot_watches,
             CommitTopic::SessionGroups => &self.0.session_groups,
+            CommitTopic::Interactions => &self.0.interactions,
         }
     }
     pub(crate) fn subscribe_session(&self, session: &str) -> SessionSubscription {
@@ -190,7 +194,16 @@ impl CommitHub {
         }
     }
 }
+pub(crate) fn inactive_session_route(session: &str) -> String {
+    format!("\0session/inactive/{session}")
+}
+
 impl CommitNotice {
+    pub(crate) fn sessions_deactivated(&self) {
+        self.with_sessions(self.sessions.iter().map(|id| inactive_session_route(id)))
+            .metadata();
+    }
+
     pub(crate) fn topic(&self, topic: CommitTopic) {
         self.hub.topic(topic).send_replace(());
     }

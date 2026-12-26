@@ -24,7 +24,7 @@ import {
   decisionProtocolPreset,
   type DecisionModelSettingsOwner,
 } from './decisionModelSettingsState';
-import { tr } from './locale';
+import { displayText, tr } from './locale';
 import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsSkeleton } from './Loading';
 import {
@@ -43,7 +43,9 @@ export function DecisionModelSection({ owner }: { owner: DecisionModelSettingsOw
   const saved = () => owner.snapshot();
   const description = () => {
     const snap = saved();
-    if (!snap || !snap.settings.enabled) return undefined;
+    if (!snap || !snap.settings.enabled) {
+      return tr('Used for permission checks and quick automatic decisions.');
+    }
     const preset = decisionProtocolPreset(snap.settings.protocol);
     return snap.settings.model ? `${preset.label} · ${snap.settings.model}` : preset.label;
   };
@@ -55,7 +57,10 @@ export function DecisionModelSection({ owner }: { owner: DecisionModelSettingsOw
   };
   return (
     <If when={owner.supported()}>
-      <SettingsAnchor id="decision-model" includes={['recommend-tools', 'recommend-skills']}>
+      <SettingsAnchor
+        id="decision-model"
+        includes={['recommend-tools', 'recommend-skills', 'computer-risk']}
+      >
         <SettingsSection>
           <SettingsRow
             label={tr('Decision model')}
@@ -80,6 +85,30 @@ export function DecisionModelSection({ owner }: { owner: DecisionModelSettingsOw
                 checked={owner.policy().recommendSkills}
                 disabled={owner.disabled()}
                 onPress={() => void owner.toggleFeature('recommendSkills')}
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="computer-risk">
+              <SettingsSwitch
+                label={displayText({
+                  fallback: 'Check desktop and browser actions',
+                  translations: {
+                    'zh-CN': '评估桌面和浏览器操作风险',
+                    'zh-TW': '評估桌面和瀏覽器操作風險',
+                  },
+                })}
+                description={displayText({
+                  fallback:
+                    'Sends the action type and control description to the decision model. Screenshots, typed text and clipboard contents stay private.',
+                  translations: {
+                    'zh-CN':
+                      '向决策模型发送操作类型和控件描述。不会发送截图、输入正文或剪贴板内容。',
+                    'zh-TW':
+                      '向決策模型傳送操作類型和控制項描述。不會傳送截圖、輸入文字或剪貼簿內容。',
+                  },
+                })}
+                checked={owner.policy().computerRisk}
+                disabled={owner.disabled()}
+                onPress={() => void owner.toggleFeature('computerRisk')}
               />
             </SettingsAnchor>
           </If>
@@ -150,7 +179,7 @@ function DecisionModelForm({ owner }: { owner: DecisionModelSettingsOwner }) {
         />
       }
     >
-      <SettingsSection>
+      <SettingsSection note={tr('Used for permission checks and quick automatic decisions.')}>
         <SettingsSwitch
           label={tr('Enable decision model')}
           checked={value().enabled}

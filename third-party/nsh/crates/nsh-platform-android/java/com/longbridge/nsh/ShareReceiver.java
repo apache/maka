@@ -28,13 +28,17 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Takes the files other apps share to this one (the share sheet: {@code ACTION_SEND} and {@code ACTION_SEND_MULTIPLE}
- * intents, which the manifest declares for the MIME types of nsh.json {@code fileTypes}). The app cannot read a
+ * intents) or open with it (Open with in a file manager, a mail app or Downloads: {@code ACTION_VIEW} of a
+ * {@code content://} URI), which the manifest declares for the MIME types of nsh.json {@code fileTypes}. The app cannot read a
  * {@code content://} stream as a path, so each is copied into the app's cache and the copy reaches the app as a
  * {@code file://} URL, as an opened file does ({@code Application.on("openFiles")}).
  *
  * <p>The intent comes from any app (the activity is exported): only {@code content://} streams of an accepted MIME
  * type are copied, to a name this class makes, never a path the sender chose, within {@link #MAX_FILES} files and
  * {@link #MAX_FILE_BYTES} bytes each.
+ *
+ * <p>Text ({@code EXTRA_TEXT} and {@code EXTRA_SUBJECT}) an app that accepts {@code text/plain} is sent reaches the
+ * app as {@code Application.on("openText")}, before the files are copied; a share with both reports both.
  */
 final class ShareReceiver {
     /** Manifest meta-data: the accepted MIME types, separated by spaces ({@code nsh package} writes it). */
@@ -70,14 +74,28 @@ final class ShareReceiver {
     }
 
     /**
-     * Copies the files {@code intent} shares in the background and hands each copy's URL to {@code opened} on the UI
-     * thread. Does nothing for another intent, for an app that declared no MIME types and for a launch from the
+     * Whether {@code intent} opens a file with the app: {@code ACTION_VIEW} of a {@code content://} URI, in an app
+     * that declares file types. Without them it is a link, as before ({@code NshView.handleUrlSchemeIntent}).
+     */
+    static boolean opensFile(Activity activity, Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return false;
+        Uri data = intent.getData();
+        return data != null && "content".equalsIgnoreCase(data.getScheme()) && !accepted(activity).isEmpty();
+    }
+
+    /**
+     * Copies the files {@code intent} shares or opens in the background and hands each copy's URL to {@code opened}
+     * on the UI thread. Does nothing for another intent, for an app that declared no MIME types and for a launch from the
      * recent apps list (its intent was handled when it first came).
      */
-    void handle(Activity activity, Intent intent, java.util.function.Consumer<String> opened) {
+    void handle(Activity activity, Intent intent, java.util.function.Consumer<String> opened,
+            java.util.function.BiConsumer<String, String> text) {
         if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         List<String> accepted = accepted(activity);
         if (accepted.isEmpty()) return;
+        // An opened file carries no text of the sender's.
+        String[] shared = isShare(intent) ? sharedText(intent, accepted) : null;
+        if (shared != null && text != null) text.accept(shared[0], shared[1]);
         List<Uri> uris = streams(intent);
         if (uris.isEmpty()) return;
         // The URI permission lasts while the activity does. Check it on the
@@ -152,10 +170,39 @@ final class ShareReceiver {
         return list;
     }
 
-    /** The streams of a share: {@code EXTRA_STREAM}, else the clip's items; each once, at most {@link #MAX_FILES}. */
+    /**
+     * The text and subject of a share, or {@code null} when it has no text the app takes: only an app that accepts
+     * {@code text/plain} takes text, and only what {@link ShareText} keeps of it ({@code [text, subject]}).
+     */
+    private static String[] sharedText(Intent intent, List<String> accepted) {
+        if (!ShareText.accepts(accepted)) return null;
+        String text;
+        String subject;
+        try {
+            CharSequence extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            CharSequence title = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
+            text = extra == null ? null : extra.toString();
+            subject = title == null ? null : title.toString();
+        } catch (RuntimeException e) {
+            // Another type under the extra, or one the sender's classes made: nothing to take.
+            return null;
+        }
+        String clean = ShareText.text(text);
+        if (clean == null) return null;
+        return new String[] {clean, ShareText.subject(subject)};
+    }
+
+    /**
+     * The streams of a share: {@code EXTRA_STREAM}, else the clip's items; each once, at most {@link #MAX_FILES}. An
+     * opened file's is its data URI.
+     */
     @SuppressWarnings("deprecation")
     private static List<Uri> streams(Intent intent) {
         List<Uri> uris = new ArrayList<>();
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            if (intent.getData() != null) uris.add(intent.getData());
+            return uris;
+        }
         try {
             if (Intent.ACTION_SEND.equals(intent.getAction())) {
                 Uri uri = Build.VERSION.SDK_INT >= 34

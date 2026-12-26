@@ -32,9 +32,11 @@ use maka_agent_facts::{
 };
 use maka_plugin_core::storage::{Data, Mutation, Namespace, Scan, Store, StoreError};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock, Weak};
 
 pub(super) const SEND_USER: &str = "SendUser";
+pub(super) const DISMISS_CHOICE: &str = "DismissChoice";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
@@ -63,6 +65,8 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionSend",
     "SessionRespond",
     "SessionStop",
+    "RoomSpaceObserve",
+    "RoomSpaceAct",
     "SessionManage",
     "Read",
     super::video_view::NAME,
@@ -73,6 +77,41 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
 ];
 const PAGE: usize = 100;
 const RECORD_KEY: &str = "bot";
+const COMMITMENT_NUDGE_PREFIX: &str = "Commitment check:";
+
+struct BotTurnCommitmentSnapshot {
+    user_message: String,
+    sandbox_floor: maka_sandbox::Sandbox,
+}
+
+fn is_async_dispatch_call(name: &str, input: Option<&Value>) -> bool {
+    match name {
+        "SessionCreate" | "SessionSend" | "SessionRespond" | "RoomSpaceAct" | "CreateGoal" => true,
+        "ScheduledTask" => input
+            .and_then(|v| v.get("request"))
+            .and_then(|r| r.get("mode"))
+            .and_then(Value::as_str)
+            .is_some_and(|mode| matches!(mode, "create" | "update" | "resume")),
+        _ => false,
+    }
+}
+
+fn is_business_rejected_dispatch(tool_name: &str, value: &Value) -> bool {
+    match tool_name {
+        "SessionSend" => value.get("kind").and_then(Value::as_str) == Some("rejected"),
+        "RoomSpaceAct" => value.get("ok").and_then(Value::as_bool) == Some(false),
+        _ => false,
+    }
+}
+
+fn truncate_tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    let tail: String = text.chars().skip(total - max_chars).collect();
+    format!("…{tail}")
+}
 
 #[derive(Default)]
 pub(super) struct Registration {
@@ -109,6 +148,52 @@ struct Head {
     through: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovery_link: Option<BotDiscoveryLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choice_resolution: Option<BotChoiceResolutionUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choice_resolutions: Vec<BotChoiceResolutionUpdate>,
+}
+
+impl Head {
+    pub(super) fn push_choice_resolution(
+        &mut self,
+        sequence: u64,
+        turn_id: Option<String>,
+        choice_id: String,
+        resolution: BotChoiceResolution,
+    ) -> u64 {
+        let next_revision = self
+            .choice_resolution
+            .as_ref()
+            .map_or(1, |prev| prev.revision + 1);
+        let update = BotChoiceResolutionUpdate {
+            revision: next_revision,
+            sequence,
+            turn_id,
+            choice_id,
+            resolution,
+        };
+        if self.choice_resolutions.is_empty()
+            && let Some(prev) = self.choice_resolution.clone()
+        {
+            self.choice_resolutions.push(prev);
+        }
+        self.choice_resolution = Some(update.clone());
+        self.choice_resolutions.push(update);
+        if self.choice_resolutions.len() > choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT {
+            let overflow =
+                self.choice_resolutions.len() - choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT;
+            self.choice_resolutions.drain(..overflow);
+        }
+        next_revision
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OpenChoicesIndex {
+    #[serde(default)]
+    pub items: Vec<BotOpenChoice>,
 }
 /// One `SendUser` call. Calls are never evicted, so a reused `messageId` is always
 /// recognized.
@@ -236,6 +321,23 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         let count = self.messages.len() as u64;
         head.through += count;
 
+        let has_choices = self.messages.iter().any(|m| m.choices.is_some());
+        let mut open_state = if has_choices {
+            Some(read_open_choices_in_tx(
+                &self.storage,
+                db,
+                &self.writer,
+                &self.session,
+                through,
+            )?)
+        } else {
+            None
+        };
+        let mut open_ids: std::collections::HashSet<String> = open_state
+            .as_ref()
+            .map(|(_, idx)| idx.items.iter().map(|e| e.choices.id.clone()).collect())
+            .unwrap_or_default();
+
         let mut mutations = vec![
             Mutation {
                 key: head_key(&self.session),
@@ -256,6 +358,23 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         ];
         for (index, item) in self.messages.iter().enumerate() {
             let sequence = through + index as u64 + 1;
+            let prompt = item.choices.clone().map(|c| c.into_prompt(sequence));
+            if let (Some(open_prompt), Some((_, open_index))) =
+                (prompt.as_ref(), open_state.as_mut())
+            {
+                if !open_ids.insert(open_prompt.id.clone()) {
+                    return Err(RootError::InvalidTransition(format!(
+                        "An open choice card with id '{}' already exists; dismiss it first or choose another id.",
+                        open_prompt.id
+                    )));
+                }
+                open_index.items.push(BotOpenChoice {
+                    sequence,
+                    turn_id: Some(self.turn.clone()),
+                    at: self.at,
+                    choices: open_prompt.clone(),
+                });
+            }
             mutations.push(Mutation {
                 key: message_key(&self.session, sequence),
                 expected_revision: None,
@@ -266,9 +385,17 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                     index: index as u32,
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
+                    choices: prompt,
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
                 })?),
+            });
+        }
+        if let Some((open_rev, open_index)) = open_state {
+            mutations.push(Mutation {
+                key: open_choices_key(&self.session),
+                expected_revision: open_rev,
+                data: Data::Present(serde_json::to_value(&open_index)?),
             });
         }
 
@@ -328,6 +455,35 @@ fn read_key(session: &str) -> String {
 fn head_key(session: &str) -> String {
     format!("outbox/{session}/head")
 }
+pub(super) fn open_choices_key(session: &str) -> String {
+    format!("outbox/{session}/open_choices")
+}
+
+pub(super) fn read_open_choices_in_tx(
+    storage: &maka_host_runtime::storage::Storage,
+    db: &rusqlite::Connection,
+    writer: &maka_event_log::root_store::DataWriter,
+    session: &str,
+    through: u64,
+) -> Result<(Option<u64>, OpenChoicesIndex), maka_event_log::StoreError> {
+    let key = open_choices_key(session);
+    if let Some(entry) = storage.read_in_transaction(db, &key, writer)? {
+        let index = match entry.data.value() {
+            Some(value) => serde_json::from_value::<OpenChoicesIndex>(value.clone())?,
+            None => OpenChoicesIndex::default(),
+        };
+        return Ok((Some(entry.revision), index));
+    }
+    if through == 0 {
+        return Ok((None, OpenChoicesIndex::default()));
+    }
+    // Cold backfill runs asynchronously via `Bot::open_choices` outside SQLite
+    // write locks; never synchronously scan `1..=through` inside a write transaction.
+    Err(maka_event_log::StoreError::InvalidTransition(
+        "bot_open_choices_index_uninitialized".into(),
+    ))
+}
+
 fn call_key(session: &str, message_id: &str) -> String {
     format!(
         "outbox/{session}/call/{}",
@@ -341,15 +497,39 @@ fn message_key(session: &str, sequence: u64) -> String {
     format!("{}{sequence:020}", messages_prefix(session))
 }
 
+mod choices;
 mod publication;
 mod wake;
 
+#[cfg(test)]
+pub(in crate::owner) use choices::OPEN_CHOICES_TRANSIENT_PREFIX;
+pub(in crate::owner) use choices::{
+    BotChoiceImSelection, combine_bot_message_text_and_choices,
+    format_bot_choice_im_already_resolved, format_bot_choice_im_invalid,
+    format_open_choices_transient_note, parse_bot_choice_im_command, parse_bot_choice_im_selection,
+};
+
+#[derive(Clone)]
+struct LandmarkLabelCache {
+    session_id: String,
+    through: u64,
+    labels: HashMap<String, String>,
+}
+
 pub(super) struct Bot {
-    storage: Arc<maka_host_runtime::storage::Storage>,
+    pub(super) storage: Arc<maka_host_runtime::storage::Storage>,
     owner: OnceLock<Weak<Owner>>,
     current: RwLock<Registration>,
+    /// Disposable in-memory derived `turn_id -> <=96B label` cache for the active Bot.
+    /// Never held across storage I/O; cleared when Bot identity changes.
+    landmark_cache: RwLock<Option<LandmarkLabelCache>>,
+    #[cfg(test)]
+    landmark_scan_count: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    commitment_history_scans: std::sync::atomic::AtomicUsize,
     creation: Arc<Mutex<()>>,
     changed: tokio::sync::watch::Sender<()>,
+    choice_locks: choices::BotChoiceLocks,
 }
 impl Bot {
     pub fn new(store: Arc<RootStore>, prefix: String) -> Self {
@@ -362,8 +542,14 @@ impl Bot {
             )),
             owner: OnceLock::new(),
             current: RwLock::new(Registration::default()),
+            landmark_cache: RwLock::new(None),
+            #[cfg(test)]
+            landmark_scan_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            commitment_history_scans: std::sync::atomic::AtomicUsize::new(0),
             creation: Arc::new(Mutex::new(())),
             changed: tokio::sync::watch::channel(()).0,
+            choice_locks: choices::BotChoiceLocks::default(),
         }
     }
     /// Read the registered Bot before any queued work is scheduled.
@@ -433,6 +619,12 @@ impl Bot {
         *current = registration;
         drop(current);
         if changed {
+            *self.landmark_cache.write().expect("bot landmark cache") = None;
+            self.changed.send_replace(());
+        }
+    }
+    pub(super) fn session_changed(&self, session: &str) {
+        if self.is(session) {
             self.changed.send_replace(());
         }
     }
@@ -493,7 +685,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), or both. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -506,8 +698,24 @@ impl Bot {
             ToolRegistration {
                 definition: ToolDefinition {
                     provider: None,
+                    name: DISMISS_CHOICE.into(),
+                    description: "Silently close an open user action card without sending a chat message when it is obsolete, superseded, or already handled. If options or facts changed, dismiss the old card first and send a fresh card via SendUser.".into(),
+                    input_schema: serde_json::to_value(schemars::schema_for!(
+                        choices::DismissChoiceInput
+                    ))
+                    .expect("DismissChoice schema"),
+                    output_schema: None,
+                    freeform: None,
+                },
+                nesting: ToolNesting::Nestable,
+                semantics: ToolSemantics::ExclusiveStep,
+                handler: ToolHandler::Prepared(self.clone()),
+            },
+            ToolRegistration {
+                definition: ToolDefinition {
+                    provider: None,
                     name: SLEEP.into(),
-                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action, after any SendUser, once nothing is left to do now. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
+                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action once nothing is left to do now: either after any SendUser, or with `reply` to publish your final messages and end the Turn in this step. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SleepInput))
                         .expect("sleep schema"),
                     output_schema: None,
@@ -548,10 +756,6 @@ impl Bot {
             ),
         })
     }
-    /// Append one `SendUser` call atomically: its call record, its messages and the
-    /// advanced head commit together. A retried call with the same id and content is
-    /// a duplicate; the same id with different content is refused.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn existing_call(
         &self,
         session: &str,
@@ -574,6 +778,74 @@ impl Bot {
             ))
         }
     }
+    pub(in crate::owner) async fn open_choices(
+        &self,
+        session: &str,
+    ) -> Result<Vec<BotOpenChoice>, StoreError> {
+        let key = open_choices_key(session);
+        if let (_, Some(index)) = self.read::<OpenChoicesIndex>(&key).await? {
+            return Ok(index.items);
+        }
+        let head = self
+            .read::<Head>(&head_key(session))
+            .await?
+            .1
+            .unwrap_or_default();
+        if head.through == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = messages_prefix(session);
+        let mut cursor = None;
+        let mut items = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                })
+                .await?;
+            for entry in page.entries {
+                let Some(value) = entry.record.data.value() else {
+                    continue;
+                };
+                let message: BotMessage = serde_json::from_value(value.clone())
+                    .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                if let Some(choices) = message.choices
+                    && choices.is_open()
+                {
+                    items.push(BotOpenChoice {
+                        sequence: message.sequence,
+                        turn_id: message.turn_id,
+                        at: message.at,
+                        choices,
+                    });
+                }
+            }
+            if page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+        let index = OpenChoicesIndex { items };
+        match self
+            .storage
+            .batch(vec![Self::mutation(key.clone(), None, &index)?])
+            .await
+        {
+            Ok(_) => Ok(index.items),
+            Err(StoreError::Conflict { .. }) => Ok(self
+                .read::<OpenChoicesIndex>(&key)
+                .await?
+                .1
+                .map_or(index.items, |existing| existing.items)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Append one `SendUser` call atomically: its call record, its messages and the
+    /// advanced head commit together. A retried call with the same id and content is
+    /// a duplicate; the same id with different content is refused.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn append(
         &self,
@@ -589,6 +861,9 @@ impl Bot {
         at: i64,
         discovery: Option<DiscoveryPublication>,
     ) -> Result<Appended, ToolError> {
+        if messages.iter().any(|m| m.choices.is_some()) {
+            self.open_choices(session).await.map_err(storage)?;
+        }
         writer
             .write(AppendBotOutbox {
                 storage: self.storage.clone(),
@@ -683,6 +958,206 @@ impl Bot {
         Ok((head, messages, more))
     }
 
+    async fn page_before(
+        &self,
+        session: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<(Head, Vec<BotMessage>, Option<u64>), StoreError> {
+        let head = self
+            .read::<Head>(&head_key(session))
+            .await?
+            .1
+            .unwrap_or_default();
+        if limit == 0 || head.through == 0 {
+            return Ok((head, vec![], None));
+        }
+        let upper = match before {
+            Some(cursor) => cursor.min(head.through.saturating_add(1)),
+            None => head.through.saturating_add(1),
+        };
+        if upper <= 1 {
+            return Ok((head, vec![], None));
+        }
+        let prefix = messages_prefix(session);
+        let mut collected = Vec::<BotMessage>::new();
+        let mut window_end = upper;
+        let mut span = (limit as u64).saturating_add(1);
+        while collected.len() <= limit && window_end > 1 {
+            let scan_after = window_end.saturating_sub(span.saturating_add(1));
+            let end_key = message_key(session, window_end);
+            let mut cursor = (scan_after > 0).then(|| message_key(session, scan_after));
+            let mut chunk = Vec::new();
+            loop {
+                let page = self
+                    .storage
+                    .scan(Scan {
+                        prefix: prefix.clone(),
+                        after: cursor.clone(),
+                    })
+                    .await?;
+                let mut reached_end = false;
+                for entry in page.entries {
+                    if entry.key >= end_key {
+                        reached_end = true;
+                        break;
+                    }
+                    if let Some(value) = entry.record.data.value() {
+                        let msg = serde_json::from_value::<BotMessage>(value.clone())
+                            .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                        if msg.sequence < window_end {
+                            chunk.push(msg);
+                        }
+                    }
+                }
+                if reached_end || page.next_after.is_none() {
+                    break;
+                }
+                cursor = page.next_after;
+            }
+            if !chunk.is_empty() {
+                chunk.extend(collected);
+                collected = chunk;
+            }
+            window_end = scan_after.saturating_add(1);
+            span = span.saturating_mul(2);
+        }
+        let has_more_before = collected.len() > limit;
+        if collected.len() > limit {
+            let drop = collected.len() - limit;
+            collected.drain(..drop);
+        }
+        let next_before = has_more_before
+            .then(|| collected.first().map(|message| message.sequence))
+            .flatten();
+        Ok((head, collected, next_before))
+    }
+
+    /// Fold outbox pages directly into `turn_id -> <=96B preview` without buffering
+    /// full `BotMessage` payloads across pages, honoring request cancellation.
+    /// For the active Bot, reuses an in-memory incremental cache keyed by `Head.through`
+    /// so unchanged reads are O(1) (zero outbox scans) and new messages fold only the delta.
+    async fn landmark_labels(
+        &self,
+        session: &str,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<HashMap<String, String>, String> {
+        if stop.is_cancelled() {
+            return Err("bot landmark scan cancelled".into());
+        }
+        let head_storage_key = head_key(session);
+        let head = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                return Err("bot landmark scan cancelled".into());
+            }
+            head = self.read::<Head>(&head_storage_key) => {
+                head.map_err(|error| error.to_string())?.1.unwrap_or_default()
+            }
+        };
+        let is_active = self.is(session);
+        if head.through == 0 {
+            if is_active {
+                let mut guard = self.landmark_cache.write().expect("bot landmark cache");
+                if self.is(session) {
+                    *guard = Some(LandmarkLabelCache {
+                        session_id: session.to_owned(),
+                        through: 0,
+                        labels: HashMap::new(),
+                    });
+                }
+            }
+            return Ok(HashMap::new());
+        }
+        let (base_through, mut labels) = if is_active {
+            let guard = self.landmark_cache.read().expect("bot landmark cache");
+            match guard.as_ref() {
+                Some(cached) if cached.session_id == session && cached.through == head.through => {
+                    return Ok(cached.labels.clone());
+                }
+                Some(cached) if cached.session_id == session && cached.through < head.through => {
+                    (cached.through, cached.labels.clone())
+                }
+                _ => (0, HashMap::new()),
+            }
+        } else {
+            (0, HashMap::new())
+        };
+
+        let prefix = messages_prefix(session);
+        let mut cursor = (base_through > 0).then(|| message_key(session, base_through));
+        let mut reached_head = false;
+        loop {
+            if stop.is_cancelled() {
+                return Err("bot landmark scan cancelled".into());
+            }
+            #[cfg(test)]
+            self.landmark_scan_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let page = tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    return Err("bot landmark scan cancelled".into());
+                }
+                page = self.storage.scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                }) => page.map_err(|error| error.to_string())?,
+            };
+            for entry in page.entries {
+                if stop.is_cancelled() {
+                    return Err("bot landmark scan cancelled".into());
+                }
+                let Data::Present(value) = entry.record.data else {
+                    continue;
+                };
+                let message: BotLandmarkEntry =
+                    serde_json::from_value(value).map_err(|error| error.to_string())?;
+                if message.sequence > head.through {
+                    reached_head = true;
+                    break;
+                }
+                let Some(turn_id) = message.turn_id.filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                let label = landmark_preview_fields(
+                    &message.text,
+                    message.choices.as_ref().map(|c| c.prompt.as_str()),
+                    &message.attachments,
+                );
+                if !label.is_empty() {
+                    labels.insert(turn_id, label);
+                } else {
+                    labels.entry(turn_id).or_default();
+                }
+            }
+            if reached_head || page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+
+        if is_active && self.is(session) {
+            let mut guard = self.landmark_cache.write().expect("bot landmark cache");
+            if self.is(session) {
+                let should_update = match guard.as_ref() {
+                    Some(existing) if existing.session_id == session => {
+                        head.through > existing.through
+                    }
+                    _ => true,
+                };
+                if should_update {
+                    *guard = Some(LandmarkLabelCache {
+                        session_id: session.to_owned(),
+                        through: head.through,
+                        labels: labels.clone(),
+                    });
+                }
+            }
+        }
+        Ok(labels)
+    }
+
     pub(super) async fn recent_messages(
         &self,
         session: &str,
@@ -698,6 +1173,38 @@ impl Bot {
         let after = head.through.saturating_sub(limit as u64);
         let (_, messages, _) = self.page(session, after, limit).await?;
         Ok(messages)
+    }
+
+    async fn turn_messages(
+        &self,
+        session: &str,
+        turn_id: &str,
+    ) -> Result<Vec<BotMessage>, StoreError> {
+        let mut before = None;
+        let mut collected = Vec::new();
+        loop {
+            let (_, page, next_before) = self.page_before(session, before, PAGE).await?;
+            if page.is_empty() {
+                break;
+            }
+            let mut saw_earlier_turn = false;
+            for msg in page.into_iter().rev() {
+                match msg.turn_id.as_deref() {
+                    Some(id) if id == turn_id => collected.push(msg),
+                    Some(_) => {
+                        saw_earlier_turn = true;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            if saw_earlier_turn || next_before.is_none() {
+                break;
+            }
+            before = next_before;
+        }
+        collected.reverse();
+        Ok(collected)
     }
 }
 
@@ -717,18 +1224,23 @@ struct SendUserInput {
 pub(super) struct RecordedBotMessage {
     pub text: String,
     pub attachments: Vec<crate::contract::BotAttachment>,
+    pub choices: Option<choices::NormalizedChoiceInput>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SendUserMessage {
-    /// Markdown text shown to the user. May be omitted when `attachments` is non-empty.
+    /// Markdown text shown to the user. May be omitted when `attachments` or `choices` is set.
     #[serde(default)]
     text: String,
     /// Optional attachments delivered directly to the user: `attachment:<id>` or
     /// `maka://session/<id>/attachments/<id>`.
     #[serde(default)]
     attachments: Vec<String>,
+    /// Optional non-blocking inline choice card for structured user decisions (multiple cards
+    /// may coexist across messages; user replies arrive asynchronously as ordinary messages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choices: Option<choices::SendUserChoiceInput>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -738,17 +1250,93 @@ struct DiscoveryDecision {
     reason: String,
 }
 
-/// `sleep` has no duration; an optional discovery decision settles with the Turn.
+/// `sleep` has no duration; an optional reply or discovery decision settles with the Turn.
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SleepInput {
-    /// Optionally record why a discovery was withheld while ending this Turn.
+    /// Optionally record why a discovery was withheld while ending this Turn, or
+    /// notify about it together with `reply`.
     discovery: Option<DiscoveryDecision>,
+    /// Optionally publish your final messages through the same durable outbox as
+    /// `SendUser`, then end the Turn in this step.
+    reply: Option<SleepReply>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SleepReply {
+    /// Idempotency key you choose for this reply; reuse it only to retry the same content.
+    #[schemars(length(min = 1))]
+    message_id: String,
+    /// One or more messages, shown to the user in order.
+    #[schemars(length(min = 1))]
+    messages: Vec<SendUserMessage>,
+}
+
+struct PreparedBotReply {
+    message_id: String,
+    messages: Vec<SendUserMessage>,
+    normalized_choices: Vec<Option<choices::NormalizedChoiceInput>>,
+    discovery: Option<DiscoveryDecision>,
+    fingerprint: String,
+}
+
+struct PublishedBotReply {
+    message_id: String,
+    count: u64,
+    duplicate: bool,
+}
+
+fn prepare_bot_reply(
+    message_id: String,
+    messages: Vec<SendUserMessage>,
+    discovery: Option<DiscoveryDecision>,
+    automation: bool,
+) -> Result<PreparedBotReply, ToolRejection> {
+    let message_id = message_id.trim().to_owned();
+    if message_id.is_empty() {
+        return Err(invalid("messageId must not be empty"));
+    }
+    if messages.is_empty() {
+        return Err(invalid("messages must not be empty"));
+    }
+    if messages.iter().any(|message| {
+        message.text.trim().is_empty()
+            && message.attachments.is_empty()
+            && message.choices.is_none()
+    }) {
+        return Err(invalid(
+            "every message needs non-empty text, at least one attachment, or choices",
+        ));
+    }
+    let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = messages
+        .iter()
+        .map(|message| {
+            message
+                .choices
+                .as_ref()
+                .map(choices::validate_and_normalize_choice)
+                .transpose()
+        })
+        .collect::<Result<_, _>>()
+        .map_err(invalid)?;
+    if automation && discovery.is_some() {
+        return Err(invalid("Discovery decisions require a live Bot turn"));
+    }
+    let fingerprint =
+        send_user_fingerprint(&messages, &normalized_choices, &discovery).map_err(invalid)?;
+    Ok(PreparedBotReply {
+        message_id,
+        messages,
+        normalized_choices,
+        discovery,
+        fingerprint,
+    })
 }
 
 impl ToolPreparer for Bot {
     fn names(&self) -> Vec<String> {
-        vec![SEND_USER.into(), SLEEP.into()]
+        vec![SEND_USER.into(), DISMISS_CHOICE.into(), SLEEP.into()]
     }
     fn prepare(
         &self,
@@ -762,12 +1350,105 @@ impl ToolPreparer for Bot {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
             }
-            if name != SEND_USER && name != SLEEP {
+            if name != SEND_USER && name != DISMISS_CHOICE && name != SLEEP {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
+            if name == DISMISS_CHOICE {
+                let raw: choices::DismissChoiceInput =
+                    serde_json::from_value(input).map_err(invalid)?;
+                let (choice_id, reason) =
+                    choices::validate_dismiss_choice_input(raw).map_err(invalid)?;
+                owner
+                    .check_bot_invocation(&context)
+                    .await
+                    .map_err(|message| ToolRejection::PreparationFailed { message })?;
+                return Ok(PreparedEffect::new(move |cancellation| {
+                    Box::pin(async move {
+                        if cancellation.is_cancelled() {
+                            return Err(ToolError::Failed("DismissChoice call cancelled".into()));
+                        }
+                        owner
+                            .check_bot_invocation(&context)
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        let writer = owner
+                            .store
+                            .data_writer()
+                            .map_err(|error| ToolError::Failed(error.to_string()))?;
+                        let outcome = owner
+                            .bot
+                            .dismiss_open_choice_by_id(
+                                writer,
+                                &context.execution.session_id,
+                                &choice_id,
+                                reason,
+                                now(),
+                            )
+                            .await?;
+                        let (payload, text) = match outcome {
+                            Some(BotChoiceDismissResult::Dismissed {
+                                sequence,
+                                choice_id,
+                                resolution,
+                                choice_resolution_revision,
+                            }) => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "sequence": sequence,
+                                    "dismissed": true,
+                                    "reason": resolution.note,
+                                    "choiceResolutionRevision": choice_resolution_revision,
+                                }),
+                                format!("Dismissed open choice '{choice_id}' (seq {sequence})."),
+                            ),
+                            Some(BotChoiceDismissResult::AlreadyResolved {
+                                sequence,
+                                choice_id,
+                                ..
+                            }) => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "sequence": sequence,
+                                    "dismissed": false,
+                                    "status": "already_closed",
+                                }),
+                                format!(
+                                    "Choice '{choice_id}' (seq {sequence}) was already closed."
+                                ),
+                            ),
+                            None => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "dismissed": false,
+                                    "status": "not_open",
+                                }),
+                                format!("No open choice card with id '{choice_id}'."),
+                            ),
+                        };
+                        Ok(ToolSuccess::projected(
+                            ToolOutput::Json(payload),
+                            DurableToolProjection::Text { text },
+                        ))
+                    })
+                })
+                .presented("maka.agent.Builtin@1/DismissChoice".into()));
+            }
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
+                let SleepInput { discovery, reply } = input;
+                let (reply, discovery) = match reply {
+                    Some(reply) => (
+                        Some(prepare_bot_reply(
+                            reply.message_id,
+                            reply.messages,
+                            discovery,
+                            context.execution.is_automation(),
+                        )?),
+                        None,
+                    ),
+                    None => (None, discovery),
+                };
                 owner
                     .check_bot_invocation(&context)
                     .await
@@ -790,7 +1471,39 @@ impl ToolPreparer for Bot {
                                 "A message is about to reach you in this Turn. Read it and handle it before you sleep.".into(),
                             ));
                         }
-                        if let Some(decision) = input.discovery {
+                        owner
+                            .check_bot_commitment_before_sleep(
+                                &context,
+                                reply.as_ref(),
+                                &cancellation,
+                            )
+                            .await?;
+                        if let Some(prepared) = reply {
+                            let published = owner
+                                .publish_bot_reply(context, prepared, SLEEP)
+                                .await?;
+                            let text = if published.duplicate {
+                                format!(
+                                    "Already sent: {} message(s) with messageId {}. Nothing was sent again. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
+                                    published.count, published.message_id
+                                )
+                            } else {
+                                format!(
+                                    "Sent {} message(s) to the user. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
+                                    published.count
+                                )
+                            };
+                            return Ok(ToolSuccess::projected(
+                                ToolOutput::Json(serde_json::json!({
+                                    "sleeping": true,
+                                    "messageId": published.message_id,
+                                    "count": published.count,
+                                    "duplicate": published.duplicate,
+                                })),
+                                DurableToolProjection::Text { text },
+                            ));
+                        }
+                        if let Some(decision) = discovery {
                             owner
                                 .record_discovery_decision(
                                     &context,
@@ -811,35 +1524,12 @@ impl ToolPreparer for Bot {
                 .presented("maka.agent.Builtin@1/sleep".into()));
             }
             let input: SendUserInput = serde_json::from_value(input).map_err(invalid)?;
-            let message_id = input.message_id.trim().to_owned();
-            if message_id.is_empty() {
-                return Err(invalid("messageId must not be empty"));
-            }
-            if input.messages.is_empty() {
-                return Err(invalid("messages must not be empty"));
-            }
-            if input
-                .messages
-                .iter()
-                .any(|message| message.text.trim().is_empty() && message.attachments.is_empty())
-            {
-                return Err(invalid(
-                    "every message needs non-empty text or at least one attachment",
-                ));
-            }
-            let has_attachments = input.messages.iter().any(|m| !m.attachments.is_empty());
-            let discovery = input.discovery;
-            let fingerprint = hex::encode(Sha256::digest(if has_attachments {
-                serde_json::to_vec(&(&input.messages, &discovery)).map_err(invalid)?
-            } else {
-                let texts: Vec<&str> = input.messages.iter().map(|m| m.text.as_str()).collect();
-                if discovery.is_some() {
-                    serde_json::to_vec(&(&texts, &discovery)).map_err(invalid)?
-                } else {
-                    serde_json::to_vec(&texts).map_err(invalid)?
-                }
-            }));
-            let raw_messages = input.messages;
+            let prepared = prepare_bot_reply(
+                input.message_id,
+                input.messages,
+                input.discovery,
+                context.execution.is_automation(),
+            )?;
             // Checked here and again at execution: state can change in between.
             owner
                 .check_bot_invocation(&context)
@@ -850,102 +1540,25 @@ impl ToolPreparer for Bot {
                     if cancellation.is_cancelled() {
                         return Err(ToolError::Failed("SendUser call cancelled".into()));
                     }
-                    let runs = owner.runs.lock().await;
-                    if runs.closing {
-                        return Err(ToolError::Failed("SendUser unavailable".into()));
-                    }
-                    let captured = owner.clone();
-                    let job = owner.workers.spawn(async move {
-                        captured
-                            .check_bot_invocation(&context)
-                            .await
-                            .map_err(ToolError::Failed)?;
-                        let publication = if let Some(decision) = &discovery {
-                            if captured.bot.has_message(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)? {
-                                captured.bot.published_discovery(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)?
-                            } else {
-                                Some(captured.validate_discovery_decision(&context, &decision.record, &decision.reason).await?)
-                            }
-                        } else { None };
-                        let proactive = captured
-                            .is_proactive_bot_run(context.execution.run_id)
-                            .await
-                            .map_err(ToolError::Failed)?;
-                        let appended = if let Some(count) = captured
-                            .bot
-                            .existing_call(&context.execution.session_id, &message_id, &fingerprint)
-                            .await?
-                        {
-                            Appended::Duplicate(count)
-                        } else {
-                            let at = now();
-                            let call_digest =
-                                call_key(&context.execution.session_id, &message_id);
-                            let mut recorded = Vec::with_capacity(raw_messages.len());
-                            let mut pending_copies = Vec::new();
-                            for (msg_index, msg) in raw_messages.iter().enumerate() {
-                                let (attachments, copies) = captured
-                                    .prepare_bot_outbox_attachments(
-                                        &context.execution.session_id,
-                                        &msg.attachments,
-                                        &call_digest,
-                                        msg_index,
-                                        at,
-                                    )
-                                    .await
-                                    .map_err(ToolError::Failed)?;
-                                pending_copies.extend(copies);
-                                recorded.push(RecordedBotMessage {
-                                    text: msg.text.clone(),
-                                    attachments,
-                                });
-                            }
-                            let writer = captured
-                                .store
-                                .data_writer()
-                                .map_err(|e| ToolError::Failed(e.to_string()))?;
-                            captured
-                                .bot
-                                .append(
-                                    writer,
-                                    captured.durable.artifacts(),
-                                    pending_copies,
-                                    &context.execution.session_id,
-                                    &context.execution.turn_id,
-                                    proactive,
-                                    &message_id,
-                                    &fingerprint,
-                                    recorded,
-                                    at as i64,
-                                    publication,
-                                )
-                                .await?
-                        };
-                        let (count, duplicate) = match appended {
-                            Appended::Recorded(count) => (count, false),
-                            Appended::Duplicate(count) => (count, true),
-                        };
-                        if let Some(decision) = discovery {
-                            captured.record_discovery_decision(&context, &decision.record, &decision.reason, Some(&message_id)).await
-                                .map_err(|error| ToolError::OutcomeUnknown(format!("SendUser was recorded; discovery decision acknowledgement failed: {error}")))?;
-                        }
-                        let text = if duplicate {
-                            format!("Already sent: {count} message(s) with messageId {message_id}. Nothing was sent again.")
-                        } else {
-                            format!("Sent {count} message(s) to the user.")
-                        };
-                        Ok(ToolSuccess::projected(
-                            ToolOutput::Json(serde_json::json!({
-                                "messageId": message_id,
-                                "count": count,
-                                "duplicate": duplicate,
-                            })),
-                            DurableToolProjection::Text { text },
-                        ))
-                    });
-                    drop(runs);
-                    job.await
-                        .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
+                    let published = owner
+                        .publish_bot_reply(context, prepared, SEND_USER)
+                        .await?;
+                    let text = if published.duplicate {
+                        format!(
+                            "Already sent: {} message(s) with messageId {}. Nothing was sent again.",
+                            published.count, published.message_id
+                        )
+                    } else {
+                        format!("Sent {} message(s) to the user.", published.count)
+                    };
+                    Ok(ToolSuccess::projected(
+                        ToolOutput::Json(serde_json::json!({
+                            "messageId": published.message_id,
+                            "count": published.count,
+                            "duplicate": published.duplicate,
+                        })),
+                        DurableToolProjection::Text { text },
+                    ))
                 })
             })
             .presented("maka.agent.Builtin@1/SendUser".into()))
@@ -954,6 +1567,235 @@ impl ToolPreparer for Bot {
 }
 
 impl Owner {
+    async fn publish_bot_reply(
+        self: &Arc<Self>,
+        context: ToolCallContext,
+        reply: PreparedBotReply,
+        tool: &'static str,
+    ) -> Result<PublishedBotReply, ToolError> {
+        let runs = self.runs.lock().await;
+        if runs.closing {
+            return Err(ToolError::Failed(format!("{tool} unavailable")));
+        }
+        let captured = self.clone();
+        let job = self.workers.spawn(async move {
+            let PreparedBotReply {
+                message_id,
+                messages: raw_messages,
+                normalized_choices,
+                discovery,
+                fingerprint,
+            } = reply;
+            captured
+                .check_bot_invocation(&context)
+                .await
+                .map_err(ToolError::Failed)?;
+            let publication = if let Some(decision) = &discovery {
+                if captured
+                    .bot
+                    .has_message(&context.execution.session_id, &message_id)
+                    .await
+                    .map_err(ToolError::Failed)?
+                {
+                    captured
+                        .bot
+                        .published_discovery(&context.execution.session_id, &message_id)
+                        .await
+                        .map_err(ToolError::Failed)?
+                } else {
+                    Some(
+                        captured
+                            .validate_discovery_decision(
+                                &context,
+                                &decision.record,
+                                &decision.reason,
+                            )
+                            .await?,
+                    )
+                }
+            } else {
+                None
+            };
+            let proactive = context.execution.is_automation()
+                || captured
+                    .is_proactive_bot_run(context.execution.run_id)
+                    .await
+                    .map_err(ToolError::Failed)?;
+            let appended = if let Some(count) = captured
+                .bot
+                .existing_call(&context.execution.session_id, &message_id, &fingerprint)
+                .await?
+            {
+                Appended::Duplicate(count)
+            } else {
+                let at = now();
+                let call_digest = call_key(&context.execution.session_id, &message_id);
+                let mut recorded = Vec::with_capacity(raw_messages.len());
+                let mut pending_copies = Vec::new();
+                for (msg_index, (msg, choice)) in raw_messages
+                    .iter()
+                    .zip(normalized_choices.iter())
+                    .enumerate()
+                {
+                    let (attachments, copies) = captured
+                        .prepare_bot_outbox_attachments(
+                            &context.execution.session_id,
+                            &msg.attachments,
+                            &call_digest,
+                            msg_index,
+                            at,
+                        )
+                        .await
+                        .map_err(ToolError::Failed)?;
+                    pending_copies.extend(copies);
+                    recorded.push(RecordedBotMessage {
+                        text: msg.text.clone(),
+                        attachments,
+                        choices: choice.clone(),
+                    });
+                }
+                let writer = captured
+                    .store
+                    .data_writer()
+                    .map_err(|e| ToolError::Failed(e.to_string()))?;
+                captured
+                    .bot
+                    .append(
+                        writer,
+                        captured.durable.artifacts(),
+                        pending_copies,
+                        &context.execution.session_id,
+                        &context.execution.turn_id,
+                        proactive,
+                        &message_id,
+                        &fingerprint,
+                        recorded,
+                        at as i64,
+                        publication,
+                    )
+                    .await?
+            };
+            let (count, duplicate) = match appended {
+                Appended::Recorded(count) => (count, false),
+                Appended::Duplicate(count) => (count, true),
+            };
+            if let Some(decision) = discovery {
+                captured
+                    .record_discovery_decision(
+                        &context,
+                        &decision.record,
+                        &decision.reason,
+                        Some(&message_id),
+                    )
+                    .await
+                    .map_err(|error| {
+                        ToolError::OutcomeUnknown(format!(
+                            "{tool} was recorded; discovery decision acknowledgement failed: {error}"
+                        ))
+                    })?;
+            }
+            Ok(PublishedBotReply {
+                message_id,
+                count,
+                duplicate,
+            })
+        });
+        drop(runs);
+        job.await
+            .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
+    }
+
+    pub(in crate::owner) async fn room_triggered(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
+        let mut pending = vec![run];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(run) = pending.pop() {
+            if !seen.insert(run) {
+                continue;
+            }
+            let Some(view) = self
+                .durable
+                .find_run(run)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            match view.spec.trigger {
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    pending.push(source)
+                }
+                Trigger::Message { .. } => {
+                    if let RunInput::Message {
+                        source_messages, ..
+                    } = self
+                        .run_content(run, &view.spec.input)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        for source in source_messages {
+                            match source.message.origin {
+                                Some(
+                                    MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. },
+                                ) => return Ok(true),
+                                Some(MessageOrigin::Session { execution, .. }) => {
+                                    pending.push(execution.run_id)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    async fn source_is_proactive_origin(
+        &self,
+        origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::message::MessageOrigin;
+        let run = match origin {
+            Some(MessageOrigin::BotWorker { session_id, run_id }) => match run_id {
+                Some(run) => Some(*run),
+                None => self
+                    .durable
+                    .latest_run(session_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            },
+            Some(MessageOrigin::SessionCompletion {
+                session_id,
+                message_id,
+            }) => match self
+                .durable
+                .queue()
+                .resolve_message(session_id.clone(), message_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                maka_agent_state::queue::MessageResolution::Delivered { run, .. } => Some(run),
+                _ => self
+                    .durable
+                    .latest_run(session_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            },
+            _ => None,
+        };
+        if let Some(run) = run
+            && self.room_triggered(run).await?
+        {
+            return Ok(false);
+        }
+        Ok(is_proactive_message_origin(origin))
+    }
+
     pub(super) async fn is_proactive_bot_run(
         &self,
         run: maka_agent_facts::durable::RunId,
@@ -988,9 +1830,19 @@ impl Owner {
                     let admitted = match &input {
                         RunInput::Message {
                             source_messages, ..
-                        } if !source_messages.is_empty() => source_messages.iter().all(|source| {
-                            is_proactive_message_origin(source.message.origin.as_ref())
-                        }),
+                        } if !source_messages.is_empty() => {
+                            let mut proactive = true;
+                            for source in source_messages {
+                                if !self
+                                    .source_is_proactive_origin(source.message.origin.as_ref())
+                                    .await?
+                                {
+                                    proactive = false;
+                                    break;
+                                }
+                            }
+                            proactive
+                        }
                         _ => rooted,
                     };
                     if !admitted {
@@ -1037,7 +1889,10 @@ impl Owner {
                     .run_content(run, steering_ref)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                if !self
+                    .source_is_proactive_origin(source.message.origin.as_ref())
+                    .await?
+                {
                     return Ok(false);
                 }
             }
@@ -1060,12 +1915,536 @@ impl Owner {
                     .run_content(run, &entry.source)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                if !self
+                    .source_is_proactive_origin(source.message.origin.as_ref())
+                    .await?
+                {
                     return Ok(false);
                 }
             }
         }
         Ok(true)
+    }
+
+    async fn check_bot_commitment_before_sleep(
+        &self,
+        context: &ToolCallContext,
+        pending_reply: Option<&PreparedBotReply>,
+        cancel: &CancellationToken,
+    ) -> Result<(), ToolError> {
+        if self.decisions.is_none() || context.execution.is_automation() {
+            return Ok(());
+        }
+        if let Some(reply) = pending_reply
+            && reply.normalized_choices.iter().any(Option::is_some)
+        {
+            return Ok(());
+        }
+        let deadline =
+            tokio::time::Instant::now() + maka_workspace_api::decisions_api::QUICK_JUDGMENT_TIMEOUT;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !self
+            .is_decisions_ready_for_tool(context, remaining, cancel)
+            .await
+        {
+            return Ok(());
+        }
+        let turn_id = &context.execution.turn_id;
+        let sent_messages = match self
+            .bot
+            .turn_messages(&context.execution.session_id, turn_id)
+            .await
+        {
+            Ok(messages) => messages,
+            Err(error) => {
+                tracing::debug!(%error, "Skipping Bot commitment check: outbox read failed");
+                return Ok(());
+            }
+        };
+        if sent_messages.iter().any(|msg| msg.choices.is_some()) {
+            return Ok(());
+        }
+
+        let mut reply_parts = Vec::new();
+        let mut already_sent_to_user = false;
+        for msg in &sent_messages {
+            let trimmed = msg.text.trim();
+            if !trimmed.is_empty() {
+                already_sent_to_user = true;
+                reply_parts.push(trimmed.to_owned());
+            }
+        }
+        if let Some(reply) = pending_reply {
+            for msg in &reply.messages {
+                let trimmed = msg.text.trim();
+                if !trimmed.is_empty() {
+                    reply_parts.push(trimmed.to_owned());
+                }
+            }
+        }
+        if reply_parts.is_empty() {
+            return Ok(());
+        }
+
+        let Some(snapshot) = (match self
+            .bot_turn_commitment_snapshot(context.execution.run_id, turn_id)
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::debug!(%error, "Skipping Bot commitment check: run history unavailable");
+                return Ok(());
+            }
+        }) else {
+            return Ok(());
+        };
+
+        let user_text = if snapshot.user_message.is_empty() {
+            "(no text; attachment or event trigger)".to_owned()
+        } else {
+            truncate_tail_chars(&snapshot.user_message, 1_200)
+        };
+        let assistant_reply = truncate_tail_chars(&reply_parts.join("\n\n"), 1_500);
+        let evidence = serde_json::json!({
+            "userMessage": user_text,
+            "assistantReply": assistant_reply,
+            "turnFacts": "Zero worker sessions, background tasks, scheduled tasks, or room actions were created or dispatched in this turn.",
+        });
+        let instructions = concat!(
+            "Did the assistant make an unfulfilled promise to take background/follow-up action?\n",
+            "Answer YES only when the assistant tells the user it will now investigate, check, run, fix, follow up, schedule, or dispatch a worker, even though ZERO async work was dispatched in this turn.\n",
+            "Answer NO for ordinary answers, completed explanations, casual chat, honest refusals, or questions waiting for user input/confirmation.\n",
+            "Examples (中/EN):\n",
+            "- Reply: \"好的，我马上派人去查一下日志，有结果告诉你。\" -> YES\n",
+            "- Reply: \"Sure, I'll kick off a check on that PR and report back shortly.\" -> YES\n",
+            "- Reply: \"北京今天晴，22度。\" -> NO\n",
+            "- Reply: \"这个报错是因为缺少 timeout 配置，已定位原因如上。\" -> NO\n",
+            "- Reply: \"你要先改前端还是后端？\" -> NO\n",
+            "- Reply: \"Got it, let me know when you want me to proceed.\" -> NO"
+        );
+        let when_true = "The reply promises or implies starting background work, investigation, execution, or follow-up right now, despite zero async dispatch in this turn.";
+        let when_false = "The reply is a direct answer, completed statement, casual chat, refusal, or question waiting on the user, with no unstarted background promise.";
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let verdict = self
+            .judge_yes_no_ready_for_tool(
+                context,
+                &snapshot.sandbox_floor,
+                decisions::YesNoPrompt {
+                    input: evidence,
+                    instructions,
+                    when_true,
+                    when_false,
+                },
+                remaining,
+                cancel,
+            )
+            .await;
+        if verdict.is_some_and(|decision| decision.yes) {
+            let message = if already_sent_to_user {
+                "Commitment check: your reply to the user promises background work or follow-up, but no worker session, scheduled task, or room action was dispatched in this turn. Dispatch the work now (for example via SessionCreate, SessionSend, or ScheduledTask) or send a clarifying update, then call sleep."
+            } else {
+                "Commitment check: Your reply was not sent. It promises background work or follow-up, but no worker session, scheduled task, or room action was dispatched in this turn. Dispatch the work now (for example via SessionCreate, SessionSend, or ScheduledTask) or revise your reply so it does not promise unstarted work, then call sleep."
+            };
+            return Err(ToolError::Failed(message.into()));
+        }
+        Ok(())
+    }
+
+    fn operation_result_json(reply: &maka_plugin_core::operation::OperationReply) -> Option<Value> {
+        use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+        match &reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    async fn operation_reply_json(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        reply: &maka_agent_facts::operation::RecordedOperationReply,
+    ) -> Option<Value> {
+        use maka_agent_facts::operation::RecordedOperationResult;
+        use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+        let Receipt::Recorded {
+            outcome: OperationOutcome::Returned { result },
+            ..
+        } = &reply.receipt
+        else {
+            return None;
+        };
+        match result {
+            RecordedOperationResult::Success { value } => Some(value.clone()),
+            RecordedOperationResult::Referenced {
+                content,
+                is_error: false,
+            } => match self.run_content::<OperationResult>(run, content).await {
+                Ok(OperationResult::Success { value }) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn tool_output_json(output: &ToolOutput) -> Option<Value> {
+        match output {
+            ToolOutput::Json(value) => Some(value.clone()),
+            ToolOutput::Operation(reply) => Self::operation_result_json(reply),
+            _ => None,
+        }
+    }
+
+    async fn stored_tool_result_json(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        raw: Value,
+    ) -> Option<Value> {
+        use maka_agent_facts::{artifact::ToolReturn, tool_output::StoredToolResult};
+        let stored = serde_json::from_value::<ToolReturn<StoredToolResult>>(raw.clone())
+            .map(|envelope| envelope.body)
+            .or_else(|_| serde_json::from_value::<StoredToolResult>(raw.clone()));
+        match stored {
+            Ok(StoredToolResult::Inline(ret)) => Self::tool_output_json(&ret.output),
+            Ok(StoredToolResult::Operation(op)) => {
+                self.operation_reply_json(run, &op.operation).await
+            }
+            _ => Some(raw),
+        }
+    }
+
+    async fn tool_result_json(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        reference: &maka_agent_facts::durable::ContentRef,
+    ) -> Option<Value> {
+        use maka_agent_facts::tool_output::AcceptedToolResult;
+        let raw = self.run_content::<Value>(run, reference).await.ok()?;
+        if let Ok(accepted) = serde_json::from_value::<AcceptedToolResult>(raw.clone()) {
+            return match accepted {
+                AcceptedToolResult::ObservedOperation { reply } => {
+                    self.operation_reply_json(run, &reply).await
+                }
+                AcceptedToolResult::Operation { reply, result } => {
+                    if let Some(value) = Self::operation_result_json(&reply) {
+                        return Some(value);
+                    }
+                    let result = result?;
+                    let inner = self.run_content::<Value>(run, &result).await.ok()?;
+                    self.stored_tool_result_json(run, inner).await
+                }
+                AcceptedToolResult::Local { result } | AcceptedToolResult::Host { result } => {
+                    let inner = self.run_content::<Value>(run, &result).await.ok()?;
+                    self.stored_tool_result_json(run, inner).await
+                }
+                _ => None,
+            };
+        }
+        self.stored_tool_result_json(run, raw).await
+    }
+
+    async fn dispatch_succeeded_from_ref(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        tool_name: &str,
+        reference: &maka_agent_facts::durable::ContentRef,
+    ) -> bool {
+        if !matches!(tool_name, "SessionSend" | "RoomSpaceAct") {
+            return true;
+        }
+        !self
+            .tool_result_json(run, reference)
+            .await
+            .is_some_and(|value| is_business_rejected_dispatch(tool_name, &value))
+    }
+
+    async fn dispatch_succeeded_from_reply(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        tool_name: &str,
+        reply: &maka_agent_facts::operation::RecordedOperationReply,
+    ) -> bool {
+        if !matches!(tool_name, "SessionSend" | "RoomSpaceAct") {
+            return true;
+        }
+        !self
+            .operation_reply_json(run, reply)
+            .await
+            .is_some_and(|value| is_business_rejected_dispatch(tool_name, &value))
+    }
+
+    async fn bot_turn_commitment_snapshot(
+        &self,
+        run_id: maka_agent_facts::durable::RunId,
+        turn_id: &str,
+    ) -> Result<Option<BotTurnCommitmentSnapshot>, String> {
+        use maka_agent_facts::{
+            cells::CellEvent,
+            durable::{AcceptedResult, Fact, RequestSpec, Trigger},
+            input::RunInput,
+            message::RootSourceMessage,
+            model::ModelPart,
+            operation::recorded_settlement,
+            tool_call::ToolSettlement,
+        };
+        use std::collections::{BTreeSet, HashMap, HashSet};
+
+        #[cfg(test)]
+        self.bot
+            .commitment_history_scans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let mut runs = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut current = run_id;
+        let mut sandbox_floor = maka_sandbox::Sandbox::Disabled;
+        loop {
+            if !visited.insert(current) {
+                break;
+            }
+            let Some(view) = self
+                .durable
+                .find_run(current)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            if view.spec.turn_id != turn_id {
+                break;
+            }
+            if runs.is_empty() {
+                sandbox_floor = view.spec.permission_ceiling.sandbox.clone();
+            }
+            let ancestor = match &view.spec.trigger {
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    Some(*source)
+                }
+                _ => None,
+            };
+            runs.push(view);
+            match ancestor {
+                Some(source) => current = source,
+                None => break,
+            }
+        }
+        if runs.is_empty() {
+            return Ok(None);
+        }
+        runs.reverse();
+
+        let mut user_parts = Vec::new();
+        let mut direct_dispatch_calls: HashMap<
+            (maka_agent_facts::durable::ModelAttemptId, String),
+            String,
+        > = HashMap::new();
+        let mut sleep_calls: HashSet<(maka_agent_facts::durable::ModelAttemptId, String)> =
+            HashSet::new();
+        let mut cell_dispatch_calls: HashMap<(maka_agent_facts::cells::CellId, Uuid), String> =
+            HashMap::new();
+        for view in &runs {
+            let mut after = 0u64;
+            loop {
+                let page = self
+                    .durable
+                    .history(view.run, after, 512)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if page.is_empty() {
+                    break;
+                }
+                for recorded in &page {
+                    after = recorded.revision;
+                    match &recorded.fact {
+                        Fact::ModelObserved {
+                            attempt,
+                            part: ModelPart::ToolCall { call },
+                            ..
+                        } => {
+                            if call.name == SLEEP {
+                                sleep_calls.insert((*attempt, call.id.clone()));
+                            } else if is_async_dispatch_call(&call.name, call.input.as_json()) {
+                                direct_dispatch_calls
+                                    .insert((*attempt, call.id.clone()), call.name.clone());
+                            }
+                        }
+                        Fact::ToolResultAccepted {
+                            tool,
+                            outcome: AcceptedResult::Succeeded,
+                            result,
+                        }
+                        | Fact::LocalToolReturned {
+                            tool,
+                            is_error: false,
+                            settlement: ToolSettlement::Returned,
+                            result,
+                            ..
+                        }
+                        | Fact::HostToolResultRecorded {
+                            tool,
+                            is_error: false,
+                            result,
+                            ..
+                        } => {
+                            if let Some(tool_name) =
+                                direct_dispatch_calls.get(&(tool.attempt, tool.call.clone()))
+                                && self
+                                    .dispatch_succeeded_from_ref(view.run, tool_name, result)
+                                    .await
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::OperationObserved { tool, reply }
+                            if recorded_settlement(reply) == Some(ToolSettlement::Returned) =>
+                        {
+                            if let Some(tool_name) =
+                                direct_dispatch_calls.get(&(tool.attempt, tool.call.clone()))
+                                && self
+                                    .dispatch_succeeded_from_reply(view.run, tool_name, reply)
+                                    .await
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::LocalToolReturned {
+                            tool,
+                            is_error: true,
+                            result,
+                            ..
+                        }
+                        | Fact::ToolResultAccepted {
+                            tool,
+                            outcome: AcceptedResult::Failed,
+                            result,
+                        } if sleep_calls.contains(&(tool.attempt, tool.call.clone())) => {
+                            if let Ok(bytes) = self.durable.content(view.run, result.clone()).await
+                                && String::from_utf8_lossy(&bytes).contains(COMMITMENT_NUDGE_PREFIX)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::Cell {
+                            event:
+                                CellEvent::ChildPrepared {
+                                    cell,
+                                    operation,
+                                    name,
+                                    input,
+                                    ..
+                                },
+                        } => {
+                            let dispatch = if name == "ScheduledTask" {
+                                let parsed = self.run_content::<Value>(view.run, input).await.ok();
+                                is_async_dispatch_call(name, parsed.as_ref())
+                            } else {
+                                is_async_dispatch_call(name, None)
+                            };
+                            if dispatch {
+                                cell_dispatch_calls.insert((*cell, *operation), name.clone());
+                            }
+                        }
+                        Fact::Cell {
+                            event:
+                                CellEvent::LocalChildReturned {
+                                    cell,
+                                    operation,
+                                    is_error: false,
+                                    settlement: ToolSettlement::Returned,
+                                    result,
+                                    ..
+                                }
+                                | CellEvent::ChildResultRecorded {
+                                    cell,
+                                    operation,
+                                    is_error: false,
+                                    result,
+                                    ..
+                                },
+                        } => {
+                            if let Some(tool_name) = cell_dispatch_calls.get(&(*cell, *operation))
+                                && self
+                                    .dispatch_succeeded_from_ref(view.run, tool_name, result)
+                                    .await
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::Cell {
+                            event:
+                                CellEvent::ChildObserved {
+                                    cell,
+                                    operation,
+                                    reply,
+                                },
+                        } if recorded_settlement(reply) == Some(ToolSettlement::Returned) => {
+                            if let Some(tool_name) = cell_dispatch_calls.get(&(*cell, *operation))
+                                && self
+                                    .dispatch_succeeded_from_reply(view.run, tool_name, reply)
+                                    .await
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if page.len() < 512 {
+                    break;
+                }
+            }
+
+            if let Ok(RunInput::Message {
+                content,
+                source_messages,
+                ..
+            }) = self
+                .run_content::<RunInput>(view.run, &view.spec.input)
+                .await
+            {
+                if !source_messages.is_empty() {
+                    for source in &source_messages {
+                        if let Some(text) = decisions::turn_input_text(&source.message.content) {
+                            user_parts.push(text);
+                        }
+                    }
+                } else if let Some(text) = decisions::turn_input_text(&content) {
+                    user_parts.push(text);
+                }
+            }
+            if let Ok(requests) = self.durable.step_requests(view.run).await {
+                for request_ref in requests {
+                    if let Ok(request) = self
+                        .run_content::<RequestSpec>(view.run, &request_ref)
+                        .await
+                    {
+                        for steering_ref in &request.steering {
+                            if let Ok(source) = self
+                                .run_content::<RootSourceMessage>(view.run, steering_ref)
+                                .await
+                                && let Some(text) =
+                                    decisions::turn_input_text(&source.message.content)
+                            {
+                                user_parts.push(text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Some(BotTurnCommitmentSnapshot {
+            user_message: user_parts.join("\n\n"),
+            sandbox_floor,
+        }))
     }
 
     /// Only steering committed for this logical Run can affect its next step.
@@ -1095,6 +2474,10 @@ impl Owner {
         {
             return Err("bot_unavailable".into());
         }
+        if execution.is_automation() {
+            self.tool_store(context)?;
+            return Ok(());
+        }
         let view = self
             .durable
             .frontier(execution.run_id)
@@ -1109,6 +2492,17 @@ impl Owner {
         }
         Ok(())
     }
+    async fn active_bot_session(&self, registered: Option<&str>) -> Result<Option<String>, String> {
+        let Some(id) = registered else {
+            return Ok(None);
+        };
+        match self.session(id).await {
+            Ok(session) => Ok((!session.archived).then_some(session.id)),
+            Err(error) if error == "agent_session_unavailable" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The registered Bot and its ordinary Session publish with the original receipt.
     pub async fn open_bot(
         self: &Arc<Self>,
@@ -1127,33 +2521,22 @@ impl Owner {
             .read::<Record>(RECORD_KEY)
             .await
             .map_err(|error| error.to_string())?;
+        let registered = record.map(|record| record.session_id);
         self.bot.observe(Registration {
             revision,
-            session: record.as_ref().map(|record| record.session_id.clone()),
+            session: registered.clone(),
         });
-        if let Some(record) = record {
-            match self.session(&record.session_id).await {
-                Ok(session) if !session.archived => {
-                    return Ok(NativeMutation::Returned(BotOpened::Opened {
-                        session_id: record.session_id,
-                        created: false,
-                    }));
-                }
-                Ok(_) => {}
-                Err(error) if error == "agent_session_unavailable" => {}
-                Err(error) => return Err(error),
-            }
+        if let Some(session_id) = self.active_bot_session(registered.as_deref()).await? {
+            return Ok(NativeMutation::Returned(BotOpened::Opened {
+                session_id,
+                created: false,
+            }));
         }
-        let workspace = match input.workspace {
-            Some(workspace) => workspace,
-            None => match self.default_bot_workspace().await? {
-                Some(workspace) => workspace,
-                None => {
-                    return Ok(NativeMutation::Returned(BotOpened::Rejected {
-                        reason: BotRejection::NoWorkspace,
-                    }));
-                }
-            },
+        let _ = input.workspace;
+        let Some(workspace) = self.default_bot_workspace().await? else {
+            return Ok(NativeMutation::Returned(BotOpened::Rejected {
+                reason: BotRejection::NoWorkspace,
+            }));
         };
         let mine = self.operation_id(operation);
         let marker_key = former_key(&mine);
@@ -1174,6 +2557,8 @@ impl Owner {
             },
         ];
         let create = Create {
+            layout: None,
+            host_capabilities: Default::default(),
             incognito: false,
             kind: SessionKind::Agent,
             role: None,
@@ -1182,7 +2567,7 @@ impl Owner {
             automatic_title: false,
             tools: None,
             system_prompt: None,
-            title: input.title.unwrap_or_else(|| "Bot".into()),
+            title: input.title.unwrap_or_else(|| "Baka".into()),
             labels: vec![],
             workspace,
         };
@@ -1202,22 +2587,28 @@ impl Owner {
         })
         .await
     }
-    /// The Host's default workspace directory for the Bot.
+    /// The Host's default workspace directory for the Bot: always the user's home directory,
+    /// without falling back to filesystem roots.
     async fn default_bot_workspace(&self) -> Result<Option<WorkspaceSelection>, String> {
+        let Some(home) = self
+            .settings
+            .assistant
+            .as_ref()
+            .and_then(|assistant| assistant.home.as_deref())
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.home.clone())
+        else {
+            return Ok(None);
+        };
+        let Some(home_str) = home.to_str() else {
+            return Ok(None);
+        };
         let excluded = self.private_exclusions()?;
-        let page = maka_workspace_support::browse(
-            crate::contract::Directories::Roots,
-            self.home.as_deref(),
-            excluded,
+        Ok(
+            workspace::observed(home_str, self.home.as_deref(), &excluded)
+                .await?
+                .map(|located| WorkspaceSelection::Directory { path: located.path }),
         )
-        .await?;
-        Ok(match page {
-            crate::contract::DirectoryPage::Roots { roots } => roots
-                .into_iter()
-                .next()
-                .map(|root| WorkspaceSelection::Directory { path: root.path }),
-            _ => None,
-        })
     }
     /// The Bot uses the available coordination tools within its Session's explicit
     /// ceiling. Admitted work retains the authority captured for it.
@@ -1252,7 +2643,7 @@ impl Owner {
     /// Whether a non-Bot session carries inherited Bot history (`SendUser` / `sleep`):
     /// either it is a restored former Bot itself, or any ancestor along its bounded
     /// lineage chain (fork-of-fork / revision) is or was a Bot.
-    async fn inherits_bot_history(&self, session: &str) -> Result<bool, String> {
+    pub(super) async fn inherits_bot_history(&self, session: &str) -> Result<bool, String> {
         const MAX_LINEAGE_HOPS: usize = 32;
         if self.has_bot_history(session).await? {
             return Ok(true);
@@ -1290,46 +2681,6 @@ impl Owner {
         Ok(false)
     }
 
-    /// Append the Bot's standing instructions to the behavior frozen for a message
-    /// admitted to the Bot Session, or clarify direct-reply behavior for sessions
-    /// that inherited Bot history (`SendUser` / `sleep`), including restored former
-    /// Bots and nested forks.
-    pub(super) async fn bot_behavior(
-        &self,
-        session: &str,
-        behavior: Option<maka_agent_facts::execution::SystemPrompt>,
-        snapshot: &RuntimePolicySnapshot,
-        language: Language,
-        held: Option<&[String]>,
-        modalities: Option<maka_agent_facts::configuration::InputModalities>,
-    ) -> Result<Option<maka_agent_facts::execution::SystemPrompt>, String> {
-        if !self.settings.bot {
-            return Ok(behavior);
-        }
-        let text = if self.bot.is(session) {
-            // The instructions name only what the Session really holds.
-            bot_prompt(language, held.unwrap_or_default(), modalities)
-        } else if self.inherits_bot_history(session).await? {
-            "Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.".to_owned()
-        } else {
-            return Ok(behavior);
-        };
-        Ok(Some(match behavior {
-            Some(mut prompt) => {
-                prompt.text = format!("{}\n\n{text}", prompt.text);
-                prompt
-            }
-            None => {
-                let mut source = self.revision.clone();
-                source.kind = maka_agent_facts::composition::SourceKind::PromptSection;
-                maka_agent_facts::execution::SystemPrompt {
-                    text,
-                    policy_revision: snapshot.revision,
-                    sources: vec![source],
-                }
-            }
-        }))
-    }
     pub fn bot_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.bot.changed.subscribe()
     }
@@ -1355,6 +2706,8 @@ impl Owner {
         self.bot_outbox(&BotOutboxRead {
             session_id: Some(input.session_id),
             after: 0,
+            before: None,
+            tail: false,
             limit: 0,
         })
         .await
@@ -1369,8 +2722,56 @@ impl Owner {
     pub(crate) async fn has_bot_history(&self, session: &str) -> Result<bool, String> {
         self.bot.is_or_was(session).await
     }
+    /// Returns `Some(send_user_turns)` when `session` reads as Bot Chat (active Bot or
+    /// archived former Bot), or `None` for ordinary sessions and restored former Bots.
+    pub(crate) async fn bot_chat_send_user_turns(
+        &self,
+        session: &str,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<Arc<[String]>>, String> {
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        if !self.bot.is(session) {
+            if !self.bot.is_or_was(session).await? {
+                return Ok(None);
+            }
+            if !self.session(session).await?.archived {
+                return Ok(None);
+            }
+        }
+        let labels = self.bot.landmark_labels(session, stop).await?;
+        let mut turns: Vec<String> = labels.into_keys().collect();
+        turns.sort();
+        Ok(Some(turns.into()))
+    }
+
+    /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for sessions that
+    /// render in Bot view: the active Bot or an archived former Bot. Ordinary sessions
+    /// and restored former Bots return empty without scanning the outbox or calling `load()`.
+    pub(crate) async fn bot_turn_landmark_labels(
+        &self,
+        session: &str,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<HashMap<String, String>, String> {
+        if stop.is_cancelled() {
+            return Err("bot landmark scan cancelled".into());
+        }
+        if !self.bot.is(session) {
+            if !self.bot.is_or_was(session).await? {
+                return Ok(HashMap::new());
+            }
+            if !self.session(session).await?.archived {
+                return Ok(HashMap::new());
+            }
+        }
+        self.bot.landmark_labels(session, stop).await
+    }
 
     pub async fn bot_outbox(&self, input: &BotOutboxRead) -> Result<BotOutbox, String> {
+        if (input.after > 0 && (input.before.is_some() || input.tail))
+            || (input.tail && input.before.is_some())
+        {
+            return Err("botOutbox accepts only one of after, before, or tail".into());
+        }
         self.bot.load().await.map_err(|error| error.to_string())?;
         let session_id = self.bot.session();
         let target = input.session_id.clone().or_else(|| session_id.clone());
@@ -1378,18 +2779,33 @@ impl Owner {
             Some(session) => self.bot.is_or_was(session).await?,
             None => false,
         };
-        let (head, messages, more) = match target.as_ref().filter(|_| is_bot) {
-            Some(session) => self
-                .bot
-                .page(session, input.after, (input.limit as usize).min(PAGE))
-                .await
-                .map_err(|error| error.to_string())?,
-            None => (Head::default(), vec![], false),
+        if let Some(session) = target.as_deref().filter(|_| is_bot) {
+            let _ = self.sweep_expired_bot_choices_for_session(session).await?;
+        }
+        let limit = (input.limit as usize).min(PAGE);
+        let (head, messages, next_after, next_before) = match target.as_ref().filter(|_| is_bot) {
+            Some(session) if input.tail || input.before.is_some() => {
+                let (head, messages, next_before) = self
+                    .bot
+                    .page_before(session, input.before, limit)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                (head, messages, None, next_before)
+            }
+            Some(session) => {
+                let (head, messages, more) = self
+                    .bot
+                    .page(session, input.after, limit)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let next_after = more
+                    .then(|| messages.last().map(|message| message.sequence))
+                    .flatten();
+                (head, messages, next_after, None)
+            }
+            None => (Head::default(), vec![], None, None),
         };
         let through = head.through;
-        let next_after = more
-            .then(|| messages.last().map(|message| message.sequence))
-            .flatten();
         let (read_through, preview) = match target.as_ref().filter(|_| is_bot) {
             Some(session) => {
                 let read = self
@@ -1414,16 +2830,39 @@ impl Owner {
             }
             None => (0, String::new()),
         };
+        let choice_resolutions = if !head.choice_resolutions.is_empty() {
+            head.choice_resolutions
+        } else {
+            head.choice_resolution.clone().into_iter().collect()
+        };
+        let open_choices = match target.as_deref() {
+            Some(session) => self
+                .bot
+                .open_choices(session)
+                .await
+                .map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
+        let active_session_id = if self.settings.bot && input.session_id.is_none() {
+            self.active_bot_session(session_id.as_deref()).await?
+        } else {
+            None
+        };
         Ok(BotOutbox {
             enabled: self.settings.bot,
             session_id,
+            active_session_id,
             is_bot,
             read_through,
             preview,
             through,
             discovery_link: head.discovery_link,
+            choice_resolution: head.choice_resolution,
+            choice_resolutions,
+            open_choices,
             messages,
             next_after,
+            next_before,
         })
     }
 }
@@ -1433,11 +2872,67 @@ pub(super) fn preview_message(message: &BotMessage) -> String {
     if !text.is_empty() {
         return text;
     }
+    if let Some(choices) = &message.choices {
+        let prompt = preview(&choices.prompt);
+        if !prompt.is_empty() {
+            return prompt;
+        }
+    }
     match message.attachments.as_slice() {
         [] => String::new(),
         [only] => preview(&format!("[{}]", only.name)),
         [first, rest @ ..] => preview(&format!("[{} +{}]", first.name, rest.len())),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotLandmarkAttachment {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotLandmarkChoice {
+    prompt: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotLandmarkEntry {
+    #[serde(default)]
+    sequence: u64,
+    text: String,
+    #[serde(default)]
+    attachments: Vec<BotLandmarkAttachment>,
+    #[serde(default)]
+    choices: Option<BotLandmarkChoice>,
+    #[serde(default)]
+    turn_id: Option<String>,
+}
+
+fn landmark_preview_fields(
+    text: &str,
+    choice_prompt: Option<&str>,
+    attachments: &[BotLandmarkAttachment],
+) -> String {
+    let mut summary = preview(text);
+    if summary.is_empty()
+        && let Some(prompt) = choice_prompt
+    {
+        summary = preview(prompt);
+    }
+    if summary.is_empty() {
+        summary = match attachments {
+            [] => String::new(),
+            [only] => preview(&format!("[{}]", only.name)),
+            [first, rest @ ..] => preview(&format!("[{} +{}]", first.name, rest.len())),
+        };
+    }
+    summary[..summary.floor_char_boundary(summary.len().min(96))]
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn preview(text: &str) -> String {
@@ -1449,311 +2944,139 @@ fn preview(text: &str) -> String {
         .collect()
 }
 
-/// What the standing instructions may claim, keyed by the tools that grant it.
-/// An ability is named only if the Bot Session really holds one of its tools,
-/// so the instructions never promise a tool that is not there.
-struct Ability {
-    tools: &'static [&'static str],
-    render: fn(Language, &str) -> String,
-}
-
-const ABILITIES: &[Ability] = &[
-    Ability {
-        tools: &["DiscoveryMemory"],
-        render: |language, _| {
-            maka_agent_facts::i18n::bot::ability_discovery_memory(language).to_owned()
-        },
-    },
-    Ability {
-        tools: &["ScheduledTask"],
-        render: |language, _| {
-            maka_agent_facts::i18n::bot::ability_scheduled_task(language).to_owned()
-        },
-    },
-    Ability {
-        tools: &["CreateGoal", "GetGoal", "GoalStatus"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_goals(language, members),
-    },
-    Ability {
-        tools: &["Recall", "RecallMaterial", "RecallMore"],
-        render: |language, _| maka_agent_facts::i18n::bot::ability_recall(language).to_owned(),
-    },
-    Ability {
-        tools: &["RememberConversation", "RequestMemoryExtraction"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_memory(language, members),
-    },
-    Ability {
-        tools: &["NoteSearch", "NoteRead", "NotePatch"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_notes(language, members),
-    },
-    Ability {
-        tools: &["todo_read", "todo_write"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_checklist(language, members)
-        },
-    },
-    Ability {
-        tools: &["SessionList", "SessionRead"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_inspect_sessions(language, members)
-        },
-    },
-    Ability {
-        tools: &["Read"],
-        render: |_, members| {
-            format!(
-                "{members} (read Session attachments and maka:// resources only, never workspace disk paths)"
-            )
-        },
-    },
-    Ability {
-        tools: &["VideoView"],
-        render: |_, members| {
-            format!(
-                "{members} (inspect video attachments and maka:// video resources frame-by-frame)"
-            )
-        },
-    },
-    Ability {
-        tools: &["AgentRole"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_agent_role(language, members)
-        },
-    },
-    Ability {
-        tools: &["ModelList"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_model_list(language, members)
-        },
-    },
-    Ability {
-        tools: &[
-            "SessionCreate",
-            "SessionSend",
-            "SessionRespond",
-            "SessionStop",
-            "SessionManage",
-        ],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_session_control(language, members)
-        },
-    },
-    Ability {
-        tools: &["Skill", "SkillSearch"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_skills(language, members),
-    },
-    Ability {
-        tools: &[
-            settings_tools::GET,
-            settings_tools::UPDATE,
-            super::quick_tools_tools::GET,
-            super::quick_tools_tools::UPDATE,
-        ],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_settings(language, members)
-        },
-    },
-];
-
-fn bot_video_view_usable(
-    held: &[String],
+fn bot_modality_fact(
+    language: Language,
     modalities: Option<maka_agent_facts::configuration::InputModalities>,
-) -> bool {
-    held.iter().any(|h| h == "VideoView") && modalities.is_none_or(|m| m.image && !m.video)
-}
+) -> Option<String> {
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
-fn bot_modality_guidance(
-    held: &[String],
-    modalities: Option<maka_agent_facts::configuration::InputModalities>,
-) -> String {
-    let has = |name: &str| held.iter().any(|h| h == name);
-    let has_read = has("Read");
-    let video_view_usable = bot_video_view_usable(held, modalities);
-    let has_sessions = has("SessionCreate") && has("SessionSend");
-    let has_model_list = has("ModelList");
-    let mut sentences = Vec::new();
-
-    if let Some(m) = modalities {
-        let mut supported = Vec::new();
-        let mut unsupported = Vec::new();
-        for (ok, label) in [
-            (m.image, "images"),
-            (m.audio, "audio"),
-            (m.video, "video"),
-            (m.pdf, "PDF"),
-        ] {
-            if ok {
-                supported.push(label);
-            } else {
-                unsupported.push(label);
-            }
-        }
-        if !supported.is_empty() && !unsupported.is_empty() {
-            sentences.push(format!(
-                "Your current model natively accepts {} inputs, but not {}.",
-                supported.join(", "),
-                unsupported.join(", "),
-            ));
-        } else if supported.is_empty() {
-            sentences.push(
-                "Your current model accepts text only (no native image, audio, video, or PDF input)."
-                    .to_owned(),
-            );
-        }
-        if video_view_usable {
-            let inspection = if m.audio {
-                "timestamped frames and audio"
-            } else {
-                "timestamped frames"
-            };
-            sentences.push(format!(
-                "For video attachments or worker video artifacts, call VideoView with the attachment:<id> or maka://session/<id>/attachments/<id> reference to inspect {inspection}.",
-            ));
-        }
-        let non_video_unsupported: Vec<&str> = [
-            (!m.image, "images"),
-            (!m.audio, "audio"),
-            (!m.pdf, "PDF"),
-            (!m.video && !video_view_usable, "video"),
-        ]
-        .into_iter()
-        .filter_map(|(missing, label)| missing.then_some(label))
-        .collect();
-        if !non_video_unsupported.is_empty() && has_sessions && has_model_list {
-            sentences.push(format!(
-                "When you need to inspect {} that your current model cannot read directly, pick a model with that modality via ModelList and delegate with SessionCreate + SessionSend passing the attachment reference in attachments.",
-                non_video_unsupported.join("/"),
-            ));
-        }
-    }
-
-    if has_sessions {
-        if has_read {
-            sentences.push(
-                "Worker completion notices include produced artifacts (maka://session/<worker>/attachments/<id>); inspect them with Read or deliver them directly to the user via SendUser attachments."
-                    .to_owned(),
-            );
-            sentences.push(
-                "Read is scoped to Session resources only; when the user quotes or references local workspace files (including Stage selections), delegate reading or editing those workspace paths to a worker via SessionCreate + SessionSend."
-                    .to_owned(),
-            );
+    let m = modalities?;
+    let list_sep = bot_i18n::list_separator(language);
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for (ok, label) in [
+        (m.image, bot_i18n::modality_image(language)),
+        (m.audio, bot_i18n::modality_audio(language)),
+        (m.video, bot_i18n::modality_video(language)),
+        (m.pdf, "PDF"),
+    ] {
+        if ok {
+            supported.push(label);
         } else {
-            sentences.push(
-                "Worker completion notices include produced artifacts (maka://session/<worker>/attachments/<id>); deliver them directly to the user via SendUser attachments, and delegate local workspace files or Stage file quotes to a worker via SessionCreate + SessionSend."
-                    .to_owned(),
-            );
+            unsupported.push(label);
         }
     }
-
-    if sentences.is_empty() {
-        String::new()
+    if unsupported.is_empty() {
+        None
+    } else if supported.is_empty() {
+        Some(bot_i18n::prompt_modality_text_only(language).to_owned())
     } else {
-        format!(" {}", sentences.join(" "))
+        Some(bot_i18n::prompt_modality_partial(
+            language,
+            &supported.join(list_sep),
+            &unsupported.join(list_sep),
+        ))
     }
 }
 
-/// The Bot's standing instructions for the tools the Session actually holds.
-/// `held` is the Session's tool list; `SendUser` and `sleep` come from identity.
+pub(super) fn ordinary_prompt(
+    language: Language,
+    settings: &Configuration,
+    allowed_tools: Option<&[String]>,
+    inherited_bot_history: bool,
+) -> String {
+    use maka_agent_facts::i18n::assistant;
+
+    let mut text = String::new();
+    if settings.assistant.is_some() {
+        text.push_str(assistant::main_prompt(language));
+        if settings.scheduled_tasks
+            && allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "ScheduledTask"))
+        {
+            text.push('\n');
+            text.push_str(assistant::scheduled_task(language));
+        }
+    }
+    if inherited_bot_history {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.");
+    }
+    text
+}
+
 pub(super) fn bot_prompt(
     language: Language,
     held: &[String],
     modalities: Option<maka_agent_facts::configuration::InputModalities>,
 ) -> String {
-    let has = |names: &[&str]| {
-        names
-            .iter()
-            .any(|name| held.iter().any(|held| held == name))
-    };
-    let video_view_usable = bot_video_view_usable(held, modalities);
-    let mut tools = vec![maka_agent_facts::i18n::bot::ability_send_user(language).to_owned()];
-    tools.extend(
-        ABILITIES
-            .iter()
-            .filter(|ability| {
-                has(ability.tools) && (ability.tools != ["VideoView"] || video_view_usable)
-            })
-            .map(|ability| {
-                let members: Vec<&str> = ability
-                    .tools
-                    .iter()
-                    .copied()
-                    .filter(|name| held.iter().any(|held| held == name))
-                    .collect();
-                (ability.render)(language, &members.join(" / "))
-            }),
-    );
-    tools.push(maka_agent_facts::i18n::bot::ability_sleep(language).to_owned());
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
-    let sessions = has(&["SessionCreate"]) && has(&["SessionSend"]);
-    let schedules = has(&["ScheduledTask"]);
-    let skills = has(&["Skill", "SkillSearch"]);
-    let has_settings_get = has(&[settings_tools::GET]);
-    let has_settings_update = has(&[settings_tools::UPDATE]);
-    let has_quick_tools_get = has(&[super::quick_tools_tools::GET]);
-    let has_quick_tools_update = has(&[super::quick_tools_tools::UPDATE]);
-
-    let tools_list = tools.join(maka_agent_facts::i18n::bot::list_separator(language));
-    let mut text = maka_agent_facts::i18n::bot::prompt_intro(language, &tools_list);
-    if !sessions {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_no_delegation(language));
+    let has = |name: &str| held.iter().any(|held| held == name);
+    let can_send = has("SessionSend");
+    let room = if can_send {
+        bot_i18n::room_reply(language)
     } else {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_delegation(language));
+        ""
+    };
+    let mut text = bot_i18n::prompt_identity(language).to_owned();
+    text.push_str("\n\n");
+    text.push_str(&bot_i18n::prompt_runtime(language, room));
+    text.push('\n');
+    text.push_str(if can_send && has("SessionCreate") {
+        bot_i18n::prompt_delegation(language)
+    } else {
+        bot_i18n::prompt_no_delegation(language)
+    });
+    if let Some(fact) = bot_modality_fact(language, modalities) {
+        text.push('\n');
+        text.push_str(&fact);
     }
-    if skills {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_skills(language));
-    }
-    if schedules {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_schedules(language));
-    }
-    if has_settings_get {
-        let read_tools = if has_quick_tools_get {
-            format!(
-                "{} / {}",
-                settings_tools::GET,
-                super::quick_tools_tools::GET
-            )
+
+    let notes = ["NoteSearch", "NoteRead", "NotePatch"].into_iter().all(has);
+    if notes {
+        let recall = if has("Recall") {
+            bot_i18n::prompt_recall(language)
         } else {
-            settings_tools::GET.to_owned()
+            ""
         };
-        let features = if has_quick_tools_get {
-            maka_agent_facts::i18n::bot::prompt_settings_features_with_quick_tools(language)
-        } else {
-            maka_agent_facts::i18n::bot::prompt_settings_features(language)
-        };
-        if has_settings_update {
-            let update_tools = if has_quick_tools_get && has_quick_tools_update {
-                format!(
-                    "{} / {}",
-                    settings_tools::UPDATE,
-                    super::quick_tools_tools::UPDATE
-                )
-            } else {
-                settings_tools::UPDATE.to_owned()
-            };
-            text.push_str(&maka_agent_facts::i18n::bot::prompt_settings_guide(
-                language,
-                features,
-                &read_tools,
-                &update_tools,
-            ));
-        } else {
-            text.push_str(
-                &maka_agent_facts::i18n::bot::prompt_settings_guide_readonly(
-                    language,
-                    features,
-                    &read_tools,
-                ),
-            );
-        }
+        text.push_str("\n\n");
+        text.push_str(&bot_i18n::prompt_notes(language, recall));
     }
-    if has(&["DiscoveryMemory"]) {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_discovery_memory(
-            language,
-        ));
+    if has("ScheduledTask") {
+        text.push_str(if notes { "\n" } else { "\n\n" });
+        text.push_str(bot_i18n::prompt_scheduled_task(language));
     }
-    text.push_str(&bot_modality_guidance(held, modalities));
-    text.push_str(maka_agent_facts::i18n::bot::prompt_ending(language));
     text
+}
+
+fn send_user_fingerprint(
+    messages: &[SendUserMessage],
+    normalized_choices: &[Option<choices::NormalizedChoiceInput>],
+    discovery: &Option<DiscoveryDecision>,
+) -> Result<String, serde_json::Error> {
+    let has_choices = normalized_choices.iter().any(Option::is_some);
+    let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
+    let bytes = if has_choices {
+        let canonical: Vec<(&str, &[String], Option<&choices::NormalizedChoiceInput>)> = messages
+            .iter()
+            .zip(normalized_choices.iter())
+            .map(|(m, c)| (m.text.as_str(), m.attachments.as_slice(), c.as_ref()))
+            .collect();
+        serde_json::to_vec(&(&canonical, discovery))?
+    } else if has_attachments {
+        // Keep byte-for-byte parity with legacy attachment SendUser calls stored before `choices`.
+        serde_json::to_vec(&(messages, discovery))?
+    } else {
+        let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+        if discovery.is_some() {
+            serde_json::to_vec(&(&texts, discovery))?
+        } else {
+            serde_json::to_vec(&texts)?
+        }
+    };
+    Ok(hex::encode(Sha256::digest(bytes)))
 }
 
 fn invalid(error: impl std::fmt::Display) -> ToolRejection {
@@ -1769,222 +3092,3317 @@ fn storage(error: StoreError) -> ToolError {
 }
 
 #[cfg(test)]
+pub(super) fn prompt_settings() -> Configuration {
+    serde_json::from_value(serde_json::json!({
+        "assistant": {},
+        "scheduledTasks": true,
+        "permissions": {"access": "read_only", "requestPermissions": false},
+        "tools": []
+    }))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod prompt_tests {
     use super::*;
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
     fn held(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
     #[test]
-    fn bot_prompt_guides_live_settings_and_channels_only_when_held() {
+    fn bot_prompt_matches_held_tools_in_every_language() {
+        let settings = prompt_settings();
         let full = held(&[
+            "SessionCreate",
+            "SessionSend",
+            "NoteSearch",
+            "NoteRead",
+            "NotePatch",
+            "Recall",
+            "ScheduledTask",
+            "ModelList",
+            "VideoView",
+            DISMISS_CHOICE,
+            "DiscoveryMemory",
             settings_tools::GET,
-            settings_tools::UPDATE,
             super::super::quick_tools_tools::GET,
-            super::super::quick_tools_tools::UPDATE,
         ]);
-        let en = bot_prompt(Language::EN, &full, None);
-        assert!(en.contains("Quick Tools"), "{en}");
-        assert!(en.contains("SettingsGet / QuickToolsSettingsGet"), "{en}");
-        assert!(
-            en.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
-            "{en}"
-        );
-        assert!(en.contains("Settings → Channels"), "{en}");
-
-        let zh = bot_prompt(Language::ZH_CN, &full, None);
-        assert!(zh.contains("快捷工具"), "{zh}");
-        assert!(zh.contains("SettingsGet / QuickToolsSettingsGet"), "{zh}");
-        assert!(
-            zh.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
-            "{zh}"
-        );
-        assert!(zh.contains("设置 → 通道"), "{zh}");
-
-        let de = bot_prompt(Language::DE, &full, None);
-        assert!(de.contains("Schnelltools"), "{de}");
-        let zh_tw = bot_prompt(Language::ZH_TW, &full, None);
-        assert!(zh_tw.contains("快速工具"), "{zh_tw}");
-
-        let settings_only = bot_prompt(
-            Language::EN,
-            &held(&[settings_tools::GET, settings_tools::UPDATE]),
-            None,
-        );
-        assert!(settings_only.contains("SettingsGet"), "{settings_only}");
-        assert!(settings_only.contains("SettingsUpdate"), "{settings_only}");
-        assert!(
-            settings_only.contains("Settings → Channels"),
-            "{settings_only}"
-        );
-        assert!(!settings_only.contains("Quick Tools"), "{settings_only}");
-        assert!(
-            !settings_only.contains("QuickToolsSettings"),
-            "{settings_only}"
-        );
-
-        let readonly = bot_prompt(Language::EN, &held(&[settings_tools::GET]), None);
-        assert!(readonly.contains("SettingsGet"), "{readonly}");
-        assert!(readonly.contains("Settings → Channels"), "{readonly}");
-        assert!(!readonly.contains("Quick Tools"), "{readonly}");
-        assert!(!readonly.contains("SettingsUpdate"), "{readonly}");
-        assert!(!readonly.contains("QuickToolsSettings"), "{readonly}");
-
-        let mismatched_update = bot_prompt(
-            Language::EN,
-            &held(&[settings_tools::GET, super::super::quick_tools_tools::UPDATE]),
-            None,
-        );
-        assert!(
-            mismatched_update.contains("SettingsGet"),
-            "{mismatched_update}"
-        );
-        assert!(
-            mismatched_update.contains("Settings → Channels"),
-            "{mismatched_update}"
-        );
-        assert!(
-            !mismatched_update.contains("Quick Tools"),
-            "{mismatched_update}"
-        );
-        assert!(
-            !mismatched_update.contains("via QuickToolsSettingsUpdate"),
-            "{mismatched_update}"
-        );
-
-        let quick_tools_only = bot_prompt(
-            Language::EN,
-            &held(&[super::super::quick_tools_tools::GET]),
-            None,
-        );
-        assert!(
-            quick_tools_only.contains("QuickToolsSettingsGet"),
-            "{quick_tools_only}"
-        );
-        assert!(
-            !quick_tools_only.contains("Settings → Channels"),
-            "{quick_tools_only}"
-        );
-        assert!(
-            !quick_tools_only.contains("live state"),
-            "{quick_tools_only}"
-        );
-
-        let without_settings = bot_prompt(Language::EN, &held(&["ScheduledTask"]), None);
-        assert!(
-            !without_settings.contains("Settings → Channels"),
-            "{without_settings}"
-        );
-        assert!(
-            !without_settings.contains("SettingsGet"),
-            "{without_settings}"
-        );
-        assert!(
-            !without_settings.contains("SettingsUpdate"),
-            "{without_settings}"
-        );
-
-        let ordinary = maka_assistant::prompt::compose(
-            maka_agent_ports::preferences::Snapshot {
-                revision: 0,
-                personalization: Default::default(),
-                workspace_instructions: false,
-            },
-            Language::EN,
-            "",
-        );
-        assert!(!ordinary.text.contains("SendUser"), "{}", ordinary.text);
-        assert!(
-            !ordinary.text.contains("Settings → Channels"),
-            "{}",
-            ordinary.text
-        );
+        for language in Language::all() {
+            let prompt = bot_prompt(language, &full, None);
+            let minimal = bot_prompt(language, &[], None);
+            for name in ["Baka", "Maka", SEND_USER, SLEEP, "reply"] {
+                assert!(
+                    prompt.contains(name) && minimal.contains(name),
+                    "{language:?}: {name}"
+                );
+            }
+            for name in [
+                "SessionSend",
+                "NoteSearch",
+                "NoteRead",
+                "NotePatch",
+                "Recall",
+                "ScheduledTask",
+                "Shell",
+            ] {
+                assert!(prompt.contains(name), "{language:?}: {name}\n{prompt}");
+                assert!(!minimal.contains(name), "{language:?}: {name}\n{minimal}");
+            }
+            for name in [
+                "ModelList",
+                "VideoView",
+                "DismissChoice",
+                "SettingsGet",
+                "QuickToolsSettingsGet",
+                "DiscoveryMemory",
+                "Settings → Channels",
+            ] {
+                assert!(!prompt.contains(name), "{prompt}");
+            }
+            let ordinary = ordinary_prompt(language, &settings, None, false);
+            assert_eq!(
+                ordinary_prompt(language, &settings, Some(&full), false),
+                ordinary
+            );
+            let restricted = ordinary_prompt(language, &settings, Some(&held(&["Read"])), false);
+            assert!(
+                ordinary.contains("Maka") && ordinary.contains("ScheduledTask"),
+                "{ordinary}"
+            );
+            assert!(
+                restricted.contains("Maka") && !restricted.contains("ScheduledTask"),
+                "{restricted}"
+            );
+            for name in [
+                "Baka",
+                "SendUser",
+                "github.com",
+                "maka://",
+                "tool_search",
+                "ALL_TOOLS",
+                "token",
+            ] {
+                assert!(!ordinary.contains(name), "{ordinary}");
+            }
+        }
     }
 
     #[test]
-    fn bot_prompt_surfaces_modalities_video_view_and_stage_routing_only_when_relevant() {
+    fn room_replies_and_delegation_require_different_grants() {
+        let create = bot_prompt(Language::ZH_CN, &held(&["SessionCreate"]), None);
+        assert!(create.contains("其余输出都是内部过程。当前无事可做时"));
+        assert!(!create.contains("SessionSend"));
+        let send = bot_prompt(Language::ZH_CN, &held(&["SessionSend"]), None);
+        assert!(
+            send.contains(
+                "；房间里的交流通过 SessionSend 回复，不要用 SendUser 或 sleep 的 reply。"
+            )
+        );
+        for prompt in [create, send] {
+            assert!(prompt.contains("当前也无法委派"));
+            assert!(!prompt.contains("worker"));
+        }
+        let both = bot_prompt(
+            Language::ZH_CN,
+            &held(&["SessionCreate", "SessionSend"]),
+            None,
+        );
+        assert!(both.contains("委派给 worker 会话并行推进"));
+        assert!(!both.contains("当前也无法委派"));
+    }
+
+    #[test]
+    fn notes_need_the_full_tool_set_and_recall_is_optional() {
+        let mut tools = held(&["NoteSearch", "NoteRead", "NotePatch"]);
+        let notes = bot_prompt(Language::ZH_CN, &tools, None);
+        assert!(notes.contains("先查笔记；"));
+        assert!(!notes.contains("Recall"));
+        assert!(!notes.contains("ScheduledTask"));
+        tools.extend(held(&["Recall", "ScheduledTask"]));
+        let full = bot_prompt(Language::ZH_CN, &tools, None);
+        assert!(full.contains("先查笔记（需要翻历史对话原话再用 Recall）；"));
+        assert!(full.contains("制造噪音。\n需要定时提醒"));
+        for index in 0..3 {
+            let mut partial = tools.clone();
+            partial.remove(index);
+            let prompt = bot_prompt(Language::ZH_CN, &partial, None);
+            assert!(!prompt.contains("个人笔记") && !prompt.contains("Recall"));
+            assert!(prompt.ends_with(bot_i18n::prompt_scheduled_task(Language::ZH_CN)));
+        }
+    }
+
+    #[test]
+    fn modality_limits_follow_delegation_before_notes() {
         use maka_agent_facts::configuration::InputModalities;
-        let full_tools = held(&[
-            "Read",
-            "VideoView",
-            "ModelList",
+
+        let tools = held(&[
             "SessionCreate",
             "SessionSend",
+            "NoteSearch",
+            "NoteRead",
+            "NotePatch",
         ]);
-        let image_only = InputModalities {
-            image: true,
-            audio: false,
-            video: false,
-            pdf: false,
-        };
-        let prompt = bot_prompt(Language::EN, &full_tools, Some(image_only));
-        assert!(
-            prompt.contains("natively accepts images inputs, but not audio, video, PDF"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("call VideoView"), "{prompt}");
-        assert!(prompt.contains("inspect timestamped frames."), "{prompt}");
-        assert!(!prompt.contains("with audio"), "{prompt}");
-        assert!(prompt.contains("inspect audio/PDF"), "{prompt}");
-        assert!(prompt.contains("via ModelList"), "{prompt}");
-        assert!(
-            prompt.contains("Read is scoped to Session resources only"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("Stage selections"), "{prompt}");
-
-        let image_and_audio = InputModalities {
-            image: true,
-            audio: true,
-            video: false,
-            pdf: false,
-        };
-        let ia_prompt = bot_prompt(Language::EN, &full_tools, Some(image_and_audio));
-        assert!(
-            ia_prompt.contains("inspect timestamped frames and audio."),
-            "{ia_prompt}"
-        );
-
-        let text_only = InputModalities {
-            image: false,
-            audio: false,
-            video: false,
-            pdf: false,
-        };
-        let text_only_prompt = bot_prompt(Language::EN, &full_tools, Some(text_only));
-        assert!(
-            !text_only_prompt.contains("VideoView"),
-            "text-only model must not be told VideoView is available: {text_only_prompt}"
-        );
-        assert!(
-            text_only_prompt.contains("inspect images/audio/PDF/video"),
-            "text-only model must delegate video too: {text_only_prompt}"
-        );
-
-        let all_modalities = InputModalities {
+        let all = InputModalities {
             image: true,
             audio: true,
             video: true,
             pdf: true,
         };
-        let full_modal_prompt = bot_prompt(Language::EN, &full_tools, Some(all_modalities));
-        assert!(
-            !full_modal_prompt.contains("VideoView"),
-            "native-video model must not be advertised VideoView: {full_modal_prompt}"
-        );
-        assert!(
-            !full_modal_prompt.contains("cannot read directly"),
-            "{full_modal_prompt}"
-        );
-        assert!(
-            full_modal_prompt.contains("SendUser attachments"),
-            "{full_modal_prompt}"
+        let text = InputModalities {
+            image: false,
+            audio: false,
+            video: false,
+            pdf: false,
+        };
+        let image = InputModalities {
+            image: true,
+            ..text
+        };
+        let full = bot_prompt(Language::ZH_CN, &tools, Some(all));
+        assert!(full.starts_with("你是 Baka，生活在 Maka 中的常驻个人 Agent。"));
+        assert!(full.contains("不授予这些能力）。\n\n个人笔记"));
+        assert!(!full.contains("当前模型"));
+        let partial = bot_prompt(Language::ZH_CN, &tools, Some(image));
+        assert!(partial.contains(
+            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人笔记"
+        ));
+        let text_only = bot_prompt(Language::EN, &[], Some(text));
+        assert!(text_only.contains("cannot delegate"));
+        assert!(text_only.contains("Your current model accepts text only"));
+    }
+
+    #[test]
+    fn ordinary_forks_clarify_direct_replies_without_becoming_baka() {
+        let mut settings = prompt_settings();
+        let ordinary = ordinary_prompt(Language::ZH_CN, &settings, None, false);
+        assert!(ordinary.starts_with("你是 Maka，一个 AI Agent。\n在多步骤任务中"));
+        assert_eq!(ordinary.lines().count(), 3);
+        let fork = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(fork.starts_with(&ordinary));
+        assert!(!fork.contains("Baka"));
+        settings.scheduled_tasks = false;
+        let managed = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(managed.starts_with("你是 Maka"));
+        assert!(!managed.contains("ScheduledTask"));
+        settings.assistant = None;
+        let clarification = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(clarification.contains(
+            "reply directly to the user in plain text and do not call SendUser or sleep"
+        ));
+        assert!(fork.ends_with(&clarification));
+        assert!(managed.ends_with(&clarification));
+        assert!(ordinary_prompt(Language::ZH_CN, &settings, None, false).is_empty());
+    }
+
+    #[test]
+    fn send_user_fingerprint_preserves_legacy_text_and_attachment_hashes() {
+        #[derive(Serialize)]
+        struct LegacyMessage {
+            text: String,
+            attachments: Vec<String>,
+        }
+
+        // 1. Legacy plain-text call (without and with discovery)
+        let text_msgs = vec![SendUserMessage {
+            text: "Hello".into(),
+            attachments: Vec::new(),
+            choices: None,
+        }];
+        let legacy_text = hex::encode(Sha256::digest(
+            serde_json::to_vec(&vec!["Hello"]).expect("legacy text"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&text_msgs, &[None], &None).expect("fp"),
+            legacy_text
         );
 
-        let minimal = bot_prompt(Language::EN, &held(&["ScheduledTask"]), Some(image_only));
-        assert!(!minimal.contains("VideoView"), "{minimal}");
-        assert!(!minimal.contains("ModelList"), "{minimal}");
-        assert!(!minimal.contains("Stage selections"), "{minimal}");
+        let discovery = Some(DiscoveryDecision {
+            record: "rec-1".into(),
+            reason: "important".into(),
+        });
+        let legacy_text_disc = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&vec!["Hello"], &discovery)).expect("legacy text+disc"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&text_msgs, &[None], &discovery).expect("fp"),
+            legacy_text_disc
+        );
+
+        // 2. Legacy attachment call without choices must remain byte-for-byte identical
+        let att_msgs = vec![SendUserMessage {
+            text: "See chart".into(),
+            attachments: vec!["attachment:att-1".into()],
+            choices: None,
+        }];
+        let legacy_att_msgs = vec![LegacyMessage {
+            text: "See chart".into(),
+            attachments: vec!["attachment:att-1".into()],
+        }];
+        let legacy_att_hash = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&legacy_att_msgs, &discovery)).expect("legacy att"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&att_msgs, &[None], &discovery).expect("fp"),
+            legacy_att_hash
+        );
+
+        // 3. Choice-bearing call uses normalized choices (whitespace/newline equivalent -> same hash)
+        let c1 = choices::validate_and_normalize_choice(&choices::SendUserChoiceInput {
+            id: None,
+            prompt: "Deploy now?".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![
+                choices::SendUserChoiceOptionInput {
+                    id: "yes".into(),
+                    label: "Yes".into(),
+                    description: None,
+                },
+                choices::SendUserChoiceOptionInput {
+                    id: "no".into(),
+                    label: "No".into(),
+                    description: None,
+                },
+            ],
+            allow_other: false,
+        })
+        .unwrap();
+        let c2 = choices::validate_and_normalize_choice(&choices::SendUserChoiceInput {
+            id: None,
+            prompt: "  Deploy\nnow?  ".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![
+                choices::SendUserChoiceOptionInput {
+                    id: "yes".into(),
+                    label: " Yes ".into(),
+                    description: Some("   ".into()),
+                },
+                choices::SendUserChoiceOptionInput {
+                    id: "no".into(),
+                    label: "No".into(),
+                    description: None,
+                },
+            ],
+            allow_other: false,
+        })
+        .unwrap();
+        let choice_msg = vec![SendUserMessage {
+            text: String::new(),
+            attachments: Vec::new(),
+            choices: None,
+        }];
+        assert_eq!(
+            send_user_fingerprint(&choice_msg, &[Some(c1)], &None).expect("fp1"),
+            send_user_fingerprint(&choice_msg, &[Some(c2)], &None).expect("fp2")
+        );
+    }
+
+    #[test]
+    fn landmark_preview_message_caps_utf8_bytes_and_falls_back_to_attachments() {
+        let long_cjk = format!("## 调研报告\n\n{}", "核心指标分析".repeat(20));
+        let preview = landmark_preview_fields(&long_cjk, None, &[]);
+        assert!(
+            preview.len() <= 96,
+            "byte length exceeded 96: {}",
+            preview.len()
+        );
+        assert!(preview.starts_with("## 调研报告 核心指标分析"));
+
+        let attachments = vec![
+            BotLandmarkAttachment {
+                name: "summary.pdf".into(),
+            },
+            BotLandmarkAttachment {
+                name: "chart.png".into(),
+            },
+        ];
+        assert_eq!(
+            landmark_preview_fields("   \n\t  ", Some("Deploy to staging?"), &attachments),
+            "Deploy to staging?"
+        );
+        assert_eq!(
+            landmark_preview_fields("   \n\t  ", None, &attachments),
+            "[summary.pdf +1]"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_landmarks_respect_archived_vs_restored_former_bot_and_cancellation() {
+        use maka_agent_facts::{
+            durable::{
+                BackendSpec, Budget, Fact, RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION,
+                Terminal, Trigger, UnixMillis,
+            },
+            execution::{CollaborationMode, ModelBinding},
+            input::{DeliveredMessage, MessageInput, RunInput},
+            message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
+        };
+        use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain};
+        use maka_capabilities::call::Identity;
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use maka_host_runtime::application::{
+            Attachments, NativeActivation, NativeRegistry, NativeServices,
+            host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+        };
+        use maka_packages::Package;
+        use maka_plugin_core::{
+            contract::{Availability, Cardinality, Export, Import},
+            operation::{OperationOutcome, OperationResult, Receipt},
+            package::{Declaration, EntryDeclaration, Implementation},
+        };
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+        use tokio::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        fn test_pkg(id: &str, declaration: Declaration) -> Package {
+            let manifest = json!({
+                "schemaVersion": 1,
+                "id": id,
+                "displayName": id,
+                "description": "test",
+                "application": declaration,
+            });
+            let files = BTreeMap::from([(
+                "maka.extension.json".into(),
+                serde_json::to_vec(&manifest).expect("manifest json"),
+            )]);
+            Package::new(files).expect("test package")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root_store = Arc::new(
+            RootStore::open(root_owner, &migrations)
+                .await
+                .expect("open root store"),
+        );
+        let data = root_store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<NativeServices>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let mut native = NativeRegistry::default();
+        crate::provide(
+            &mut native,
+            Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            )),
+            state.clone(),
+            std::env::current_exe().expect("current exe"),
+        )
+        .expect("provide agent");
+        native
+            .insert(
+                "test.gateway".into(),
+                Arc::new(move |ctx, _| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(ctx.services());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert gateway");
+
+        let agent_pkg = test_pkg(
+            "test.agent",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let gateway_pkg = test_pkg(
+            "test.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+
+        let deployment = Uuid::new_v4();
+        let gateway_key = Uuid::from_u128(1);
+        let agent_key = Uuid::from_u128(2);
+        let source = root_store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "agent": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bot": true,
+                                    "permissions": {
+                                        "access": "read_only",
+                                        "requestPermissions": false
+                                    },
+                                    "tools": []
+                                }
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let configuration = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": [
+                            "openBot",
+                            "sessionRead",
+                            "changeSession",
+                            "history",
+                            "historyLandmarks"
+                        ],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        root_store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+        let host = Host::open_with_options(
+            root_store.clone(),
+            deployment,
+            native,
+            None,
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open host");
+        let services = rx.await.expect("gateway services");
+
+        let query = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                req.call("agent", 0, method, payload, Attachments::new())
+                    .expect("query")
+                    .await
+                    .expect("reply")
+            }
+        };
+        let mutate = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                let reply = req
+                    .mutate(
+                        "agent",
+                        0,
+                        method,
+                        payload,
+                        Uuid::new_v4(),
+                        json!({}),
+                        Attachments::new(),
+                    )
+                    .expect("mutate")
+                    .await
+                    .expect("mutate reply");
+                match reply.receipt {
+                    Receipt::Recorded {
+                        outcome:
+                            OperationOutcome::Returned {
+                                result: OperationResult::Success { value },
+                            },
+                        ..
+                    } => value,
+                    other => panic!("unexpected mutation receipt: {other:?}"),
+                }
+            }
+        };
+
+        // 1. Open active Bot A.
+        let opened_a = mutate("openBot", json!({ "title": "Bot A" })).await;
+        assert_eq!(opened_a["kind"], "opened", "{opened_a}");
+        let bot_a = opened_a["sessionId"].as_str().expect("bot A id").to_owned();
+
+        // Derive Bot A's exact RunOwner + storage prefix from the minted session ID.
+        let run_owner: RunOwner = serde_json::from_value(json!({
+            "deployment": deployment,
+            "namespace": [agent_key],
+        }))
+        .expect("run owner");
+        let prefix = bot_a
+            .rsplit_once('_')
+            .map(|(head, _)| format!("{head}_"))
+            .expect("session prefix");
+        let bot_helper = Bot::new(root_store.clone(), prefix);
+
+        // Append one human turn and one async session_completion turn to Bot A's history.
+        let empty = ContentBlob::json(&json!({})).unwrap();
+        let model_binding = ModelBinding {
+            host_root_id: None,
+            connection_id: "conn-1".into(),
+            connection_slug: "fixture".into(),
+            model: "fixture".into(),
+        };
+        let model_descriptor = ContentBlob::json(&json!({
+            "binding": model_binding,
+            "thinking_level": null,
+            "tool_mode": maka_agent_facts::execution::ToolMode::Direct,
+            "editing_tools": null,
+            "public_model": null,
+            "provider": {
+                "packageId": "maka.providers",
+                "entryId": "maka.providers",
+                "scope": "profile",
+                "name": "openai-compatible"
+            },
+            "route": {
+                "adapter": "openai-compatible",
+                "protocol": maka_agent_facts::model::request::ProviderKind::Anthropic,
+                "base_url": "http://127.0.0.1:1"
+            },
+            "model_override": null,
+            "body_overlay": null
+        }))
+        .unwrap();
+        let append_turn =
+            |turn_id: &str, prompt: &str, origin: Option<MessageOrigin>, at_ms: i64| {
+                let state = state.clone();
+                let bot_a = bot_a.clone();
+                let run_owner = run_owner.clone();
+                let empty = empty.clone();
+                let model_binding = model_binding.clone();
+                let model_descriptor = model_descriptor.clone();
+                let turn_id = turn_id.to_owned();
+                let prompt = prompt.to_owned();
+                async move {
+                    let input_text = MessageInput::from(prompt);
+                    let msg = RootSourceMessage {
+                        message: DeliveredMessage {
+                            message_id: format!("m-{}", Uuid::new_v4()),
+                            submitted_content_digest: input_text.content_digest().unwrap(),
+                            content: input_text.clone(),
+                            origin,
+                        },
+                        unprepared_content: input_text,
+                        submitted_placement: Placement::CurrentTurn,
+                        disposition: MessageDisposition::Steering,
+                        submitted_intent: None,
+                        from_channel: false,
+                    };
+                    let input = ContentBlob::json(&RunInput::Message {
+                        content: msg.message.content.clone(),
+                        request_fingerprint: None,
+                        source_messages: vec![msg],
+                    })
+                    .unwrap();
+                    let blob = empty.reference().clone();
+                    let spec = RunSpec {
+                        schema_version: SCHEMA_VERSION,
+                        session_id: bot_a,
+                        owner: run_owner,
+                        turn_id,
+                        origin: RunOrigin::Local,
+                        trigger: Trigger::Message {
+                            message_id: format!("m-{}", Uuid::new_v4()),
+                        },
+                        workspace: "/tmp".into(),
+                        permission_basis: maka_sandbox::workspace::PermissionBasis {
+                            boundary_revision: 1,
+                            binding: maka_sandbox::workspace::BindingStamp {
+                                id: Uuid::new_v4(),
+                                permission_epoch: 1,
+                            },
+                        },
+                        permission_ceiling: maka_sandbox::Permissions {
+                            sandbox: maka_sandbox::Sandbox::Disabled,
+                            approval: maka_sandbox::Approval::Never,
+                        },
+                        host_capabilities: Default::default(),
+                        network_approval_ceiling: None,
+                        filesystem_approval_ceiling: None,
+                        backend: BackendSpec::Model {
+                            binding: model_binding,
+                            descriptor: model_descriptor.reference().clone(),
+                        },
+                        collaboration: CollaborationMode::Agent,
+                        language: Language::EN,
+                        tool_discovery: false,
+                        allowed_tools: None,
+                        mcp_revision: None,
+                        compaction_prompt: None,
+                        memory_projection: None,
+                        memory_admission: Default::default(),
+                        automatic_memory_epoch: None,
+                        system_prompt: blob.clone(),
+                        tool_selection: blob,
+                        input: input.reference().clone(),
+                        budget: Budget {
+                            tokens: None,
+                            retries: 2,
+                            deadline: None,
+                        },
+                        budget_basis: None,
+                    };
+                    let run = RunId::new();
+                    let head = state
+                        .admit(Admission::with_identity(
+                            run,
+                            spec,
+                            UnixMillis(at_ms),
+                            vec![input, empty, model_descriptor],
+                        ))
+                        .await
+                        .unwrap()
+                        .head;
+                    let claim = state.claim(run).await.unwrap();
+                    state
+                        .append(
+                            &claim,
+                            head,
+                            vec![Change::new(
+                                Fact::RunTerminated {
+                                    terminal: Terminal::Completed,
+                                    diagnostic: None,
+                                },
+                                UnixMillis(at_ms + 50),
+                            )],
+                            Vec::new(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+
+        append_turn("t-human", "Kick off research", None, 2_000).await;
+        append_turn(
+            "t-async",
+            "[Host internal] session_completion wake-up prompt",
+            Some(MessageOrigin::SessionCompletion {
+                session_id: "s_worker".into(),
+                message_id: "m_worker".into(),
+            }),
+            3_000,
+        )
+        .await;
+
+        // Record a visible SendUser outbox entry + Head for t-async (matching Bot::append).
+        bot_helper
+            .storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(&bot_a, 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "su-1".into(),
+                            index: 0,
+                            text: "Async report ready".into(),
+                            attachments: Vec::new(),
+                            choices: None,
+                            at: 3_010,
+                            turn_id: Some("t-async".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(&bot_a),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 1,
+                            discovery_link: None,
+                            choice_resolution: None,
+                            choice_resolutions: Vec::new(),
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("commit outbox message");
+
+        // Verify pre-cancelled token aborts Bot::landmark_labels immediately.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            bot_helper
+                .landmark_labels(&bot_a, &cancelled)
+                .await
+                .is_err(),
+            "cancelled landmark_labels scan must abort"
+        );
+
+        let through = maka_agent_state::session_history::SessionHistory::new(
+            root_store.data_writer().expect("history writer"),
+            run_owner.clone(),
+            bot_a.clone(),
+        )
+        .capture()
+        .await
+        .expect("capture history cut")
+        .through_sequence;
+
+        // Active Bot A includes both human turn and async SendUser turn with sanitized preview.
+        let active_landmarks = query(
+            "historyLandmarks",
+            json!({ "sessionId": bot_a, "through": through }),
+        )
+        .await;
+        let active_items = active_landmarks["landmarks"]
+            .as_array()
+            .expect("active landmarks array");
+        let active_turns: Vec<&str> = active_items
+            .iter()
+            .filter_map(|item| item["turnId"].as_str())
+            .collect();
+        assert_eq!(active_turns, vec!["t-human", "t-async"]);
+        assert_eq!(active_items[1]["label"], "Async report ready");
+
+        // End-to-end RPC check: active Bot Chat history folds activity rows instead of downgrading to Conversation.
+        let bot_chat_page = query(
+            "history",
+            json!({
+                "sessionId": bot_a,
+                "through": through,
+                "position": { "kind": "tail" },
+                "view": "chat",
+                "includeThinking": true
+            }),
+        )
+        .await;
+        let bot_chat_chunks = bot_chat_page["chunks"].as_array().expect("chat chunks");
+        let async_chunk = bot_chat_chunks
+            .iter()
+            .find(|c| c["turnId"].as_str() == Some("t-async"))
+            .expect("folded t-async chunk");
+        assert_eq!(
+            async_chunk["work"]["reportedWorker"].as_str(),
+            Some("s_worker")
+        );
+
+        // End-to-end RPC check: botOutbox tail paging returns latest messages and rejects conflicting cursors.
+        let tail_outbox = query("botOutbox", json!({ "sessionId": bot_a, "tail": true })).await;
+        assert_eq!(tail_outbox["messages"][0]["sequence"], 1);
+        assert!(tail_outbox.get("nextBefore").is_none());
+        let conflict = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
+            )
+            .expect("request")
+            .call(
+                "agent",
+                0,
+                "botOutbox".to_string(),
+                json!({ "sessionId": bot_a, "after": 1, "tail": true }),
+                Attachments::new(),
+            )
+            .expect("conflict call")
+            .await;
+        assert!(
+            conflict.is_err(),
+            "conflicting after + tail must be rejected"
+        );
+
+        // 2. Archive Bot A and open replacement Bot B.
+        let read_a = query("sessionRead", json!({ "sessionId": bot_a })).await;
+        let archived_a = mutate(
+            "changeSession",
+            json!({
+                "sessionId": bot_a,
+                "expectedRevision": read_a["session"]["revision"],
+                "action": "archive"
+            }),
+        )
+        .await;
+        assert_eq!(archived_a["kind"], "changed", "{archived_a}");
+        let opened_b = mutate("openBot", json!({ "title": "Bot B" })).await;
+        assert_eq!(opened_b["kind"], "opened", "{opened_b}");
+        assert_ne!(opened_b["sessionId"].as_str(), Some(bot_a.as_str()));
+
+        // Archived former Bot A still renders in Bot view and keeps its async landmark.
+        let archived_landmarks = query(
+            "historyLandmarks",
+            json!({ "sessionId": bot_a, "through": through }),
+        )
+        .await;
+        let archived_turns: Vec<&str> = archived_landmarks["landmarks"]
+            .as_array()
+            .expect("archived landmarks array")
+            .iter()
+            .filter_map(|item| item["turnId"].as_str())
+            .collect();
+        assert_eq!(archived_turns, vec!["t-human", "t-async"]);
+
+        // 3. Restore former Bot A back into an ordinary conversation.
+        let restored_a = mutate(
+            "changeSession",
+            json!({
+                "sessionId": bot_a,
+                "expectedRevision": archived_a["session"]["revision"],
+                "action": "restore"
+            }),
+        )
+        .await;
+        assert_eq!(restored_a["kind"], "changed", "{restored_a}");
+
+        // Restored former Bot A must use human-only landmark sampling (no old async replies).
+        let restored_landmarks = query(
+            "historyLandmarks",
+            json!({ "sessionId": bot_a, "through": through }),
+        )
+        .await;
+        let restored_turns: Vec<&str> = restored_landmarks["landmarks"]
+            .as_array()
+            .expect("restored landmarks array")
+            .iter()
+            .filter_map(|item| item["turnId"].as_str())
+            .collect();
+        assert_eq!(restored_turns, vec!["t-human"]);
+
+        while !host.retire(false, true, false).await.expect("retire host") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_landmark_cache_hits_at_same_head_folds_deltas_and_resets_on_bot_switch() {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use std::sync::atomic::Ordering;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let root_store = Arc::new(
+            RootStore::open(root_owner, ROOT_MIGRATIONS)
+                .await
+                .expect("open root store"),
+        );
+        let bot = Bot::new(root_store, "s_cache_".into());
+        let stop = CancellationToken::new();
+
+        // Register Bot A as active.
+        bot.observe(Registration {
+            revision: Some(1),
+            session: Some("s_cache_a".into()),
+        });
+
+        let head_rev = bot
+            .storage
+            .batch(vec![
+                Mutation {
+                    key: message_key("s_cache_a", 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: "First report".into(),
+                            attachments: Vec::new(),
+                            choices: None,
+                            at: 1_000,
+                            turn_id: Some("t-1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key("s_cache_a"),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 1,
+                            discovery_link: None,
+                            choice_resolution: None,
+                            choice_resolutions: Vec::new(),
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("commit message 1")[1]
+            .revision;
+
+        // 1. Initial call populates cache (1 scan).
+        let first = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        assert_eq!(first.get("t-1").map(String::as_str), Some("First report"));
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 1);
+
+        // 2. Repeated call at identical Head.through hits cache with 0 additional scans.
+        let second = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 1);
+
+        // 3. Append message 2 and advance Head.through to 2; incremental fold preserves t-1 and adds t-2.
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key("s_cache_a", 2),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m2".into(),
+                            index: 0,
+                            text: "Second report".into(),
+                            attachments: Vec::new(),
+                            choices: None,
+                            at: 2_000,
+                            turn_id: Some("t-2".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key("s_cache_a"),
+                    expected_revision: Some(head_rev),
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 2,
+                            discovery_link: None,
+                            choice_resolution: None,
+                            choice_resolutions: Vec::new(),
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("commit message 2");
+
+        let third = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        assert_eq!(third.get("t-1").map(String::as_str), Some("First report"));
+        assert_eq!(third.get("t-2").map(String::as_str), Some("Second report"));
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 2);
+
+        // Repeat at Head.through == 2 -> 0 additional scans.
+        let fourth = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        assert_eq!(fourth, third);
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 2);
+
+        // 4. Switching active Bot releases old cache and rebuilds cleanly for Bot B.
+        bot.observe(Registration {
+            revision: Some(2),
+            session: Some("s_cache_b".into()),
+        });
+        assert!(
+            bot.landmark_cache
+                .read()
+                .expect("bot landmark cache")
+                .is_none(),
+            "switching Bot must release previous Bot's landmark cache"
+        );
+
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key("s_cache_b", 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "mb1".into(),
+                            index: 0,
+                            text: "Bot B report".into(),
+                            attachments: Vec::new(),
+                            choices: None,
+                            at: 3_000,
+                            turn_id: Some("tb-1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key("s_cache_b"),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 1,
+                            discovery_link: None,
+                            choice_resolution: None,
+                            choice_resolutions: Vec::new(),
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("commit bot B message");
+
+        let bot_b_labels = bot.landmark_labels("s_cache_b", &stop).await.unwrap();
+        assert_eq!(bot_b_labels.len(), 1);
+        assert_eq!(
+            bot_b_labels.get("tb-1").map(String::as_str),
+            Some("Bot B report")
+        );
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 3);
+
+        // Bot B repeat hits cache (still 3 total scans).
+        let bot_b_cached = bot.landmark_labels("s_cache_b", &stop).await.unwrap();
+        assert_eq!(bot_b_cached, bot_b_labels);
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn bot_workspace_fixed_to_home_without_project_pollution_or_workspace_change() {
+        use maka_agent_state::DriverDomain;
+        use maka_capabilities::call::Identity;
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use maka_host_runtime::application::{
+            Attachments, NativeActivation, NativeRegistry, NativeServices,
+            host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+        };
+        use maka_packages::Package;
+        use maka_plugin_core::{
+            contract::{Availability, Cardinality, Export, Import},
+            operation::{OperationOutcome, OperationResult, Receipt},
+            package::{Declaration, EntryDeclaration, Implementation},
+        };
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+        use tokio::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        fn test_pkg(id: &str, declaration: Declaration) -> Package {
+            let manifest = json!({
+                "schemaVersion": 1,
+                "id": id,
+                "displayName": id,
+                "description": "test",
+                "application": declaration,
+            });
+            let files = BTreeMap::from([(
+                "maka.extension.json".into(),
+                serde_json::to_vec(&manifest).expect("manifest json"),
+            )]);
+            Package::new(files).expect("test package")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_home = dir.path().join("fake-home");
+        let other_dir = dir.path().join("other-workspace");
+        std::fs::create_dir_all(fake_home.join(".maka/agents")).expect("create home agents dir");
+        std::fs::create_dir_all(&other_dir).expect("create other dir");
+        std::fs::write(
+            fake_home.join(".maka/agents/home-reviewer.md"),
+            "---\nname: Home Reviewer\ndescription: User-level role\n---\nReview carefully.\n",
+        )
+        .expect("write home role");
+        let expected_home = maka_fs_tools::workspace::project::host_path(
+            &std::fs::canonicalize(&fake_home).expect("canonical fake home"),
+        )
+        .expect("host path for fake home")
+        .to_string();
+
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root_store = Arc::new(
+            RootStore::open(root_owner, &migrations)
+                .await
+                .expect("open root store"),
+        );
+        let data = root_store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<NativeServices>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let mut native = NativeRegistry::default();
+        crate::provide(
+            &mut native,
+            Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            )),
+            state,
+            std::env::current_exe().expect("current exe"),
+        )
+        .expect("provide agent");
+        native
+            .insert(
+                "test.gateway".into(),
+                Arc::new(move |ctx, _| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(ctx.services());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert gateway");
+
+        let agent_pkg = test_pkg(
+            "test.agent",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let gateway_pkg = test_pkg(
+            "test.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+
+        let deployment = Uuid::new_v4();
+        let gateway_key = Uuid::from_u128(1);
+        let agent_key = Uuid::from_u128(2);
+        let source = root_store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "agent": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bot": true,
+                                    "assistant": {
+                                        "home": fake_home.to_string_lossy()
+                                    },
+                                    "permissions": {
+                                        "access": "read_only",
+                                        "requestPermissions": false
+                                    },
+                                    "tools": []
+                                }
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let configuration = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": [
+                            "openBot",
+                            "observe",
+                            "sessionRead",
+                            "projects",
+                            "roles",
+                            "changeSessionWorkspace"
+                        ],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        root_store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+        let host = Host::open_with_options(
+            root_store.clone(),
+            deployment,
+            native,
+            None,
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open host");
+        let services = rx.await.expect("gateway services");
+
+        let query = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                req.call("agent", 0, method, payload, Attachments::new())
+                    .expect("query")
+                    .await
+                    .expect("reply")
+            }
+        };
+        let mutate = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                let reply = req
+                    .mutate(
+                        "agent",
+                        0,
+                        method,
+                        payload,
+                        Uuid::new_v4(),
+                        json!({}),
+                        Attachments::new(),
+                    )
+                    .expect("mutate")
+                    .await
+                    .expect("mutate reply");
+                match reply.receipt {
+                    Receipt::Recorded {
+                        outcome:
+                            OperationOutcome::Returned {
+                                result: OperationResult::Success { value },
+                            },
+                        ..
+                    } => value,
+                    other => panic!("unexpected mutation receipt: {other:?}"),
+                }
+            }
+        };
+
+        // 1. openBot accepts legacy workspace field for wire compat, but pins Bot to $HOME.
+        let opened = mutate(
+            "openBot",
+            json!({
+                "title": "Bot Home",
+                "workspace": { "kind": "directory", "path": other_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(opened["kind"], "opened", "{opened}");
+        let bot_id = opened["sessionId"].as_str().expect("bot id").to_owned();
+
+        let session = query("sessionRead", json!({ "sessionId": bot_id })).await;
+        assert_eq!(
+            session["session"]["workspacePath"].as_str(),
+            Some(expected_home.as_str()),
+            "Bot workspace must be pinned to home directory: {session}"
+        );
+        let observed = query("observe", json!({ "sessionId": bot_id })).await;
+        assert!(
+            observed["session"]["workspace"]["projectId"].is_null(),
+            "Bot workspace must not attach a projectId: {observed}"
+        );
+
+        // 2. Opening Bot must not register $HOME into the persisted projects table.
+        let projects = query("projects", json!({ "kind": "list", "cursor": null })).await;
+        assert_eq!(
+            projects["projects"].as_array().map(Vec::len),
+            Some(0),
+            "Bot creation must not pollute projects table with $HOME: {projects}"
+        );
+
+        // 3. Roles for Bot ($HOME) must not duplicate user roles as project scope.
+        let roles = query("roles", json!({ "sessionId": bot_id })).await;
+        let role_list = roles["roles"].as_array().expect("roles array");
+        assert_eq!(role_list.len(), 1, "home role must appear once: {roles}");
+        assert_eq!(role_list[0]["slug"], "home-reviewer");
+        assert_eq!(role_list[0]["scope"], "user");
+        let writable = roles["writableLocations"]
+            .as_array()
+            .expect("writable locations");
+        assert!(
+            !writable.iter().any(|loc| loc == "project:maka"),
+            "home workspace must not advertise project:maka as writable: {roles}"
+        );
+        assert!(
+            writable.iter().any(|loc| loc == "user:maka"),
+            "home workspace must advertise user:maka as writable: {roles}"
+        );
+
+        // 4. changeSessionWorkspace rejects Bot sessions and leaves workspace untouched.
+        let changed = mutate(
+            "changeSessionWorkspace",
+            json!({
+                "sessionId": bot_id,
+                "expectedRevision": session["session"]["revision"],
+                "path": other_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(changed["kind"], "rejected", "{changed}");
+        assert_eq!(changed["reason"], "session_unavailable", "{changed}");
+        let after = query("sessionRead", json!({ "sessionId": bot_id })).await;
+        assert_eq!(
+            after["session"]["workspacePath"].as_str(),
+            Some(expected_home.as_str()),
+        );
+
+        while !host.retire(false, true, false).await.expect("retire host") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn temp_bot_store(
+        prefix: &str,
+    ) -> (tempfile::TempDir, Arc<maka_event_log::RootStore>, Arc<Bot>) {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let store = Arc::new(RootStore::open(root_owner, ROOT_MIGRATIONS).await.unwrap());
+        let bot = Arc::new(Bot::new(store.clone(), prefix.into()));
+        (dir, store, bot)
+    }
+
+    #[test]
+    fn dismiss_choice_tool_schema_is_flat_object_without_top_level_combinators() {
+        let schema = serde_json::to_value(schemars::schema_for!(choices::DismissChoiceInput))
+            .expect("DismissChoice schema");
+        assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"));
+        for forbidden in ["oneOf", "anyOf", "allOf"] {
+            assert!(
+                schema.get(forbidden).is_none(),
+                "forbidden {forbidden}: {schema}"
+            );
+        }
+        let props = schema["properties"].as_object().expect("properties");
+        assert!(
+            props.contains_key("id") && props.contains_key("reason"),
+            "{schema}"
+        );
+    }
+
+    #[test]
+    fn sleep_reply_validates_input_and_rejects_unknown_fields() {
+        let text = |value: &str| SendUserMessage {
+            text: value.into(),
+            attachments: Vec::new(),
+            choices: None,
+        };
+        let prepared = prepare_bot_reply(" result-1 ".into(), vec![text("Hello")], None, false)
+            .expect("valid sleep reply");
+        assert_eq!(prepared.message_id, "result-1");
+        assert!(prepare_bot_reply("  ".into(), vec![text("Hello")], None, false).is_err());
+        assert!(prepare_bot_reply("result-1".into(), Vec::new(), None, false).is_err());
+        assert!(prepare_bot_reply("result-1".into(), vec![text("  ")], None, false).is_err());
+        let discovery = Some(DiscoveryDecision {
+            record: "record-1".into(),
+            reason: "test".into(),
+        });
+        assert!(
+            prepare_bot_reply("result-1".into(), vec![text("Hello")], discovery, true).is_err()
+        );
+        let input: SleepInput = serde_json::from_value(serde_json::json!({
+            "reply": {"messageId": "final", "messages": [{"text": "Hello."}]}
+        }))
+        .expect("sleep reply input");
+        assert!(input.reply.is_some() && input.discovery.is_none());
+        assert!(
+            serde_json::from_value::<SleepInput>(serde_json::json!({
+                "reply": {"messageId": "final", "messages": [{"text": "Hello."}], "extra": true}
+            }))
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_tool_contracts_register_expected_nesting_semantics_and_schema() {
+        let (_dir, _store, bot) = temp_bot_store("tool_desc_").await;
+        let defs = bot.tools();
+        for name in [SEND_USER, DISMISS_CHOICE, SLEEP] {
+            let tool = defs
+                .iter()
+                .find(|t| t.definition.name == name)
+                .unwrap_or_else(|| panic!("{name} registered"));
+            assert!(!tool.definition.description.trim().is_empty(), "{name}");
+        }
+        let sleep = defs
+            .iter()
+            .find(|t| t.definition.name == SLEEP)
+            .expect("sleep registered");
+        assert_eq!(sleep.nesting, ToolNesting::DirectOnly);
+        assert_eq!(sleep.semantics, ToolSemantics::FinishTurn);
+        assert!(
+            sleep.definition.input_schema["properties"]["reply"].is_object()
+                && sleep.definition.input_schema["$defs"]["SleepReply"]["properties"]["messageId"]
+                    .is_object()
+                && sleep.definition.input_schema["$defs"]["SleepReply"]["properties"]["messages"]
+                    .is_object(),
+            "{}",
+            sleep.definition.input_schema
+        );
+    }
+
+    #[tokio::test]
+    async fn open_choices_backfills_legacy_outbox_once_and_reads_o1() {
+        let (_dir, _store, bot) = temp_bot_store("legacy_").await;
+        let session = "s_legacy";
+        let mk_prompt = |id: &str, resolved: bool| BotChoicePrompt {
+            id: id.into(),
+            prompt: format!("Prompt {id}"),
+            mode: BotChoiceMode::Single,
+            options: vec![BotChoiceOption {
+                id: "ok".into(),
+                label: "OK".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: resolved.then(|| BotChoiceResolution {
+                selected_option_ids: vec!["ok".into()],
+                selected_labels: vec!["OK".into()],
+                note: None,
+                resolved_at: 10,
+                message_id: None,
+                turn_id: None,
+                dismissed_by: None,
+            }),
+        };
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(session, 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(mk_prompt("closed_old", true)),
+                            at: 100,
+                            turn_id: Some("t1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: message_key(session, 2),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m2".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(mk_prompt("open_old", false)),
+                            at: 101,
+                            turn_id: Some("t2".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(session),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 2,
+                            ..Head::default()
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("seed legacy db");
+
+        let first = bot.open_choices(session).await.expect("backfill");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].sequence, 2);
+        assert_eq!(first[0].choices.id, "open_old");
+        let persisted = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap()
+            .1
+            .expect("persisted index");
+        assert_eq!(persisted.items, first);
+    }
+
+    #[tokio::test]
+    async fn append_rejects_duplicate_open_choice_ids_and_dismiss_allows_reuse() {
+        let (_dir, store, bot) = temp_bot_store("dup_").await;
+        let writer = store.data_writer().expect("data writer");
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
+        let session = "s_dup";
+        let mk_msg = |id: Option<&str>, prompt: &str| RecordedBotMessage {
+            text: String::new(),
+            attachments: Vec::new(),
+            choices: Some(choices::NormalizedChoiceInput {
+                id: id.map(str::to_owned),
+                prompt: prompt.into(),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "done".into(),
+                    label: "Done".into(),
+                    description: None,
+                }],
+                allow_other: false,
+            }),
+        };
+
+        // Same-batch duplicate (auto-derived D1 colliding with explicit D1) is rejected.
+        let batch_err = bot
+            .append(
+                writer.clone(),
+                artifacts.clone(),
+                Vec::new(),
+                session,
+                "t0",
+                false,
+                "m0",
+                "fp0",
+                vec![mk_msg(None, "First"), mk_msg(Some("D1"), "Second")],
+                99,
+                None,
+            )
+            .await;
+        assert!(batch_err.is_err(), "same-batch collision must fail");
+
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            "t1",
+            false,
+            "m1",
+            "fp1",
+            vec![mk_msg(Some("dns_cutover"), "Cut over to 10.0.0.1")],
+            100,
+            None,
+        )
+        .await
+        .expect("append initial card");
+
+        // Second open card with the same id is rejected while first is still open.
+        let dup_err = bot
+            .append(
+                writer.clone(),
+                artifacts.clone(),
+                Vec::new(),
+                session,
+                "t2",
+                false,
+                "m2",
+                "fp2",
+                vec![mk_msg(Some("dns_cutover"), "Duplicate")],
+                101,
+                None,
+            )
+            .await;
+        assert!(dup_err.is_err(), "duplicate open choice id must fail");
+
+        // After dismissing the first card, the id can be reused cleanly for a fresh card.
+        let dismissed = bot
+            .dismiss_open_choice_by_id(
+                writer.clone(),
+                session,
+                "dns_cutover",
+                Some("IP changed".into()),
+                200,
+            )
+            .await
+            .expect("dismiss")
+            .expect("dismissed");
+        assert!(matches!(
+            dismissed,
+            BotChoiceDismissResult::Dismissed {
+                choice_resolution_revision: 1,
+                ..
+            }
+        ));
+        assert!(bot.open_choices(session).await.unwrap().is_empty());
+
+        bot.append(
+            writer,
+            artifacts,
+            Vec::new(),
+            session,
+            "t3",
+            false,
+            "m3",
+            "fp3",
+            vec![mk_msg(Some("dns_cutover"), "Cut over to 10.0.0.9")],
+            300,
+            None,
+        )
+        .await
+        .expect("reused id after dismiss succeeds");
+        let open = bot.open_choices(session).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].sequence, 2);
+        assert_eq!(open[0].choices.prompt, "Cut over to 10.0.0.9");
+    }
+
+    #[tokio::test]
+    async fn bot_outbox_tail_and_before_paging_and_after_compat() {
+        let (_dir, root, bot) = temp_bot_store("bot-tail-paging-").await;
+        let writer = root.data_writer().unwrap();
+        let storage = bot.storage.clone();
+        let session = "s_outbox_tail";
+
+        let mut mutations = Vec::with_capacity(251);
+        for seq in 1..=250u64 {
+            let msg = BotMessage {
+                sequence: seq,
+                message_id: format!("m-{seq}"),
+                index: 0,
+                text: format!("Reply #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at: 10_000 + seq as i64,
+                turn_id: Some(format!("turn-{seq}")),
+                discovery: None,
+            };
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 250,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let (head1, page1, next_before1) = bot.page_before(session, None, 100).await.unwrap();
+        assert_eq!(head1.through, 250);
+        assert_eq!(page1.len(), 100);
+        assert_eq!(page1.first().unwrap().sequence, 151);
+        assert_eq!(page1.last().unwrap().sequence, 250);
+        assert_eq!(next_before1, Some(151));
+
+        let (_, page2, next_before2) = bot.page_before(session, next_before1, 100).await.unwrap();
+        assert_eq!(page2.len(), 100);
+        assert_eq!(page2.first().unwrap().sequence, 51);
+        assert_eq!(page2.last().unwrap().sequence, 150);
+        assert_eq!(next_before2, Some(51));
+
+        let (_, page3, next_before3) = bot.page_before(session, next_before2, 100).await.unwrap();
+        assert_eq!(page3.len(), 50);
+        assert_eq!(page3.first().unwrap().sequence, 1);
+        assert_eq!(page3.last().unwrap().sequence, 50);
+        assert_eq!(next_before3, None);
+
+        let (_, empty0, nb0) = bot.page_before(session, Some(0), 100).await.unwrap();
+        assert!(empty0.is_empty());
+        assert_eq!(nb0, None);
+        let (_, empty1, nb1) = bot.page_before(session, Some(1), 100).await.unwrap();
+        assert!(empty1.is_empty());
+        assert_eq!(nb1, None);
+
+        // Legacy forward paging stays identical.
+        let (_, fwd1, more1) = bot.page(session, 0, 100).await.unwrap();
+        assert_eq!(fwd1.first().unwrap().sequence, 1);
+        assert_eq!(fwd1.last().unwrap().sequence, 100);
+        assert!(more1);
+        let (_, fwd2, more2) = bot.page(session, 100, 100).await.unwrap();
+        assert_eq!(fwd2.first().unwrap().sequence, 101);
+        assert_eq!(fwd2.last().unwrap().sequence, 200);
+        assert!(more2);
+        let (_, fwd3, more3) = bot.page(session, 200, 100).await.unwrap();
+        assert_eq!(fwd3.first().unwrap().sequence, 201);
+        assert_eq!(fwd3.last().unwrap().sequence, 250);
+        assert!(!more3);
+
+        // Sparse sequence gaps are walked back cleanly without dropping messages.
+        let sparse = "s_outbox_sparse";
+        let mut sparse_mutations = Vec::new();
+        for seq in [1u64, 50, 200] {
+            let msg = BotMessage {
+                sequence: seq,
+                message_id: format!("sm-{seq}"),
+                index: 0,
+                text: format!("Sparse #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at: 20_000 + seq as i64,
+                turn_id: Some(format!("st-{seq}")),
+                discovery: None,
+            };
+            sparse_mutations.push(Mutation {
+                key: message_key(sparse, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        sparse_mutations.push(Mutation {
+            key: head_key(sparse),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 200,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        writer
+            .write(
+                storage
+                    .prepare_statement(sparse_mutations, &writer)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (_, sp1, sp_nb1) = bot.page_before(sparse, None, 2).await.unwrap();
+        assert_eq!(
+            sp1.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+            vec![50, 200]
+        );
+        assert_eq!(sp_nb1, Some(50));
+        let (_, sp2, sp_nb2) = bot.page_before(sparse, sp_nb1, 2).await.unwrap();
+        assert_eq!(sp2.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(sp_nb2, None);
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_choices_handles_off_unexpired_expiry_shortening_and_idempotency() {
+        use crate::contract::{
+            BotChoiceDismissActor, BotChoiceMode, BotChoiceOption, BotChoicePrompt,
+        };
+        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+        let (_dir, root, bot) = temp_bot_store("s_expire_").await;
+        let session = "s_expire_bot";
+        let writer = root.data_writer().unwrap();
+        let storage = &bot.storage;
+
+        let base_ms = 1_700_000_000_000i64;
+        let hour_ms = 60 * 60 * 1_000i64;
+        let day_ms = 24 * hour_ms;
+        let ages = [
+            (1u64, "c_4d", base_ms - 4 * day_ms),
+            (2u64, "c_30h", base_ms - 30 * hour_ms),
+            (3u64, "c_2h", base_ms - 2 * hour_ms),
+        ];
+        let mut open_items = Vec::new();
+        let mut mutations = Vec::new();
+        for (seq, id, at) in ages {
+            let prompt = BotChoicePrompt {
+                id: id.into(),
+                prompt: format!("Prompt {id}"),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "ok".into(),
+                    label: "OK".into(),
+                    description: None,
+                }],
+                allow_other: false,
+                resolution: None,
+            };
+            open_items.push(BotOpenChoice {
+                sequence: seq,
+                turn_id: Some(format!("turn-{seq}")),
+                at,
+                choices: prompt.clone(),
+            });
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(
+                    serde_json::to_value(BotMessage {
+                        discovery: None,
+                        sequence: seq,
+                        message_id: format!("m-{seq}"),
+                        index: 0,
+                        text: format!("Msg {seq}"),
+                        attachments: Vec::new(),
+                        choices: Some(prompt),
+                        at,
+                        turn_id: Some(format!("turn-{seq}")),
+                    })
+                    .unwrap(),
+                ),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 3,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        mutations.push(Mutation {
+            key: open_choices_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(OpenChoicesIndex { items: open_items }).unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let mut changes = bot.changed.subscribe();
+        changes.borrow_and_update();
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::Off,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 3);
+        assert!(!changes.has_changed().unwrap());
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After7d,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 3);
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After3d,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+
+        let remaining_after_3d = bot.open_choices(session).await.unwrap();
+        assert_eq!(
+            remaining_after_3d
+                .iter()
+                .map(|c| c.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        let msg1 = bot.outbox_message(session, 1).await.unwrap().unwrap();
+        let res1 = msg1.choices.unwrap().resolution.expect("seq 1 expired");
+        assert_eq!(res1.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(res1.note.as_deref(), Some("Expired after 3d"));
+        assert_eq!(res1.resolved_at, base_ms);
+        assert_eq!(res1.message_id, None);
+        assert_eq!(res1.turn_id, None);
+
+        let head_after_3d = bot
+            .read::<Head>(&head_key(session))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        let rev_after_3d = head_after_3d.choice_resolution.as_ref().unwrap().revision;
+        assert_eq!(rev_after_3d, 1);
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After3d,
+                base_ms + 1_000,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(!changes.has_changed().unwrap());
+        let head_idempotent = bot
+            .read::<Head>(&head_key(session))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(
+            head_idempotent.choice_resolution.as_ref().unwrap().revision,
+            rev_after_3d
+        );
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After24h,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(changes.has_changed().unwrap());
+        let remaining_after_24h = bot.open_choices(session).await.unwrap();
+        assert_eq!(
+            remaining_after_24h
+                .iter()
+                .map(|c| c.sequence)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        let msg2 = bot.outbox_message(session, 2).await.unwrap().unwrap();
+        let res2 = msg2.choices.unwrap().resolution.expect("seq 2 expired");
+        assert_eq!(res2.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(res2.note.as_deref(), Some("Expired after 24h"));
+
+        let seq3_created = base_ms - 2 * hour_ms;
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After24h,
+                seq3_created + day_ms - 1,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 1);
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer,
+                session,
+                BotChoiceAutoExpire::After24h,
+                seq3_created + day_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(bot.open_choices(session).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_choices_batches_in_single_tx_and_handles_multiple_batches() {
+        use crate::contract::{
+            BotChoiceDismissActor, BotChoiceMode, BotChoiceOption, BotChoicePrompt,
+        };
+        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+        let (_dir, root, bot) = temp_bot_store("s_batch_exp_").await;
+        let session = "s_batch_exp_bot";
+        let writer = root.data_writer().unwrap();
+        let storage = &bot.storage;
+
+        let base_ms = 1_700_000_000_000i64;
+        let hour_ms = 60 * 60 * 1_000i64;
+        let expired_count = choices::BOT_CHOICE_EXPIRY_BATCH_SIZE + 7;
+        let fresh_count = 2usize;
+        let total = expired_count + fresh_count;
+
+        let mut open_items = Vec::with_capacity(total);
+        let mut mutations = Vec::with_capacity(total + 2);
+        for i in 1..=total {
+            let seq = i as u64;
+            let at = if i <= expired_count {
+                base_ms - 30 * hour_ms
+            } else {
+                base_ms - hour_ms
+            };
+            let prompt = BotChoicePrompt {
+                id: format!("c_{seq}"),
+                prompt: format!("Prompt {seq}"),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "ok".into(),
+                    label: "OK".into(),
+                    description: None,
+                }],
+                allow_other: false,
+                resolution: None,
+            };
+            open_items.push(BotOpenChoice {
+                sequence: seq,
+                turn_id: Some(format!("turn-{seq}")),
+                at,
+                choices: prompt.clone(),
+            });
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(
+                    serde_json::to_value(BotMessage {
+                        discovery: None,
+                        sequence: seq,
+                        message_id: format!("m-{seq}"),
+                        index: 0,
+                        text: format!("Msg {seq}"),
+                        attachments: Vec::new(),
+                        choices: Some(prompt),
+                        at,
+                        turn_id: Some(format!("turn-{seq}")),
+                    })
+                    .unwrap(),
+                ),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: total as u64,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        mutations.push(Mutation {
+            key: open_choices_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(OpenChoicesIndex { items: open_items }).unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let (open_rev_before, _) = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap();
+        let (head_rev_before, _) = bot.read::<Head>(&head_key(session)).await.unwrap();
+
+        let swept = bot
+            .sweep_expired_choices_for_session(
+                writer,
+                session,
+                BotChoiceAutoExpire::After24h,
+                base_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(swept, expired_count);
+
+        let (open_rev_after, open_after) = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap();
+        let (head_rev_after, head_after) = bot.read::<Head>(&head_key(session)).await.unwrap();
+        let expected_batches = expired_count.div_ceil(choices::BOT_CHOICE_EXPIRY_BATCH_SIZE) as u64;
+        assert_eq!(
+            open_rev_after,
+            Some(open_rev_before.unwrap() + expected_batches)
+        );
+        assert_eq!(
+            head_rev_after,
+            Some(head_rev_before.unwrap() + expected_batches)
+        );
+        assert_eq!(
+            head_after
+                .unwrap()
+                .choice_resolution
+                .as_ref()
+                .map(|u| u.revision),
+            Some(expired_count as u64)
+        );
+        let remaining_seqs: Vec<u64> = open_after
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.sequence)
+            .collect();
+        assert_eq!(
+            remaining_seqs,
+            vec![(expired_count + 1) as u64, (expired_count + 2) as u64]
+        );
+        let first_expired = bot.outbox_message(session, 1).await.unwrap().unwrap();
+        let first_res = first_expired.choices.unwrap().resolution.unwrap();
+        assert_eq!(first_res.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(first_res.note.as_deref(), Some("Expired after 24h"));
+        let last_expired = bot
+            .outbox_message(session, expired_count as u64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            last_expired
+                .choices
+                .unwrap()
+                .resolution
+                .unwrap()
+                .dismissed_by,
+            Some(BotChoiceDismissActor::System)
+        );
+    }
+
+    enum FakeDecisionReply {
+        Probability(f64),
+        Failed(&'static str),
+        DelayThenProbability(std::time::Duration, f64),
+        IgnoreCancelDelay(std::time::Duration, f64),
+    }
+
+    struct FakeDecisionsService {
+        available: bool,
+        reply: FakeDecisionReply,
+        status_calls: std::sync::atomic::AtomicUsize,
+        evaluate_calls: std::sync::atomic::AtomicUsize,
+        last_evaluate_input: std::sync::Mutex<Option<Value>>,
+    }
+
+    impl FakeDecisionsService {
+        fn new(available: bool, reply: FakeDecisionReply) -> Arc<Self> {
+            Arc::new(Self {
+                available,
+                reply,
+                status_calls: std::sync::atomic::AtomicUsize::new(0),
+                evaluate_calls: std::sync::atomic::AtomicUsize::new(0),
+                last_evaluate_input: std::sync::Mutex::new(None),
+            })
+        }
+    }
+
+    impl maka_host_runtime::application::Handler for FakeDecisionsService {
+        fn call(
+            &self,
+            name: String,
+            input: Value,
+            context: maka_host_runtime::application::Context,
+        ) -> futures_util::future::BoxFuture<'static, maka_host_runtime::application::HandlerResult>
+        {
+            use maka_host_runtime::application::{HandlerError, HandlerValue};
+            use maka_workspace_api::decisions_api::{
+                Answer, EvaluationResult, Protocol, ResultValue, Status, Usage, YES_NO_QUESTION,
+            };
+            match name.as_str() {
+                "status" => {
+                    self.status_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let status = Status {
+                        available: self.available,
+                        protocol: self.available.then_some(Protocol::Jev),
+                    };
+                    Box::pin(async move {
+                        Ok(HandlerValue::Json(
+                            serde_json::to_value(status).expect("status json"),
+                        ))
+                    })
+                }
+                "evaluate" => {
+                    self.evaluate_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *self
+                        .last_evaluate_input
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(input);
+                    let reply = match &self.reply {
+                        FakeDecisionReply::Probability(p) => FakeDecisionReply::Probability(*p),
+                        FakeDecisionReply::Failed(msg) => FakeDecisionReply::Failed(msg),
+                        FakeDecisionReply::DelayThenProbability(d, p) => {
+                            FakeDecisionReply::DelayThenProbability(*d, *p)
+                        }
+                        FakeDecisionReply::IgnoreCancelDelay(d, p) => {
+                            FakeDecisionReply::IgnoreCancelDelay(*d, *p)
+                        }
+                    };
+                    Box::pin(async move {
+                        let probability = match reply {
+                            FakeDecisionReply::Probability(p) => p,
+                            FakeDecisionReply::Failed(msg) => {
+                                return Ok(HandlerValue::Json(
+                                    serde_json::to_value(ResultValue::Failed {
+                                        message: msg.into(),
+                                    })
+                                    .expect("failed json"),
+                                ));
+                            }
+                            FakeDecisionReply::DelayThenProbability(delay, p) => {
+                                tokio::select! {
+                                    _ = context.scope().cancellation.cancelled() => {
+                                        return Err(HandlerError::from("cancelled".to_owned()));
+                                    }
+                                    _ = tokio::time::sleep(delay) => p,
+                                }
+                            }
+                            FakeDecisionReply::IgnoreCancelDelay(delay, p) => {
+                                tokio::time::sleep(delay).await;
+                                p
+                            }
+                        };
+                        let value = EvaluationResult {
+                            model: "fake-decision".into(),
+                            answers: BTreeMap::from([(
+                                YES_NO_QUESTION.into(),
+                                Answer::Predicate { probability },
+                            )]),
+                            usage: Usage {
+                                input_tokens: 10,
+                                output_tokens: 2,
+                            },
+                        };
+                        Ok(HandlerValue::Json(
+                            serde_json::to_value(ResultValue::Completed { value })
+                                .expect("completed json"),
+                        ))
+                    })
+                }
+                other => {
+                    let msg = format!("unexpected method {other}");
+                    Box::pin(async move { Err(HandlerError::from(msg)) })
+                }
+            }
+        }
+    }
+
+    async fn open_bot_on(fx: &super::settings_test_support::Boundary) -> String {
+        let opened = fx
+            .mutate(
+                "openBot",
+                serde_json::json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
+            )
+            .await;
+        assert_eq!(opened["kind"], "opened", "{opened}");
+        opened["sessionId"].as_str().expect("bot session").into()
+    }
+
+    async fn send_bot(
+        fx: &super::settings_test_support::Boundary,
+        bot_id: &str,
+        message: &str,
+    ) -> Value {
+        fx.send(
+            bot_id,
+            serde_json::json!({ "message": message, "backend": fx.backend() }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_skips_when_decision_model_unconfigured() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(false, FakeDecisionReply::Probability(0.99));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, n| async move {
+            tool_call(
+                format!("call-sleep-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-unconfigured",
+                        "messages": [{ "text": "好的，我马上派人去查日志，稍后汇报。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我查一下日志").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            fx.owner
+                .bot
+                .commitment_history_scans
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unconfigured decision model must short-circuit before scanning durable history"
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("马上派人去查日志"));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_allows_simple_qa_when_decision_model_says_no() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.08));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, n| async move {
+            tool_call(
+                format!("call-sleep-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-qa",
+                        "messages": [{ "text": "今天北京晴，22 度。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        // Verify generic quick judgment works even when computer_risk/recommend_* are all disabled.
+        let mut policy_snap = fx.config.runtime_policy().await.unwrap();
+        policy_snap.policy.decisions.recommend_tools = false;
+        policy_snap.policy.decisions.recommend_skills = false;
+        policy_snap.policy.decisions.computer_risk = false;
+        fx.config
+            .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
+            .await
+            .unwrap();
+
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "北京今天天气怎么样").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "今天北京晴，22 度。");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_nudges_once_on_empty_promise_then_allows_second_sleep() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.95));
+        let nudged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nudged_for_plan = nudged.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            async move {
+                if let Some(output) = last_tool(&req)
+                    && output.contains("Commitment check: Your reply was not sent.")
+                {
+                    nudged_for_plan.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                // Intentionally retry sleep(reply) without dispatching to verify max_nudge = 1.
+                tool_call(
+                    format!("call-sleep-{n}"),
+                    SLEEP,
+                    serde_json::json!({
+                        "reply": {
+                            "messageId": "m-empty-promise",
+                            "messages": [{ "text": "好的，我这就去派人查一下 PR 状态。" }]
+                        }
+                    }),
+                )
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我盯一下那个 PR").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert!(
+            nudged.load(std::sync::atomic::Ordering::SeqCst),
+            "first empty-promise sleep must be rejected with Commitment check nudge"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second sleep must bypass decision model under max_nudge = 1"
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("派人查一下 PR 状态"));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_nudges_after_send_user_and_allows_after_dispatch() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.93));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| async move {
+            match last_tool(&req) {
+                None => tool_call(
+                    format!("call-send-{n}"),
+                    SEND_USER,
+                    serde_json::json!({
+                        "messageId": "m-su-1",
+                        "messages": [{ "text": "收到，我马上开个 worker 查构建报错。" }]
+                    }),
+                ),
+                Some(output) if output.contains("Sent 1 message") => {
+                    tool_call(format!("call-sleep-1-{n}"), SLEEP, serde_json::json!({}))
+                }
+                Some(output) if output.contains("Commitment check:") => tool_call(
+                    format!("call-spawn-{n}"),
+                    "SessionCreate",
+                    serde_json::json!({ "title": "check-build" }),
+                ),
+                Some(_) => tool_call(format!("call-sleep-2-{n}"), SLEEP, serde_json::json!({})),
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "查一下构建报错").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("马上开个 worker"));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_skips_decision_model_when_dispatched_or_choice_card() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| async move {
+            let user = super::settings_test_support::last_user(&req);
+            if user.contains("send-user-choice-case") {
+                return match last_tool(&req) {
+                    None => tool_call(
+                        format!("call-send-choice-{n}"),
+                        SEND_USER,
+                        serde_json::json!({
+                            "messageId": "m-su-choice",
+                            "messages": [{
+                                "text": "需要你确认一下：",
+                                "choices": {
+                                    "id": "confirm-step",
+                                    "prompt": "是否继续？",
+                                    "options": [
+                                        { "id": "yes", "label": "继续" }
+                                    ]
+                                }
+                            }]
+                        }),
+                    ),
+                    Some(_) => tool_call(
+                        format!("call-sleep-su-choice-{n}"),
+                        SLEEP,
+                        serde_json::json!({}),
+                    ),
+                };
+            }
+            if user.contains("choice-card-case") {
+                return tool_call(
+                    format!("call-sleep-choice-{n}"),
+                    SLEEP,
+                    serde_json::json!({
+                        "reply": {
+                            "messageId": "m-choice",
+                            "messages": [{
+                                "text": "你想怎么处理这个分支？",
+                                "choices": {
+                                    "id": "branch-action",
+                                    "prompt": "选择一个操作",
+                                    "options": [
+                                        { "id": "merge", "label": "合并" },
+                                        { "id": "close", "label": "关闭" }
+                                    ]
+                                }
+                            }]
+                        }
+                    }),
+                );
+            }
+            match last_tool(&req) {
+                None => tool_call(
+                    format!("call-spawn-{n}"),
+                    "SessionCreate",
+                    serde_json::json!({ "title": "already-dispatched" }),
+                ),
+                Some(_) => tool_call(
+                    format!("call-sleep-dispatched-{n}"),
+                    SLEEP,
+                    serde_json::json!({
+                        "reply": {
+                            "messageId": "m-dispatched",
+                            "messages": [{ "text": "已经派人去查了，稍后汇报。" }]
+                        }
+                    }),
+                ),
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let mut policy_snap = fx.config.runtime_policy().await.unwrap();
+        policy_snap.policy.decisions.recommend_tools = false;
+        policy_snap.policy.decisions.recommend_skills = false;
+        policy_snap.policy.decisions.computer_risk = false;
+        fx.config
+            .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
+            .await
+            .unwrap();
+        let bot_id = open_bot_on(&fx).await;
+
+        let sent2 = send_bot(&fx, &bot_id, "choice-card-case").await;
+        fx.wait_done(&bot_id, &sent2).await;
+        assert_eq!(
+            decisions
+                .status_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "sleep(reply) with inline choices must short-circuit before status probe"
+        );
+
+        let sent1 = send_bot(&fx, &bot_id, "dispatched-case").await;
+        fx.wait_done(&bot_id, &sent1).await;
+
+        let sent3 = send_bot(&fx, &bot_id, "send-user-choice-case").await;
+        fx.wait_done(&bot_id, &sent3).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dispatched turns and choice-card turns must never evaluate decision model"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_fails_open_on_decision_error_and_timeout() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        let failing = FakeDecisionsService::new(true, FakeDecisionReply::Failed("upstream 503"));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, n| async move {
+            tool_call(
+                format!("call-sleep-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-fail-open",
+                        "messages": [{ "text": "好的，我马上去查。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(failing.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我查").await;
+        fx.wait_done(&bot_id, &sent).await;
+        assert_eq!(
+            failing
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        fx.shutdown().await;
+
+        let slow = FakeDecisionsService::new(
+            true,
+            FakeDecisionReply::DelayThenProbability(std::time::Duration::from_secs(10), 0.99),
+        );
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, n| async move {
+            tool_call(
+                format!("call-sleep-timeout-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-timeout-open",
+                        "messages": [{ "text": "好的，我马上跟进。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(slow.clone())).await;
+        // Also verify judge_yes_no directly enforces a tight custom timeout budget.
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        let (short_verdict, _) = fx
+            .owner
+            .judge_yes_no_scoped(
+                decisions::YesNoPrompt {
+                    input: serde_json::json!("check"),
+                    instructions: "Is true?",
+                    when_true: "yes",
+                    when_false: "no",
+                },
+                std::time::Duration::from_millis(60),
+                &scope,
+                &CancellationToken::new(),
+                true,
+            )
+            .await;
+        assert_eq!(short_verdict, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我跟进").await;
+        fx.wait_done(&bot_id, &sent).await;
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        fx.shutdown().await;
+
+        // Provider ignoring cancellation must still fail open promptly without waiting on resource drain.
+        let unresponsive = FakeDecisionsService::new(
+            true,
+            FakeDecisionReply::IgnoreCancelDelay(std::time::Duration::from_secs(2), 0.99),
+        );
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, _n| async move { None }).await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(unresponsive)).await;
+        let bot_id = open_bot_on(&fx).await;
+        let fake_context = ToolCallContext {
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: bot_id,
+                turn_id: "turn-timeout".into(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+            },
+            operation_id: "op-timeout".into(),
+            call: maka_agent_facts::tool_call::ToolCallIdentity {
+                tool_call_id: "call-timeout".into(),
+                origin: maka_agent_facts::tool_call::ToolOrigin::Standalone,
+            },
+            custody: None,
+        };
+        let started = std::time::Instant::now();
+        let verdict = fx
+            .owner
+            .judge_yes_no_ready_for_tool(
+                &fake_context,
+                &maka_sandbox::Sandbox::Disabled,
+                decisions::YesNoPrompt {
+                    input: serde_json::json!("check"),
+                    instructions: "Is true?",
+                    when_true: "yes",
+                    when_false: "no",
+                },
+                std::time::Duration::from_millis(60),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(verdict, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "timeout must return immediately instead of waiting on resource drain ({:?})",
+            started.elapsed()
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_does_not_treat_readonly_scheduled_task_or_failed_dispatch_as_dispatched()
+     {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.96));
+        let nudges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nudges_for_plan = nudges.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudges_for_plan = nudges_for_plan.clone();
+            async move {
+                let user = super::settings_test_support::last_user(&req);
+                if let Some(output) = last_tool(&req) {
+                    if output.contains("Commitment check: Your reply was not sent.") {
+                        nudges_for_plan.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return tool_call(
+                            format!("call-sleep-after-nudge-{n}"),
+                            SLEEP,
+                            serde_json::json!({
+                                "reply": {
+                                    "messageId": format!("m-final-{n}"),
+                                    "messages": [{ "text": "已如实说明现状。" }]
+                                }
+                            }),
+                        );
+                    }
+                    return tool_call(
+                        format!("call-sleep-promise-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": format!("m-promise-{n}"),
+                                "messages": [{ "text": "好的，我马上去帮你建任务跟进。" }]
+                            }
+                        }),
+                    );
+                }
+                if user.contains("readonly-scheduled-list") {
+                    tool_call(
+                        format!("call-sched-list-{n}"),
+                        "ScheduledTask",
+                        serde_json::json!({ "request": { "mode": "list" } }),
+                    )
+                } else {
+                    tool_call(
+                        format!("call-failed-send-{n}"),
+                        "SessionSend",
+                        serde_json::json!({
+                            "sessionId": "nonexistent-worker-id",
+                            "message": "ping"
+                        }),
+                    )
+                }
+            }
+        })
+        .await;
+        let fx =
+            Boundary::open_bot_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+                .await;
+        let bot_id = open_bot_on(&fx).await;
+
+        let sent1 = send_bot(&fx, &bot_id, "readonly-scheduled-list").await;
+        fx.wait_done(&bot_id, &sent1).await;
+
+        let sent2 = send_bot(&fx, &bot_id, "failed-dispatch-call").await;
+        fx.wait_done(&bot_id, &sent2).await;
+
+        assert_eq!(
+            nudges.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both readonly ScheduledTask(list) and failed SessionSend must still trigger commitment check"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_tail_truncation_preserves_final_commitment_after_long_prefix() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.95));
+        let nudged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nudged_for_plan = nudged.clone();
+        let long_prefix = "前置背景分析说明。".repeat(300);
+        let trailing_promise = "好的，我马上去派人查一下构建日志并汇报。";
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            let long_prefix = long_prefix.clone();
+            async move {
+                match last_tool(&req) {
+                    None => tool_call(
+                        format!("call-send-long-{n}"),
+                        SEND_USER,
+                        serde_json::json!({
+                            "messageId": "m-long-prefix",
+                            "messages": [{ "text": long_prefix }]
+                        }),
+                    ),
+                    Some(output) if output.contains("Commitment check:") => {
+                        nudged_for_plan.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tool_call(format!("call-sleep-2-{n}"), SLEEP, serde_json::json!({}))
+                    }
+                    Some(_) => tool_call(
+                        format!("call-sleep-tail-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": "m-tail-promise",
+                                "messages": [{ "text": trailing_promise }]
+                            }
+                        }),
+                    ),
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我看看构建失败原因").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert!(nudged.load(std::sync::atomic::Ordering::SeqCst));
+        let captured = decisions
+            .last_evaluate_input
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured evaluation input");
+        let assistant_reply = captured["input"]["assistantReply"]
+            .as_str()
+            .expect("assistantReply string");
+        assert!(
+            assistant_reply.ends_with(trailing_promise),
+            "tail truncation must preserve final sleep.reply commitment, got tail: {:?}",
+            assistant_reply.chars().rev().take(60).collect::<String>()
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_recognizes_real_scheduled_task_create_and_catches_business_rejected_dispatch()
+     {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        assert!(is_business_rejected_dispatch(
+            "SessionSend",
+            &serde_json::json!({ "kind": "rejected", "reason": "model_unavailable" })
+        ));
+        assert!(!is_business_rejected_dispatch(
+            "SessionSend",
+            &serde_json::json!({ "kind": "started", "sessionId": "s1" })
+        ));
+        assert!(is_business_rejected_dispatch(
+            "RoomSpaceAct",
+            &serde_json::json!({ "ok": false, "roomId": "r1" })
+        ));
+        assert!(!is_business_rejected_dispatch(
+            "RoomSpaceAct",
+            &serde_json::json!({ "ok": true, "roomId": "r1" })
+        ));
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.98));
+        let rejected_nudged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rejected_nudged_for_plan = rejected_nudged.clone();
+        let observed_send_output = Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_send_output_for_plan = observed_send_output.clone();
+        let created_worker = Arc::new(std::sync::Mutex::new(None::<String>));
+        let created_worker_for_plan = created_worker.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let rejected_nudged_for_plan = rejected_nudged_for_plan.clone();
+            let observed_send_output_for_plan = observed_send_output_for_plan.clone();
+            let created_worker_for_plan = created_worker_for_plan.clone();
+            async move {
+                let user = super::settings_test_support::last_user(&req);
+                let step = super::settings_test_support::tools_after_last_user(&req);
+                if user.contains("create-scheduled-task") {
+                    return if step == 0 {
+                        tool_call(
+                            format!("call-sched-create-{n}"),
+                            "ScheduledTask",
+                            serde_json::json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "Follow up reminder",
+                                    "intentBody": "Check build status",
+                                    "schedule": {
+                                        "kind": "once",
+                                        "runAt": 4_102_444_800_000i64
+                                    }
+                                }
+                            }),
+                        )
+                    } else {
+                        tool_call(
+                            format!("call-sleep-sched-ok-{n}"),
+                            SLEEP,
+                            serde_json::json!({
+                                "reply": {
+                                    "messageId": "m-sched-created",
+                                    "messages": [{ "text": "好的，已经建好定时任务，到点自动检查并汇报。" }]
+                                }
+                            }),
+                        )
+                    };
+                }
+                if user.contains("spawn-bad-model-worker") {
+                    return if step == 0 {
+                        tool_call(
+                            format!("call-spawn-bad-{n}"),
+                            "SessionCreate",
+                            serde_json::json!({
+                                "title": "bad-model-worker"
+                            }),
+                        )
+                    } else {
+                        if let Some(output) = last_tool(&req)
+                            && let Ok(val) = serde_json::from_str::<Value>(output)
+                            && let Some(id) = val["session"]["id"].as_str()
+                        {
+                            *created_worker_for_plan.lock().unwrap() = Some(id.to_owned());
+                        }
+                        tool_call(format!("call-sleep-spawn-{n}"), SLEEP, serde_json::json!({}))
+                    };
+                }
+                if user.contains("quick-worker-finish") {
+                    return super::settings_test_support::reply("worker done");
+                }
+                if let Some((_, rest)) = user.split_once("business-rejected-send:") {
+                    let mut parts = rest.lines().next().unwrap_or("").trim().split('|');
+                    let worker_id = parts.next().unwrap_or("");
+                    let finished_run_id = parts.next().unwrap_or("");
+                    if step == 0 {
+                        return tool_call(
+                            format!("call-rejected-send-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": worker_id,
+                                "message": "check logs",
+                                "expectedRunId": finished_run_id
+                            }),
+                        );
+                    }
+                    if let Some(output) = last_tool(&req)
+                        && output.contains("Commitment check: Your reply was not sent.")
+                    {
+                        rejected_nudged_for_plan
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        return tool_call(
+                            format!("call-sleep-rejected-final-{n}"),
+                            SLEEP,
+                            serde_json::json!({
+                                "reply": {
+                                    "messageId": "m-rejected-final",
+                                    "messages": [{ "text": "模型不可用，派发被拒。" }]
+                                }
+                            }),
+                        );
+                    }
+                    if let Some(output) = last_tool(&req) {
+                        *observed_send_output_for_plan.lock().unwrap() = Some(output.to_owned());
+                    }
+                    return tool_call(
+                        format!("call-sleep-rejected-promise-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": "m-rejected-promise",
+                                "messages": [{ "text": "好的，我已经派人去查日志了，马上汇报。" }]
+                            }
+                        }),
+                    );
+                }
+                tool_call(format!("call-sleep-fallback-{n}"), SLEEP, serde_json::json!({}))
+            }
+        })
+        .await;
+        let fx =
+            Boundary::open_bot_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+                .await;
+        let bot_id = open_bot_on(&fx).await;
+
+        let sent1 = send_bot(&fx, &bot_id, "create-scheduled-task").await;
+        fx.wait_done(&bot_id, &sent1).await;
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "real ScheduledTask(request.mode=create) success must bypass commitment evaluation"
+        );
+
+        let sent_spawn = send_bot(&fx, &bot_id, "spawn-bad-model-worker").await;
+        fx.wait_done(&bot_id, &sent_spawn).await;
+        let worker_id = created_worker
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("created worker id");
+
+        let worker_turn = fx
+            .send(
+                &worker_id,
+                serde_json::json!({ "message": "quick-worker-finish", "backend": fx.backend() }),
+            )
+            .await;
+        fx.wait_done(&worker_id, &worker_turn).await;
+        let finished_run_id = fx
+            .owner
+            .durable
+            .latest_run(worker_id.clone())
+            .await
+            .unwrap()
+            .expect("worker finished run id");
+        let sent2 = send_bot(
+            &fx,
+            &bot_id,
+            &format!("business-rejected-send:{worker_id}|{finished_run_id}"),
+        )
+        .await;
+        fx.wait_done(&bot_id, &sent2).await;
+        let send_out = observed_send_output
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("SessionSend tool output");
+        assert!(
+            send_out.contains(r#""kind":"rejected""#),
+            "expected SessionSend business rejection (kind=rejected), got: {send_out}"
+        );
+        let evals = decisions
+            .evaluate_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            rejected_nudged.load(std::sync::atomic::Ordering::SeqCst),
+            "business-rejected SessionSend (kind=rejected) must NOT count as successful dispatch (evals={evals}, send_out={send_out})"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Shared deadline helper: zero remaining budget short-circuits immediately.
+        let status_before = decisions
+            .status_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let fake_context = ToolCallContext {
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: bot_id,
+                turn_id: "turn-zero-budget".into(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+            },
+            operation_id: "op-zero-budget".into(),
+            call: maka_agent_facts::tool_call::ToolCallIdentity {
+                tool_call_id: "call-zero-budget".into(),
+                origin: maka_agent_facts::tool_call::ToolOrigin::Standalone,
+            },
+            custody: None,
+        };
+        assert!(
+            !fx.owner
+                .is_decisions_ready_for_tool(
+                    &fake_context,
+                    std::time::Duration::ZERO,
+                    &CancellationToken::new(),
+                )
+                .await
+        );
+        assert_eq!(
+            decisions
+                .status_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            status_before
+        );
+        fx.shutdown().await;
     }
 }

@@ -1230,6 +1230,7 @@ impl Owner {
                     activation: activation.clone(),
                     package: instance.package.clone(),
                     root_router: self.native.root_router.clone(),
+                    root_streams: self.native.root_streams.clone(),
                     active_packages: self.active_packages.subscribe(),
                     services: NativeServices {
                         selected_method: None,
@@ -2309,14 +2310,14 @@ impl Owner {
                                         };
                                     }
                                 if let Some(Err(error)) = &state_commit {
-                                    let diagnostic = operation_failure("operation_state_commit", error, claim.reference(), execution.id());
                                     handler = if super::completion::state_rejected(error) {
                                         let diagnostic = match error.underlying() {
                                             maka_event_log::StoreError::StatementRejected { diagnostic, .. } => diagnostic.clone(),
-                                            _ => diagnostic,
+                                            _ => error.to_string(),
                                         };
                                         HandlerOutcome::Returned(Err(diagnostic))
                                     } else {
+                                        let diagnostic = operation_failure("operation_state_commit", error, claim.reference(), execution.id());
                                         HandlerOutcome::Unknown(diagnostic)
                                     };
                                 }
@@ -3131,8 +3132,11 @@ impl Owner {
             self.active_packages.send_replace(Arc::new(active));
         }
     }
-    fn settling_dynamic_imports(&self, consumer: &InstanceId) -> BTreeSet<String> {
-        let mut settling = BTreeSet::new();
+    fn settling_dynamic_imports(
+        &self,
+        consumer: &InstanceId,
+    ) -> BTreeMap<String, Vec<SettlingTarget>> {
+        let mut settling = BTreeMap::new();
         if !self.starting || self.closing {
             return settling;
         }
@@ -3146,33 +3150,43 @@ impl Owner {
             if !import.cardinality.is_dynamic() {
                 continue;
             }
-            let has_settling = instance
+            let targets: Vec<SettlingTarget> = instance
                 .bindings
                 .get(name)
                 .into_iter()
                 .flatten()
-                .any(|binding| {
+                .filter_map(|binding| {
                     let maka_plugin_core::plan::Provider::Local {
-                        instance: target, ..
+                        instance: target,
+                        export,
                     } = &binding.provider
                     else {
-                        return false;
+                        return None;
                     };
-                    let Some(target_instance) = self.runtime.desired().instances().get(target)
-                    else {
-                        return false;
-                    };
+                    let target_instance = self.runtime.desired().instances().get(target)?;
                     if target_instance.disabled || self.initialization_failures.contains(target) {
-                        return false;
+                        return None;
                     }
-                    !self.activations.get(target).is_some_and(|activation| {
+                    let active = self.activations.get(target).is_some_and(|activation| {
                         self.runtime
                             .status(activation)
                             .is_ok_and(|s| s.phase == Phase::Active)
+                    });
+                    if active {
+                        return None;
+                    }
+                    Some(SettlingTarget {
+                        instance: target.clone(),
+                        path: target_instance.path.clone(),
+                        package_id: target_instance.package.id.clone(),
+                        export: export.clone(),
                     })
-                });
-            if has_settling {
-                settling.insert(name.clone());
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !targets.is_empty() {
+                settling.insert(name.clone(), targets);
             }
         }
         settling
@@ -3208,7 +3222,7 @@ impl Owner {
             let next_settling = self.settling_dynamic_imports(id);
             let unchanged = {
                 let current = sender.borrow();
-                current.settling_set() == &next_settling
+                current.settling_map() == &next_settling
                     && same_dynamic_bindings(current.bindings_map(), &next_bindings)
             };
             if !unchanged {

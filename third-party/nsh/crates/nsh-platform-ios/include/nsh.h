@@ -116,9 +116,22 @@ char *_Nullable nsh_app_set_cache(NshApp *app, const NshCacheOptions *options);
 /// no locale, or NULL.
 char *_Nullable nsh_app_set_locale(NshApp *app, const char *_Nullable tag);
 
+/// The embedding app's appearance, standing in for the system's: 1 light,
+/// 2 dark, anything else follows the system's again (`UIUserInterfaceStyle`'s
+/// values). An appearance the app sets itself still wins. Applies at once and
+/// to every app loaded later.
+void nsh_app_set_appearance(NshApp *app, uint32_t appearance);
+
 /// The embedding app's text size relative to the default (1.0), standing in
 /// for Dynamic Type's; 0 follows the system's again.
 void nsh_app_set_font_scale(NshApp *app, float scale);
+
+/// Draws the app `scale` times as large as the platform's points (1.0, the
+/// default), as an app's interface zoom does: lengths and text grow together
+/// and the app lays out in a window `scale` times smaller. Held to 0.5–3; a
+/// value that is not finite and positive is 1.0. Applies at once and to every
+/// app loaded later.
+void nsh_app_set_ui_scale(NshApp *app, float scale);
 
 /// Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships,
 /// so every app `app` loads can name its family without bundling the file.
@@ -140,13 +153,40 @@ char *_Nullable nsh_app_set_theme_overrides(NshApp *app, const char *_Nullable j
 /// or NULL.
 char *_Nullable nsh_app_connect_dev_server(NshApp *app, const char *url);
 
-/// Receives fatal app errors on the main thread, replacing the previous
-/// handler; `release` (optional) is called with `context` when the handler
-/// is replaced or the app destroyed.
+/// Receives the app's errors as text on the main thread, replacing the
+/// previous handler: load failures, uncaught JS exceptions (the app goes on)
+/// and a stopped VM. `release` (optional) is called with `context` when the
+/// handler is replaced or the app destroyed.
 void nsh_app_set_error_handler(NshApp *app,
                                void (*_Nullable handler)(void *_Nullable context, const char *message),
                                void *_Nullable context,
                                void (*_Nullable release)(void *_Nullable context));
+
+/// What went wrong (`nsh_app_set_app_error_handler`).
+enum {
+    /// The app did not start.
+    NSH_APP_ERROR_LOAD = 0,
+    /// An exception escaped a callback; the app goes on.
+    NSH_APP_ERROR_UNCAUGHT = 1,
+    /// The VM was stopped (a limit); no JS of the app runs again.
+    NSH_APP_ERROR_STOPPED = 2,
+    /// A development update could not be evaluated; the app goes on.
+    NSH_APP_ERROR_HOT_UPDATE = 3,
+    /// A file the app needs (a font) could not be loaded.
+    NSH_APP_ERROR_ASSET = 4,
+};
+
+/// Receives the app's errors with their parts on the main thread, replacing
+/// the previous handler: `kind` (`NSH_APP_ERROR_*`), `message` and `stack`
+/// (NULL without one), valid during the call. The handler of
+/// `nsh_app_set_error_handler` hears the same errors; `context` and
+/// `release` are as there.
+void nsh_app_set_app_error_handler(NshApp *app,
+                                   void (*_Nullable handler)(void *_Nullable context, uint32_t kind,
+                                                             const char *message,
+                                                             const char *_Nullable stack),
+                                   void *_Nullable context,
+                                   void (*_Nullable release)(void *_Nullable context));
 
 /// The status bar the running apps asked for, for a host view controller.
 UIStatusBarStyle nsh_status_bar_style(void);
@@ -174,6 +214,11 @@ char *_Nullable nsh_trust_add_root(const NshTrust *trust, const char *public_key
 char *_Nullable nsh_trust_update_revocations(const NshTrust *trust, const char *json);
 
 void nsh_trust_destroy(NshTrust *_Nullable trust);
+
+/// What this build offers signed packages, the profile
+/// `nsh_trust_open_package` checks them against, as JSON (runtime version,
+/// linked nshm, runtime parts). Free it with `nsh_string_free`.
+char *nsh_host_profile(void);
 
 /// A verified package, ready to run.
 typedef struct NshPackage NshPackage;

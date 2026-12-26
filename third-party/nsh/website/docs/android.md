@@ -1,7 +1,7 @@
 ---
 title: Android
 description: Run TSX and Rust NSH apps on Android with Android views, on an emulator or a device, package them as an .apk, and embed them in an existing Android app with nsh.aar and NshView.
-order: 12
+order: 40
 group: platforms
 ---
 
@@ -14,7 +14,7 @@ can embed modules in an `NshView` and load signed packages it downloads, under l
 
 ## Requirements
 
-- **The Android SDK** (with `platforms;android-35`, build tools and `platform-tools`) and **a JDK**, on macOS, Windows
+- **The Android SDK** (with `platforms;android-36`, build tools and `platform-tools`) and **a JDK**, on macOS, Windows
   or Linux. See [Installation](./installation.md#android).
 - An emulator, or a device connected over `adb`.
 
@@ -28,11 +28,15 @@ nsh run App.tsx --target android       # a TSX app
 ```
 
 Start an emulator or connect a device first (`adb devices` lists them). NSH uses the one `--device <serial>` or
-`ANDROID_SERIAL` names, else the first one, and names the one it uses when several are connected. For a Rust app, `nsh`
+`ANDROID_SERIAL` names, else the first one, and names the one it uses when several are connected. The app's views draw
+only on a screen that is on and unlocked, so `nsh run`, `nsh test` and `nsh package --run` turn a sleeping screen on and
+dismiss a lock screen that takes no credential; one with a PIN, pattern or password you unlock yourself (`nsh test`
+stops at once and says so, `nsh run` warns). For a Rust app, `nsh`
 builds the app's `libnsh.so` with your crate, installs the APK and starts it; a change to the crate's Rust code builds
 and installs it again. For a TSX app, it installs a development host APK (rebuilt only when the runtime changes) and
-forwards the dev server's port with `adb reverse`, so it works over USB without a shared network; the app updates as
-you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
+forwards the dev server's port with `adb reverse`, so it works over USB without a shared network. Host-process
+runtimes such as `apksim` (`droidsim`, connected via `adbd`) share `127.0.0.1` directly, so they skip the forward.
+The app updates as you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
 `name` and Android `icon` in the launcher; a new name or icon rebuilds it
 ([Development hosts](./dev-server-and-debugging.md#nsh-run)).
 
@@ -231,17 +235,19 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | Method | Description |
 |---|---|
 | `NshView(Context context)`, `NshView(Context context, boolean trace)` | Creates an empty view. `trace` logs the time of every commit. |
-| `setErrorListener(ErrorListener listener)` | Receives fatal app errors (load failures, uncaught JS exceptions, a VM stopped by a limit) on the UI thread. They are always logged. |
+| `setErrorListener(ErrorListener listener)` | Receives the app's errors as text (load failures, uncaught JS exceptions, a VM stopped by a limit) on the UI thread. They are always logged. |
+| `setAppErrorListener(AppErrorListener listener)` | Receives the same errors with their parts, as an `NshAppError`: `kind` (`LOAD`, `UNCAUGHT`, `STOPPED`, `HOT_UPDATE`, `ASSET`), `message`, `stack` (`null` without one) and `isFatal()`, true when the app did not start or was stopped. An app that threw an uncaught exception keeps running. Load another build from it: `nsh.setAppErrorListener(error -> { if (error.isFatal()) showFallback(); })`. With `setErrorListener` set too, both are called. |
 | `setLimits(int memoryMb, int stackKb, int loadMs, int callMs, int maxNodes)` | VM limits of the apps loaded next; 0 keeps a default. |
 | `setGrantedCapabilities(String json)` | The most the apps loaded next may do, as JSON in the form of `nsh.json`'s `capabilities`; `null` grants what each app declares. Returns `false` (and is ignored) for an invalid grant. |
 | `setLocale(Locale locale)` | The app's language and region in place of the user's: `Intl`, `locale()` and the components follow it at once, and the apps loaded later start in it. `null` follows the system's. |
 | `setFontScale(float scale)` | The text size in place of the system's font size (1 is the default): texts and inputs are laid out again at it and `fontScale()` reads it, at once and for the apps loaded later; lengths keep their size. `0` follows the system's. |
+| `setUiScale(float scale)` | The interface zoom (1 is the default, 0.5 to 3): text, spacing, sizes, borders and images grow together and the app lays out in a view that many times smaller, at once and for the apps loaded later ([Interface zoom](./device-and-environment.md#interface-zoom)). |
 | `setAdditionalSafeAreaInsets(int left, int top, int right, int bottom)` | Pixels the host adds to the safe area for its own UI floating over the view (a tab bar drawn over the content), like UIKit's `additionalSafeAreaInsets`: `safeAreaInsets()` reads them on top of the system bars the view sits under, so content can scroll under that UI and still end clear of it, and pages already shown follow a change. All `0` removes them. Call it on the UI thread. |
 | `setThemeOverrides(String json)` | The host's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file in the format of `nsh.json`'s `"theme"`. Its tokens win over the app's of the same names, in light and dark mode, and the app's others stay. Applies at once and to the apps loaded later; `null` gives the app its own theme back. Throws `IllegalArgumentException` for a file that does not parse. |
 | `registerFont(byte[] data)` | Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships. Apps name its family in `fontFamily` and do not bundle the file. A font registered before a load is in that app's first frame; one registered while an app runs is used from the next layout. Throws `IllegalArgumentException` when `data` is not a font. Registering the same file again does nothing. |
 | `setStorageDirectory(File dir)` | Where the apps loaded next keep their [storage](../modules/nsh.md#storage); `null`: `files/nsh/<app id>` in the app's private directory, by the app's own id. |
 | `setCacheOptions(NshCacheOptions options)` | Where the apps loaded next keep their caches, the [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps. Build one with `NshCacheOptions.builder()`: `location(File)`, `systemLocation()` (the default: `nsh` in the cache directory, each app in `<app id>`) or `noDiskCache()`; `imagesMaxMegabytes(int)` (256 by default) or `imagesOff()`. |
-| `loadAssetBundle(String dir)` | Runs `dir/bundle.nshc` from the APK's assets; app assets come from `dir/assets/`. Returns `false` if it cannot be read (also reported to the error listener). |
+| `loadAssetBundle(String dir)` | Runs `dir/bundle.nshc` from the APK's assets; app assets come from `dir/assets/`. Returns `false` if it cannot be read (also reported to the error listener). When `dir/assets/nsh-updater.json` is there, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to the error listener and not run again. |
 | `loadBundleFile(File file)` | Runs a `bundle.js` file; assets come from `assets/` next to it. Refuses `.nshc` files. |
 | `runPackage(NshPackage pkg)` | Runs a verified signed package, replacing the running app. A package runs once. |
 | `registerComponent(String name, NshComponent.Factory factory)` | Registers a [native component](./native-components.md). |
@@ -359,9 +365,9 @@ so they have no such API.
 
 One app embedded in several branded host apps takes each host's brand: the host gives the tokens its brand changes,
 as a theme file in the format of `nsh.json`'s `"theme"` (shadcn/ui's `cssVars`, values as CSS writes them). They win
-over the app's tokens of the same names; the app's other tokens stay. Colors the app's theme derives from the
-tokens you override (`"ring": "var(--primary)"`) follow them, and a `var()` in your overrides may name the app's own
-tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
+over the app's tokens of the same names; the app's other tokens stay. Colors and numbers the app's theme derives
+from the tokens you override (`"ring": "var(--primary)"`, `"radius-sm": "calc(var(--radius) - 4px)"`) follow them,
+and a `var()` in your overrides may name the app's own tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
 modes; one set only under `dark` keeps the app's light-mode value):
 
 ```java
@@ -517,8 +523,8 @@ meaning: links (`ACTION_VIEW`, which reach `onLink`), shares and the system's ot
 task opened again from Recents. Each intent is handed over once, so an activity recreated with it does not report it
 again. The handler runs on the UI thread, and `set_foreign_handler` panics elsewhere. There is one handler, so the
 app's crate owns it and passes presses on to the modules it uses; a later call replaces it. An app that embeds
-`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate` and `onNewIntent`, which
-hands these presses over too.
+`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate`, when `savedInstanceState`
+is `null`, and in `onNewIntent`, which hands these presses over too.
 
 ## Limits
 
@@ -565,6 +571,7 @@ executor.execute(() -> {
 | `boolean addRoot(String publicKey)` | Trusts a root public key (base64, the contents of a `.pub` file). `false` for an invalid key. |
 | `boolean updateRevocations(String json)` | Applies a revocation list from `nsh revoke`, signed by a trusted root and newer than the store's. |
 | `NshPackage openPackage(File file) throws NshPackage.RefusedException` | Verifies, extracts the assets and accepts the package (older builds of the app are refused from then on). Slow for large packages: call it off the UI thread. |
+| `static String getHostProfile()` | What this build offers packages, as JSON: its runtime version, the Rust nshm it links and its runtime parts, the [host profile](./signed-packages.md#native-code-a-package-needs) `openPackage` checks against. Send it to the service you fetch packages from, so it offers only packages this build runs. Any thread. |
 | `NshPackage` | `appId`, `appName`, `version`, `build`; `close()` if it will not run. |
 
 How keys, certificates and revocation work: [Signed packages](./signed-packages.md).
@@ -609,18 +616,23 @@ config of the app may override it). The release `nsh.aar` does not.
 - **Safe area.** The view reports as insets only the parts of the system bars and the keyboard that overlap it, so an
   `NshView` below a toolbar gets no top inset. For edge-to-edge content, draw behind the system bars and let the app use
   `env(safe-area-inset-*)` padding / `safeAreaInsets()` (`safe_area()` in Rust).
+- **Hidden system bars.** The status and navigation bars the host hid stay hidden while a dialog or an alert of the
+  app's is open. An app that sets [`statusBar`](../modules/nsh-base.md#status-bar) decides on the status bar itself.
 - **Configuration changes.** An activity recreated on rotation or a theme change destroys the view, and the app starts
   again from scratch. To keep it running, declare the changes the activity handles itself; packaged NSH apps use:
 
   ```xml
   <activity android:name=".MainActivity"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
       android:windowSoftInputMode="adjustResize" />
   ```
 
-  `NshView` follows the new size, color scheme, font scale, display density and layout direction itself; the app keeps
-  its state. Scroll positions are restored in logical coordinates within the new content bounds. Sticky views and
-  open modal windows follow the new density too.
+  `NshView` follows the new size, color scheme, font scale, bold text setting, display density and layout direction
+  itself; the app keeps its state. `fontWeightAdjustment` (the bold text setting) needs `compileSdk` 31 or later; leave
+  it out with an earlier one. Scroll positions are restored in logical coordinates within the new content bounds.
+  Sticky views and open modal windows follow the new density too.
+- **Screenshots.** Where the window the view is in has `FLAG_SECURE`, the dialogs and alerts the app opens over it are
+  kept out of screenshots, recordings and Recents too. They take the flag as they open: set it before.
 - **Lifecycle.** Call `destroy()` when the hosting activity or fragment goes away.
 
 ## See also

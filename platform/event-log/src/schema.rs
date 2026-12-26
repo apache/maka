@@ -135,6 +135,18 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    crate::migration::Migration {
+        version: 99,
+        description: "add partial index for non-app content_packs garbage collection",
+        sql: include_str!("../migrations/0099_content_packs_gc.sql"),
+        configure: None,
+        data: None,
+    },
+    crate::migration::Migration::sql(
+        113,
+        "archive projects referenced only by child sessions",
+        include_str!("../migrations/0113_archive_child_only_projects.sql"),
+    ),
 ];
 
 /// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.
@@ -296,4 +308,43 @@ pub(crate) fn initialize_connection(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000;",
     )?;
     Ok(())
+}
+
+#[test]
+fn migration_archives_only_projects_used_exclusively_by_children() {
+    let db = SqliteConnection::open_in_memory().unwrap();
+    let split = ROOT_MIGRATIONS.partition_point(|m| m.version < 113);
+    crate::migration::run(&db, &ROOT_MIGRATIONS[..split]).unwrap();
+    db.execute_batch(
+        r#"
+        INSERT INTO projects (id, identity, name, last_used_at, archived_at) VALUES
+            ('empty', 'a', 'Manual', 1, NULL),
+            ('child', 'b', 'Scratch', 2, NULL),
+            ('mixed', 'c', 'Shared', 3, NULL),
+            ('archived', 'd', 'Old', 4, 5);
+        INSERT INTO project_identities SELECT id, id FROM projects;
+        INSERT INTO project_identities VALUES ('old-id', 'mixed');
+        INSERT INTO workspace_bindings
+            SELECT id, 'agent', id, json_object('projectId', id), 0, 0 FROM project_identities;
+        INSERT INTO session_control (id, fingerprint, revision, created_at, updated_at, archived, configuration) VALUES
+            ('one', 'a', 1, 1, 1, 0, '{"workspace":{"id":"child"},"parentSessionId":"top"}'),
+            ('two', 'b', 1, 1, 1, 0, '{"workspace":{"id":"mixed"},"parentSessionId":"top"}'),
+            ('top', 'c', 1, 1, 1, 1, '{"workspace":{"id":"old-id"}}'),
+            ('three', 'd', 1, 1, 1, 0, '{"workspace":{"id":"archived"},"parentSessionId":"top"}');
+        "#,
+    )
+    .unwrap();
+    crate::migration::run(&db, ROOT_MIGRATIONS).unwrap();
+    let archived_at = |id: &str| {
+        db.query_row(
+            "SELECT archived_at FROM projects WHERE id = ?",
+            [id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap()
+    };
+    assert!(archived_at("child").unwrap() > 0);
+    assert_eq!(archived_at("empty"), None);
+    assert_eq!(archived_at("mixed"), None);
+    assert_eq!(archived_at("archived"), Some(5));
 }

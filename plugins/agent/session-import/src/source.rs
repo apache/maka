@@ -39,6 +39,8 @@ pub enum Location {
     Codex { root: String },
     ClaudeCode { root: String },
     OpenCode { database: String },
+    Antigravity { root: String },
+    DeepseekHarness { root: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +90,10 @@ impl Source {
             return Err(Error::Invalid("invalid import source name"));
         }
         let path = match &self.location {
-            Location::Codex { root } | Location::ClaudeCode { root } => root,
+            Location::Codex { root }
+            | Location::ClaudeCode { root }
+            | Location::Antigravity { root }
+            | Location::DeepseekHarness { root } => root,
             Location::OpenCode { database } => database,
         };
         if path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
@@ -104,6 +109,15 @@ impl Source {
         views: &(impl crate::access::ReadSource + ?Sized),
         query: catalog::Query,
     ) -> Result<catalog::Page, Error> {
+        self.catalog_with_cache(views, query, None).await
+    }
+
+    pub async fn catalog_with_cache(
+        &self,
+        views: &(impl crate::access::ReadSource + ?Sized),
+        query: catalog::Query,
+        cache: Option<std::sync::Arc<catalog::SummaryCache>>,
+    ) -> Result<catalog::Page, Error> {
         self.validate()?;
         match &self.location {
             Location::Codex { root } => catalog::codex(views, root.clone(), query).await,
@@ -117,6 +131,23 @@ impl Source {
             }
             Location::OpenCode { database } => {
                 catalog::opencode(views, database.clone(), query).await
+            }
+            Location::DeepseekHarness { root } => {
+                catalog::list_with_cache(
+                    &directory(views, root.clone()).await?,
+                    catalog::Format::DeepseekHarness,
+                    query,
+                    cache,
+                )
+                .await
+            }
+            Location::Antigravity { root } => {
+                catalog::list(
+                    &directory(views, root.clone()).await?,
+                    catalog::Format::Antigravity,
+                    query,
+                )
+                .await
             }
         }
     }
@@ -147,20 +178,42 @@ impl Source {
             }
             Location::Codex { root } => (root, catalog::Format::Codex),
             Location::ClaudeCode { root } => (root, catalog::Format::ClaudeCode),
+            Location::DeepseekHarness { root } => (root, catalog::Format::DeepseekHarness),
+            Location::Antigravity { root } => {
+                if !catalog::valid_antigravity_path(&selection.path, &selection.session_id) {
+                    return Err(Error::Invalid(
+                        "Antigravity path does not match the selected session",
+                    ));
+                }
+                (root, catalog::Format::Antigravity)
+            }
         };
-        let file = directory(views, root.clone())
-            .await?
-            .open_file(OpenFile {
-                path: selection.path.clone(),
-                symlinks: Symlinks::Reject,
-            })
-            .await?;
+        let (dir, file) = open_log(views, root, format, selection).await?;
         let result = match format {
+            catalog::Format::DeepseekHarness => {
+                crate::deepseek_harness::read_exact(&dir, &file, selection, sink).await
+            }
             catalog::Format::Codex => {
                 crate::codex::read_exact(views, &file, &selection.session_id, sink).await
             }
             catalog::Format::ClaudeCode => {
-                crate::claude::read_exact(views, &file, &selection.session_id, sink).await
+                match crate::claude::read_exact(views, &file, &selection.session_id, sink).await {
+                    Ok(mut transcript) => {
+                        catalog::apply_claude_desktop_metadata(
+                            &dir,
+                            &selection.path,
+                            &selection.session_id,
+                            &mut transcript.title,
+                            &mut transcript.cwd,
+                        )
+                        .await;
+                        Ok(transcript)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            catalog::Format::Antigravity => {
+                crate::antigravity::read_exact(views, &file, &selection.session_id, sink).await
             }
         };
         match (result, file.close().await) {
@@ -192,21 +245,64 @@ impl Source {
             }
             Location::Codex { root } => (root, catalog::Format::Codex),
             Location::ClaudeCode { root } => (root, catalog::Format::ClaudeCode),
+            Location::DeepseekHarness { root } => (root, catalog::Format::DeepseekHarness),
+            Location::Antigravity { root } => {
+                if !catalog::valid_antigravity_path(&selection.path, &selection.session_id) {
+                    return Err(Error::Invalid(
+                        "Antigravity path does not match the selected session",
+                    ));
+                }
+                (root, catalog::Format::Antigravity)
+            }
         };
-        let file = directory(views, root.clone())
-            .await?
-            .open_file(OpenFile {
-                path: selection.path.clone(),
-                symlinks: Symlinks::Reject,
-            })
-            .await?;
+        let (dir, file) = open_log(views, root, format, selection).await?;
         let result = match format {
+            catalog::Format::DeepseekHarness => {
+                crate::deepseek_harness::read(&file, selection).await
+            }
             catalog::Format::Codex => crate::codex::read(&file, &selection.session_id).await,
-            catalog::Format::ClaudeCode => crate::claude::read(&file, &selection.session_id).await,
+            catalog::Format::ClaudeCode => {
+                match crate::claude::read(&file, &selection.session_id).await {
+                    Ok(mut transcript) => {
+                        catalog::apply_claude_desktop_metadata(
+                            &dir,
+                            &selection.path,
+                            &selection.session_id,
+                            &mut transcript.title,
+                            &mut transcript.cwd,
+                        )
+                        .await;
+                        Ok(transcript)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            catalog::Format::Antigravity => {
+                crate::antigravity::read(&file, &selection.session_id).await
+            }
         };
         file.close().await?;
         result
     }
+}
+
+async fn open_log(
+    views: &(impl crate::access::ReadSource + ?Sized),
+    root: &str,
+    format: catalog::Format,
+    selection: &Selection,
+) -> Result<(ReadDirectory, maka_capabilities::filesystem::PinnedFile), Error> {
+    let dir = directory(views, root.to_owned()).await?;
+    if format == catalog::Format::DeepseekHarness {
+        crate::deepseek_harness::validate_selection(&dir, selection).await?;
+    }
+    let file = dir
+        .open_file(OpenFile {
+            path: selection.path.clone(),
+            symlinks: Symlinks::Reject,
+        })
+        .await?;
+    Ok((dir, file))
 }
 
 async fn directory(

@@ -331,10 +331,15 @@ fn images() -> &'static Images<Picture> {
         Images::new(
             nsh_core::image::budget(),
             |bytes: &ImageData, target: &Target| {
-                let picture = match bytes.rgba() {
+                let mut picture = match bytes.rgba() {
                     Some(rgba) => from_rgba(rgba, target)?,
                     None => decode(bytes, target)?,
                 };
+                if target.frames == Frames::First {
+                    // For a canvas, an icon or a poster: the pixels as Cairo draws
+                    // them, converted here instead of on the main thread.
+                    picture.texture = crate::canvas::pixels::cairo_texture(&picture.texture)?;
+                }
                 let cost = picture.cost();
                 Ok((picture.clone(), picture.natural, cost))
             },
@@ -411,6 +416,47 @@ impl Drop for Load {
     }
 }
 
+fn unbundled_check(request: Request, key: &nsh_core::image::Key) -> Option<(Request, String)> {
+    (matches!(&request.location, Location::File(_)) && key.source != request.location.key())
+        .then(|| (request, key.source.clone()))
+}
+
+/// A pending background refresh for a cached unbundled file. Removing `id`
+/// from `WAITING` on drop ensures unchanged checks never leak main-thread
+/// callbacks even though `revalidate` drops `on_change` without calling it.
+struct Refresh {
+    _ticket: Ticket,
+    id: u64,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        WAITING.with_borrow_mut(|w| w.remove(&self.id));
+    }
+}
+
+struct RefreshGuard {
+    id: u64,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if self
+            .active
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            let id = self.id;
+            glib::MainContext::default().invoke(move || {
+                WAITING.with_borrow_mut(|w| w.remove(&id));
+            });
+        }
+    }
+}
+
 /// Loads `source` at `want` for `surface`; `done` runs on the main thread.
 /// Returns the load while it runs, `None` when `done` already ran (in
 /// memory, or a source that cannot load).
@@ -426,10 +472,28 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(surface, source, want, frames, priority, progress, done);
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
+    }
+    load
+}
+
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let progress = progress.map(|p| {
@@ -442,10 +506,6 @@ fn fetch(
             });
         }) as nsh_core::image::loader::Progress
     });
-    let (id, done) = on_main(move |result| {
-        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
-        done(result);
-    });
     let request = Request {
         location,
         context,
@@ -455,19 +515,31 @@ fn fetch(
         priority,
         progress,
     };
-    let ticket = images().load(
+    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
+        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        let check = unbundled_check(request, &key);
+        done(Ok((decoded.value, lease)));
+        return (None, check);
+    }
+    let (id, done) = on_main(move |result| {
+        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        done(result);
+    });
+    let ticket = images().load_keyed(
         request,
-        Box::new(move |result| done(result.map(|(decoded, lease)| (decoded.value, lease)))),
+        Box::new(move |result| done(result.map(|(decoded, _, lease)| (decoded.value, lease)))),
     );
-    if WAITING.with_borrow(|w| w.contains_key(&id)) {
+    if !WAITING.with_borrow(|w| w.contains_key(&id)) {
+        ticket.detach();
+        return (None, None);
+    }
+    (
         Some(Load {
             ticket: Some(ticket),
             ids: (id, listener),
-        })
-    } else {
-        ticket.detach();
-        None
-    }
+        }),
+        None,
+    )
 }
 
 /// Loads the bitmap `uri` (`https://…`, `asset:/…`, a file path, `data:`)
@@ -604,6 +676,8 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Refresh>,
     /// The placeholder's picture, until the image shows.
     placeholder: Option<Picture>,
     placeholder_lease: Lease,
@@ -823,6 +897,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = Lease::none();
             image.load = None;
+            image.refresh = None;
             image.alpha = 1.0;
             image.fade = None;
             if let Some(mut p) = image.playback.take() {
@@ -926,7 +1001,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -945,6 +1020,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(view, generation, request, current_source);
         }
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
@@ -1068,7 +1145,12 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         drop(s);
         view.changed();
     };
-    let load = fetch(
+    if let Some(i) = view.state_mut().image.as_mut()
+        && i.generation == generation
+    {
+        i.refresh = None;
+    }
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -1077,11 +1159,14 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
-        && i.generation == generation
-    {
-        i.load = Some(load);
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(view, generation, request, current_source);
     }
 }
 
@@ -1110,6 +1195,87 @@ pub(crate) fn rescaled(surface: &Surface) {
         }
     }
     walk(surface, surface.root.upcast_ref());
+}
+
+fn start_refresh(view: &NshView, generation: u64, request: Request, current_source: String) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh_weak = view.downgrade();
+    let (refresh_id, run) = on_main(move |result: (Picture, Lease)| {
+        if let Some(view) = refresh_weak.upgrade() {
+            refreshed(&view, generation, result);
+        }
+    });
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = RefreshGuard {
+        id: refresh_id,
+        active: active.clone(),
+    };
+    let ticket = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let guard = guard;
+            let Ok((decoded, _, lease)) = result else {
+                return;
+            };
+            if guard
+                .active
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                run((decoded.value, lease));
+            }
+        })),
+    );
+    if let Some(ticket) = ticket
+        && let Some(i) = view.state_mut().image.as_mut()
+        && i.generation == generation
+    {
+        i.refresh = Some(Refresh {
+            _ticket: ticket,
+            id: refresh_id,
+            active,
+        });
+    } else {
+        active.store(false, std::sync::atomic::Ordering::Relaxed);
+        WAITING.with_borrow_mut(|w| w.remove(&refresh_id));
+    }
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in or emitting duplicate load events.
+fn refreshed(view: &NshView, generation: u64, (picture, lease): (Picture, Lease)) {
+    let hook = {
+        let mut s = view.state_mut();
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        if let Some(mut old) = image.playback.take() {
+            old.pause();
+        }
+        image.playback = picture.animation.clone().map(|animation| Playback {
+            animation,
+            timeline: Timeline::default(),
+            timer: None,
+            serial: 0,
+        });
+        image.playback.is_some() && !std::mem::replace(&mut image.hooked, true)
+    };
+    if hook {
+        view.connect_map(play);
+        view.connect_unmap(pause);
+    }
+    play(view);
+    view.changed();
 }
 
 /// The source of `view` loaded (or failed); `waited`: it was not cached,
@@ -1158,7 +1324,10 @@ fn loaded(
                     image.placeholder_load = None;
                 }
             }
-            Err(message) => log::warn!("image failed: {message}"),
+            Err(message) => {
+                let uri = image.source.as_ref().map_or("", |s| &*s.uri);
+                log::warn!("image `{uri}` failed: {message}");
+            }
         }
         (events, id, image.fade.is_some(), hook)
     };
@@ -1193,6 +1362,44 @@ fn loaded(
     if result.is_ok() {
         resized(surface, view);
     }
+}
+
+/// The images a picture of `root` would miss, by URI: those of its shown
+/// image views still loading (a first load or a larger size), waiting for
+/// the view's first frame, or fading in while it is mapped, and the
+/// bitmaps its shown canvases still load. Views out of sight (hidden, or
+/// a screen under the top one) are left out, as failed images are: the
+/// view shows what it shows on error. A test's screenshot waits for none
+/// to be left ([`crate::agent`]).
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(root: &gtk::Widget) -> Vec<String> {
+    fn walk(widget: &gtk::Widget, uris: &mut Vec<String>) {
+        if !widget.is_visible() || !widget.is_child_visible() {
+            return;
+        }
+        if let Some(view) = widget.downcast_ref::<NshView>() {
+            let s = view.state();
+            if let Some(image) = s.image.as_ref()
+                && let Some(source) = &image.source
+                && (image.deferred
+                    || image.load.is_some()
+                    || (image.fade.is_some() && view.is_mapped()))
+            {
+                uris.push(source.uri.to_string());
+            }
+            if let Some(canvas) = s.canvas.as_ref() {
+                uris.extend(crate::canvas::loading(canvas));
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            walk(&c, uris);
+            child = c.next_sibling();
+        }
+    }
+    let mut uris = Vec::new();
+    walk(root, &mut uris);
+    uris
 }
 
 /// Advances a fade-in to frame time `now` (µs).
@@ -1402,6 +1609,91 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_lists_the_shown_images_still_loading() {
+        let _ = crate::gtk_test::run(loading_lists_the_shown_images_still_loading_inner);
+    }
+
+    fn loading_lists_the_shown_images_still_loading_inner() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        // A server that takes the request and never answers: the load
+        // stays in flight.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = format!("http://{}/slow.png", listener.local_addr().unwrap());
+        let _held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+        let surface = crate::gtk_test::surface();
+        for id in [2, 3] {
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Image,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        let (shown, broken) = (
+            crate::gtk_test::view(&surface, 2),
+            crate::gtk_test::view(&surface, 3),
+        );
+        let source = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        let root: &gtk::Widget = surface.root.upcast_ref();
+        let ctx = glib::MainContext::default();
+        let iterate = || {
+            let end = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < end {
+                while ctx.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Waiting for its first frame, then reading.
+        set(
+            &surface,
+            &shown,
+            Some(&source(&slow)),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert!(shown.state().image.as_ref().unwrap().deferred);
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+        iterate();
+        assert!(shown.state().image.as_ref().unwrap().load.is_some());
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+
+        // A failed image is not waited for: the view shows its error.
+        set(
+            &surface,
+            &broken,
+            Some(&source("asset:/missing.png")),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        iterate();
+        let state = broken.state();
+        let image = state.image.as_ref().unwrap();
+        assert!(image.image.is_none() && image.load.is_none() && !image.deferred);
+        drop(state);
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+
+        // Nor one out of sight.
+        shown.set_visible(false);
+        assert!(loading(root).is_empty());
+        shown.set_visible(true);
+        shown.set_child_visible(false);
+        assert!(loading(root).is_empty());
+    }
 
     #[test]
     fn deferred_source_change_and_placeholder_epoch_races() {

@@ -1,6 +1,6 @@
 import { Canvas, createAnimatedValue, Easing, effect, type JSX, LayoutAnimation, Path2D, platform, reduceMotion, signal, Text, View, type ViewStyle } from "nsh";
 import { Toggle, ToggleGroup } from "nsh/base";
-import { alpha, Badge, Caption, Card, colors, DemoPage, finish, focusRing, hovered, motion, terminal, TERMINAL_GAP, toggleGlyph, toggleLabel, toggleLook, type ToggleLookOptions, type ToggleSize, toolbarRule, toolbarTrack, LabeledToggle, LastEvent } from "../ui";
+import { alpha, Badge, Caption, Card, colors, DemoPage, finish, focusRing, hovered, motion, terminal, TERMINAL_GAP, Tip, toggleGlyph, toggleLabel, toggleLook, type ToggleLookOptions, type ToggleSize, toolbarRule, toolbarTrack, LabeledToggle, LastEvent } from "../ui";
 import { LucideIcon, type LucideIconName } from "./RichEditorUi";
 
 // `nsh/base`'s `Toggle` owns presses, the pressed state screen readers hear
@@ -9,12 +9,12 @@ import { LucideIcon, type LucideIconName } from "./RichEditorUi";
 // Which toggles are pressed is the app's: any number (bold, italic), or
 // exactly one (an alignment, a view). The look and the motion are the
 // gallery's: the toggles' shared look (`toggleLook`: an on fill that fades
-// in, a press that sinks), a thumb that springs between two views, a star
+// in, a press that lightens), a thumb that springs between two views, a star
 // that pops; none of the motion with reduced motion.
 
 const pointer = platform.desktop;
 
-/** The fades and the sink of the view switcher's segments; nothing moves with reduced motion. */
+/** The fades of the view switcher's segments; nothing moves with reduced motion. */
 const transition = (): ViewStyle => ({
   transitionProperty: "background-color, border-color, box-shadow, transform, opacity",
   transitionDuration: reduceMotion() ? 0 : 140,
@@ -52,7 +52,7 @@ function Tool(props: Content & {
   const pressed = () => props.pressed;
   const glyph = toggleGlyph(pressed, look);
   return (
-    <View tooltip={props.text ? undefined : props.label}>
+    <View tooltip={props.text ? undefined : <Tip label={props.label} />}>
       <Toggle
         pressed={props.pressed}
         disabled={props.disabled}
@@ -261,7 +261,7 @@ export function ToggleDemo() {
         onChange={({ pressed }) => choose(value, pressed)}
         style={{ width: terminal ? undefined : seg, height: terminal ? undefined : seg - 2 * inset, alignItems: "center", justifyContent: "center", borderRadius: 7, ...transition() }}
         hoverStyle={view() === value ? undefined : hovered()}
-        activeStyle={{ transform: [{ scale: 0.9 }] }}
+        activeStyle={{ opacity: 0.7 }}
         focusVisibleStyle={focusRing(1)}
       >
         {glyph(view() === value ? colors.text : colors.muted)}
@@ -293,10 +293,7 @@ export function ToggleDemo() {
             padding: inset,
             borderRadius: 9,
             borderCurve: "continuous",
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: colors.inset,
-            boxShadow: finish.track.boxShadow,
+            backgroundColor: colors.well,
           }}
         >
           {/* The thumb, in points: a terminal's Cells show the selected toggle as its own band instead. */}
@@ -350,13 +347,13 @@ export function ToggleDemo() {
           }
         }}
         style={{ flexDirection: "row", alignItems: "center", gap: 6, height: terminal ? undefined : pointer ? 28 : 36, paddingHorizontal: 8, borderRadius: 8, borderWidth: 1, borderColor: "transparent", ...transition() }}
-        pressedStyle={{ backgroundColor: alpha(colors.accent, 0.12), borderColor: alpha(colors.accent, 0.3) }}
+        pressedStyle={{ backgroundColor: alpha(colors.text, 0.08), borderColor: alpha(colors.text, 0.3) }}
         hoverStyle={props.on ? undefined : hovered()}
         focusVisibleStyle={focusRing(1)}
       >
         {/* A terminal's star is a glyph, filled when on. */}
         <If when={terminal}>
-          <Text style={{ color: props.on ? colors.accent : colors.muted }}>{props.on ? "★" : "☆"}</Text>
+          <Text style={{ color: props.on ? colors.text : colors.muted }}>{props.on ? "★" : "☆"}</Text>
         </If>
         <View style={{ display: terminal ? "none" : "flex", width: side, height: side, alignItems: "center", justifyContent: "center" }}>
           <View

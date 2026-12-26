@@ -17,7 +17,7 @@ use std::{
 };
 
 use nsh_engine::{
-    Bundle,
+    AppError, AppErrorKind, Bundle,
     package::{PublicKey, Revocations, TrustStore},
 };
 use objc2::MainThreadMarker;
@@ -151,13 +151,26 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
             Bundle::read(path)
         };
         let bundle = read.map_err(|err| format!("cannot read bundle {}: {err}", path.display()))?;
-        app.view.set_asset_base(
-            path.parent()
-                .map(|dir| AssetBase::Directory(dir.join("assets"))),
-        );
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let (bundle, assets) = launch(bundle, dir, app.view.support_dir().as_deref());
+        app.view.set_asset_base(Some(AssetBase::Directory(assets)));
         app.view.load(bundle);
         Ok(())
     }))
+}
+
+/// What a bundle in `dir` runs, and where its assets are: when it ships an
+/// updater configuration (`assets/nsh-updater.json`), the packaged apps'
+/// launcher picks a newer signed package it downloaded
+/// (`nsh_engine::updates::launch`: next, trying, current, on trial until it
+/// proves healthy); otherwise the bundle and `dir/assets`, as before.
+fn launch(bundle: Bundle, dir: &Path, support_dir: Option<&Path>) -> (Bundle, std::path::PathBuf) {
+    let assets = dir.join("assets");
+    if !assets.join("nsh-updater.json").is_file() {
+        return (bundle, assets);
+    }
+    let launch = nsh_engine::updates::launch(bundle, dir, support_dir, &crate::host_profile());
+    (launch.bundle, launch.assets)
 }
 
 /// What the apps `app` loads are granted at most: JSON in the form of
@@ -393,6 +406,26 @@ pub unsafe extern "C" fn nsh_app_set_locale(app: *mut NshApp, tag: *const c_char
     status(locale.map(|locale| app.view.set_locale(locale)))
 }
 
+/// The embedding app's appearance, which stands in for the system's: 1
+/// light, 2 dark, anything else follows the system's again (UIKit's
+/// `UIUserInterfaceStyle` values). An appearance the app sets itself still
+/// wins. Applies at once and to every app loaded later.
+///
+/// # Safety
+///
+/// `app` must come from [`nsh_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_appearance(app: *mut NshApp, appearance: u32) {
+    use nsh_core::platform::Appearance;
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    app.view.set_appearance(match appearance {
+        1 => Appearance::Light,
+        2 => Appearance::Dark,
+        _ => Appearance::System,
+    });
+}
+
 /// The embedding app's text size relative to the default (1.0), which
 /// stands in for Dynamic Type's; 0 (or less) follows the system's again.
 /// Applies at once and to every app loaded later.
@@ -406,6 +439,22 @@ pub unsafe extern "C" fn nsh_app_set_font_scale(app: *mut NshApp, scale: f32) {
     let app = unsafe { &*app };
     app.view
         .set_font_scale((scale.is_finite() && scale > 0.0).then_some(scale));
+}
+
+/// Draws the app `scale` times as large as the platform's points (1.0, the
+/// default), as an app's interface zoom does: lengths and text grow
+/// together and the app lays out in a window `scale` times smaller. Held
+/// to 0.5–3; a value that is not finite and positive is 1.0. Applies at
+/// once and to every app loaded later.
+///
+/// # Safety
+///
+/// `app` must come from [`nsh_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_ui_scale(app: *mut NshApp, scale: f32) {
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    app.view.set_ui_scale(scale);
 }
 
 /// Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host
@@ -496,33 +545,61 @@ pub unsafe extern "C" fn nsh_app_connect_dev_server(
     }
 }
 
-/// A C callback and its context; `release` (if any) runs when it is dropped.
-struct Callback {
-    handler: unsafe extern "C" fn(context: *mut c_void, message: *const c_char),
+/// The C function an error handler calls.
+type ErrorHandlerFn = unsafe extern "C" fn(context: *mut c_void, message: *const c_char);
+
+/// The C function a handler of errors with their parts calls: `kind` is a
+/// `NSH_APP_ERROR_*`, `stack` `NULL` without one.
+type AppErrorHandlerFn = unsafe extern "C" fn(
+    context: *mut c_void,
+    kind: u32,
+    message: *const c_char,
+    stack: *const c_char,
+);
+
+/// A C error callback and its context; `release` (if any) runs when it is
+/// dropped.
+struct Callback<F> {
+    handler: F,
     context: *mut c_void,
     release: Option<unsafe extern "C" fn(context: *mut c_void)>,
 }
 
-impl Drop for Callback {
+impl<F> Drop for Callback<F> {
     fn drop(&mut self) {
         if let Some(release) = self.release {
-            // SAFETY: the contract of `nsh_app_set_error_handler`.
+            // SAFETY: the contract of `nsh_app_set_error_handler` and
+            // `nsh_app_set_app_error_handler`.
             unsafe { release(self.context) };
         }
     }
 }
 
-impl Callback {
+impl Callback<ErrorHandlerFn> {
     fn call(&self, message: &CStr) {
         // SAFETY: the contract of `nsh_app_set_error_handler`.
         unsafe { (self.handler)(self.context, message.as_ptr()) };
     }
 }
 
-/// Receives fatal app errors (load failures, uncaught JS exceptions) on the
-/// main thread, replacing the previous handler. `context` is passed back
-/// unchanged; `release` (optional) is called with it when the handler is
-/// replaced or the app destroyed.
+impl Callback<AppErrorHandlerFn> {
+    fn call(&self, kind: u32, message: &CStr, stack: Option<&CStr>) {
+        let stack = stack.map_or(std::ptr::null(), CStr::as_ptr);
+        // SAFETY: the contract of `nsh_app_set_app_error_handler`.
+        unsafe { (self.handler)(self.context, kind, message.as_ptr(), stack) };
+    }
+}
+
+/// `text` for a C callback, its NULs as spaces.
+fn c_text(text: &str) -> CString {
+    CString::new(text.replace('\0', " ")).unwrap_or_default()
+}
+
+/// Receives the app's errors as text (load failures, uncaught JS exceptions,
+/// which the app outlives, a stopped VM) on the main thread, replacing the
+/// previous handler. `context` is passed back unchanged; `release`
+/// (optional) is called with it when the handler is replaced or the app
+/// destroyed.
 ///
 /// # Safety
 ///
@@ -532,7 +609,7 @@ impl Callback {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_app_set_error_handler(
     app: *mut NshApp,
-    handler: Option<unsafe extern "C" fn(context: *mut c_void, message: *const c_char)>,
+    handler: Option<ErrorHandlerFn>,
     context: *mut c_void,
     release: Option<unsafe extern "C" fn(context: *mut c_void)>,
 ) {
@@ -558,10 +635,78 @@ pub unsafe extern "C" fn nsh_app_set_error_handler(
 /// It calls a method of the whole `callback`: a closure using only its `Copy`
 /// fields would copy those, and `callback` (its `release`) would be dropped
 /// here.
-fn error_handler(callback: Callback) -> impl Fn(&str) + 'static {
-    move |message| {
-        let message = CString::new(message.replace('\0', " ")).unwrap_or_default();
-        callback.call(&message);
+fn error_handler(callback: Callback<ErrorHandlerFn>) -> impl Fn(&str) + 'static {
+    move |message| callback.call(&c_text(message))
+}
+
+/// The kinds of `nsh_app_set_app_error_handler` (`nsh.h`).
+pub const NSH_APP_ERROR_LOAD: u32 = 0;
+/// See `nsh.h`.
+pub const NSH_APP_ERROR_UNCAUGHT: u32 = 1;
+/// See `nsh.h`.
+pub const NSH_APP_ERROR_STOPPED: u32 = 2;
+/// See `nsh.h`.
+pub const NSH_APP_ERROR_HOT_UPDATE: u32 = 3;
+/// See `nsh.h`.
+pub const NSH_APP_ERROR_ASSET: u32 = 4;
+
+/// The `NSH_APP_ERROR_*` of `error`. A kind the engine has and `nsh.h` does
+/// not is the one that says the same of whether the app goes on.
+fn app_error_kind(error: &AppError) -> u32 {
+    match error.kind {
+        AppErrorKind::Load => NSH_APP_ERROR_LOAD,
+        AppErrorKind::Uncaught => NSH_APP_ERROR_UNCAUGHT,
+        AppErrorKind::Stopped => NSH_APP_ERROR_STOPPED,
+        AppErrorKind::HotUpdate => NSH_APP_ERROR_HOT_UPDATE,
+        AppErrorKind::Asset => NSH_APP_ERROR_ASSET,
+        _ if error.is_fatal() => NSH_APP_ERROR_STOPPED,
+        _ => NSH_APP_ERROR_UNCAUGHT,
+    }
+}
+
+/// Receives the app's errors with their parts on the main thread, replacing
+/// the previous handler: the kind (`NSH_APP_ERROR_*`), the message and the
+/// stack (`NULL` without one), valid during the call. The handler of
+/// [`nsh_app_set_error_handler`] hears the same errors. `context` and
+/// `release` are as there.
+///
+/// # Safety
+///
+/// As [`nsh_app_set_error_handler`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_app_error_handler(
+    app: *mut NshApp,
+    handler: Option<AppErrorHandlerFn>,
+    context: *mut c_void,
+    release: Option<unsafe extern "C" fn(context: *mut c_void)>,
+) {
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    let Some(handler) = handler else {
+        app.view.on_app_error(|_| {});
+        if let Some(release) = release {
+            // SAFETY: guaranteed by the caller.
+            unsafe { release(context) };
+        }
+        return;
+    };
+    app.view.on_app_error(app_error_handler(Callback {
+        handler,
+        context,
+        release,
+    }));
+}
+
+/// The handler [`nsh_app_set_app_error_handler`] installs; it owns
+/// `callback` as [`error_handler`] does.
+fn app_error_handler(callback: Callback<AppErrorHandlerFn>) -> impl Fn(&AppError) + 'static {
+    move |error| {
+        let stack = error.stack.as_deref().map(c_text);
+        callback.call(
+            app_error_kind(error),
+            &c_text(&error.message),
+            stack.as_deref(),
+        );
     }
 }
 
@@ -701,6 +846,19 @@ pub unsafe extern "C" fn nsh_trust_destroy(trust: *mut NshTrust) {
     }
 }
 
+/// What this build offers signed packages (Swift `NshTrust.hostProfile`):
+/// its host profile ([`crate::host_profile()`], the one
+/// [`nsh_trust_open_package`] checks packages against) as JSON, the form
+/// `nsh_engine::package::HostProfile` serializes to, for the service an app
+/// gets packages from. Free it with [`nsh_string_free`]. Any thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_host_profile() -> *mut c_char {
+    let json =
+        serde_json::to_string(&crate::host_profile()).expect("a host profile serializes to JSON");
+    // JSON escapes control characters, so it has no NUL.
+    CString::new(json).expect("JSON has no NUL").into_raw()
+}
+
 /// A verified package, ready to run (opaque to C).
 pub struct NshPackage {
     bundle: Bundle,
@@ -735,8 +893,9 @@ pub unsafe extern "C" fn nsh_trust_open_package(
         let bytes =
             std::fs::read(path).map_err(|err| format!("cannot read package {path}: {err}"))?;
         let mut store = trust.store.lock().expect("trust");
-        let loaded = nsh_engine::load_package(&mut store, &bytes, &trust.packages)
-            .map_err(|err| format!("refused package: {err}"))?;
+        let loaded =
+            nsh_engine::load_package(&mut store, &bytes, &trust.packages, &crate::host_profile())
+                .map_err(|err| format!("refused package: {err}"))?;
         let app = loaded.app;
         let c = |s: String| CString::new(s).unwrap_or_default();
         Ok(NshPackage {
@@ -1671,7 +1830,12 @@ mod tests {
         rc::Rc,
     };
 
-    use super::{Callback, error_handler};
+    use nsh_engine::{AppError, AppErrorKind};
+
+    use super::{
+        AppErrorHandlerFn, Callback, ErrorHandlerFn, app_error_handler, app_error_kind,
+        error_handler,
+    };
 
     /// What a handler's context saw: the messages and how often it was released.
     #[derive(Default)]
@@ -1701,7 +1865,7 @@ mod tests {
         *handler_box.0.releases.borrow_mut() += 1;
     }
 
-    fn callback(probe: &Rc<Probe>) -> Callback {
+    fn callback(probe: &Rc<Probe>) -> Callback<ErrorHandlerFn> {
         Callback {
             handler,
             context: Box::into_raw(Box::new(HandlerBox(probe.clone()))).cast(),
@@ -1757,8 +1921,85 @@ mod tests {
         drop(unsafe { Box::from_raw(context) });
     }
 
+    /// Writes `kind|message|stack` to the probe.
+    unsafe extern "C" fn app_handler(
+        context: *mut c_void,
+        kind: u32,
+        message: *const c_char,
+        stack: *const c_char,
+    ) {
+        // SAFETY: `context` is a live `HandlerBox` until `release`.
+        let probe = unsafe { &(*context.cast::<HandlerBox>()).0 };
+        // SAFETY: a C string from `app_error_handler`.
+        let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+        let stack = if stack.is_null() {
+            "none".into()
+        } else {
+            // SAFETY: as above.
+            unsafe { CStr::from_ptr(stack) }.to_string_lossy()
+        };
+        probe
+            .messages
+            .borrow_mut()
+            .push(format!("{kind}|{message}|{stack}"));
+    }
+
+    fn app_callback(probe: &Rc<Probe>) -> Callback<AppErrorHandlerFn> {
+        Callback {
+            handler: app_handler,
+            context: Box::into_raw(Box::new(HandlerBox(probe.clone()))).cast(),
+            release: Some(release),
+        }
+    }
+
+    #[test]
+    fn an_app_error_handler_gets_the_parts_and_is_released_once() {
+        type Slot = Option<Rc<dyn Fn(&AppError)>>;
+        let first = Rc::new(Probe::default());
+        let second = Rc::new(Probe::default());
+        let mut slot: Slot = Some(Rc::new(app_error_handler(app_callback(&first))));
+        assert_eq!(*first.releases.borrow(), 0, "released while installed");
+        let thrown = AppError::new(
+            AppErrorKind::Uncaught,
+            "Error: boom\0two\n    at fail (App.tsx:5:9)",
+        );
+        (slot.as_ref().unwrap())(&thrown);
+        (slot.as_ref().unwrap())(&AppError::new(AppErrorKind::Load, "no engine"));
+        assert_eq!(
+            *first.messages.borrow(),
+            [
+                "1|Error: boom two|    at fail (App.tsx:5:9)",
+                "0|no engine|none"
+            ]
+        );
+        drop(slot.replace(Rc::new(app_error_handler(app_callback(&second)))));
+        assert_eq!(*first.releases.borrow(), 1);
+        assert_eq!(*second.releases.borrow(), 0);
+        drop(slot.take());
+        assert_eq!(*first.releases.borrow(), 1);
+        assert_eq!(*second.releases.borrow(), 1);
+    }
+
+    /// Every kind crosses as the value `nsh.h` gives it, which Swift reads.
+    #[test]
+    fn app_error_kinds_cross_as_the_header_says() {
+        let header = include_str!("../include/nsh.h");
+        for (kind, name) in [
+            (AppErrorKind::Load, "LOAD"),
+            (AppErrorKind::Uncaught, "UNCAUGHT"),
+            (AppErrorKind::Stopped, "STOPPED"),
+            (AppErrorKind::HotUpdate, "HOT_UPDATE"),
+            (AppErrorKind::Asset, "ASSET"),
+        ] {
+            let value = app_error_kind(&AppError::new(kind, "x"));
+            let line = format!("NSH_APP_ERROR_{name} = {value},");
+            assert!(header.contains(&line), "nsh.h has no `{line}`");
+        }
+    }
+
     /// A Swift host cannot call `set_ui_sets`: a part missing from the
-    /// default fails every app that imports it.
+    /// default (what the official SDK serves) fails every app that imports
+    /// it.
     #[test]
     fn the_sdk_serves_every_part_of_nsh_base() {
         let exports = |sets: &[nsh_core::element::Registry]| {
@@ -1768,7 +2009,7 @@ mod tests {
                 .map(|spec| spec.export.clone())
                 .collect::<std::collections::BTreeSet<_>>()
         };
-        let served = exports(&crate::ui_sets());
+        let served = exports(&crate::default_ui_sets());
         assert_eq!(served, exports(&[nsh_base::registry()]));
         for name in [
             "TextView",
@@ -1779,5 +2020,60 @@ mod tests {
         ] {
             assert!(served.contains(name), "{name} is not served");
         }
+    }
+
+    /// What Swift gets is the profile packages are checked against, in the
+    /// form the package tooling reads, with the parts the SDK serves.
+    #[test]
+    fn the_host_profile_crosses_as_json() {
+        let json = super::nsh_host_profile();
+        // SAFETY: a string from `nsh_host_profile`, freed below.
+        let text = unsafe { CStr::from_ptr(json) }.to_str().unwrap().to_owned();
+        // SAFETY: as above, not used afterwards.
+        unsafe { super::nsh_string_free(json) };
+        let profile: nsh_engine::package::HostProfile = serde_json::from_str(&text).unwrap();
+        assert_eq!(profile, crate::host_profile());
+        assert_eq!(profile.runtime, nsh_engine::package::RUNTIME_VERSION);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for key in ["runtime", "nshm", "parts"] {
+            assert!(value.get(key).is_some(), "{key}: {text}");
+        }
+        #[cfg(feature = "plot")]
+        assert!(profile.parts.contains("plot"), "{text}");
+    }
+
+    /// A bundle without an updater configuration loads as before: its own
+    /// code and the `assets` next to it.
+    #[test]
+    fn a_bundle_without_an_updater_config_runs_as_shipped() {
+        let dir = std::env::temp_dir().join(format!("nsh-embed-launch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let (bundle, assets) = super::launch(
+            nsh_engine::Bundle::source("1".into()),
+            &dir,
+            Some(&dir.join("support")),
+        );
+        assert_eq!(assets, dir.join("assets"));
+        assert!(bundle.updater_config.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bundle shipping `nsh-updater.json` goes through the packaged apps'
+    /// launcher, which hands the app its configuration (`nsh/updater`) and
+    /// runs it when nothing newer was downloaded.
+    #[test]
+    fn a_bundle_with_an_updater_config_runs_through_the_launcher() {
+        let dir = std::env::temp_dir().join(format!("nsh-embed-launch-ota-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let config = br#"{"id":"com.example.embedded","version":"1.0.0","build":1}"#;
+        std::fs::write(dir.join("assets/nsh-updater.json"), config).unwrap();
+        let (bundle, assets) = super::launch(
+            nsh_engine::Bundle::source("1".into()),
+            &dir,
+            Some(&dir.join("support")),
+        );
+        assert_eq!(assets, dir.join("assets"));
+        assert_eq!(bundle.updater_config.as_deref(), Some(&config[..]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

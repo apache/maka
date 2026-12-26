@@ -69,7 +69,7 @@ use nsh_core::{
 use ratatui_core::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::{Color, Modifier},
+    style::{Color, Modifier, Style},
 };
 
 use crate::{
@@ -129,8 +129,7 @@ pub(crate) fn draw(
     buffer: &mut Buffer,
     area: Rect,
     look: Look,
-    hits: &mut Vec<Hit>,
-    geometry: &mut Vec<Geometry>,
+    (hits, geometry): (&mut Vec<Hit>, &mut Vec<Geometry>),
 ) {
     let Look { cells, page, bands } = look;
     hits.clear();
@@ -483,12 +482,7 @@ impl Painter<'_> {
                     (1..255).contains(&(own.0 & 255)) && !holds_text(self.tree, view)
                 }
         });
-        let Some(view) = self
-            .tree
-            .views
-            .get_mut(id as usize)
-            .and_then(Option::as_mut)
-        else {
+        let Some(view) = self.tree.views.get_mut(id as usize).map(Box::as_mut) else {
             return;
         };
         let opacity = opacity
@@ -511,11 +505,11 @@ impl Painter<'_> {
             CellBounds::new(frame, cells, area)
         };
         // `clipPath`: what shows of the view and its children, and where it
-        // is hit, are the Cells of its rectangle (Cells have no rounded
-        // corners).
+        // is hit, are the Cells of the rectangle around it (Cells have no
+        // rounded corners and no slanted edges).
         let clip = match view.style.clip_path() {
             Some(c) => {
-                let (r, _) = c.resolve(view.frame.size);
+                let r = c.bounds(view.frame.size);
                 CellBounds::new(Bounds::new(at + r.origin, r.size), cells, area).clipped(clip)
             }
             None => clip,
@@ -568,7 +562,7 @@ impl Painter<'_> {
             && states & (state::FOCUSED | state::PRESSED | state::DISABLED) == 0
             && !view.props.accessibility.state.disabled
             && !banded(view);
-        let fill = if blank || rule_box || scrim {
+        let fill = if blank || rule_box || scrim || clips_background(view) {
             nsh_core::Color::TRANSPARENT
         } else {
             let color = if hovering {
@@ -744,6 +738,7 @@ impl Painter<'_> {
             .scroll
             .as_ref()
             .map_or_else(Point::default, |scroll| scroll.origin());
+        view.geometry_index = self.geometry.len();
         self.geometry.push(Geometry {
             id,
             bounds,
@@ -913,7 +908,7 @@ impl Painter<'_> {
             // A frame drawn around the box takes the rows above and below
             // it; a box with lines of its own meets the page at its rows.
             let around = u16::from(!edges.any() && !docked);
-            let rows = visible.y.saturating_sub(around)
+            let rows = visible.y.saturating_sub(around).max(area.y)
                 ..visible.bottom().saturating_add(around).min(area.bottom());
             // A line drawn in glyphs (a rule, a split's `─`) is no word:
             // the box covers it where it lies and leaves the rest whole.
@@ -1143,6 +1138,7 @@ impl Painter<'_> {
                         .and_then(|span| self.spans.get(&span))
                         .filter(|span| span.view == id)
                         .map(|span| span.range.clone()),
+                    clip: ClipFill::new(view, bounds, cells),
                 };
                 let rule = rule_axis(layout, view, ground, layer.handle || layer.rule)
                     .filter(|_| !layer.track);
@@ -1265,12 +1261,14 @@ impl Painter<'_> {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = inner_visible.right() - x;
                 let drawn = dialog::put(self.buffer, x, y, text, room, Color::Reset, Modifier::DIM);
-                if drawn > 0 && unicode_width::UnicodeWidthStr::width(text.as_str()) > room as usize
-                {
+                if drawn > 0 && crate::text_width(text) > room as usize {
                     self.buffer[(x + drawn - 1, y)].set_symbol("…");
                 }
             }
-            if control && let Some(label) = &icon {
+            if control
+                && let Some(label) = &icon
+                && !inner_visible.is_empty()
+            {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = (inner.right - inner.left).max(0);
                 // An icon-only popup trigger shows its name and which way
@@ -1296,11 +1294,7 @@ impl Painter<'_> {
                 // A label of a name and its detail (`Photo 1: Front`) too
                 // wide for its box (a thumbnail) shows its name.
                 let label = match label.split_once(": ") {
-                    Some((name, _))
-                        if unicode_width::UnicodeWidthStr::width(label) > name_room as usize =>
-                    {
-                        name
-                    }
+                    Some((name, _)) if crate::text_width(label) > name_room as usize => name,
                     _ => label,
                 };
                 if i32::from(x) == inner.left && i32::from(y) == inner.top {
@@ -1308,7 +1302,7 @@ impl Painter<'_> {
                     // padded each side (a split button's) keeps it off
                     // the edge beside the main action.
                     let x = if arrow.is_some() && !named {
-                        let width = unicode_width::UnicodeWidthStr::width(label) as i32;
+                        let width = crate::text_width(label) as i32;
                         let shift = ((room - width) / 2).max(0);
                         x + shift.min(i32::from(inner_visible.width) - 1).max(0) as u16
                     } else {
@@ -1338,10 +1332,9 @@ impl Painter<'_> {
                         Color::Reset,
                         Modifier::empty(),
                     );
-                    let width = usize::from(self.buffer.area.width);
-                    let start = usize::from(y) * width + usize::from(x);
-                    for cell in &mut self.text_cells[start..start + usize::from(drawn)] {
-                        *cell = true;
+                    if drawn > 0 {
+                        let start = self.buffer.index_of(x, y);
+                        self.text_cells[start..start + usize::from(drawn)].fill(true);
                     }
                 }
             }
@@ -1723,11 +1716,11 @@ fn is_braille(c: char) -> bool {
 }
 
 fn focus_pane(tree: &Mounter) -> Option<NodeId> {
-    let focused = tree.views.iter().position(|view| {
-        view.as_ref()
-            .is_some_and(|view| view.states & state::FOCUSED != 0)
-    })?;
-    let mut at = tree.get(focused as NodeId)?.parent;
+    let (_, focused) = tree
+        .views
+        .iter()
+        .find(|(_, view)| view.states & state::FOCUSED != 0)?;
+    let mut at = focused.parent;
     while let Some(id) = at {
         let view = tree.get(id)?;
         let lined = view
@@ -1829,14 +1822,13 @@ enum Focus {
 /// character's edge with `…` in the column after the last one that fits.
 fn cut_label(label: &str, room: usize) -> std::borrow::Cow<'_, str> {
     use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
-    if label.width() <= room {
+    if crate::text_width(label) <= room {
         return label.into();
     }
     // A cut inside the first word would leave a stub (`Sc…` of `Scan
     // folder`): the first word whole reads better, when it fits.
     let first = label.split_whitespace().next().unwrap_or("");
-    let first_width = first.width();
+    let first_width = crate::text_width(first);
     if first != label && first_width <= room && room <= first_width + 1 {
         let mut cut = first.to_string();
         if first_width < room {
@@ -1847,7 +1839,7 @@ fn cut_label(label: &str, room: usize) -> std::borrow::Cow<'_, str> {
     let mut cut = String::new();
     let mut width = 0;
     for grapheme in label.graphemes(true) {
-        let w = grapheme.width();
+        let w = crate::grapheme_width(grapheme);
         if width + w + 1 > room {
             break;
         }
@@ -1922,6 +1914,7 @@ fn stand_in(images: &crate::image::ImageStore, id: NodeId, view: &NshView) -> Op
     let what = match view.kind {
         ViewKind::Video => "Video",
         ViewKind::WebView => "Web page",
+        ViewKind::PluginSurface => "Plugin surface",
         ViewKind::Image => {
             if !images.hides(id) {
                 return None;
@@ -2158,6 +2151,8 @@ struct TextPlace<'a> {
     viewport: Option<Rect>,
     /// The characters of the link that has the keyboard focus.
     focused: Option<std::ops::Range<u32>>,
+    /// The background shown in the glyphs, not the box.
+    clip: Option<ClipFill>,
 }
 
 /// What the text painter records of the Cells it draws.
@@ -2182,7 +2177,7 @@ fn text(
     let TextCells {
         text: text_cells,
         links,
-        link,
+        link: outer_link,
     } = cells;
     let TextPlace {
         layout,
@@ -2190,8 +2185,24 @@ fn text(
         visible,
         viewport,
         focused,
+        clip,
     } = place;
     let visible = bounds.clipped(visible);
+    let mut inline_links = None;
+    if let Some(text) = &view.text_content
+        && !text.link_hrefs.is_empty()
+    {
+        let mut pending = Vec::with_capacity(text.link_hrefs.len());
+        for href in &text.link_hrefs {
+            if let Some(span) = text.links.get(href.link as usize) {
+                pending.push((span, href));
+            }
+        }
+        pending.sort_unstable_by_key(|(span, href)| {
+            (std::cmp::Reverse(span.start), span.end, href.link)
+        });
+        inline_links = Some((pending, Vec::new()));
+    }
     // Where the scroll view's viewport, not the text's own box or a box
     // that clips it, cuts the text: what is cut there scrolls into view.
     let viewport_cuts_right = viewport
@@ -2203,8 +2214,7 @@ fn text(
     // A text on a fill of its own in a color beyond it (a code block's
     // language, ` ts ` in the page's color on the line color) is a label
     // in reverse: drawn as one, never as a fade on a faint band.
-    let own_fill =
-        view.kind == ViewKind::Text && !control(view) && view.style.background_color.0 & 255 != 0;
+    let own_fill = view.kind == ViewKind::Text && !control(view) && has_fill(view);
     // The end of the last row drawn: where a text cut below ends in `…`.
     let mut last_row = None;
     for (row_index, row) in layout.rows.iter().enumerate() {
@@ -2274,11 +2284,22 @@ fn text(
                     }
                 }
             }
+            // The background shows in the glyph where the text's own color
+            // does not cover it (`backgroundClip: "text"`).
+            if let Some(clip) = &clip
+                && let Some(own) = view.animated.color.or(glyph.color())
+                && own.0 & 255 != 255
+                && let Some(style) = clip.style((start, end), i32::from(y), own, ground)
+            {
+                fg = style.fg.unwrap_or(Color::Reset);
+                modifier = (modifier - (Modifier::HIDDEN | Modifier::DIM)) | style.add_modifier;
+            }
+            let range = glyph.range();
             // The focused link's characters are reversed, as a focused
             // control's label is.
             if let Some(focused) = &focused
-                && glyph.range().start < focused.end
-                && focused.start < glyph.range().end
+                && range.start < focused.end
+                && focused.start < range.end
             {
                 modifier = (modifier | Modifier::REVERSED) - Modifier::DIM;
             }
@@ -2328,6 +2349,21 @@ fn text(
                         buffer.content[before].set_symbol("…");
                     }
                 }
+            }
+            let mut link = outer_link;
+            if let Some((pending, active)) = &mut inline_links
+                && !range.is_empty()
+            {
+                while active.pop_if(|(end, _)| *end <= range.start).is_some() {}
+                while let Some((span, href)) = pending.pop_if(|(span, _)| span.start <= range.start)
+                {
+                    if range.start < span.end
+                        && let Some(open) = crate::link::open(span.node, &href.href)
+                    {
+                        active.push((span.end, open));
+                    }
+                }
+                link = active.last().map(|(_, open)| open).or(outer_link);
             }
             for (offset, cx) in (start..end).enumerate() {
                 let at = buffer.index_of(cx as u16, y);
@@ -3510,9 +3546,7 @@ fn has_box(tree: &Mounter, id: NodeId) -> bool {
             return false;
         }
         let widths = view.style.borders.widths.to_array();
-        if widths.iter().any(|w| *w > nsh_core::Points::ZERO)
-            || view.style.background_color.0 & 255 != 0
-        {
+        if widths.iter().any(|w| *w > nsh_core::Points::ZERO) || has_fill(view) {
             return true;
         }
         let Some(&first) = view.children.first() else {
@@ -3528,7 +3562,7 @@ fn filled_within(tree: &Mounter, id: NodeId, depth: usize) -> bool {
     let Some(view) = tree.get(id) else {
         return false;
     };
-    view.style.background_color.0 & 255 != 0
+    has_fill(view)
         || (depth > 0
             && view
                 .children
@@ -3662,7 +3696,7 @@ fn mark_only(buffer: &Buffer, view: &NshView, visible: Rect, ground: Color) -> b
         .animated
         .background
         .unwrap_or(view.style.background_color);
-    if own.0 & 255 != 0 || view.input.is_some() || visible.is_empty() {
+    if (own.0 & 255 != 0 && !clips_background(view)) || view.input.is_some() || visible.is_empty() {
         return false;
     }
     let line = visible.width == 1 || visible.height == 1;
@@ -3782,6 +3816,113 @@ fn has_line(buffer: &Buffer, bounds: CellBounds, visible: Rect, edges: &Edges) -
     })
 }
 
+/// Whether `view`'s background fills its glyphs, not its box
+/// (`backgroundClip: "text"`).
+pub(crate) fn clips_background(view: &NshView) -> bool {
+    view.style
+        .effects
+        .as_deref()
+        .is_some_and(|effects| effects.background_clip_text)
+}
+
+/// Whether `view`'s background color fills its box.
+fn has_fill(view: &NshView) -> bool {
+    view.style.background_color.0 & 255 != 0 && !clips_background(view)
+}
+
+/// The background of a text with `backgroundClip: "text"`, sampled for the
+/// color of each glyph.
+struct ClipFill {
+    /// The box the gradients run over.
+    bounds: CellBounds,
+    cells: CellSize,
+    /// The background color, under the gradients.
+    fill: nsh_core::Color,
+    /// The top layer last.
+    layers: Vec<crate::gradient::Sampler>,
+}
+
+impl ClipFill {
+    /// `None` when `view`'s background fills its box, or shows nothing.
+    fn new(view: &NshView, bounds: CellBounds, cells: CellSize) -> Option<Self> {
+        if !clips_background(view) {
+            return None;
+        }
+        let size = nsh_core::Size::new(
+            Points((bounds.right - bounds.left) as f32 * cells.width().0),
+            Points((bounds.bottom - bounds.top) as f32 * cells.height().0),
+        );
+        let layers: Vec<_> = view
+            .style
+            .effects
+            .as_deref()?
+            .background_images
+            .iter()
+            .rev()
+            .filter_map(|gradient| crate::gradient::Sampler::new(gradient, size))
+            .collect();
+        let fill = view
+            .animated
+            .background
+            .unwrap_or(view.style.background_color);
+        (!layers.is_empty() || !fill.is_transparent()).then_some(Self {
+            bounds,
+            cells,
+            fill,
+            layers,
+        })
+    }
+
+    /// The terminal style of the glyph over Cells `columns` of row `y`, the
+    /// background's color at its center under `own`, the text's translucent
+    /// color; `None` where the background is transparent.
+    fn style(
+        &self,
+        columns: (i32, i32),
+        y: i32,
+        own: nsh_core::Color,
+        ground: Ground,
+    ) -> Option<Style> {
+        let middle = (columns.0 + columns.1) as f32 / 2.0 - self.bounds.left as f32;
+        let row = (y - self.bounds.top) as f32 + 0.5;
+        let point = (middle * self.cells.width().0, row * self.cells.height().0);
+        let layers = std::iter::once(crate::gradient::premultiplied(self.fill))
+            .chain(self.layers.iter().map(|layer| layer.at(point)));
+        if layers.clone().all(|[.., alpha]| alpha <= 0.0) {
+            return None;
+        }
+        // What a translucent stop lets through: the surface the terminal
+        // shows under the text, as a box's gradient has it (`gradient`).
+        let under = match ground.ramp {
+            Some(ramp) if !ground.swatch => {
+                ramp.mix(palette::LADDER[ground.level.min(palette::LADDER.len() - 1)])
+            }
+            _ => ground.rgb,
+        };
+        let own = crate::gradient::premultiplied(own);
+        let rgb = crate::gradient::over(under, layers.chain(std::iter::once(own)));
+        if matches!(
+            ground.depth,
+            crate::ColorDepth::TrueColor | crate::ColorDepth::Ansi256
+        ) {
+            return Some(Style::new().fg(palette::convert(rgb, ground.depth)));
+        }
+        // Few colors: a glyph faded into its ground is faint, not the default
+        // foreground a near black is drawn in.
+        if rgb
+            .iter()
+            .zip(under)
+            .all(|(c, under)| c.abs_diff(under) <= 16)
+        {
+            return Some(Style::new().add_modifier(Modifier::DIM));
+        }
+        // Any other as the terminal draws text of that color.
+        let [red, green, blue] = rgb;
+        let color = nsh_core::Color(u32::from_be_bytes([red, green, blue, 255]));
+        Some(ink(color, ground))
+    }
+}
+
 /// A band of `color` behind every Cell of `rect`, modifiers untouched.
 /// Paints `view`'s gradients (`backgroundImage`) over its fill in its
 /// `visible` Cells, each Cell the color at its center, at the terminal's
@@ -3798,6 +3939,7 @@ fn gradient(
 ) -> Option<palette::Rgb> {
     let effects = view.style.effects.as_deref()?;
     if effects.background_images.is_empty()
+        || effects.background_clip_text
         || parent.ramp.is_none()
         || visible.is_empty()
         || matches!(
@@ -3876,9 +4018,9 @@ fn gradient(
     Some(color_at((size.width.0 / 2.0, size.height.0 / 2.0)))
 }
 
-/// Keeps every wide character of `area` whole: one whose second half
-/// (or third) something was drawn over after it (a popup's line, a mark
-/// pinned on a text) is blanked, keeping its style. A terminal draws a
+/// Keeps every wide character of `area` whole. A character cut by the
+/// right edge or partly covered by a popup's line or a mark pinned on
+/// the text is blanked, keeping its style. A terminal draws a
 /// wide character over both its Cells, and ratatui's diff skips the Cell
 /// after one (it takes a buffer to hold none drawn there), so the Cell
 /// drawn over would never show and the character would cover it.
@@ -3892,12 +4034,13 @@ pub(crate) fn keep_wide_glyphs_whole(buffer: &mut Buffer, area: Rect) {
                 x += 1;
                 continue;
             }
-            let end = x.saturating_add(width).min(area.right());
-            if (x + 1..end).any(|after| buffer[(after, y)].symbol() != " ") {
+            if width > area.right() - x
+                || (1..width).any(|offset| buffer[(x + offset, y)].symbol() != " ")
+            {
                 buffer[(x, y)].set_symbol(" ");
                 x += 1;
             } else {
-                x = end;
+                x += width;
             }
         }
     }
@@ -3923,14 +4066,14 @@ pub(crate) fn blank_wide_glyph_before(buffer: &mut Buffer, x: u16, y: u16) {
 /// How many Cells the symbol of Cell (`x`, `y`) covers; a Cell a graphics
 /// protocol draws over (skipped in the diff) counts as one.
 fn glyph_width(buffer: &Buffer, x: u16, y: u16) -> u16 {
-    use unicode_width::UnicodeWidthStr;
+    use ratatui_core::buffer::CellWidth;
     let cell = &buffer[(x, y)];
     let symbol = cell.symbol();
     // ASCII, most Cells, is one Cell wide.
     if cell.diff_option == ratatui_core::buffer::CellDiffOption::Skip || symbol.len() == 1 {
         return 1;
     }
-    u16::try_from(symbol.width()).unwrap_or(u16::MAX)
+    symbol.cell_width()
 }
 
 /// Blanks the symbols in `rect`, keeping each Cell's background.
@@ -4028,6 +4171,9 @@ fn underline(buffer: &mut Buffer, rect: Rect) {
 /// underlined on a terminal without colors. Only the label's span (its first
 /// glyph to its last) when `label`, else every Cell of `rect`.
 fn focus_reverse(buffer: &mut Buffer, rect: Rect, mono: bool, label: bool) {
+    if rect.is_empty() {
+        return;
+    }
     let modifier = if mono {
         Modifier::REVERSED | Modifier::UNDERLINED
     } else {

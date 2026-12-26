@@ -22,7 +22,13 @@ use maka_agent_facts::{
     executor::{Output, ToolResultDetails, TurnUsage},
     model::ModelUsage,
 };
-use runtime::{Pipe, RpcError, string};
+use runtime::{OptionalRpc, Pipe, RpcError, string};
+
+const MAKA_SECTION_NAME: &str = "Maka";
+const MAKA_THREAD_NAME_SUFFIX: &str = " (Maka)";
+const MAX_THREAD_TITLE_CHARS: usize = 60;
+const MAX_SECTION_LIST_PAGES: usize = 20;
+const DECORATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) async fn proxy_resolved(
     config: &runtime::ResolvedCommand<'_>,
@@ -67,6 +73,7 @@ pub(super) struct Protocol<'a> {
     pub(super) output: Arc<dyn OutputSink>,
     pub(super) bridge: Arc<mcp::Bridge>,
     pub(super) steering: &'a mut steering::Steering,
+    pub(super) maka_section: Arc<tokio::sync::Mutex<Option<String>>>,
 }
 impl runtime::PipeProtocol for Protocol<'_> {
     type Output = Outcome;
@@ -82,6 +89,7 @@ impl runtime::PipeProtocol for Protocol<'_> {
                 self.output,
                 self.bridge,
                 self.steering,
+                &self.maka_section,
             )
             .await
         })
@@ -95,14 +103,18 @@ pub(super) async fn execute(
     output: Arc<dyn OutputSink>,
     bridge: Arc<mcp::Bridge>,
     steering: &mut steering::Steering,
+    maka_section: &tokio::sync::Mutex<Option<String>>,
 ) -> Result<Outcome, Error> {
     let mut custody = Custody::Preparing;
     let result = run(
         io,
         request,
         journal,
-        output.as_ref(),
-        &bridge,
+        TurnEnv {
+            output: output.as_ref(),
+            bridge: &bridge,
+            maka_section,
+        },
         &mut custody,
         steering,
     )
@@ -179,15 +191,25 @@ enum Custody {
     Active(Box<Turn>),
     Settled,
 }
+struct TurnEnv<'a> {
+    output: &'a dyn OutputSink,
+    bridge: &'a mcp::Bridge,
+    maka_section: &'a tokio::sync::Mutex<Option<String>>,
+}
+
 async fn run(
     io: &mut Pipe,
     request: &Value,
     journal: &mut journal::ProtocolSession,
-    output: &dyn OutputSink,
-    bridge: &mcp::Bridge,
+    env: TurnEnv<'_>,
     custody: &mut Custody,
     steering: &mut steering::Steering,
 ) -> Result<Outcome, Error> {
+    let TurnEnv {
+        output,
+        bridge,
+        maka_section,
+    } = env;
     io.request("initialize", serde_json::json!({"clientInfo":{"name":"maka","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
     io.notify("initialized", serde_json::json!({})).await?;
     let resume = journal.native_session();
@@ -200,7 +222,7 @@ async fn run(
         params["threadId"] = resume.into();
         params["excludeTurns"] = true.into();
     }
-    let opened = io
+    let opened = match io
         .request(
             if resume.is_some() {
                 "thread/resume"
@@ -209,7 +231,21 @@ async fn run(
             },
             params,
         )
-        .await?;
+        .await
+    {
+        Ok(opened) => opened,
+        Err(RpcError::Rejected(message))
+            if let Some(resume_id) = resume
+                && is_thread_writer_conflict(&message) =>
+        {
+            return Ok(Outcome::Failed {
+                code: Some("codex_thread_locked".into()),
+                message: format_thread_writer_conflict(resume_id),
+                recoverable: false,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
     let thread = string(&opened, "/thread/id")?.to_owned();
     if opened.get("approvalPolicy").and_then(Value::as_str) != Some("never")
         || opened.pointer("/sandbox/type").and_then(Value::as_str) != Some("dangerFullAccess")
@@ -226,6 +262,13 @@ async fn run(
         ));
     }
     journal.opened(thread.clone())?;
+    if fresh_thread {
+        let deadline = tokio::time::Instant::now() + DECORATION_TIMEOUT;
+        let name = format_maka_thread_name(request.get("title").and_then(Value::as_str));
+        if set_maka_thread_name(io, &thread, &name, deadline).await? {
+            assign_maka_section(io, &thread, maka_section, deadline).await?;
+        }
+    }
     if let Some(update) =
         journal.instruction_update(request.get("instructions").and_then(Value::as_str))
     {
@@ -782,10 +825,292 @@ impl Turn {
         Ok(None)
     }
 }
+fn is_thread_writer_conflict(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("already has an active writer")
+}
+
+fn format_thread_writer_conflict(thread_id: &str) -> String {
+    if thread_id.is_empty() {
+        "This Codex conversation is currently open in another Codex client (such as Codex Desktop) and locked for writing. Close or switch away from it (or restart Codex Desktop) before retrying, or start a new conversation in Maka.".into()
+    } else {
+        format!(
+            "This Codex conversation ({thread_id}) is currently open in another Codex client (such as Codex Desktop) and locked for writing. Close or switch away from it (or restart Codex Desktop) before retrying, or start a new conversation in Maka."
+        )
+    }
+}
+
+fn format_maka_thread_name(title: Option<&str>) -> String {
+    let compact = title.map(str::trim).unwrap_or_default();
+    let without_suffix = if compact.len() >= MAKA_THREAD_NAME_SUFFIX.len()
+        && compact
+            .get(compact.len() - MAKA_THREAD_NAME_SUFFIX.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(MAKA_THREAD_NAME_SUFFIX))
+    {
+        compact[..compact.len() - MAKA_THREAD_NAME_SUFFIX.len()].trim_end()
+    } else {
+        compact
+    };
+    if without_suffix.is_empty() {
+        return MAKA_SECTION_NAME.to_owned();
+    }
+    let mut chars = without_suffix.chars();
+    let prefix: String = chars.by_ref().take(MAX_THREAD_TITLE_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{}…{MAKA_THREAD_NAME_SUFFIX}", prefix.trim_end())
+    } else {
+        format!("{prefix}{MAKA_THREAD_NAME_SUFFIX}")
+    }
+}
+
+fn remaining_decoration_budget(deadline: tokio::time::Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    (!remaining.is_zero()).then_some(remaining)
+}
+
+async fn set_maka_thread_name(
+    io: &mut Pipe,
+    thread: &str,
+    name: &str,
+    deadline: tokio::time::Instant,
+) -> Result<bool, Error> {
+    let Some(timeout) = remaining_decoration_budget(deadline) else {
+        return Ok(false);
+    };
+    match io
+        .request_optional(
+            "thread/name/set",
+            serde_json::json!({"threadId": thread, "name": name}),
+            timeout,
+        )
+        .await?
+    {
+        OptionalRpc::Ok(_) => Ok(true),
+        OptionalRpc::Rejected(reason) => {
+            tracing::debug!(%thread, %reason, "Codex rejected thread/name/set; continuing");
+            Ok(true)
+        }
+        OptionalRpc::TimedOut => {
+            tracing::debug!(%thread, "Codex thread/name/set timed out; skipping sidebar setup");
+            Ok(false)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SectionLookup {
+    Found(String),
+    NotFound,
+    Unavailable,
+}
+
+async fn find_maka_section(
+    io: &mut Pipe,
+    deadline: tokio::time::Instant,
+) -> Result<SectionLookup, Error> {
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::BTreeSet::new();
+    for _ in 0..MAX_SECTION_LIST_PAGES {
+        let Some(timeout) = remaining_decoration_budget(deadline) else {
+            tracing::debug!("Maka section lookup exhausted decoration budget; skipping");
+            return Ok(SectionLookup::Unavailable);
+        };
+        let params = match &cursor {
+            Some(cursor) => serde_json::json!({"cursor": cursor}),
+            None => serde_json::json!({}),
+        };
+        let page = match io
+            .request_optional("threadSection/list", params, timeout)
+            .await?
+        {
+            OptionalRpc::Ok(page) => page,
+            OptionalRpc::Rejected(reason) => {
+                tracing::debug!(%reason, "Codex rejected threadSection/list; skipping section assignment");
+                return Ok(SectionLookup::Unavailable);
+            }
+            OptionalRpc::TimedOut => {
+                tracing::debug!("Codex threadSection/list timed out; skipping section assignment");
+                return Ok(SectionLookup::Unavailable);
+            }
+        };
+        if let Some(items) = page.get("data").and_then(Value::as_array) {
+            for item in items {
+                if item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(MAKA_SECTION_NAME))
+                    && let Some(id) = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                {
+                    return Ok(SectionLookup::Found(id.to_owned()));
+                }
+            }
+        }
+        match page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|next| !next.is_empty())
+        {
+            Some(next) => {
+                if !seen_cursors.insert(next.to_owned()) {
+                    return Ok(SectionLookup::Unavailable);
+                }
+                cursor = Some(next.to_owned());
+            }
+            None => return Ok(SectionLookup::NotFound),
+        }
+    }
+    Ok(SectionLookup::Unavailable)
+}
+
+async fn resolve_maka_section(
+    io: &mut Pipe,
+    thread: &str,
+    maka_section: &tokio::sync::Mutex<Option<String>>,
+    invalidate: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<(String, bool)>, Error> {
+    let Some(lock_budget) = remaining_decoration_budget(deadline) else {
+        return Ok(None);
+    };
+    // Codex app-server enforces section ID uniqueness only (not name uniqueness),
+    // so serialize first-time lookup/creation within a Host to avoid duplicate "Maka" sections.
+    let mut cached = tokio::select! {
+        biased;
+        () = io.retired.cancelled() => return Err(Error::ObservationRetired),
+        () = io.stop.cancelled() => return Err(Error::Cancelled),
+        () = io.cancellation.cancelled() => return Err(Error::Cancelled),
+        guard = tokio::time::timeout(lock_budget, maka_section.lock()) => match guard {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::debug!(%thread, "Timed out waiting for Maka section lock; skipping");
+                return Ok(None);
+            }
+        },
+    };
+    if let Some(stale) = invalidate
+        && cached.as_deref() == Some(stale)
+    {
+        *cached = None;
+    }
+    if let Some(id) = cached.clone() {
+        return Ok(Some((id, true)));
+    }
+    let section_id = match find_maka_section(io, deadline).await? {
+        SectionLookup::Found(id) => id,
+        SectionLookup::Unavailable => return Ok(None),
+        SectionLookup::NotFound => {
+            let Some(timeout) = remaining_decoration_budget(deadline) else {
+                return Ok(None);
+            };
+            match io
+                .request_optional(
+                    "threadSection/create",
+                    serde_json::json!({"name": MAKA_SECTION_NAME}),
+                    timeout,
+                )
+                .await?
+            {
+                OptionalRpc::Ok(created) => {
+                    let Some(id) = created
+                        .pointer("/section/id")
+                        .or_else(|| created.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        return Ok(None);
+                    };
+                    id.to_owned()
+                }
+                OptionalRpc::Rejected(reason) => {
+                    tracing::debug!(%thread, %reason, "Codex rejected threadSection/create; re-checking existing sections");
+                    match find_maka_section(io, deadline).await? {
+                        SectionLookup::Found(id) => id,
+                        SectionLookup::NotFound | SectionLookup::Unavailable => return Ok(None),
+                    }
+                }
+                OptionalRpc::TimedOut => {
+                    tracing::debug!(%thread, "Codex threadSection/create timed out; skipping section assignment");
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    *cached = Some(section_id.clone());
+    Ok(Some((section_id, false)))
+}
+
+async fn assign_maka_section(
+    io: &mut Pipe,
+    thread: &str,
+    maka_section: &tokio::sync::Mutex<Option<String>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), Error> {
+    let Some((section_id, from_cache)) =
+        resolve_maka_section(io, thread, maka_section, None, deadline).await?
+    else {
+        return Ok(());
+    };
+    let Some(timeout) = remaining_decoration_budget(deadline) else {
+        return Ok(());
+    };
+    match io
+        .request_optional(
+            "thread/section/move",
+            serde_json::json!({"threadId": thread, "sectionId": section_id}),
+            timeout,
+        )
+        .await?
+    {
+        OptionalRpc::Ok(_) => return Ok(()),
+        OptionalRpc::Rejected(reason) if from_cache => {
+            tracing::debug!(%thread, %reason, "Codex rejected cached Maka section move; refreshing section");
+        }
+        OptionalRpc::Rejected(reason) => {
+            tracing::debug!(%thread, %reason, "Codex rejected thread/section/move; continuing");
+            return Ok(());
+        }
+        OptionalRpc::TimedOut => {
+            tracing::debug!(%thread, "Codex thread/section/move timed out; continuing");
+            return Ok(());
+        }
+    }
+    let Some((fresh_id, _)) =
+        resolve_maka_section(io, thread, maka_section, Some(&section_id), deadline).await?
+    else {
+        return Ok(());
+    };
+    let Some(timeout) = remaining_decoration_budget(deadline) else {
+        return Ok(());
+    };
+    match io
+        .request_optional(
+            "thread/section/move",
+            serde_json::json!({"threadId": thread, "sectionId": fresh_id}),
+            timeout,
+        )
+        .await?
+    {
+        OptionalRpc::Ok(_) => Ok(()),
+        OptionalRpc::Rejected(reason) => {
+            tracing::debug!(%thread, %reason, "Codex rejected refreshed thread/section/move; continuing");
+            Ok(())
+        }
+        OptionalRpc::TimedOut => {
+            tracing::debug!(%thread, "Codex refreshed thread/section/move timed out; continuing");
+            Ok(())
+        }
+    }
+}
+
 struct Sent {
     initialize: u64,
     thread: u64,
     turn: u64,
+    optional_setup: Vec<u64>,
     injected: Option<u64>,
     interrupted: Option<u64>,
     fresh_thread: bool,
@@ -827,16 +1152,64 @@ impl Sent {
             return Err(Error::Unknown);
         }
         let mut started = input.required().await?;
-        let injected = if started["method"] == "thread/inject_items" {
+        let mut optional_setup = Vec::new();
+        let mut injected = None;
+        if fresh_thread {
+            if started["method"] == "thread/name/set" {
+                if started["params"]["threadId"] != *thread {
+                    return Err(Error::Unknown);
+                }
+                optional_setup.push(request_id(&started, "thread/name/set")?);
+                started = input.required().await?;
+            }
+            let mut pre_move_count = 0usize;
+            while started["method"] == "thread/section/move" && pre_move_count < 2 {
+                if started["params"]["threadId"] != *thread {
+                    return Err(Error::Unknown);
+                }
+                pre_move_count += 1;
+                optional_setup.push(request_id(&started, "thread/section/move")?);
+                started = input.required().await?;
+            }
+            let mut list_count = 0usize;
+            if pre_move_count <= 1 {
+                while started["method"] == "threadSection/list" {
+                    list_count += 1;
+                    if list_count > MAX_SECTION_LIST_PAGES {
+                        return Err(Error::Unknown);
+                    }
+                    optional_setup.push(request_id(&started, "threadSection/list")?);
+                    started = input.required().await?;
+                }
+                if list_count > 0 && started["method"] == "threadSection/create" {
+                    optional_setup.push(request_id(&started, "threadSection/create")?);
+                    started = input.required().await?;
+                    let mut retry_list_count = 0usize;
+                    while started["method"] == "threadSection/list" {
+                        retry_list_count += 1;
+                        if retry_list_count > MAX_SECTION_LIST_PAGES {
+                            return Err(Error::Unknown);
+                        }
+                        optional_setup.push(request_id(&started, "threadSection/list")?);
+                        started = input.required().await?;
+                    }
+                }
+                if list_count > 0 && started["method"] == "thread/section/move" {
+                    if started["params"]["threadId"] != *thread {
+                        return Err(Error::Unknown);
+                    }
+                    optional_setup.push(request_id(&started, "thread/section/move")?);
+                    started = input.required().await?;
+                }
+            }
+        }
+        if started["method"] == "thread/inject_items" {
             if started["params"]["threadId"] != *thread {
                 return Err(Error::Unknown);
             }
-            let id = request_id(&started, "thread/inject_items")?;
+            injected = Some(request_id(&started, "thread/inject_items")?);
             started = input.required().await?;
-            Some(id)
-        } else {
-            None
-        };
+        }
         let start = request_id(&started, "turn/start")?;
         if started["params"]["threadId"] != *thread
             || started["params"]["approvalPolicy"] != "never"
@@ -861,6 +1234,7 @@ impl Sent {
             interrupted = Some(request_id(&control, "turn/interrupt")?);
         }
         let mut ids = vec![initialize, thread_request, start];
+        ids.extend(optional_setup.iter().copied());
         ids.extend(injected);
         ids.extend(interrupted);
         if ids
@@ -876,6 +1250,7 @@ impl Sent {
             initialize,
             thread: thread_request,
             turn: start,
+            optional_setup,
             injected,
             interrupted,
             fresh_thread,
@@ -928,17 +1303,34 @@ pub(super) async fn replay(
                 .get("id")
                 .and_then(Value::as_u64)
                 .ok_or(Error::Unknown)?;
-            if ![
-                Some(sent.initialize),
-                Some(sent.thread),
-                Some(sent.turn),
-                sent.injected,
-                sent.interrupted,
-            ]
-            .contains(&Some(id))
+            let is_optional = sent.optional_setup.contains(&id);
+            if (!is_optional
+                && ![
+                    Some(sent.initialize),
+                    Some(sent.thread),
+                    Some(sent.turn),
+                    sent.injected,
+                    sent.interrupted,
+                ]
+                .contains(&Some(id)))
                 || !acknowledged.insert(id)
             {
                 return Err(Error::Unknown);
+            }
+            if is_optional {
+                if event.get("error").is_some() {
+                    if event
+                        .pointer("/error/code")
+                        .and_then(Value::as_i64)
+                        .is_none()
+                        || string(&event, "/error/message").is_err()
+                    {
+                        return Err(Error::Unknown);
+                    }
+                } else if event.get("result").is_none() {
+                    return Err(Error::Unknown);
+                }
+                continue;
             }
             if id == sent.initialize
                 || id == sent.thread
@@ -1007,4 +1399,245 @@ pub(super) async fn replay(
         return Err(Error::Unknown);
     }
     outcome.ok_or(Error::Unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopSink;
+    impl OutputSink for NoopSink {
+        fn emit(&self, _output: Output) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn jsonl_stream(lines: &[Value]) -> replay::Stream {
+        use std::io::{Seek, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        for line in lines {
+            serde_json::to_writer(&mut file, line).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.flush().unwrap();
+        file.rewind().unwrap();
+        replay::Stream::new(file, CancellationToken::new(), CancellationToken::new())
+    }
+
+    fn test_request_and_binding(cwd: &str, thread: &str, turn: &str) -> (Request, NativeBinding) {
+        let request = Request {
+            task_id: maka_agent_facts::durable::ExternalTaskId::new(),
+            language: maka_agent_facts::language::Language::default(),
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: "session-1".into(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+                turn_id: "turn-1".into(),
+            },
+            conversation_key: "session-1".into(),
+            content: maka_agent_facts::input::MessageInput {
+                preparation: Vec::new(),
+                text: "hi".into(),
+                display_text: None,
+                attachments: None,
+                quotes: None,
+                directory_references: None,
+                inline_references: None,
+                stage_context: None,
+                turn_recommendations: None,
+            },
+            cwd: cwd.into(),
+            instructions: None,
+            settings: maka_agent_facts::executor::Settings {
+                model: None,
+                thinking_level: None,
+                runtime: Some("codex".into()),
+            },
+        };
+        let binding = NativeBinding {
+            adapter_version: CONTEXT_VERSION,
+            command_basis: "codex".into(),
+            resource: maka_process::isolated::Descriptor {
+                resource_ref: PathBuf::from(cwd),
+            },
+            snapshot: None,
+            task: NativeTask::Codex {
+                thread: thread.into(),
+                turn: turn.into(),
+            },
+        };
+        (request, binding)
+    }
+
+    #[tokio::test]
+    async fn replay_accepts_maka_name_and_section_setup_rpcs_and_rejections() {
+        let cwd = "/workspace/demo";
+        let thread = "thread-1";
+        let turn = "turn-1";
+        let (request, binding) = test_request_and_binding(cwd, thread, turn);
+
+        let sent_ok = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/name/set","params":{"threadId":thread,"name":"hi (Maka)"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"threadSection/list","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"threadSection/create","params":{"name":"Maka"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-1"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":7,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let recv_ok = vec![
+            serde_json::json!({"id":1,"result":{"userAgent":"maka/0.179.0"}}),
+            serde_json::json!({"id":2,"result":{"thread":{"id":thread},"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}}),
+            serde_json::json!({"id":3,"result":{}}),
+            serde_json::json!({"id":4,"result":{"data":[],"nextCursor":null}}),
+            serde_json::json!({"id":5,"result":{"section":{"id":"sec-1","name":"Maka"}}}),
+            serde_json::json!({"id":6,"result":{}}),
+            serde_json::json!({"id":7,"result":{"turn":{"id":turn}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
+        ];
+        let mut input = jsonl_stream(&sent_ok);
+        let mut stream = jsonl_stream(&recv_ok);
+        let outcome = replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Completed { .. }));
+
+        let sent_old = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/name/set","params":{"threadId":thread,"name":"hi (Maka)"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"threadSection/list","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let recv_old = vec![
+            serde_json::json!({"id":1,"result":{"userAgent":"maka/0.160.0"}}),
+            serde_json::json!({"id":2,"result":{"thread":{"id":thread},"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}}),
+            serde_json::json!({"id":3,"error":{"code":-32601,"message":"Method not found"}}),
+            serde_json::json!({"id":4,"error":{"code":-32601,"message":"Method not found"}}),
+            serde_json::json!({"id":5,"result":{"turn":{"id":turn}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
+        ];
+        let mut input = jsonl_stream(&sent_old);
+        let mut stream = jsonl_stream(&recv_old);
+        let outcome = replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Completed { .. }));
+
+        let sent_bad_name = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/name/set","params":{"threadId":"other-thread","name":"hi (Maka)"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let mut input = jsonl_stream(&sent_bad_name);
+        let mut stream = jsonl_stream(&recv_old);
+        assert!(
+            replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+                .await
+                .is_err()
+        );
+
+        let sent_resume_with_name = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/resume","params":{"threadId":thread,"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/name/set","params":{"threadId":thread,"name":"hi (Maka)"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let mut input = jsonl_stream(&sent_resume_with_name);
+        let mut stream = jsonl_stream(&recv_old);
+        assert!(
+            replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+                .await
+                .is_err()
+        );
+
+        let sent_legacy = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/inject_items","params":{"threadId":thread,"items":[]}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let recv_legacy = vec![
+            serde_json::json!({"id":1,"result":{"userAgent":"maka/0.179.0"}}),
+            serde_json::json!({"id":2,"result":{"thread":{"id":thread},"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}}),
+            serde_json::json!({"id":3,"result":{}}),
+            serde_json::json!({"id":4,"result":{"turn":{"id":turn}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
+        ];
+        let mut input = jsonl_stream(&sent_legacy);
+        let mut stream = jsonl_stream(&recv_legacy);
+        let outcome = replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Completed { .. }));
+
+        let sent_cached_and_timed_out = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/name/set","params":{"threadId":thread,"name":"hi (Maka)"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-1"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let recv_cached_and_timed_out = vec![
+            serde_json::json!({"id":1,"result":{"userAgent":"maka/0.179.0"}}),
+            serde_json::json!({"id":2,"result":{"thread":{"id":thread},"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}}),
+            serde_json::json!({"id":3,"result":{}}),
+            serde_json::json!({"id":5,"result":{"turn":{"id":turn}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
+        ];
+        let mut input = jsonl_stream(&sent_cached_and_timed_out);
+        let mut stream = jsonl_stream(&recv_cached_and_timed_out);
+        let outcome = replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Completed { .. }));
+
+        let sent_move_retry = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/name/set","params":{"threadId":thread,"name":"hi (Maka)"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-1"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-2"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let recv_move_retry = vec![
+            serde_json::json!({"id":1,"result":{"userAgent":"maka/0.179.0"}}),
+            serde_json::json!({"id":2,"result":{"thread":{"id":thread},"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}}),
+            serde_json::json!({"id":3,"result":{}}),
+            serde_json::json!({"id":4,"error":{"code":-32602,"message":"section not found"}}),
+            serde_json::json!({"id":5,"result":{}}),
+            serde_json::json!({"id":6,"result":{"turn":{"id":turn}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
+        ];
+        let mut input = jsonl_stream(&sent_move_retry);
+        let mut stream = jsonl_stream(&recv_move_retry);
+        let outcome = replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Completed { .. }));
+
+        let sent_three_moves = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-1"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-2"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-3"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let mut input = jsonl_stream(&sent_three_moves);
+        let mut stream = jsonl_stream(&recv_move_retry);
+        assert!(
+            replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+                .await
+                .is_err()
+        );
+    }
 }

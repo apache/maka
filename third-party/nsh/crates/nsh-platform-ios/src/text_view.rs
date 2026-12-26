@@ -5,8 +5,8 @@ use nsh_core::{
     transition::{Recolor, TextColor},
 };
 use nsh_platform_apple::core_text::{
-    decoration_key, is_attachment_run, run_visual_span, strikethrough_key, stroke_decoration,
-    underline_key,
+    RunUnderline, decoration_key, is_attachment_run, line_underlines, run_visual_span,
+    strikethrough_key, stroke_decoration, stroke_underline, underline_key,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -15,8 +15,8 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{
-    CFArray, CFDictionary, CFIndex, CFNumber, CFRange, CFString, CFType, CGAffineTransform,
-    CGFloat, CGPoint, CGRect, CGSize,
+    CFArray, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString, CFType,
+    CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext};
 use objc2_core_text::{CTFont, CTRun, kCTBaselineOffsetAttributeName, kCTFontAttributeName};
@@ -38,9 +38,29 @@ use crate::{
     text_selection::{self, Selection},
 };
 
-/// Draws the decoration lines CoreText does not: strikethroughs, and
-/// underlines with a style, thickness or offset (y-up text space).
+/// A run's decoration lines, which [`draw_decorations`] draws once it has
+/// the line's all.
+struct DecorationPiece {
+    /// The run's decoration attributes (style, thickness and offset), and
+    /// its strikethrough's and its underline's color: the runs of a span's
+    /// text in several fonts have the same, and side by side they make one
+    /// line.
+    decoration: Option<CFRetained<CFType>>,
+    /// Where its strikethrough and its underline go (y-up), if drawn.
+    strike: Option<(CFRetained<CGColor>, CGFloat)>,
+    /// With the line's underline (`line_underlines`), whose style,
+    /// thickness and length it draws.
+    under: Option<(CFRetained<CGColor>, CGFloat, RunUnderline)>,
+    x: CGFloat,
+    width: CGFloat,
+    style: i32,
+    thickness: CGFloat,
+}
+
+/// Draws the decoration lines: strikethroughs and underlines (y-up text
+/// space).
 fn draw_decorations(cx: &CGContext, line: &LaidLine) {
+    let mut pieces = Vec::new();
     let mut positions = Vec::new();
     let whole = CFRange {
         location: 0,
@@ -49,6 +69,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
     // SAFETY: the line's own run array (of CTRuns) and their attribute
     // dictionaries, whose values have the types set by the text engine.
     unsafe {
+        let underlines = line_underlines(&line.line);
         let runs = line.line.glyph_runs();
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
@@ -72,9 +93,12 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             else {
                 continue;
             };
-            let (mut style, mut thickness, mut offset) = (0, 0.0, CGFloat::NAN);
-            if let Some(d) = attributes
-                .get(decoration_key())
+            // The strikethrough's style and thickness; an underline's
+            // come with it.
+            let (mut style, mut thickness) = (0, 0.0);
+            let decoration = attributes.get(decoration_key());
+            if let Some(d) = decoration
+                .clone()
                 .and_then(|d| d.downcast::<CFArray>().ok())
             {
                 let n = |i: CFIndex| {
@@ -84,7 +108,6 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 };
                 style = n(0) as i32;
                 thickness = n(1);
-                offset = n(2);
             }
             if thickness <= 0.0 {
                 thickness = font.underline_thickness().max(1.0);
@@ -98,30 +121,63 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             let Some((left, width)) = run_visual_span(run, whole, &mut positions) else {
                 continue;
             };
-            let x = line.origin.x + left;
+            let mut piece = DecorationPiece {
+                decoration,
+                strike: None,
+                under: None,
+                x: line.origin.x + left,
+                width,
+                style,
+                thickness,
+            };
             if let Some(color) = strike {
-                let y = line.origin.y + shift + font.x_height() / 2.0;
-                stroke_decoration(cx, &color, style, x, y, width, thickness);
+                piece.strike = Some((color, line.origin.y + shift + font.x_height() / 2.0));
             }
-            if let Some(color) = under {
-                // Below the baseline: the font's position, or the offset.
-                let below = if offset.is_nan() {
-                    -font.underline_position()
-                } else {
-                    offset + thickness / 2.0
-                };
-                stroke_decoration(
-                    cx,
-                    &color,
-                    style,
-                    x,
-                    line.origin.y + shift - below,
-                    width,
-                    thickness,
-                );
+            // Below the baseline: the browser's position, or the offset
+            // (`line_underlines`).
+            if let Some((color, u)) = under.zip(underlines.get(i as usize).copied().flatten()) {
+                piece.under = Some((color, line.origin.y + u.shift - u.below, u));
             }
+            pieces.push(piece);
         }
     }
+    nsh_core::decoration_strokes(
+        &pieces,
+        |p| {
+            let colors = (
+                p.strike.as_ref().map(|s| &*s.0),
+                p.under.as_ref().map(|u| &*u.0),
+            );
+            let extend = p.under.as_ref().map_or(0.0, |u| u.2.extend);
+            let (left, right) = (p.x as f32, (p.x + p.width + extend) as f32);
+            (
+                (p.decoration.as_deref(), colors),
+                Points(left),
+                Points(right),
+            )
+        },
+        |run, left, right| {
+            let extent = (CGFloat::from(left.0), CGFloat::from((right - left).0));
+            // The strikethrough's line ends with the text: the underline's
+            // `extend` is not its.
+            let strike_right = run
+                .iter()
+                .map(|p| p.x + p.width)
+                .fold(CGFloat::MIN, CGFloat::max);
+            let strike_extent = (extent.0, strike_right - extent.0);
+            for p in run {
+                if let Some((color, y)) = &p.strike {
+                    let (w, t) = (p.width, p.thickness);
+                    stroke_decoration(cx, color, p.style, p.x, *y, w, t, strike_extent);
+                }
+                if let Some((color, y, u)) = &p.under {
+                    let width = p.width + u.extend;
+                    let at = (p.x, *y, width, u.thickness);
+                    stroke_underline(cx, color, u.style, at, extent, &line.line, line.origin);
+                }
+            }
+        },
+    );
 }
 
 /// Clips `cx` to all but the hidden runs of `line` (y-up text space), if
@@ -188,6 +244,9 @@ pub(crate) struct TextViewIvars {
     /// The part a selectable view selected (UTF-16 offsets) and its
     /// highlight (`selectable_view.rs`).
     area_highlight: std::cell::Cell<Option<((usize, usize), nsh_core::Color)>>,
+    /// `backgroundClip: "text"`: the view's background color and gradients
+    /// (top first), painted inside the glyphs instead of the box.
+    clipped_background: RefCell<Option<(nsh_core::Color, Vec<nsh_core::Gradient>)>>,
     /// The parts VoiceOver reads one by one, made when it asks
     /// (`text_access.rs`).
     pub(crate) access: RefCell<Option<std::rc::Rc<crate::text_access::Snapshot>>>,
@@ -323,6 +382,16 @@ define_class!(
             if len > 0 {
                 self.change_selection(Some((0, len)));
             }
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let became: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if became {
+                self.start_selection();
+            }
+            became
         }
 
         #[unsafe(method(resignFirstResponder))]
@@ -612,6 +681,26 @@ impl TextView {
         }
     }
 
+    /// Sets the background `backgroundClip: "text"` paints inside its
+    /// glyphs (color and gradients, top first), or none.
+    pub(crate) fn set_clipped_background(
+        &self,
+        background: Option<(nsh_core::Color, &[nsh_core::Gradient])>,
+    ) {
+        let mut current = self.ivars().clipped_background.borrow_mut();
+        let same = match (&*current, background) {
+            (None, None) => true,
+            (Some((c, g)), Some((nc, ng))) => *c == nc && g[..] == *ng,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        *current = background.map(|(c, g)| (c, g.to_vec()));
+        drop(current);
+        self.setNeedsDisplay();
+    }
+
     /// The content shown.
     pub(crate) fn text(&self) -> Option<Arc<AttributedText>> {
         self.ivars().text.borrow().clone()
@@ -670,20 +759,51 @@ impl TextView {
     /// (`content` wider than the view) in a layer as wide as it, so it shows
     /// past the box as `overflow` is visible; back in the view's own
     /// backing store once it fits.
+    ///
+    /// A wrapping text a selectable view highlights draws there too when
+    /// its lines hang whitespace past the box, so the highlight of a space
+    /// a line wrapped at shows (DiffView's soft-wrapped parts, #6110):
+    /// unhighlighted, that whitespace draws nothing.
     fn sync_overflow(&self) {
         let reach = {
             let text = self.ivars().text.borrow();
             let layout = self.ivars().layout.borrow();
+            let highlighted = self.has_area_highlight();
             match (text.as_ref(), layout.as_ref()) {
                 (Some(t), Some((_, content))) if t.no_wrap => Some((
                     (content.origin.x.0 + content.size.width.0) as CGFloat,
                     (content.origin.y.0 + content.size.height.0) as CGFloat,
                 )),
+                (Some(_), Some((layout, content))) if highlighted => {
+                    layout.downcast::<CoreTextLayout>().map(|l| {
+                        (
+                            content.origin.x.0 as CGFloat + l.hanging_reach(),
+                            (content.origin.y.0 + content.size.height.0) as CGFloat,
+                        )
+                    })
+                }
                 _ => None,
             }
         };
         let size = self.bounds().size;
-        let Some((width, height)) = reach.filter(|(w, _)| w.ceil() > size.width) else {
+        // Underlines can reach under a box sized to its text: drawn there too, as a browser draws decorations
+        // outside the box (`overflow-hidden` still clips them).
+        let under = {
+            let layout = self.ivars().layout.borrow();
+            layout.as_ref().map_or(0.0, |(layout, content)| {
+                layout
+                    .downcast::<CoreTextLayout>()
+                    .filter(|l| l.underline_bottom > 0.0)
+                    .map_or(0.0, |l| content.origin.y.0 as CGFloat + l.underline_bottom)
+            })
+        };
+        let tall = under.ceil() > size.height;
+        let reach = match reach {
+            Some((w, h)) => Some((w, h.max(under))),
+            None if tall => Some((size.width, under)),
+            None => None,
+        };
+        let Some((width, height)) = reach.filter(|(w, _)| w.ceil() > size.width || tall) else {
             if let Some((layer, _)) = self.ivars().overflow.borrow_mut().take() {
                 layer.removeFromSuperlayer();
             }
@@ -691,7 +811,7 @@ impl TextView {
         };
         let frame = CGRect::new(
             CGPoint::new(0.0, 0.0),
-            CGSize::new(width.ceil(), size.height.max(height.ceil())),
+            CGSize::new(width.ceil().max(size.width), size.height.max(height.ceil())),
         );
         let mut overflow = self.ivars().overflow.borrow_mut();
         let (layer, _) = overflow.get_or_insert_with(|| {
@@ -762,10 +882,18 @@ impl TextView {
         }
     }
 
+    pub(crate) fn has_area_highlight(&self) -> bool {
+        self.ivars()
+            .area_highlight
+            .get()
+            .is_some_and(|((a, b), _)| a < b)
+    }
+
     /// Highlights a UTF-16 range in a color (the text's part of a
     /// selectable view's selection), or nothing.
     pub(crate) fn set_area_highlight(&self, highlight: Option<((usize, usize), nsh_core::Color)>) {
         if self.ivars().area_highlight.replace(highlight) != highlight {
+            self.sync_overflow();
             self.setNeedsDisplay();
         }
     }
@@ -852,6 +980,19 @@ impl TextView {
         {
             crate::text::draw_backgrounds(cx, t, text, *content);
         }
+        if let Some((background, gradients)) = &*self.ivars().clipped_background.borrow()
+            && let Some(attributed) = &*self.ivars().text.borrow()
+        {
+            paint_clipped_background(
+                cx,
+                attributed,
+                text,
+                *content,
+                *background,
+                gradients,
+                self.bounds().size,
+            );
+        }
         if let Some(((a, b), color)) = self.ivars().area_highlight.get() {
             CGContext::set_fill_color_with_color(c, crate::decor::cg_color(color).as_deref());
             for (rect, ..) in self.range_rects(a, b) {
@@ -930,4 +1071,30 @@ impl TextView {
         }
         CGContext::restore_g_state(c);
     }
+}
+
+/// `backgroundClip: "text"`: paints the view's background (a box of
+/// `size`) inside the glyphs of `text`, laid out in `content`, under them.
+fn paint_clipped_background(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &CoreTextLayout,
+    content: Bounds<Points>,
+    background: nsh_core::Color,
+    gradients: &[nsh_core::Gradient],
+    size: CGSize,
+) {
+    use nsh_platform_apple::background_clip;
+    let space = background_clip::text_to_view(CGRect::new(
+        CGPoint::new(content.origin.x.0 as CGFloat, content.origin.y.0 as CGFloat),
+        CGSize::new(
+            content.size.width.0 as CGFloat,
+            content.size.height.0 as CGFloat,
+        ),
+    ));
+    let glyphs = objc2_core_graphics::CGMutablePath::new();
+    for line in &text.lines {
+        background_clip::add_line_glyphs(&glyphs, attributed, &line.line, line.origin, space);
+    }
+    background_clip::paint(cx, &glyphs, background, gradients, size);
 }

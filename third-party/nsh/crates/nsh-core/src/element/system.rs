@@ -34,7 +34,7 @@ pub(crate) fn started_task(work: impl Future<Output = ()> + 'static) -> super::T
     })
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The task start that just ran is a listener's ([`listener_task`]):
     /// set as it returns, read and cleared right after by the core that
     /// ran it ([`take_listens`]), on the same thread in the same call. The
@@ -108,6 +108,10 @@ pub struct System {
     /// [`Core::app_url_cell`](crate::Core::app_url_cell)).
     #[doc(hidden)]
     pub app_url: crate::url_scheme::AppUrlCell,
+    /// The engine's shared media session snapshot (`MediaSession`,
+    /// [`Core::media_session_cell`](crate::Core::media_session_cell)).
+    #[doc(hidden)]
+    pub media_session: crate::media_session::MediaSessionCell,
     /// What `//` media sources resolve against, the page's URL on the web
     /// ([`Access::media_url`]); `None`: such a source names no URL.
     pub base_url: Option<Arc<str>>,
@@ -142,6 +146,7 @@ impl System {
             refuse_connections: None,
             updater: None,
             app_url: Default::default(),
+            media_session: Default::default(),
             base_url: None,
         }
     }
@@ -210,6 +215,15 @@ impl System {
     #[doc(hidden)]
     pub fn with_app_url(mut self, app_url: crate::url_scheme::AppUrlCell) -> Self {
         self.app_url = app_url;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_media_session(
+        mut self,
+        media_session: crate::media_session::MediaSessionCell,
+    ) -> Self {
+        self.media_session = media_session;
         self
     }
 
@@ -671,6 +685,13 @@ pub mod codes {
     /// The embedding app answered a `host.call` with an error (its handler
     /// failed, or it handles no such name); the message is the host's.
     pub const HOST_ERROR: &str = "ERR_NSH_HOST_ERROR";
+    /// The updater has no downloaded archive for the selected app update
+    /// or no downloaded package to restart into.
+    pub const UPDATE_NOT_DOWNLOADED: &str = "ERR_NSH_UPDATE_NOT_DOWNLOADED";
+    /// Android's "Install unknown apps" permission (`REQUEST_INSTALL_PACKAGES`)
+    /// was not granted, so the downloaded APK could not be handed to the
+    /// system package installer.
+    pub const UPDATE_PERMISSION_REQUIRED: &str = "ERR_NSH_UPDATE_PERMISSION_REQUIRED";
     /// A web view's script failed: it threw, its Promise rejected, its
     /// result is not JSON, or the page runs no scripts (`evaluate`).
     pub const WEBVIEW_SCRIPT: &str = "ERR_NSH_WEBVIEW_SCRIPT";
@@ -719,6 +740,10 @@ pub fn io_code(error: &std::io::Error) -> Option<&'static str> {
     use std::io::ErrorKind as K;
     #[cfg(unix)]
     if let Some(code) = error.raw_os_error().and_then(errno_name) {
+        return Some(code);
+    }
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error().and_then(win32_error_name) {
         return Some(code);
     }
     Some(match error.kind() {
@@ -776,6 +801,7 @@ fn errno_name(errno: i32) -> Option<&'static str> {
         (libc::EBADF, "EBADF"),
         (libc::EBUSY, "EBUSY"),
         (libc::EINVAL, "EINVAL"),
+        (libc::EIO, "EIO"),
         (libc::EMFILE, "EMFILE"),
         (libc::ENFILE, "ENFILE"),
         (libc::ENOSPC, "ENOSPC"),
@@ -793,6 +819,54 @@ fn errno_name(errno: i32) -> Option<&'static str> {
         .iter()
         .find(|(n, _)| *n == errno)
         .map(|(_, name)| *name)
+}
+
+/// The Node name of Windows error code `error`, for the ones a file, process
+/// or socket call gives that no matched [`std::io::ErrorKind`] names (`ELOOP`,
+/// `EMFILE`, `EBADF`, `ENOEXEC`, sharing violations, `EPERM`).
+#[cfg(windows)]
+fn win32_error_name(error: i32) -> Option<&'static str> {
+    use windows_sys::Win32::{Foundation as F, Networking::WinSock as W};
+
+    let code = u32::try_from(error).ok()?;
+    Some(match code {
+        F::ERROR_CANT_RESOLVE_FILENAME => "ELOOP",
+        F::ERROR_TOO_MANY_OPEN_FILES | F::ERROR_NO_MORE_SEARCH_HANDLES => "EMFILE",
+        F::ERROR_INVALID_HANDLE => "EBADF",
+        F::ERROR_BAD_EXE_FORMAT
+        | F::ERROR_INVALID_EXE_SIGNATURE
+        | F::ERROR_EXE_MARKED_INVALID
+        | F::ERROR_EXE_MACHINE_TYPE_MISMATCH => "ENOEXEC",
+        F::ERROR_SHARING_VIOLATION
+        | F::ERROR_LOCK_VIOLATION
+        | F::ERROR_CURRENT_DIRECTORY
+        | F::ERROR_DRIVE_LOCKED
+        | F::ERROR_BUSY_DRIVE
+        | F::ERROR_PIPE_BUSY
+        | F::ERROR_OPEN_FILES
+        | F::ERROR_ACTIVE_CONNECTIONS
+        | F::ERROR_DEVICE_IN_USE => "EBUSY",
+        F::ERROR_PRIVILEGE_NOT_HELD | F::ERROR_CANNOT_MAKE | F::ERROR_NOT_OWNER => "EPERM",
+        F::ERROR_INVALID_ACCESS | F::ERROR_NETWORK_ACCESS_DENIED | F::ERROR_CANT_ACCESS_FILE => {
+            "EACCES"
+        }
+        F::ERROR_NO_MORE_FILES
+        | F::ERROR_MOD_NOT_FOUND
+        | F::ERROR_PROC_NOT_FOUND
+        | F::ERROR_ENVVAR_NOT_FOUND => "ENOENT",
+        F::ERROR_PIPE_NOT_CONNECTED => "EPIPE",
+        F::ERROR_NOT_SUPPORTED | F::ERROR_SYMLINK_NOT_SUPPORTED => "ENOTSUP",
+        F::ERROR_FILE_INVALID => "ENXIO",
+        _ => match error {
+            W::WSAELOOP => "ELOOP",
+            W::WSAEMFILE => "EMFILE",
+            W::WSAEBADF => "EBADF",
+            W::WSAENAMETOOLONG => "ENAMETOOLONG",
+            W::WSAEOPNOTSUPP => "ENOTSUP",
+            W::WSAEINTR => "EINTR",
+            _ => return None,
+        },
+    })
 }
 
 /// What an `Err` of a synchronous call throws: an `Error` with its message
@@ -1010,6 +1084,13 @@ mod tests {
             io_code(&std::io::Error::from_raw_os_error(libc::ELOOP)),
             Some("ELOOP")
         );
+        #[cfg(windows)]
+        assert_eq!(
+            io_code(&std::io::Error::from_raw_os_error(
+                windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME as i32
+            )),
+            Some("ELOOP")
+        );
         assert_eq!(io_code(&std::io::Error::other("x")), None);
         let error = JsError::Type("denied".into())
             .with_code("EPERM")
@@ -1062,5 +1143,109 @@ mod tests {
         assert_eq!(quotas.held("bytes"), 24);
         drop(b);
         assert!(quotas.reserve("bytes", 64, 64).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_raw_os_errors_map_to_node_codes() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use windows_sys::Win32::{Foundation as F, Networking::WinSock as W};
+
+        use super::io_code;
+
+        let win32_cases = [
+            (F::ERROR_CANT_RESOLVE_FILENAME, "ELOOP"),
+            (F::ERROR_TOO_MANY_OPEN_FILES, "EMFILE"),
+            (F::ERROR_NO_MORE_SEARCH_HANDLES, "EMFILE"),
+            (F::ERROR_INVALID_HANDLE, "EBADF"),
+            (F::ERROR_BAD_EXE_FORMAT, "ENOEXEC"),
+            (F::ERROR_INVALID_EXE_SIGNATURE, "ENOEXEC"),
+            (F::ERROR_EXE_MARKED_INVALID, "ENOEXEC"),
+            (F::ERROR_EXE_MACHINE_TYPE_MISMATCH, "ENOEXEC"),
+            (F::ERROR_SHARING_VIOLATION, "EBUSY"),
+            (F::ERROR_LOCK_VIOLATION, "EBUSY"),
+            (F::ERROR_CURRENT_DIRECTORY, "EBUSY"),
+            (F::ERROR_DRIVE_LOCKED, "EBUSY"),
+            (F::ERROR_BUSY_DRIVE, "EBUSY"),
+            (F::ERROR_PIPE_BUSY, "EBUSY"),
+            (F::ERROR_OPEN_FILES, "EBUSY"),
+            (F::ERROR_ACTIVE_CONNECTIONS, "EBUSY"),
+            (F::ERROR_DEVICE_IN_USE, "EBUSY"),
+            (F::ERROR_PRIVILEGE_NOT_HELD, "EPERM"),
+            (F::ERROR_CANNOT_MAKE, "EPERM"),
+            (F::ERROR_NOT_OWNER, "EPERM"),
+            (F::ERROR_INVALID_ACCESS, "EACCES"),
+            (F::ERROR_NETWORK_ACCESS_DENIED, "EACCES"),
+            (F::ERROR_CANT_ACCESS_FILE, "EACCES"),
+            // Standard `ErrorKind::PermissionDenied` mapping stays `EACCES`.
+            (F::ERROR_ACCESS_DENIED, "EACCES"),
+            (F::ERROR_NO_MORE_FILES, "ENOENT"),
+            (F::ERROR_MOD_NOT_FOUND, "ENOENT"),
+            (F::ERROR_PROC_NOT_FOUND, "ENOENT"),
+            (F::ERROR_ENVVAR_NOT_FOUND, "ENOENT"),
+            (F::ERROR_PIPE_NOT_CONNECTED, "EPIPE"),
+            (F::ERROR_NOT_SUPPORTED, "ENOTSUP"),
+            (F::ERROR_SYMLINK_NOT_SUPPORTED, "ENOTSUP"),
+            (F::ERROR_FILE_INVALID, "ENXIO"),
+        ];
+        for (raw, expected) in win32_cases {
+            let error = std::io::Error::from_raw_os_error(raw as i32);
+            assert_eq!(io_code(&error), Some(expected), "win32 code {raw}");
+        }
+
+        let wsa_cases = [
+            (W::WSAELOOP, "ELOOP"),
+            (W::WSAEMFILE, "EMFILE"),
+            (W::WSAEBADF, "EBADF"),
+            (W::WSAENAMETOOLONG, "ENAMETOOLONG"),
+            (W::WSAEOPNOTSUPP, "ENOTSUP"),
+            (W::WSAEINTR, "EINTR"),
+        ];
+        for (raw, expected) in wsa_cases {
+            let error = std::io::Error::from_raw_os_error(raw);
+            assert_eq!(io_code(&error), Some(expected), "wsa code {raw}");
+        }
+
+        assert_eq!(io_code(&std::io::Error::from_raw_os_error(-1)), None);
+        assert_eq!(io_code(&std::io::Error::from_raw_os_error(999_999)), None);
+
+        // Real OS sharing violation (`ERROR_SHARING_VIOLATION` -> `EBUSY`).
+        let pid = std::process::id();
+        let locked_path = std::env::temp_dir().join(format!("nsh-io-code-busy-{pid}.tmp"));
+        let locked = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        let busy_err = std::fs::File::open(&locked_path).unwrap_err();
+        drop(locked);
+        let _ = std::fs::remove_file(&locked_path);
+        assert_eq!(
+            busy_err.raw_os_error(),
+            Some(F::ERROR_SHARING_VIOLATION as i32)
+        );
+        assert_eq!(io_code(&busy_err), Some("EBUSY"));
+
+        // Real OS bad executable (`ERROR_BAD_EXE_FORMAT` or
+        // `ERROR_EXE_MACHINE_TYPE_MISMATCH` -> `ENOEXEC`).
+        let bad_exe = std::env::temp_dir().join(format!("nsh-io-code-bad-{pid}.exe"));
+        std::fs::write(&bad_exe, b"not a valid pe\n").unwrap();
+        let exec_err = std::process::Command::new(&bad_exe).spawn().unwrap_err();
+        let _ = std::fs::remove_file(&bad_exe);
+        assert!(
+            matches!(
+                exec_err.raw_os_error(),
+                Some(code)
+                    if code == F::ERROR_BAD_EXE_FORMAT as i32
+                        || code == F::ERROR_EXE_MACHINE_TYPE_MISMATCH as i32
+            ),
+            "unexpected raw os error: {:?}",
+            exec_err.raw_os_error()
+        );
+        assert_eq!(io_code(&exec_err), Some("ENOEXEC"));
     }
 }

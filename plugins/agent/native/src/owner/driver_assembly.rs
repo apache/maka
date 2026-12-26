@@ -20,7 +20,7 @@ use super::*;
 use maka_agent_authority::permissions::Access;
 use maka_agent_engine::{DriverExit, cleanup::Evidence};
 use maka_agent_facts::durable::*;
-use maka_agent_facts::execution::ToolMode;
+use maka_agent_facts::execution::{CodeLanguage, ToolMode};
 use maka_agent_state::fold::RunView;
 use serde::de::DeserializeOwned;
 
@@ -333,6 +333,7 @@ impl Owner {
         let catalog = live_tools.excluding(&excluded);
         let always_visible: Vec<_> = [
             bot::SEND_USER,
+            bot::DISMISS_CHOICE,
             bot::SLEEP,
             super::image_generation::NAME,
             super::video_view::NAME,
@@ -364,12 +365,16 @@ impl Owner {
                     claim.clone(),
                     stage.clone(),
                     diagnostic.clone(),
+                    &self.revision.activation,
                     UnixMillis(now().try_into().expect("Unix milliseconds")),
                 )
                 .await
             {
-                Err(RunError::PublicationUncertain { publication, .. }) => {
-                    publication.reconcile(&state).await?;
+                Err(RunError::PublicationUncertain {
+                    publication,
+                    source,
+                }) => {
+                    engine.settle_publication(&publication, Err(source)).await?;
                 }
                 result => return result,
             }
@@ -393,8 +398,15 @@ impl Owner {
             let current = match self.mutable_session(&view.spec.session_id).await {
                 Ok(current) => current,
                 Err(error) => {
-                    return self.unavailable_current(self.durable.clone(), claim, &view.spec.session_id, AuthorityStage::CurrentSession, error)
+                    let cleanup = super::cleanup_driver::CleanupStore::acquire(self, &view.spec.session_id).await;
+                    let result = self.unavailable_current(cleanup.store(), claim, &view.spec.session_id, AuthorityStage::CurrentSession, error)
                         .await;
+                    if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
+                        self.retain_pending_cleanup(&view.spec.session_id, cleanup, (**publication).clone()).await;
+                    } else {
+                        cleanup.finish();
+                    }
+                    return result;
                 }
             };
             let scope = match self
@@ -403,8 +415,15 @@ impl Owner {
             {
                 Ok(scope) => scope,
                 Err(error) => {
-                    return self.unavailable_current(self.durable.clone(), claim, &view.spec.session_id, AuthorityStage::WorkspaceScope, error.to_string())
+                    let cleanup = super::cleanup_driver::CleanupStore::acquire(self, &view.spec.session_id).await;
+                    let result = self.unavailable_current(cleanup.store(), claim, &view.spec.session_id, AuthorityStage::WorkspaceScope, error.to_string())
                         .await;
+                    if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
+                        self.retain_pending_cleanup(&view.spec.session_id, cleanup, (**publication).clone()).await;
+                    } else {
+                        cleanup.finish();
+                    }
+                    return result;
                 }
             };
             let (lease, effects) = scope.accept(cancellation.clone());
@@ -419,7 +438,8 @@ impl Owner {
             // Preserve the physical lease even if data preparation fails before the driver starts.
             // Pin the driver phase once per run so its reconciliation state is not carried
             // inline through the cleanup and queue futures during history replay.
-            let result = Box::pin(async {
+            let result = box_future(|| async {
+                let setup = box_future(|| async {
                 let access = self.run_access(Arc::new(view.spec.clone()), claim.clone(), &lease).map_err(RunError::InvalidInput)?;
                 let _progress = current.configuration.parent_session_id.as_deref().map(|parent| {
                     let run = worker_progress::Run::new(self.progress.group(parent), access.execution().clone());
@@ -444,7 +464,7 @@ impl Owner {
                 let (preview_sender, preview) = tokio::sync::watch::channel(None);
                 let mut original_external_effects = None;
                 let work_cancellation = cancellation.child_token();
-                let language = basis.model.as_ref().map(|model| model.code_language).unwrap_or_default();
+                let language = basis.model.as_ref().map_or(CodeLanguage::JavaScript, |model| model.code_language);
                 let mode = basis.model.as_ref().map(|model| model.tool_mode).unwrap_or_default();
                 let uses_maka_tools = basis.model.is_some() || basis.executor.as_ref().is_some_and(|executor| executor.selection.executor == "external");
                 let cells_enabled = uses_maka_tools && mode == ToolMode::CodeMode;
@@ -488,8 +508,8 @@ impl Owner {
                     }
                     (None, Some(accepted)) => {
                         preflight_cells = cells.clone();
-                        if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view, cells.as_deref()).await? {
-                            return Ok(exit);
+                        if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view).await? {
+                            return Ok(std::ops::ControlFlow::Break(exit));
                         }
                         let mut backend = match self.executors.restore(accepted) {
                             Ok(backend) => backend,
@@ -528,7 +548,7 @@ impl Owner {
                                     if matches!(&exit, DriverExit::Terminal { .. }) {
                                         self.wake_notify.notify_one();
                                     }
-                                    return Ok(exit);
+                                    return Ok(std::ops::ControlFlow::Break(exit));
                                 }
                                 preflight_stage = Some(AuthorityStage::BackendScope);
                                 return Err(RunError::InvalidInput(error.to_string()));
@@ -538,16 +558,20 @@ impl Owner {
                         let effects = driver_external_effects::NativeExternalEffects::new(self.clone(), access.clone(), claim.clone(), cleanup.clone(), workers.clone(), cells.clone())?;
                         original_external_effects = Some(effects.clone());
                         if accepted.selection.executor == "external" {
-                            let current = access.live_configuration().await?;
-                            let tools = super::access::RunAccess::select_live_tools(&catalog, &current, view.spec.tool_discovery);
-                            let loaded = maka_tools::availability::LoadedTools::new(state.cells().reader(
-                                view.spec.session_id.clone(), tokio::runtime::Handle::current(),
-                            ));
-                            backend.bind_host_tools(crate::executor::external::HostTools {
-                                availability: maka_tools::availability::Availability::new(tools, loaded),
-                                code_language: language,
-                                effects: Arc::new(effects),
-                            });
+                            if view.external.as_ref().is_some_and(|task| task.admitted) {
+                                access.observation_configuration().await?;
+                            } else {
+                                let current = access.live_configuration().await?;
+                                let tools = super::access::RunAccess::select_live_tools(&catalog, &current, view.spec.tool_discovery);
+                                let loaded = maka_tools::availability::LoadedTools::new(state.cells().reader(
+                                    view.spec.session_id.clone(), tokio::runtime::Handle::current(),
+                                ));
+                                backend.bind_host_tools(crate::executor::external::HostTools {
+                                    availability: maka_tools::availability::Availability::new(tools, loaded),
+                                    code_language: language,
+                                    effects: Arc::new(effects),
+                                });
+                            }
                         }
                         let inputs = driver_executor_inputs::NativeInputs::new(self.clone(), access.clone(), claim.clone()).map_err(|error| RunError::InvalidInput(error.to_string()))?;
                         let instructions: Option<SystemPrompt> = self.run_content(view.run, &view.spec.system_prompt).await?;
@@ -598,6 +622,13 @@ impl Owner {
                     self.title_after_message(access.execution().clone(), access.custody().clone());
                 }
                 preflight_stage = None;
+                Ok::<_, RunError>(std::ops::ControlFlow::Continue((state, driver, _progress)))
+                })
+                .await?;
+                let (state, driver, _progress) = match setup {
+                    std::ops::ControlFlow::Break(exit) => return Ok(exit),
+                    std::ops::ControlFlow::Continue(ready) => ready,
+                };
                 let engine = Engine::new(state.clone());
                 let mut changes = state.subscribe()?;
                 let mut model_changes = match &driver.backend {
@@ -619,15 +650,36 @@ impl Owner {
                         && let Err(error) = model.original_cleanup.reconcile_pending().await {
                             tracing::error!(run = %view.run, %error, "Original model cleanup publication remains unresolved");
                         }
-                    let driven = Box::pin(engine.drive(claim.clone(), driver.clone(), cancellation.clone())).await;
+                    let driven = box_future(|| engine.drive(claim.clone(), driver.clone(), cancellation.clone())).await;
                     match driven {
-                        Err(RunError::PublicationUncertain { publication, .. }) => {
-                            if let Err(source) = publication.reconcile(&state).await {
-                                break match source.underlying() {
-                                    maka_event_log::StoreError::EventConflict
-                                    | maka_event_log::StoreError::InvalidTransition(_) => Err(source.into()),
-                                    _ => Err(RunError::PublicationUncertain { publication, source }),
-                                };
+                        Err(RunError::PublicationUncertain { publication, source }) => {
+                            if driver.holds_pending_publication(&publication).await {
+                                break Err(RunError::PublicationUncertain { publication, source });
+                            }
+                            match engine.settle_pending(&publication).await {
+                                Ok(_) => {}
+                                Err(RunError::PublicationUncertain { source, .. }) => {
+                                    break Err(RunError::PublicationUncertain {
+                                        publication,
+                                        source,
+                                    });
+                                }
+                                Err(RunError::Store(source))
+                                    if matches!(
+                                        source.underlying(),
+                                        maka_event_log::StoreError::EventConflict
+                                            | maka_event_log::StoreError::InvalidTransition(_)
+                                    ) =>
+                                {
+                                    break Err(RunError::Store(source));
+                                }
+                                Err(RunError::Store(source)) => {
+                                    break Err(RunError::PublicationUncertain {
+                                        publication,
+                                        source,
+                                    });
+                                }
+                                Err(error) => break Err(error),
                             }
                         }
                         Ok(exit @ (DriverExit::Waiting { due_at, .. } | DriverExit::Blocked { due_at, .. })) => {
@@ -741,6 +793,7 @@ impl Owner {
             })
             .await;
             let result = match (result, preflight_stage) {
+                (Err(error @ RunError::PublicationUncertain { .. }), _) => Err(error),
                 (Err(error), Some(stage)) if !error.is_cleanup_unconfirmed() => {
                     self.unavailable_current(publication_store.clone(), claim, &view.spec.session_id, stage, error.to_string())
                         .await
@@ -775,7 +828,21 @@ impl Owner {
                     None => driver_cleanup::ScopeCleanup::Confirmed,
                 };
             }
-            let pending = match &result { Err(RunError::PublicationUncertain { publication, .. }) => Some(publication.clone()), _ => None };
+            let held_by_driver = match &result {
+                Err(RunError::PublicationUncertain { publication, .. }) => {
+                    match original_driver.as_ref() {
+                        Some(driver) => driver.holds_pending_publication(publication).await,
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
+            let pending = match &result {
+                Err(RunError::PublicationUncertain { publication, .. }) if !held_by_driver => {
+                    Some(publication.clone())
+                }
+                _ => None,
+            };
             if finish_state != driver_cleanup::ScopeCleanup::Confirmed || pending.is_some() {
                 let pending_teardown = finish_state == driver_cleanup::ScopeCleanup::Pending
                     && pending.is_none()
@@ -802,7 +869,7 @@ impl Owner {
                         cells: preflight_cells,
                         effects,
                         state: publication_store,
-                        pending,
+                        pending: std::sync::Mutex::new(pending),
                     },
                     pending_teardown,
                     client_mcp,
@@ -816,7 +883,7 @@ impl Owner {
                 return result.and(Err(RunError::CleanupUnconfirmed));
             }
             if let Err(error) = effects.settle().await {
-                self.retain_original_scope(view.spec.session_id.clone(), lease, driver_cleanup::OriginalScope::Driver { driver: original_driver, cells: preflight_cells, effects, state: publication_store, pending: None }).await;
+                self.retain_original_scope(view.spec.session_id.clone(), lease, driver_cleanup::OriginalScope::Driver { driver: original_driver, cells: preflight_cells, effects, state: publication_store, pending: std::sync::Mutex::new(None) }).await;
                 return result.and(Err(RunError::Store(error)));
             }
             drop(original_driver);

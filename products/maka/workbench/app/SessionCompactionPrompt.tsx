@@ -18,7 +18,7 @@
  */
 
 import { LoadingState } from './Loading';
-import { cleanup, inputAction, platform, signal, Text, View } from 'nsh';
+import { cleanup, inputAction, signal, Text, View } from 'nsh';
 import { useHost } from './host';
 import { tr } from './locale';
 import { SettingsEditor } from './SettingsField';
@@ -27,17 +27,7 @@ import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
 import { createText, errorText } from './text';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import {
-  Button,
-  C,
-  bodyTextStyle,
-  captionTextStyle,
-  controlStyle,
-  controlHoverStyle,
-  quietFocusStyle,
-  controlDisabledStyle,
-  stateLayer,
-} from './ui';
+import { C, bodyTextStyle, captionTextStyle, isTouchIdiom } from './ui';
 
 type PromptChoice = { kind: 'inherited' } | { kind: 'custom'; text: string };
 type Form = {
@@ -59,6 +49,7 @@ export function SessionCompactionPrompt(props: {
   const host = useHost();
   const target = props.session;
   const state = signal<State>({ kind: 'unloaded' });
+  const composing = signal(false);
   const error = createText();
   let alive = true;
   cleanup(() => {
@@ -127,7 +118,7 @@ export function SessionCompactionPrompt(props: {
     });
   };
   const close = () => {
-    if (current() && !pending()) props.close();
+    if (current() && !pending() && !composing()) props.close();
   };
   const save = async () => {
     const value = state();
@@ -168,8 +159,10 @@ export function SessionCompactionPrompt(props: {
             label={tr('Conversation compaction prompt')}
             value={editorText(value())}
             change={edit}
+            composing={composing.set}
             disabled={pending()}
-            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
+            autoFocus={!isTouchIdiom()}
+            selectedRange={{ start: 0 }}
           />
         )}
       </Each>
@@ -181,20 +174,14 @@ export function SessionCompactionPrompt(props: {
       <DialogFooter>
         <Each of={forms()} key={() => target.id}>
           {(value) => (
-            <Button
-              disabled={pending()}
+            <SettingsButton
+              label={tr('Use global settings')}
+              tone="quiet"
               selected={value().choice.kind === 'inherited'}
+              disabled={pending()}
               accessibilityLabel={tr('Use global compaction prompt')}
               onPress={inputAction(inherit, null)}
-              style={controlStyle()}
-              selectedStyle={{ backgroundColor: stateLayer('selected') }}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {tr('Use global settings')}
-              </Text>
-            </Button>
+            />
           )}
         </Each>
         <View style={{ flex: 1 }} />

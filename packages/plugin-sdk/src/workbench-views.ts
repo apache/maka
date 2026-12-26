@@ -26,6 +26,7 @@ import type {
 } from './generated/runtime.js';
 import { defineUiViewContract } from './workbench.js';
 import type { ComposerViewInput } from './composer-view.js';
+import type { SelectionConversation } from './workspace-view.js';
 
 export type * from './composer-view.js';
 export * from './workspace-view.js';
@@ -93,6 +94,8 @@ export interface ConversationShell {
 export interface SideQuestionRequest {
   /** The passages it asks about. */
   readonly quotes: readonly QuoteRef[];
+  /** Optional vertical page coordinate (px) where the side chat was triggered. */
+  readonly anchorTop?: number;
   /** Creates the side question's conversation and returns its id. */
   ask(question: string): Promise<string>;
   /** Discards a side question that `ask` created after its card had closed. */
@@ -112,8 +115,11 @@ export interface SidebarControl {
 export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
-  leave(): Promise<boolean>;
-  /** Finds or creates the Maka Bot conversation and returns its id. */
+  revealConversation?(): void;
+  searchConversations?(): void;
+  leave(current?: () => boolean): Promise<boolean>;
+  activeBotSessionId?(): string | null;
+  /** Finds or creates the Baka conversation and returns its id. */
   openBot(): Promise<string>;
   /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */
   openAutomations?(sessionFilter?: string | null): void;
@@ -131,12 +137,14 @@ export interface ConversationSessionHandle {
   removeSessionReference?(sessionId: string): void;
   /** Flushes any unsaved draft in this pane without leaving its current conversation. */
   flushDraft?(): Promise<boolean>;
+  hasUnsavedDraft?(): boolean;
   /** Refreshes this pane if it currently displays `sessionId`. */
   refreshSession?(sessionId: string): Promise<void>;
 }
 
 export type QuickIcon =
   | 'app'
+  | 'baka'
   | 'calculator'
   | 'camera'
   | 'clipboard'
@@ -215,6 +223,8 @@ export interface QuickEntry {
   readonly image?: (() => string | undefined) | undefined;
   readonly detail?: string | undefined;
   readonly unread?: boolean | undefined;
+  /** A fresh event (such as an unread message) to put ahead of usage-based recommendations, newest first. */
+  readonly recommendedAt?: number | undefined;
   readonly trailing?: string | undefined;
   /** Searched; the first is shown beside the entry. */
   readonly keywords: readonly string[];
@@ -333,8 +343,8 @@ export interface QuickToolInput {
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
   /**
-   * Stage text, files, or binary attachments into Maka Bot's composer draft and open
-   * Maka Bot in the launcher without auto-sending.
+   * Stage text, files, or binary attachments into Baka's composer draft and open
+   * Baka in the launcher without auto-sending.
    */
   stageBotDraft?(draft: QuickBotDraftInput): Promise<boolean>;
   /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
@@ -356,11 +366,14 @@ export interface QuickToolInput {
 
 export interface ConversationPreviewHandle {
   shown(): boolean;
+  confirmLeaveSession?(sessionId: string, current?: () => boolean): Promise<boolean>;
+  selectionConversation?(): SelectionConversation | null;
   fullscreen?(): boolean;
   setFullscreen?(value: boolean): void;
   leaveAutomations?(beforeConfirm?: () => void): Promise<boolean>;
   workspaceState?(): 'loading' | 'ready' | 'unavailable';
   modalSuppressed(): boolean;
+  hide?(): void;
   close(): void;
   focused(): boolean;
 }
@@ -426,9 +439,10 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
 
 export interface RoomWorkspaceHandle {
   title(): string;
+  overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
-  leave?(): Promise<boolean>;
+  leave?(current?: () => boolean): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
   /** Agent conversation currently inspected beside the room, if any. */
@@ -487,12 +501,16 @@ export interface SettingsViewInput {
   close(): void;
   /** Close Settings if needed and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri?(uri: string): boolean;
+  /** Close Settings and open an Agent conversation on the active Settings computer. */
+  openSession?(sessionId: string): Promise<boolean>;
   /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
   topChrome?(): boolean;
   /** False when configuring a remote/WSL computer rather than the local desktop host. */
   isLocalTarget?(): boolean;
   /** Register Settings leave/busy guards so the host can confirm unsaved edits before switching computers. */
   attach?(handle: SettingsViewHandle): () => void;
+  /** Current docked sidebar width from the workbench so Settings aligns its content panel edge. */
+  sidebarWidth?(): number;
   readonly model?: ModelSelection;
 }
 
@@ -534,6 +552,8 @@ export interface SettingsPageNavigation<Element = unknown> {
   ownsError?(): boolean;
   /** The page's one command, drawn beside its title. */
   action?(): SettingsPageAction | null;
+  /** Optional quiet secondary command drawn beside `action`. */
+  secondaryAction?(): SettingsPageAction | null;
 }
 
 export interface SettingsPageInput<Element = unknown> {

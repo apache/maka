@@ -8,7 +8,7 @@
 
 use std::{
     ffi::{CStr, CString, c_int, c_void},
-    ptr,
+    ptr::{self, NonNull},
 };
 
 use rquickjs::qjs;
@@ -364,14 +364,17 @@ pub(crate) fn to_bool(cx: Ctx, v: Raw) -> bool {
     unsafe { qjs::JS_ToBool(cx, v) == 1 }
 }
 
-/// WebIDL `unsigned long long` (enforce range off): a non-negative integer.
-pub(crate) fn to_index(cx: Ctx, v: Raw) -> R<u64> {
-    let n = to_number(cx, v)?;
-    Ok(if n.is_finite() && n > 0.0 {
-        n.trunc() as u64
+/// WebIDL `[EnforceRange] unsigned long long`: a `TypeError` outside
+/// 0..=2^53-1. A size past `usize` is `usize::MAX`, which no buffer has.
+pub(crate) fn to_index(cx: Ctx, v: Raw) -> R<usize> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    let n = to_number(cx, v)?.trunc();
+    if (0.0..=MAX_SAFE_INTEGER).contains(&n) {
+        // Saturating, as float casts are.
+        Ok(n as usize)
     } else {
-        0
-    })
+        Err(type_error(cx, "the number is out of range"))
+    }
 }
 
 pub(crate) fn new_object(cx: Ctx) -> R<V> {
@@ -879,6 +882,33 @@ pub(crate) fn record(cx: Ctx, obj: Raw) -> R<Vec<(String, V)>> {
 
 // --- Bytes ----------------------------------------------------------------
 
+/// Where the bytes of an ArrayBuffer or a view are, and how many: never
+/// null, and none for a detached buffer. Valid until JS runs.
+fn raw_bytes(cx: Ctx, v: Raw) -> Option<(NonNull<u8>, usize)> {
+    let whole = |buffer: Raw| {
+        let mut len: qjs::size_t = 0;
+        // SAFETY: reads a live value.
+        let p = unsafe { qjs::JS_GetArrayBuffer(cx, &mut len, buffer) };
+        match NonNull::new(p) {
+            Some(p) => (p, len as usize),
+            None => {
+                let _ = take_exception(cx);
+                (NonNull::dangling(), 0)
+            }
+        }
+    };
+    // SAFETY: an inline check of a live value.
+    if unsafe { qjs::JS_IsArrayBuffer(v) } {
+        return Some(whole(v));
+    }
+    let view = view(cx, v)?;
+    let (p, len) = whole(view.buffer.raw());
+    let end = view.offset.saturating_add(view.length).min(len);
+    let start = view.offset.min(end);
+    // SAFETY: `start` is within the buffer's `len` bytes.
+    Some((unsafe { p.add(start) }, end - start))
+}
+
 /// The bytes of an ArrayBuffer or a view (borrowed until JS runs).
 ///
 /// # Safety
@@ -886,31 +916,9 @@ pub(crate) fn record(cx: Ctx, obj: Raw) -> R<Vec<(String, V)>> {
 /// The slice is valid until the buffer is detached, resized or freed: use
 /// it before running any JS.
 pub(crate) unsafe fn bytes_of<'a>(cx: Ctx, v: Raw) -> Option<&'a [u8]> {
-    // SAFETY: reads of a live value; per the contract for the slice.
-    unsafe {
-        if qjs::JS_IsArrayBuffer(v) {
-            let mut len: qjs::size_t = 0;
-            let p = qjs::JS_GetArrayBuffer(cx, &mut len, v);
-            if p.is_null() {
-                let _ = take_exception(cx);
-                return Some(&[]);
-            }
-            return Some(std::slice::from_raw_parts(p, len as usize));
-        }
-        let view = view(cx, v)?;
-        let mut len: qjs::size_t = 0;
-        let p = qjs::JS_GetArrayBuffer(cx, &mut len, view.buffer.raw());
-        if p.is_null() {
-            let _ = take_exception(cx);
-            return Some(&[]);
-        }
-        let len = len as usize;
-        let end = view.offset.saturating_add(view.length).min(len);
-        Some(std::slice::from_raw_parts(
-            p.add(view.offset.min(end)),
-            end - view.offset.min(end),
-        ))
-    }
+    let (p, len) = raw_bytes(cx, v)?;
+    // SAFETY: `len` live bytes at `p`; per the contract for how long.
+    Some(unsafe { std::slice::from_raw_parts(p.as_ptr(), len) })
 }
 
 /// The bytes of an ArrayBuffer or a view, writable.
@@ -919,16 +927,35 @@ pub(crate) unsafe fn bytes_of<'a>(cx: Ctx, v: Raw) -> Option<&'a [u8]> {
 ///
 /// As [`bytes_of`], and no other slice of the same bytes is in use.
 pub(crate) unsafe fn bytes_mut<'a>(cx: Ctx, v: Raw) -> Option<&'a mut [u8]> {
-    // SAFETY: per the contract.
-    unsafe {
-        bytes_of(cx, v).map(|b| std::slice::from_raw_parts_mut(b.as_ptr().cast_mut(), b.len()))
-    }
+    let (p, len) = raw_bytes(cx, v)?;
+    // SAFETY: `len` live bytes at `p`, a pointer QuickJS gives for writing;
+    // per the contract for how long and that nothing else borrows them.
+    Some(unsafe { std::slice::from_raw_parts_mut(p.as_ptr(), len) })
 }
 
 /// Copies the bytes of a BufferSource (`None`: not one).
 pub(crate) fn buffer_source(cx: Ctx, v: Raw) -> Option<Vec<u8>> {
     // SAFETY: copied before any JS runs.
     unsafe { bytes_of(cx, v) }.map(<[u8]>::to_vec)
+}
+
+/// Copies the bytes of a BufferSource only if its byte length does not exceed
+/// `max_bytes`, avoiding allocation/copy for oversized buffers.
+///
+/// Returns `None` if `v` is not a BufferSource, `Some(Err(len))` if `len > max_bytes`,
+/// and `Some(Ok(bytes))` otherwise.
+pub(crate) fn buffer_source_bounded(
+    cx: Ctx,
+    v: Raw,
+    max_bytes: usize,
+) -> Option<Result<Vec<u8>, usize>> {
+    // SAFETY: slice is inspected and copied before any JS runs.
+    let slice = unsafe { bytes_of(cx, v) }?;
+    if slice.len() > max_bytes {
+        Some(Err(slice.len()))
+    } else {
+        Some(Ok(slice.to_vec()))
+    }
 }
 
 /// An ArrayBufferView's buffer, byte offset and length; its element size
@@ -966,16 +993,25 @@ pub(crate) fn view(cx: Ctx, v: Raw) -> Option<View> {
             });
         }
     }
-    // A DataView: by its getters.
-    let g = global(cx);
-    let data_view = get(cx, g.raw(), "DataView").ok()?;
-    // SAFETY: a live object and constructor.
-    if unsafe { qjs::JS_IsInstanceOf(cx, v, data_view.raw()) } != 1 {
+    // SAFETY: an inline check of a live value.
+    if !unsafe { qjs::JS_IsDataView(v) } {
         return None;
     }
-    let buffer = get(cx, v, "buffer").ok()?;
-    let offset = get(cx, v, "byteOffset").ok()?;
-    let length = get(cx, v, "byteLength").ok()?;
+    // By the engine's own getters: QuickJS has no C API for a DataView's
+    // fields, and the app may define properties of these names.
+    let read = |getter: usize| {
+        let getter = super::web(cx).data_view.get(getter)?.clone_ref();
+        match call(cx, getter.raw(), v, &[]) {
+            Ok(value) => Some(value),
+            Err(Throw) => {
+                // The buffer is detached, or shrank below the view.
+                let _ = take_exception(cx);
+                None
+            }
+        }
+    };
+    let buffer = read(0)?;
+    let (offset, length) = (read(1)?, read(2)?);
     Some(View {
         buffer,
         offset: to_number(cx, offset.raw()).ok()? as usize,
@@ -985,12 +1021,66 @@ pub(crate) fn view(cx: Ctx, v: Raw) -> Option<View> {
     })
 }
 
+/// The getters [`view`] reads a DataView with (`buffer`, `byteOffset`,
+/// `byteLength`), taken before the app can replace them.
+pub(crate) fn data_view_getters(cx: Ctx) -> R<Vec<V>> {
+    let g = global(cx);
+    let data_view = get(cx, g.raw(), "DataView")?;
+    let proto = get(cx, data_view.raw(), "prototype")?;
+    ["buffer", "byteOffset", "byteLength"]
+        .into_iter()
+        .map(|name| {
+            let atom = new_atom(cx, name)?;
+            // SAFETY: reads an own property's descriptor, whose values are
+            // owned when it is found.
+            unsafe {
+                let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
+                let found = qjs::JS_GetOwnProperty(cx, &mut desc, proto.raw(), atom);
+                qjs::JS_FreeAtom(cx, atom);
+                if found < 0 {
+                    return Err(Throw);
+                }
+                if found == 0 {
+                    return Err(type_error(cx, "DataView.prototype lacks a getter"));
+                }
+                qjs::JS_FreeValue(cx, desc.value);
+                qjs::JS_FreeValue(cx, desc.setter);
+                Ok(V::own(cx, desc.getter))
+            }
+        })
+        .collect()
+}
+
 /// A new ArrayBuffer holding `bytes`.
 pub(crate) fn array_buffer(cx: Ctx, bytes: &[u8]) -> R<V> {
     // SAFETY: a copy into a new buffer.
     V::checked(cx, unsafe {
         qjs::JS_NewArrayBufferCopy(cx, bytes.as_ptr(), bytes.len() as _)
     })
+}
+
+/// A new ArrayBuffer of `len` zeros, allocated in the JS heap: a `len` it
+/// has no room for throws.
+pub(crate) fn zeroed_buffer(cx: Ctx, len: usize) -> R<V> {
+    let len = V::num(len as f64);
+    let mut args = [len.raw()];
+    // SAFETY: a new typed array of a length, and its buffer.
+    unsafe {
+        let array = V::checked(
+            cx,
+            qjs::JS_NewTypedArray(
+                cx,
+                1,
+                args.as_mut_ptr(),
+                qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+            ),
+        )?;
+        let none = ptr::null_mut();
+        V::checked(
+            cx,
+            qjs::JS_GetTypedArrayBuffer(cx, array.raw(), none, none, none),
+        )
+    }
 }
 
 /// A new Uint8Array holding `bytes`.
@@ -1042,11 +1132,14 @@ pub(crate) fn transfer(cx: Ctx, buffer: Raw) -> R<V> {
     array_buffer(cx, &bytes)
 }
 
-/// Whether ArrayBuffer `buffer` is detached.
+/// Whether ArrayBuffer `buffer` is detached: as the engine has it, not by
+/// its `detached`, which the app may define.
 pub(crate) fn is_detached(cx: Ctx, buffer: Raw) -> bool {
-    get(cx, buffer, "detached")
-        .map(|d| to_bool(cx, d.raw()))
-        .unwrap_or(false)
+    let mut len: qjs::size_t = 0;
+    // SAFETY: reads a live value.
+    let p = unsafe { qjs::JS_GetArrayBuffer(cx, &mut len, buffer) };
+    // Null for a detached buffer, with an exception.
+    p.is_null() && is_object(take_exception(cx).raw())
 }
 
 /// Raw pointer to an object's opaque data, of either web class.

@@ -35,6 +35,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=MAKA_JS_DEPS");
     println!("cargo:rerun-if-env-changed=NSH_BIN");
+    println!("cargo:rerun-if-env-changed=KATEX_FONTS");
 
     watch_path(&repo_root.join("package.json"));
     watch_path(&repo_root.join("package-lock.json"));
@@ -57,8 +58,9 @@ fn main() {
     watch_path(&repo_root.join("third-party/nsh/crates/nsh-engine/Cargo.toml"));
     watch_tree(&repo_root.join("third-party/nsh/crates/nsh-engine/src"));
     watch_path(&repo_root.join("third-party/nsh/crates/nsh-base/Cargo.toml"));
+    watch_path(&repo_root.join("third-party/nsh/crates/nsh-base/build.rs"));
     watch_tree(&repo_root.join("third-party/nsh/crates/nsh-base/src"));
-    watch_tree(&repo_root.join("third-party/nsh/crates/nsh-base/fonts"));
+    watch_katex_fonts(repo_root);
     watch_tree(&repo_root.join("third-party/nsh/crates/nsh-cli/src"));
 
     let dist_dir = out_dir.join("dist");
@@ -154,6 +156,26 @@ fn main() {
 
 fn watch_path(path: &Path) {
     println!("cargo:rerun-if-changed={}", path.display());
+}
+
+fn watch_katex_fonts(repo_root: &Path) {
+    let dir = match env::var_os("KATEX_FONTS") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => repo_root.join("node_modules/katex/dist/fonts"),
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        watch_path(&dir);
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ttf"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        watch_path(&path);
+    }
 }
 
 fn watch_tree(dir: &Path) {

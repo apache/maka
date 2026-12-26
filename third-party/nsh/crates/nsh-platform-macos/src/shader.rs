@@ -455,6 +455,12 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         let pictures = layer
             .as_ref()
             .is_some_and(|l| !l.shader.inputs().is_empty() || l.role != ShaderRole::Fill);
+        if !pictures {
+            // It takes no more pictures, and leaves the views [`trim`]
+            // looks among: its canvases go now.
+            shader.canvas = None;
+            shader.backdrop_canvas = None;
+        }
         // The new layer's backdrop is given whether or not it changed.
         shader.backdrop_hash = 0;
         shader.role = role;
@@ -666,10 +672,27 @@ pub(crate) fn start_transition(
     surface: &Rc<Surface>,
     view: &NshView,
     duration: std::time::Duration,
+    reverse: bool,
 ) {
     let Some(renderer) = surface.shaders.renderer() else {
         return;
     };
+    // Back to the value the run left: it turns around from where it is.
+    let now = Instant::now();
+    if reverse
+        && view.state_mut().shader.as_mut().is_some_and(|s| {
+            s.view.reverse_transition(now) && {
+                s.stale = true;
+                true
+            }
+        })
+    {
+        refresh_mask(surface, view, now);
+        if tick_due(view) {
+            start(surface);
+        }
+        return;
+    }
     let (role, overflow) = {
         let state = view.state();
         let Some(shader) = state.shader.as_ref() else {
@@ -717,6 +740,18 @@ pub(crate) fn start_transition(
                 .set_input(renderer, ShaderInput::From, Some(from));
         }
         shader.view.start_transition(duration, now);
+        // The mask hides the children now, and the run's first frame comes
+        // back from the GPU a few display frames later: until then its
+        // layer shows `from`, so no frame shows neither (#6654). A run that
+        // starts over a running one shows that one's frame already; a run
+        // already over at `now` never masks, so it shows nothing.
+        if let Some(from) = from
+            && shader.view.is_transitioning(now)
+            && !shader.masked
+        {
+            place_over(&shader.layer, size, overflow.0);
+            show_picture(&shader.layer, from);
+        }
         if shader.view.has_transition() {
             shader.stale = true;
             shader.backdrop_stale |= shader
@@ -766,7 +801,7 @@ fn children_picture<'a>(
             })
             .unwrap_or_default();
         over.iter().for_each(|l| l.setHidden(true));
-        layer.renderInContext(context);
+        nsh_platform_apple::layer_picture::render(&layer, context);
         over.iter().for_each(|l| l.setHidden(false));
         if let Some(c) = &container {
             // SAFETY: the container's own mask, cleared above, set back.
@@ -843,7 +878,7 @@ fn backdrop_picture<'a>(
         // After the drawing above, which places views' layers again.
         over.retain(|l| !l.isHidden());
         over.iter().for_each(|l| l.setHidden(true));
-        root.renderInContext(context);
+        nsh_platform_apple::layer_picture::render(root, context);
         over.iter().for_each(|l| l.setHidden(false));
     });
     over.clear();
@@ -1501,7 +1536,7 @@ fn shared_picture<'a>(
         // After the drawing above, which places views' layers again.
         hide.retain(|l| !l.isHidden());
         hide.iter().for_each(|l| l.setHidden(true));
-        root.renderInContext(context);
+        nsh_platform_apple::layer_picture::render(root, context);
         hide.iter().for_each(|l| l.setHidden(false));
     });
     hide.clear();
@@ -1658,6 +1693,48 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// Screen shaders mounted before their window opened still cover the root
+/// it was under. Move them onto the new window root in `pictured` order.
+pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
+    let Some(parent) = root.ns().layer() else {
+        return;
+    };
+    let views = surface.shaders.pictured.borrow().clone();
+    let mut moved = false;
+    for view in views {
+        let layer = {
+            let state = view.state();
+            let Some(shader) = state.shader.as_ref() else {
+                continue;
+            };
+            if !is_screen(shader.role) || !view.is_within(root.ns()) {
+                continue;
+            }
+            shader.layer.clone()
+        };
+        // Skip unattached layers (disabled shader) and layers already on `root`.
+        if layer.superlayer().is_none_or(|s| same(&s, &parent)) {
+            continue;
+        }
+        root.ensure_container();
+        crate::surface::quiet(|| {
+            layer.removeFromSuperlayer();
+            layer.setZPosition(OVER);
+            parent.addSublayer(&layer);
+        });
+        moved = true;
+    }
+    if moved {
+        // A window declared inside another one was a dialog over it: the
+        // layers may come from any root.
+        sync_mask(surface, &surface.root);
+        for root in crate::window::roots(surface) {
+            sync_mask(surface, &root);
+        }
+        root_resized(surface, root);
+    }
+}
+
 /// A window root's size changed: screen shaders hosted on `root` follow it.
 pub(crate) fn root_resized(surface: &Rc<Surface>, root: &NshView) {
     let views: Vec<NshView> = surface
@@ -1710,6 +1787,27 @@ pub(crate) fn shown(view: &NshView) {
     }
 }
 
+/// A window of the surface may have come on screen, by the app or by AppKit
+/// alone (restored from the Dock, the app unhidden), or its root into one
+/// that is: the screen shaders whose picture waited for that ([`frame`])
+/// take it.
+pub(crate) fn window_shown(surface: &Surface) {
+    let views = surface.shaders.pictured.borrow().clone();
+    let mut queued = false;
+    for view in &views {
+        let due = view.try_state_mut().is_some_and(|state| {
+            state
+                .shader
+                .as_ref()
+                .is_some_and(|s| s.stale && !s.ticking && is_screen(s.role))
+        });
+        queued |= due && on_screen(surface, view) && tick_due(view);
+    }
+    if queued {
+        wake(surface);
+    }
+}
+
 /// Starts rendering the views whose animated slots were written
 /// ([`set_args`]), once the animator is no longer borrowed.
 pub(crate) fn wake(surface: &Surface) {
@@ -1721,6 +1819,32 @@ pub(crate) fn wake(surface: &Surface) {
     }
     if let Some(surface) = Surface::with_key(surface.key()) {
         start(&surface);
+    }
+}
+
+/// The app went to the background: lets go of the bitmaps pictures are
+/// drawn into (a shared backdrop's, and each reading view's children and
+/// backdrop canvases), kept only so the next picture at the same size
+/// does not allocate. The shaders were given their pixels already, and the
+/// next picture makes its canvas again. The device and the views' frames
+/// stay, so nothing shows differently or compiles again on return. Only
+/// the pictured views hold canvases: a view leaving them drops its own
+/// ([`set`]).
+pub(crate) fn trim(shaders: &Shaders) {
+    // A shared picture being drawn holds the canvas: it keeps it this time.
+    if let Ok(mut canvas) = shaders.shared_canvas.try_borrow_mut() {
+        canvas.take();
+    }
+    for view in shaders.pictured.borrow().iter() {
+        // A picture being drawn has taken its canvases out of the state and
+        // puts them back afterwards; a view whose state is borrowed now is
+        // skipped and keeps them this time.
+        if let Some(mut state) = view.try_state_mut()
+            && let Some(shader) = state.shader.as_mut()
+        {
+            shader.canvas = None;
+            shader.backdrop_canvas = None;
+        }
     }
 }
 
@@ -1918,6 +2042,18 @@ fn frame(surface: &Rc<Surface>) {
             .as_ref()
             .is_some_and(|s| is_screen(s.role));
         let hidden = !deleted && !screen && !view.shown();
+        if !deleted && screen && awaits_container(surface, &view) {
+            // AppKit puts the container in when it next displays the
+            // window. One off screen may not display, and takes no frames
+            // meanwhile: the picture stays due until it shows
+            // ([`window_shown`]).
+            if on_screen(surface, &view) {
+                kept.push(view);
+            } else if let Some(shader) = view.state_mut().shader.as_mut() {
+                shader.ticking = false;
+            }
+            continue;
+        }
         if !deleted && !hidden {
             take_pictures(surface, &view, renderer, now);
         }
@@ -1939,6 +2075,28 @@ fn frame(surface: &Rc<Surface>) {
     let mut views = shaders.views.borrow_mut();
     kept.append(&mut views);
     *views = kept;
+}
+
+/// Whether screen shader `view` is due a picture of a root whose new
+/// container AppKit has not put in its layer yet: the picture would be
+/// empty, and stay so.
+fn awaits_container(surface: &Surface, view: &NshView) -> bool {
+    let role = match view.state().shader.as_ref() {
+        Some(s) if s.stale => s.role,
+        _ => return false,
+    };
+    host(surface, view, role)
+        .container_view()
+        .and_then(|c| c.layer())
+        .is_some_and(|l| l.superlayer().is_none())
+}
+
+/// Whether the window screen shader `view` draws over is on screen.
+fn on_screen(surface: &Surface, view: &NshView) -> bool {
+    host(surface, view, ShaderRole::Screen)
+        .ns()
+        .window()
+        .is_some_and(|w| w.isVisible())
 }
 
 /// Renders and collects `view`'s frame, showing one that came back;
@@ -1986,17 +2144,7 @@ fn show_frame(
         nsh_engine::shader::SizeChange::Collapsed
     );
     if role != ShaderRole::Fill {
-        // Over the box, `overflow` points beyond it.
-        let o = shader.view.overflow().0 as f64;
-        crate::surface::quiet(|| {
-            shader.layer.setFrame(CGRect::new(
-                CGPoint::new(-o, -o),
-                CGSize::new(
-                    size.width.0 as f64 + 2.0 * o,
-                    size.height.0 as f64 + 2.0 * o,
-                ),
-            ));
-        });
+        place_over(&shader.layer, size, shader.view.overflow().0);
     }
     if collapsed {
         shader.stale = false;
@@ -2032,6 +2180,34 @@ fn show_frame(
     }
     let more = shader.view.wants_frame() || shader.stale || shader.backdrop_stale;
     (more, showed)
+}
+
+/// Places an effect's or a transition's `layer` over a box of `size`,
+/// `overflow` points beyond it.
+fn place_over(layer: &CALayer, size: nsh_core::Size<nsh_core::Points>, overflow: f32) {
+    let o = overflow as f64;
+    crate::surface::quiet(|| {
+        layer.setFrame(CGRect::new(
+            CGPoint::new(-o, -o),
+            CGSize::new(
+                size.width.0 as f64 + 2.0 * o,
+                size.height.0 as f64 + 2.0 * o,
+            ),
+        ));
+    });
+}
+
+/// Shows a picture ([`children_picture`]'s) in `layer`, as a CGImage,
+/// without Core Animation's implicit animation.
+fn show_picture(layer: &CALayer, (pixels, width, height, stride): Pixels<'_>) {
+    let (width, height, stride) = (width as usize, height as usize, stride as usize);
+    let rows = pixels
+        .chunks(stride.max(1))
+        .take(height)
+        .map(|row| &row[..(width * 4).min(row.len())]);
+    let contents = rgba_image(width, height, rows).map(|i| crate::decor::image_object(&i));
+    // SAFETY: a CGImage is a valid `contents` object (none clears it).
+    crate::surface::quiet(|| unsafe { layer.setContents(contents.as_deref()) });
 }
 
 /// A layer showing frames under a view's children, as a background
@@ -2085,7 +2261,9 @@ pub(crate) fn show_pixels(layer: &CALayer, frame: &Frame) {
 }
 
 /// An IOSurface as an object (a `contents` value).
-fn surface_object(surface: &objc2_io_surface::IOSurfaceRef) -> Retained<objc2::runtime::AnyObject> {
+pub(crate) fn surface_object(
+    surface: &objc2_io_surface::IOSurfaceRef,
+) -> Retained<objc2::runtime::AnyObject> {
     let ptr = surface as *const objc2_io_surface::IOSurfaceRef as *mut objc2::runtime::AnyObject;
     // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`, toll-free
     // bridged); retained for the result.
@@ -2275,7 +2453,7 @@ impl NavOverlay {
             let hidden = (upper.isHidden(), self.layer.isHidden());
             upper.setHidden(true);
             self.layer.setHidden(true);
-            host.renderInContext(context);
+            nsh_platform_apple::layer_picture::render(&host, context);
             upper.setHidden(hidden.0);
             self.layer.setHidden(hidden.1);
             if with_upper {
@@ -2290,7 +2468,7 @@ impl NavOverlay {
                         let rect = CGRect::new(CGPoint::new(0.0, 0.0), size);
                         CGContext::draw_image(Some(context), rect, Some(image));
                     }
-                    None => upper.renderInContext(context),
+                    None => nsh_platform_apple::layer_picture::render(&upper, context),
                 }
                 CGContext::restore_g_state(Some(context));
             }
@@ -2749,10 +2927,13 @@ mod tests {
             card.setShadowRadius(2.0);
             assert!(layer_behind(&card, &bar, 0.0), "a shadow without a path");
             card.setShadowPath(Some(&rect_path((0.0, 0.0, 100.0, 15.0))));
+            // Pictures hold no shadow of a layer that draws nothing itself.
+            assert!(!layer_behind(&card, &bar, 0.0), "nothing casts it");
+            let red = objc2_core_graphics::CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
+            card.setBackgroundColor(Some(&red));
+            assert!(layer_behind(&card, &bar, 0.0), "its shadow");
             card.setShadowRadius(0.5);
             assert!(!layer_behind(&card, &bar, 0.0), "a short shadow");
-            card.setShadowRadius(2.0);
-            assert!(layer_behind(&card, &bar, 0.0), "its shadow");
             let anchor = sublayer(Some(&page), (0.0, 0.0, 10.0, 10.0));
             let _overflowing = sublayer(Some(&anchor), (0.0, 75.0, 10.0, 10.0));
             assert!(layer_behind(&anchor, &bar, 0.0), "its child");
@@ -2899,6 +3080,120 @@ mod tests {
         keep_shareable(&mut members, &root, |(area, over)| (*area, &over[..]));
         let kept: Vec<_> = members.iter().map(|(area, _)| *area).collect();
         assert_eq!(kept, [area_a, area_c]);
+    }
+
+    #[test]
+    fn trim_drops_the_shared_canvas() {
+        let shaders = Shaders::default();
+        let mut slot = shaders.shared_canvas.borrow_mut();
+        assert!(Canvas::shared(&mut slot, (64, 32, 2.0)).is_some());
+        // A shared picture being drawn keeps it.
+        trim(&shaders);
+        assert!(slot.is_some());
+        drop(slot);
+        trim(&shaders);
+        assert!(shaders.shared_canvas.borrow().is_none());
+        // The next shared picture makes it again.
+        let mut slot = shaders.shared_canvas.borrow_mut();
+        assert_eq!(
+            Canvas::shared(&mut slot, (64, 32, 2.0)).unwrap().cap,
+            (64, 32)
+        );
+    }
+
+    /// A detached surface, and a view of it among the pictured views whose
+    /// shader holds a children and a backdrop canvas.
+    fn pictured_view() -> (Rc<Surface>, NshView) {
+        // SAFETY: the marker is used only for a detached hierarchy: the test
+        // opens no window, starts no application or event monitor, and keeps
+        // every view on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let view = NshView::new(mtm, 10, nsh_core::ViewKind::View);
+        let mut shader = Box::new(ShaderState::new(Rc::downgrade(&surface)));
+        assert!(Canvas::of(&mut shader.canvas, (8, 4, 2.0)).is_some());
+        assert!(Canvas::of(&mut shader.backdrop_canvas, (8, 4, 2.0)).is_some());
+        view.state_mut().shader = Some(shader);
+        surface.shaders.pictured.borrow_mut().push(view.clone());
+        (surface, view)
+    }
+
+    /// Whether `view`'s shader holds its children and backdrop canvases.
+    fn canvases(view: &NshView) -> (bool, bool) {
+        let state = view.state();
+        let shader = state.shader.as_ref().expect("a shader");
+        (shader.canvas.is_some(), shader.backdrop_canvas.is_some())
+    }
+
+    #[test]
+    fn a_screen_effect_off_screen_keeps_its_picture_due_and_takes_no_frames() {
+        let (surface, view) = pictured_view();
+        let renderer = Renderer::new(PixelFormat::Rgba);
+        if renderer.is_none() {
+            return;
+        }
+        assert!(surface.shaders.renderer.set(renderer).is_ok());
+        surface
+            .mounter
+            .borrow_mut()
+            .views
+            .insert(view.id(), view.clone());
+        **view.state_mut().shader.as_mut().expect("a shader") = ShaderState {
+            surface: Rc::downgrade(&surface),
+            stale: true,
+            ..state(ShaderRole::Screen)
+        };
+        // In no window, AppKit does not put the container in the root's layer.
+        surface.root.ensure_container();
+        assert!(awaits_container(&surface, &view));
+
+        assert!(tick_due(&view));
+        frame(&surface);
+        assert_eq!(needs(&surface), Need::None, "no pass runs for it");
+        let parked = |view: &NshView| {
+            let state = view.state();
+            let shader = state.shader.as_ref().expect("a shader");
+            shader.stale && !shader.ticking
+        };
+        assert!(parked(&view));
+        // Still off screen: nothing to take.
+        window_shown(&surface);
+        assert!(parked(&view));
+    }
+
+    #[test]
+    fn trim_drops_the_pictured_views_canvases() {
+        let (surface, view) = pictured_view();
+        trim(&surface.shaders);
+        assert_eq!(canvases(&view), (false, false));
+        // The next picture makes its canvas again.
+        let mut state = view.state_mut();
+        let shader = state.shader.as_mut().expect("a shader");
+        assert_eq!(
+            Canvas::of(&mut shader.canvas, (8, 4, 2.0)).unwrap().size,
+            (8, 4, 2.0)
+        );
+    }
+
+    #[test]
+    fn trim_skips_a_view_whose_state_is_borrowed() {
+        let (surface, view) = pictured_view();
+        {
+            let _state = view.state();
+            trim(&surface.shaders);
+        }
+        assert_eq!(canvases(&view), (true, true));
+        trim(&surface.shaders);
+        assert_eq!(canvases(&view), (false, false));
+    }
+
+    #[test]
+    fn a_view_leaving_the_pictured_views_drops_its_canvases() {
+        let (surface, view) = pictured_view();
+        // Its shader removed: no more pictures, and out of `trim`'s reach.
+        set(&surface, &view, None);
+        assert!(!surface.shaders.pictured.borrow().contains(&view));
+        assert_eq!(canvases(&view), (false, false));
     }
 
     #[test]
@@ -3115,6 +3410,30 @@ mod tests {
             .0
             .to_vec();
         assert_eq!(pixels[..4], [255, 0, 0, 255], "the frame is in the picture");
+    }
+
+    #[test]
+    fn a_layer_that_cuts_its_group_does_not_erase_the_backdrop() {
+        let taken = |root: &CALayer, bar: &CALayer| {
+            let size = nsh_core::Size::new(nsh_core::Points(100.0), nsh_core::Points(40.0));
+            let mut slot = None;
+            let canvas = Canvas::of(&mut slot, picture_size(size, 0.0, 2.0).unwrap()).unwrap();
+            let (pixels, ..) = backdrop_picture(canvas, root, bar, 0.0, &mut Vec::new()).unwrap();
+            pixels.to_vec()
+        };
+        let (root, bar, _) = page(0.0);
+        let plain = taken(&root, &bar);
+        assert!(plain.iter().any(|&b| b != 0), "something drawn");
+        // In every row, as the shape AppKit cuts the tint of Liquid Glass to.
+        let (root, bar, rows) = page(0.0);
+        for row in &rows {
+            let cut = CALayer::new();
+            cut.setFrame(row.bounds());
+            // SAFETY: Core Animation takes filter names (strings) here.
+            unsafe { cut.setCompositingFilter(Some(objc2_foundation::ns_string!("destIn"))) };
+            row.addSublayer(&cut);
+        }
+        assert!(taken(&root, &bar) == plain, "the same picture");
     }
 
     #[test]

@@ -20,7 +20,7 @@
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha2.js';
 
-ed.etc.sha512Sync = (...messages: Uint8Array[]) => sha512(ed.etc.concatBytes(...messages));
+ed.hashes.sha512 = sha512;
 
 const ENROLLMENT_DOMAIN = 'maka.server.enrollment.v1\0';
 
@@ -42,7 +42,7 @@ export function createDeviceEnrollmentProofPureJs(inviteToken: string): {
   peerId: string;
   proof: string;
 } {
-  const privateKey = ed.utils.randomPrivateKey();
+  const privateKey = ed.utils.randomSecretKey();
   const publicKey = ed.getPublicKey(privateKey);
   const signature = ed.sign(enrollmentSigningPayload(inviteToken), privateKey);
   return {
@@ -88,6 +88,13 @@ export async function createDeviceEnrollmentProof(inviteToken: string): Promise<
 }
 
 export function buildServerInviteLink(params: {
+  controlPeerId?: string | null;
+  controlRelays?: Array<{
+    url: string;
+    quicPort?: number | null;
+    certSha256?: string | null;
+  }>;
+  relayGrants?: Record<string, string>;
   serverUrl: string;
   serverUrls?: string[];
   token: string;
@@ -95,6 +102,13 @@ export function buildServerInviteLink(params: {
   role?: 'host' | 'device' | 'any';
 }): string {
   const query = new URLSearchParams();
+  if (params.controlPeerId && params.controlRelays && params.controlRelays.length > 0) {
+    query.set('controlPeerId', params.controlPeerId);
+    query.set('controlRelays', JSON.stringify(params.controlRelays));
+    if (params.relayGrants && Object.keys(params.relayGrants).length > 0) {
+      query.set('relayGrants', JSON.stringify(params.relayGrants));
+    }
+  }
   query.set('url', params.serverUrl);
   for (const alt of params.serverUrls ?? []) {
     if (alt && alt !== params.serverUrl) query.append('alt', alt);

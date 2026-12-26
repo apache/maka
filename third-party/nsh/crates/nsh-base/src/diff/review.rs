@@ -4,14 +4,67 @@
 //! to change, the split sides scrolling sideways together, and the text
 //! box's width that soft wrap follows.
 
+use std::{ops::Range, time::Duration};
+
 use nsh_core::prelude::*;
 
 use super::{
-    DiffHunkBounds, DiffLine, DiffLineRange, DiffSide, DiffViewEvent,
+    DiffHunkBounds, DiffLine, DiffLineRange, DiffSide, DiffViewEvent, DiffVisibleRange,
     controller::{Dv, line_at, wrap_columns},
+    files,
     geometry::Geometry,
-    layout::Row,
+    layout::{self, Row},
 };
+
+/// The rows in a viewport `height` tall whose top is at `y` in the rows'
+/// coordinates, those partly shown included: none while it shows no row
+/// (before it is laid out, or above or below them all).
+pub(crate) fn rows_in_view(geometry: &Geometry, y: Points, height: Points) -> Range<usize> {
+    let bottom = y + height;
+    if height <= Points::ZERO || bottom <= Points::ZERO || y >= geometry.height() {
+        return 0..0;
+    }
+    let first = geometry.row_at(y.max(Points::ZERO));
+    let mut last = geometry.row_at(bottom);
+    // A row starting at the viewport's bottom edge is not in view.
+    if last > first && geometry.top(last) >= bottom {
+        last -= 1;
+    }
+    first..last + 1
+}
+
+/// Where the top of the view goes (in the rows' coordinates) to show the
+/// box from `top`, `height` tall, as `vertical` places it in a view
+/// `view` tall scrolled to `scrolled`: `None` for `Nearest` while the box
+/// is in full view or covers the view (CSSOM View's `nearest`, as
+/// [`ScrollAlignment`] says).
+pub(crate) fn reveal_y(
+    top: Points,
+    height: Points,
+    scrolled: Points,
+    view: Points,
+    vertical: ScrollAlignment,
+) -> Option<Points> {
+    let bottom = top + height;
+    let start = top;
+    let end = bottom - view;
+    match vertical {
+        ScrollAlignment::Center => Some(top + height / 2.0 - view / 2.0),
+        ScrollAlignment::End => Some(end),
+        ScrollAlignment::Nearest => {
+            let in_view = top >= scrolled && bottom <= scrolled + view;
+            let covers = top <= scrolled && bottom >= scrolled + view;
+            if in_view || covers {
+                None
+            } else if (top < scrolled) == (height <= view) {
+                Some(start)
+            } else {
+                Some(end)
+            }
+        }
+        _ => Some(start),
+    }
+}
 
 /// A press selecting lines on their numbers, while it lasts.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,20 +87,73 @@ pub(crate) struct LineDrag {
     extended: bool,
 }
 
-/// A navigation to a change: the view goes on from that change (not from
-/// where it is: a change near the end may not reach the top) until the
-/// user scrolls away.
+/// Where a scroll aims: a place of the rows, which moves while the
+/// annotations above it show (each takes the height it lays out).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Target {
+    /// The top of a change.
+    Hunk(usize),
+    /// The top of a file's header.
+    File(usize),
+    /// The end of the rows.
+    End,
+    /// A line of a side's text (`revealLine`): its top, `above` below the
+    /// top of the view where the reveal put it.
+    Line {
+        side: DiffSide,
+        line: usize,
+        above: Points,
+    },
+}
+
+/// How long the rows stay as they are, with the view on its target, before
+/// the aim at it ends.
+const AIM_QUIET: Duration = Duration::from_millis(500);
+
+/// A scroll to a target: the view aims at it again when the rows move,
+/// and goes on from a change (not from where it is: a change near the end
+/// may not reach the top) until the user scrolls away.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Nav {
-    /// The change.
-    hunk: usize,
+    /// Where it scrolls to.
+    target: Target,
     /// Where the view scrolls to, in content coordinates.
     y: Points,
     /// Top inset when the navigation started; an inset change shifts hunks
     /// relative to the viewport, invalidating this cached target.
     inset_top: Points,
-    /// The view got there.
+    /// The view is there now (an animation on its way is not).
     reached: bool,
+    /// It scrolls with an animation: the view aims at the target again the
+    /// same way while it is on its way.
+    animated: bool,
+    /// The view aims at the target again when the rows move. Until the
+    /// view is there and no card changed the rows for [`AIM_QUIET`] (the
+    /// cards near the target change them as they show and render): then the
+    /// rows moving never scrolls it back, wherever the user (or a key, or a
+    /// bar) took it.
+    aim: bool,
+    /// The offset the view last reported (or was set to): a report of the
+    /// same offset is no movement of the view.
+    seen: Points,
+}
+
+impl Nav {
+    /// The change it went to, `None` for another target.
+    fn hunk(&self) -> Option<usize> {
+        match self.target {
+            Target::Hunk(hunk) => Some(hunk),
+            _ => None,
+        }
+    }
+}
+
+/// The row at the top of the view before the rows move, and where its top
+/// was.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TopRow {
+    row: usize,
+    top: Points,
 }
 
 /// Where the rows are scrolled to, their size and the viewport's, as
@@ -276,7 +382,7 @@ impl Dv {
     pub(crate) fn texts_changed(&self) {
         self.anchor.set(None);
         self.line_drag.set(None);
-        self.nav.set(None);
+        self.end_nav();
         self.select(None);
     }
 
@@ -466,6 +572,8 @@ impl Dv {
                 return;
             }
             st.text_box = width;
+            // What the annotations measured was at the width before.
+            st.widths_changed();
             let columns = wrap_columns(self.props.soft_wrap.get_untracked(), width, st.column);
             if columns == st.wrap_columns {
                 return;
@@ -477,21 +585,182 @@ impl Dv {
         self.rev.update(|r| *r += 1);
     }
 
-    /// Annotation `id` laid out `height` tall: the rows below it move.
+    /// Annotation `id` laid out `height` tall: the rows below it move, once
+    /// every annotation of the layout pass has said how tall it is (each
+    /// would place the rows again, all of them). The view stays where it
+    /// was: on the target it scrolled to, else on the row at its top.
     pub(crate) fn annotation_laid_out(&self, id: &SharedString, height: Points) {
-        if !self.st.borrow_mut().update_annotation_height(id, height) {
+        // While the view aims, a card laid out empty is one whose content
+        // is not there yet.
+        let aims = self.nav.get().is_some_and(|nav| nav.aim);
+        if self.st.borrow_mut().annotation_height(id, height, aims) {
+            self.place_reported_after_render();
+        }
+    }
+
+    /// The aim at the target ends once the view has been on it for
+    /// [`AIM_QUIET`] with no card changing the rows (the app makes the
+    /// cards of the rows the scroll brought after it, and renders their
+    /// content later still): what comes after (a card the app changes, a
+    /// scroll nobody told this view of) moves the rows, never the view.
+    /// Called when the view reaches its target and when a card moved the
+    /// rows: each starts the time again (the one before is of no use).
+    pub(crate) fn aim_waits_for_quiet(&self) {
+        let generation = self.aim_quiet.get().wrapping_add(1);
+        self.aim_quiet.set(generation);
+        if !self.nav.get().is_some_and(|nav| nav.aim && nav.reached) {
             return;
         }
-        // Coalesce bursts of `on_layout` callbacks from one layout pass into
-        // one reactive geometry bump instead of cascading across every
-        // annotation on each callback.
-        if !self.geo_pending.replace(true) {
-            let dv = self.clone();
-            self.spawn(async move {
-                if dv.geo_pending.replace(false) {
-                    dv.geo.update(|g| *g += 1);
+        let dv = self.clone();
+        self.spawn(async move {
+            timer(AIM_QUIET).await;
+            if dv.aim_quiet.get() != generation {
+                return;
+            }
+            if dv.nav.get().is_some_and(|nav| nav.reached) {
+                dv.end_aim();
+            }
+        });
+    }
+
+    /// The view got on its target: with no annotations there is no card to
+    /// wait for, and the aim ends at once.
+    fn target_reached(&self) {
+        if self.nav.get().is_some_and(|nav| nav.aim && nav.reached)
+            && self.st.borrow().annotations.is_empty()
+        {
+            self.end_aim();
+        } else {
+            self.aim_waits_for_quiet();
+        }
+    }
+
+    /// The aim ends, the navigation stays (the selected change, the place
+    /// the view is at): the empty wrappers held are the heights of their
+    /// cards now.
+    pub(crate) fn end_aim(&self) {
+        let Some(mut nav) = self.nav.get().filter(|nav| nav.aim) else {
+            return;
+        };
+        nav.aim = false;
+        self.nav.set(Some(nav));
+        self.release_empties();
+    }
+
+    /// The navigation ends, however it does: what the aim held is released.
+    pub(crate) fn end_nav(&self) {
+        self.nav.set(None);
+        self.release_empties();
+    }
+
+    fn release_empties(&self) {
+        if self.st.borrow_mut().empties_released() {
+            self.place_reported_after_render();
+        }
+    }
+
+    /// Whether a change from `row` down moves what the aim aims at: the
+    /// rows at or above the target line and the top row of the view. A card
+    /// fully below them moves neither.
+    fn moves_aim(&self, row: usize, top_row: Option<TopRow>) -> bool {
+        let Some(nav) = self.nav.get().filter(|nav| nav.aim) else {
+            return false;
+        };
+        let st = self.st.borrow();
+        let target = match nav.target {
+            Target::Hunk(index) => layout::hunk_row(&st.rows, index),
+            Target::File(index) => files::file_row(&st.rows, index),
+            Target::End => Some(usize::MAX),
+            Target::Line { side, line, .. } => st.row_of(side, line),
+        };
+        let last = target
+            .unwrap_or(usize::MAX)
+            .max(top_row.map_or(0, |top| top.row));
+        row <= last
+    }
+
+    fn place_reported_after_render(&self) {
+        let dv = self.clone();
+        nsh_core::element::after_render(move || {
+            // The view can be taken down in the same update.
+            if dv.geo.try_get().is_none() {
+                return;
+            }
+            let top_row = dv.top_row();
+            let placed = dv.st.borrow_mut().place_reported();
+            if placed {
+                let from = dv.st.borrow_mut().moved_from.take();
+                dv.geo.update(|g| *g += 1);
+                dv.rows_moved(top_row);
+                // Only a change that moves the target or the top row starts
+                // the 500 ms again (a target the end of the range clamps
+                // anew, because a card below it changed, does not).
+                if from.is_some_and(|row| dv.moves_aim(row, top_row)) {
+                    dv.aim_waits_for_quiet();
                 }
-            });
+            }
+        });
+    }
+
+    /// The row at the top of the view (none while the view is at the very
+    /// top, which no row moving above it changes).
+    pub(crate) fn top_row(&self) -> Option<TopRow> {
+        let y = self.row_scroll_y();
+        if y <= Points::ZERO {
+            return None;
+        }
+        let st = self.st.borrow();
+        let row = st.geometry.row_at(y);
+        Some(TopRow {
+            row,
+            top: st.geometry.top(row),
+        })
+    }
+
+    /// The rows moved (annotations showed with another height than the
+    /// rows took for them, or went): the row that was at the top of the view
+    /// stays there, and the view aims at its target again.
+    ///
+    /// The row stays through a relative scroll, which keeps what is going
+    /// on: the user's drag or glide goes on, and an animation on its way
+    /// lands where the content is now (a scroll to an offset would end them).
+    /// The aim comes after it, as an animation if the navigation is one: the
+    /// platform starts it from the offset the rows were kept at.
+    pub(crate) fn rows_moved(&self, top_row: Option<TopRow>) {
+        let moved = top_row.map_or(Points::ZERO, |top_row| {
+            self.st.borrow().geometry.top(top_row.row) - top_row.top
+        });
+        let mut nav = self.nav.get();
+        if moved.abs() >= px(0.5) {
+            // The rows in view follow now; the scroll view reports the
+            // offset back.
+            self.content_scroll_y
+                .set(self.content_scroll_y.get_untracked() + moved);
+            self.vscroll.scroll_by(point(px(0.0), moved));
+            if let Some(on) = nav.as_mut() {
+                on.y += moved;
+                on.seen += moved;
+                self.nav.set(Some(*on));
+            }
+        }
+        // The aim ended: the rows moved, the view stays with its content.
+        let Some(on) = nav.filter(|on| on.aim) else {
+            return;
+        };
+        let target = (on.inset_top == self.content_inset_untracked().top)
+            .then(|| self.target_offset(on.target))
+            .flatten();
+        match target {
+            // The target is not where the view aims: aim again, from where
+            // the rows are. An animation on its way aims at the new place as
+            // one: an instant scroll would cut it short.
+            Some(offset) if (offset - on.y).abs() >= px(0.5) => {
+                self.aim_at(on.target, offset, on.animated && !on.reached);
+            }
+            Some(_) => {}
+            // A target that is gone (its change collapsed, an inset
+            // that changed) aims at nothing.
+            None => self.end_nav(),
         }
     }
 
@@ -515,37 +784,164 @@ impl Dv {
             .max(Points::ZERO)
     }
 
-    /// Scrolls `y` (in row coordinates) to the top of the view (as far as the
-    /// content goes), with an animation: to change `hunk`, which navigation
-    /// goes on from.
-    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) {
+    /// Where the view scrolls to for `target`, in content coordinates:
+    /// its top at the top of the view, as far as the content goes. `None`
+    /// when the rows have no such place.
+    fn target_offset(&self, target: Target) -> Option<Points> {
+        let y = {
+            let st = self.st.borrow();
+            match target {
+                Target::Hunk(index) => st.geometry.top(layout::hunk_row(&st.rows, index)?),
+                Target::File(index) => st.geometry.top(files::file_row(&st.rows, index)?),
+                Target::End => return Some(self.scroll_range_end()),
+                Target::Line { side, line, above } => {
+                    st.geometry.top(st.row_of(side, line)?) - above
+                }
+            }
+        };
         let top = self.content_inset_untracked().top;
-        let offset = (y + top).clamp(Points::ZERO, self.scroll_range_end());
-        self.nav.set(hunk.map(|hunk| Nav {
-            hunk,
-            y: offset,
-            inset_top: top,
-            reached: (self.content_scroll_y.get_untracked() - offset).abs() < px(1.0),
-        }));
-        self.vscroll.scroll_to(point(px(0.0), offset), animated);
+        Some((y + top).clamp(Points::ZERO, self.scroll_range_end()))
     }
 
-    /// The view scrolled to `y`: a navigation got there, or the user
-    /// scrolled away from it (once it got there, or far on the way).
+    /// Scrolls to `target`, with an animation or at once. The view goes
+    /// on from a change it went to, and aims at the target again while the
+    /// rows move (`rows_moved`), until the user scrolls away.
+    ///
+    /// A new target: the navigation before it ends first, and releases the
+    /// heights it held.
+    pub(crate) fn scroll_to_target(&self, target: Target, animated: bool) -> Option<Points> {
+        let offset = self.target_offset(target)?;
+        self.end_nav();
+        self.aim_at(target, offset, animated);
+        Some(offset)
+    }
+
+    /// The view aims at `target` (at `offset`): the navigation going on
+    /// keeps what it holds (the same target, its rows moved). The 500 ms
+    /// start when the view gets on it; a change that moves the rows starts
+    /// them again itself (`place_reported_after_render`).
+    fn aim_at(&self, target: Target, offset: Points, animated: bool) {
+        let was_reached = self.nav.get().is_some_and(|nav| nav.reached);
+        let at = self.content_scroll_y.get_untracked();
+        // A target the view was on stays reached when only its place under
+        // the end of the range moved: the 500 ms go on (a report of the
+        // clamped offset is not an arrival).
+        let reached = was_reached || (at - offset).abs() < px(1.0);
+        self.nav.set(Some(Nav {
+            target,
+            y: offset,
+            inset_top: self.content_inset_untracked().top,
+            reached,
+            animated,
+            aim: true,
+            seen: at,
+        }));
+        // Without an animation the rows in view follow now; the scroll view
+        // reports the offset back.
+        if !animated {
+            self.content_scroll_y.set(offset);
+        }
+        self.vscroll.scroll_to(point(px(0.0), offset), animated);
+        if reached && !was_reached {
+            self.target_reached();
+        }
+    }
+
+    /// Scrolls line `line` of `side`'s text (its row's lines, the
+    /// annotations under it aside) to where `vertical` puts it, with an
+    /// animation or at once; with `Nearest`, only when it is not in full
+    /// view. Nothing while no row shows it.
+    pub(crate) fn scroll_to_line(
+        &self,
+        side: DiffSide,
+        line: usize,
+        vertical: ScrollAlignment,
+        animated: bool,
+    ) {
+        let (top, height) = {
+            let st = self.st.borrow();
+            let Some(row) = st.row_of(side, line) else {
+                return;
+            };
+            (st.geometry.top(row), st.geometry.text_height(row))
+        };
+        // Insets scroll with the rows, while the controls they reserve stay over the viewport.
+        let inset = self.content_inset_untracked();
+        let view = self.viewport.get_untracked().height - inset.top - inset.bottom;
+        if view <= Points::ZERO {
+            return;
+        }
+        let scrolled = self.content_scroll_y.get_untracked();
+        if let Some(y) = reveal_y(top, height, scrolled, view, vertical) {
+            // The line is a target, as a change is: the view aims at it again
+            // while the annotations above it show.
+            let target = Target::Line {
+                side,
+                line,
+                above: top - y + inset.top,
+            };
+            if let Some(offset) = self.scroll_to_target(target, animated)
+                && !animated
+            {
+                // As `set_scroll_offset`: the rows in view follow now, and a
+                // reveal right after this one places from here.
+                self.content_scroll_y.set(offset);
+            }
+        }
+    }
+
+    /// The user scrolls the view (a drag, a touchpad, the wheel): the
+    /// navigation aims no more, it would pull against the hand. It ends when
+    /// the view reports another offset (`scrolled_to`): a wheel that moves
+    /// nothing (at the end of the rows) keeps the selected change.
+    pub(crate) fn user_scrolled(&self) {
+        self.end_aim();
+    }
+
+    /// The view scrolled to `y`: whether it is on the target of the
+    /// navigation (an animation on its way is not).
     pub(crate) fn scrolled_to(&self, y: Points) {
         let Some(mut nav) = self.nav.get() else {
             return;
         };
         if nav.inset_top != self.content_inset_untracked().top {
-            self.nav.set(None);
+            self.end_nav();
             return;
         }
-        let off = (nav.y - y).abs();
-        if off < px(1.0) {
-            nav.reached = true;
-            self.nav.set(Some(nav));
-        } else if nav.reached || off > self.viewport.get_untracked().height.max(px(1.0)) {
-            self.nav.set(None);
+        let reached = (nav.y - y).abs() < px(1.0);
+        let moved = (nav.seen - y).abs() >= px(0.5);
+        nav.seen = y;
+        // The view left the target it reached (a key, a bar, a report of
+        // the platform), the aim running or not: the navigation is over, and
+        // the next change counts from the view where it is.
+        if !reached && nav.reached {
+            self.end_nav();
+            return;
+        }
+        if nav.aim {
+            // A report farther than the view is tall from a target the view
+            // did not reach: the view went elsewhere, unless the navigation's
+            // own animation is on its way (its first report is the offset it
+            // starts from, wherever the target is).
+            if !reached
+                && !nav.reached
+                && !nav.animated
+                && (nav.y - y).abs() > self.viewport.get_untracked().height.max(px(1.0))
+            {
+                self.end_nav();
+                return;
+            }
+        } else if moved {
+            // The aim is over (the user's hand): the navigation is over when
+            // the view moved, and only then, wherever the target is.
+            self.end_nav();
+            return;
+        }
+        let was_reached = nav.reached;
+        nav.reached = reached;
+        self.nav.set(Some(nav));
+        if reached && !was_reached {
+            self.target_reached();
         }
     }
 
@@ -599,14 +995,77 @@ impl Dv {
         });
     }
 
+    /// Reports the lines in view (`onVisibleRangeChange`) once the view is
+    /// laid out, and again whenever a scroll, a resize or a relayout
+    /// changes them: the rows in view are found first (`Geometry`, by
+    /// binary search), and lines are listed only when those rows or the
+    /// rows themselves changed, so a scroll within the same rows costs
+    /// two searches.
+    pub(crate) fn report_visible_range(&self) {
+        let dv = self.clone();
+        let rows_seen = std::cell::RefCell::<Option<(u64, u64, Range<usize>)>>::new(None);
+        let reported = std::cell::RefCell::<Option<DiffVisibleRange>>::new(None);
+        effect(move || {
+            let rev = dv.rev.get();
+            let geo = dv.geo.get();
+            let y = dv.content_scroll_y.get() - dv.content_inset().top;
+            let viewport = dv.viewport.get();
+            if viewport == Size::default() {
+                return;
+            }
+            let rows = rows_in_view(&dv.st.borrow().geometry, y, viewport.height);
+            let seen = Some((rev, geo, rows.clone()));
+            if *rows_seen.borrow() == seen {
+                return;
+            }
+            *rows_seen.borrow_mut() = seen;
+            let now = dv.st.borrow().visible_lines(rows);
+            if reported.borrow().as_ref() == Some(&now) {
+                return;
+            }
+            *reported.borrow_mut() = Some(now.clone());
+            dv.emit(DiffViewEvent::VisibleRangeChange(now));
+        });
+    }
+
+    pub(crate) fn visible_range(&self) -> DiffVisibleRange {
+        let height = self.viewport.get_untracked().height;
+        let st = self.st.borrow();
+        let rows = rows_in_view(&st.geometry, self.row_scroll_y(), height);
+        st.visible_lines(rows)
+    }
+
     /// Scrolls `y` to the top of the view (as far as the content goes) at once.
     pub(crate) fn set_scroll_offset(&self, y: Points) {
         // The last scroll asked for wins over a jump still waiting.
         self.drop_pending_jump();
-        let y = y.clamp(Points::ZERO, self.scroll_range_end());
+        let end = self.scroll_range_end();
+        let reached =
+            (self.content_scroll_y.get_untracked() - y.clamp(Points::ZERO, end)).abs() < px(1.0);
+        // As far as the rows go: the end moves while annotations that did
+        // not show take the height they lay out, and the view follows it.
+        let to_end = end > Points::ZERO && y >= end;
+        let y = y.clamp(Points::ZERO, end);
+        if to_end {
+            self.end_nav();
+            self.nav.set(Some(Nav {
+                target: Target::End,
+                y,
+                inset_top: self.content_inset_untracked().top,
+                reached,
+                animated: false,
+                aim: true,
+                seen: y,
+            }));
+        } else if self.nav.get().is_some() {
+            self.end_nav();
+        }
         // The rows in view follow now; the scroll view reports `y` back.
         self.content_scroll_y.set(y);
         self.vscroll.scroll_to(point(px(0.0), y), false);
+        if to_end {
+            self.target_reached();
+        }
     }
 
     /// How far the content is scrolled.
@@ -635,10 +1094,12 @@ impl Dv {
     fn nav_from(&self, spans: &[(usize, Points, Points)], by: isize) -> Option<usize> {
         let nav = self.nav.get()?;
         if nav.inset_top != self.content_inset_untracked().top {
-            self.nav.set(None);
+            self.end_nav();
             return None;
         }
-        let at = spans.iter().position(|(hunk, ..)| *hunk == nav.hunk)?;
+        let at = spans
+            .iter()
+            .position(|(hunk, ..)| Some(*hunk) == nav.hunk())?;
         let len = spans.len() as isize;
         Some(spans[(at as isize + by).rem_euclid(len) as usize].0)
     }
@@ -827,5 +1288,23 @@ mod tests {
         assert_eq!(current_of(&spans, px(55.0), px(100.0)), Some(1));
         assert_eq!(current_of(&spans, px(0.0), px(5.0)), None);
         assert_eq!(current_of(&spans, px(90.0), px(100.0)), None);
+    }
+
+    #[test]
+    fn rows_in_view_include_partly_shown_rows_only() {
+        // Rows of 10, the second with 15 of annotations under it.
+        let geometry = Geometry::new(&[1; 5], &[px(0.0), px(15.0)], px(10.0));
+        assert_eq!(rows_in_view(&geometry, px(0.0), px(20.0)), 0..2);
+        // Row 2 starts at 35: a viewport ending there does not show it.
+        assert_eq!(rows_in_view(&geometry, px(5.0), px(30.0)), 0..2);
+        assert_eq!(rows_in_view(&geometry, px(5.0), px(31.0)), 0..3);
+        // Above the rows (a content inset) and past them.
+        assert_eq!(rows_in_view(&geometry, px(-30.0), px(40.0)), 0..1);
+        assert_eq!(rows_in_view(&geometry, px(-30.0), px(30.0)), 0..0);
+        assert_eq!(rows_in_view(&geometry, px(60.0), px(20.0)), 4..5);
+        assert_eq!(rows_in_view(&geometry, px(65.0), px(20.0)), 0..0);
+        // Not laid out, or no rows.
+        assert_eq!(rows_in_view(&geometry, px(0.0), px(0.0)), 0..0);
+        assert_eq!(rows_in_view(&Geometry::default(), px(0.0), px(100.0)), 0..0);
     }
 }

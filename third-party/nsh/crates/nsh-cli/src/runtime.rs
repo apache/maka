@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! runtime/ios/iphoneos/nsh-ios-app           release runner (device)
+//! runtime/ios/iphoneos/nsh-ios-host          development host (device)
 //! runtime/ios/iphonesimulator/nsh-ios-app    release runner (simulator)
 //! runtime/ios/iphonesimulator/nsh-ios-host   development host (simulator)
 //! runtime/ios/maccatalyst/nsh-ios-host       development host (Mac Catalyst)
@@ -46,6 +47,8 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
+
+use crate::ui;
 
 /// The Rust target of the iOS simulator on this machine: the simulator runs
 /// the processor of the Mac, so an Intel Mac's is x86_64. Which CLI runs here
@@ -222,12 +225,15 @@ pub(crate) fn cli_exe() -> std::io::Result<PathBuf> {
 
 /// The Android runtime directory (`classes.dex`, `lib/<abi>/libnsh.so`),
 /// with development support or not; a Rust app's library is built for
-/// `abis` (empty: every ABI of the prebuilt runtime). `development`: for a
+/// `abis` (empty: every ABI there is). `development`: for a
 /// session that rebuilds it on every change, whose library is no release
 /// runner.
 pub(crate) fn android(dev: bool, development: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
-    let prebuilt = prebuilt_android(dev)?;
-    match crate::rust_app::current() {
+    // An app with its own library takes only classes.dex from the
+    // prebuilt runtime: build no libnsh.so for it at all.
+    let app = crate::rust_app::current();
+    let prebuilt = prebuilt_android(dev, abis, app.is_some())?;
+    match app {
         // The app's own library with the prebuilt Java runtime.
         Some(app) => app.android(&prebuilt, dev, development, abis),
         None => Ok(prebuilt),
@@ -235,17 +241,42 @@ pub(crate) fn android(dev: bool, development: bool, abis: &[String]) -> anyhow::
 }
 
 /// The Android runtime `nsh test --target android` runs apps in: the
-/// development one, a Rust app's too, built for `abis` (empty: every ABI of
-/// the prebuilt runtime) ([`crate::rust_app::RustApp::test_android`]).
+/// development one, a Rust app's too, built for `abis` (empty: every ABI)
+/// ([`crate::rust_app::RustApp::test_android`]).
 pub(crate) fn test_android(abis: &[String]) -> anyhow::Result<PathBuf> {
-    let prebuilt = prebuilt_android(true)?;
-    match crate::rust_app::current() {
+    let app = crate::rust_app::current();
+    let prebuilt = prebuilt_android(true, abis, app.is_some())?;
+    match app {
         Some(app) => app.test_android(&prebuilt, abis),
         None => Ok(prebuilt),
     }
 }
 
-fn prebuilt_android(dev: bool) -> anyhow::Result<PathBuf> {
+/// The arguments after `xtask` that build the Android runtime: only
+/// `classes.dex` (`dex_only`, for an app that builds its own library),
+/// else only `abis` (none named: xtask's defaults, every ABI).
+fn android_xtask_args(release: bool, dev: bool, abis: &[String], dex_only: bool) -> Vec<&str> {
+    let mut args = vec!["android"];
+    if release {
+        args.push("--release");
+    }
+    if dev {
+        args.push("--dev");
+    }
+    if dex_only {
+        args.push("--dex-only");
+    } else {
+        // Only the ABIs the package takes: unrequested ones are never
+        // read from the runtime this builds.
+        for abi in abis {
+            args.push("--abi");
+            args.push(abi);
+        }
+    }
+    args
+}
+
+fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Result<PathBuf> {
     let variant = if dev { "dev" } else { "release" };
     if let Some(root) = env::var_os("NSH_RUNTIME") {
         return android_existing(PathBuf::from(root).join("android").join(variant), dev);
@@ -267,13 +298,13 @@ fn prebuilt_android(dev: bool) -> anyhow::Result<PathBuf> {
         .context("cli profile dir")?
         .to_string_lossy();
     if let Some(CheckoutBuild { root, .. }) = build {
-        let mut args = vec!["xtask", "android"];
-        if profile == "release" {
-            args.push("--release");
-        }
-        if dev {
-            args.push("--dev");
-        }
+        let mut args = vec!["xtask"];
+        args.extend(android_xtask_args(
+            profile == "release",
+            dev,
+            abis,
+            dex_only,
+        ));
         let what = if dev {
             "the Android runtime with development support"
         } else {
@@ -298,11 +329,43 @@ fn android_existing(dir: PathBuf, dev: bool) -> anyhow::Result<PathBuf> {
     if dir.join("classes.dex").exists() {
         return Ok(dir);
     }
+    require_runtimes()?;
     bail!(
         "the Android runtime is not at {}\nin a nsh checkout, build it with: cargo xtask android{}",
         dir.display(),
         if dev { " --dev" } else { "" }
     )
+}
+
+/// Fails when this CLI has no runtimes at all, with how to get them: `cargo
+/// install nsh-cli` puts it alone in Cargo's `bin`, where a release has a
+/// `runtime` directory beside its `bin` (nsh#7757).
+fn require_runtimes() -> anyhow::Result<()> {
+    let alone = env::var_os("NSH_RUNTIME").is_none()
+        && cli_build().is_none()
+        && cli_exe().is_ok_and(|exe| {
+            exe.parent()
+                .is_some_and(|bin| !cargo_profile_dir(bin) && !bin.join("../runtime").is_dir())
+        });
+    if !alone {
+        return Ok(());
+    }
+    let install = if cfg!(windows) {
+        "irm https://nsh.dev/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://nsh.dev/install.sh | sh"
+    };
+    // Uninstalled first: Cargo's `bin` often comes before the release's
+    // directory on the PATH.
+    Err(ui::failure(
+        "nsh has no runtimes: `cargo install nsh-cli` builds the command only",
+        format!(
+            "\nInstall a release instead:\n\n  {}\n  {}\n\nOther ways to install: {}",
+            ui::cyan("cargo uninstall nsh-cli"),
+            ui::cyan(install),
+            ui::link("https://nsh.dev/docs/installation"),
+        ),
+    ))
 }
 
 /// The web runtime: the engine (`nsh.wasm`) and the DOM runtime that
@@ -334,6 +397,10 @@ pub(crate) fn syntaxes_in(dir: &Path) -> Option<PathBuf> {
 /// there reads it with. A copy written after the workspace's lock file last
 /// changed is kept: the resolution is the same, and `cargo metadata` takes
 /// longer than an incremental build of a development runtime.
+///
+/// two-face is a dependency of `nsh-base` on the native platforms only, so
+/// the workspace is resolved for this machine's: a resolution for every
+/// platform downloads the crates of all of them, minutes on a slow network.
 pub(crate) fn write_syntaxes(manifest: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     let to = dir.join(SYNTAXES);
     let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -344,7 +411,8 @@ pub(crate) fn write_syntaxes(manifest: &Path, dir: &Path) -> anyhow::Result<Path
     {
         return Ok(to);
     }
-    let package = package_dir(manifest, "two-face", None)?;
+    let host = rustc_host(manifest.parent());
+    let package = package_dir(manifest, "two-face", None, host.as_deref())?;
     let dump = package.join("generated/syntaxes-fancy-newlines.bin");
     // Written, not copied: a copy may keep the source's time, which is
     // what tells this copy's age.
@@ -354,15 +422,25 @@ pub(crate) fn write_syntaxes(manifest: &Path, dir: &Path) -> anyhow::Result<Path
 }
 
 /// The directory of package `name` (at `version`, when given) in the
-/// workspace of `manifest`, as `cargo metadata` resolves it.
+/// workspace of `manifest`, as `cargo metadata` resolves it for `triple`
+/// (`None`: every platform). Cargo downloads the packages of the platforms
+/// it resolves, and of this machine's for build scripts: every platform's
+/// are those of all the workspace's hosts and runners, hundreds of crates
+/// the build at hand never needs.
 pub(crate) fn package_dir(
     manifest: &Path,
     name: &str,
     version: Option<&str>,
+    triple: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let output = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--manifest-path"])
+    let mut command = Command::new(cargo);
+    command.args(["metadata", "--format-version", "1"]);
+    if let Some(triple) = triple {
+        command.args(["--filter-platform", triple]);
+    }
+    let output = command
+        .arg("--manifest-path")
         .arg(manifest)
         .output()
         .context("run cargo metadata")?;
@@ -391,9 +469,10 @@ pub(crate) fn package_dir(
                 .parent()
                 .map(Path::to_path_buf)
         })
-        .with_context(|| match version {
-            Some(version) => format!("{} resolves no {name} {version}", manifest.display()),
-            None => format!("{} resolves no {name}", manifest.display()),
+        .with_context(|| {
+            let version = version.map(|v| format!(" {v}")).unwrap_or_default();
+            let triple = triple.map(|t| format!(" for {t}")).unwrap_or_default();
+            format!("{} resolves no {name}{version}{triple}", manifest.display())
         })
 }
 
@@ -483,6 +562,7 @@ pub(crate) fn web(kind: WebKind, build: bool) -> anyhow::Result<Option<WebRuntim
     }
     let Some(CheckoutBuild { root, bin }) = cli_build() else {
         if build {
+            require_runtimes()?;
             bail!(
                 "the web runtime is not at {}",
                 bin.join("../runtime/web").display()
@@ -505,12 +585,6 @@ pub(crate) fn web(kind: WebKind, build: bool) -> anyhow::Result<Option<WebRuntim
             .args(["--target", WASM])
             .current_dir(root);
         web_build_flags(&mut command);
-        // The C code of the dependencies (zstd) needs an `ar` that knows
-        // WebAssembly objects.
-        let ar = format!("AR_{}", WASM.replace('-', "_"));
-        if env::var_os(&ar).is_none() && env::var_os("AR").is_none() {
-            command.env(&ar, "llvm-ar");
-        }
         crate::ui::cargo(&mut command, "the web runtime")?;
         // Both kinds build to the same file: each keeps a copy of its own.
         let built = out.join("nsh_platform_web.wasm");
@@ -620,11 +694,6 @@ pub(crate) fn locate(
         // a placeholder instead (#2377).
         if matches!(platform, Platform::Linux) && !runner && !linux_web_views() {
             args.push("--no-default-features");
-        }
-        // The macOS host serves the official nshm (`runtime_nshm`), as
-        // the distribution's does.
-        if matches!(platform, Platform::MacOs) && !runner {
-            args.extend(["--features", "nshm"]);
         }
         // GPUI has its own workspace. Run there so Cargo reads its config,
         // and ask Cargo where it builds rather than imposing the CLI's target.
@@ -928,7 +997,8 @@ fn note_build_outside_checkout(bin: &Path) {
     ));
 }
 
-/// Selects the browser entropy provider for all dependencies of a web build.
+/// Selects the browser entropy provider and `wasm32` C toolchain (`clang` /
+/// `llvm-ar`) for all dependencies of a web build.
 /// Cargo config arrays merge, preserving the workspace's stack link argument.
 pub(crate) fn web_build_flags(command: &mut Command) {
     append_web_flags(
@@ -937,6 +1007,50 @@ pub(crate) fn web_build_flags(command: &mut Command) {
         env::var_os("RUSTFLAGS")
             .or_else(|| env::var_os("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS")),
     );
+    append_web_c_toolchain(command, cfg!(windows), |name| env::var_os(name));
+}
+
+/// Names the C compiler and archiver of the C code in the dependencies
+/// (zstd): both must know WebAssembly. A variable the `cc` crate reads
+/// wins, then `PATH`. LLVM's installer on Windows leaves its `bin` off
+/// `PATH`, so it is looked for in `LIBCLANG_PATH` and `Program Files`.
+fn append_web_c_toolchain(
+    command: &mut Command,
+    windows: bool,
+    var: impl Fn(&str) -> Option<OsString>,
+) {
+    let var = |name: &str| var(name).filter(|value| !value.is_empty());
+    let set = |tool: &str| {
+        ["_wasm32-unknown-unknown", "_wasm32_unknown_unknown", ""]
+            .iter()
+            .any(|target| var(&format!("{tool}{target}")).is_some())
+            || var(&format!("TARGET_{tool}")).is_some()
+    };
+    let off_path = |file: &str| {
+        let path = var("PATH").unwrap_or_default();
+        if !windows || env::split_paths(&path).any(|dir| dir.join(file).is_file()) {
+            return None;
+        }
+        let programs = ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(var)
+            .map(|dir| Path::new(&dir).join("LLVM").join("bin"));
+        var("LIBCLANG_PATH")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(programs)
+            .map(|dir| dir.join(file))
+            .find(|tool| tool.is_file())
+    };
+    if !set("CC")
+        && let Some(clang) = off_path("clang.exe")
+    {
+        command.env("CC_wasm32_unknown_unknown", clang);
+    }
+    if !set("AR") {
+        let ar = off_path("llvm-ar.exe").unwrap_or_else(|| "llvm-ar".into());
+        command.env("AR_wasm32_unknown_unknown", ar);
+    }
 }
 
 fn append_web_flags(command: &mut Command, encoded: Option<OsString>, plain: Option<OsString>) {
@@ -1111,6 +1225,7 @@ fn existing(
     let target = triple
         .map(|triple| format!(" --target {triple}"))
         .unwrap_or_default();
+    require_runtimes()?;
     bail!(
         "{name} for {} not found at {}\nin a nsh checkout, build it with: cargo build -p {name}{target}",
         platform.dir(),
@@ -1147,6 +1262,30 @@ pub(crate) fn linux_web_views() -> bool {
 #[cfg(test)]
 mod tests {
     use super::Platform;
+
+    #[test]
+    fn android_xtask_args_dex_only_suppresses_abis_and_full_names_only_requested() {
+        let x86 = ["x86_64".to_string()];
+        // Dex-only: no --abi at all, however many were requested.
+        assert_eq!(
+            super::android_xtask_args(true, false, &x86, true),
+            ["android", "--release", "--dex-only"]
+        );
+        assert_eq!(
+            super::android_xtask_args(false, true, &[], true),
+            ["android", "--dev", "--dex-only"]
+        );
+        // Full runtime: exactly the requested ABIs...
+        assert_eq!(
+            super::android_xtask_args(true, false, &x86, false),
+            ["android", "--release", "--abi", "x86_64"]
+        );
+        // ...and none requested names none (xtask's defaults apply).
+        assert_eq!(
+            super::android_xtask_args(true, false, &[], false),
+            ["android", "--release"]
+        );
+    }
 
     /// A scratch directory holding a checkout of nsh (`checkout/`) whose
     /// `target/` links to a build cache (`cache/`) with a `debug` and a
@@ -1496,5 +1635,284 @@ mod tests {
         touch("Cargo.lock", "", 3_000);
         assert!(super::write_syntaxes(&manifest, &dir).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A package is looked up in the platform asked about only: two-face,
+    /// which `nsh-base` depends on off the web, is this machine's, and the
+    /// web's resolution has none (so [`super::write_syntaxes`] asks for
+    /// this machine's).
+    #[test]
+    fn package_dir_looks_in_the_platform_asked_about() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let host = super::rustc_host(None).unwrap();
+        let native = super::package_dir(&manifest, "two-face", None, Some(&host)).unwrap();
+        assert_eq!(
+            super::package_dir(&manifest, "two-face", None, None).unwrap(),
+            native
+        );
+        let web = super::package_dir(&manifest, "two-face", None, Some("wasm32-unknown-unknown"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            web.ends_with("resolves no two-face for wasm32-unknown-unknown"),
+            "{web}"
+        );
+    }
+
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            use std::fs;
+            let dir = std::env::temp_dir().join(format!("nsh-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self, rel: &str) -> std::path::PathBuf {
+            rel.split('/')
+                .fold(self.0.clone(), |path, part| path.join(part))
+        }
+
+        fn touch(&self, rel: &str) -> std::path::PathBuf {
+            let path = self.path(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, b"").unwrap();
+            path
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cmd_env(command: &std::process::Command, key: &str) -> Option<std::ffi::OsString> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, value)| value.map(ToOwned::to_owned))
+    }
+
+    #[test]
+    fn web_c_toolchain_finds_windows_llvm_in_program_files_and_libclang_path() {
+        use std::{ffi::OsString, process::Command};
+
+        let scratch = ScratchDir::new("web-llvm-pf");
+        let pf = scratch.0.join("pf");
+        let pf_x86 = scratch.0.join("pf-x86");
+        let run = |windows: bool, env: &[(&str, OsString)]| {
+            let mut cmd = Command::new("cargo");
+            super::append_web_c_toolchain(&mut cmd, windows, |name| {
+                env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())
+            });
+            cmd
+        };
+
+        let cmd = run(true, &[]);
+        assert_eq!(cmd_env(&cmd, "CC_wasm32_unknown_unknown"), None);
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some("llvm-ar".into())
+        );
+        assert_eq!(cmd_env(&cmd, "PATH"), None);
+
+        let clang_x86 = scratch.touch("pf-x86/LLVM/bin/clang.exe");
+        let ar_x86 = scratch.touch("pf-x86/LLVM/bin/llvm-ar.exe");
+        let cmd = run(true, &[("ProgramFiles(x86)", pf_x86.as_os_str().into())]);
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_x86.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_x86.into())
+        );
+
+        let clang_pf = scratch.touch("pf/LLVM/bin/clang.exe");
+        let ar_pf = scratch.touch("pf/LLVM/bin/llvm-ar.exe");
+        let cmd = run(
+            true,
+            &[
+                ("ProgramFiles", pf.as_os_str().into()),
+                ("ProgramFiles(x86)", pf_x86.as_os_str().into()),
+            ],
+        );
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_pf.clone().into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_pf.clone().into())
+        );
+
+        let clang_bin = scratch.touch("custom/bin/clang.exe");
+        let ar_bin = scratch.touch("custom/bin/llvm-ar.exe");
+        let cmd = run(
+            true,
+            &[
+                ("LIBCLANG_PATH", scratch.path("custom/bin").into()),
+                ("ProgramFiles", pf.as_os_str().into()),
+            ],
+        );
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_bin.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_bin.into())
+        );
+
+        let only_dll = scratch.touch("only-libclang/libclang.dll");
+        let cmd = run(
+            true,
+            &[
+                ("LIBCLANG_PATH", only_dll.parent().unwrap().into()),
+                ("ProgramFiles", pf.as_os_str().into()),
+            ],
+        );
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_pf.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_pf.into())
+        );
+
+        let cmd = run(
+            false,
+            &[
+                ("LIBCLANG_PATH", scratch.path("custom/bin").into()),
+                ("ProgramFiles", pf.as_os_str().into()),
+            ],
+        );
+        assert_eq!(cmd_env(&cmd, "CC_wasm32_unknown_unknown"), None);
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some("llvm-ar".into())
+        );
+    }
+
+    #[test]
+    fn web_c_toolchain_prefers_tools_already_on_path() {
+        use std::process::Command;
+
+        let scratch = ScratchDir::new("web-llvm-path");
+        let pf = scratch.0.join("pf");
+        let clang_pf = scratch.touch("pf/LLVM/bin/clang.exe");
+        let ar_pf = scratch.touch("pf/LLVM/bin/llvm-ar.exe");
+        let path_bin = scratch.0.join("path-bin");
+        scratch.touch("path-bin/clang.exe");
+        scratch.touch("path-bin/llvm-ar.exe");
+        let path = std::env::join_paths([scratch.0.join("empty"), path_bin]).unwrap();
+
+        let mut cmd = Command::new("cargo");
+        super::append_web_c_toolchain(&mut cmd, true, |name| match name {
+            "PATH" => Some(path.clone()),
+            "ProgramFiles" => Some(pf.as_os_str().into()),
+            _ => None,
+        });
+        assert_eq!(cmd_env(&cmd, "CC_wasm32_unknown_unknown"), None);
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some("llvm-ar".into())
+        );
+
+        // `cc` spawns `clang` via `Command`, which only finds `.exe` on PATH.
+        let shim_bin = scratch.0.join("shim-bin");
+        scratch.touch("shim-bin/clang.cmd");
+        let shim_path = std::env::join_paths([shim_bin]).unwrap();
+        let mut cmd = Command::new("cargo");
+        super::append_web_c_toolchain(&mut cmd, true, |name| match name {
+            "PATH" => Some(shim_path.clone()),
+            "ProgramFiles" => Some(pf.as_os_str().into()),
+            _ => None,
+        });
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_pf.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_pf.into())
+        );
+    }
+
+    #[test]
+    fn web_c_toolchain_respects_cc_and_ar_environment_overrides() {
+        use std::process::Command;
+
+        let scratch = ScratchDir::new("web-llvm-overrides");
+        let pf = scratch.0.join("pf");
+        let clang_pf = scratch.touch("pf/LLVM/bin/clang.exe");
+        let ar_pf = scratch.touch("pf/LLVM/bin/llvm-ar.exe");
+
+        for cc_var in [
+            "CC_wasm32_unknown_unknown",
+            "CC_wasm32-unknown-unknown",
+            "TARGET_CC",
+            "CC",
+        ] {
+            let mut cmd = Command::new("cargo");
+            super::append_web_c_toolchain(&mut cmd, true, |name| match name {
+                key if key == cc_var => Some("custom-clang".into()),
+                "ProgramFiles" => Some(pf.as_os_str().into()),
+                _ => None,
+            });
+            assert_eq!(cmd_env(&cmd, "CC_wasm32_unknown_unknown"), None, "{cc_var}");
+            assert_eq!(
+                cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+                Some(ar_pf.clone().into())
+            );
+        }
+
+        for ar_var in [
+            "AR_wasm32_unknown_unknown",
+            "AR_wasm32-unknown-unknown",
+            "TARGET_AR",
+            "AR",
+        ] {
+            for windows in [true, false] {
+                let mut cmd = Command::new("cargo");
+                super::append_web_c_toolchain(&mut cmd, windows, |name| match name {
+                    key if key == ar_var => Some("custom-ar".into()),
+                    "ProgramFiles" => Some(pf.as_os_str().into()),
+                    _ => None,
+                });
+                assert_eq!(
+                    cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+                    None,
+                    "{ar_var} (windows={windows})"
+                );
+                assert_eq!(
+                    cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+                    windows.then(|| clang_pf.clone().into())
+                );
+            }
+        }
+
+        // Empty values and HOST_* variables do not suppress lookup.
+        let mut cmd = Command::new("cargo");
+        super::append_web_c_toolchain(&mut cmd, true, |name| match name {
+            "CC" | "AR" => Some("".into()),
+            "HOST_CC" | "HOST_AR" => Some("host-tool".into()),
+            "ProgramFiles" => Some(pf.as_os_str().into()),
+            _ => None,
+        });
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_pf.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_pf.into())
+        );
     }
 }

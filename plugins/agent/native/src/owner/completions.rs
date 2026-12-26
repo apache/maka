@@ -30,7 +30,7 @@ use maka_event_log::root_store::completions::{Completion, RegisterCompletion};
 /// The longest a delegated task waits for its caller to answer a question or approval.
 const UNANSWERED_LIMIT: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CompletionRequest {
     source: maka_agent_facts::durable::ExecutionIdentity,
     #[serde(flatten)]
@@ -153,6 +153,36 @@ fn claim_retract_command_id(recipient: &str, worker_session: &str, run: RunId) -
     FactId::try_from(Uuid::from_bytes(bytes)).expect("non-nil claim command id")
 }
 
+pub(super) fn interaction_attention_identity(
+    session_id: &str,
+    run: RunId,
+    request: &str,
+) -> String {
+    let key = format!("session-completion/{session_id}/{run}/interaction/{request}");
+    hex::encode(Sha256::digest(key.as_bytes()))[..32].to_owned()
+}
+
+pub(super) fn interaction_attention_message(
+    language: Language,
+    session_id: &str,
+    request: &str,
+    message_id: &str,
+) -> String {
+    let status_only = format!(
+        "SessionRead({})",
+        serde_json::json!({"sessionId": session_id, "view": "status_only"})
+    );
+    let respond = format!(
+        "SessionRespond({})",
+        serde_json::json!({"sessionId": session_id, "requestId": request})
+    );
+    maka_agent_facts::i18n::driver::delegated_task_needs_attention(
+        language,
+        &format!("{status_only} / {respond}"),
+        message_id,
+    )
+}
+
 impl Notice {
     /// Scoped per worker Run (rather than per `SessionSend` message) once a message has
     /// landed in a Run, so steering an active worker never fans out duplicate notifications.
@@ -167,7 +197,9 @@ impl Notice {
             Self::Unavailable => format!("session-completion/{session_id}/unavailable"),
             Self::Attention { run, cause } => {
                 let cause = match cause {
-                    AttentionCause::Interaction(request) => format!("interaction/{request}"),
+                    AttentionCause::Interaction(request) => {
+                        return interaction_attention_identity(session_id, *run, request);
+                    }
                     AttentionCause::Authority(blocker) => format!("authority/{blocker}"),
                 };
                 format!("session-completion/{session_id}/{run}/{cause}")
@@ -208,11 +240,9 @@ impl Notice {
                 );
                 let instruction = match cause {
                     AttentionCause::Interaction(request) => {
-                        let respond = format!(
-                            "SessionRespond({})",
-                            serde_json::json!({"sessionId": session_id, "requestId": request})
+                        return interaction_attention_message(
+                            language, session_id, request, message_id,
                         );
-                        format!("{status_only} / {respond}")
                     }
                     AttentionCause::Authority(blocker) => {
                         format!("{status_only} (blocker: {blocker})")
@@ -236,6 +266,7 @@ impl Notice {
     }
 }
 
+#[derive(Clone)]
 struct EligibleWatch {
     entry: Completion,
     request: CompletionRequest,
@@ -459,6 +490,9 @@ impl Owner {
             .identity
             .agent()
             .ok_or("agent_completion_requires_agent_caller")?;
+        if source.is_automation() {
+            return Err("Completion notifications require an active caller turn".into());
+        }
         if source.session_id == target {
             return Err("agent_completion_requires_other_session".into());
         }
@@ -511,10 +545,12 @@ impl Owner {
             let mut changes = owner.store.subscribe_topic(CommitTopic::MessageCompletions);
             let mut queue = owner.store.subscribe_topic(CommitTopic::Queue);
             let mut runs = owner.store.subscribe_topic(CommitTopic::RunFinished);
+            let mut interactions = owner.store.subscribe_topic(CommitTopic::Interactions);
             loop {
                 changes.borrow_and_update();
                 queue.borrow_and_update();
                 runs.borrow_and_update();
+                interactions.borrow_and_update();
                 if stop.is_cancelled() {
                     return;
                 }
@@ -535,6 +571,7 @@ impl Owner {
                     result = changes.changed() => if result.is_err() { return; },
                     result = queue.changed(), if pending => if result.is_err() { return; },
                     result = runs.changed(), if pending => if result.is_err() { return; },
+                    result = interactions.changed(), if pending => if result.is_err() { return; },
                 }
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -758,6 +795,11 @@ impl Owner {
                 .or_default()
                 .push((entry, request, resolution));
         }
+        let interaction_requests = self
+            .durable
+            .pending_interaction_requests(self.run_owner(), runs.clone())
+            .await
+            .map_err(|error| error.to_string())?;
         let states = self
             .durable
             .notification_states(self.run_owner(), runs)
@@ -766,7 +808,14 @@ impl Owner {
         for ((worker_session, recipient), pair_entries) in groups {
             // One invalid route must not prevent unrelated callers from receiving results.
             if let Err(error) = self
-                .deliver_pair_completions(&worker_session, &recipient, pair_entries, &states, now)
+                .deliver_pair_completions(
+                    &worker_session,
+                    &recipient,
+                    pair_entries,
+                    &states,
+                    &interaction_requests,
+                    now,
+                )
                 .await
             {
                 tracing::warn!(%error, "Session completion delivery deferred");
@@ -781,6 +830,7 @@ impl Owner {
         recipient: &str,
         entries: Vec<(Completion, CompletionRequest, MessageResolution)>,
         states: &BTreeMap<RunId, NotificationState>,
+        interaction_requests: &BTreeMap<RunId, Vec<String>>,
         now: u64,
     ) -> Result<(), String> {
         let _goal = self.goals.gate.lock().await;
@@ -876,11 +926,12 @@ impl Owner {
             .is_some();
         let mut buckets: BTreeMap<NoticeBucket, (Notice, Vec<EligibleWatch>)> = BTreeMap::new();
         for watch in eligible {
-            let classified = if !worker_exists {
-                Some((NoticeBucket::Unavailable, Notice::Unavailable))
+            let mut classified: Vec<(NoticeBucket, Notice)> = Vec::new();
+            if !worker_exists {
+                classified.push((NoticeBucket::Unavailable, Notice::Unavailable));
             } else {
                 match watch.resolution {
-                    MessageResolution::Cancelled => Some((
+                    MessageResolution::Cancelled => classified.push((
                         NoticeBucket::CancelledMessage(watch.entry.message_id.clone()),
                         Notice::Finished {
                             run: None,
@@ -892,8 +943,8 @@ impl Owner {
                             .get(&run)
                             .filter(|state| state.session_id == worker_session)
                             .ok_or("agent_completion_run_missing")?;
-                        match (&state.terminal, &state.attention) {
-                            (Some(terminal), _) => {
+                        match &state.terminal {
+                            Some(terminal) => {
                                 // The worker may have handed off since the batch read its resolution.
                                 let latest = self
                                     .durable
@@ -904,41 +955,55 @@ impl Owner {
                                     )
                                     .await
                                     .map_err(|error| error.to_string())?;
-                                if !matches!(latest, MessageResolution::Delivered { run: current, .. } if current == run)
+                                if matches!(latest, MessageResolution::Delivered { run: current, .. } if current == run)
                                 {
-                                    None
-                                } else {
-                                    Some((
+                                    classified.push((
                                         NoticeBucket::FinishedRun(run),
                                         Notice::Finished {
                                             run: Some(run),
                                             terminal: terminal.clone(),
                                         },
-                                    ))
+                                    ));
                                 }
                             }
-                            (None, Some(reason)) if !state.stopped => {
-                                let cause = AttentionCause::from(reason);
-                                Some((
-                                    NoticeBucket::AttentionRun {
-                                        run,
-                                        cause: cause.clone(),
-                                    },
-                                    Notice::Attention { run, cause },
-                                ))
+                            None if !state.stopped => {
+                                if let Some(requests) = interaction_requests
+                                    .get(&run)
+                                    .filter(|requests| !requests.is_empty())
+                                {
+                                    for request in requests {
+                                        let cause = AttentionCause::Interaction(request.clone());
+                                        classified.push((
+                                            NoticeBucket::AttentionRun {
+                                                run,
+                                                cause: cause.clone(),
+                                            },
+                                            Notice::Attention { run, cause },
+                                        ));
+                                    }
+                                } else if let Some(reason) = &state.attention {
+                                    let cause = AttentionCause::from(reason);
+                                    classified.push((
+                                        NoticeBucket::AttentionRun {
+                                            run,
+                                            cause: cause.clone(),
+                                        },
+                                        Notice::Attention { run, cause },
+                                    ));
+                                }
                             }
-                            _ => None,
+                            None => {}
                         }
                     }
-                    _ => None,
+                    _ => {}
                 }
-            };
-            if let Some((bucket_key, notice)) = classified {
+            }
+            for (bucket_key, notice) in classified {
                 buckets
                     .entry(bucket_key)
                     .or_insert_with(|| (notice, Vec::new()))
                     .1
-                    .push(watch);
+                    .push(watch.clone());
             }
         }
         for (_, (notice, watches)) in buckets {

@@ -96,7 +96,7 @@ pub(crate) fn rust_root() -> Built {
         source_map: None,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
-        assets: crate_assets().collect(),
+        assets: sort_assets(crate_assets()),
         asset_root: None,
         watch_files: Vec::new(),
         capabilities: None,
@@ -153,6 +153,19 @@ pub(crate) fn crate_assets() -> impl Iterator<Item = Asset> {
     assets.into_iter()
 }
 
+/// The files the UI sets' crates ship for `target`
+/// (`Registry::assets`, `Registry::assets_for`).
+pub(crate) fn crate_assets_for(target: nsh_core::platform::Os) -> Vec<Asset> {
+    rust_root().assets_for(Some(target)).cloned().collect()
+}
+
+fn sort_assets(assets: impl IntoIterator<Item = Asset>) -> Vec<Asset> {
+    let mut assets: Vec<Asset> = assets.into_iter().collect();
+    assets.sort_by(|a, b| a.path.cmp(&b.path));
+    assets.dedup_by(|a, b| a.path == b.path && a.targets == b.targets);
+    assets
+}
+
 /// The native modules of `natives` that are UI sets (`nsh/base`, an
 /// app's own): what a host must serve besides nsh's own modules, which
 /// every host has.
@@ -167,22 +180,20 @@ fn imported_sets(natives: &[String]) -> Vec<String> {
 /// The app's assets: `imported` (relative to the app's directory `root`,
 /// the bundle's `asset_root`) and the UI sets' ([`crate_assets`]).
 fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
-    let mut assets: Vec<Asset> = imported
-        .iter()
-        .map(|rel| Asset {
-            path: rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
-            source: root.join(rel),
-            targets: Vec::new(),
-        })
-        .chain(crate_assets())
-        .collect();
-    assets.sort_by(|a, b| a.path.cmp(&b.path));
-    assets.dedup_by(|a, b| a.path == b.path);
-    assets
+    sort_assets(
+        imported
+            .iter()
+            .map(|rel| Asset {
+                path: rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                source: root.join(rel),
+                targets: Vec::new(),
+            })
+            .chain(crate_assets()),
+    )
 }
 
 impl Built {
@@ -195,8 +206,11 @@ impl Built {
         &self,
         target: Option<nsh_core::platform::Os>,
     ) -> impl Iterator<Item = &Asset> {
+        let mut seen = std::collections::HashSet::new();
         self.assets.iter().filter(move |asset| {
-            asset.targets.is_empty() || target.is_none_or(|target| asset.targets.contains(&target))
+            (asset.targets.is_empty()
+                || target.is_none_or(|target| asset.targets.contains(&target)))
+                && seen.insert(asset.path.as_str())
         })
     }
 
@@ -257,6 +271,12 @@ pub(crate) fn compile(entry: &Path, release: bool) -> Result<Built, BuildError> 
     compile_with_id(entry, release, None)
 }
 
+fn asset_root_override() -> Option<PathBuf> {
+    std::env::var_os("NSH_ASSET_ROOT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// [`compile`] with a platform's ID for `appInfo()`.
 pub(crate) fn compile_with_id(
     entry: &Path,
@@ -267,14 +287,24 @@ pub(crate) fn compile_with_id(
     if let Some(id) = id {
         info.id = Some(id.to_owned());
     }
-    compile_with(entry, release, false, false, release.into(), info)
+    compile_with(
+        entry,
+        release,
+        false,
+        false,
+        release.into(),
+        info,
+        asset_root_override(),
+    )
 }
 
 /// [`compile`] in release mode for a package of `config`'s app (`split`:
 /// as [`compile_split`] does, for web apps), giving it `config`'s version
 /// and build number (`--version`, `--build`). Web packages execute JS source
 /// natively in the browser and skip unused QuickJS bytecode compilation;
-/// native packages and `nsh build --split` keep it.
+/// native packages and `nsh build --split` keep it. A native package's
+/// has its line tables: the errors the app logs have positions, which the
+/// source map `nsh package` writes next to it maps (`nsh symbolicate`).
 pub(crate) fn compile_package(
     entry: &Path,
     split: bool,
@@ -285,8 +315,9 @@ pub(crate) fn compile_package(
         true,
         split,
         split,
-        true.into(),
+        nsh_js::Strip::Source,
         app_info(entry, config),
+        asset_root_override(),
     )
 }
 
@@ -300,6 +331,7 @@ pub(crate) fn compile_split(entry: &Path, release: bool) -> Result<Built, BuildE
         false,
         release.into(),
         AppInfo::default(),
+        asset_root_override(),
     )
 }
 
@@ -311,7 +343,34 @@ pub(crate) fn compile_release(
     strip: nsh_js::Strip,
     config: &crate::package::AppConfig,
 ) -> Result<Built, BuildError> {
-    compile_with(entry, true, false, false, strip, app_info(entry, config))
+    compile_with(
+        entry,
+        true,
+        false,
+        false,
+        strip,
+        app_info(entry, config),
+        asset_root_override(),
+    )
+}
+
+/// What the app of `entry` uses of the native modules
+/// (`nsh_bundler::Bundle::native_use`), from a release bundle that is not
+/// compiled to bytecode: `nsh check` reads it.
+pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildError> {
+    let bundle = nsh_bundler::bundle(&BundleOptions {
+        entry: entry.to_path_buf(),
+        minify: false,
+        development: false,
+        split: false,
+        ui_sets: crate::ui_sets().to_vec(),
+        app: AppInfo::default(),
+        asset_root_from: asset_root_override(),
+        validate_output: false,
+        extension: None,
+        locales: None,
+    })?;
+    Ok(bundle.native_use)
 }
 
 /// The identity a package of `config`'s app carries (after `--id`,
@@ -335,6 +394,7 @@ fn compile_with(
     skip_bytecode: bool,
     strip: nsh_js::Strip,
     app: AppInfo,
+    asset_root_from: Option<PathBuf>,
 ) -> Result<Built, BuildError> {
     let start = Instant::now();
     let mut bundle = nsh_bundler::bundle(&BundleOptions {
@@ -344,7 +404,7 @@ fn compile_with(
         split,
         ui_sets: crate::ui_sets().to_vec(),
         app,
-        asset_root_from: None,
+        asset_root_from,
         locales: None,
         validate_output: skip_bytecode,
         extension: None,
@@ -730,6 +790,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A packaged app logs `bundle.js:LINE:COL`, not `<null>:0:1`, and
+    /// there is a map to turn that into the app's sources
+    /// (`published_bytecode_keeps_positions_for_the_source_map` in
+    /// nsh-engine runs such bytecode).
+    #[test]
+    fn a_native_package_keeps_line_tables_and_has_a_source_map() {
+        let dir = std::env::temp_dir().join(format!("nsh-cli-package-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { Text, mount } from "nsh";
+function fail() {
+  throw new Error("boom");
+}
+setTimeout(fail, 100);
+mount(() => <Text>errors</Text>);
+"#,
+        )
+        .unwrap();
+        let config = crate::package::AppConfig::default();
+        let built = super::compile_package(&entry, false, &config).unwrap();
+        let compiled =
+            |strip| nsh_js::compile_bytecode_with(&built.code, strip, &crate::ui_sets()).unwrap();
+        assert!(built.bytecode == compiled(nsh_js::Strip::Source));
+        assert!(built.bytecode.len() > compiled(nsh_js::Strip::All).len());
+
+        // `fail`'s throw, as a stack names it: 1-based in the bundle.
+        let throws = built.code.find("Error(").expect("the throw");
+        let before = &built.code[..throws];
+        let line = before.matches('\n').count() + 1;
+        let column = throws - before.rfind('\n').map_or(0, |at| at + 1) + 1;
+        let mapped = nsh_engine::symbolicate(
+            built.source_map.as_deref().expect("a source map"),
+            &format!("at a (bundle.js:{line}:{column})"),
+        );
+        assert!(mapped.contains("App.tsx:3:"), "{mapped}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn web_package_skips_unused_quickjs_bytecode_while_native_and_split_keep_it() {
         let dir = std::env::temp_dir().join(format!("nsh-cli-web-bytecode-{}", std::process::id()));
@@ -832,5 +933,102 @@ mount(() => <Text>{String(typeof load)}</Text>);
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compile_with_asset_root_ships_shared_source_assets_directly() {
+        let root = std::env::temp_dir().join(format!("nsh-asset-root-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared_assets = root.join("shared/assets");
+        let app_dir = root.join("web");
+        std::fs::create_dir_all(&shared_assets).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let shared_icon = shared_assets.join("icon.svg");
+        std::fs::write(&shared_icon, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        std::fs::write(app_dir.join("nsh.json"), r#"{ "name": "Web" }"#).unwrap();
+        let entry = app_dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { Image, mount } from "nsh";
+import icon from "../shared/assets/icon.svg";
+mount(() => <Image src={icon} />);
+"#,
+        )
+        .unwrap();
+
+        let built = super::compile_with(
+            &entry,
+            true,
+            true,
+            true,
+            true.into(),
+            nsh_bundler::AppInfo::default(),
+            Some(root.clone()),
+        )
+        .unwrap();
+        let canonical_icon = dunce::canonicalize(&shared_icon).unwrap();
+        assert!(
+            built
+                .assets
+                .iter()
+                .any(|asset| asset.path == "shared/assets/icon.svg"
+                    && asset.source == canonical_icon),
+            "expected shared asset from asset_root_from, got {:?}",
+            built.assets
+        );
+        assert!(
+            built.watch_files.contains(&canonical_icon),
+            "expected canonical source asset in watch_files, got {:?}",
+            built.watch_files
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn target_specific_registrations_for_the_same_path_do_not_shadow_each_other() {
+        use nsh_core::platform::Os;
+        let asset = |path: &str, src: &str, targets: &[Os]| super::Asset {
+            path: path.to_owned(),
+            source: PathBuf::from(src),
+            targets: targets.to_vec(),
+        };
+        let built = super::Built {
+            assets: super::sort_assets([
+                asset("@pkg/data.bin", "web.bin", &[Os::Web]),
+                asset("@pkg/data.bin", "apple.bin", &[Os::Ios, Os::MacOs]),
+                asset("@pkg/data.bin", "apple-dup.bin", &[Os::Ios]),
+                asset("@pkg/shared.txt", "shared.txt", &[]),
+            ]),
+            ..super::rust_root()
+        };
+        let pick = |os| {
+            built
+                .assets_for(Some(os))
+                .map(|a| (a.path.as_str(), a.source.to_str().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pick(Os::Web),
+            [
+                ("@pkg/data.bin", "web.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::Ios),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::MacOs),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(pick(Os::Linux), [("@pkg/shared.txt", "shared.txt")]);
     }
 }

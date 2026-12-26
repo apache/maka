@@ -230,6 +230,58 @@ fn a_sheet_submenu_reports_its_items_shown_and_the_back_row() {
     );
 }
 
+/// A menu under a 40-point `header`, with a plain item and a Share submenu.
+#[component]
+fn TitledMenus() -> impl IntoElement {
+    let row =
+        |id: &'static str, label: &'static str| view().test_id(id).h(px(30.0)).child(text(label));
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        menu()
+            .trigger(row("file", "File").w(px(80.0)))
+            .header(row("header", "Document").h(px(40.0)))
+            .child(menu_item().child(row("new", "New")))
+            .child(
+                submenu()
+                    .trigger(row("share", "Share"))
+                    .back(row("back", "Back"))
+                    .child(menu_item().child(row("mail", "Mail"))),
+            ),
+    )
+}
+
+/// In a sheet a submenu's items take the place of the menu's in the same
+/// scroll view: the menu's header stays where it was, above them.
+#[test]
+fn a_sheets_header_stays_above_a_submenus_items() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<TitledMenus>())
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.press("id:file").unwrap();
+    app.wait_for("Share").unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    assert_eq!(
+        bounds_of(&app, "header").bottom(),
+        bounds_of(&app, "new").origin.y,
+        "the items start under it"
+    );
+    app.press("id:share").unwrap();
+    app.wait_for("Mail").unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    assert!(app.shows("Document"), "the header is still there");
+    let header = bounds_of(&app, "header");
+    assert_eq!(header.size.height, px(40.0));
+    let (back, mail) = (bounds_of(&app, "back"), bounds_of(&app, "mail"));
+    assert!(
+        header.bottom() <= back.origin.y && header.bottom() <= mail.origin.y,
+        "the back row and the items are under it: {header:?}, {back:?}, {mail:?}"
+    );
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct PaddedProps {
     /// Where the menu's trigger is, down the window.
@@ -623,5 +675,130 @@ fn tab_moves_on_from_a_pointer_opened_menu_the_focus_never_entered() {
             app.wait_for(&format!("Focus: {lands}"))
                 .unwrap_or_else(|e| panic!("{os:?} {key}: {e}"));
         }
+    }
+}
+
+/// A submenu whose trigger is a `MenuItem` (a row the app styles as its
+/// other items) and whose items are checkable, as a status menu's.
+#[component]
+fn ItemTrigger() -> impl IntoElement {
+    let log = signal(Vec::<String>::new());
+    let status = signal("none");
+    let choice = move |name: &'static str| {
+        menu_item()
+            .checked(move || Some(status.get() == name))
+            .on_select(move || {
+                status.set(name);
+                log.update(|l| l.push(format!("chose {name}")));
+            })
+            .child(text(name))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(view().test_id("file").h(px(30.0)).child(text("File")))
+                .child(
+                    menu_item()
+                        .on_select(move || log.update(|l| l.push("chose new".into())))
+                        .child(text("New")),
+                )
+                .child(
+                    submenu()
+                        .trigger(
+                            menu_item()
+                                .on_select(move || log.update(|l| l.push("chose status".into())))
+                                .child(view().test_id("status").child(text("Status"))),
+                        )
+                        .child(choice("Away"))
+                        .child(choice("Meeting"))
+                        .child(menu_item().disabled(true).child(text("Off")))
+                        .child(choice("Lunch")),
+                ),
+        )
+        .child(text(move || format!("Log: {}", log.with(|l| l.join(", ")))))
+}
+
+fn open_item_trigger(os: Os, idiom: Idiom) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ItemTrigger>())
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.press("id:file").unwrap();
+    app.wait_for("Status").unwrap();
+    app
+}
+
+fn start_item_trigger() -> Headless {
+    let mut app = open_item_trigger(Os::MacOs, Idiom::Desktop);
+    // Down to `New`, Down to `Status`.
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    app
+}
+
+/// Right, Return or Space on a `MenuItem` trigger open the submenu with
+/// the focus on its first item, as on any other trigger: Down then goes to
+/// the second.
+#[test]
+fn a_menu_item_trigger_opens_its_submenu_at_the_first_item() {
+    for key in ["right", "enter", "space"] {
+        let mut app = start_item_trigger();
+        app.press_key(key).unwrap();
+        app.wait_for("Away").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Log: chose Away")
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+        app.wait_for_gone("Away", WAIT).unwrap();
+
+        let mut app = start_item_trigger();
+        app.press_key(key).unwrap();
+        app.wait_for("Away").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Log: chose Meeting")
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+    }
+}
+
+/// Escape and Left close it with the focus back on the trigger, which
+/// opens it at its first item again; Up from the first item wraps past
+/// the disabled one to the last.
+#[test]
+fn a_menu_item_trigger_takes_the_focus_back_and_opens_again() {
+    for close in ["escape", "left"] {
+        let mut app = start_item_trigger();
+        app.press_key("right").unwrap();
+        app.wait_for("Away").unwrap();
+        app.press_key(close).unwrap();
+        app.wait_for_gone("Away", WAIT).unwrap();
+        assert!(app.shows("New"), "{close}: the menu stays open");
+        app.press_key("right").unwrap();
+        app.wait_for("Away").unwrap();
+        app.press_key("up").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Log: chose Lunch")
+            .unwrap_or_else(|e| panic!("{close}: {e}"));
+    }
+}
+
+/// Pressing a `MenuItem` trigger opens its submenu and keeps the menu
+/// open, on a desktop and in a phone's sheet (where the trigger shows with
+/// the items of its level).
+#[test]
+fn pressing_a_menu_item_trigger_opens_its_submenu() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = open_item_trigger(os, idiom);
+        app.press("id:status").unwrap();
+        app.wait_for("Away")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        app.press("Meeting").unwrap();
+        app.wait_for("Log: chose Meeting")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
     }
 }

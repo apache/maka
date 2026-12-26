@@ -18,22 +18,30 @@
  */
 
 import { inputAction, List, platform, signal, Text, View, windowSize } from 'nsh';
-import { cardRaisedActiveStyle, cardRaisedHoverStyle, SettingsRow } from './SettingsPage';
-import { Input, Popover } from 'nsh/base';
+import {
+  settingsControlActiveStyle,
+  settingsControlHoverStyle,
+  settingsControlSurfaceStyle,
+  SettingsRow,
+} from './SettingsPage';
+import { Popover } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { rootUiTitle, type RootUiSettingsOwner } from './rootUiSettingsState';
 import {
   Button,
-  bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
+  fontSizes,
   inputBorderRadius,
   inputTextStyle,
+  menuDetailTextStyle,
   menuRowHoverStyle,
   PILL,
   quietFocusStyle,
@@ -66,6 +74,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           align="start"
           offset={8}
           margin={8}
+          {...dropdownMotionProps('bottom', 'start')}
           popupStyle={{
             ...floatingStyle(),
             width: 420,
@@ -77,21 +86,22 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
               accessibilityLabel={tr('Choose interface')}
               disabled={owner.disabled()}
               style={{
+                ...settingsControlSurfaceStyle(),
                 minHeight: platform.idiom === 'terminal' ? 16 : 28,
+                ...(platform.idiom === 'terminal' ? {} : { height: 28 }),
                 paddingLeft: platform.idiom === 'terminal' ? 0 : 10,
-                paddingRight: platform.idiom === 'terminal' ? 0 : 6,
+                paddingRight: platform.idiom === 'terminal' ? 0 : 8,
                 borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
-                backgroundColor: platform.idiom === 'terminal' ? undefined : C.cardRaised,
                 flexDirection: 'row',
                 gap: 6,
                 alignItems: 'center',
               }}
-              hoverStyle={cardRaisedHoverStyle()}
-              activeStyle={cardRaisedActiveStyle()}
+              hoverStyle={settingsControlHoverStyle()}
+              activeStyle={settingsControlActiveStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, lineHeight: 20, color: C.text }}>{title()}</Text>
+              <Text style={{ ...captionTextStyle, color: C.text }}>{title()}</Text>
               <Icon name="down" color={C.muted} size={14} />
             </Button>
           }
@@ -105,11 +115,21 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
               placeholder={tr('Search interfaces…')}
               style={{
                 ...inputTextStyle,
+                ...(platform.idiom === 'terminal' ||
+                platform.idiom === 'phone' ||
+                platform.idiom === 'pad'
+                  ? {}
+                  : { fontSize: fontSizes.secondary, lineHeight: 18 }),
                 color: C.text,
                 placeholderColor: C.muted,
                 backgroundColor: C.background,
-                height: 40,
-                paddingHorizontal: 12,
+                height:
+                  platform.idiom === 'terminal'
+                    ? 16
+                    : platform.idiom === 'phone' || platform.idiom === 'pad'
+                      ? 36
+                      : 30,
+                paddingHorizontal: platform.idiom === 'terminal' ? 0 : 10,
                 borderRadius: inputBorderRadius(),
               }}
             />
@@ -123,7 +143,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                 flexShrink: 1,
               }}
               empty={
-                <Text style={{ ...bodyTextStyle, color: C.muted }}>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>
                   {tr('No matching interfaces.')}
                 </Text>
               }
@@ -154,8 +174,10 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                     disabled={owner.disabled()}
                   />
                   <View style={{ flex: 1, minWidth: 0, gap: 4, pointerEvents: 'none' }}>
-                    <Text style={{ ...bodyTextStyle, color: C.text }}>{rootUiTitle(choice())}</Text>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                      {rootUiTitle(choice())}
+                    </Text>
+                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                       {choice().instance.package.id}
                     </Text>
                   </View>

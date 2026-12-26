@@ -18,7 +18,7 @@
  */
 
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import { sameHistoryRow } from './history.ts';
+import { sameHistoryRow, type Row } from './history.ts';
 
 export type SideAnchorRow = {
   position?: HistoryRowAddress;
@@ -100,50 +100,22 @@ export function positionOfQuote(
   return null;
 }
 
-/** Latest finished row position in the conversation, preferring `body` rows. */
-export function latestRowPosition(
-  rows: readonly SideAnchorRow[],
-  runningTurn: string | null,
-): HistoryRowAddress | null {
-  return (
-    rows.findLast((row) => row.position && row.field === 'body' && row.turnId !== runningTurn)
-      ?.position ??
-    rows.findLast((row) => row.position && row.turnId !== runningTurn)?.position ??
-    null
-  );
-}
-
-/**
- * Whether the current draft quotes can open a side question right now.
- * Quotes taken from an active Turn block side-question creation until that Turn finishes,
- * preventing a silent fallback to an earlier Turn.
- */
-export function canAskDraftQuotes(
-  quotes: readonly QuoteRef[],
-  sessionId: string,
-  rows: readonly SideAnchorRow[],
-  runningTurn: string | null,
+export function hasSettledSideAnswer(
+  rows: readonly Pick<Row, 'role' | 'field' | 'tool' | 'work' | 'sourceCitation' | 'position'>[],
 ): boolean {
-  if (quotes.length === 0) return false;
-  if (quotes.some((quote) => isRunningQuote(quote, sessionId, rows, runningTurn))) return false;
-  const hasQuoteAnchor = quotes.some(
-    (quote) => positionOfQuote(quote, sessionId, rows, runningTurn) !== null,
-  );
-  return hasQuoteAnchor || latestRowPosition(rows, runningTurn) !== null;
-}
-
-/** Resolves the fork anchor for the current draft quotes, or `null` if blocked/unavailable. */
-export function resolveDraftQuotesAnchor(
-  quotes: readonly QuoteRef[],
-  sessionId: string,
-  rows: readonly SideAnchorRow[],
-  runningTurn: string | null,
-  latestOf: (positions: readonly HistoryRowAddress[]) => HistoryRowAddress,
-): HistoryRowAddress | null {
-  if (quotes.length === 0) return null;
-  if (quotes.some((quote) => isRunningQuote(quote, sessionId, rows, runningTurn))) return null;
-  const positions = quotes
-    .map((quote) => positionOfQuote(quote, sessionId, rows, runningTurn))
-    .filter((pos): pos is HistoryRowAddress => pos !== null);
-  return positions.length > 0 ? latestOf(positions) : latestRowPosition(rows, runningTurn);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.position?.kind === 'snapshot' || row.position?.kind === 'imported') continue;
+    if (row.role === 'user') return false;
+    if (
+      row.role === 'assistant' &&
+      row.field === 'body' &&
+      !row.tool &&
+      !row.work &&
+      !row.sourceCitation
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

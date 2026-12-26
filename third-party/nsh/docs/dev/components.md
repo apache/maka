@@ -98,7 +98,7 @@ Visual rules are changed in the shared layer; `nsh-base` supplies the components
 - **System UI**: `nsh_base::alert_dialog().title(..).cancel(..).destructive(..).show()` (TSX's `AlertDialog.show({ … })`:
   await an `AlertDialogResult`, whose `action` is the chosen action's id, `None` when closed without one, and `value`
   the text of an alert's `.input(..)`: the system's own text field where the platform's alert has one, iOS, Android,
-  macOS and the web; elsewhere the alert shows without it), `dismiss_keyboard()`, a screen's
+  macOS, Windows and the web; elsewhere the alert shows without it), `dismiss_keyboard()`, a screen's
   or modal's `.status_bar(..)` (as a view controller's `preferredStatusBarStyle`; a `StatusBarStyle` alone, a
   `StatusBarSetting` or a closure of one), `ModuleCx::set_status_bar(patch)`
   for the default under them; `.inset_padding(..)` / `.inset_margin(..)` on an element; the safe area and the keyboard as styles: `.pt_safe_area()`, `.pb_keyboard()` (`styles.md` "Environment variables").
@@ -357,7 +357,7 @@ reasons: `reactive-components.md`.
   | `import logo from "./logo@2x.png"`, `import font from "./a.ttf"` | `const LOGO: ImageAsset = asset!("logo@2x.png");` (`image(LOGO)` lays out at its natural size), `const A: FontAsset = asset!("a.ttf");` (`.font_family(A.family)`), with `registry.assets(assets!())` (below) |
   | `Image.getSize(src)`, `Image.prefetch(src)` | `image_size(src)` / `prefetch_image(src)`: answers to await in a task |
   | `Clipboard.writeText(text)`, `Clipboard.write({ text, html })`, `await Clipboard.readText()` / `hasText()`, `writeImage(src)`, `readImage()` / `hasImage()`, `readFiles()` (`nsh`'s `Clipboard`) | `set_clipboard_text(text)`, `set_clipboard_item(item)` (a `ClipboardItem`: one item as a plain object of its formats, `text` and `html`, named as GPUI's and the DOM's), `clipboard_text()` / `clipboard_has_text()`, `set_clipboard_image(uri)`, `clipboard_image()` (an `Option<ClipboardImage>`) / `clipboard_has_image()`, `clipboard_files()`: answers to await in a task (the app's `capabilities.clipboard` applies as for JS) |
-  | `await Storage.getItem(k)`, `setItem(k, v)`, `removeItem(k)`, `keys()`, `clear()` (`nsh`'s `Storage`) | `nsh_core::storage::Storage::get_item(k)`, `set_item(k, v)` (`Err(StorageFull)` past the quota), `remove_item(k)`, `get_all_keys()`, `clear()`: synchronous (the entries are in memory on the engine thread), and the same entries the app's JS uses, so a TSX entry and a Rust entry of one app read each other's data |
+  | `await Storage.getItem(k)`, `setItem(k, v)`, `removeItem(k)`, `keys()`, `clear()` (`nsh`'s `Storage`) | `nsh_core::storage::Storage::get_item(k)`, `set_item(k, v)` (`Err(StorageFull)` past the quota), `remove_item(k)`, `get_all_keys()`, `clear()`: synchronous (the entries are in memory on the engine thread; TS promises settle once `StorageBackend::flush` says the change is on disk, Rust's calls return before and an error is logged), and the same entries the app's JS uses, so a TSX entry and a Rust entry of one app read each other's data |
   | `Storage.on("change", listener)` (`nsh`'s `Storage`) | `nsh_core::storage::Storage::on_change(f)`: the changes another window, view or (web) tab made, under the current owner; this engine's own changes do not come |
   | `announce(message)`, `setAccessibilityFocus(ref)` (`nsh`'s accessibility API) | `announce_for_accessibility(msg)`, `note.set_accessibility_focus()` (an `ElementRef`) |
   | `safeAreaInsets()` | `cx.insets()`: the insets where the component is (the nearest screen's or modal's, else the surface's safe area) |
@@ -365,10 +365,10 @@ reasons: `reactive-components.md`.
   | `context(default)` / `<Ctx.Provider value>` / `Ctx()` | `provide_context(value)` in the body; `use_context::<T>()` below it (through the app's elements too: a component passed as another's children or slot content, from JS or a Rust view, reads the context where that one places it); provide a signal to change what readers see |
   | `createAnimatedValue`, `Animated.spring`, `interpolate` | `animated_value(0.0)` (`Copy`, kept by the current owner); `.bind_translate_y(&v)` / `.bind_opacity(..)` / `.bind_background(..)` / `.bind_border_color(..)` / `.bind_color(..)` / `.bind_scale(..)` / `.bind_rotate(..)`, `.pan_values(..)` (drags move it natively), `.pinch_value(&scale)` / `.rotation_value(&angle)` (TS `pinch={{ scale }}`, `rotation={{ angle }}`), `scroll().scroll_value(&v)`, canvas arguments (`Painter::new().fill_rect(0.0, 0.0, &v, 4.0)`); `v.spring(to, Spring::default())` / `.timing(to, ms, easing)` / `.timing_with(to, Timing { delay_ms, .. })` / `.decay(..)` / `.decay_within(.., (min, max), bounce)` return an `AnimationEnd` to await; `v.value()` (`getValue()`; after `v.stop()`, the `{ value }` of `stop()`'s promise) an `Answer<f32>`; `v.set_offset(..)` / `.flatten_offset()` / `.extract_offset()`; `element::sample_easing` / `sample_spring` / `sample_decay` (`Easing.sample`, `Animated.sampleSpring` / `sampleDecay`) the curves, to draw them; `v.interpolate(..)`, `.interpolate_with(.., Interpolation { extrapolate_left, extrapolate_right, easing })`, `.add(..)`, `.diff_clamp(..)` derive nodes |
   | `Animated.sequence / parallel / stagger / delay / loop`, `.start(cb)` / `.stop()` / `.reset()` | `Animation::sequence([Animation::timing(&v, to, Timing::new(ms, easing)), Animation::delay(ms), Animation::spring(..)])`, `::parallel(..)` (`.stop_together(false)`), `::stagger(ms, ..)`, `.looped(iterations)` (`.reset_before_iteration(false)`); `a.start()` returns an `AnimationEnd`, `a.stop()`, `a.reset()` |
-  | `keymap.bind("mod+k", f, { scope, when, repeat, passThrough, forFocus, overFocused })`, `keymap.label("mod+k")` (`nsh`'s `keymap`) | `on_key("mod+k", \|keystroke\| ..)` / `on_key_with(k, KeyOptions { scope, when, repeat, pass_through, for_focus, over_focused }, f)`, bound while the current owner lives and only in the window bound in (`current_window`, or, for a component JS places in a `Window`, the window its view is in: a binding fires only for keys pressed in that window, `KeyBinding::window`; JS bindings made inside a `<Window>` are that window's, and app-root ones are app-wide, as `KeyScope` says); `key_label("mod+k")` (`⌘K`, `Ctrl+K`). The core joins the views' bindings to JS's in the root's one table (a view's after JS's: it wins on the same keystroke; bindings `OverFocused::Always` (`overFocused: true`), JS's or a view's, come after both, so the app takes a key a focused component binds, and the overlays' Escape, one per window, stays last) and runs a view's handler itself when the root's `KeyCommand` reports it; their ids start at 2^31, above JS's (`element/keys.rs`); `on_key_char(KeyOptions, \|text\| ..)` (Rust only) takes the characters a key types on the layout in use, in their case, while no text input edits or input method composes (a list's typeahead: Shift capitals, `é`, `ж`), which the platform matches with `Keymap::find_typed` after the keystroke bindings and reports with the binding's id and the text |
+  | `keymap.bind("mod+k", f, { scope, when, repeat, passThrough, forFocus, overFocused })`, `keymap.label("mod+k")` (`nsh`'s `keymap`) | `on_key("mod+k", \|keystroke\| ..)` / `on_key_with(k, KeyOptions { scope, when, repeat, pass_through, for_focus, over_focused }, f)`, bound while the current owner lives and only in the window bound in (`current_window`, or, for a component JS places in a `Window`, the window its view is in: a binding fires only for keys pressed in that window, `KeyBinding::window`; JS bindings made inside a `<Window>` are that window's, and app-root ones are app-wide, as `KeyScope` says; a `forFocus` one made in an event handler, which has no owner, or in the implicit first window is of that view's window on the desktops, `window::focus_window`); `key_label("mod+k")` (`⌘K`, `Ctrl+K`). The core joins the views' bindings to JS's in the root's one table (a view's after JS's: it wins on the same keystroke; bindings `OverFocused::Always` (`overFocused: true`), JS's or a view's, come after both, so the app takes a key a focused component binds, and the overlays' Escape, one per window, stays last) and runs a view's handler itself when the root's `KeyCommand` reports it; their ids start at 2^31, above JS's (`element/keys.rs`); `on_key_char(KeyOptions, \|text\| ..)` (Rust only) takes the characters a key types on the layout in use, in their case, while no text input edits (with `When::Always`, while one does too: a menu the pointer opened over a field) or input method composes (a list's typeahead: Shift capitals, `é`, `ж`), which the platform matches with `Keymap::find_typed` after the keystroke bindings and reports with the binding's id and the text |
   | (none: a JS app's scroll view or list is its own; Rust views watch one they did not make) | `watch_scroll(target, \|e: &ScrollEvent\| ..)` (offset, content size and viewport, when first found and on every change, whoever listens to its `on_scroll`), while the current owner lives; `target` (`\|\| r.node()`) is resolved again in every commit, so a ref set later in the render is found; `NodeRef(id).scroll_to(offset, animated)` scrolls a node such a target names. The core runs a scroll watch at the end of the commit round that changed what it reports, and another round sends what it changed; a hover watch has the node listen to the pointer, as a hint's anchor (`element/watch.rs`, `core/watch.rs`; `nsh_base::Scrollbar`) |
-  | (none: JS's elements are in the order JS makes them) | `nsh_core::element::watch_order(\|\| refs, \|order: &[usize]\| ..)` (`#[doc(hidden)]`, for `nsh-base`'s roving focus; not in the prelude), while the current owner lives: the order the tree has the elements in, as indices into the list `refs` gives (those no node in the tree carries last), heard only when it differs from the list's; the core looks at the end of the commit round the watch is made in, of one after the returned `OrderWatch` is `invalidate()`d (an item came) and of one that moved a node inside the subtree the elements share (`Core::insert` of a node with a parent notes the parents it left and joined; a watch looks again when its elements' nearest common ancestor at its last look is one of them or above one: an app's keyed reorder of its elements, never a list of rows each with a group of its own reordered), and another round sends what the handler changed. A round that moved nothing there and invalidated nothing costs nothing (`element/watch.rs`, `core/watch.rs`) |
-  | Local layout direction | `ElementRef::layout_rtl()` (`#[doc(hidden)]`, used by `Slider`) returns a read-only signal with the direction of the element carrying the ref, or `None` while it has no element. The core refreshes the signal when the ref changes its target or the layout direction changes. Updating the signal requests another commit round, which applies dependent bindings before the mount batch is sent. |
+  | (none: JS's elements are in the order JS makes them) | `nsh_core::element::watch_order(\|\| refs, \|order: &[usize]\| ..)` (`#[doc(hidden)]`, for `nsh-base`'s roving focus; not in the prelude), while the current owner lives: the order the tree has the elements in, as indices into the list `refs` gives (those no node in the tree carries last), heard only when it differs from the list's; the core looks at the end of the commit round the watch is made in, of one after the returned `OrderWatch` is `invalidate()`d (an item came) and of one that moved a node inside the subtree the elements share (`Core::insert` of a node with a parent notes the parents it left and joined; a watch looks again when its elements' nearest common ancestor at its last look is one of them or above one: an app's keyed reorder of its elements, never a list of rows each with a group of its own reordered), and another round sends what the handler changed. A round that moved nothing there and invalidated nothing costs nothing (`element/watch.rs`, `core/watch.rs`). `watch_placement` also hears which elements are on a node out of the tree, looking again after a round that took a node out of that subtree, and while an element is away after any that put a node in or took one out |
+  | Local layout direction | `ElementRef::layout_rtl()` (`#[doc(hidden)]`, used by `Slider` and roving focus) returns a read-only signal with the direction of the element carrying the ref, or `None` while it has no element. The core refreshes the signal when the ref changes its target or the layout direction changes. Updating the signal requests another commit round, which applies dependent bindings before the mount batch is sent. |
   | (none: JS measures with `ref.measure()`) | `nsh_core::element::watch_measure(\|\| r.node(), \|m: &Measurement, root: Size<Points>\| ..)` (`#[doc(hidden)]`, for `nsh-base`'s `TitleBar`; not in the prelude), while the current owner lives: what `ref.measure()` would answer (the frame in its parent and the place in its root view) and the size of that root view (a window's content, a modal, the surface) from the same layout, when the element is first laid out and whenever any of them changes, also when only an ancestor moved it, which its own `on_layout` does not hear; the core measures each watch's element (`Core::measure_in_root`, a walk up its ancestors) at the end of every commit round into a buffer it keeps, skips a watch an earlier handler of the round removed before asking its target, runs the handler there and another round sends what it changed, so a view placed by where it is is placed in the batch that moves it, where a `measure()` started from `on_layout` answers after the batch went out. Rounds that run out (`MAX_VIRTUAL_ROUNDS`) while a handler keeps moving its own element (it ran in the last round and an earlier one of the commit) leave those watches with the last layout as seen, so later commits do not run them again; an overlay's root view is the one hosting it (`element/watch.rs`, `core/watch.rs`) |
   | `BackHandler.on("press", f)`, the function it returns | `on_back_press(\|\| -> bool)`: registered while the current owner lives (only while a signal holds: inside an `effect`). After modals and before stacks, the views' listeners run newest first, then JS's; when none returns true the core sends `Command::Back`: the top stack pops, else the app exits (`element/back.rs`) |
   | `BackHandler.on("progress", f)`, the function it returns | `on_back_progress(\|e: &BackProgressEvent\| ..)`: registered while the current owner lives; every listener hears every step of a gesture the app follows, the views' newest first, then JS's (`element/back.rs`) |
@@ -755,7 +755,8 @@ it changes, and they are resolved again when the tokens change (`Components::app
   appearance (`Decl::Adaptive`): the platform's appearance switch restyles natively, without a binding, and the app's
   plain classes still win over it. The appearance is the app's own when it set one (`nsh.json` `"appearance"`, TS
   `setColorScheme`, `set_color_scheme`): the core keeps the system's and resolves `dark` for classes and `dark()`
-  from both (`Core::set_appearance`), and tells the platform (`MountItem::Appearance`: iOS
+  from both (`Core::set_appearance`), so a platform reports the system's in its environment while the app forces another
+  (reporting the forced one, following the system again would show it until the platform reports once more, #7999); it tells the platform (`MountItem::Appearance`: iOS
   `overrideUserInterfaceStyle` on the root view, presented modals and alerts, the status bar's default style; Android
   the status bar's default style and alert themes; native widgets elsewhere keep the system's).
 - `.active(|s| ..)`, `.hover(..)`, `.focus(..)`, `.disabled_style(..)`, `.selected(..)`, `.checked(..)` lower into
@@ -806,8 +807,8 @@ where `dark` leaves them out). Values are CSS: colors (hex, `rgb()`, `hsl()`, `o
 `color-mix()`, `var(--x[, fallback])` of the same appearance's tokens, the file's or the default's), numbers and
 lengths (`rem` is 16 pt, `px`, `var(--x[, fallback])`, and `calc()` with `+`, `-`, `*`, `/`, `min()`, `max()` and
 `clamp()` over `px`, `rem`, unitless numbers and `var()`, which `min()`, `max()` and `clamp()` also are standalone)
-and font family lists for `font-*` names (the first family that is not generic, `system-ui` /
-`sans-serif` / ... meaning the system's), but for `font-weight-*`, numbers as in Tailwind 4; values of no kind a token has (shadows, letter spacing) are left out. A
+and font family lists for `font-*` names (preserved as CSS fallback stacks; lists that are empty or name only generic
+sans/serif families such as `system-ui` / `sans-serif` / `serif` leave the font to the system), but for `font-weight-*`, numbers as in Tailwind 4; values of no kind a token has (shadows, letter spacing) are left out. A
 value written as a color, `var()`, or `calc()` that cannot be read (`#zz`, `lab()`, a `var()` that names no color or
 number, an unsupported or malformed `calc()`) is left out and reported, and so
 is one that is no color in one appearance where the other's is a color (that color is both's): `nsh build` warns of
@@ -899,9 +900,14 @@ forgotten.
 A view JS made (`<Chip>` in TSX) is made when its host is first in the root's tree, so it is under the view that
 placed it: it adopts the owner of the nearest component above it (where that one places its JS children, else its
 own owner), and `use_context` and failures reach that far (`owner_above`, `adopt`). Until then it waits
-(`components.waiting`). Its view also goes with the view of that component above, whatever order JS releases
-their nodes in, so it never runs on once the context it read is gone. A component a Rust view passes as a nested component's content, its children (`tabs().child(tab())`) or a slot's
-fill (`submenu().trigger(label())`), directly or inside plain views of that content
+(`components.waiting`). Its view also goes with the view of the nearest component above that provides it something
+(`Above::keeper`), whatever order JS releases their nodes in, so it never runs on once the context it read is gone. When
+JS keeps the component and places it again, its view is made again there on the same node: it has its props and reads
+the context of its new place, and state of its own starts over. A component that provides nothing (a `TitleBar`) does
+not end what JS placed in it: with `{frame(height(), content)}`, a new `TitleBar` around the same content, the views in
+the content go on with their state (an open popup), unless they see another context in the new place
+(`note_displaced_views`); then they are made again too. A component a Rust view passes as a nested component's
+content, its children (`tabs().child(tab())`) or a slot's fill (`submenu().trigger(label())`), directly or inside plain views of that content
 (`tabs().child(view().child(tab()))`), joins that host as JS children and JS slot content do (`Instance::joined`)
 and waits the same way, so it reads the context of the view that places it, not only its maker's. Only the context
 moves: its lifetime stays the run that made it, and its view goes with that run. A Rust component element also
@@ -929,7 +935,12 @@ what changed.
   keyed elements (an `Each`'s rows) match by key and stay. Each element of a region is made under an owner of its
   own (the run of a `dynamic`, `when` or `catch_error`, the row of an `each`), disposed with what it made when the
   element leaves: a region that runs again disposes its last run's; a region in a nested component's content joins
-  that component's children in place (`join_nested_at`).
+  that component's children in place (`join_nested_at`). A run's elements take over the nodes of the same kind the
+  last run applied, which keeps their state; across a `when`'s flip (and a `catch_error` going between its view and
+  its fallback), views with a shared element key, in either branch, are the exception: they take part in no matching
+  (the old one leaves, the new one is made anew), so the two are the ends of a shared element's move, as JS makes each
+  branch anew. A `dynamic`'s runs, and a `when` or `catch_error` run on the branch it shows, match them all in place
+  by kind, with a shared element key or not.
 - **Failures**: Rust code of the view (its body, a binding, a listener, an effect, a task) runs shielded. A panic
   disposes the owner it happened under and goes to the nearest `catch_error` above it (`boundary_of`), else it is
   logged (`js` target). A panic never unwinds through the graph.
@@ -1031,9 +1042,13 @@ what changed.
   so the list's own are left out). Each cell is then the placing component's row wrapper (`Inner::Row`) around a
   node showing the row (`Inner::VirtualRow`), so each part's handlers run with its own component.
 - Lazy children (`#[prop(lazy)] children: Children`, a sheet's: fresh content on each opening): the JS face makes the app's children only while the
-  view places them, under a `cond` on a signal; the core tells it in its events (`JsEvent::Children`, `true` /
+  view places them, in a memo that reads the children's getter tracked (`lazy_children`; `lazyChildren` on the web), so an open
+  component's lone child expression (`{items().map(..)}`) is read again as what it reads changes; the core tells it in its events (`JsEvent::Children`, `true` /
   `false`) when the view starts or stops placing them (`ComponentSpec::lazy_children`), so they are made again on each
-  opening and released after. Until they are made, `Children::is_empty()` is true. The content a Rust view passes
+  opening and released after. On its way out (its `open` prop is false; without one, its last `openChange` said so) they
+  are not read again but stay as they are, since what closes a component often clears what its child reads
+  (`<Sheet open={user() !== null}>{card(user()!)}</Sheet>`); they are read again if it opens again before it is gone and
+  something they read changed. Until they are made, `Children::is_empty()` is true. The content a Rust view passes
   such a component (`drawer().child(..)`) is lazy the same way: the core keeps it in a region of a signal it
   sets when the nested component starts or stops placing its children (slots and rows stay), instead of telling JS.
 - Content that comes and goes with a reveal (`Collapsible`'s `reveal`, `gpui-base`'s `MotionReveal`): the view puts
@@ -1115,10 +1130,18 @@ what changed.
   before the `focus()` command of the same batch, as a ref's `focus()` only moves to stops), focuses it and activates
   it. Items are in the tree's order, not the order they registered: the core makes components in an order of its own
   (an item inside a `ToolbarGroup`, or a popover's trigger, renders after the toolbar's later children), so the group
-  watches its items' order (`watch_order`) and invalidates the watch as an item comes; the core sorts their refs by
+  watches its items' order (`watch_placement`) and invalidates the watch as an item comes; the core sorts their refs by
   their place in the tree at the end of that round, and of any round that moved a node among them (an app's keyed
   reorder of the items; a move outside the subtree they share costs the group nothing), and the group's flags change
-  in the same batch.
+  in the same batch. An item that left the tree while others of its group stayed is neither a stop nor current until it is
+  back (a component JS removed lives on while JS keeps its `ref`); meanwhile the group is put in order again after each
+  round that puts a node in or takes one out, wherever.
+  An app that closes the focused item while it keeps the item's `ref`, and calls `focus()` on the next in the same turn,
+  sends that focus a round before the group makes the next item the stop, and AppKit refuses a focus to a view that is
+  not focusable yet. So once the commit's rounds are done the core repeats the last props a later round gave a focused
+  view right before its focus (`Core::ready_focused`, `core/focus.rs`; any view, not only a group's items): the commands
+  keep their order, and the later props stay where they are too. It covers what the view's own props change, not an
+  `onPress` added in a later round or a disabled ancestor enabled there.
   `Roving::current` is the current item's ref, tracked: `Tabs` points its indicator at it.
 - A part that follows another element (`Tabs`' indicator): a view with `View::follow(move || list.current())`, absolute
   in the list and first among its children (drawn behind the tabs), `pointer-events: none`. The core spans the
@@ -1143,7 +1166,8 @@ type Foreground = ...` for a `PropEnum`, `export interface AlertDialogAction` fo
 comment; `JsValue::ts_type(&mut TsTypes)` declares them), the props interfaces, the components, the module objects
 (each of type `<Name>Module`; a synchronous function returns its type, an op's or task's a `Promise`) and the
 classes (`export declare class`). The JS face runs for every instance, so it is kept minimal: **one render effect reading every prop
-directly** and sending the ones that changed, no `split` / `merge` / `spread` (their proxies made the first version, in
+directly** and sending the ones that changed (a second one only for a `tooltip`, where one is given: reading it builds
+the element, `docs/dev/elements.md`), no `split` / `merge` / `spread` (their proxies made the first version, in
 the former JS runtime, cost more JS than the TSX component it replaced), no node for an absent slot, no event listener
 when no handler is passed. Benchmarks against the same button in TSX: `docs/dev/performance.md` (`examples/bench`,
 `component_bench`).
@@ -1190,7 +1214,7 @@ Their callbacks are one set, as `Dialog`'s (`popup.rs`: `OpenState`, `lifecycle`
   the one that made the content, so the app's refs inside it name their views and `focus()` there moves the
   keyboard focus in; a popup gone before then reports neither. `Tooltip` has these two and
   `onOpenChange`; `HoverCard` these three and `onPosition`.
-- **`onPosition({ placement, bounds, available })`** (`Popover`, `HoverCard`, and `Menu` / `ContextMenu` as popups): the
+- **`onPosition({ placement, bounds, available })`** (`Popover`, `HoverCard`, and `Menu` / `ContextMenu` / `Select` / `Combobox` as popups): the
   popup's overlay was placed (the core's `onPosition`, `elements.md` "Overlays"): the side it went on (the other side
   of `placement` when only that one had room), its frame in the root view, the room on that side, so an app points
   an arrow or an entrance at its trigger.
@@ -1215,7 +1239,13 @@ item and its indicator are sent (`crates/nsh-base/tests/base/menu.rs`).
 the room its overlay is told on its side, as the dropdown's list is, so the core picks the side at the popup's
 natural size and the items scroll past the room (`gpui-component`'s `PopupMenu` scrolls the same way past its
 `max_h`; NSH needs no `scrollable` switch, `api-naming.md`). The app draws the surface on the popup's own box
-(`popupClass` / `popupStyle`), around the scroll view, so its edges and shadow stay put. The keys measure where the
+(`popupClass` / `popupStyle`), around the scroll view, so its edges and shadow stay put. The app's `header` is the
+first level's popup's (or the sheet's, after its grabber) child before that scroll view, so it stays put too, and
+under a sheet's submenu, whose items replace the ones in the same scroll view. In a popup it is held to the popup's
+inside width, told by a view of no height across it, and a margin as wide takes that back, so a long header wraps
+and the items alone give the popup its width (as the dropdown's list holds its `empty` and footer). That view also
+keeps a popup with a header at least 128 points wide (`HEADER_FLOOR`): a menu has no trigger's width as its least,
+as a dropdown's list has, and a short title would wrap over narrow items. The keys measure where the
 items are: the item they move to is scrolled into view, and Page Up / Page Down go a viewport at a time
 (`crates/nsh-base/tests/base/menu.rs`).
 
@@ -1227,6 +1257,15 @@ counts it as one place per row among the level's items, made or not, so its keys
 made yet is scrolled to and focused once the list has made it, and a disabled row is passed over as an item is. A
 `list` of the app's own in a menu is no such list: its rows are made under the app's view, out of the menu's
 reach (`crates/nsh-base/tests/base/menu_list.rs`).
+
+**Platform material.** `popupMacos` / `popupWindows` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`,
+`Combobox`, `DatePicker`) are a view's `macos={{…}}` / `windows={{…}}` for the popup view the base builds
+(`MacOsViewProps` / `WindowsViewProps`, typed `MacOSProps` / `WindowsProps`; `backdrop` is the one key those take
+today). `popup.rs`' `PopupPlatform` binds them on the popup part (`PopupPresence::part`, so a menu's `Submenu`s take its
+menu's) and on a dropdown's or menu's sheet panel; a `popupStyle` cannot carry them, as backdrops are view props kept
+out of `Style`. They have no starting or ending versions: a material is not something a transition animates. A popup
+shown beyond its window is a window of its own (#5559), so `behindWindow` on macOS and the Windows 11 blur show what is
+behind it, under a translucent popup background (#6124).
 
 **Presence.** A popup's entrance and exit are the app's transitions between its look and its states' looks, as a
 toast's `transitionStatus` and Base UI's `data-starting-style` / `data-ending-style` (gpui-kit's popups have no exit):
@@ -1247,29 +1286,37 @@ never gone, so neither `onClose` nor `onOpen` fires. A spring timing (`ease-spri
 exit on a spring, whose settling time `transition_time` reports. On its way out it takes no keys either: the keyboard focus inside
 goes back to the trigger as it closes, not once it is gone (`PopupPresence::focus_back_on_close`, `Popover`'s and a
 desktop menu's; a dropdown's `Presence::back`, a combobox's to its input), unless the choice that closed it moved the
-focus out of the popup in the same turn (`ElementRef::focus_back` yields to a `focus()` outside the popup in its
-commit, so an item or an `onChange` that focuses the next field keeps it there), and a menu's items neither move the focus nor choose while their level is closed, so a key pressed
+focus out of the popup in the same turn (`ElementRef::focus_back` yields to a `focus()` outside the popup, or to an
+input made there with `autoFocus`, in its commit, so an item or an `onChange` that focuses the next field keeps it there), and a menu's items neither move the focus nor choose while their level is closed, so a key pressed
 during the exit is the trigger's (Return opens it again, taking it back). Without a look for a state, or while the user asks for less
 motion, it skips that state: a popup with no ending look is gone in the turn that closed it, and nothing more is sent
 for one with no looks. The state's classes are important (`!`) over the part's `class` and `style`, as a toast's; its
 style comes after the part's (`Style::then`), applied with `Element::state_inline_style`, which follows the typed
 styles a Rust app's state style has even when the part's has none. Closing a desktop menu closes its submenus, and
 closing a submenu its own, each with its exit. A sheet (`Sheet`, menus on touch screens, the dropdowns' sheets) keeps
-`SheetMotion`; a dropdown's sheet on its way out takes no attempt to close it either (its backdrop or back pressed
-again sends no second `onCancel`). A searchable list (`Select`'s, `Combobox`'s) keeps its query and rows until its popup
+`SheetMotion`; a dropdown's sheet on its way out takes no attempt to close it either (its backdrop pressed again sends no
+second `onCancel`), and a menu's or a dropdown's sheet and a compact dock's drawer are `closing` too, so Escape and back
+go to what is under them. A searchable list (`Select`'s, `Combobox`'s) keeps its query and rows until its popup
 or sheet is gone, and each opening starts from the default query again. A panel that reaches the bottom of the screen
 (those sheets, `Sheet`'s side drawers, `DockArea`'s compact panels) ends above the software keyboard
 (`popup::keyboard_lift`: the keyboard's height past the bottom safe area, which the app's panel pads as without a
 keyboard), a reactive style the core animates with the keyboard.
 
-How a popup presents itself follows the device (`is_desktop()`, and for a menu a tablet's horizontal size class; one presentation, `auto`, for now), by what the popup
-is for, never by replacing one popup with another everywhere:
+How a popup presents itself follows the device by default (`is_desktop()`, and for a menu a tablet's horizontal size class), by what the popup
+is for, never by replacing one popup with another everywhere. A `Menu`, `ContextMenu`, `Select`, `Combobox` or `DatePicker` takes the app's
+`presentation` over that (`MenuPresentation`: `"auto"`, the table below; `"popover"` and `"sheet"`, one of its two columns on any device), as a
+host's conventions may want either on the same device. A change makes a menu again the other way, an open one staying open (`menu.rs`'s
+`presented`); a dropdown takes it at its next opening (`popup::dropdown` makes it again only while it is closed and gone, so its `onOpen` and
+`onClose` come once each). In a sheet a dropdown acts as on a touch screen (`DatePicker`'s tap on a day closes it) whatever the device; on the desktops
+its sheet gives the keyboard focus back to the trigger as it closes, as its popup does. On a touch screen a `Popover` and every
+sheet above do so only when a hardware keyboard gave the last input (`popup::gives_focus_back`): the next key goes on from the
+trigger, and a finger's press asks for no focus there:
 
 | | Desktops (and desktop browsers) | Phones and tablets |
 |---|---|---|
 | `Popover` | anchored to its trigger; a press outside closes it and goes on to what is under the pointer | anchored to its trigger (what it shows belongs next to it); a press outside only closes it (a transparent backdrop overlay takes it) |
-| `Menu` | a popup at its trigger (`placement`, `align`, `offset`, `margin`), never taller than the room on its side (`onPosition`'s `available`), its items scrolling inside it; `Submenu`s cascade beside their item, on hover or press, or Right / Return on it (Left / Escape go back to it), each held to its own room, and close once the menu scrolls their item out of view; opened by a press (or the secondary button, a `ContextMenu`) with no item focused, Down / Home focus its first enabled item and Up / End its last; the keys bring the item they reach into view and page by the viewport; letters and digits move by `Select`'s typeahead among the items of the level the focus is in (an item's `accessibilityLabel`, else its text, `ElementRef::text_content`; a `MenuList`'s rows made) | a sheet at the bottom over a backdrop, below the status bar at most, its items scrolling; a `Submenu` shows its items in place of its menu's, with its `back` row (the app's: no built-in strings); Escape / back return a level. On a tablet whose horizontal size class is regular (an iPad's UIKit trait, as its own menus and popovers adapt, Mac Catalyst keeping the sheet; an Android tablet's or a touch tablet browser's window width, 600 points) the desktops' popup, its press outside taken by a transparent backdrop overlay as a `Popover`'s on touch screens: `menu.rs`'s `as_sheet`, read in the `when` that makes the surface, so a window resized across the size class makes it again the other way, an open menu staying open |
-| `ContextMenu` | the secondary button opens it at the pointer (`onContextMenu`'s `page`) with no item focused; Shift+F10 and the Menu key on the focused trigger (the web) and a screen reader's "show menu" action (macOS VoiceOver's VO-Shift-M, Windows UI Automation) open it below the trigger (`pointerType: null`, the trigger's bottom-start corner) with the keyboard focus on its first enabled item, as WAI-ARIA has it; so does the app setting `open` itself (no request from the trigger: the popup goes against the trigger's box, and back to a point if the secondary button asks again) | a finger held 400 ms on the trigger opens it as the menu's sheet, or its popup at the finger on a tablet in a regular width (observed touches: the trigger's own presses and the scroll views around it go on; 10 points of movement cancel) |
+| `Menu` | a popup at its trigger (`placement`, `align`, `offset`, `margin`), never taller than the room on its side (`onPosition`'s `available`), its items scrolling inside it; `Submenu`s cascade beside their item, on hover or press, or Right / Return on it (Left / Escape go back to it), each held to its own room, and close once the menu scrolls their item out of view; opened by a press (or the secondary button, a `ContextMenu`) with no item focused, Down / Home focus its first enabled item and Up / End its last; the keys bring the item they reach into view and page by the viewport; letters and digits move by `Select`'s typeahead among the items of the level the focus is in (an item's `accessibilityLabel`, else its text, `ElementRef::text_content`; a `MenuList`'s rows made) | a sheet at the bottom over a backdrop, below the status bar at most, its items scrolling; a `Submenu` shows its items in place of its menu's, with its `back` row (the app's: no built-in strings); Escape / back return a level. On a tablet whose horizontal size class is regular (an iPad's UIKit trait, as its own menus and popovers adapt, Mac Catalyst keeping the sheet; an Android tablet's or a touch tablet browser's window width, 600 points) and on an iPhone regular in both classes (a foldable's inner screen; a large iPhone in landscape, compact in height, keeps the sheet) the desktops' popup, its press outside taken by a transparent backdrop overlay as a `Popover`'s on touch screens: `menu.rs`'s `as_sheet`, read in the `when` that makes the surface, so a window resized across the size class makes it again the other way, an open menu staying open |
+| `ContextMenu` | the secondary button opens it at the pointer (`onContextMenu`'s `page`) with no item focused; Shift+F10 and the Menu key on the focused trigger (the web) and a screen reader's "show menu" action (macOS VoiceOver's VO-Shift-M, Windows UI Automation) open it below the trigger (`pointerType: null`, the trigger's bottom-start corner) with the keyboard focus on its first enabled item, as WAI-ARIA has it; so does the app setting `open` itself (no request from the trigger: the popup goes against the trigger's box, and back to a point if the secondary button asks again). With `closeOnPressOutside={false}` (`Menu`'s switch) a secondary click outside goes on: on its own trigger it moves the menu to the pointer and starts it over, and the user opening another `ContextMenu` of the surface closes it (`menu.rs`'s `LeftOpen`), so one is up at a time | a finger held 400 ms on the trigger opens it as the menu's sheet, or its popup at the finger on a tablet in a regular width or a foldable iPhone's inner screen (observed touches: the trigger's own presses and the scroll views around it go on; 10 points of movement cancel) |
 | `Tooltip` | after the pointer rests on the trigger for `delay` (500 ms); at once when the pointer comes to it within 300 ms after leaving a trigger whose tooltip it showed, or while that one is still up, so a toolbar's tools read in turn (a press on a trigger ends the period); and, except on macOS outside a terminal (AppKit's tooltips follow only the pointer), at once when the keyboard moves the focus to it (Tab, an arrow, a shortcut, the app's `focus()` after a key; a click that focuses it, or a focus before any input such as `autoFocus` at launch, leaves it to the pointer); leaving or pressing hides it, and so does the focus leaving (resting on it again while it goes takes it back); it takes no key, so Escape does what it does without it | while the focus a hardware keyboard moved is on the trigger (not on iOS, whose tooltips follow only the pointer), else only when the app opens it (`open`, `defaultOpen`): no pointer to rest |
 | `HoverCard` | anchored to its trigger; opens after the pointer rests on the trigger for `openDelay` (600 ms) (the keyboard focus opens and holds nothing), stays while the pointer moves between the trigger and the card, closes `closeDelay` (300 ms) after the pointer left both; Escape and a press outside close it at once | anchored to its trigger; a press on the trigger opens and closes it (`gpui-base`'s), a press outside closes it and goes on |
 | `Sheet` | an edge panel (`side`) over a backdrop | the same |
@@ -1280,9 +1327,12 @@ draws the menu. On iOS the app's content is covered by the native component `nsh
 (`nsh-platform-ios`'s `system_menu_button.rs`): a transparent `UIButton` whose `UIMenu`, made from the mounted items,
 is its primary action, so the tap is answered natively; the menu grows out of the app's trigger (the element, as the
 menu's preview), which UIKit hides while the menu is up; the button sets itself as the element's only accessibility
-element, and an action emits `select` with the app's id. On Android the same component is
-`MenuButtonComponent.java`: a transparent button whose tap shows a system popup window (`SystemMenus.java`) with rows
-laid out as Material 3's menus, alike under every vendor's theme. On a
+element, and an action emits `select` with the app's id, or `selectOpen` when it leaves the menu open (the item's
+`closeOnSelect` false: `UIMenuElementAttributes.keepsMenuPresented`, iOS 16; iOS 15, Catalyst and the desktops close).
+New items change an open menu: on iOS through `updateVisibleMenu`, every menu and action identified by its id (its label
+without one), so an open submenu gets its own new self; on Android by changing the level's rows in place. On Android the
+same component is `MenuButtonComponent.java`: a transparent button whose tap shows a system popup window
+(`SystemMenus.java`) with rows laid out as Material 3's menus, alike under every vendor's theme. On a
 desktop OS a press shows the same items with `popup_menu`; on the web the content opens nothing. A `ContextMenu` given
 `items` is the same kind of menu on iOS and Android: the native component `nsh/context-menu` (`system_context_menu.rs`,
 `ContextMenuComponent.java`) shows the system's menu from `MenuButton`'s item data, and `menu.rs` reports it with the
@@ -1333,7 +1383,8 @@ without it replaces the value and closes. It keeps the value as the user last le
 reaches the props a turn after its `onChange` handler set it, so toggles in a row start from what the user did and
 `onConfirm`, sent on every close, reports it. The query is a `listbox::Query`: the search field's own, each opening
 starting from `defaultQuery`, or the app's `query`, whose changes highlight the first match as typing does. The
-footer is a part of the popup after the rows (`listbox::Footer`). Mod+Return closes it with `"select"`. A press on
+footer is a part of the popup after the rows (`listbox::Footer`). The app's `header`, `Select`'s too, is the popup's
+first child, before the search field and outside the rows' scroll view. Mod+Return closes it with `"select"`. A press on
 the input opens and closes the list in every idiom, as `gpui-component`'s trigger does (`"triggerPress"`); on touch
 screens the focus a tap gives opens it, and the press of that tap is then skipped (`focus_opened`). The input reports
 the press after the focus it takes: the terminal (`docs/dev/tui.md`), Linux (`docs/dev/linux.md`), Windows
@@ -1386,7 +1437,8 @@ platform animation, closing or swipe of its own, reaching under Android's status
 platform: screen readers and the keyboard focus keep to it as to a `Dialog` (the newest modal is the focus scope), and
 it closes through its own `onCancel`. On the web the embedding player reports that root's presentation size
 independently of the app, so both the backdrop and panel follow `dialogs: "viewport"`. SheetMotion retains ownership of
-entering, leaving and controlled close requests.
+entering, leaving and controlled close requests; the web root hears that the sheet is on its way out
+(`ModalConfig::closing`), so the sheet has no browser history entry while it slides ([web.md](web.md)).
 
 `Sheet` opts into downward dragging with `closeOnSwipe` (default false, bottom side). Its pan updates
 `SheetMotion.drag_y` on the platform's animation graph; a clamped fraction of the measured panel height drives both
@@ -1541,7 +1593,9 @@ its own, a child of the view marked `decoration`: last among the children, so it
 appends goes before it; out of what counts as the view's children (`first:`, `last:`, `space-*`); a layout root of
 its own, sized to the view's frame after the views' and the lists' layout; and pinned over the viewport by a pinned
 sticky cell (`StickyCell::pinned`), which the platforms apply on the main thread in both axes as they pin sticky
-cells, so it never waits for the engine while the content scrolls. A view sends its sticky cells in one set (its list's rows, its
+cells, so it never waits for the engine while the content scrolls. When ancestors clip the view, the platforms
+shift that bar to the visible part (`visible_bounds`), so a horizontal view taller than the one it sits in keeps
+its bar on the viewport's bottom. A view sends its sticky cells in one set (its list's rows, its
 `position: sticky` views and its bar), the bar last: the platforms raise the cells in that order, so a list's sticky
 headers stay below the bar. The view's `ScrollConfig` turns the indicator off and says the bar
 `replaced` it. A new theme makes every bar
@@ -1586,7 +1640,8 @@ springs whose response is the motion's `duration` (`spring_of`). Distances from 
 
 In a terminal the stack is the status line's (`terminal_stack`, docs/dev/tui.md "Interaction"): its children stay
 mounted in the line's row (`status_line::row`, at the viewport's bottom), each hidden but the newest, so a newer
-toast replaces the one there; it claims the line (`Claim::Toast`, over a tooltip's hint) while it holds a child, takes
+toast replaces the one there. The stack keeps the root's bottom safe area at one Cell even when empty
+(`docs/dev/tui.md`). It claims the line (`Claim::Toast`) while it holds a child, takes
 no Cell where the app places it, hears Escape (not the back button), and neither expands nor moves. A `Toast` there
 applies no state classes, so it shows and goes in one frame.
 

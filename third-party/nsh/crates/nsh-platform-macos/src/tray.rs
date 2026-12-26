@@ -5,7 +5,7 @@
 //!   a template, drawn in the menu bar's text color. The old one stays until
 //!   a new one has loaded, and the item keeps its place when the app changes
 //!   it.
-//! - Without an `onClick`, the item owns its menu and AppKit opens it at any
+//! - Without an `onClick` or `onMenuOpen`, the item owns its menu and AppKit opens it at any
 //!   click. With one, a primary click is reported with the item's frame on
 //!   the screen (its button's window), and a secondary click (or Control and
 //!   a primary one, as everywhere on macOS) opens the menu.
@@ -28,12 +28,16 @@ use nsh_core::{
     image::Want,
 };
 use objc2::{
-    MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::NSObject, sel,
+    MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained,
+    runtime::{NSObject, ProtocolObject},
+    sel,
 };
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSCellImagePosition, NSColor, NSEventMask,
     NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSImage, NSMenu, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength,
+    NSImage, NSMenu, NSMenuDelegate, NSStatusBar, NSStatusBarButton, NSStatusItem,
+    NSVariableStatusItemLength,
 };
 use objc2_foundation::{
     NSCopying, NSMutableAttributedString, NSObjectProtocol, NSRange, NSSize, NSString,
@@ -61,6 +65,10 @@ struct Item {
     icon: Option<Option<ImageSource>>,
     icon_load: Option<Load>,
     click: u32,
+    menu_open: u32,
+    /// Survives updates from this app, but not removal or a change of owner.
+    opening: Option<Arc<()>>,
+    context: Option<Retained<NSMenu>>,
 }
 
 impl Drop for Item {
@@ -74,7 +82,7 @@ thread_local! {
 }
 
 define_class!(
-    /// The target of the item's button, when the app has an `onClick`.
+    /// Handles button clicks and requests for its context menu.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ()]
@@ -82,6 +90,22 @@ define_class!(
     struct TrayTarget;
 
     unsafe impl NSObjectProtocol for TrayTarget {}
+
+    // AppKit asks for the button's context menu directly on a Control-click
+    // or AXShowMenu. Leave that menu empty and open the real one once the
+    // app has updated it, just as for a secondary click.
+    unsafe impl NSMenuDelegate for TrayTarget {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            // A context menu from a replaced tray can outlive its button.
+            let current = ITEM.with_borrow(|item| {
+                item.as_ref().and_then(|i| i.context.as_deref()).is_some_and(|m| std::ptr::eq(m, menu))
+            });
+            if current {
+                request_menu(self.mtm());
+            }
+        }
+    }
 
     impl TrayTarget {
         #[unsafe(method(trayClicked:))]
@@ -92,8 +116,8 @@ define_class!(
                 matches!(e.r#type(), NSEventType::RightMouseUp | NSEventType::RightMouseDown)
                     || e.modifierFlags().contains(NSEventModifierFlags::Control)
             });
-            if secondary {
-                open_menu(mtm);
+            if secondary || ITEM.with_borrow(|i| i.as_ref().is_some_and(|i| i.click == 0)) {
+                request_menu(mtm);
             } else {
                 report_click(mtm);
             }
@@ -115,6 +139,12 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
     let mut item = ITEM.with(|i| i.borrow_mut().take()).unwrap_or_else(|| {
         let status =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if nsh_platform_apple::headless::is_enabled() {
+            // Named first: AppKit keeps whether an item shows in the app's
+            // defaults, by its name, for its next runs.
+            status.setAutosaveName(Some(&NSString::from_str("nsh-headless")));
+            status.setVisible(false);
+        }
         Item {
             owner: surface.key(),
             menu_items: tray.menu.clone(),
@@ -126,13 +156,25 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
             icon: None,
             icon_load: None,
             click: 0,
+            menu_open: 0,
+            opening: None,
+            context: None,
         }
     });
+    if item.owner != surface.key() || tray.menu.is_empty() {
+        item.opening = None;
+    }
     item.owner = surface.key();
     item.menu_items = tray.menu.clone();
     replace_menu(&mut item, menu);
     item.menu_icons = loads;
     item.click = tray.click;
+    item.menu_open = tray.menu_open;
+    item.context = (tray.menu_open != 0 && item.menu.is_some()).then(|| {
+        let menu = NSMenu::new(mtm);
+        menu.setDelegate(Some(ProtocolObject::from_ref(&*item.target)));
+        menu
+    });
     let tooltip = if tray.tooltip.is_empty() {
         chrome::app_name()
     } else {
@@ -143,7 +185,7 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
         button.setToolTip(Some(&tooltip));
         // An icon alone says nothing to VoiceOver.
         button.setAccessibilityLabel(Some(&tooltip));
-        let clicks = tray.click != 0;
+        let clicks = tray.click != 0 || tray.menu_open != 0;
         // SAFETY: the target answers the action and lives as long as the
         // button, in the item.
         unsafe {
@@ -196,19 +238,26 @@ fn replace_menu(item: &mut Item, menu: Option<Retained<NSMenu>>) {
     }
 }
 
-/// Gives the item its menu. Without an `onClick` the item opens it on any
+/// Without a click or menu handler the item opens its menu on any
 /// click. With one, a click reports to the app, and the menu is the
 /// button's context menu instead: AppKit then offers `AXShowMenu`
 /// (VoiceOver's VO-Shift-M) on the button and opens the menu on a
 /// Control-click, while a secondary click still opens it below the item
 /// ([`open_menu`]).
 fn attach_menu(item: &Item, mtm: MainThreadMarker) {
-    let clicks = item.click != 0;
+    let clicks = item.click != 0 || item.menu_open != 0;
     item.status
         .setMenu(item.menu.as_deref().filter(|_| !clicks));
     if let Some(button) = item.status.button(mtm) {
         // SAFETY: the menu lives in the item, as long as the button.
-        unsafe { button.setMenu(item.menu.as_deref().filter(|_| clicks)) };
+        unsafe {
+            button.setMenu(
+                item.context
+                    .as_deref()
+                    .or(item.menu.as_deref())
+                    .filter(|_| clicks),
+            )
+        };
     }
 }
 
@@ -351,7 +400,48 @@ fn bounds(status: &NSStatusItem, mtm: MainThreadMarker) -> Option<Bounds<Points>
     ))
 }
 
-/// A secondary click, with an `onClick`: the item shows its menu for as long
+/// Let the engine handle the event and mount any replacement before
+/// entering AppKit's tracking loop. Never wait for the engine on the UI thread.
+fn request_menu(mtm: MainThreadMarker) {
+    let Some((owner, id)) = ITEM.with_borrow(|item| {
+        let item = item.as_ref()?;
+        item.menu.as_ref()?;
+        item.opening
+            .is_none()
+            .then_some((item.owner, item.menu_open))
+    }) else {
+        return;
+    };
+    if id == 0 {
+        open_menu(mtm);
+        return;
+    }
+    let Some(control) = Surface::with_key(owner).and_then(|s| s.event_control()) else {
+        return;
+    };
+    let opening = Arc::new(());
+    let token = opening.clone();
+    if control.prepare_tray_menu(id, move || {
+        // Leave the surface's mount drain before starting a modal loop.
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let current = ITEM.with_borrow_mut(|item| {
+                let item = item.as_mut()?;
+                item.opening.take_if(|pending| Arc::ptr_eq(pending, &token))
+            });
+            if current.is_some() {
+                open_menu(MainThreadMarker::new().unwrap());
+            }
+        });
+    }) {
+        ITEM.with_borrow_mut(|item| {
+            if let Some(item) = item {
+                item.opening = Some(opening);
+            }
+        });
+    }
+}
+
+/// The item shows its menu for as long
 /// as the click's tracking lasts, as AppKit highlights the item and places
 /// the menu only for a menu of its own.
 fn open_menu(mtm: MainThreadMarker) {
@@ -373,7 +463,7 @@ fn open_menu(mtm: MainThreadMarker) {
         let item = i.borrow();
         status.setMenu(
             item.as_ref()
-                .filter(|item| item.click == 0)
+                .filter(|item| item.click == 0 && item.menu_open == 0)
                 .and_then(|item| item.menu.as_deref()),
         );
     });

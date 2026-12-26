@@ -39,9 +39,12 @@ mod event;
 mod ffi;
 #[cfg(feature = "browser-core")]
 mod filesystem;
+mod gpu;
 mod net;
 mod shader;
 mod storage;
+#[cfg(test)]
+mod test_log;
 mod text;
 mod websocket;
 
@@ -51,10 +54,11 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
+    Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
     keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
+    notifications::NotificationCommand,
 };
 use nsh_engine::{
     App, Assets, ColorScheme, EngineConfig, EngineControl, Environment, Idiom, Lifecycle, Limits,
@@ -74,6 +78,12 @@ type FsRegistryFn = fn() -> Registry;
 type FsFactoryFn = fn(String) -> std::sync::Arc<dyn nsh_core::filesystem::FileSystem>;
 #[cfg(feature = "browser-core")]
 type FsReplyFn = fn(u32, &str, &[u8]) -> f64;
+
+type PluginBinaryOutbox = (
+    u32,
+    std::collections::VecDeque<u32>,
+    rustc_hash::FxHashMap<u32, Vec<u8>>,
+);
 
 thread_local! {
     static APP: RefCell<Option<Running>> = const { RefCell::new(None) };
@@ -117,7 +127,7 @@ thread_local! {
     static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
     /// A Rust app's components whose part of its own UI set the page
     /// loads on demand, with the part's gate ([`ui_set_parts_on_demand`]).
-    #[cfg(feature = "rust-app-parts")]
+    #[cfg(feature = "app-parts")]
     static APP_PARTS: Cell<&'static [(&'static str, &'static str)]> = const { Cell::new(&[]) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
@@ -136,6 +146,33 @@ thread_local! {
     /// The running app's persistent browser filesystem namespace (for lazy [`nsh_std_fs`]).
     #[cfg(feature = "browser-core")]
     static FS_NAMESPACE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Queued `Command::PluginBinary` frames waiting for `nsh.js` to copy them out.
+    static PLUGIN_BINARY_OUTBOX: RefCell<PluginBinaryOutbox> = RefCell::new((
+        0,
+        std::collections::VecDeque::new(),
+        rustc_hash::FxHashMap::default(),
+    ));
+}
+
+const MAX_PLUGIN_BINARY_OUTBOX: usize = 256;
+
+pub(crate) fn store_plugin_binary(bytes: Vec<u8>) -> u32 {
+    PLUGIN_BINARY_OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        while outbox.2.len() >= MAX_PLUGIN_BINARY_OUTBOX {
+            if let Some(oldest) = outbox.1.pop_front() {
+                outbox.2.remove(&oldest);
+            } else {
+                outbox.2.clear();
+                break;
+            }
+        }
+        outbox.0 = outbox.0.wrapping_add(1).max(1);
+        let handle = outbox.0;
+        outbox.1.push_back(handle);
+        outbox.2.insert(handle, bytes);
+        handle
+    })
 }
 
 /// What [`ui_sets!`] gives.
@@ -177,22 +214,44 @@ pub fn add_ui_set_part(
     });
 }
 
-/// Says which of a Rust app's components (`nsh.json` `"root"`, feature
-/// `rust-app-parts`) are registered by a part of its own UI sets the page
-/// loads on demand: `(component, gate)`, the gate a [`ui_set_part!`] exports. An
-/// element of one made by name (`ComponentElement::by_name`) loads its
-/// part the first time it is made, as one of `nsh/base`'s does.
+/// Says which of an app's components (feature `app-parts`) are registered
+/// by a part of its own UI sets the page loads on demand:
+/// `(component, gate)`, the gate a [`ui_set_part!`] exports. An element of
+/// one made by name (`ComponentElement::by_name`) loads its part the first
+/// time it is made, as one of `nsh/base`'s does in a Rust app (`nsh.json`
+/// `"root"`). A TSX app's runtime calls it from its gate
+/// `nsh_feature_app_parts`, which also installs the requester: its
+/// `nsh/base` parts follow the app's imports, so only the app's own parts
+/// load this way ([`request_tsx_part`]).
 ///
 /// Only the code `nsh` generates calls it; it may change.
 #[doc(hidden)]
-#[cfg(feature = "rust-app-parts")]
+#[cfg(feature = "app-parts")]
 pub fn ui_set_parts_on_demand(parts: &'static [(&'static str, &'static str)]) {
     APP_PARTS.with(|p| p.set(parts));
+    #[cfg(not(feature = "rust-parts"))]
+    nsh_core::set_part_requester(request_tsx_part);
+}
+
+/// Asks the page for the parts of a TSX app's own UI sets that register
+/// component `name`, made by name and not registered yet
+/// ([`ui_set_parts_on_demand`]); warns, once per name, when none does, as
+/// the core does without a requester.
+#[cfg(all(feature = "app-parts", not(feature = "rust-parts")))]
+fn request_tsx_part(name: &str) {
+    thread_local! {
+        static WARNED: RefCell<std::collections::BTreeSet<String>> = const { RefCell::new(std::collections::BTreeSet::new()) };
+    }
+    if !request_app_parts(name) && WARNED.with(|w| w.borrow_mut().insert(name.to_owned())) {
+        log::warn!(
+            "no UI set the app links registers `{name}`, which Rust code makes by name: it shows nothing until one does"
+        );
+    }
 }
 
 /// Asks the page for each part of the app's own UI sets that registers
 /// component `name` ([`ui_set_parts_on_demand`]): whether one does.
-#[cfg(feature = "rust-app-parts")]
+#[cfg(feature = "app-parts")]
 fn request_app_parts(name: &str) -> bool {
     let mut any = false;
     for data in app_part_data(APP_PARTS.with(Cell::get), name) {
@@ -205,7 +264,7 @@ fn request_app_parts(name: &str) -> bool {
 /// The runtime data (`ui_set:<set>__<part>`, [`ffi::load_data`]) of each
 /// of `parts` that registers component `name`: every one, as two of the
 /// app's sets may each have a component of that name.
-#[cfg(any(feature = "rust-app-parts", test))]
+#[cfg(any(feature = "app-parts", test))]
 fn app_part_data<'a>(
     parts: &'a [(&str, &'a str)],
     name: &'a str,
@@ -247,6 +306,9 @@ fn ui_sets() -> Vec<Registry> {
         if let Some(audio) = audio_registry() {
             sets.push(audio);
         }
+        if let Some(media_session) = media_session_registry() {
+            sets.push(media_session);
+        }
     }
     sets
 }
@@ -281,7 +343,7 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
     #[cfg(feature = "rust-parts")]
     {
         let mut sets = sets;
-        #[cfg(feature = "rust-app-parts")]
+        #[cfg(feature = "app-parts")]
         APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
         for part in nsh_base::gated_parts() {
             let mut set = Registry::ui_set(nsh_base::SPECIFIER);
@@ -304,17 +366,17 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
 /// request names no type, and the one whose type the element has makes it.
 #[cfg(feature = "rust-parts")]
 fn request_part(name: &str) {
-    #[cfg(feature = "rust-app-parts")]
+    #[cfg(feature = "app-parts")]
     let app = request_app_parts(name);
-    match nsh_base::part_of_component(name) {
+    match nsh_base::parts::web_control_part(name).or_else(|| nsh_base::part_of_component(name)) {
         Some(part) => ffi::load_data(&format!("part:{part}")),
-        #[cfg(feature = "rust-app-parts")]
+        #[cfg(feature = "app-parts")]
         None if app => {}
-        #[cfg(feature = "rust-app-parts")]
+        #[cfg(feature = "app-parts")]
         None => log::warn!(
             "`{name}` is made by name, and neither nsh/base nor a part of the app's UI sets registers it"
         ),
-        #[cfg(not(feature = "rust-app-parts"))]
+        #[cfg(not(feature = "app-parts"))]
         None => log::warn!("`{name}` is made by name, and no part of nsh/base registers it"),
     }
 }
@@ -332,53 +394,92 @@ thread_local! {
     static PARTS: RefCell<Vec<nsh_base::parts::Part>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(feature = "base-full")]
+fn add_base_part(part: nsh_base::parts::Part) {
+    PARTS.with(|p| {
+        let mut parts = p.borrow_mut();
+        if !parts.iter().any(|q| std::ptr::fn_addr_eq(*q, part)) {
+            parts.push(part);
+        }
+    });
+}
+
 /// Exports one `nsh_part_<name>` per part of `nsh/base`: the page calls
 /// those of the parts its app uses, and a runtime linked for the app keeps
 /// only the parts it exports. The list must name every part of
 /// [`nsh_base::parts::ALL`] (checked at compile time): a part without its
 /// gate is never registered, and an app importing one of its exports fails
 /// to link ("does not provide an export named …").
+///
+/// `core` registers [`nsh_base::parts::core_base`] (the `Scrollbar` and
+/// `AlertDialog` modules and the built-in scroll bar factory); each control
+/// family in `core` has its own gate in [`base_control_parts!`].
 macro_rules! base_parts {
-    ($($name:ident => $export:ident),* $(,)?) => {
+    (core => $core_export:ident, $($name:ident => $export:ident),* $(,)?) => {
         #[cfg(feature = "base-full")]
         const _: () = assert!(
-            covers_every_part(&[$(stringify!($name)),*]),
+            covers_every_part(&["core", $(stringify!($name)),*]),
             "base_parts! must list every part of nsh_base::parts::ALL",
         );
+        /// Adds `nsh/base`'s core modules and built-in scroll bars to the
+        /// apps started from now on.
+        #[cfg(feature = "base-full")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $core_export() {
+            add_base_part(nsh_base::parts::core_base as nsh_base::parts::Part);
+        }
         $(
         /// Adds this part of `nsh/base` to the apps started from now on.
         #[cfg(feature = "base-full")]
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
-            PARTS.with(|p| {
-                let mut parts = p.borrow_mut();
-                let part = nsh_base::parts::$name as nsh_base::parts::Part;
-                if !parts.iter().any(|q| std::ptr::fn_addr_eq(*q, part)) {
-                    parts.push(part);
-                }
-            });
+            add_base_part(nsh_base::parts::$name as nsh_base::parts::Part);
         }
         )*
     };
 }
 
+/// Exports one `nsh_part_<control>` per control family of `nsh/base`'s core
+/// ([`nsh_base::parts::CONTROL_PART_NAMES`], checked at compile time).
+macro_rules! base_control_parts {
+    ($($name:ident => $export:ident),* $(,)?) => {
+        #[cfg(feature = "base-full")]
+        const _: () = assert!(
+            covers_every_control_part(&[$(stringify!($name)),*]),
+            "base_control_parts! must list every family of nsh_base::parts::CONTROL_PART_NAMES",
+        );
+        $(
+        /// Adds this core control family of `nsh/base` to the apps started
+        /// from now on.
+        #[cfg(feature = "base-full")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            add_base_part(nsh_base::parts::controls::$name as nsh_base::parts::Part);
+        }
+        )*
+    };
+}
+
+/// Whether `a` and `b` are equal byte for byte (const helper).
+#[cfg(feature = "base-full")]
+const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether `names` are exactly the parts of [`nsh_base::parts::ALL`].
 #[cfg(feature = "base-full")]
 const fn covers_every_part(names: &[&str]) -> bool {
-    const fn same(a: &str, b: &str) -> bool {
-        let (a, b) = (a.as_bytes(), b.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut i = 0;
-        while i < a.len() {
-            if a[i] != b[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
     let all = nsh_base::parts::ALL;
     if names.len() != all.len() {
         return false;
@@ -388,7 +489,30 @@ const fn covers_every_part(names: &[&str]) -> bool {
         let mut j = 0;
         let mut found = false;
         while j < names.len() {
-            found |= same(all[i].0, names[j]);
+            found |= same_str(all[i].0, names[j]);
+            j += 1;
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `names` are exactly [`nsh_base::parts::CONTROL_PART_NAMES`].
+#[cfg(feature = "base-full")]
+const fn covers_every_control_part(names: &[&str]) -> bool {
+    let all = nsh_base::parts::CONTROL_PART_NAMES;
+    if names.len() != all.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < all.len() {
+        let mut j = 0;
+        let mut found = false;
+        while j < names.len() {
+            found |= same_str(all[i], names[j]);
             j += 1;
         }
         if !found {
@@ -423,6 +547,25 @@ base_parts!(
     resizable => nsh_part_resizable,
     plot => nsh_part_plot,
     term => nsh_part_term,
+);
+
+base_control_parts!(
+    accordion => nsh_part_accordion,
+    avatar => nsh_part_avatar,
+    button => nsh_part_button,
+    link => nsh_part_link,
+    checkbox => nsh_part_checkbox,
+    collapsible => nsh_part_collapsible,
+    pagination => nsh_part_pagination,
+    radio => nsh_part_radio,
+    slider => nsh_part_slider,
+    scrollbar => nsh_part_scrollbar,
+    switch => nsh_part_switch,
+    progress => nsh_part_progress,
+    tabs => nsh_part_tabs,
+    toggle => nsh_part_toggle,
+    title_bar => nsh_part_title_bar,
+    toolbar => nsh_part_toolbar,
 );
 
 /// Makes `TextView`'s formulas typeset: no app imports this. A published
@@ -591,6 +734,58 @@ pub(crate) fn decode_audio_payload(value: &serde_json::Value) -> nsh_core::Event
     }
 }
 
+#[cfg(feature = "browser-core")]
+type MediaSessionRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type EncodeMediaSessionFn =
+    fn(&mut encode::Out, u32, &nsh_core::media_session::MediaSessionCommand);
+
+#[cfg(feature = "browser-core")]
+thread_local! {
+    static MEDIA_SESSION_REGISTRY: Cell<Option<MediaSessionRegistryFn>> = const { Cell::new(None) };
+    static ENCODE_MEDIA_SESSION: Cell<Option<EncodeMediaSessionFn>> = const { Cell::new(None) };
+}
+
+/// Links `MediaSession` (`nsh_core::runtime::media_session`) together with the
+/// web runtime's media-session command encoder. Kept in the main module when
+/// the entry imports `MediaSession` (or `nsh` whole), in a side module when
+/// only a lazy chunk does, or omitted otherwise.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_media_session() {
+    MEDIA_SESSION_REGISTRY.with(|s| {
+        s.set(Some(std::hint::black_box(
+            nsh_core::runtime::media_session_registry as MediaSessionRegistryFn,
+        )))
+    });
+    ENCODE_MEDIA_SESSION.with(|s| {
+        s.set(Some(std::hint::black_box(
+            encode::encode_media_session as EncodeMediaSessionFn,
+        )))
+    });
+}
+
+/// The gated `MediaSession` registry when [`nsh_feature_media_session`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn media_session_registry() -> Option<Registry> {
+    MEDIA_SESSION_REGISTRY.with(Cell::get).map(|build| build())
+}
+
+/// Encodes a media-session command when linked (always in Rust-only apps;
+/// after [`nsh_feature_media_session`] in browser apps).
+pub(crate) fn encode_media_session_command(
+    out: &mut encode::Out,
+    id: u32,
+    command: &nsh_core::media_session::MediaSessionCommand,
+) {
+    #[cfg(feature = "browser-core")]
+    if let Some(encode) = ENCODE_MEDIA_SESSION.with(Cell::get) {
+        encode(out, id, command);
+    }
+    #[cfg(not(feature = "browser-core"))]
+    encode::encode_media_session(out, id, command);
+}
+
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
 /// (the core and the parts split from it), so the larger parts' code stays
 /// out of the module. A Rust app's runtime (`rust-parts`) has none.
@@ -707,11 +902,17 @@ struct Running {
     /// The in-memory images (`data:` URIs, blobs) the page has blob URLs
     /// of, by URI, while a view's source holds their bytes.
     inline_images: nsh_core::image::InlineImages,
+    shader_layers: encode::ShaderLayers,
 }
 
 struct Sink;
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the DOM order `zIndex` changes (#6276).
+    fn needs_tree_order_on_restack(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         #[cfg(feature = "dev")]
         TEST_MODEL.with(|m| {
@@ -913,7 +1114,8 @@ fn page() -> Environment {
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
 /// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
-/// without one), `fontScale`, `pixelRatio`, `safeArea` (`[top, right,
+/// without one), `fontScale`, `uiScale` (the page's interface zoom over
+/// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
 /// bottom, left]`), `keyboard` (the height the on-screen keyboard
 /// covers), `appleKeyboard` (the browser runs on an Apple platform: its
 /// shortcuts are Apple's), `network` (`{ kind, expensive, constrained }`:
@@ -969,6 +1171,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
             nsh_core::platform::LocaleSettings::parse(locale.unwrap_or(env.locale.as_str()));
         let preferences = &mut env.locale_settings;
         preferences.hour_cycle = parsed.hour_cycle;
+        preferences.short_date_pattern = parsed.short_date_pattern;
         preferences.first_day_of_week = parsed.first_day_of_week;
         preferences.measurement_system = parsed.measurement_system;
         preferences.temperature_unit = parsed.temperature_unit;
@@ -1012,6 +1215,9 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     if let Some(scale) = num("fontScale").filter(|s| *s > 0.0) {
         env.font_scale = scale;
     }
+    if let Some(scale) = num("uiScale") {
+        env.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
+    }
     if let Some(ratio) = num("pixelRatio").filter(|r| *r > 0.0) {
         env.pixel_ratio = ratio;
     }
@@ -1043,6 +1249,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     env.screen_color = flag("screenColor").unwrap_or(env.screen_color);
     env.clipboard_write_result = flag("clipboardWriteResult").unwrap_or(env.clipboard_write_result);
     env.notifications = flag("notifications").unwrap_or(env.notifications);
+    env.media_session = flag("mediaSession").unwrap_or(env.media_session);
     env.audio = flag("audio").unwrap_or(env.audio);
     env.shaders = flag("shaders").unwrap_or(env.shaders);
     PAGE.with(|p| p.set(Some(env)));
@@ -1055,6 +1262,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.reduce_motion = env.reduce_motion;
         e.accent_color = env.accent_color;
         e.font_scale = env.font_scale;
+        e.ui_scale = env.ui_scale;
         let rescaled = e.pixel_ratio != env.pixel_ratio;
         e.pixel_ratio = env.pixel_ratio;
         e.safe_area = env.safe_area;
@@ -1064,6 +1272,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.screen_color = env.screen_color;
         e.clipboard_write_result = env.clipboard_write_result;
         e.notifications = env.notifications;
+        e.media_session = env.media_session;
         e.audio = env.audio;
         e.shaders = env.shaders;
         app.control.set_environment(app.environment);
@@ -1243,6 +1452,7 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
             js_frame: false,
             environment,
             inline_images: Default::default(),
+            shader_layers: Default::default(),
         });
     });
     pump()
@@ -1274,7 +1484,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
         return pump();
     }
     // A Rust app's shaders that waited for their gate (`shader::note`).
-    #[cfg(feature = "rust-parts")]
+    #[cfg(all(feature = "rust-parts", feature = "shader"))]
     if gate == "nsh_feature_shader" {
         let waiting = shader::gate_ran();
         if !waiting.is_empty() {
@@ -1441,12 +1651,15 @@ pub unsafe extern "C" fn nsh_test_answer(ptr: *const u8, len: usize) -> usize {
                 Some(Err(message)) => serde_json::json!({ "failed": message }),
                 None => serde_json::json!({ "page": true }),
             };
-            // The engine runs on this thread: the clock gets there before the
-            // step is answered, and the page then waits for what comes next.
-            if let nsh_dev::protocol::TestStep::Scene {
-                query: nsh_dev::protocol::SceneQuery::Clock { .. },
-            } = step
-            {
+            // The engine runs on this thread: the clock or pick answer runs
+            // before the step is answered, and the page then waits for what
+            // comes next.
+            if matches!(
+                step,
+                nsh_dev::protocol::TestStep::Scene {
+                    query: nsh_dev::protocol::SceneQuery::Clock { .. },
+                } | nsh_dev::protocol::TestStep::AnswerPick { .. }
+            ) {
                 pump();
                 ffi::request_pump();
             }
@@ -1529,9 +1742,15 @@ pub extern "C" fn nsh_test_answer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
+    gpu::clear();
     encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
+    PLUGIN_BINARY_OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        outbox.1.clear();
+        outbox.2.clear();
+    });
     PENDING_SUBMITS.with(|p| p.borrow_mut().clear());
     #[cfg(feature = "browser-core")]
     FS_NAMESPACE.with(|n| n.borrow_mut().take());
@@ -1563,6 +1782,9 @@ fn flush() {
         let mut out = Out::new();
         for batch in &batches {
             for item in &batch.items {
+                if app.shader_layers.update(&mut out, item) {
+                    continue;
+                }
                 app.animation.apply(item);
                 if let MountItem::Keymap(keymap) = item {
                     // A table of typed characters alone (a list's typeahead)
@@ -1572,27 +1794,24 @@ fn flush() {
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
                     continue;
                 }
-                if let MountItem::Image {
-                    source, options, ..
-                } = item
-                {
-                    for source in source.iter().chain(&options.placeholder) {
-                        if let Some(data) = &source.data
-                            && app.inline_images.register(source)
-                        {
-                            match data.rgba() {
-                                // An `<img>` shows files only: a pixel
-                                // buffer goes as a PNG made for the hand-over
-                                // and dropped after it, not kept with the
-                                // pixels.
-                                Some((width, height, pixels)) => ffi::image_bytes(
-                                    &source.uri,
-                                    &nsh_core::image::rgba_png(width, height, pixels),
-                                ),
-                                None => ffi::image_bytes(&source.uri, data),
-                            }
+                match item {
+                    MountItem::Image {
+                        source, options, ..
+                    } => {
+                        for source in source.iter().chain(&options.placeholder) {
+                            register_image(&mut app.inline_images, source);
                         }
                     }
+                    MountItem::Command {
+                        command:
+                            Command::Notification(NotificationCommand::Show { notification, .. }),
+                        ..
+                    } => {
+                        if let Some(icon) = &notification.icon {
+                            register_image(&mut app.inline_images, icon);
+                        }
+                    }
+                    _ => {}
                 }
                 if !matches!(
                     item,
@@ -1614,6 +1833,24 @@ fn flush() {
         finish_animations(app);
     });
     request_frames();
+}
+
+/// Hands the page the bytes of `source` when they are in memory and it does
+/// not have them.
+fn register_image(images: &mut nsh_core::image::InlineImages, source: &nsh_core::ImageSource) {
+    let Some(data) = &source.data else { return };
+    if !images.register(source) {
+        return;
+    }
+    match data.rgba() {
+        // An `<img>` shows files only: a pixel buffer goes as a PNG made for
+        // the hand-over and dropped after it, not kept with the pixels.
+        Some((width, height, pixels)) => ffi::image_bytes(
+            &source.uri,
+            &nsh_core::image::rgba_png(width, height, pixels),
+        ),
+        None => ffi::image_bytes(&source.uri, data),
+    }
 }
 
 fn finish_animations(app: &mut Running) {
@@ -1640,11 +1877,31 @@ fn request_frames() {
 
 /// Runs the engine; the delay (ms) until it is due again, or -1.
 fn pump() -> f64 {
-    let deadline = APP.with(|a| {
+    let mut deadline = APP.with(|a| {
         let mut app = a.borrow_mut();
         app.as_mut().map(|app| app.engine.pump())
     });
     flush();
+    // Applying the batch can queue JS ops (a host callback into the app
+    // during the apply): this platform applies after the pump returns, so
+    // the engine could not see them as leftover work, and they waited for
+    // the next scheduled wake — the engine's deadline, which can be the
+    // idle-GC deadline seconds away. Pump again while they remain, bounded
+    // like the engine's own rounds; what is left then waits for a frame.
+    for _ in 0..8 {
+        let pending = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().is_some_and(|app| app.engine.has_pending_ops())
+        });
+        if !pending {
+            break;
+        }
+        deadline = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().map(|app| app.engine.pump())
+        });
+        flush();
+    }
     match deadline.flatten() {
         Some(at) => {
             at.saturating_duration_since(nsh_core::time::Instant::now())
@@ -1685,6 +1942,9 @@ pub extern "C" fn nsh_frame(now: f64, drawn: u32) -> f64 {
             app.animation.tick(now / 1000.0, drawn != 0);
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
+            if drawn != 0 {
+                app.animation.handoff(now, &mut out);
+            }
             queue_submit(out);
             finish_animations(app);
         }
@@ -1737,6 +1997,75 @@ pub unsafe extern "C" fn nsh_event(
         return pump();
     };
     send(|app| app.control.dispatch_event(id, kind, payload))
+}
+
+/// Byte length of a queued `Command::PluginBinary` frame (`0` when absent).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_plugin_binary_len(handle: u32) -> usize {
+    PLUGIN_BINARY_OUTBOX.with(|o| o.borrow().2.get(&handle).map_or(0, Vec::len))
+}
+
+/// Copies and removes queued `Command::PluginBinary` frame `handle` into `dst`.
+///
+/// # Safety
+///
+/// `dst..dst + len` must be writable WASM memory at least as large as the frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_take_plugin_binary(handle: u32, dst: *mut u8, len: usize) -> usize {
+    let Some(frame) = PLUGIN_BINARY_OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        let frame = outbox.2.remove(&handle);
+        if frame.is_some()
+            && let Some(pos) = outbox.1.iter().position(|&h| h == handle)
+        {
+            outbox.1.remove(pos);
+        }
+        frame
+    }) else {
+        return 0;
+    };
+    let n = frame.len().min(len);
+    if n > 0 && !dst.is_null() {
+        // SAFETY: caller allocated `dst` with at least `len >= n` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), dst, n) };
+    }
+    n
+}
+
+/// Dispatches a JSON message from a `<PluginSurface>` (`SpaceBridge.postMessage`).
+///
+/// # Safety
+///
+/// `ptr..ptr + len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_event_plugin_message(id: u32, ptr: *const u8, len: usize) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    let json = unsafe { string(ptr, len) };
+    let Ok(value) = serde_json::from_str::<nsh_core::JsonValue>(&json) else {
+        return pump();
+    };
+    send(|app| {
+        app.control
+            .dispatch_event(id, EventKind::Message, EventPayload::Json(value))
+    })
+}
+
+/// Dispatches a raw binary frame from a `<PluginSurface>` (`SpaceBridge.postBinary`).
+///
+/// # Safety
+///
+/// `ptr..ptr + len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_event_plugin_binary(id: u32, ptr: *const u8, len: usize) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    let data = unsafe { bytes(ptr, len) };
+    if data.len() > nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES {
+        return pump();
+    }
+    send(|app| {
+        app.control
+            .dispatch_event(id, EventKind::Binary, EventPayload::Binary(data.to_vec()))
+    })
 }
 
 /// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:

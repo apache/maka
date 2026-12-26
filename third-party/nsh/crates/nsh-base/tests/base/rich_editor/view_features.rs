@@ -34,6 +34,8 @@ fn arrows_reach_the_gap_between_atoms() {
     see(&mut app, "Sel 4-5");
     keys(&mut app, &["right"]);
     see(&mut app, "Sel 5-5");
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 5-5");
     // On past the last atom: into the trailing paragraph (Tiptap's
     // trailing node), 6..8.
     keys(&mut app, &["right", "right"]);
@@ -117,7 +119,7 @@ fn enter_at_a_gap_cursor_opens_a_paragraph() {
 /// A schema whose marks are all exitable and with a `todo` task item and
 /// a `picture` image leaf.
 fn feature_schema() -> Schema {
-    let mut spec = starter::schema_spec();
+    let mut spec = inline_image_spec();
     for (_, mark) in &mut spec.marks {
         mark.exitable = true;
     }
@@ -178,7 +180,7 @@ fn Features(props: FeaturesProps) -> impl IntoElement {
     let answers = signal(String::new());
     let asked = session.clone();
     let ask = move || {
-        let caret = asked.coords_at_pos(asked.state().selection().head());
+        let caret = asked.coords_at_pos(asked.state().selection().head(), 1);
         let back = caret.and_then(|b| {
             asked.pos_at_coords(b.origin + nsh_core::geometry::point(px(0.0), b.size.height / 2.0))
         });
@@ -404,7 +406,7 @@ fn GeometryLifetime(props: GeometryLifetimeProps) -> impl IntoElement {
                 .test_id("query-geometry")
                 .h(px(24.0))
                 .on_press(move || {
-                    let caret = query.coords_at_pos(1);
+                    let caret = query.coords_at_pos(1, 1);
                     let back = caret.and_then(|rect| {
                         query.pos_at_coords(
                             rect.origin + Point::new(px(0.0), rect.size.height / 2.0),
@@ -450,7 +452,7 @@ fn fallback_rect() -> Bounds<Points> {
 struct FallbackGeometry;
 
 impl nsh_base::rich_editor::view::ViewGeometry for FallbackGeometry {
-    fn coords_at_pos(&self, _: usize) -> Option<Bounds<Points>> {
+    fn coords_at_pos(&self, _: usize, _: i32) -> Option<Bounds<Points>> {
         Some(fallback_rect())
     }
 
@@ -481,7 +483,7 @@ fn geometry_registration_follows_real_component_disposal_and_remount() {
     for _ in 0..2 {
         see(&mut app, "Geometry mounted true");
         // The component's geometry belongs to the engine, not this test thread.
-        assert_eq!(session.coords_at_pos(1), None);
+        assert_eq!(session.coords_at_pos(1, 1), None);
         assert_eq!(session.pos_at_coords(Point::default()), None);
         assert_eq!(session.selection_rect(), None);
         app.press("id:query-geometry").unwrap();
@@ -491,7 +493,7 @@ fn geometry_registration_follows_real_component_disposal_and_remount() {
         see(&mut app, "Geometry mounted false");
         // Disposing the actual component unregisters its proxy, revealing the
         // previous view; a fresh component must register its own live geometry.
-        assert_eq!(session.coords_at_pos(1), Some(fallback_rect()));
+        assert_eq!(session.coords_at_pos(1, 1), Some(fallback_rect()));
         assert_eq!(session.pos_at_coords(Point::default()), Some(99));
         assert_eq!(session.selection_rect(), Some(fallback_rect()));
         app.press("id:toggle-geometry").unwrap();
@@ -501,7 +503,7 @@ fn geometry_registration_follows_real_component_disposal_and_remount() {
     app.press("id:toggle-geometry").unwrap();
     see(&mut app, "Geometry mounted false");
     session.unsubscribe(fallback);
-    assert_eq!(session.coords_at_pos(1), None);
+    assert_eq!(session.coords_at_pos(1, 1), None);
     assert_eq!(session.selection_rect(), None);
 }
 
@@ -703,8 +705,8 @@ fn InlineImage(props: InlineImageProps) -> impl IntoElement {
                         }
                         true
                     });
-                    let x = |pos| asked.coords_at_pos(pos).map_or(-1.0, |b| b.origin.x.0);
-                    let back = asked.coords_at_pos(image + 1).and_then(|b| {
+                    let x = |pos| asked.coords_at_pos(pos, 1).map_or(-1.0, |b| b.origin.x.0);
+                    let back = asked.coords_at_pos(image + 1, 1).and_then(|b| {
                         asked.pos_at_coords(b.origin + nsh_core::geometry::point(px(1.0), px(1.0)))
                     });
                     // The image's own box: where the caret before it is,
@@ -812,7 +814,7 @@ fn an_arrow_steps_over_a_built_in_inline_image() {
     see(&mut app, "Sel 2-2");
 }
 
-/// An 80-point widget decoration at the start of the line, before `abcd`
+/// An 80-point view decoration at the start of the line, before `abcd`
 /// (1..5): what a plugin draws in a line with no position of its own.
 struct Spacer;
 
@@ -821,14 +823,14 @@ impl nsh_base::rich_editor::state::PluginSpec for Spacer {
         &self,
         state: &EditorState,
     ) -> Option<nsh_base::rich_editor::state::DecorationSet> {
-        let spec = [("class".to_owned(), json!("w-20 h-4"))]
-            .into_iter()
-            .collect();
-        let widget =
-            nsh_base::rich_editor::state::Decoration::widget(1, "spacer", -1).with_spec(spec);
+        let spec = [("key".to_owned(), json!("spacer"))].into_iter().collect();
+        let spacer = nsh_base::rich_editor::state::Decoration::view(1, -1, |_| {
+            view().w(px(80.0)).h(px(16.0))
+        })
+        .with_spec(spec);
         Some(nsh_base::rich_editor::state::DecorationSet::create(
             state.doc(),
-            vec![widget],
+            vec![spacer],
         ))
     }
 }
@@ -856,7 +858,7 @@ fn WidgetLine(props: WidgetLineProps) -> impl IntoElement {
         .child(
             view()
                 .on_press(move || {
-                    let Some(after) = asked.coords_at_pos(1).map(|b| b.origin) else {
+                    let Some(after) = asked.coords_at_pos(1, 1).map(|b| b.origin) else {
                         return;
                     };
                     let past =
@@ -873,11 +875,11 @@ fn WidgetLine(props: WidgetLineProps) -> impl IntoElement {
         .child(text("Ready"))
 }
 
-/// A widget decoration is as wide as its view where the caret and presses
+/// A view decoration is as wide as its view where the caret and presses
 /// are placed, as an inline image is: the caret after it is past its
 /// width, and a point just past it is the position after it.
 #[test]
-fn the_caret_steps_over_a_widget_decorations_width() {
+fn the_caret_steps_over_a_view_decorations_width() {
     let schema = feature_schema();
     let mut plugins = starter::plugins(&schema);
     plugins.push(Arc::new(Spacer));
@@ -905,6 +907,78 @@ fn the_caret_steps_over_a_widget_decorations_width() {
     app.wait_for("text:Ready").unwrap();
     app.press("text:Measure").unwrap();
     see(&mut app, "Spacer ends at 80 past Some(1)");
+}
+
+static CHIPS_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A chip at the end of the first paragraph, handed out anew for every
+/// state: what a plugin that computes its decorations does.
+struct Chip;
+
+impl nsh_base::rich_editor::state::PluginSpec for Chip {
+    fn decorations(
+        &self,
+        state: &EditorState,
+    ) -> Option<nsh_base::rich_editor::state::DecorationSet> {
+        use nsh_base::rich_editor::state::{Decoration, DecorationSet};
+        let end = state.doc().child(0).content().size() + 1;
+        let chip = Decoration::view(end, 1, |cx| {
+            CHIPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (session, get_pos) = (cx.session.clone(), cx.get_pos());
+            view()
+                .on_press(move || {
+                    let mut tr = session.state().tr();
+                    tr.insert_text("!", get_pos(), None);
+                    session.dispatch(tr).unwrap();
+                })
+                .child(text("3 references"))
+        })
+        .with_spec([("key".to_owned(), json!("references"))].into());
+        Some(DecorationSet::create(state.doc(), vec![chip]))
+    }
+}
+
+/// A view decoration shows what its function renders, keeps it while its
+/// `key` is the same, and acts on the document where it is now.
+#[test]
+fn a_view_decoration_is_kept_and_follows_its_place() {
+    let schema = feature_schema();
+    let mut plugins = starter::plugins(&schema);
+    plugins.push(Arc::new(Chip));
+    let doc = schema
+        .node_from_json(
+            &json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "abcd"},
+            ]}]}),
+        )
+        .unwrap();
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let shown = session.clone();
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<WidgetLine>(move || {
+            WidgetLineProps {
+                session: Some(shown.clone()),
+            }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:3 references").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/abcd!/").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/abcd!!/").unwrap();
+    assert_eq!(session.state().doc().child(0).text_content(), "abcd!!");
+    // An edit before it keeps it too.
+    let mut tr = session.state().tr();
+    tr.insert_text("Go ", Some(1), Some(1));
+    session.dispatch(tr).unwrap();
+    app.wait_for("text:/Go abcd!!/").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/Go abcd!!!/").unwrap();
+    assert_eq!(CHIPS_MADE.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -1155,19 +1229,23 @@ fn PaddedMarks(props: PaddedMarksProps) -> impl IntoElement {
                     // P0: "Code mark: plain text" (start = 1)
                     // P1: "Code mark: " (1..12) + code("foo", 12..15) + " bold" (15..20)
                     // Doc offset of P1: 1 + 21 + 2 = 24
-                    let p0_end_prefix = asked.coords_at_pos(1 + 10).map_or(-1.0, |b| b.origin.x.0);
+                    let p0_end_prefix = asked
+                        .coords_at_pos(1 + 10, 1)
+                        .map_or(-1.0, |b| b.origin.x.0);
                     let p1_start = 24usize;
                     let p1_end_prefix = asked
-                        .coords_at_pos(p1_start + 10)
+                        .coords_at_pos(p1_start + 10, 1)
                         .map_or(-1.0, |b| b.origin.x.0);
                     let bold_from = p1_start + 15;
                     let bold_to = p1_start + 19;
                     let bold_x0 = asked
-                        .coords_at_pos(bold_from)
+                        .coords_at_pos(bold_from, 1)
                         .map_or(-1.0, |b| b.origin.x.0);
-                    let bold_x1 = asked.coords_at_pos(bold_to).map_or(-1.0, |b| b.origin.x.0);
+                    let bold_x1 = asked
+                        .coords_at_pos(bold_to, 1)
+                        .map_or(-1.0, |b| b.origin.x.0);
                     let sel = asked.selection_rect().unwrap_or_default();
-                    let hit_after = asked.coords_at_pos(bold_from).and_then(|b| {
+                    let hit_after = asked.coords_at_pos(bold_from, 1).and_then(|b| {
                         asked.pos_at_coords(
                             b.origin + nsh_core::geometry::point(px(1.0), b.size.height * 0.5),
                         )
@@ -1176,10 +1254,10 @@ fn PaddedMarks(props: PaddedMarksProps) -> impl IntoElement {
                     let mut dup = false;
                     for i in 0..19 {
                         let a = asked
-                            .coords_at_pos(p1_start + i)
+                            .coords_at_pos(p1_start + i, 1)
                             .map_or(-1.0, |b| b.origin.x.0);
                         let b = asked
-                            .coords_at_pos(p1_start + i + 1)
+                            .coords_at_pos(p1_start + i + 1, 1)
                             .map_or(-1.0, |b| b.origin.x.0);
                         if (b - a).abs() < 0.01 {
                             dup = true;
@@ -1382,7 +1460,7 @@ fn start_viewed(texts: &[&str], paragraph: Arc<dyn NodeView>) -> (Headless, Edit
 
 /// How far the sink's bottom is from text `t`'s (the sink sits on the
 /// caret's line), and the top of `t`.
-fn sink_off(app: &Headless, t: &str) -> (f32, Points) {
+pub(super) fn sink_off(app: &Headless, t: &str) -> (f32, Points) {
     use nsh_core::ViewKind;
 
     let nodes = app.screen().layout_nodes();
@@ -1758,4 +1836,323 @@ fn replacement_decorations_conceal_and_substitute_rendered_text() {
     .unwrap();
     app.type_text("id:editor", "!").unwrap();
     assert_eq!(doc_text(session.state().doc()), "- **hi**!");
+}
+
+/// A decoration's `style` applies as its `class` does, on inline content and
+/// on a node, and over the class where both set a property. A style that
+/// changes is drawn again.
+#[test]
+fn a_decorations_style_applies_over_its_class() {
+    use nsh_base::rich_editor::state::{Decoration, DecorationSet, EditorState, PluginSpec};
+    use nsh_core::Color;
+
+    struct Look;
+
+    impl PluginSpec for Look {
+        fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
+            let attrs = |list: &[(&str, &str)]| {
+                list.iter()
+                    .map(|(name, value)| ((*name).to_owned(), json!(value)))
+                    .collect::<std::collections::BTreeMap<String, Value>>()
+            };
+            // The size of the styled word says how long the last block is.
+            let last = state.doc().child(3).content().size();
+            let styled = format!("color: #ff0000; font-size: {}px", 20 + last);
+            Some(DecorationSet::create(
+                state.doc(),
+                vec![
+                    Decoration::inline(1, 7, attrs(&[("style", &styled)])),
+                    Decoration::inline(
+                        7,
+                        11,
+                        attrs(&[
+                            ("class", "text-[length:30px] text-[#0000ff]"),
+                            ("style", "COLOR: #ff0000 !important; nope: 1; opacity"),
+                        ]),
+                    ),
+                    Decoration::inline(11, 15, attrs(&[("style", "font-weight: 700")])),
+                    Decoration::node(16, 22, attrs(&[("class", "text-[length:30px]")])),
+                    Decoration::node(
+                        22,
+                        28,
+                        attrs(&[
+                            ("class", "text-[length:20px]"),
+                            ("style", "font-size: 30px"),
+                        ]),
+                    ),
+                ],
+            ))
+        }
+    }
+
+    let schema = starter::schema();
+    let paragraph =
+        |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "styledboth"},
+                {"type": "text", "text": "bold", "marks": [{"type": "italic"}]},
+            ]},
+            paragraph("one1"),
+            paragraph("two2"),
+            paragraph("end4"),
+        ]}))
+        .unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(vec![Arc::new(Look)]),
+    )
+    .unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let held = session.clone();
+    let mut app = start_session(move || held.clone(), Os::Linux, false, Idiom::Desktop);
+    app.wait_for("text:styledbothbold").unwrap();
+    let span = |app: &Headless, t: &str| {
+        let selector = format!("id:editor >> text:{t}");
+        app.screen().span_style(&selector).unwrap()
+    };
+    let red = Color::parse("#ff0000").unwrap();
+
+    let styled = span(&app, "styled");
+    assert_eq!((styled.color, styled.font_size), (red, px(24.0)));
+    let both = span(&app, "both");
+    assert_eq!((both.color, both.font_size), (red, px(30.0)));
+    // Text with a mark, too.
+    assert_eq!(span(&app, "bold").font_weight, 700);
+    assert_eq!(span(&app, "one1").font_size, px(30.0));
+    assert_eq!(span(&app, "two2").font_size, px(30.0));
+
+    let mut tr = session.state().tr();
+    tr.insert_text("!", Some(session.state().doc().content().size() - 1), None);
+    session.dispatch(tr).unwrap();
+    app.wait_for("text:end4!").unwrap();
+    assert_eq!(span(&app, "styled").font_size, px(25.0));
+}
+
+/// Takes Escape so many times, as a suggestion list does while it shows.
+struct TakesEscape(std::sync::atomic::AtomicU32);
+
+impl nsh_base::rich_editor::state::PluginSpec for TakesEscape {
+    fn handle_key_down(
+        &self,
+        _state: &EditorState,
+        event: &nsh_base::rich_editor::state::KeyEvent,
+        _dispatch: &mut dyn FnMut(nsh_base::rich_editor::state::Transaction),
+    ) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        event.key == "Escape" && self.0.load(Relaxed) > 0 && self.0.fetch_sub(1, Relaxed) > 0
+    }
+}
+
+/// An editor in an app that binds Escape, Control+S and Control+B.
+#[component]
+fn EscapePage(props: HarnessProps) -> impl IntoElement {
+    let ran = signal(0);
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| ran.update(|n| *n += 1),
+    );
+    let shortcuts = signal(String::new());
+    for (keystroke, name) in [("ctrl+s", 's'), ("ctrl+shift+p", 'p'), ("ctrl+b", 'b')] {
+        on_key_with(
+            keystroke,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..Default::default()
+            },
+            move |_| shortcuts.update(|s| s.push(name)),
+        );
+    }
+    let session = props.session.clone().expect("a session");
+    let read = session.clone();
+    let range = move || {
+        let state = read.state();
+        let s = state.selection();
+        format!("Sel {}-{}", s.from(), s.to())
+    };
+    let shown = signal(range());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .size_full()
+                    .on_selection_change(move |_: &_| shown.set(range())),
+            ),
+        )
+        .child(text(move || shown.get()))
+        .child(text(move || format!("Ran {}", ran.get())))
+        .child(text(move || format!("Shortcuts {}.", shortcuts.get())))
+        .child(text("Ready"))
+}
+
+fn start_escape_page(taken: Option<u32>) -> Headless {
+    let mut app = start_escape::<EscapePage>(taken);
+    app.wait_for("text:Ready").unwrap();
+    focus_start(&mut app);
+    app
+}
+
+fn start_escape<C: Component<Props = HarnessProps>>(taken: Option<u32>) -> Headless {
+    let props = move || {
+        let schema = schema();
+        let mut plugins: Vec<nsh_base::rich_editor::state::Plugin> = Vec::new();
+        if let Some(times) = taken {
+            plugins.push(Arc::new(TakesEscape(times.into())));
+        }
+        plugins.extend(starter::plugins(&schema));
+        let doc = schema.node_from_json(&paragraphs(&["abc"])).unwrap();
+        let state =
+            EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
+        HarnessProps {
+            session: Some(EditorSession::new(state, NodeViews::new())),
+        }
+    };
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(props))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).expect("the engine starts")
+}
+
+#[test]
+fn escape_the_editor_has_no_use_for_reaches_the_apps_binding() {
+    let mut app = start_escape_page(None);
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Ran 1");
+    // A selection collapses, and only that.
+    keys(&mut app, &["ctrl+a"]);
+    see(&mut app, "Sel 0-5");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Sel 4-4");
+    see(&mut app, "Ran 1");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Ran 2");
+
+    let mut app = start_escape_page(Some(1));
+    keys(&mut app, &["escape", "ctrl+a"]);
+    see(&mut app, "Sel 0-5");
+    see(&mut app, "Ran 0");
+}
+
+/// An editor in a dialog of a window of the app's own, over one in the
+/// main window with a dialog of its own.
+#[component]
+fn EscapeDialogPage(props: HarnessProps) -> impl IntoElement {
+    let main = signal(0);
+    let own = signal(0);
+    let session = props.session.clone().expect("a session");
+    let other = EditorSession::new(session.state(), NodeViews::new());
+    // Brings the page's window to the front of the other, opened last.
+    let window = nsh_core::element::desktop::current_window();
+    on_key_with(
+        "f6",
+        KeyOptions {
+            scope: nsh_core::element::KeyScope::App,
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| window.focus(),
+    );
+    let dialog = |id: &'static str, session: EditorSession, closed: Signal<i32>| {
+        nsh_base::dialog()
+            .on_cancel(move |_: &_| closed.update(|n| *n += 1))
+            .child(
+                view()
+                    .test_id(id)
+                    .w(px(400.0))
+                    .h(px(200.0))
+                    .child(rich_editor().editor(session).size_full()),
+            )
+    };
+    view().child(dialog("main", session, main)).child(
+        nsh_core::element::desktop::window()
+            .id("own")
+            .content(move || {
+                view()
+                    .child(dialog("own", other.clone(), own))
+                    .child(text(move || {
+                        format!("Main {} own {}", main.get(), own.get())
+                    }))
+            }),
+    )
+}
+
+#[test]
+fn escape_the_editor_has_no_use_for_closes_the_dialog_with_the_focus() {
+    for (focused, closed) in [("id:main", "Main 1 own 0"), ("id:own", "Main 0 own 1")] {
+        let mut app = start_escape::<EscapeDialogPage>(None);
+        app.wait_for(focused).unwrap();
+        if focused == "id:main" {
+            keys(&mut app, &["f6"]);
+        }
+        app.type_text(focused, "").unwrap();
+        // A selection collapses first.
+        keys(&mut app, &["ctrl+a", "escape"]);
+        see(&mut app, "Main 0 own 0");
+        keys(&mut app, &["escape"]);
+        see(&mut app, closed);
+    }
+}
+
+#[test]
+fn a_plugin_takes_escape_before_the_dialog() {
+    let mut app = start_escape::<EscapeDialogPage>(Some(1));
+    app.wait_for("id:main").unwrap();
+    keys(&mut app, &["f6"]);
+    app.type_text("id:main", "").unwrap();
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Main 0 own 0");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Main 1 own 0");
+}
+
+/// An editor in a dialog that Escape does not close, only asks to.
+#[component]
+fn KeptDialogPage(props: HarnessProps) -> impl IntoElement {
+    let asked = signal(0);
+    let session = props.session.clone().expect("a session");
+    nsh_base::dialog()
+        .close_on_escape(false)
+        .on_cancel(move |_: &_| asked.update(|n| *n += 1))
+        .child(
+            view()
+                .test_id("editor")
+                .w(px(400.0))
+                .h(px(200.0))
+                .child(rich_editor().editor(session).size_full()),
+        )
+        .child(text(move || format!("Asked {}", asked.get())))
+}
+
+#[test]
+fn escape_in_an_editor_only_asks_a_dialog_it_does_not_close() {
+    let mut app = start_escape::<KeptDialogPage>(None);
+    app.wait_for("id:editor").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    keys(&mut app, &["escape", "escape"]);
+    // Still up, with what it says in it.
+    see(&mut app, "Asked 2");
+}
+
+#[test]
+fn shortcuts_the_editor_has_no_use_for_reach_the_apps_bindings() {
+    let mut app = start_escape_page(None);
+    keys(&mut app, &["ctrl+s"]);
+    see(&mut app, "Shortcuts s.");
+    // With a selection too, which stays.
+    keys(&mut app, &["ctrl+a", "ctrl+shift+p"]);
+    see(&mut app, "Shortcuts sp.");
+    see(&mut app, "Sel 0-5");
+    // Bold is the editor's.
+    keys(&mut app, &["ctrl+b", "ctrl+s"]);
+    see(&mut app, "Shortcuts sps.");
 }

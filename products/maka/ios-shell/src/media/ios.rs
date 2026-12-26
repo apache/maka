@@ -17,9 +17,14 @@
  * under the License.
  */
 
-use super::{Loaded, MediaBlob, Selection, Source, StagedFile, check_size, error, exported_video};
+pub(crate) mod quick_look;
+
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
+use maka_mobile_core::media::{
+    MediaBlob, MediaLoaded as Loaded, MediaSelection as Selection, MediaSource as Source,
+    StagedFile, UploadFile, check_size, error, exported_video,
+};
 use nsh_core::{element::JsError, geometry::DevicePixels, picker::PickRequest};
 use objc2::{
     ClassType, DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, RefEncode,
@@ -54,10 +59,9 @@ use tokio_util::sync::CancellationToken;
 #[link(name = "PhotosUI", kind = "framework")]
 unsafe extern "C" {}
 
-fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
+fn root_presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
     let app = UIApplication::sharedApplication(mtm);
-    let mut top = app
-        .connectedScenes()
+    app.connectedScenes()
         .iter()
         .find_map(|scene| {
             if scene.activationState() != UISceneActivationState::ForegroundActive {
@@ -68,7 +72,11 @@ fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsErro
                 .keyWindow()?
                 .rootViewController()
         })
-        .ok_or_else(|| error("No active window"))?;
+        .ok_or_else(|| error("No active window"))
+}
+
+fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
+    let mut top = root_presenter(mtm)?;
     while let Some(next) = top.presentedViewController() {
         if next.isBeingDismissed() {
             return Err(error("Presentation in transition"));
@@ -190,7 +198,7 @@ fn library(_: MainThreadMarker, limit: u32) -> Result<Retained<UIViewController>
     }
 }
 
-pub(super) async fn pick(use_camera: bool, limit: u32) -> Result<Vec<Selection>, JsError> {
+pub(crate) async fn pick(use_camera: bool, limit: u32) -> Result<Vec<Selection>, JsError> {
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main queue");
@@ -245,7 +253,7 @@ fn selection(video: bool, name: &str) -> (Selection, LoadReply) {
             name,
             video,
             loaded: Some(loaded),
-            transfer: None,
+            on_drop: None,
             original: None,
         },
         tx,
@@ -292,16 +300,19 @@ fn library_item(provider: &NSItemProvider) -> Selection {
                     .path()
                     .ok_or_else(|| error("Missing media path"))?
                     .to_string();
-                let file = StagedFile::new(if video { "input.mov" } else { "input.image" })?;
-                std::fs::copy(path, &file.path).map_err(error)?;
-                Ok(file)
+                StagedFile::copy_from_provider(Path::new(&path))
             });
         prepare(tx, move || {
             let file = result?;
             if video {
                 inspect(Arc::new(file))
             } else {
-                photo(std::fs::read(file.path).map_err(error)?, &name)
+                if file.path().metadata().map_err(error)?.len()
+                    > nsh_platform_ios::file_budget::CAPACITY as u64
+                {
+                    return Err(error("Not enough photo memory").with_code("memory"));
+                }
+                photo(std::fs::read(file.path()).map_err(error)?, &name)
             }
         });
     });
@@ -311,9 +322,19 @@ fn library_item(provider: &NSItemProvider) -> Selection {
         NSString::from_str("public.image")
     };
     // SAFETY: the provider copies the block; its captures are Send + Sync.
-    item.transfer = Some(unsafe {
+    let progress = unsafe {
         provider.loadFileRepresentationForTypeIdentifier_completionHandler(&uti, &handler)
-    });
+    };
+    let progress = dispatch2::MainThreadBound::new(
+        progress,
+        MainThreadMarker::new().expect("PHPicker callback runs on main thread"),
+    );
+    item.on_drop = Some(Box::new(move || {
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            progress.get(mtm).cancel();
+        });
+    }));
     item
 }
 
@@ -337,7 +358,7 @@ fn capture(info: &NSDictionary<NSString, AnyObject>) -> Result<Selection, JsErro
         // Take ownership before dismissing the picker. Both paths are in the
         // app's temporary directory, so this moves a directory entry, not video bytes.
         let file = Arc::new(StagedFile::new("Video.mov")?);
-        std::fs::rename(path, &file.path).map_err(error)?;
+        std::fs::rename(path, file.path()).map_err(error)?;
         item.original = Some(file.clone());
         prepare(tx, move || inspect(file));
         Ok(item)
@@ -367,7 +388,7 @@ fn photo(bytes: Vec<u8>, name: &str) -> Result<Loaded, JsError> {
     Ok(Loaded {
         metadata: json!({"name": file.name}),
         source: Source::Photo(MediaBlob {
-            data: file.data,
+            data: super::retain_media(file.data)?,
             mime: file.mime,
         }),
     })
@@ -410,14 +431,41 @@ fn file_url(path: &Path) -> Retained<NSURL> {
 }
 
 fn inspect(file: Arc<StagedFile>) -> Result<Loaded, JsError> {
-    // SAFETY: the asset stays immutable and the generator is confined to this worker.
-    let (duration, image) = unsafe {
-        let asset = AVAsset::assetWithURL(&file_url(&file.path));
-        let time: Time = msg_send![&asset, duration];
-        if time.flags & 0x1d != 1 || time.scale <= 0 || time.value <= 0 {
-            return Err(error("Invalid movie duration"));
+    // SAFETY: the local asset is immutable and confined to the media worker.
+    let asset = unsafe { AVAsset::assetWithURL(&file_url(file.path())) };
+    // SAFETY: AVAsset.duration returns the CMTime layout defined above.
+    let time: Time = unsafe { msg_send![&asset, duration] };
+    if time.flags & 0x1d != 1 || time.scale <= 0 || time.value <= 0 {
+        return Err(error("Invalid movie duration"));
+    }
+    let duration = time.value as f64 / f64::from(time.scale);
+    let thumbnail = match thumbnail(&asset) {
+        Ok(image) => Some(image),
+        Err(err) => {
+            // A still at time zero isn't required for export. Don't admit audio-only files.
+            // SAFETY: synchronous track lookup on the same worker, not the UI thread.
+            #[allow(deprecated)]
+            let tracks = unsafe {
+                let video = AVMediaTypeVideo.ok_or_else(|| error("Missing video type"))?;
+                asset.tracksWithMediaType(video)
+            };
+            if tracks.count() == 0 {
+                return Err(err);
+            }
+            log::warn!("Video thumbnail unavailable: {err:?}");
+            None
         }
-        let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset);
+    };
+    Ok(Loaded {
+        source: Source::Video(file),
+        metadata: json!({ "duration": duration, "thumbnail": thumbnail }),
+    })
+}
+
+fn thumbnail(asset: &AVAsset) -> Result<String, JsError> {
+    // SAFETY: the generator is confined to this worker and borrows a live asset.
+    let image = unsafe {
+        let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(asset);
         generator.setAppliesPreferredTrackTransform(true);
         let _: () = msg_send![&generator, setMaximumSize: CGSize::new(240.0, 240.0)];
         let start = Time {
@@ -438,22 +486,18 @@ fn inspect(file: Arc<StagedFile>) -> Result<Loaded, JsError> {
         // copyCGImage returns +1; UIImage retains its own reference.
         let image: Retained<UIImage> = msg_send![UIImage::class(), imageWithCGImage: frame];
         CGImageRelease(frame);
-        (time.value as f64 / f64::from(time.scale), image)
+        image
     };
     let jpeg = image
         .jpeg_representation(0.8)
         .ok_or_else(|| error("Thumbnail encoding failed"))?;
-    let thumbnail = format!(
+    Ok(format!(
         "data:image/jpeg;base64,{}",
         jpeg.base64EncodedStringWithOptions(objc2_foundation::NSDataBase64EncodingOptions::empty())
-    );
-    Ok(Loaded {
-        source: Source::Video(file),
-        metadata: json!({ "duration": duration, "thumbnail": thumbnail }),
-    })
+    ))
 }
 
-pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob, JsError> {
+pub(crate) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFile, JsError> {
     let file = StagedFile::new("clip.mp4")?;
     let (tx, rx) = mpsc::channel();
     // SAFETY: immutable local asset, fresh output URL, and a copied Send completion.
@@ -470,7 +514,7 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob
             return Err(error("MP4 export unsupported"));
         }
         session.setOutputFileType(Some(mp4));
-        session.setOutputURL(Some(&file_url(&file.path)));
+        session.setOutputURL(Some(&file_url(file.path())));
         session.setShouldOptimizeForNetworkUse(true);
         session.setMetadataItemFilter(Some(&AVMetadataItemFilter::metadataItemFilterForSharing()));
         session.exportAsynchronouslyWithCompletionHandler(&RcBlock::new(move || {
@@ -498,10 +542,10 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob
         }
         Ok(())
     })?;
-    exported_video(&file.path)
+    exported_video(file)
 }
 
-pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
+pub(crate) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main queue");
@@ -516,7 +560,7 @@ pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
             let _ = tx.send(Err(error("No view for sharing")));
             return;
         };
-        let url = file_url(&file.path);
+        let url = file_url(file.path());
         let items = NSArray::<AnyObject>::from_slice(&[&url]);
         let tx = RefCell::new(Some(tx));
         let done = RcBlock::new(

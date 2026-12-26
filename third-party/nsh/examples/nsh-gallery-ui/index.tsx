@@ -4,15 +4,14 @@ import { reduceMotion } from "nsh";
 import { createAnimatedValue } from "nsh";
 import { platform } from "nsh";
 import { keymap } from "nsh";
-import { Button as BaseButton, Sheet as BaseSheet, Switch, Tooltip } from "nsh/base";
+import { Button as BaseButton, Sheet as BaseSheet, Switch } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { createPresence, type PopupSide } from "./popup";
 import { alpha, colors, finish, focusRing, motion, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, toneColor, toneTint, type Tone, wholeRows } from "./theme";
 import { buttonGlyph, buttonLabel, buttonLook, type ButtonLookOptions, type ButtonSize, roundButtonGlyph, roundButtonLook } from "./look/button";
-import { pressSink } from "./look/press";
+import { pressFade, pressTransition } from "./look/press";
 import { switchLook } from "./look/switch";
 import { play } from "./sound";
-import { backdrop, sheetGrabber, sheetPanel, tooltipLook, tooltipNote, tooltipText } from "./look/overlay";
+import { backdrop, sheetGrabber, sheetPanel } from "./look/overlay";
 import { density, sectionSurface } from "./look/surface";
 import { progressFill, progressGlide, progressRail, progressRemaining } from "./look/meter";
 
@@ -66,16 +65,13 @@ export function bindRefresh(refresh: () => void): string | null {
 }
 
 /**
- * A pressable that sinks a little while pressed and eases back, natively
- * (`pressSink`: its `activeStyle`, none with reduced motion), so no press
- * waits for JS.
+ * A pressable that lightens while pressed and eases back, natively
+ * (`pressFade`: its `activeStyle`), so no press waits for JS.
  */
 export function Press(props: {
   onPress?: () => void;
   onLongPress?: () => void;
   disabled?: boolean;
-  /** How far it shrinks (default 0.97). */
-  scale?: number;
   style?: ViewStyle;
   role?: "button" | "tab" | "switch" | "link";
   accessibilityLabel?: string;
@@ -92,12 +88,12 @@ export function Press(props: {
       onLongPress={props.onLongPress}
       disabled={props.disabled}
       hoverStyle={props.disabled ? undefined : (props.hoverStyle ?? { opacity: 0.86 })}
-      activeStyle={props.disabled ? undefined : pressSink(props.scale).activeStyle}
+      activeStyle={props.disabled ? undefined : pressFade}
       role={props.role ?? "button"}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityState={props.accessibilityState}
       hitSlop={props.hitSlop}
-      style={[props.style ?? null, { ...pressSink().transition, opacity: props.disabled ? 0.4 : 1 }]}
+      style={[props.style ?? null, { ...pressTransition(), opacity: props.disabled ? 0.4 : 1 }]}
       focusVisibleStyle={focusRing()}
     >
       {props.children}
@@ -106,16 +102,14 @@ export function Press(props: {
 }
 
 /**
- * `Press`'s feedback for a `Tab` of `nsh/base`: it sinks a little while
- * pressed and eases back (`pressSink`), and takes presses 4 pt around it
+ * `Press`'s feedback for a `Tab` of `nsh/base`: it lightens while
+ * pressed and eases back (`pressFade`), and takes presses 4 pt around it
  * without taking more room (a hit slop). Spread `style` and `activeStyle`
  * into the tab's.
  */
 export const tabPress = {
-  style: { margin: -4, padding: 4, ...pressSink().transition },
-  get activeStyle(): ViewStyle {
-    return pressSink().activeStyle;
-  },
+  style: { margin: -4, padding: 4, ...pressTransition() },
+  activeStyle: pressFade,
 } satisfies { style: ViewStyle; activeStyle: ViewStyle };
 
 /**
@@ -390,7 +384,7 @@ export function Stat(props: { label: string; value: string; tone?: Tone; width?:
           color: props.tone ? toneColor(props.tone) : colors.text,
           fontVariant: ["tabular-nums"],
           numberOfLines: props.truncate ? 1 : undefined,
-          paddingRight: props.truncate && !terminal ? 8 : undefined,
+          paddingEnd: props.truncate && !terminal ? 8 : undefined,
         }}
       >
         {props.value}
@@ -477,7 +471,7 @@ export function Spinner(props: { size: number; tint: string }) {
  * (in the terminal, `ghostFill`'s faint band), `danger` a destructive
  * action: the danger tone's tint, edge and text on the raised finish's
  * drop, as quiet as `secondary`. Under the pointer a raised button
- * lightens; pressed it sinks (an inner shade, and 3% smaller, natively:
+ * lightens; pressed it takes an inner shade and keeps its size (natively:
  * `activeStyle`). `busy` puts a spinner in the icon's place and takes no
  * presses; a new icon or the spinner grows in. Its width follows the label
  * at once: a layout animation would move every frame of the update,
@@ -637,7 +631,8 @@ export function Toggle(props: { value: boolean; onChange: (value: boolean) => vo
       // track), without taking more room.
       style={{ margin: -8, padding: 8 }}
       trackClass={look.trackClass}
-          trackStyle={look.trackStyle}
+      thumbClass={look.thumbClass}
+      trackStyle={look.trackStyle}
       thumbStyle={look.thumbStyle}
     />
   );
@@ -691,38 +686,4 @@ export function Sheet(props: { open: boolean; onClose: () => void; children: JSX
 }
 
 export { Icon, IconLabel, type IconName } from "./icons";
-
-/**
- * A short text as an element's `tooltip`: a `Tooltip` of `nsh/base` in a
- * small bubble of the theme's `popover` tokens (`tooltipLook`) that comes in with `popIn`
- * from its side (`placement`, default above), with the keys of a
- * `shortcut` after the text. In the terminal the tooltip is a line of the
- * status line: the text and its keys, no bubble.
- */
-export function Tip(props: { label: string; shortcut?: string; placement?: PopupSide; delay?: number }) {
-  if (terminal) {
-    return (
-      <Tooltip delay={props.delay}>
-        <View style={{ flexDirection: "row", gap: TERMINAL_COLUMN, paddingHorizontal: TERMINAL_COLUMN }}>
-          <Text class="text-foreground">{props.label}</Text>
-          <If when={props.shortcut}>
-            <Text class="text-muted-foreground">{props.shortcut}</Text>
-          </If>
-        </View>
-      </Tooltip>
-    );
-  }
-  const presence = createPresence(props.placement ?? "top");
-  return (
-    <Tooltip placement={props.placement} delay={props.delay} onOpen={presence.show} onClose={presence.hide}>
-      <View class={tooltipLook().class} style={presence.style}>
-        <Text class={tooltipText}>{props.label}</Text>
-        <If when={props.shortcut}>
-          <Text class={tooltipNote} style={{ fontVariant: ["tabular-nums"] }}>
-            {props.shortcut}
-          </Text>
-        </If>
-      </View>
-    </Tooltip>
-  );
-}
+export { Tip } from "./tip";

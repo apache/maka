@@ -53,10 +53,8 @@ runs:
       with:
         node-version: "26"
         package-manager-cache: false
-    - name: Update Rust
+    - uses: ./.github/actions/setup-forge
       if: inputs.role != 'replay'
-      shell: bash
-      run: rustup update stable --no-self-update
     - name: Select Rust tools
       id: tools
       shell: bash
@@ -155,10 +153,6 @@ runs:
           !target/**/deps/*.exe
         key: ${{ steps.keys.outputs.compiled }}
         restore-keys: ${{ steps.keys.outputs.compiled_prefix }}
-    - name: Stabilize third-party timestamps on exact cache hit
-      if: inputs.compile == 'true' && inputs.workspace == 'root' && steps.compiled.outputs.cache-hit == 'true'
-      shell: bash
-      run: node scripts/ci/setup.mjs stamp-third-party
     - name: Clean vendored third-party outputs on fallback restore
       if: inputs.compile == 'true' && inputs.workspace == 'root' && steps.compiled.outputs.cache-hit != 'true'
       shell: bash
@@ -181,3 +175,7 @@ runs:
       run: |
         npm install --global --no-audit --no-fund npm@latest
         node scripts/setup.mjs
+    - name: Stabilize third-party timestamps on exact cache hit
+      if: inputs.compile == 'true' && inputs.workspace == 'root' && steps.compiled.outputs.cache-hit == 'true'
+      shell: bash
+      run: node scripts/ci/setup.mjs stamp-third-party

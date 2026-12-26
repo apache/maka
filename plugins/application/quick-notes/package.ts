@@ -36,6 +36,7 @@ export default localizePackage({
       },
       contributions: {
         tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        todos: { kind: 'view', contract: 'maka.quick-launcher.tool' },
       },
     },
   },

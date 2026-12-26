@@ -4,6 +4,17 @@
 //! composition shown at the caret. Offsets are bytes of the UTF-8 text,
 //! always on character boundaries; JS sees UTF-16 units (converted by the
 //! helpers at the end).
+//!
+//! The text may be a password, so the model zeroes the text it lets go
+//! (a replaced or edited text, the history's snapshots, everything when it
+//! is dropped) instead of leaving it in memory the allocator hands out
+//! again.
+
+use std::{
+    mem::MaybeUninit,
+    ops::Range,
+    sync::atomic::{Ordering, compiler_fence},
+};
 
 /// How far a caret movement or a deletion goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +40,12 @@ struct Snapshot {
     text: String,
     anchor: usize,
     caret: usize,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        zero(&mut self.text);
+    }
 }
 
 /// Text an input method is composing, shown at the caret until it is
@@ -77,6 +94,15 @@ pub struct Model {
     pub composition: Option<Composition>,
 }
 
+impl Drop for Model {
+    fn drop(&mut self) {
+        zero(&mut self.text);
+        if let Some(c) = &mut self.composition {
+            zero(&mut c.text);
+        }
+    }
+}
+
 impl Model {
     /// The text.
     pub fn text(&self) -> &str {
@@ -119,7 +145,7 @@ impl Model {
         } else {
             floor(text, self.caret.min(text.len()))
         };
-        self.text.clear();
+        zero(&mut self.text);
         self.text.push_str(text);
         self.anchor = caret;
         self.caret = caret;
@@ -218,7 +244,7 @@ impl Model {
         } else {
             EditKind::Other
         });
-        self.text.replace_range(s..e, fit);
+        self.replace(s..e, fit);
         let caret = s + fit.len();
         self.anchor = caret;
         self.caret = caret;
@@ -249,7 +275,7 @@ impl Model {
         } else {
             EditKind::Other
         });
-        self.text.replace_range(s..e, "");
+        self.replace(s..e, "");
         self.anchor = s;
         self.caret = s;
         true
@@ -280,8 +306,30 @@ impl Model {
         true
     }
 
-    fn restore(&mut self, snap: Snapshot) {
-        self.text = snap.text;
+    /// Replaces `range` of the text with `with`. A text that outgrows its
+    /// allocation moves to a larger one and the old one is zeroed; bytes a
+    /// shorter text no longer covers are zeroed too.
+    fn replace(&mut self, range: Range<usize>, with: &str) {
+        let old = self.text.len();
+        let new = old - range.len() + with.len();
+        if new > self.text.capacity() {
+            let mut grown = String::with_capacity(new.max(2 * self.text.capacity()));
+            grown.push_str(&self.text);
+            zero(&mut self.text);
+            self.text = grown;
+        }
+        self.text.replace_range(range, with);
+        if new < old {
+            // SAFETY: only the spare capacity past the text's length is
+            // written; the text's bytes stay as they are.
+            let spare = unsafe { self.text.as_mut_vec() }.spare_capacity_mut();
+            zero_bytes(&mut spare[..old - new]);
+        }
+    }
+
+    fn restore(&mut self, mut snap: Snapshot) {
+        zero(&mut self.text);
+        self.text = std::mem::take(&mut snap.text);
         self.anchor = snap.anchor;
         self.caret = snap.caret;
         self.last = None;
@@ -293,13 +341,18 @@ impl Model {
         word_at(&self.text, at)
     }
 
-    /// The line (between line breaks) at `at`, for triple clicks.
+    /// The line (between line breaks) at `at`, for triple clicks. A line
+    /// ending with CRLF ends before its `\r`, so a selection never splits
+    /// the line break (typing over it would leave a bare `\n`).
     pub fn line_at(&self, at: usize) -> (usize, usize) {
-        let at = at.min(self.text.len());
+        let at = floor(&self.text, at);
         let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
-        let end = self.text[at..]
+        let mut end = self.text[at..]
             .find('\n')
             .map_or(self.text.len(), |i| at + i);
+        if end > start && self.text[..end].ends_with('\r') && self.text[end..].starts_with('\n') {
+            end -= 1;
+        }
         (start, end)
     }
 
@@ -320,18 +373,11 @@ impl Model {
     /// The UTF-16 offset in the shown text (`secure`: one bullet per
     /// character) of text offset `at`.
     pub fn to_display(&self, at: usize, secure: bool) -> u32 {
-        let units = |s: &str| {
-            if secure {
-                s.chars().count()
-            } else {
-                utf16_len(s)
-            }
-        };
-        let mut u = units(&self.text[..at.min(self.text.len())]);
+        let mut u = display_units(&self.text[..floor(&self.text, at)], secure);
         if let Some(c) = &self.composition
             && at > self.caret
         {
-            u += units(&c.text);
+            u += display_units(&c.text, secure);
         }
         u as u32
     }
@@ -345,11 +391,7 @@ impl Model {
         };
         let mut u = u as usize;
         if let Some((at, text)) = comp {
-            let len = if secure {
-                text.chars().count()
-            } else {
-                utf16_len(text)
-            };
+            let len = display_units(text, secure);
             if u >= at as usize + len {
                 u -= len;
             } else if u > at as usize {
@@ -371,9 +413,42 @@ impl Model {
     pub fn display_caret(&self, secure: bool) -> u32 {
         let base = self.to_display(self.caret, secure);
         match &self.composition {
-            Some(c) => base + utf16_len(&c.text[..c.cursor.min(c.text.len())]) as u32,
+            Some(c) => {
+                let prefix = &c.text[..floor(&c.text, c.cursor)];
+                base + display_units(prefix, secure) as u32
+            }
             None => base,
         }
+    }
+}
+
+/// Empties `text` and writes zeros over its whole allocation, which it
+/// keeps. The writes are volatile, so that they are not left out as
+/// stores to memory that is about to be freed.
+fn zero(text: &mut String) {
+    // SAFETY: the length is 0 before anything is written, so no byte of the
+    // text is left that zeros could make invalid UTF-8.
+    let bytes = unsafe { text.as_mut_vec() };
+    bytes.clear();
+    zero_bytes(bytes.spare_capacity_mut());
+}
+
+/// Writes zeros over `bytes` with volatile writes.
+fn zero_bytes(bytes: &mut [MaybeUninit<u8>]) {
+    for b in bytes {
+        // SAFETY: `b` is a valid, aligned byte of the allocation.
+        unsafe { std::ptr::write_volatile(b, MaybeUninit::new(0)) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Length of `s` in shown units (`secure`: one bullet per character,
+/// otherwise UTF-16 code units).
+fn display_units(s: &str, secure: bool) -> usize {
+    if secure {
+        s.chars().count()
+    } else {
+        utf16_len(s)
     }
 }
 
@@ -409,6 +484,7 @@ fn extends(c: char) -> bool {
         | 0x3099..=0x309A
         | 0xFE00..=0xFE0F
         | 0xFE20..=0xFE2F
+        | 0xFF9E..=0xFF9F
         | 0x1F3FB..=0x1F3FF
         | 0xE0020..=0xE007F
         | 0xE0100..=0xE01EF)
@@ -424,6 +500,9 @@ pub fn next_cluster(s: &str, at: usize) -> usize {
     let Some((_, first)) = chars.next() else {
         return s.len();
     };
+    if first.is_control() {
+        return at + first.len_utf8();
+    }
     let mut prev = first;
     // Two regional indicators make one flag.
     let mut flag = regional(first);
@@ -496,7 +575,8 @@ fn class_at(s: &str, at: usize, c: char) -> Class {
 }
 
 /// CJK ideographs, kana and Hangul: a run of them is one word (Windows'
-/// editors have no dictionary either).
+/// editors have no dictionary either) where the platform has no segmenter
+/// (`crate::words`).
 fn is_ideograph(c: char) -> bool {
     matches!(c as u32,
         0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
@@ -564,6 +644,10 @@ pub fn word_at(s: &str, at: usize) -> (usize, usize) {
         // At the end of its line, or on the empty line past a trailing
         // line break (`probe` is the break before it then).
         return (at, at);
+    }
+    // Chinese or Japanese: the platform's dictionary word there, if any.
+    if let Some(word) = crate::words::spaceless_word_at(s, probe) {
+        return (word.start, word.end);
     }
     let kind = class_at(s, probe, c);
     let mut start = probe;
@@ -673,6 +757,18 @@ mod tests {
         assert_eq!(utf16_to_byte(s, 3), 5);
         assert_eq!(utf16_to_byte(s, 4), 6);
         assert_eq!(utf16_to_byte(s, 99), 6);
+    }
+
+    /// An offset inside a character is read as its start, as everywhere.
+    #[test]
+    fn offsets_inside_a_character_are_its_start() {
+        let m = model("é\n中文");
+        assert_eq!(m.line_at(1), m.line_at(0));
+        assert_eq!(m.line_at(5), (3, 9));
+        assert_eq!(m.to_display(1, false), 0);
+        assert_eq!(m.to_display(4, false), 2);
+        assert_eq!(m.to_display(8, true), 3);
+        assert_eq!(m.to_display(99, false), 4);
     }
 
     #[test]
@@ -818,6 +914,12 @@ mod tests {
         let s = "e\u{301}x";
         assert_eq!(next_cluster(s, 0), 3);
         assert_eq!(prev_cluster(s, 3), 0);
+        let kana = "ｶﾞ";
+        assert_eq!(next_cluster(kana, 0), kana.len());
+        assert_eq!(prev_cluster(kana, kana.len()), 0);
+        let line = "a\nﾞ";
+        assert_eq!(next_cluster(line, 1), 2);
+        assert_eq!(prev_cluster(line, line.len()), 2);
         let family = "a👨\u{200D}👩\u{200D}👧b";
         let end = family.len() - 1;
         assert_eq!(next_cluster(family, 1), end);
@@ -901,6 +1003,20 @@ mod tests {
     }
 
     #[test]
+    fn a_triple_clicked_line_leaves_its_crlf_out() {
+        let m = model("first\r\nsecond\r\nthird");
+        assert_eq!(m.line_at(2), (0, 5));
+        // On the `\r` itself: still its line, without the line break.
+        assert_eq!(m.line_at(5), (0, 5));
+        assert_eq!(m.line_at(9), (7, 13));
+        assert_eq!(m.line_at(16), (15, 20));
+        // A lone `\r` is not a line break and stays in its line.
+        let m = model("a\rb\nc\r");
+        assert_eq!(m.line_at(0), (0, 3));
+        assert_eq!(m.line_at(5), (4, 6));
+    }
+
+    #[test]
     fn composition_display() {
         let mut m = model("ab");
         m.move_to(1, false);
@@ -925,10 +1041,141 @@ mod tests {
     }
 
     #[test]
+    fn secure_composition_caret_counts_characters() {
+        let mut m = model("a😀b");
+        m.move_to(1, false);
+        m.composition = Some(Composition {
+            text: "😀x".into(),
+            cursor: 4,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 2);
+        assert_eq!(m.display_caret(false), 3);
+
+        // Caret after a non-BMP character in the model text and at the end of
+        // the composition.
+        m.move_to(5, false);
+        m.composition = Some(Composition {
+            text: "😀x".into(),
+            cursor: 5,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 4);
+        assert_eq!(m.display_caret(false), 6);
+    }
+
+    #[test]
+    fn composition_caret_aligns_and_clamps_cursor() {
+        let mut m = model("a😀b");
+        m.move_to(1, false);
+        // Cursor inside a multi-byte character floors to its start boundary.
+        m.composition = Some(Composition {
+            text: "😀x".into(),
+            cursor: 2,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 1);
+        assert_eq!(m.display_caret(false), 1);
+
+        // Cursor inside a trailing multi-byte character keeps the preceding prefix.
+        m.composition = Some(Composition {
+            text: "😀🎉".into(),
+            cursor: 6,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 2);
+        assert_eq!(m.display_caret(false), 3);
+
+        // Out-of-bounds cursor clamps to the end of the composition.
+        m.composition = Some(Composition {
+            text: "😀x".into(),
+            cursor: 99,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 3);
+        assert_eq!(m.display_caret(false), 4);
+    }
+
+    #[test]
     fn paste_normalization() {
         assert_eq!(pasted("a\r\nb\r\n", true), "a\nb\n");
         assert_eq!(pasted("a\r\nb\r\n", false), "a b");
         assert_eq!(key_of("\n"), "Enter");
         assert_eq!(key_of("x"), "x");
+    }
+
+    /// The first `n` bytes past `text`'s end, which the model zeroed.
+    fn vacated(text: &mut String, n: usize) -> Vec<u8> {
+        // SAFETY: only the spare capacity is read, and only bytes the model
+        // wrote zeros over.
+        let spare = unsafe { text.as_mut_vec() }.spare_capacity_mut();
+        spare[..n]
+            .iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect()
+    }
+
+    #[test]
+    fn zero_overwrites_the_whole_allocation() {
+        let mut s = String::with_capacity(16);
+        s.push_str("hunter2");
+        zero(&mut s);
+        assert!(s.is_empty());
+        assert!(s.capacity() >= 16);
+        assert_eq!(vacated(&mut s, 16), [0; 16]);
+    }
+
+    #[test]
+    fn edits_zero_the_text_they_let_go() {
+        // Deleting everything.
+        let mut m = model("hunter2");
+        m.select_all();
+        assert!(m.delete(Unit::Char, false));
+        assert_eq!(m.text(), "");
+        assert_eq!(vacated(&mut m.text, 7), [0; 7]);
+
+        // Deleting in the middle moves the tail; the byte it left is zeroed.
+        let mut m = model("pass word");
+        m.select(4, 5);
+        assert!(m.delete(Unit::Char, false));
+        assert_eq!(m.text(), "password");
+        assert_eq!(vacated(&mut m.text, 1), [0]);
+
+        // Typing over a longer selection.
+        let mut m = model("secret");
+        m.select_all();
+        assert_eq!(m.insert("x", None).as_deref(), Some("x"));
+        assert_eq!(m.text(), "x");
+        assert_eq!(vacated(&mut m.text, 5), [0; 5]);
+
+        // A value from JS replaces the text in the same allocation.
+        let mut m = model("correct horse");
+        m.set_text("ok");
+        assert_eq!(m.text(), "ok");
+        assert_eq!(vacated(&mut m.text, 11), [0; 11]);
+
+        // Undo brings back a longer text; redo the shorter one again.
+        let mut m = model("");
+        for c in "abcdef".chars() {
+            m.insert(&c.to_string(), None);
+        }
+        m.select_all();
+        m.delete(Unit::Char, false);
+        assert!(m.undo());
+        assert_eq!(m.text(), "abcdef");
+        assert!(m.redo());
+        assert_eq!(m.text(), "");
+    }
+
+    #[test]
+    fn growing_text_moves_to_a_larger_allocation() {
+        let mut m = model("ab");
+        let long = "c".repeat(m.text.capacity() * 3);
+        m.move_to(1, false);
+        assert!(m.insert(&long, None).is_some());
+        assert_eq!(m.text(), format!("a{long}b"));
+        assert_eq!(m.caret(), 1 + long.len());
+        assert!(m.undo());
+        assert_eq!(m.text(), "ab");
     }
 }

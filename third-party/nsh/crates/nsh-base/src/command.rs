@@ -234,10 +234,10 @@ impl Index {
         let folded = items
             .iter()
             .map(|item| {
-                let mut text = item.label.to_lowercase();
+                let mut text = crate::fold::fold(&item.label);
                 for keyword in &item.keywords {
                     text.push('\n');
-                    text.push_str(&keyword.to_lowercase());
+                    crate::fold::push(&mut text, keyword);
                 }
                 text.into_boxed_str()
             })
@@ -379,7 +379,7 @@ impl Shown {
         Self::new(
             items,
             &index,
-            &matching(&index, &query.trim().to_lowercase(), None),
+            &matching(&index, &crate::fold::fold(query.trim()), None),
             separators,
         )
     }
@@ -868,7 +868,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         let index = index.get().0;
         let filters = props.searchable.get() && props.filterable.get();
         let query = if filters {
-            query_of(props.query, own_query).trim().to_lowercase()
+            crate::fold::fold(query_of(props.query, own_query).trim())
         } else {
             String::new()
         };
@@ -1069,6 +1069,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
                                 .unwrap_or_default()
                         })
                         .auto_focus(props.auto_focus)
+                        .auto_correct(false)
                         // A touch keyboard's return key chooses and keeps
                         // the field for the next query.
                         .submit_behavior(SubmitBehavior::Submit)
@@ -1095,9 +1096,17 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         move || crate::terminal::is_terminal() && props.searchable.get(),
         crate::terminal::rule_line,
     );
-    // The field went: its focus too.
+    // The field went, or the root stopped being a focus stop: its focus
+    // goes too.
     effect(move || {
-        if !props.searchable.get() {
+        if props.searchable.get() {
+            untracked(|| {
+                if root_focused.get() {
+                    root_focused.set(false);
+                    root.blur();
+                }
+            });
+        } else {
             untracked(|| field_focused.set(false));
         }
     });
@@ -1149,7 +1158,11 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     view()
         .element_ref(&root)
         .focusable(move || !props.searchable.get())
-        .on_focus(move || root_focused.set(true))
+        .on_focus(move || {
+            if !props.searchable.get_untracked() {
+                root_focused.set(true);
+            }
+        })
         .on_blur(move || root_focused.set(false))
         .child(props.header.place(|e| e))
         .child(search)

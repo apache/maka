@@ -36,6 +36,8 @@
 //! focused field scrolls, and the frame clock.
 
 #[doc(hidden)]
+pub mod handoff;
+#[doc(hidden)]
 pub mod wheel_glide;
 
 use std::f32::consts::PI;
@@ -153,8 +155,8 @@ enum Phase {
     Thumb { start: f32 },
     /// Wheel or touchpad input: the last at `last` (ms), `total` points
     /// so far; `gesture` for touchpads (begin / end), not mouse wheels.
-    /// A `smoothWheel` view's notches glide (`glide`, [`wheel_glide`]) to
-    /// `raw`, where they point; otherwise `raw` is where the view is.
+    /// A `smoothWheel` or `wheelMomentum` view's notches glide (`glide`,
+    /// [`wheel_glide`]) to `raw`, where they point; otherwise `raw` is where the view is.
     Wheel {
         last: f64,
         total: f32,
@@ -490,6 +492,67 @@ fn span(viewport: f32, total: f32, offset: f32, before: f32, after: f32) -> Opti
     Some((before + INDICATOR_MARGIN + (track - len) * t, len))
 }
 
+/// How strongly the content fades at an edge of a scroll view with a
+/// fading edge `length` long ([`crate::ScrollBehavior::fading_edge`]),
+/// `beyond` points of content lying past that edge: 0 with none (the end
+/// it has reached), growing to 1 once `beyond` reaches `length`, as
+/// Android's fading edges grow in. Every platform fades by it, so the
+/// fade looks the same wherever it is drawn.
+pub fn fading_edge_strength(length: Points, beyond: Points) -> f32 {
+    if length.0 <= 0.0 {
+        return 0.0;
+    }
+    (beyond.0 / length.0).clamp(0.0, 1.0)
+}
+
+/// The fade at one end of a scroll view's axis
+/// ([`fading_edges`]): the content's opacity runs from `1 - strength` at
+/// the edge to full `length` points in.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EdgeFade {
+    /// How far in from the edge the content reaches full opacity.
+    pub length: Points,
+    /// How strong the fade is (0: none, 1: the content is clear at the
+    /// edge).
+    pub strength: f32,
+}
+
+impl EdgeFade {
+    /// The content's opacity at the edge itself.
+    pub fn edge_opacity(&self) -> f32 {
+        1.0 - self.strength
+    }
+
+    /// Whether it draws anything.
+    pub fn is_visible(&self) -> bool {
+        self.length.0 > 0.0 && self.strength > 0.0
+    }
+}
+
+/// The fades at the start (top / left) and the end (bottom / right) of a
+/// scroll view's axis, `viewport` long, over content `total` long scrolled
+/// to `offset` (an overscroll counts as nothing beyond that end). A
+/// length is held to half the viewport, so the two fades never overlap.
+pub fn fading_edges(
+    fade: crate::FadingEdge,
+    viewport: Points,
+    total: Points,
+    offset: Points,
+) -> (EdgeFade, EdgeFade) {
+    let half = Points((viewport.0 / 2.0).max(0.0));
+    let max = (total.0 - viewport.0).max(0.0);
+    let before = Points(offset.0.clamp(0.0, max));
+    let after = Points((max - offset.0).clamp(0.0, max));
+    let end = |length: Points, beyond: Points| {
+        let length = length.max(Points::ZERO).min(half);
+        EdgeFade {
+            length,
+            strength: fading_edge_strength(length, beyond),
+        }
+    };
+    (end(fade.start, before), end(fade.end, after))
+}
+
 /// Where along its `travel` the thumb of a view scrolled to `offset` of
 /// `range` is: the inverse of [`thumb_scroll`], held to the travel (an
 /// overscroll leaves it at an end).
@@ -508,6 +571,35 @@ pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
         Points(d.0 * range.0 / travel.0)
     } else {
         Points(0.0)
+    }
+}
+
+/// The visible part's right and bottom edges in a view of `size`, or
+/// `None` when none of it is visible.
+pub fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(Points, Points)> {
+    let left = visible.origin.x.0.max(0.0);
+    let top = visible.origin.y.0.max(0.0);
+    let right = (visible.origin.x.0 + visible.size.width.0).min(size.width.0);
+    let bottom = (visible.origin.y.0 + visible.size.height.0).min(size.height.0);
+    (right > left && bottom > top).then_some((Points(right), Points(bottom)))
+}
+
+/// Additional shift that moves a pinned built-in scroll bar (laid out as
+/// large as its scroll view) so its trailing edge sits on the visible part's
+/// bottom (`horizontal`) or right edge. Zero when unclipped or completely
+/// outside the visible region.
+pub fn visible_bar_shift(
+    size: Size<Points>,
+    visible: Bounds<Points>,
+    horizontal: bool,
+) -> Point<Points> {
+    let Some((right, bottom)) = visible_edges(size, visible) else {
+        return Point::default();
+    };
+    if horizontal {
+        point(Points(0.0), bottom - size.height)
+    } else {
+        point(right - size.width, Points(0.0))
     }
 }
 
@@ -836,17 +928,6 @@ impl ScrollState {
         Some((rect, Points(travel)))
     }
 
-    /// The visible part's right and bottom edges in a view of `size`, or
-    /// `None` when none of it is visible.
-    fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(f32, f32)> {
-        let (w, h) = (size.width.0, size.height.0);
-        let left = visible.origin.x.0.max(0.0);
-        let top = visible.origin.y.0.max(0.0);
-        let right = (visible.origin.x.0 + visible.size.width.0).min(w);
-        let bottom = (visible.origin.y.0 + visible.size.height.0).min(h);
-        (right > left && bottom > top).then_some((right, bottom))
-    }
-
     fn thumb_f(
         &self,
         size: Size<Points>,
@@ -859,7 +940,8 @@ impl ScrollState {
         }
         let thick = INDICATOR_THICK.0;
         let (w, h) = (size.width.0, size.height.0);
-        let (right, bottom) = Self::visible_edges(size, visible)?;
+        let (right, bottom) = visible_edges(size, visible)?;
+        let (right, bottom) = (right.0, bottom.0);
         let inset = self.behavior.content_inset;
         let bar = self.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
         // Along the axis, from where the offset counts (the right of a
@@ -937,9 +1019,10 @@ impl ScrollState {
         let Some((rect, _)) = self.thumb_f(size, visible) else {
             return false;
         };
-        let Some((right, bottom)) = Self::visible_edges(size, visible) else {
+        let Some((right, bottom)) = visible_edges(size, visible) else {
             return false;
         };
+        let (right, bottom) = (right.0, bottom.0);
         // The edge the indicator runs along, moved in by its inset.
         let bar = self.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
         let (along, across, start, len, edge) = if self.horizontal {
@@ -2012,6 +2095,21 @@ pub fn pinch_end(host: &impl ScrollHost, at: Point<Points>) {
 
 // Drags.
 
+/// A pointer went down in the scroll view: a running glide or snap after
+/// a fling stops where it is, as a finger catches one on iOS. Whether it
+/// caught one.
+pub fn catch(host: &impl ScrollHost) -> bool {
+    let moving = matches!(
+        phase(host),
+        Phase::Glide { .. } | Phase::Animate { momentum: true, .. }
+    );
+    if moving {
+        interrupt(host);
+        emit(host, EventKind::ScrollEnd);
+    }
+    moving
+}
+
 /// A finger or pen drag starts scrolling the view (the mouse never drags
 /// content).
 pub fn drag_begin(host: &impl ScrollHost) {
@@ -2236,25 +2334,27 @@ pub fn wheel_begin(host: &impl ScrollHost) {
 /// Scrolls the view by `delta` (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub fn wheel(host: &impl ScrollHost, delta: Point<Points>) {
-    wheel_by(host, delta, false);
+    wheel_by(host, delta, None);
 }
 
 /// A mouse wheel's notch of `delta` on a view that [`smooth_wheel`]s: it
 /// glides there as Chromium's does ([`wheel_glide`]), and a notch during
 /// the glide moves where it goes on from where the last one pointed, at the
-/// speed it has, so a run of notches is one motion. It settles as
-/// [`wheel`] does.
+/// speed it has, so a run of notches is one motion; with momentum where the
+/// view has it (`wheelMomentum`), by how many `notches` the wheel turned
+/// and when. It settles as [`wheel`] does.
 #[doc(hidden)]
-pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>) {
-    wheel_by(host, delta, true);
+pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>, notches: wheel_glide::Notches) {
+    wheel_by(host, delta, Some(notches));
 }
 
-/// Whether a mouse wheel's notches glide on the view (`smoothWheel`): not
-/// where they step through snap points or pages, or zoom.
+/// Whether a mouse wheel's notches glide on the view (`smoothWheel`,
+/// `wheelMomentum`): not where they step through snap points or pages, or zoom.
 #[doc(hidden)]
 pub fn smooth_wheel(host: &impl ScrollHost) -> bool {
     host.scroll(|s, _| {
-        s.behavior.smooth_wheel && !s.zooms() && !s.behavior.snaps() && !s.behavior.paging
+        let b = &s.behavior;
+        (b.smooth_wheel || b.wheel_momentum) && !s.zooms() && !b.snaps() && !b.paging
     })
     .unwrap_or(false)
 }
@@ -2282,7 +2382,7 @@ pub fn wheel_line(
     point(axis(delta.x, line.x), axis(delta.y, line.y))
 }
 
-fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
+fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, notches: Option<wheel_glide::Notches>) {
     let (dx, dy) = (delta.x.0, delta.y.0);
     if !enabled(host) {
         return;
@@ -2300,9 +2400,10 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
             (false, 0.0, None)
         }
     };
-    let smooth = smooth && !gesture;
+    let notches = notches.filter(|_| !gesture);
+    let smooth = notches.is_some();
     let now = host.now();
-    let Some((pos, to, total)) = host.scroll(|s, size| {
+    let Some((to, total, glide)) = host.scroll(|s, size| {
         let (min, max) = s.range(size);
         let d = if s.zooms() {
             Offset::new(dx, dy)
@@ -2314,31 +2415,45 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
             // Vertical wheels scroll horizontal views too.
             Offset::new(dy, 0.0)
         };
+        let total = total + d.along(s.horizontal);
         let pos = s.pos();
+        // Past an edge (the refresh space) wheels only move back.
+        let stop = |from: Offset, d: Offset| {
+            let one =
+                |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
+            Offset::new(
+                one(from.x, d.x, min.x, max.x),
+                one(from.y, d.y, min.y, max.y),
+            )
+        };
+        if let Some(notches) = notches
+            && s.behavior.wheel_momentum
+        {
+            let (glide, to) = wheel_glide::Glide::notch(
+                last.map(|(raw, glide)| (glide, raw.into())),
+                pos.into(),
+                d.into(),
+                notches,
+                now,
+                |from, d| stop(from.into(), d.into()).into(),
+            );
+            return (to.into(), total, glide);
+        }
         // A smooth wheel's notches add up from where the last one pointed,
         // not from where its glide has got to.
         let from = match last {
             Some((raw, _)) if smooth => raw,
             _ => pos,
         };
-        // Past an edge (the refresh space) wheels only move back.
-        let one =
-            |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
-        (
-            pos,
-            Offset::new(
-                one(from.x, d.x, min.x, max.x),
-                one(from.y, d.y, min.y, max.y),
-            ),
-            total + d.along(s.horizontal),
-        )
+        let to = stop(from, d);
+        let glide = match last {
+            _ if !smooth => wheel_glide::Glide::default(),
+            Some((raw, g)) if now < g.end() => g.retargeted(raw.into(), to.into(), now),
+            _ => wheel_glide::Glide::new(pos.into(), to.into(), now),
+        };
+        (to, total, glide)
     }) else {
         return;
-    };
-    let glide = match last {
-        _ if !smooth => wheel_glide::Glide::default(),
-        Some((raw, g)) if now < g.end() => g.retargeted(raw.into(), to.into(), now),
-        _ => wheel_glide::Glide::new(pos.into(), to.into(), now),
     };
     set_phase(
         host,
@@ -2675,6 +2790,42 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
     Points(to - base)
 }
 
+/// How far inside a viewport's edges a drag and drop starts scrolling it
+/// on its own ([`edge_speed`]), so that it scrolls in a window filling the
+/// screen, where the pointer cannot leave the viewport.
+pub(crate) const AUTOSCROLL_INNER_ZONE: Points = Points(16.0);
+/// Points scrolled per period at the edge.
+const AUTOSCROLL_MIN_SPEED: f32 = 12.0;
+/// Points scrolled per period at the end of the ramp.
+const AUTOSCROLL_MAX_SPEED: f32 = 64.0;
+/// How far past the inner zone the speed ramps up to its most.
+const AUTOSCROLL_OUTER_RAMP: f32 = 80.0;
+
+/// How far a drag at `position` along an axis of a viewport `length` long
+/// scrolls it per period (about a frame): toward the end past `length -
+/// inner`, toward the start before `inner`, faster the farther out (none
+/// inside): what a drag and drop held near a scroll view's edge moves it
+/// (`core/drag.rs`). `nsh-base`'s editors keep their own ramp for a
+/// selection dragged past their edge.
+pub(crate) fn edge_speed(position: Points, length: Points, inner: Points) -> Points {
+    if length.0 <= 0.0 {
+        return Points(0.0);
+    }
+    let inner = inner.0.min(length.0 / 4.0);
+    let ramp = |past: f32| {
+        let t = (past / (inner + AUTOSCROLL_OUTER_RAMP)).min(1.0);
+        AUTOSCROLL_MIN_SPEED + t * (AUTOSCROLL_MAX_SPEED - AUTOSCROLL_MIN_SPEED)
+    };
+    let end = length.0 - inner;
+    if position.0 > end {
+        Points(ramp(position.0 - end))
+    } else if position.0 < inner {
+        Points(-ramp(inner - position.0))
+    } else {
+        Points(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2742,6 +2893,27 @@ mod tests {
         fn wake_after(&self, _: u64) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn a_drag_scrolls_faster_the_farther_past_the_edge() {
+        let px = Points;
+        let (min, max) = (AUTOSCROLL_MIN_SPEED, AUTOSCROLL_MAX_SPEED);
+        let (length, inner) = (px(400.0), px(16.0));
+        assert_eq!(edge_speed(px(200.0), length, inner), px(0.0));
+        // In the inner zone: the slowest speed at its start.
+        assert!((edge_speed(px(384.05), length, inner).0 - min).abs() < 0.2);
+        let near = edge_speed(px(410.0), length, inner);
+        let far = edge_speed(px(450.0), length, inner);
+        assert!(near.0 > min && far.0 > near.0);
+        assert_eq!(edge_speed(px(1000.0), length, inner), px(max));
+        assert_eq!(edge_speed(px(-1000.0), length, inner), px(-max));
+        assert!(edge_speed(px(-10.0), length, inner).0 < -min);
+        // Without an inner zone only past the edges.
+        assert_eq!(edge_speed(px(0.0), length, px(0.0)), px(0.0));
+        assert_eq!(edge_speed(px(400.0), length, px(0.0)), px(0.0));
+        assert!(edge_speed(px(-1.0), length, px(0.0)).0 < 0.0);
+        assert_eq!(edge_speed(px(5.0), px(0.0), inner), px(0.0));
     }
 
     #[test]
@@ -3313,6 +3485,32 @@ mod tests {
         // Out of sight: no bar.
         let hidden = Bounds::new(pt(0.0, 2100.0), sz(300.0, 400.0));
         assert!(s.thumb_within(size, hidden).is_none());
+    }
+
+    #[test]
+    fn visible_bar_shift_follows_visible_edge() {
+        let size = sz(300.0, 2000.0);
+        let visible = Bounds::new(pt(0.0, 600.0), sz(300.0, 400.0));
+        assert_eq!(
+            visible_edges(size, visible),
+            Some((Points(300.0), Points(1000.0)))
+        );
+        // Horizontal bar shifts up to the visible bottom (1000 - 2000 = -1000).
+        assert_eq!(visible_bar_shift(size, visible, true), pt(0.0, -1000.0));
+        // Vertical bar shifts left to the visible right when clipped sideways.
+        let side_visible = Bounds::new(pt(50.0, 0.0), sz(150.0, 2000.0));
+        assert_eq!(
+            visible_bar_shift(size, side_visible, false),
+            pt(-100.0, 0.0)
+        );
+        // Unclipped: zero shift.
+        let full = Bounds::new(pt(0.0, 0.0), size);
+        assert_eq!(visible_bar_shift(size, full, true), pt(0.0, 0.0));
+        assert_eq!(visible_bar_shift(size, full, false), pt(0.0, 0.0));
+        // Out of sight: no edges, zero shift.
+        let hidden = Bounds::new(pt(0.0, 2100.0), sz(300.0, 400.0));
+        assert_eq!(visible_edges(size, hidden), None);
+        assert_eq!(visible_bar_shift(size, hidden, true), pt(0.0, 0.0));
     }
 
     #[test]
@@ -4066,14 +4264,14 @@ mod tests {
         smooth.behavior.smooth_wheel = true;
         let host = TestHost::new(smooth);
         assert!(smooth_wheel(&host));
-        wheel_smooth(&host, pt(0.0, 40.0));
+        wheel_smooth(&host, pt(0.0, 40.0), notch(host.now()));
         // It eases there instead of jumping.
         assert_eq!(host.state.borrow().y.0, 0.0);
         frame(&host, 60.0);
         let y = host.state.borrow().y.0;
         assert!(y > 0.0 && y < 40.0, "{y}");
         // A notch during the glide goes on from where the last pointed.
-        wheel_smooth(&host, pt(0.0, 40.0));
+        wheel_smooth(&host, pt(0.0, 40.0), notch(host.now()));
         assert!(matches!(
             host.state.borrow().live.phase,
             Phase::Wheel { gesture: false, raw, .. } if raw.y == 80.0
@@ -4093,6 +4291,63 @@ mod tests {
         assert!(!smooth_wheel(&host));
         let mut paging = scroll_state((300.0, 10_000.0), false);
         paging.behavior.smooth_wheel = true;
+        paging.behavior.paging = true;
+        assert!(!smooth_wheel(&TestHost::new(paging)));
+    }
+
+    /// A whole notch of a mouse wheel at `time` (ms).
+    fn notch(time: f64) -> wheel_glide::Notches {
+        wheel_glide::Notches::new(1.0, time)
+    }
+
+    #[test]
+    fn wheel_momentum_leaves_slow_notches_their_length() {
+        // Ten notches 125 ms apart of a line that grows with the view
+        // (Linux): as far as without it.
+        let mut state = scroll_state((900.0, 50_000.0), false);
+        state.behavior.wheel_momentum = true;
+        let host = TestHost::new(state);
+        let mut now = 0.0;
+        for i in 0..10 {
+            now = f64::from(i) * 125.0;
+            host.tick(now);
+            wheel_smooth(&host, pt(0.0, 86.2), notch(now));
+        }
+        while let Some(next) = deadline(&host, now) {
+            now = next;
+            host.tick(now);
+        }
+        let y = host.state.borrow().y.0;
+        assert!((y - 862.0).abs() < 0.5, "{y}");
+    }
+
+    #[test]
+    fn wheel_momentum_coasts_after_a_fast_run() {
+        let mut state = scroll_state((300.0, 10_000.0), false);
+        state.behavior.wheel_momentum = true;
+        let host = TestHost::new(state);
+        assert!(smooth_wheel(&host));
+        let y = || host.state.borrow().y.0;
+        wheel_smooth(&host, pt(0.0, 20.0), notch(host.now()));
+        host.tick(0.0);
+        // Most of a notch lands in the first frame.
+        assert!((y() - 12.0).abs() < 0.01, "{}", y());
+        for i in 1..10 {
+            host.tick(f64::from(i) * 22.0);
+            wheel_smooth(&host, pt(0.0, 20.0), notch(host.now()));
+        }
+        let mut now = 198.0;
+        host.tick(now);
+        let stopped = y();
+        while let Some(next) = deadline(&host, now) {
+            now = next;
+            host.tick(now);
+        }
+        assert!(y() > stopped + 100.0, "{stopped} {}", y());
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        // Not where notches step through pages.
+        let mut paging = scroll_state((300.0, 10_000.0), false);
+        paging.behavior.wheel_momentum = true;
         paging.behavior.paging = true;
         assert!(!smooth_wheel(&TestHost::new(paging)));
     }
@@ -4395,5 +4650,186 @@ mod tests {
         assert!(!pull.state.borrow().live.refreshing);
         assert!(!pull.events.borrow().contains(&EventKind::Refresh));
         assert_eq!(pull.ticks_started.get(), 1);
+    }
+    #[test]
+    fn fading_edges_grow_in_with_the_content_beyond_them() {
+        let fade = crate::FadingEdge {
+            start: Points(12.0),
+            end: Points(20.0),
+        };
+        // At the top: nothing above, the whole length below.
+        let (top, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(0.0));
+        assert_eq!(top.strength, 0.0);
+        assert!(!top.is_visible());
+        assert_eq!((bottom.length, bottom.strength), (Points(20.0), 1.0));
+        // Six points down: the top fade is half grown in.
+        let (top, _) = fading_edges(fade, Points(100.0), Points(300.0), Points(6.0));
+        assert_eq!(top.strength, 0.5);
+        assert_eq!(top.edge_opacity(), 0.5);
+        // At the end, and overscrolled past it: nothing below.
+        let (_, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(200.0));
+        assert_eq!(bottom.strength, 0.0);
+        let (_, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(230.0));
+        assert_eq!(bottom.strength, 0.0);
+    }
+
+    #[test]
+    fn fading_edges_do_not_fade_content_that_fits() {
+        let (top, bottom) = fading_edges(
+            crate::FadingEdge::both(Points(12.0)),
+            Points(100.0),
+            Points(80.0),
+            Points(0.0),
+        );
+        assert!(!top.is_visible() && !bottom.is_visible());
+    }
+
+    #[test]
+    fn a_fading_edge_is_held_to_half_the_viewport() {
+        let (top, bottom) = fading_edges(
+            crate::FadingEdge::both(Points(80.0)),
+            Points(100.0),
+            Points(400.0),
+            Points(150.0),
+        );
+        assert_eq!((top.length, bottom.length), (Points(50.0), Points(50.0)));
+    }
+
+    #[test]
+    fn catch_stops_glide_in_place_and_emits_momentum_and_scroll_end() {
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -50.0));
+        drag_end(&host, 0.0, -2000.0);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Glide { .. }
+        ));
+
+        assert!(host.tick(50.0));
+        let stopped_y = host.state.borrow().y.0;
+        assert!(stopped_y > 50.0, "{stopped_y}");
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Glide { .. }
+        ));
+
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        assert!(catch(&host));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, stopped_y);
+        assert_eq!(
+            *host.events.borrow(),
+            [EventKind::MomentumEnd, EventKind::ScrollEnd]
+        );
+        assert_eq!(host.settles.get(), 1);
+        assert_eq!(deadline(&host, 50.0), None);
+
+        // Subsequent frames leave the offset unchanged and stop ticking cleanly.
+        assert!(!host.tick(100.0));
+        assert!(!host.state.borrow().live.ticking);
+        assert_eq!(host.state.borrow().y.0, stopped_y);
+
+        // Catching an already-idle scroll view does nothing.
+        host.events.borrow_mut().clear();
+        assert!(!catch(&host));
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 1);
+    }
+
+    #[test]
+    fn catch_stops_momentum_snap_and_leaves_non_momentum_animations_alone() {
+        // Momentum snap after a fling stops where it is and emits MomentumEnd + ScrollEnd.
+        let mut paging = scroll_state((300.0, 2000.0), false);
+        paging.behavior.paging = true;
+        let host = TestHost::new(paging);
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -100.0));
+        drag_end(&host, 0.0, -1000.0);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { momentum: true, .. }
+        ));
+
+        assert!(host.tick(150.0));
+        let mid_y = host.state.borrow().y.0;
+        assert!(mid_y > 100.0 && mid_y < 500.0, "{mid_y}");
+
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        assert!(catch(&host));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, mid_y);
+        assert_eq!(
+            *host.events.borrow(),
+            [EventKind::MomentumEnd, EventKind::ScrollEnd]
+        );
+        assert_eq!(host.settles.get(), 1);
+        assert!(!host.tick(600.0));
+        assert_eq!(host.state.borrow().y.0, mid_y);
+
+        // Programmatic animated scrollTo (`momentum: false`) must not be caught.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(400.0),
+                animated: true,
+            },
+        );
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                ..
+            }
+        ));
+        assert!(host.tick(100.0));
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        assert!(!catch(&host));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                ..
+            }
+        ));
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 0);
+        host.tick(ANIMATION);
+        assert_eq!(host.state.borrow().y.0, 400.0);
+
+        // Overscroll bounce-back (`momentum: false`) must not be caught or leave out of bounds.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, 120.0));
+        assert!(host.state.borrow().y.0 < 0.0);
+        drag_end(&host, 0.0, 0.0);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                ..
+            }
+        ));
+        assert!(host.tick(100.0));
+        assert!(host.state.borrow().y.0 < 0.0);
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        assert!(!catch(&host));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                ..
+            }
+        ));
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 0);
+        host.tick(ANIMATION);
+        assert_eq!(host.state.borrow().y.0, 0.0);
     }
 }

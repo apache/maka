@@ -37,6 +37,7 @@ use maka_updater::{
 use nsh_engine::{HostChannel, JsonValue};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -92,6 +93,8 @@ pub(crate) struct WhatsNewSnapshot {
     pub should_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlights_localized: Option<BTreeMap<String, String>>,
     pub release_url: String,
 }
 
@@ -111,6 +114,13 @@ pub(crate) struct Snapshot {
     pub whats_new: Option<WhatsNewSnapshot>,
 }
 
+struct CacheableReleaseNotes {
+    version: String,
+    highlights: Option<String>,
+    highlights_localized: Option<BTreeMap<String, String>>,
+    release_url: String,
+}
+
 struct ActiveCountdown {
     generation: u64,
     version: String,
@@ -127,7 +137,6 @@ impl ActiveCountdown {
 }
 
 pub(crate) struct State {
-    #[cfg(target_os = "macos")]
     desktop_restarting: bool,
     refresh_in_flight: bool,
     pending_background_check: bool,
@@ -141,14 +150,7 @@ pub(crate) struct State {
 
 impl State {
     fn desktop_restarting(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.desktop_restarting
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        self.desktop_restarting
     }
 
     pub(crate) fn scheduled_restart_allowed(&self) -> bool {
@@ -441,7 +443,6 @@ impl Controller {
                 active: None,
             }),
             state: Mutex::new(State {
-                #[cfg(target_os = "macos")]
                 desktop_restarting: false,
                 refresh_in_flight: false,
                 pending_background_check: false,
@@ -476,7 +477,8 @@ impl Controller {
             current_version: info.version.clone(),
             should_present,
             previous_version: upgraded,
-            notes: cached.map(|entry| entry.notes.clone()),
+            notes: cached.and_then(|entry| (!entry.notes.is_empty()).then(|| entry.notes.clone())),
+            highlights_localized: cached.and_then(|entry| entry.highlights_localized.clone()),
             release_url,
         })
     }
@@ -570,6 +572,7 @@ impl Controller {
         &self,
         version: &str,
         notes: &str,
+        highlights_localized: Option<&BTreeMap<String, String>>,
         url: Option<&str>,
     ) -> Result<Snapshot, String> {
         if self.info.channel == Channel::Dev {
@@ -580,7 +583,7 @@ impl Controller {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .prefs_store
-                .plan_cache_release_notes(version, notes, url)
+                .plan_cache_release_notes(version, notes, highlights_localized, url)
                 .map(|next| (guard.prefs_store.path().to_path_buf(), next))
         };
         let mut changed_current = false;
@@ -589,13 +592,20 @@ impl Controller {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.prefs_store.commit(next_state);
             if version == self.info.version
-                && let Some((notes, cached_url)) = guard
+                && let Some((notes, localized, cached_url)) = guard
                     .prefs_store
                     .cached_release_notes(&self.info.version)
-                    .map(|cached| (cached.notes.clone(), cached.url.clone()))
+                    .map(|cached| {
+                        (
+                            (!cached.notes.is_empty()).then(|| cached.notes.clone()),
+                            cached.highlights_localized.clone(),
+                            cached.url.clone(),
+                        )
+                    })
                 && let Some(wn) = guard.snapshot.whats_new.as_mut()
             {
-                wn.notes = Some(notes);
+                wn.notes = notes;
+                wn.highlights_localized = localized;
                 if let Some(cached_url) = cached_url {
                     wn.release_url = cached_url;
                 }
@@ -614,26 +624,48 @@ impl Controller {
         Ok(snapshot)
     }
 
+    fn extract_cacheable_available_notes(
+        &self,
+        available: &AvailableUpdate,
+    ) -> Option<CacheableReleaseNotes> {
+        let highlights = available
+            .highlights
+            .as_deref()
+            .and_then(maka_updater::truncate_release_notes);
+        let highlights_localized = available
+            .highlights_localized
+            .as_ref()
+            .and_then(maka_updater::sanitize_highlights_localized);
+        if highlights.is_none() && highlights_localized.is_none() {
+            return None;
+        }
+        let release_url = available.release_url.clone().unwrap_or_else(|| {
+            maka_updater::release_page_url(&self.info, Some(&available.version))
+        });
+        Some(CacheableReleaseNotes {
+            version: available.version.clone(),
+            highlights,
+            highlights_localized,
+            release_url,
+        })
+    }
+
     fn spawn_cache_available_notes(self: &Arc<Self>, available: &AvailableUpdate) {
         if self.info.channel == Channel::Dev {
             return;
         }
-        let Some(highlights) = available
-            .highlights
-            .as_deref()
-            .and_then(maka_updater::truncate_release_notes)
-        else {
+        let Some(notes) = self.extract_cacheable_available_notes(available) else {
             return;
         };
-        let version = available.version.clone();
-        let release_url = available
-            .release_url
-            .clone()
-            .unwrap_or_else(|| maka_updater::release_page_url(&self.info, Some(&version)));
         let controller = Arc::clone(self);
         self.runtime.spawn(async move {
             let _ = controller
-                .cache_release_notes(&version, &highlights, Some(&release_url))
+                .cache_release_notes(
+                    &notes.version,
+                    notes.highlights.as_deref().unwrap_or(""),
+                    notes.highlights_localized.as_ref(),
+                    Some(&notes.release_url),
+                )
                 .await;
         });
     }
@@ -644,20 +676,20 @@ impl Controller {
         }
         let pending = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.snapshot.available.as_ref().and_then(|available| {
-                let highlights = available
-                    .highlights
-                    .as_deref()
-                    .and_then(maka_updater::truncate_release_notes)?;
-                let release_url = available.release_url.clone().unwrap_or_else(|| {
-                    maka_updater::release_page_url(&self.info, Some(&available.version))
-                });
-                Some((available.version.clone(), highlights, release_url))
-            })
+            guard
+                .snapshot
+                .available
+                .as_ref()
+                .and_then(|available| self.extract_cacheable_available_notes(available))
         };
-        if let Some((version, highlights, release_url)) = pending {
+        if let Some(notes) = pending {
             let _ = self
-                .cache_release_notes(&version, &highlights, Some(&release_url))
+                .cache_release_notes(
+                    &notes.version,
+                    notes.highlights.as_deref().unwrap_or(""),
+                    notes.highlights_localized.as_ref(),
+                    Some(&notes.release_url),
+                )
                 .await;
         }
     }
@@ -669,7 +701,7 @@ impl Controller {
             || current
                 .whats_new
                 .as_ref()
-                .is_none_or(|wn| wn.notes.is_some())
+                .is_none_or(|wn| wn.notes.is_some() || wn.highlights_localized.is_some())
         {
             return Ok(current);
         }
@@ -684,7 +716,7 @@ impl Controller {
             || current
                 .whats_new
                 .as_ref()
-                .is_none_or(|wn| wn.notes.is_some())
+                .is_none_or(|wn| wn.notes.is_some() || wn.highlights_localized.is_some())
         {
             return Ok(current);
         }
@@ -701,8 +733,13 @@ impl Controller {
         if *shutdown.borrow() {
             return Ok(self.snapshot());
         }
-        self.cache_release_notes(&fetched.version, &fetched.notes, fetched.url.as_deref())
-            .await
+        self.cache_release_notes(
+            &fetched.version,
+            &fetched.notes,
+            fetched.highlights_localized.as_ref(),
+            fetched.url.as_deref(),
+        )
+        .await
     }
 
     fn take_pending_background_check(&self) -> bool {
@@ -1784,7 +1821,6 @@ impl Controller {
         });
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn reserve_desktop_restart(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.desktop_restarting || state.snapshot.status == Status::Installing {
@@ -1794,7 +1830,6 @@ impl Controller {
         true
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn cancel_desktop_restart(&self) {
         self.state
             .lock()
@@ -1805,7 +1840,6 @@ impl Controller {
     pub(crate) async fn install_and_restart(&self) -> Result<(), String> {
         let (staged, had_countdown) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(target_os = "macos")]
             if guard.desktop_restarting {
                 return Err("The desktop is restarting.".into());
             }
@@ -1832,15 +1866,7 @@ impl Controller {
 
         self.persist_available_notes_before_swap().await;
 
-        // Confirm the staged directory is still intact on disk before stopping the Host.
-        if !staged.scratch_dir().is_dir() {
-            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
-            let message =
-                "Staged update files are no longer on disk; please download the update again."
-                    .to_owned();
-            self.set_error(&message);
-            return Err(message);
-        }
+        let staged = self.lock_update(staged).await?;
 
         // Pause Host reconnection before stopping the Host so follow() does not
         // spawn the old Host binary while we swap files; clearing resumes it on failure.
@@ -1853,7 +1879,7 @@ impl Controller {
                 self.updating.send_replace(false);
                 let message = error.to_string();
                 self.update_snapshot(|state| {
-                    state.staged = Some(staged);
+                    state.staged = Some(staged.unlock());
                     state.snapshot.status = Status::Ready;
                     state.snapshot.error = Some(message.clone());
                 });
@@ -1917,6 +1943,17 @@ impl Controller {
         self.emit(&snapshot);
     }
 
+    async fn lock_update(
+        &self,
+        staged: StagedUpdate,
+    ) -> Result<maka_updater::LockedUpdate, String> {
+        staged.lock().await.map_err(|error| {
+            let message = error.to_string();
+            self.set_error(&message);
+            message
+        })
+    }
+
     async fn install_and_restart_scheduled(
         &self,
         staged: StagedUpdate,
@@ -1928,14 +1965,7 @@ impl Controller {
 
         self.persist_available_notes_before_swap().await;
 
-        if !staged.scratch_dir().is_dir() {
-            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
-            let message =
-                "Staged update files are no longer on disk; please download the update again."
-                    .to_owned();
-            self.set_error(&message);
-            return Err(message);
-        }
+        let staged = self.lock_update(staged).await?;
 
         self.updating.send_replace(true);
 
@@ -1945,7 +1975,7 @@ impl Controller {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 self.updating.send_replace(false);
-                self.rollback_busy_scheduled_attempt(staged, version, window_date)
+                self.rollback_busy_scheduled_attempt(staged.unlock(), version, window_date)
                     .await;
                 return Ok(());
             }
@@ -1953,7 +1983,7 @@ impl Controller {
                 self.updating.send_replace(false);
                 let message = error.to_string();
                 self.update_snapshot(|state| {
-                    state.staged = Some(staged);
+                    state.staged = Some(staged.unlock());
                     state.snapshot.status = Status::Ready;
                     state.snapshot.error = Some(message.clone());
                 });
@@ -1966,7 +1996,7 @@ impl Controller {
 
     async fn finish_swap_and_relaunch(
         &self,
-        staged: StagedUpdate,
+        staged: maka_updater::LockedUpdate,
         lease: maka_updater::RootLease,
     ) -> Result<(), String> {
         // Admit the swap only if desktop shutdown has not begun, then move both
@@ -1980,16 +2010,15 @@ impl Controller {
                 "Desktop is exiting; update installation cancelled before file swap.".into(),
             );
         };
-        let new_executable =
-            match maka_updater::finish_with_guard(staged, (lease, swap_guard)).await {
-                Ok(path) => path,
-                Err(error) => {
-                    self.updating.send_replace(false);
-                    let message = error.to_string();
-                    self.set_error(&message);
-                    return Err(message);
-                }
-            };
+        let new_executable = match staged.finish_with_guard((lease, swap_guard)).await {
+            Ok(path) => path,
+            Err(error) => {
+                self.updating.send_replace(false);
+                let message = error.to_string();
+                self.set_error(&message);
+                return Err(message);
+            }
+        };
         if let Err(error) = maka_updater::spawn_restarted_desktop(&new_executable, Some(&self.root))
         {
             self.updating.send_replace(false);

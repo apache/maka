@@ -18,15 +18,12 @@
  */
 
 import {
-  batch,
   effect,
-  Image,
   keymap,
   platform,
   Scroll,
   signal,
   Text,
-  untracked,
   View,
   type Bounds,
   type InputRef,
@@ -62,6 +59,7 @@ export type ComposerPastePayload = {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
   tooLarge?: { name: string }[];
+  fallbackText?: string | null;
 };
 
 export type ComposerInputRef = {
@@ -84,12 +82,13 @@ export type ComposerInputProps = {
   sourceOffset?: number;
   valueCount?: number;
   readOnly?: boolean;
-  openSessionReferences?: boolean;
-  onOpenSessionReference?(event: { sessionId: string; rootId?: string | null }): void;
+  pasteFiles?: boolean;
   placeholder?: string;
-  tokenColor?: string;
-  tokenBackgroundColor?: string;
-  tokenIcon?: string;
+  linkColor: string;
+  renderReference?(reference: {
+    name: string;
+    session?: { sessionId: string; rootId?: string | null } | null;
+  }): JSX.Element;
   captureKeys?: { key: string; fallback: boolean }[];
   styles?: {
     root?: TextStyle;
@@ -401,6 +400,7 @@ export function AttachmentPicker(props: {
   disabled?: boolean;
   textStyle?: StyleProp<TextStyle>;
   borderColor?: string;
+  buttonRadius?: number | null;
   onStatus?(status: unknown): void;
   onPick?(files: PickedBrowserFile[]): void;
 }) {
@@ -441,7 +441,7 @@ export function AttachmentPicker(props: {
           alignSelf: 'flex-start',
           height: 28,
           paddingHorizontal: 10,
-          borderRadius: 8,
+          borderRadius: props.buttonRadius ?? 8,
           borderWidth: props.borderColor ? 1 : 0,
           borderColor: props.borderColor,
           alignItems: 'center',
@@ -536,121 +536,5 @@ export function MarkdownFileEditor(props: {
   );
 }
 
-export function TerminalGrid(props: { text?: string; style?: StyleProp<ViewStyle> }) {
-  return (
-    <Scroll style={[{ flex: 1, minHeight: 0 }, props.style]}>
-      <Text style={{ fontFamily: 'monospace', fontSize: 12, color: C.text }}>
-        {props.text ?? ''}
-      </Text>
-    </Scroll>
-  );
-}
-
-export type LiveImageFrame = {
-  mimeType: string;
-  dataBase64: string;
-  width: number;
-  height: number;
-};
-
-type LiveSlot = {
-  id: number;
-  uri: string;
-};
-
-export function LiveImage(props: {
-  frame?: LiveImageFrame | null;
-  onLoad?(event: { width: number; height: number }): void;
-  onError?(event: { message: string }): void;
-  style?: StyleProp<ViewStyle>;
-}) {
-  let nextId = 0;
-  let shown: LiveSlot | null = null;
-  let pending: LiveSlot | null = null;
-  const shownId = signal<number | null>(null);
-  const entries = signal<LiveSlot[]>([]);
-
-  const sync = () => {
-    const next: LiveSlot[] = [];
-    if (shown) next.push(shown);
-    if (pending) next.push(pending);
-    batch(() => {
-      shownId.set(shown?.id ?? null);
-      entries.set(next);
-    });
-  };
-
-  const clearAll = () => {
-    shown = null;
-    pending = null;
-    sync();
-  };
-
-  effect(() => {
-    const frame = props.frame;
-    untracked(() => {
-      if (!frame || !frame.mimeType || !frame.dataBase64) {
-        clearAll();
-        return;
-      }
-      nextId += 1;
-      pending = {
-        id: nextId,
-        uri: `data:${frame.mimeType};base64,${frame.dataBase64}`,
-      };
-      sync();
-    });
-  });
-
-  return (
-    <View
-      style={[
-        { width: '100%', height: '100%', position: 'relative', overflow: 'hidden' },
-        props.style,
-      ]}
-    >
-      <Each of={entries()} key={(entry) => entry.id}>
-        {(entry) => {
-          const { id, uri } = untracked(entry);
-          return (
-            <Image
-              src={uri}
-              fadeDuration={0}
-              style={{
-                position: 'absolute',
-                top: 0,
-                right: 0,
-                bottom: 0,
-                left: 0,
-                width: '100%',
-                height: '100%',
-                objectFit: 'contain',
-                pointerEvents: 'none',
-                opacity: shownId() === id ? 1 : 0,
-              }}
-              onLoad={({ size }) => {
-                if (pending?.id === id) {
-                  shown = pending;
-                  pending = null;
-                  sync();
-                } else if (pending !== null || shown?.id !== id) {
-                  return;
-                }
-                props.onLoad?.({ width: size.width, height: size.height });
-              }}
-              onError={({ message }) => {
-                if (pending?.id === id || (pending === null && shown?.id === id)) {
-                  clearAll();
-                  props.onError?.({ message });
-                } else if (shown?.id === id) {
-                  shown = null;
-                  sync();
-                }
-              }}
-            />
-          );
-        }}
-      </Each>
-    </View>
-  );
-}
+export const TerminalGrid = undefined;
+export const TerminalView = undefined;

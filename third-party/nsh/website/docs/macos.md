@@ -1,7 +1,7 @@
 ---
 title: macOS
 description: Run TSX and Rust NSH apps on macOS in AppKit windows, package them as .app bundles, embed them in a Mac app with AppView, and what differs on macOS.
-order: 13
+order: 50
 group: platforms
 ---
 
@@ -138,7 +138,9 @@ Writes an app bundle:
   Resources/AppIcon.icns     the icon, when nsh.json names one (converted with sips)
 ```
 
-Without `--sign`, the `.app` is signed ad hoc so it runs on the Mac that built it. Pass `--sign <identity>` (for
+Without `--sign`, the `.app` is left unsigned, with no update archive, for a pipeline that signs it elsewhere
+([Unsigned packages](./packaging.md#unsigned-packages)); it still opens on the Mac that built it. `--sign -` signs it ad
+hoc. Pass `--sign <identity>` (for
 example `"Developer ID Application: …"`) to sign any nested extensions and the app with Hardened Runtime and a secure
 timestamp (`codesign --options runtime --timestamp`), ready to notarize and distribute; NSH verifies the signed bundle
 with `codesign --verify --deep --strict`. `--run` opens the app after packaging it. See
@@ -295,6 +297,12 @@ so Handoff continues it on the user's other devices. An address of the app's own
 Info.plist's `NSUserActivityTypes`. `run_app` turns it on when the bundle declares that type (`nsh.json`
 `"handoff": true`).
 
+A packaged app's code starts while macOS is still launching it, so the link that launched the app (a scheme it
+claims, a web link or a document it opens) can come after its code ran and after its first render, as a link opened while it runs does. Open
+it from [`UrlScheme.on("open")`](../modules/nsh.md#urlscheme), files from
+[`Application.on("openFiles")`](../modules/nsh-desktop.md#opening-files), rather than from `UrlScheme.url()` read at
+the start.
+
 `AppOptions::notifications` hands the process's [notifications](../modules/nsh.md#notifications) to the app the view runs:
 its banners, presses and badge. It is off by default, so an embedded app's notifications are `unavailable` and your
 app's stay yours; `run_app` sets it.
@@ -309,11 +317,24 @@ cache directory and 256 MiB of images by default).
 
 The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
 window's edges, each in a borderless panel of its own over it, as the system's menus show. The panels are child windows
-of your window and move with it.
+of your window, at its level, and move with it. They stay clear of the menu bar and the Dock, unless your window is
+above them: then they reach over them too.
 
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
+
+`AppView::set_appearance(Appearance::Dark)` (or `Light`) gives the app your app's light or dark mode in place of the
+system's, at once and for every app loaded later; `Appearance::System` follows the system's again. An appearance the
+app sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins, as it does over the system's.
+
+With the `dev` feature, `view.connect_dev_server(url)` loads the app from a `nsh dev` server (`ws://host:port/ws`)
+and reloads it as you edit, with errors shown over the view (Cmd+R loads the latest build again). Call
+`nsh_platform_macos::dev::init_logging()` first for the app's logs to reach the `nsh dev` terminal.
+
+`AppView::set_ui_scale(scale)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text, spacing,
+sizes, borders and images grow together, and the app lays out in a window that many times smaller
+([Interface zoom](./device-and-environment.md#interface-zoom)).
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file
 in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light and dark mode
@@ -350,7 +371,7 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 [Device and environment](./device-and-environment.md).
 
 Input is a desktop's: the mouse, the trackpad (scrolling, a flick's glide, stretching past the edges and springing back, all as in AppKit's scroll views; pinch and rotation) and the keyboard.
-A view with a `grabbing` pressed style shows the closed hand as soon as the mouse button is held, even before the pointer moves.
+A pressed view that switches to `cursor: "grabbing"`, with a pressed style or from its own press handler, shows the closed hand as soon as the mouse button is held, even before the pointer moves, and keeps it until the button is released, wherever the pointer goes.
 A native pan whose view switches to `cursor: "grabbing"` when the pan starts (from `onPanStart`) shows the closed hand
 until the button is released, wherever the pointer goes; the release shows the cursor of what is underneath.
 During a drag handled by a JS responder, a view under the pointer with `cursor: "grabbing"` can show the

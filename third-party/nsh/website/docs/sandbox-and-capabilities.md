@@ -1,7 +1,7 @@
 ---
 title: Sandbox and Capabilities
 description: The limits every NSH app runs under (memory, time, nodes), the language hardening of release builds, and capabilities declared in nsh.json and granted by host apps.
-order: 21
+order: 60
 group: delivery
 ---
 
@@ -48,8 +48,8 @@ An embedded app has these limits:
 (including the rendering it causes), bind one list row, run one timer, run one frame's `requestAnimationFrame`
 callbacks, drain the microtask queue. A long-running app never accumulates time toward a limit; only a single call
 that does not return in time is interrupted. Calls nested inside another share the outer call's budget.
-A call is charged the time it runs: its thread's CPU time on Linux, Android, macOS and iOS, monotonic time on
-Windows and the web. Time the system keeps the app frozen or suspended in the background, or waiting for a CPU, is not
+A call is charged the time it runs: its thread's CPU time on Linux, Android, macOS, iOS and Windows, and monotonic
+time on the web. Time the system keeps the app frozen or suspended in the background, or waiting for a CPU, is not
 the call's.
 
 An interrupted call ends with an exception that no `catch` can swallow, and the error is reported with the budget it
@@ -144,6 +144,7 @@ An app declares what it may reach outside its VM in `nsh.json`:
     "share": true,
     "speech": true,
     "notifications": true,
+    "mediaSession": true,
     "audio": true,
     "application": true,
     "homeDir": true,
@@ -231,6 +232,8 @@ The page's own subresources (its scripts, images, XHRs) are the web content's bu
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
+Pages of a URL scheme the app serves itself need no host either: a web view may show those of the scheme your app
+[opened in it](./web-view-and-video.md#pages-the-app-ships).
 
 A page may show and download a `blob:` URL it made (`URL.createObjectURL`, a `<a download>` link): a blob URL
 embeds the origin of the document that made it, so it is allowed when that origin is a host in `hosts`, and a
@@ -306,6 +309,12 @@ It also grants remote notifications to an app that turns on `nsh-extra`'s [`Push
 device and reading its token, listening to deliveries and presses, deciding how notifications show in front and
 removing a thread's delivered ones. Registering and background deliveries never ask the user, and what the user
 allowed holds for the whole app, so this capability is what decides which code reaches them.
+
+### `mediaSession`
+
+`"mediaSession": true` lets the app publish track metadata and playback state to the system's media controls and handle
+transport commands (`play`, `pause`, `stop`) with [`MediaSession`](../modules/nsh.md#mediasession). Embedded views never
+claim their host app's media session even when the bundle declares `"mediaSession": true`.
 
 ### `application`
 
@@ -384,12 +393,14 @@ if (host.available()) {
 | `Image.getSize`, `Image.prefetch` | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"network"` and `resource` the URL; the image is never requested. |
 | Remote image, video source, web view source or `html` | Nothing is shown, and the element's `onError` reports it with `code` `"ERR_ACCESS_DENIED"`. A web view's navigation to a host not granted is cancelled and reported the same way. |
 | Status bar change, canvas image | Nothing changes or is drawn; the refusal is logged. |
+| A notification's `icon` | The notification shows without it; the refusal is logged. |
 | Clipboard | Every function of `Clipboard` rejects with `ERR_ACCESS_DENIED`, `permission` `"clipboard"` and `resource` `""`; the system clipboard is never touched. |
-| Picker | `pickImages` and `pickFiles` show nothing and reject with `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`. |
+| Picker & FileDialog | `Picker.pickImages`, `Picker.pickFiles`, and `nsh/desktop`'s `FileDialog` methods show nothing and reject with `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`. |
 | Share | `Share.available()` resolves `false` and `Share.show` shows nothing and rejects with `ERR_ACCESS_DENIED`, `permission` `"share"` and `resource` `""`. |
 | Speech | `Speech.start` throws `ERR_ACCESS_DENIED`, `permission` `"speech"` and `resource` `""`; the microphone stays off. |
 | Sound | `Sound.load` rejects and `new AudioPlayer` throws `ERR_ACCESS_DENIED`, `permission` `"audio"` and `resource` the source; nothing is read or played. |
 | Notifications | Each function of `Notifications` rejects or throws `ERR_ACCESS_DENIED`, `permission` `"notifications"` and `resource` `""`; nothing shows. |
+| MediaSession | Setting `MediaSession.metadata` or `MediaSession.playbackState` or calling `MediaSession.setActionHandler` throws `ERR_ACCESS_DENIED`, `permission` `"mediaSession"` and `resource` `""`; reading `metadata` or `playbackState` still returns `null` / `"none"`, and nothing is published to the system. |
 | Photos | Each function of `nsh-extra`'s `Photos` but `access()` rejects or throws `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`; the library is not read and the user is not asked. |
 | Push | Each function of `nsh-extra`'s `Push` but `available()` rejects or throws `ERR_ACCESS_DENIED`, `permission` `"notifications"` and `resource` `""`; the device is not registered, and no token or delivery reaches the app. |
 | `openUrl` | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"openUrl"` and `resource` the URL; nothing opens. |

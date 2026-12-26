@@ -1,7 +1,7 @@
 ---
 title: Web
 description: 用 TSX 或 Rust 和 Native Shell 组件构建 HTML 和 CSS 界面，在浏览器里开发 Web 应用，并发布到任意静态托管服务或 CDN。
-order: 16
+order: 80
 group: platforms
 demo: counter
 ---
@@ -88,7 +88,7 @@ crate；站点里没有 `app.js`；运行时和字体加载完后，页面直接
 
 构建需要 Rust 的目标和能编译到 WebAssembly 的 clang，与运行时本身的构建相同：`rustup target add wasm32-unknown-unknown`，
 以及 `clang` 和 `llvm-ar`（macOS 上使用 LLVM 工具链，例如 Homebrew 的 `llvm`，通过 `CC_wasm32_unknown_unknown` 和
-`AR_wasm32_unknown_unknown` 指定）。
+`AR_wasm32_unknown_unknown` 指定）。在 Windows 上，安装在 `C:\Program Files\LLVM\` 的 LLVM 无需加入 `PATH` 即可找到。
 
 ### 在 Rust 中使用浏览器 API
 
@@ -108,6 +108,9 @@ wasm-bindgen = "=0.2.129"
 web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent"] }
 futures-channel = "0.3"
 ```
+
+在应用自己的 crate 里这样固定。发布给其他应用用的 crate（例如 [nshm](./nshm.md)）写 `0.2.129`，不加 `=`：那里的精确版本
+会与应用的锁文件里已有的其他版本冲突，Cargo 随之无法选定版本。
 
 浏览器的回调（收到消息、页面的定时器）会唤醒应用的任务，任务随即运行：
 
@@ -253,7 +256,7 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-
 `nsh package` 会打印它需要的策略：
 
 ```text
-✓ packaged .nsh/out/Sports, 5.1 MB
+✓ Packaged .nsh/out/Sports, 5.1 MB
   under a Content-Security-Policy it needs script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:
 ```
 
@@ -275,7 +278,7 @@ nsh run --target web               # Rust 应用，在它的目录里
 nsh run App.tsx --target web       # TSX 应用
 ```
 
-会启动开发服务器，并打印它的页面地址 `http://127.0.0.1:8790/`，在任意浏览器中打开即可。这个页面和其他开发宿主一样：运行应用的每次构建，在应用上方显示构建错误和运行时错误，并把应用的日志发送到终端。修改 Rust 应用的 crate 会重新构建它的运行时，已打开的页面会自动加载；TSX 的修改则就地应用（热更新）。同一网络中的手机打开 `nsh run` 在其下方打印的地址（`on this network: http://192.168.…:8790/`）即可。只要 Web 运行时存在（发行包中总是存在），`nsh dev` 也会提供同一个页面。
+会启动开发服务器，并打印它的页面地址 `http://127.0.0.1:8790/`，在任意浏览器中打开即可。这个页面和其他开发宿主一样：运行应用的每次构建，在应用上方显示构建错误和运行时错误，并把应用的日志发送到终端。它的标签页显示 `nsh.json` 中应用的 `icon`。修改 Rust 应用的 crate 会重新构建它的运行时，已打开的页面会自动加载；TSX 的修改则就地应用（热更新）。同一网络中的手机打开 `nsh run` 在其下方打印的地址（`on this network: http://192.168.…:8790/`）即可。只要 Web 运行时存在（发行包中总是存在），`nsh dev` 也会提供同一个页面。
 
 ### 连接自己的 API 服务器
 
@@ -354,6 +357,7 @@ const player = await createPlayer(document.querySelector("#phone"), {
   // dialogs: "viewport",   // Dialog 和 AlertDialog 覆盖整个浏览器窗口；默认覆盖容器
   // overlays: "viewport",  // Popover、菜单、提示等锚定浮层显示在整个浏览器窗口之上；默认在容器内
   // embedded: true,        // 应用不处理的滑动会滚动页面；默认只在 iframe 里开启
+  // uiScale: 1.25,         // 页面对应用的界面缩放（0.5 到 3）；默认 1
 });
 await player.runModule(new URL("./bundle.js", location.href).href);
 ```
@@ -364,7 +368,7 @@ await player.runModule(new URL("./bundle.js", location.href).href);
 
 `player.runSource(code, { name, sourceMap, capabilities, appId })` 运行以源码文本给出的 ES 模块，选项相同。使用 `nsh-playground.wasm` 时，`player.compileAndRun(tsx, name, options)` 会先编译 TSX，再用 `runSource` 的选项运行，结果是编译错误或 `null`；`player.compile(tsx)` 返回 `{ code }` 或 `{ error }`。
 
-容器的尺寸就是应用的窗口（`windowSize()`），调整容器大小会同步调整应用。`player.setDark(true)` 可在运行时切换外观，应用通过 `colorScheme()` 和 `dark:` 类感知到变化。
+容器的尺寸就是应用的窗口（`windowSize()`），调整容器大小会同步调整应用。`player.setDark(true)` 可在运行时切换外观，应用通过 `colorScheme()` 和 `dark:` 类感知到变化；`player.setUiScale(1.25)` 设置[界面缩放](./device-and-environment.md#界面缩放)。
 
 应用的生命周期就是页面的生命周期。监听退出请求的应用（`Application.on("quitRequest")`，见
 [退出](../modules/nsh-desktop.md#退出)）在用户离开嵌入它的页面时会被询问，浏览器可能询问用户是否离开；页面离开时它的
@@ -508,7 +512,10 @@ Rust 应用（`nsh.json` 的 `"root"`）按名字创建组件来按需加载一�
 在 Web 上，这个组件的代码以及只有它用到的代码是单独的模块，在第一次创建这个组件时才下载；在此之前它不显示任何内容，下载后带着传给它的
 props 和事件处理函数出现。它和第一个界面共用的代码留在 `nsh.wasm` 里。在其他平台上，`by_name` 和 `c()` 一样创建组件。
 
-这适用于 `nsh/base` 的组件（`RichEditor`、各种选择器），也适用于应用自己的 UI 集合里、由 `#[native_module]` 函数用单独语句注册的组件
+Rust Web 应用也能按需加载 `nsh/base` 的基础控件。例如，按名字创建的 `Button` 在首次使用时才下载。
+只显示文字的应用会排除用不到的控件。`Accordion` 和 `AccordionItem` 等配套控件会一起加载。
+
+这也适用于应用自己的 UI 集合里、由 `#[native_module]` 函数用单独语句注册的组件
 （[只链接应用导入的组件](./rust.md#只链接应用导入的组件)）。应用同时按类型创建的组件留在 `nsh.wasm` 里。应用自己的界面通常是更大的一块，
 因为它按类型创建的组件会随它一起下载：
 

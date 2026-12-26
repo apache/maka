@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, inputAction, List, Overlay, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, inputAction, List, platform, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { Bounds, CaretEvent, InputRef, ListRef, ViewRef } from 'nsh';
 import { keymap } from 'nsh';
@@ -31,28 +31,41 @@ import type {
   ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
-import { sameRoute } from '../../../../products/maka/workbench/app/modelSelection';
+import {
+  routeKey,
+  sameRoute,
+  serviceTier,
+  thinkingLevel,
+} from '../../../../products/maka/workbench/app/modelSelection';
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
 import {
   completionToken,
+  decodeFilePath,
   fileInvocation,
+  isWindowsWorkspacePath,
   noteInvocation,
+  parseFileCompletionQuery,
   referenceEdit,
   sessionInvocation,
   validSelection,
 } from './composerCompletionSyntax.ts';
 import type { CompletionToken, Selection } from './composerCompletionSyntax.ts';
 import {
+  AnimatedOverlay,
   Button,
   C,
   captionTextStyle,
   controlDisabledStyle,
   floatingStyle,
+  fontSizes,
+  lineWidth,
   menuDetailTextStyle,
   menuLabelStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  radius,
+  singleLineText,
   stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
@@ -68,12 +81,21 @@ import {
   matchPromptTemplates,
   matchSlashCommands,
   promptTemplateDetail,
+  promptHistorySearch,
   resolveSlashCompletionItems,
   type PendingTemplateInsert,
   type PromptTemplate,
 } from '../../../../products/maka/workbench/app/promptTemplatesCore';
 
-type Source = 'add' | 'references' | 'files' | 'skills' | 'commands' | 'prompts' | 'slash';
+type Source =
+  | 'add'
+  | 'references'
+  | 'files'
+  | 'skills'
+  | 'commands'
+  | 'prompts'
+  | 'history'
+  | 'slash';
 type Pending = NonNullable<ReturnType<NonNullable<ComposerViewInput['pending']>>>;
 type Owner = ComposerSession | Pending;
 const isSession = (owner: Owner): owner is ComposerSession => 'sessionId' in owner;
@@ -81,6 +103,12 @@ const editable = (owner: Owner) => (isSession(owner) ? owner.editable() : !owner
 const sessionId = (owner: Owner) => (isSession(owner) ? owner.sessionId : null);
 const ownerId = (owner: Owner) => (isSession(owner) ? owner.sessionId : owner.id);
 type Editor = { sessionId: string | null; node: ComposerEditor };
+type HistorySearch = ReturnType<typeof promptHistorySearch>;
+type AddState = {
+  attachmentDisabled: boolean;
+  filesDisabled: boolean;
+  hasHistory: boolean;
+};
 type Read = {
   serial: number;
   owner: Owner;
@@ -92,9 +120,14 @@ type Read = {
   explicit: boolean;
   query: string;
   inputQuery: string;
+  workspace: string | null;
   directory: WorkspacePath | null;
   context: string;
   commands: ComposerCommand[];
+  templates: readonly PromptTemplate[];
+  historySearch: HistorySearch | null;
+  addState: AddState | null;
+  canLookup: boolean;
 };
 type IconName = Parameters<typeof Icon>[0]['name'];
 type Row = {
@@ -111,7 +144,7 @@ type Row = {
   disabled?: boolean;
   action: { read: number; id: string };
 } & (
-  | { kind: 'source'; source: 'files' | 'skills' | 'commands' | 'prompts' }
+  | { kind: 'source'; source: 'files' | 'skills' | 'commands' | 'prompts' | 'history' }
   | { kind: 'attachment' }
   | { kind: 'insert'; insert: string }
   | { kind: 'lazy-insert'; resolve(): Promise<string | null> }
@@ -129,15 +162,70 @@ type Options = {
 type FileRead = { close(): Promise<void>; closing: Promise<void> | null };
 
 const sameSelection = (a: Selection, b: Selection) => a.start === b.start && a.end === b.end;
-const contextKey = (owner: Owner) => {
+const usesModel = (source: Source) => source === 'skills' || source === 'slash';
+const backendKey = (backend: ReturnType<Owner['backend']>) =>
+  backend ? [routeKey(backend), thinkingLevel(backend), serviceTier(backend)] : null;
+const contextKey = (owner: Owner, source: Source) => {
+  const confirmation = isSession(owner) ? null : owner.confirmation();
+  if (!usesModel(source)) return JSON.stringify([confirmation]);
   const backend = owner.backend();
   const details = owner.modelDetails();
   return JSON.stringify([
-    isSession(owner) ? null : owner.confirmation(),
-    backend,
-    details.kind === 'ready' ? details.choice.selection : details.kind,
+    confirmation,
+    backendKey(backend),
+    details.kind === 'ready' ? backendKey(details.choice.selection) : details.kind,
   ]);
 };
+const sameToken = (a: CompletionToken | null, b: CompletionToken | null) =>
+  a === b ||
+  (a !== null &&
+    b !== null &&
+    a.kind === b.kind &&
+    a.start === b.start &&
+    a.end === b.end &&
+    a.query === b.query &&
+    a.leading === b.leading);
+const sameDirectory = (a: WorkspacePath | null, b: WorkspacePath | null) =>
+  a === b || (a !== null && b !== null && a.bytesBase64 === b.bytesBase64);
+const sameCommand = (a: ComposerCommand, b: ComposerCommand) =>
+  a.id === b.id &&
+  a.trigger === b.trigger &&
+  a.title === b.title &&
+  a.detail === b.detail &&
+  a.hint === b.hint &&
+  Boolean(a.takesArgument) === Boolean(b.takesArgument);
+const sameCommands = (a: readonly ComposerCommand[], b: readonly ComposerCommand[]) =>
+  a.length === b.length && a.every((command, index) => sameCommand(command, b[index]!));
+const sameTemplate = (a: PromptTemplate, b: PromptTemplate) =>
+  a.id === b.id && a.name === b.name && a.title === b.title && a.content === b.content;
+const sameTemplates = (a: readonly PromptTemplate[], b: readonly PromptTemplate[]) =>
+  a.length === b.length && a.every((template, index) => sameTemplate(template, b[index]!));
+const sameAddState = (a: AddState | null, b: AddState | null) =>
+  a === b ||
+  (a !== null &&
+    b !== null &&
+    a.attachmentDisabled === b.attachmentDisabled &&
+    a.filesDisabled === b.filesDisabled &&
+    a.hasHistory === b.hasHistory);
+const sameRead = (a: Read | null, b: Read) =>
+  a !== null &&
+  a.owner === b.owner &&
+  a.editor === b.editor &&
+  a.text === b.text &&
+  sameSelection(a.selection, b.selection) &&
+  sameToken(a.token, b.token) &&
+  a.source === b.source &&
+  a.explicit === b.explicit &&
+  a.query === b.query &&
+  a.inputQuery === b.inputQuery &&
+  a.workspace === b.workspace &&
+  sameDirectory(a.directory, b.directory) &&
+  a.context === b.context &&
+  a.canLookup === b.canLookup &&
+  a.historySearch === b.historySearch &&
+  sameAddState(a.addState, b.addState) &&
+  sameCommands(a.commands, b.commands) &&
+  sameTemplates(a.templates, b.templates);
 
 /** One resident editor owns its menu, selection and latest outstanding lookup. */
 export function createComposerCompletion(options: Options) {
@@ -146,7 +234,9 @@ export function createComposerCompletion(options: Options) {
   const caret = signal<Bounds | null>(null);
   const selection = signal<Selection>({ start: 0, end: 0 });
   const composing = () => !!editor()?.node.composing();
-  const explicit = signal<Source | null>(null);
+  const explicit = signal<
+    Exclude<Source, 'history'> | { owner: ComposerSession; search: HistorySearch } | null
+  >(null);
   const query = signal('');
   const queryInput = signal<ComposerEditor | null>(null);
   const querySelection = signal<Selection>({ start: 0, end: 0 });
@@ -169,6 +259,25 @@ export function createComposerCompletion(options: Options) {
   let fileRead: FileRead | null = null;
   let directoryHint: { prefix: string; path: WorkspacePath } | null = null;
   let textVersion = 0;
+  let clearGeneration = 0;
+  const clearedDraft = signal<{ owner: ComposerSession; text: string; version: number } | null>(
+    null,
+  );
+  const forgetClearedDraft = () => {
+    clearGeneration++;
+    clearedDraft.set(null);
+  };
+  effect(() => {
+    const cleared = clearedDraft();
+    if (!cleared) return;
+    const draft = cleared.owner.draft();
+    if (
+      options.session() !== cleared.owner ||
+      cleared.owner.run() !== null ||
+      (draft !== '' && (draft !== cleared.text || cleared.version !== textVersion))
+    )
+      clearedDraft.set(null);
+  });
   let pendingCommand: {
     owner: Owner;
     text: string;
@@ -181,21 +290,8 @@ export function createComposerCompletion(options: Options) {
   const stopFile = () => {
     if (fileRead) void releaseFile(fileRead).catch(() => {});
   };
-  const fileQuery = (typed: string) => {
-    // `./` names the workspace root; `~` is resolved by the Host.
-    const value = typed === '.' ? '' : typed.replace(/^(\.\/)+/, '');
-    const slash = value === '~' ? value.length : value.lastIndexOf('/');
-    if (slash <= 0) return { query: value, directory: null };
-    const prefix = value.slice(0, slash);
-    if (directoryHint?.prefix === prefix)
-      return { query: value.slice(slash + 1), directory: directoryHint.path };
-    let binary = '';
-    for (const byte of new TextEncoder().encode(prefix)) binary += String.fromCharCode(byte);
-    return {
-      query: value.slice(slash + 1),
-      directory: { bytesBase64: btoa(binary) },
-    };
-  };
+  const fileQuery = (typed: string, workspacePath: string) =>
+    parseFileCompletionQuery(typed, directoryHint, isWindowsWorkspacePath(workspacePath));
 
   const owns = (read: Read) =>
     alive &&
@@ -206,7 +302,7 @@ export function createComposerCompletion(options: Options) {
     editor()?.node === read.editor &&
     read.owner.draft() === read.text &&
     sameSelection(selection(), read.selection) &&
-    contextKey(read.owner) === read.context &&
+    contextKey(read.owner, read.source) === read.context &&
     !composing();
   const sameDismissed = (context: Pick<Read, 'owner' | 'editor' | 'text' | 'selection'>) =>
     dismissed !== null &&
@@ -286,11 +382,18 @@ export function createComposerCompletion(options: Options) {
       commandRow(read, command),
     );
   const promptRows = (read: Read): Row[] =>
-    matchPromptTemplates(promptTemplates.composerTemplates(options.rootId), read.query).map(
-      (template) => promptRow(read, template),
-    );
+    matchPromptTemplates(read.templates, read.query).map((template) => promptRow(read, template));
+  const openHistory = (session: ComposerSession) => {
+    if (!alive || !options.active() || owner() !== session || !session.editable() || composing())
+      return;
+    const entries = session.promptHistory?.();
+    if (!entries?.length) return;
+    dismissed = null;
+    query.set('');
+    explicit.set({ owner: session, search: promptHistorySearch(entries) });
+  };
   const localRows = (read: Read): Row[] => {
-    if (read.source === 'add')
+    if (read.source === 'add' && read.addState)
       return [
         row(read, {
           id: 'add:attachment',
@@ -300,9 +403,7 @@ export function createComposerCompletion(options: Options) {
           },
           shortcut: keymap.label('mod+u'),
           icon: 'paperclip',
-          disabled: isSession(read.owner)
-            ? read.owner.attachments.restoring()
-            : read.owner.completion.files === null,
+          disabled: read.addState.attachmentDisabled,
         }),
         row(read, {
           id: 'add:files',
@@ -313,7 +414,7 @@ export function createComposerCompletion(options: Options) {
           },
           shortcut: '@',
           icon: 'file',
-          disabled: read.owner.completion.files === null,
+          disabled: read.addState.filesDisabled,
         }),
         row(read, {
           id: 'add:skills',
@@ -336,19 +437,30 @@ export function createComposerCompletion(options: Options) {
           shortcut: '/',
           icon: 'snippet',
         }),
-        ...options
-          .commands()
-          .filter((command) => command.trigger === 'goal')
-          .map((command) =>
-            row(read, {
-              id: `command:${command.id}`,
-              kind: 'command',
-              command,
-              title: command.title,
-              shortcut: '/goal',
-              icon: 'goal',
-            }),
-          ),
+        ...(read.addState.hasHistory
+          ? [
+              row(read, {
+                id: 'add:history',
+                kind: 'source',
+                source: 'history',
+                get title() {
+                  return tr('Prompt history');
+                },
+                shortcut: platform.os === 'web' ? undefined : keymap.label('ctrl+r'),
+                icon: 'search',
+              }),
+            ]
+          : []),
+        ...read.commands.map((command) =>
+          row(read, {
+            id: `command:${command.id}`,
+            kind: 'command',
+            command,
+            title: command.title,
+            shortcut: '/goal',
+            icon: 'goal',
+          }),
+        ),
         row(read, {
           id: 'add:commands',
           kind: 'source',
@@ -360,12 +472,24 @@ export function createComposerCompletion(options: Options) {
           icon: 'command',
         }),
       ];
+    if (read.source === 'history') {
+      if (!read.historySearch) return [];
+      return read.historySearch(read.query).map(({ content, title, index }) =>
+        row(read, {
+          id: 'history:' + index,
+          kind: 'template',
+          content,
+          title,
+          icon: 'up',
+        }),
+      );
+    }
     if (read.source === 'commands') return commandRows(read);
     if (read.source === 'prompts') return promptRows(read);
     if (read.source === 'slash') {
       return resolveSlashCompletionItems(
         eligibleCommands(read),
-        promptTemplates.composerTemplates(options.rootId),
+        read.templates,
         read.query,
         Boolean(read.token?.leading),
       ).map((item) =>
@@ -389,10 +513,6 @@ export function createComposerCompletion(options: Options) {
     const stream = await files(read.query, read.directory);
     const active: FileRead = { close: () => stream.close(), closing: null };
     fileRead = active;
-    const decoder = new TextDecoder('utf-8', {
-      fatal: true,
-      ignoreBOM: true,
-    });
     const seen = new Set<string>();
     try {
       while (current === read && owns(read)) {
@@ -406,20 +526,9 @@ export function createComposerCompletion(options: Options) {
             return true;
           })
           .map((entry) => {
-            let insert: string | null = null;
-            let path: string | null = null;
-            let title: string;
-            try {
-              const bytes = Uint8Array.from(atob(entry.path.bytesBase64), (value) =>
-                value.charCodeAt(0),
-              );
-              path = decoder.decode(bytes);
-              insert = fileInvocation(path);
-              title = path.replace(/\p{Cc}/gu, '�');
-            } catch {
-              // Opaque bytes stay authoritative; display labels are never decoded back into paths.
-              title = owner.completion.pathLabel(entry.path);
-            }
+            const path = decodeFilePath(entry.path);
+            const insert = path === null ? null : fileInvocation(path);
+            const title = path?.replace(/\p{Cc}/gu, '�') ?? owner.completion.pathLabel(entry.path);
             const common = {
               id: `file:${entry.path.bytesBase64}`,
               get heading() {
@@ -490,13 +599,13 @@ export function createComposerCompletion(options: Options) {
                       return resolvedId ? sessionInvocation({ ...session, id: resolvedId }) : null;
                     },
                   }),
-              title: session.title || tr('Maka Bot'),
+              title: session.title || tr('Baka'),
               detail: session.rootName,
               get heading() {
-                return tr('Maka Bot');
+                return tr('Baka');
               },
               divider: index === 0 && groupIndex > 0,
-              icon: 'bot',
+              icon: 'baka',
             });
           }
           const room = group.kind === 'room';
@@ -654,6 +763,8 @@ export function createComposerCompletion(options: Options) {
       binding.sessionId !== sessionId(currentOwner) ||
       composing()
     ) {
+      const request = explicit();
+      if (request && typeof request !== 'string') explicit.set(null);
       hide();
       return;
     }
@@ -664,7 +775,12 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     const context = { owner: currentOwner, editor: binding.node, text, selection: range };
-    const requested = explicit();
+    const request = explicit();
+    if (request && typeof request !== 'string' && request.owner !== currentOwner) {
+      close();
+      return;
+    }
+    const requested = request && typeof request !== 'string' ? 'history' : request;
     if (requested !== null) {
       pendingInsert = null;
     } else {
@@ -701,12 +817,42 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     const commands =
-      source === 'commands' || (source === 'slash' && token?.leading) ? options.commands() : [];
+      source === 'commands' || (source === 'slash' && token?.leading)
+        ? options.commands()
+        : source === 'add'
+          ? options.commands().filter((command) => command.trigger === 'goal')
+          : [];
+    const templates =
+      source === 'prompts' || source === 'slash'
+        ? promptTemplates.composerTemplates(options.rootId)
+        : [];
+    const historySearch =
+      source === 'history' && request && typeof request !== 'string' ? request.search : null;
+    const addState =
+      source === 'add'
+        ? {
+            attachmentDisabled: isSession(currentOwner)
+              ? currentOwner.attachments.restoring()
+              : currentOwner.completion.files === null,
+            filesDisabled: currentOwner.completion.files === null,
+            hasHistory: Boolean(isSession(currentOwner) && currentOwner.promptHistory?.().length),
+          }
+        : null;
     const inputQuery = requested === null ? (token?.query ?? '') : query();
+    const workspace =
+      source === 'files' || source === 'references' ? currentOwner.workspace() : null;
     const location =
-      source === 'files' || source === 'references'
-        ? fileQuery(inputQuery)
+      workspace !== null
+        ? fileQuery(inputQuery, workspace)
         : { query: inputQuery, directory: null };
+    let canLookup = false;
+    if (source === 'references') canLookup = true;
+    else if (source === 'files') canLookup = currentOwner.completion.files !== null;
+    else if (usesModel(source)) {
+      const model = currentOwner.modelDetails();
+      canLookup =
+        model.kind === 'ready' && sameRoute(currentOwner.backend(), model.choice.selection);
+    }
     const read: Read = {
       serial: serial + 1,
       owner: currentOwner,
@@ -718,9 +864,15 @@ export function createComposerCompletion(options: Options) {
       explicit: requested !== null,
       ...location,
       inputQuery,
-      context: contextKey(currentOwner),
+      workspace,
+      context: contextKey(currentOwner, source),
       commands,
+      templates,
+      historySearch,
+      addState,
+      canLookup,
     };
+    if (sameRead(current, read)) return;
     stopFile();
     serial += 1;
     current = read;
@@ -729,13 +881,6 @@ export function createComposerCompletion(options: Options) {
     error.set('');
     rows.set(localRows(read));
     list?.scrollToIndex({ index: 0, animated: false, viewPosition: 0 });
-    const model = currentOwner.modelDetails();
-    const canLookup =
-      source === 'references' ||
-      (source === 'files' && currentOwner.completion.files !== null) ||
-      ((source === 'skills' || source === 'slash') &&
-        model.kind === 'ready' &&
-        sameRoute(currentOwner.backend(), model.choice.selection));
     loading.set(canLookup);
     wanted = canLookup ? read : null;
     if (wanted) void pump();
@@ -835,6 +980,10 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     if (item.kind === 'source') {
+      if (item.source === 'history') {
+        if (isSession(read.owner)) openHistory(read.owner);
+        return;
+      }
       dismissed = null;
       query.set('');
       explicit.set(item.source);
@@ -985,6 +1134,7 @@ export function createComposerCompletion(options: Options) {
       (read.source === 'slash' ||
         read.source === 'skills' ||
         read.source === 'prompts' ||
+        read.source === 'history' ||
         read.source === 'references')
     )
       unbind.push(target.bindKey('tab', select));
@@ -1010,7 +1160,11 @@ export function createComposerCompletion(options: Options) {
     drop: paste.drop,
     pasteFocus: paste.focus,
     pasteBlur: paste.blur,
-    clearDraft() {
+    clearedDraft(session: ComposerSession) {
+      const cleared = clearedDraft();
+      return cleared?.owner === session && session.draft() === '' ? cleared.text : null;
+    },
+    async clearDraft() {
       const owner = options.session();
       const target = editor();
       if (
@@ -1020,12 +1174,15 @@ export function createComposerCompletion(options: Options) {
         target.sessionId !== owner.sessionId ||
         !options.active() ||
         !owner.editable() ||
+        owner.run() !== null ||
         composing()
       )
         return;
       const text = owner.draft();
       if (!text) return;
-      target.node.replaceRange({
+      const version = textVersion;
+      const generation = ++clearGeneration;
+      const applied = target.node.replaceRange({
         start: 0,
         end: text.length,
         text: '',
@@ -1033,6 +1190,21 @@ export function createComposerCompletion(options: Options) {
         expectedSelection: selection(),
       });
       close();
+      try {
+        if (
+          (await applied) &&
+          generation === clearGeneration &&
+          owner.run() === null &&
+          alive &&
+          options.session() === owner &&
+          editor() === target &&
+          textVersion <= version + 1
+        )
+          clearedDraft.set({ owner, text, version });
+      } catch (reason) {
+        if (alive && options.session() === owner && editor() === target)
+          owner.attachments.reportError(reason);
+      }
     },
     anchor: () =>
       opened()?.explicit
@@ -1046,6 +1218,7 @@ export function createComposerCompletion(options: Options) {
     attach(sessionId: string | null, node: ComposerEditor) {
       directoryHint = null;
       pendingInsert = null;
+      forgetClearedDraft();
       editor.set({ sessionId, node });
       selection.set({ start: 0, end: 0 });
       caret.set(null);
@@ -1081,6 +1254,7 @@ export function createComposerCompletion(options: Options) {
         afterSelection: { start: afterCaret, end: afterCaret },
       };
     },
+    openHistory,
     toggleAdd(target: { owner: string | null }) {
       const currentOwner = owner();
       if (
@@ -1120,12 +1294,16 @@ export function createComposerCompletion(options: Options) {
     submit(owner: ComposerSession, event: { text: string }) {
       if (options.session() !== owner || !options.active() || composing()) return;
       if (submitCommand(owner, event.text)) return;
-      if (!loading()) owner.submit(event);
+      if (!loading()) {
+        forgetClearedDraft();
+        owner.submit(event);
+      }
     },
     send(action: SendAction) {
       const owner = options.session();
       if (!owner || !options.active() || owner.sessionId !== action.owner || composing()) return;
       if (!submitCommand(owner, action.text)) {
+        forgetClearedDraft();
         owner.sendRendered(action);
         editor()?.node.focus();
       }
@@ -1156,41 +1334,47 @@ export function createComposerCompletion(options: Options) {
     },
     acceptSelected,
     queryPlaceholder: () =>
-      opened()?.source === 'files'
-        ? tr('Search files…')
-        : opened()?.source === 'commands'
-          ? tr('Search commands…')
-          : opened()?.source === 'prompts'
-            ? tr('Search prompt templates…')
-            : tr('Search skills…'),
+      opened()?.source === 'history'
+        ? tr('Search recent prompts…')
+        : opened()?.source === 'files'
+          ? tr('Search files…')
+          : opened()?.source === 'commands'
+            ? tr('Search commands…')
+            : opened()?.source === 'prompts'
+              ? tr('Search prompt templates…')
+              : tr('Search skills…'),
     title: () =>
-      opened()?.source === 'add' || opened()?.source === 'references'
-        ? tr('Add to message')
-        : opened()?.source === 'files'
-          ? tr('Files')
-          : opened()?.source === 'commands'
-            ? tr('Commands')
-            : opened()?.source === 'prompts'
-              ? tr('Prompt templates')
-              : opened()?.source === 'slash'
-                ? tr('Commands, prompts, and skills')
-                : tr('Skills'),
+      opened()?.source === 'history'
+        ? tr('Prompt history')
+        : opened()?.source === 'add' || opened()?.source === 'references'
+          ? tr('Add to message')
+          : opened()?.source === 'files'
+            ? tr('Files')
+            : opened()?.source === 'commands'
+              ? tr('Commands')
+              : opened()?.source === 'prompts'
+                ? tr('Prompt templates')
+                : opened()?.source === 'slash'
+                  ? tr('Commands, prompts, and skills')
+                  : tr('Skills'),
     empty: () =>
-      opened()?.source === 'references'
-        ? tr('No matching references')
-        : opened()?.source === 'files'
-          ? tr('No matching files.')
-          : opened()?.source === 'commands'
-            ? tr('No matching commands.')
-            : opened()?.source === 'prompts'
-              ? promptTemplates.composerTemplates(options.rootId).length === 0
-                ? tr('No prompt templates yet.')
-                : tr('No matching prompt templates.')
-              : opened()?.source === 'slash'
-                ? tr('No matching commands, prompts, or skills.')
-                : owner()?.backend() === null || owner()?.modelDetails().kind !== 'ready'
-                  ? tr('Choose a model to browse skills.')
-                  : tr('No matching skills.'),
+      opened()?.source === 'history'
+        ? tr('No matches.')
+        : opened()?.source === 'references'
+          ? tr('No matching references')
+          : opened()?.source === 'files'
+            ? tr('No matching files.')
+            : opened()?.source === 'commands'
+              ? tr('No matching commands.')
+              : opened()?.source === 'prompts'
+                ? promptTemplates.composerTemplates(options.rootId).length === 0
+                  ? tr('No prompt templates yet.')
+                  : tr('No matching prompt templates.')
+                : opened()?.source === 'slash'
+                  ? tr('No matching commands, prompts, or skills.')
+                  : owner()?.backend() === null || owner()?.modelDetails().kind !== 'ready'
+                    ? tr('Choose a model to browse skills.')
+                    : tr('No matching skills.'),
   };
 }
 
@@ -1230,156 +1414,217 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
   // the menu sliding over the line being typed.
   const room = signal<number | null>(null);
   const noteHeight = signal(0);
+  // Hold the last open snapshot while AnimatedOverlay plays its 150ms exit transition
+  // so width, offset, search bar, and rows never jump or collapse mid-exit.
+  const lastOpened = signal<ReturnType<ComposerCompletionView['opened']>>(null);
+  const lastRows = signal<readonly ComposerCompletionRow[]>([]);
+  const lastEmpty = signal('');
+  effect(() => {
+    const current = state.opened();
+    if (current !== null) {
+      lastOpened.set(current);
+      lastRows.set(state.rows());
+      lastEmpty.set(state.empty());
+    }
+  });
+  const shownOpened = () => state.opened() ?? lastOpened();
+  const shownRows = () => (state.opened() !== null ? state.rows() : lastRows());
+  const shownEmpty = () => (state.opened() !== null ? state.empty() : lastEmpty());
   return (
-    <If when={state.opened() !== null && state.anchor() != null}>
-      <Overlay
-        anchor={state.anchor()}
-        placement="top"
-        align="start"
-        // From the first line: the composer's top padding, then an 8pt gap.
-        offset={20}
-        margin={16}
-        onPosition={({ available }) => room.set(available.height)}
-        onPressOutside={state.close}
-        onCancel={state.dismiss}
-        accessibilityLabel={state.title()}
-        style={{
-          ...floatingStyle(),
-          width: Math.min(480, Math.max(0, windowSize().width - 32)),
-          maxHeight: room() ?? Math.max(0, windowSize().height - 32),
-        }}
-      >
-        <If when={state.opened()?.explicit && state.opened()?.source !== 'add'}>
-          <View style={menuRowStyle()}>
-            <Icon name="search" color={C.muted} />
-            <Input
-              ref={state.queryInput}
-              onFocus={() => state.queryFocused.set(true)}
-              onBlur={() => state.queryFocused.set(false)}
-              value={state.query()}
-              onChange={({ value: text }) => state.query.set(text)}
-              onSelectionChange={state.querySelection}
-              onSubmit={inputAction(state.acceptSelected, {
-                read: state.opened()!.serial,
-              })}
-              onCompositionChange={state.queryComposition}
-              placeholder={state.queryPlaceholder()}
-              accessibilityLabel={state.queryPlaceholder()}
-              style={{
-                ...captionTextStyle,
-                flex: 1,
-                minWidth: 0,
-                color: C.text,
-                placeholderColor: C.muted,
-              }}
-            />
-          </View>
-          <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
-        </If>
-        <View
-          style={{ flexShrink: 0 }}
-          onLayout={({ bounds }) => noteHeight.set(bounds.size.height)}
-        >
-          <If when={state.loading()}>
-            <Text style={noteStyle()}>
-              {state.opened()?.source === 'references'
-                ? tr('Loading…')
-                : state.opened()?.source === 'files'
-                  ? tr('Searching files…')
-                  : tr('Loading skills…')}
-            </Text>
-          </If>
-          <If when={state.error()}>
-            <Text style={[{ ...noteStyle(), color: C.danger }, { userSelect: 'text' }]}>
-              {state.error()}
-            </Text>
-          </If>
-        </View>
-        <If when={!state.queryComposing()}>
-          <List
-            each={state.rows()}
-            keyExtractor={(row) => row.id}
-            ref={state.list}
-            estimatedItemSize={ROW}
+    <AnimatedOverlay
+      open={state.opened() !== null && state.anchor() != null}
+      anchor={state.anchor()}
+      placement="top"
+      align="start"
+      // From the first line: the composer's top padding, then an 8pt gap;
+      // when anchored directly to the `+` trigger button, sit cleanly 8pt above it.
+      offset={shownOpened()?.explicit ? 8 : 20}
+      margin={8}
+      onPosition={({ available }) => room.set(available.height)}
+      onPressOutside={state.close}
+      onCancel={state.dismiss}
+      onClosed={() => {
+        if (state.opened() === null) {
+          lastOpened.set(null);
+          lastRows.set([]);
+          lastEmpty.set('');
+        }
+      }}
+      accessibilityLabel={state.title()}
+      style={{
+        ...floatingStyle(),
+        width: Math.min(
+          shownOpened()?.source === 'add' ? 264 : 440,
+          Math.max(0, windowSize().width - 32),
+        ),
+        maxHeight: room() ?? Math.max(0, windowSize().height - 32),
+      }}
+    >
+      <If when={shownOpened()?.explicit && shownOpened()?.source !== 'add'}>
+        <View style={menuRowStyle()}>
+          <Icon name="search" color={C.muted} />
+          <Input
+            ref={state.queryInput}
+            onFocus={() => state.queryFocused.set(true)}
+            onBlur={() => state.queryFocused.set(false)}
+            value={state.query()}
+            onChange={({ value: text }) => state.query.set(text)}
+            onSelectionChange={state.querySelection}
+            onSubmit={inputAction(state.acceptSelected, {
+              read: shownOpened()!.serial,
+            })}
+            onCompositionChange={state.queryComposition}
+            placeholder={state.queryPlaceholder()}
+            accessibilityLabel={state.queryPlaceholder()}
             style={{
-              height: shownListHeight(
-                state.rows(),
-                Math.min(
-                  windowSize().height / 2,
-                  // The menu frame, status notes and search row sit above the list.
-                  (room() ?? Infinity) -
-                    10 -
-                    noteHeight() -
-                    (state.opened()?.explicit && state.opened()?.source !== 'add'
-                      ? ROW + DIVIDER
-                      : 0),
-                ),
-              ),
-              flexShrink: 1,
-              minHeight: 0,
+              ...captionTextStyle,
+              flex: 1,
+              minWidth: 0,
+              color: C.text,
+              placeholderColor: C.muted,
             }}
-            empty={
-              !state.loading() && !state.error() ? (
-                <Text style={noteStyle()}>{state.empty()}</Text>
-              ) : (
-                <View />
-              )
-            }
-          >
-            {(row, index) => (
-              <View>
-                <If when={row().divider && index() > 0}>
-                  <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
-                </If>
-                <If when={opensSection(state.rows(), index())}>
-                  <Text style={menuLabelStyle()}>{row().heading}</Text>
-                </If>
-                <Button
-                  accessibilityLabel={row().title}
-                  disabled={row().disabled}
-                  onPress={inputAction(state.accept, row().action)}
+          />
+        </View>
+        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+      </If>
+      <View style={{ flexShrink: 0 }} onLayout={({ bounds }) => noteHeight.set(bounds.size.height)}>
+        <If when={state.loading()}>
+          <Text style={noteStyle()}>
+            {shownOpened()?.source === 'references'
+              ? tr('Loading…')
+              : shownOpened()?.source === 'files'
+                ? tr('Searching files…')
+                : tr('Loading skills…')}
+          </Text>
+        </If>
+        <If when={state.error()}>
+          <Text style={[{ ...noteStyle(), color: C.danger }, { userSelect: 'text' }]}>
+            {state.error()}
+          </Text>
+        </If>
+      </View>
+      <If when={!state.queryComposing()}>
+        <List
+          each={shownRows()}
+          keyExtractor={(row) => row.id}
+          ref={state.list}
+          estimatedItemSize={ROW}
+          style={{
+            height: shownListHeight(
+              shownRows(),
+              Math.min(
+                windowSize().height / 2,
+                // The menu frame, status notes and search row sit above the list.
+                (room() ?? Infinity) -
+                  10 -
+                  noteHeight() -
+                  (shownOpened()?.explicit && shownOpened()?.source !== 'add' ? ROW + DIVIDER : 0),
+              ),
+            ),
+            flexShrink: 1,
+            minHeight: 0,
+          }}
+          empty={
+            !state.loading() && !state.error() ? (
+              <Text style={noteStyle()}>{shownEmpty()}</Text>
+            ) : (
+              <View />
+            )
+          }
+        >
+          {(row, index) => (
+            <View>
+              <If when={row().divider && index() > 0}>
+                <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+              </If>
+              <If when={opensSection(shownRows(), index())}>
+                <Text style={menuLabelStyle()}>{row().heading}</Text>
+              </If>
+              <Button
+                accessibilityLabel={row().title}
+                disabled={row().disabled}
+                onPress={inputAction(state.accept, row().action)}
+                style={{
+                  ...menuRowStyle(),
+                  height: ROW,
+                  backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
+                }}
+                focusVisibleStyle={menuRowHoverStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Icon name={row().icon} size={14} color={C.secondary} />
+                <View
                   style={{
-                    ...menuRowStyle(),
-                    height: ROW,
-                    backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
+                    flex: 1,
+                    minWidth: 0,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
                   }}
-                  focusVisibleStyle={menuRowHoverStyle()}
-                  disabledStyle={controlDisabledStyle}
                 >
-                  <Icon name={row().icon} color={C.secondary} />
-                  <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', gap: 8 }}>
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: C.text,
+                        flexShrink: 0,
+                        maxWidth: row().detail ? '62%' : '100%',
+                      },
+                      singleLineText,
+                    ]}
+                  >
+                    {row().title}
+                  </Text>
+                  <If when={row().detail}>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, flexShrink: 0, maxWidth: '70%' },
-                        { numberOfLines: 1 },
+                        {
+                          fontSize: fontSizes.caption,
+                          lineHeight: 16,
+                          color: C.muted,
+                          flex: 1,
+                          minWidth: 0,
+                        },
+                        singleLineText,
                       ]}
                     >
-                      {row().title}
+                      {row().detail}
                     </Text>
-                    <If when={row().detail}>
-                      <Text
-                        style={[
-                          { ...captionTextStyle, color: C.muted, flex: 1, minWidth: 0 },
-                          { numberOfLines: 1 },
-                        ]}
-                      >
-                        {row().detail}
-                      </Text>
-                    </If>
+                  </If>
+                </View>
+                <If when={row().shortcut}>
+                  <View
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: radius(4),
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: fontSizes.micro,
+                        lineHeight: 14,
+                        color: C.muted,
+                      }}
+                    >
+                      {row().shortcut}
+                    </Text>
                   </View>
-                  <If when={row().shortcut}>
-                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{row().shortcut}</Text>
-                  </If>
-                  <If when={state.opened()?.source === 'references' && state.index() === index()}>
-                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>↵</Text>
-                  </If>
-                </Button>
-              </View>
-            )}
-          </List>
-        </If>
-      </Overlay>
-    </If>
+                </If>
+                <If when={shownOpened()?.source === 'references' && state.index() === index()}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                    ↵
+                  </Text>
+                </If>
+              </Button>
+            </View>
+          )}
+        </List>
+      </If>
+    </AnimatedOverlay>
   );
 }
 
@@ -1388,13 +1633,18 @@ const commandIcons: Partial<Record<string, IconName>> = {
   resume: 'conversation',
   find: 'search',
   new: 'plus',
-  bot: 'bot',
+  bot: 'baka',
   workspace: 'folder',
   model: 'thinking',
   settings: 'settings',
+  memory: 'note',
+  skills: 'book',
+  agents: 'bot',
+  mcp: 'link',
   files: 'file',
   goal: 'goal',
   compact: 'compaction',
+  copy: 'copy',
   latest: 'latest',
   history: 'up',
   activity: 'activity',

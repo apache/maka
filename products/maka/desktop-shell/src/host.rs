@@ -24,18 +24,22 @@ use maka_event_log::root::RootLocation;
 use maka_host_runtime::application::host::{Client as HostClient, discovery, startup};
 use maka_workbench::bindings::{Bindings, HostFilesystem};
 use nsh_engine::EngineConfig;
-use std::path::PathBuf;
-#[cfg(not(windows))]
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::runtime::Handle;
-#[cfg(not(windows))]
 use uuid::Uuid;
 
-/// How long a check waits for the Host to answer.
+/// How long a check waits for the Host to answer. On Windows this must strictly
+/// exceed `maka_host_runtime::ipc::windows`'s 2s `PIPE_BUSY_TIMEOUT` so a
+/// retiring Host draining active pipe handles resolves to `ConnectionRefused`
+/// (`false`) instead of expiring the outer timeout (`true`).
+#[cfg(windows)]
+const STATUS_LIMIT: Duration = Duration::from_secs(3);
 #[cfg(not(windows))]
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 /// How long quitting waits for the Host connection to close.
-#[cfg(not(windows))]
 pub const DETACH_LIMIT: Duration = Duration::from_secs(5);
 
 /// The workbench on one Host: its bindings, the engine configuration made
@@ -43,9 +47,7 @@ pub const DETACH_LIMIT: Duration = Duration::from_secs(5);
 pub struct Connection {
     pub bindings: Bindings,
     pub config: EngineConfig,
-    #[cfg(not(windows))]
     pub endpoint: PathBuf,
-    #[cfg(not(windows))]
     pub epoch: Uuid,
 }
 
@@ -53,11 +55,10 @@ impl Connection {
     /// Admits the Host client and sets the workbench up on it.
     pub async fn admit(
         host: HostClient,
-        #[cfg(not(windows))] endpoint: PathBuf,
+        endpoint: PathBuf,
         root: &RootLocation,
         runtime: Handle,
     ) -> Result<Self, String> {
-        #[cfg(not(windows))]
         let epoch = host.epoch();
         let (client, directory) = maka_workbench::host::admit_in(
             host,
@@ -75,11 +76,26 @@ impl Connection {
         bindings.attach_ssh_onboarding(std::sync::Arc::new(
             crate::ssh_onboarding::DesktopSshOnboarding::new(root.canonical_path()),
         ));
-        let mut config = maka_workbench::configuration_with_media_roots(
-            bindings.registry(None),
-            runtime,
-            media_roots,
-        );
+        let registry = bindings.registry(None);
+        #[cfg(target_os = "macos")]
+        let registry = {
+            use nsh_gpu::GpuRegistry;
+            let mut registry = registry;
+            let frames = bindings.video_frames();
+            registry.gpu_renderer(nsh_core::gpu::MEDIA_SURFACE, move || video(frames.clone()));
+            registry
+        };
+        let mut config =
+            maka_workbench::configuration_with_media_roots(registry, runtime, media_roots);
+        #[cfg(target_os = "macos")]
+        {
+            let frames = bindings.video_frames();
+            let resolve: nsh_core::gpu::PluginMediaResolver = Box::new(move |scope| {
+                let scoped = frames.scoped(scope);
+                nsh_gpu::renderer_source(move || video(scoped.clone()))
+            });
+            config.context = config.context.with(resolve);
+        }
         config.context = config.context.with(bindings.reload());
         config.data_dir = Some(directory);
         config.assets = Some(bindings.assets());
@@ -87,18 +103,27 @@ impl Connection {
         Ok(Self {
             bindings,
             config,
-            #[cfg(not(windows))]
             endpoint,
-            #[cfg(not(windows))]
             epoch,
         })
     }
 }
 
+#[cfg(target_os = "macos")]
+fn video(frames: maka_room_media::VideoFrameStore) -> impl nsh_gpu::GpuRenderer {
+    nsh_gpu::media_renderer(move |track, wake| {
+        let subscription = frames.listen(track, move || wake.wake());
+        move || {
+            subscription.latest().map(|frame| {
+                nsh_gpu::MediaFrame::new(frame.width, frame.height, frame.generation, frame.rgba)
+            })
+        }
+    })
+}
+
 /// Whether the Host at `endpoint` with `epoch` runs and is not closing. A
 /// Host that does not answer within [`STATUS_LIMIT`] counts as running: only
 /// one that is gone, replaced or closing has stopped.
-#[cfg(not(windows))]
 pub async fn runs(endpoint: &Path, epoch: Uuid) -> bool {
     match tokio::time::timeout(STATUS_LIMIT, HostClient::status(endpoint, Some(epoch))).await {
         Ok(status) => status.is_ok_and(|status| !status.closing && !status.closed),
@@ -167,7 +192,7 @@ pub async fn quit(bindings: Bindings) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 /// Closes `bindings` for good, within [`DETACH_LIMIT`]. A failure is reported
 /// only while their Host runs: one that stopped has no client left to detach.
 pub async fn detach(bindings: Bindings, endpoint: &Path, epoch: Uuid) {
@@ -181,7 +206,5 @@ pub async fn detach(bindings: Bindings, endpoint: &Path, epoch: Uuid) {
     }
 }
 
-#[cfg(not(windows))]
 mod reconnect;
-#[cfg(not(windows))]
 pub use reconnect::{Root, stopped};

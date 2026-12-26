@@ -79,7 +79,10 @@ impl Object for Target {
 impl Target {
     fn remove(&mut self, kind: &str, callback: Raw, capture: bool) {
         if let Some(i) = self.listeners.iter().position(|l| {
-            l.kind == kind && l.capture == capture && js::same(l.callback.raw(), callback)
+            l.kind == kind
+                && l.capture == capture
+                && !l.callback.is_undefined()
+                && js::same(l.callback.raw(), callback)
         }) {
             let l = self.listeners.remove(i);
             l.removed.set(true);
@@ -403,30 +406,43 @@ native!(
 
 native!(
     fn remove_event_listener(cx, this, args) {
+        drop(target(cx, this)?);
         let kind = js::to_string(cx, args.get(0))?;
+        let callback = args.get(1);
+        if !js::is_nullish(callback) && !js::is_object(callback) {
+            return Err(js::type_error(cx, "the listener is not an object"));
+        }
         let capture = capture_option(cx, args.get(2))?;
-        target(cx, this)?.remove(&kind, args.get(1), capture);
+        if js::is_nullish(callback) {
+            return Ok(V::undefined());
+        }
+        target(cx, this)?.remove(&kind, callback, capture);
         Ok(V::undefined())
     }
 );
 
 native!(
     fn dispatch_event(cx, this, args) {
+        drop(target(cx, this)?);
         let e = args.get(0);
         if !super::is::<Event>(cx, e) {
             return Err(js::type_error(cx, "dispatchEvent needs an Event"));
         }
-        event(cx, e)?.trusted = false;
-        dispatch(cx, this, e).map(V::bool)
+        dispatch_with(cx, this, e, true).map(V::bool)
     }
 );
 
-/// A listener as a dispatch saw it: callback, capture, once, passive, and
-/// its removed flag.
-type Snapshot = (V, bool, bool, bool, Rc<Cell<bool>>);
+/// A listener as a dispatch phase saw it: callback, once, passive, and its
+/// removed flag.
+type Snapshot = (V, bool, bool, Rc<Cell<bool>>);
 
 /// Dispatches event `e` at `target`: whether it was not canceled.
 pub(crate) fn dispatch(cx: Ctx, target_obj: Raw, e: Raw) -> R<bool> {
+    dispatch_with(cx, target_obj, e, false)
+}
+
+fn dispatch_with(cx: Ctx, target_obj: Raw, e: Raw, untrusted: bool) -> R<bool> {
+    drop(target(cx, target_obj)?);
     let kind = {
         let mut ev = event(cx, e)?;
         if ev.dispatching {
@@ -436,34 +452,40 @@ pub(crate) fn dispatch(cx: Ctx, target_obj: Raw, e: Raw) -> R<bool> {
                 "InvalidStateError",
             ));
         }
+        // WHATWG DOM `EventTarget.prototype.dispatchEvent`: clear `isTrusted`
+        // only after validating the dispatch flag.
+        if untrusted {
+            ev.trusted = false;
+        }
         ev.dispatching = true;
         ev.target = V::dup(cx, target_obj);
         ev.current_target = V::dup(cx, target_obj);
         ev.phase = AT_TARGET as u8;
         ev.kind.clone()
     };
-    // The listeners as they are now; removals during dispatch still apply.
-    let snapshot: Vec<Snapshot> = target(cx, target_obj)?
-        .listeners
-        .iter()
-        .filter(|l| l.kind == kind)
-        .map(|l| {
-            (
-                l.callback.clone_ref(),
-                l.capture,
-                l.once,
-                l.passive,
-                l.removed.clone(),
-            )
-        })
-        .collect();
     'phases: for capture_phase in [true, false] {
-        for (callback, capture, once, passive, removed) in &snapshot {
-            if *capture != capture_phase || removed.get() {
+        // WHATWG DOM `invoke` step 6: honor pre-dispatch propagation stop and
+        // `stopPropagation()` called during the capture phase.
+        {
+            let ev = event(cx, e)?;
+            if ev.stop_propagation || ev.stop_immediate {
+                break 'phases;
+            }
+        }
+        // The listeners for this phase as they are now; removals during
+        // dispatch still apply.
+        let snapshot: Vec<Snapshot> = target(cx, target_obj)?
+            .listeners
+            .iter()
+            .filter(|l| l.kind == kind && l.capture == capture_phase)
+            .map(|l| (l.callback.clone_ref(), l.once, l.passive, l.removed.clone()))
+            .collect();
+        for (callback, once, passive, removed) in &snapshot {
+            if removed.get() {
                 continue;
             }
             if *once {
-                target(cx, target_obj)?.remove(&kind, callback.raw(), *capture);
+                target(cx, target_obj)?.remove(&kind, callback.raw(), capture_phase);
             }
             let callback = if callback.is_undefined() {
                 // An event handler attribute: its current value.
@@ -622,12 +644,12 @@ pub(crate) fn abort(cx: Ctx, s: Raw, reason: Raw) -> R<()> {
     };
     let mut dependents = Vec::new();
     for w in weak {
-        let d = js::invoke(cx, w.raw(), "deref", &[])?;
+        let d = super::weak_deref(cx, w.raw())?;
         if js::is_undefined(d.raw()) {
             continue;
         }
         let mut dep = signal(cx, d.raw())?;
-        if !dep.aborted {
+        if dep.dependent && !dep.aborted {
             dep.aborted = true;
             dep.reason = reason.clone_ref();
             drop(dep);
@@ -740,8 +762,6 @@ native!(
             }
         }
         signal(cx, result.raw())?.dependent = true;
-        let g = js::global(cx);
-        let weak_ref = js::get(cx, g.raw(), "WeakRef")?;
         for s in &signals {
             // A dependent signal's sources stand for it.
             let sources = {
@@ -760,7 +780,7 @@ native!(
                 if already {
                     continue;
                 }
-                let weak = js::construct(cx, weak_ref.raw(), &[result.raw()])?;
+                let weak = super::weak_ref(cx, result.raw())?;
                 let stale = {
                     let mut src = signal(cx, source.raw())?;
                     src.dependents.push(weak);
@@ -782,7 +802,7 @@ fn prune(cx: Ctx, s: Raw) -> R<()> {
     let weak = std::mem::take(&mut signal(cx, s)?.dependents);
     let mut alive = Vec::with_capacity(weak.len());
     for w in weak {
-        let d = js::invoke(cx, w.raw(), "deref", &[])?;
+        let d = super::weak_deref(cx, w.raw())?;
         if !js::is_undefined(d.raw()) {
             alive.push(w);
         }

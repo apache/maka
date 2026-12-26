@@ -73,19 +73,19 @@ import {
   codeTextStyle,
   controlDisabledStyle,
   controlStyle,
-  ink,
   layered,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
-  raisedControlStyle,
   stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
   menuDetailTextStyle,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 
 export { createCurrentDiff, type CurrentDiffModel, type CurrentDiffTarget };
@@ -545,10 +545,10 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
           </Text>
         </View>
         <If when={renderableState() !== null}>
-          <Text style={{ ...captionTextStyle, color: C.success }}>
+          <Text style={{ ...captionTextStyle, color: C.success, fontVariant: ['tabular-nums'] }}>
             +{formatCount(stats().added)}
           </Text>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>
+          <Text style={{ ...captionTextStyle, color: C.danger, fontVariant: ['tabular-nums'] }}>
             −{formatCount(stats().deleted)}
           </Text>
         </If>
@@ -662,63 +662,19 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             flexWrap: 'wrap',
           }}
         >
-          <View
-            role="tablist"
-            style={{
-              flexDirection: 'row',
-              backgroundColor: ink(0.055),
-              padding: 2,
-              borderRadius: radius(PILL),
-              gap: 2,
-            }}
-          >
-            <Button
-              role="tab"
-              selected={layout() === 'split'}
-              onPress={() => layout.set('split')}
-              style={{
-                height: 24,
-                paddingHorizontal: 8,
-                borderRadius: radius(PILL),
-                justifyContent: 'center',
-                backgroundColor: 'transparent',
-                ...(layout() === 'split' ? raisedControlStyle() : {}),
-              }}
-              focusStyle={quietFocusStyle()}
-            >
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: layout() === 'split' ? C.text : C.secondary,
-                }}
-              >
-                {tr('Split')}
-              </Text>
-            </Button>
-            <Button
-              role="tab"
-              selected={layout() === 'unified'}
-              onPress={() => layout.set('unified')}
-              style={{
-                height: 24,
-                paddingHorizontal: 8,
-                borderRadius: radius(PILL),
-                justifyContent: 'center',
-                backgroundColor: 'transparent',
-                ...(layout() === 'unified' ? raisedControlStyle() : {}),
-              }}
-              focusStyle={quietFocusStyle()}
-            >
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: layout() === 'unified' ? C.text : C.secondary,
-                }}
-              >
-                {tr('Unified')}
-              </Text>
-            </Button>
-          </View>
+          <ViewSegmentGroup>
+            <Each of={['split', 'unified'] as const} key={(mode) => mode}>
+              {(mode) => (
+                <ViewSegment
+                  label={mode() === 'split' ? tr('Split') : tr('Unified')}
+                  selected={layout() === mode()}
+                  onPress={() => layout.set(mode())}
+                  style={{ height: 24, paddingHorizontal: 8 }}
+                  textStyle={captionTextStyle}
+                />
+              )}
+            </Each>
+          </ViewSegmentGroup>
 
           <Button
             accessibilityLabel={tr('Previous change')}

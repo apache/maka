@@ -13,7 +13,9 @@ use std::{
 
 use chrono::NaiveTime;
 use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, time_field};
-use nsh_core::{MountItem, NodeId, Size, platform::Os, prelude::*};
+use nsh_core::{
+    Command, MountItem, NodeId, PayloadValue, Size, keymap::When, platform::Os, prelude::*,
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
@@ -591,4 +593,182 @@ fn disabled_time_field_blocks_edits_and_drops_focus() {
     assert!(app.screen().shows("10"));
     assert!(app.screen().shows("30"));
     assert_eq!(log(&app), "10:30:00");
+}
+
+#[component]
+fn BoundedToggleDisabledTime() -> impl IntoElement {
+    let disabled = signal(false);
+    let changes = signal(Vec::<String>::new());
+    on_key_with(
+        "f7",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| disabled.update(|d| *d = !*d),
+    );
+    view()
+        .child(
+            time_field()
+                .test_id("field")
+                .accessibility_label("Alarm")
+                .default_value(at(9, 30).unwrap())
+                .min(at(9, 15))
+                .max(at(17, 45))
+                .disabled(disabled)
+                .w(px(200.0))
+                .h(px(30.0))
+                .on_change(move |t: &TimeOfDay| {
+                    changes.update(|list| list.push(t.0.to_string()));
+                }),
+        )
+        .child(text(move || format!("Log: {}", changes.get().join(" "))))
+}
+
+#[test]
+fn disabled_time_field_does_not_commit_on_blur_or_keep_pending_digit() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<BoundedToggleDisabledTime>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:09").unwrap();
+
+    // Focus the hour segment and type an incomplete out-of-range digit ("1" -> 01:30).
+    app.press("text:09").unwrap();
+    app.press_key("1").unwrap();
+    app.wait_for("text:01").unwrap();
+    assert_eq!(log(&app), "01:30:00");
+
+    // Disable while focused: the resulting blur must not clamp 01:30 to min (09:15)
+    // or emit Change while disabled.
+    app.press_key("f7").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.screen().shows("01"));
+    assert!(app.screen().shows("30"));
+    assert_eq!(log(&app), "01:30:00");
+
+    // Re-enable, focus via Tab (keeping hour selected), and type "2":
+    // stale pending_digit (Some(1)) must not combine into 12:30.
+    app.press_key("f7").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    app.press_key("tab").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    app.press_key("2").unwrap();
+    app.wait_for("text:02").unwrap();
+    assert!(app.screen().shows("30"));
+    assert_eq!(log(&app), "01:30:00 02:30:00");
+
+    // A normal blur while enabled still commits and clamps 02:30 to min (09:15).
+    app.press_key("escape").unwrap();
+    app.wait_for("text:09").unwrap();
+    assert!(app.screen().shows("15"));
+    assert_eq!(log(&app), "01:30:00 02:30:00 09:15:00");
+}
+
+/// A field at midnight with seconds on a 12-hour clock that keeps its own
+/// time.
+#[component]
+fn Midnight() -> impl IntoElement {
+    view().child(
+        time_field()
+            .accessibility_label("Alarm")
+            .precision(TimePrecision::Second)
+            .hour_cycle(HourCycle::H12),
+    )
+}
+
+/// A key that reaches the native input before the field's correction does:
+/// the platform drops the correction (it is based on fewer edits than the
+/// user made), so the edit is on the text the input still holds, not on the
+/// one the field sent (#7306).
+#[test]
+fn a_key_typed_before_the_correction_arrives_is_read_alone() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<Midnight>());
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("label:Alarm").unwrap();
+    app.type_text("label:Alarm", "09").unwrap();
+    app.settle();
+    let holds = |app: &Headless| {
+        app.screen()
+            .input_field_text("label:Alarm")
+            .unwrap()
+            .map(str::to_owned)
+    };
+    assert_eq!(holds(&app).as_deref(), Some("09:00:00 AM"));
+
+    // The input still had "12:00:00 AM" and the two keys when "0" came.
+    let id = app.screen().id("label:Alarm").unwrap();
+    app.engine().control().dispatch_event(
+        id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "12:00:00 AM090".into(),
+            count: 1000,
+        },
+    );
+    app.settle();
+    assert_eq!(holds(&app).as_deref(), Some("09:00:00 AM"));
+}
+
+/// AppKit / UIKit report the caret an edit leaves (`textViewDidChangeSelection:`)
+/// before the edit's text (`textDidChange:`): a collapsed caret past the known
+/// end must not be dragged back to the previous end, while earlier carets and
+/// non-collapsed selections are still pulled back to the end.
+#[test]
+fn a_caret_reported_before_its_edit_is_not_moved_back() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Midnight>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("label:Alarm").unwrap();
+    let id = app.screen().id("label:Alarm").unwrap();
+    let end = "12:00:00 AM".encode_utf16().count() as u32;
+
+    let dispatch_selection = |app: &mut Headless, start: u32, sel_end: u32| {
+        app.clear_commands();
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![
+                ("start", PayloadValue::Number(f64::from(start))),
+                ("end", PayloadValue::Number(f64::from(sel_end))),
+            ]),
+        );
+        app.settle();
+        app.screen()
+            .commands()
+            .iter()
+            .filter(|(target, cmd)| *target == id && matches!(cmd, Command::SetSelection { .. }))
+            .map(|(_, cmd)| cmd.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Collapsed caret ahead of `text_now` (AppKit reporting selection before text):
+    // must NOT be moved back.
+    assert!(
+        dispatch_selection(&mut app, end + 1, end + 1).is_empty(),
+        "collapsed caret ahead of the last known text must not be dragged back"
+    );
+
+    // Caret before the end is still pulled back to `end`.
+    assert_eq!(
+        dispatch_selection(&mut app, 3, 3),
+        vec![Command::SetSelection { start: end, end }]
+    );
+
+    // Non-collapsed selection (even reaching past `end`) is still collapsed to `end`.
+    assert_eq!(
+        dispatch_selection(&mut app, 0, end + 1),
+        vec![Command::SetSelection { start: end, end }]
+    );
+
+    // End-to-end typing on macOS still updates the field cleanly.
+    app.type_text("label:Alarm", "09").unwrap();
+    app.settle();
+    assert_eq!(
+        app.screen().input_field_text("label:Alarm").unwrap(),
+        Some("09:00:00 AM")
+    );
 }

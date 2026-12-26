@@ -8,7 +8,7 @@ mod extension;
 mod formula;
 pub(crate) mod highlight;
 mod html;
-mod markdown;
+pub(crate) mod markdown;
 mod marks;
 #[cfg(feature = "math")]
 mod math;
@@ -16,6 +16,7 @@ mod parse;
 mod parts;
 mod search;
 mod selection;
+mod stream;
 mod tex_text;
 mod view;
 
@@ -39,6 +40,7 @@ pub use self::{
     parts::{PartStyle, TextViewClasses, TextViewPart, TextViewParts, TextViewStyles},
     search::TextViewRange,
     selection::{TextSelectionFormat, TextSelectionOptions},
+    stream::{StreamEffect, StreamReveal, StreamUnit},
     view::{
         CodeHighlighter, TextView, TextViewApi, TextViewCodeAction, TextViewCodeActionEvent,
         TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewHeading,

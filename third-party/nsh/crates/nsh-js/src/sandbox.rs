@@ -22,12 +22,13 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use nsh_core::js::Limits;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use nsh_core::time::Instant;
 use rquickjs::{Ctx, allocator::Allocator};
 
@@ -41,8 +42,10 @@ use rquickjs::{Ctx, allocator::Allocator};
 /// from the allocator): no header per allocation, many of which are a few
 /// dozen bytes. WebAssembly has no such `malloc`; it uses Rust's.
 pub(crate) struct HeapAllocator {
-    /// Bytes allocated, as `usable_size` counts them.
-    used: usize,
+    /// Bytes allocated, as `usable_size` counts them. Shared so the
+    /// engine can read the heap's size without walking it; only this
+    /// allocator writes it (plain load and store, no read-modify-write).
+    used: Arc<AtomicUsize>,
     /// Most bytes allocated at once (0: no limit).
     limit: usize,
     exhausted: Arc<AtomicBool>,
@@ -53,21 +56,30 @@ pub(crate) struct HeapAllocator {
 impl HeapAllocator {
     /// An allocator of at most `limit` bytes (0: no limit) and the flag it
     /// sets when it refuses an allocation.
-    pub(crate) fn new(limit: usize) -> (Self, Arc<AtomicBool>) {
+    pub(crate) fn new(limit: usize) -> (Self, Arc<AtomicBool>, Arc<AtomicUsize>) {
         let exhausted = Arc::new(AtomicBool::new(false));
+        let used = Arc::new(AtomicUsize::new(0));
         let allocator = Self {
-            used: 0,
+            used: used.clone(),
             limit,
             exhausted: exhausted.clone(),
             #[cfg(target_arch = "wasm32")]
             inner: rquickjs::allocator::RustAllocator,
         };
-        (allocator, exhausted)
+        (allocator, exhausted, used)
+    }
+
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    fn set_used(&self, used: usize) {
+        self.used.store(used, Ordering::Relaxed);
     }
 
     /// Whether `size` more bytes fit; records a refusal.
     fn fits(&self, size: usize) -> bool {
-        let fits = self.limit == 0 || self.used.saturating_add(size) <= self.limit;
+        let fits = self.limit == 0 || self.used().saturating_add(size) <= self.limit;
         if !fits {
             self.exhausted.store(true, Ordering::Relaxed);
         }
@@ -78,7 +90,7 @@ impl HeapAllocator {
     fn counted(&mut self, ptr: *mut u8) -> *mut u8 {
         if !ptr.is_null() {
             // SAFETY: an allocation of this allocator.
-            self.used += unsafe { <Self as Allocator>::usable_size(ptr) };
+            self.set_used(self.used() + unsafe { <Self as Allocator>::usable_size(ptr) });
         }
         ptr
     }
@@ -144,7 +156,7 @@ unsafe impl Allocator for HeapAllocator {
     unsafe fn dealloc(&mut self, ptr: *mut u8) {
         // SAFETY: the caller hands back an allocation of this allocator.
         unsafe {
-            self.used -= Self::usable_size(ptr);
+            self.set_used(self.used() - Self::usable_size(ptr));
             #[cfg(not(target_arch = "wasm32"))]
             system::free(ptr.cast());
             #[cfg(target_arch = "wasm32")]
@@ -165,7 +177,7 @@ unsafe impl Allocator for HeapAllocator {
         #[cfg(target_arch = "wasm32")]
         let new = unsafe { self.inner.realloc(ptr, new_size) };
         if !new.is_null() {
-            self.used -= old;
+            self.set_used(self.used() - old);
         }
         self.counted(new)
     }
@@ -251,8 +263,15 @@ impl Budget {
         };
         self.phase.set(phase);
         self.tripped.set(None);
-        // `Duration::MAX` (no limit) is past any reading: no deadline.
-        self.deadline.set(charged_now().checked_add(budget));
+        // `Duration::MAX` (no limit) has no deadline; check explicitly rather
+        // than relying on `checked_add` overflowing, because a fresh thread's
+        // CPU clock can read zero (and standalone calls skip reading it).
+        let deadline = if budget == Duration::MAX {
+            None
+        } else {
+            charged_now().checked_add(budget)
+        };
+        self.deadline.set(deadline);
         true
     }
 
@@ -277,7 +296,7 @@ impl Budget {
         })
     }
 
-    /// The runtime's interrupt handler: true once the running call is past
+    /// The runtime's interrupt handler: true once the running call reaches
     /// its deadline or the engine is stopping.
     pub(crate) fn interrupt_handler(
         &self,
@@ -294,7 +313,10 @@ impl Budget {
                 return true;
             }
             match deadline.get() {
-                Some(d) if charged_now() > d => {
+                // `>=` rather than `>`: a `Duration::ZERO` budget sets
+                // `deadline == start`, which must trip immediately even on
+                // coarser thread CPU clocks such as Windows `GetThreadTimes`.
+                Some(d) if charged_now() >= d => {
                     tripped.set(Some(phase.get()));
                     true
                 }
@@ -305,19 +327,20 @@ impl Budget {
 }
 
 /// A reading of the clock calls are charged on ([`charged_now`]).
-#[cfg(unix)]
-type Charged = std::time::Duration;
-#[cfg(not(unix))]
+#[cfg(any(unix, windows))]
+type Charged = Duration;
+#[cfg(not(any(unix, windows)))]
 type Charged = Instant;
 
 /// Now on the clock calls are charged on: the time the current thread has
-/// run (its CPU time) on Linux, Android, macOS and iOS, monotonic time
-/// elsewhere. A call is cut off for running too long, not for being stopped:
-/// a mobile system freezes an app in the background (Android's app freezers,
-/// iOS suspending it) whatever it is doing, and on a monotonic clock a call
-/// it froze for more than its budget was cut off on thaw, wherever it was.
-/// Nor is the time a thread waits for a CPU on a busy device the call's.
-/// Every call is made, and every interrupt check runs, on the VM's thread.
+/// run (its CPU time) on Linux, Android, macOS, iOS and Windows, monotonic
+/// time elsewhere. A call is cut off for running too long, not for being
+/// stopped: a mobile system freezes an app in the background (Android's app
+/// freezers, iOS suspending it) whatever it is doing, and on a monotonic
+/// clock a call it froze for more than its budget was cut off on thaw,
+/// wherever it was. Nor is the time a thread waits for a CPU on a busy
+/// device the call's. Every call is made, and every interrupt check runs, on
+/// the VM's thread.
 #[cfg(unix)]
 fn charged_now() -> Charged {
     let mut now = libc::timespec {
@@ -332,9 +355,60 @@ fn charged_now() -> Charged {
     Charged::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
-/// Now on the clock calls are charged on: monotonic time on Windows (whose
-/// desktop apps are not frozen in the background) and in WebAssembly.
-#[cfg(not(unix))]
+/// Now on the clock calls are charged on: the time the current thread has
+/// run (kernel plus user CPU time) on Windows.
+#[cfg(windows)]
+fn charged_now() -> Charged {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetThreadTimes(
+            thread: *mut c_void,
+            creation_time: *mut FileTime,
+            exit_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> i32;
+    }
+
+    let mut created = FileTime::default();
+    let mut exited = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the
+    // calling thread, and all four pointers refer to initialized `FILETIME`
+    // values on the stack for `GetThreadTimes` to fill.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    debug_assert_ne!(ok, 0, "the thread's CPU-time clock");
+    // `FILETIME` counts 100 ns intervals.
+    let ticks = |t: FileTime| u128::from((u64::from(t.high) << 32) | u64::from(t.low));
+    let total_100ns = ticks(kernel) + ticks(user);
+    Charged::new(
+        (total_100ns / 10_000_000) as u64,
+        ((total_100ns % 10_000_000) * 100) as u32,
+    )
+}
+
+/// Now on the clock calls are charged on: monotonic time in WebAssembly
+/// (which has no thread CPU-time clock) and other targets.
+#[cfg(not(any(unix, windows)))]
 fn charged_now() -> Charged {
     Instant::now()
 }
@@ -431,10 +505,10 @@ mod tests {
     /// A thread that does not run (the app frozen or suspended in the
     /// background; here, asleep) spends none of its call's budget; running,
     /// it does.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_call_is_charged_the_time_it_runs_not_the_time_it_is_stopped() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         let budget = Budget::new(Limits {
             call_budget: Duration::from_millis(50),
@@ -454,6 +528,35 @@ mod tests {
         }
         assert!(tripped, "never cut off while it ran");
         assert!(budget.take_trip().unwrap().contains("budget of 50 ms"));
+    }
+
+    #[test]
+    fn a_zero_budget_interrupts_immediately() {
+        let budget = Budget::new(Limits {
+            call_budget: Duration::ZERO,
+            ..Limits::default()
+        });
+        let mut interrupt = budget.interrupt_handler(None);
+        let _running = budget.run(Phase::Call);
+        assert!(interrupt());
+        assert!(budget.take_trip().unwrap().contains("budget of 0 ms"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn standalone_limits_have_no_deadline_on_a_fresh_thread() {
+        std::thread::spawn(|| {
+            let budget = Budget::new(Limits::standalone());
+            let mut interrupt = budget.interrupt_handler(None);
+            for phase in [Phase::Load, Phase::Call] {
+                let _running = budget.run(phase);
+                assert!(budget.deadline.get().is_none());
+                assert!(!interrupt());
+                assert!(budget.take_trip().is_none());
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -1,8 +1,8 @@
 ---
 title: Forms and the keyboard
 description: Text input with the input element - controlled and uncontrolled values, keyboard types, the return key, focus, selection, growing multiline inputs - and keeping content clear of the software keyboard.
-order: 42
-group: ui
+order: 50
+group: interaction
 demo: guide-forms
 ---
 
@@ -121,6 +121,12 @@ pub fn App() -> impl IntoElement {
 ```
 
 Because you control the value, you can transform what the user types: `.on_change(move |t: &str| tag.set(t.to_uppercase()))` uppercases, `onChange={({ value }) => code.set(value.replace(/[^0-9]/g, ""))}` keeps digits only.
+
+Writing the signal brings the input back to it, even when the signal already held that value: a letter typed into the digits field goes. While nothing writes the signal, the input keeps what the user typed, so you can take an edit later (after a debounce or a check) or leave it.
+
+This goes for every signal `value` reads, and a signal that holds an object counts as a whole: with `value={form().name}`, writing another field (`form.set({ ...form(), dirty: true })`) brings the input back to `form().name` too. Give an input whose edits you take later a signal of its own, or write the edit in the same handler.
+
+When a function gives the input its props, as in `<Input {...register("name")} />`, let it give `value` as a getter: `{ get value() { return name(); }, ... }`. In a function that reads all its signals when it is called (`{ value: name(), ... }`), NSH cannot tell which prop a write is for, and a letter you reject stays in the input.
 
 ### Input methods
 
@@ -249,11 +255,11 @@ Events:
 
 An input is styled like text: `fontSize`, `color`, `fontFamily`, `textAlign`, `letterSpacing` and the rest of [text styles](./text.md), plus borders, padding and backgrounds. The focus style (`.focus(|s| ..)` in Rust, the `focus:` Tailwind variant or `focusStyle` in TSX) applies while the input has focus. The placeholder's color is `.placeholder_color(..)` (the
 `placeholderColor` style key, `placeholder:text-*`), the caret's is `.caret_color(..)` (`caretColor`, `caret-*`), and the selection highlight's is `.selection_color(..)`
-(`selectionColor`, `selection:text-*`); UIKit tints the caret and the selection with one color, the caret's when set:
+(`selectionColor`, `selection:bg-*`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written; on Windows it is blended over the color behind the field); UIKit tints the caret and the selection with one color, the caret's when set:
 
 ```tsx tabs
 <Input
-  class="rounded-lg border border-zinc-300 px-3 py-2 text-base focus:border-blue-500 placeholder:text-zinc-400 selection:text-blue-600"
+  class="rounded-lg border border-zinc-300 px-3 py-2 text-base focus:border-blue-500 placeholder:text-zinc-400 selection:bg-blue-600"
   placeholder="Search"
 />
 ```
@@ -577,6 +583,10 @@ The event then comes before anything is inserted, so the app can allow the paste
 ref's `insertText` (Rust `insert_text`) puts the text it allows in place of the selection as the user's edit:
 `maxLength` and the line rules apply, `onChange` reports it, and on Linux, Windows and the web it is one step of the input's
 undo history, so Ctrl+Z takes it out again. A new `value` replaces the text instead.
+
+On macOS, an input that lost the focus takes the text too, over the selection it had, and stays unfocused. A menu or a
+button can therefore insert into the field the user was editing. A single-line input keeps an undo history only while
+it has the focus, so an insertion made without it cannot be undone there.
 
 `insertText` inserts text on iOS, macOS, Linux, Windows, Android, the web and in headless tests (`nsh test`); on
 GPUI it does nothing yet and logs a warning, so use it on supported targets. Use it with

@@ -155,8 +155,23 @@ pub(super) async fn result_value(
     optional_projection: bool,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<JsonSource, String> {
-    if let ToolResultSource::Direct(source) | ToolResultSource::Provider(source) = selected {
-        return Ok(source);
+    use maka_agent_state::session_history::tool_result_source::{
+        unwrap_operation_reply, unwrap_operation_result,
+    };
+    match selected {
+        ToolResultSource::OperationReply { reply, result } => {
+            return if display {
+                match result {
+                    Some(result) => unwrap_operation_result(&result, budget.clone()).await,
+                    None => unwrap_operation_reply(&reply, budget.clone()).await,
+                }
+                .map_err(|error| error.to_string())
+            } else {
+                Ok(reply)
+            };
+        }
+        ToolResultSource::Direct(source) | ToolResultSource::Provider(source) => return Ok(source),
+        _ => {}
     }
     let fields = selected
         .fields(budget.clone())
@@ -172,7 +187,7 @@ pub(super) async fn result_value(
             Some(ToolProjectionSource::Text(value)) => return Ok(value.source),
             Some(ToolProjectionSource::Json(value)) => {
                 return value
-                    .value(budget.clone())
+                    .display_value(budget.clone())
                     .await
                     .map_err(|error| error.to_string());
             }
@@ -187,7 +202,12 @@ pub(super) async fn result_value(
                 )));
             }
             None if !optional_projection => return Err("agent_history_projection_missing".into()),
-            None => {}
+            None => {
+                return fields
+                    .display_value(budget.clone())
+                    .await
+                    .map_err(|error| error.to_string());
+            }
         }
     }
     fields
@@ -238,13 +258,25 @@ async fn selected_json(
     Ok(FieldSource::new(format, bytes))
 }
 
-pub(super) async fn write_bytes(
+pub(super) async fn write_sanitized_bytes(
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     bytes: &[u8],
     stop: &CancellationToken,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
+    let mut sanitized = Vec::new();
     for chunk in bytes.chunks(32 * 1024) {
+        let chunk = if chunk.contains(&0) {
+            sanitized.clear();
+            sanitized.extend(
+                chunk
+                    .iter()
+                    .map(|&byte| if byte == 0 { b'?' } else { byte }),
+            );
+            sanitized.as_slice()
+        } else {
+            chunk
+        };
         tokio::select! {
             biased;
             () = stop.cancelled() => return Err("agent_history_cancelled".into()),
@@ -301,7 +333,7 @@ pub(super) async fn write_json(
             let Some(chunk) = chunk else {
                 return Ok(());
             };
-            write_bytes(writer, &chunk, stop).await?;
+            write_sanitized_bytes(writer, &chunk, stop).await?;
         }
     }
     .await;
@@ -641,10 +673,13 @@ async fn field_source(
     use maka_agent_state::session_history::source_tree::SourceItem;
     match (field, item, data) {
         (projection::Field::Receipt(reply), SourceItem::Canonical(item), _) => {
-            let receipt = data::tool_reader(data, item.recorded.run, stop)
-                .operation_reply(reply, budget.clone())
-                .await
-                .map_err(|error| error.to_string())?;
+            let reader = data::tool_reader(data, item.recorded.run, stop);
+            let receipt = if display {
+                reader.operation_reply_display(reply, budget.clone()).await
+            } else {
+                reader.operation_reply(reply, budget.clone()).await
+            }
+            .map_err(|error| error.to_string())?;
             selected_json(receipt, path, budget).await
         }
         (
@@ -820,7 +855,7 @@ pub(super) async fn write_field(
     match field {
         projection::Field::Text(body) => {
             for chunk in body.chunks() {
-                write_bytes(writer, chunk.as_bytes(), stop).await?;
+                write_sanitized_bytes(writer, chunk.as_bytes(), stop).await?;
             }
             Ok(())
         }
@@ -841,7 +876,8 @@ pub(super) async fn write_field(
                     .read_chunk(buffer)
                     .await
                     .map_err(|error| error.to_string())?;
-                write_bytes(writer, &read.buffer.as_ref()[..read.bytes_read], stop).await?;
+                write_sanitized_bytes(writer, &read.buffer.as_ref()[..read.bytes_read], stop)
+                    .await?;
                 buffer = read.buffer;
                 if read.eof {
                     return Ok(());

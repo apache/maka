@@ -162,6 +162,7 @@ fn validate_ranges(
         // The canonical writer maintains pending indexes. Do not replay every
         // completed model item or materialize the source transcript to fork it.
         let view = crate::sql::load(c, range.run, &[], false)?;
+        let retired_bridge = view.settled_interrupted_host_calls();
         // Unknown policy is shared with the catalog, except a terminal native external
         // process whose physical exit is confirmed may fork without losing its catalog flag.
         let unknown = crate::session_catalog::has_unknown_effects(&view, true);
@@ -172,16 +173,21 @@ fn validate_ranges(
                     || attempt.cleanup != OperationCleanup::Confirmed
             })
             || view.tools.values().any(crate::fold::tool_pending)
-            || view
-                .cells
-                .values()
-                .any(|cell| cell_blocks_fork(cell, view.terminal.as_ref()))
+            || (!retired_bridge
+                && view
+                    .cells
+                    .values()
+                    .any(|cell| cell_blocks_fork(cell, view.terminal.as_ref())))
             || view.external.as_ref().is_some_and(|task| {
-                (task.closed.is_none()
-                    && !view.closed_native_process()
-                    && view.terminal != Some(maka_agent_facts::durable::Terminal::Cancelled))
-                    || task.cleanup != OperationCleanup::Confirmed
-                    || task.effects.values().any(|effect| effect.unsettled())
+                task.admitted
+                    && ((task.closed.is_none()
+                        && !view.closed_native_process()
+                        && view.terminal != Some(maka_agent_facts::durable::Terminal::Cancelled))
+                        || task.cleanup != OperationCleanup::Confirmed
+                        || task
+                            .effects
+                            .values()
+                            .any(|effect| !view.external_effect_retired(effect)))
             })
         {
             return Err(invalid(

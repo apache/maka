@@ -1,7 +1,12 @@
 //! Typed native events: what the `on_*` methods of elements hand their
 //! listeners, decoded from the platform's [`EventPayload`].
 
-use std::{borrow::Cow, cell::RefCell, rc::Weak, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Weak,
+    sync::Arc,
+};
 
 use super::{builder::Listener, task::Executor};
 use crate::{
@@ -333,7 +338,7 @@ fn cancel_reason(name: &str) -> Option<crate::webview::CancelReason> {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The web view a download event is being dispatched to: its node and
     /// the executor that reaches it. Set only while its listener runs, so
     /// the event's handle cannot be made anywhere else.
@@ -353,6 +358,34 @@ impl Drop for DownloadTarget {
             *target.borrow_mut() = self.previous.take();
         });
     }
+}
+
+crate::pooled_thread_local! {
+    /// What [`scroll_landed`] answers while an `on_scroll_end` runs.
+    static SCROLL_LANDED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Restores what [`scroll_landed`] answered before when it drops.
+pub(crate) struct ScrollLanded(Option<bool>);
+
+impl Drop for ScrollLanded {
+    fn drop(&mut self) {
+        SCROLL_LANDED.with(|landed| landed.set(self.0));
+    }
+}
+
+/// Has [`scroll_landed`] answer `landed` to the event dispatched now.
+pub(crate) fn with_scroll_landed(landed: Option<bool>) -> ScrollLanded {
+    ScrollLanded(SCROLL_LANDED.with(|l| l.replace(landed)))
+}
+
+/// In a scroll view's `on_scroll_end`: whether it rests where the last
+/// `scroll_to` sent it, moved along with the content where the core kept
+/// that in place, rather than where the user took it. `None` when nothing
+/// sent it anywhere, or the end can be that of a scroll before that one.
+#[doc(hidden)]
+pub fn scroll_landed() -> Option<bool> {
+    SCROLL_LANDED.with(Cell::get)
 }
 
 /// Sets the web view a download event dispatched now belongs to.
@@ -602,6 +635,10 @@ pub(crate) fn text(p: &EventPayload) -> Option<Cow<'_, str>> {
 
 pub(crate) fn key(p: &EventPayload) -> Option<Cow<'_, str>> {
     string(p, "key").map(Cow::Borrowed)
+}
+
+pub(crate) fn text_input(p: &EventPayload) -> Option<Cow<'_, str>> {
+    string(p, "text").map(Cow::Borrowed)
 }
 
 pub(crate) fn action(p: &EventPayload) -> Option<Cow<'_, str>> {
@@ -868,10 +905,24 @@ pub(crate) fn press(p: &EventPayload) -> Option<Cow<'_, PressEvent>> {
     }
 }
 
+pub(crate) fn drag(p: &EventPayload) -> Option<Cow<'_, crate::drag::DragEvent>> {
+    match p {
+        EventPayload::Drag(e) => Some(Cow::Borrowed(e)),
+        _ => None,
+    }
+}
+
 pub(crate) fn mouse(p: &EventPayload) -> Option<Cow<'_, MouseEvent>> {
     match p {
         EventPayload::Mouse(e) => Some(Cow::Borrowed(e)),
         _ => Some(Cow::Owned(MouseEvent::default())),
+    }
+}
+
+pub(crate) fn aux_click(p: &EventPayload) -> Option<Cow<'_, crate::AuxClickEvent>> {
+    match p {
+        EventPayload::AuxClick(e) => Some(Cow::Borrowed(e)),
+        _ => None,
     }
 }
 

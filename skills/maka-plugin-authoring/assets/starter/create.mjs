@@ -96,7 +96,7 @@ write(join(packageDirectory, 'maka.extension.json'), {
   id: 'example.plugin',
   displayName: values.target === 'host' ? 'Echo service' : 'Counter',
   description:
-    values.target === 'host' ? 'Echo a string.' : 'An NSH counter application, panel and command.',
+    values.target === 'host' ? 'Echo a string.' : 'An NSH counter application, stage and command.',
   application,
 });
 const composition = join(output, 'composition.json');

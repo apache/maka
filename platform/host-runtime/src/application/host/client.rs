@@ -37,9 +37,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll, Waker},
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
+};
 use uuid::Uuid;
 
 pub trait ChannelIo: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {}
@@ -331,6 +335,25 @@ impl Client {
     }
     pub fn ui_imports(&self) -> Option<&BTreeMap<String, Vec<String>>> {
         self.connected.ui.as_ref().map(|ui| &ui.imports)
+    }
+    pub fn is_ready(&mut self) -> bool {
+        if self.phase != Phase::Ready {
+            return false;
+        }
+        // A healthy idle anchor never receives unsolicited bytes; buffered data,
+        // EOF, or I/O error means the Host closed or revoked this session.
+        if !self.anchor.inner.buffer().is_empty() {
+            self.phase = Phase::Lost;
+            return false;
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        match Pin::new(&mut self.anchor.inner).poll_fill_buf(&mut cx) {
+            Poll::Pending => true,
+            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => {
+                self.phase = Phase::Lost;
+                false
+            }
+        }
     }
     /// Capture the declared services of one UI instance without changing this session.
     /// The original session owns the returned session's admission and cleanup.
@@ -716,18 +739,29 @@ impl Client {
         self.phase == Phase::Ready && self.peer.is_none() && !self.target.is_remote()
     }
 
+    pub fn host_control(&self, request: Request) -> impl Future<Output = Result<Response>> + use<> {
+        let ready = self.phase == Phase::Ready && self.peer.is_none();
+        let target = self.target.clone();
+        let epoch = self.connected.epoch;
+        async move {
+            if !ready {
+                return Err("Host control requires a ready application session".into());
+            }
+            control_stream(target.open().await?, Some(epoch), request).await
+        }
+    }
+
     pub fn local_owner_control(
         &self,
         request: Request,
     ) -> impl Future<Output = Result<Response>> + use<> {
         let local = self.is_local_owner();
-        let target = self.target.clone();
-        let epoch = self.connected.epoch;
+        let call = self.host_control(request);
         async move {
             if !local {
                 return Err("Host control requires a ready local owner session".into());
             }
-            target.owner_control(epoch, request).await
+            call.await
         }
     }
 
@@ -745,7 +779,7 @@ impl Client {
         )
         .await?
         {
-            Response::RemoteAccessStatus(result) => result,
+            Response::RemoteAccessStatus(result) => result.map(|status| *status),
             _ => Err("Host remote access status response mismatch".into()),
         }
     }
@@ -757,6 +791,23 @@ impl Client {
     ) -> Result<super::remote_access::RemoteAccessConfig> {
         match control(address, Some(epoch), Request::UpdateRemoteAccess(update)).await? {
             Response::RemoteAccessUpdated(result) => result,
+            _ => Err("Host remote access update response mismatch".into()),
+        }
+    }
+
+    pub async fn update_remote_access_with_receipt(
+        address: &Path,
+        epoch: Uuid,
+        update: super::remote_access::RemoteAccessUpdate,
+    ) -> Result<super::remote_access::RemoteAccessUpdateReceipt> {
+        match control(
+            address,
+            Some(epoch),
+            Request::UpdateRemoteAccessWithReceipt(update),
+        )
+        .await?
+        {
+            Response::RemoteAccessUpdatedReceipt(result) => result,
             _ => Err("Host remote access update response mismatch".into()),
         }
     }
@@ -785,6 +836,16 @@ impl Client {
     pub async fn leave_server(address: &Path, epoch: Uuid) -> Result<()> {
         match control(address, Some(epoch), Request::LeaveServer).await? {
             Response::ServerLeft(result) => result,
+            _ => Err("unexpected Host response to server leave".into()),
+        }
+    }
+
+    pub async fn leave_server_with_receipt(
+        address: &Path,
+        epoch: Uuid,
+    ) -> Result<super::remote_access::LeftServer> {
+        match control(address, Some(epoch), Request::LeaveServerWithReceipt).await? {
+            Response::ServerLeftReceipt(result) => result,
             _ => Err("unexpected Host response to server leave".into()),
         }
     }
@@ -907,6 +968,17 @@ impl Client {
     pub async fn status_stream(stream: LocalStream, epoch: Option<Uuid>) -> Result<Status> {
         Self::status_channel(Box::new(stream), epoch).await
     }
+    pub async fn update_channel(
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        epoch: Uuid,
+        request: super::update::Request,
+    ) -> Result<super::update::Status> {
+        match control_stream(stream, Some(epoch), Request::HostUpdate { request }).await? {
+            Response::HostUpdate(result) => result,
+            _ => Err("Host update response mismatch".into()),
+        }
+    }
+
     /// Probe status on a native wire channel that needs no Bearer client identity.
     pub async fn status_channel(stream: Channel, epoch: Option<Uuid>) -> Result<Status> {
         match control_stream(stream, epoch, Request::Status).await? {

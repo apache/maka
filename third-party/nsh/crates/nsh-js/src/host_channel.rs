@@ -33,7 +33,7 @@ use std::{
 };
 
 use nsh_core::{
-    JsonValue,
+    EventKind, JsonValue, ROOT_ID,
     element::{IntoThrown, JsError},
     host_channel::{HostBridge, HostInbox, MAX_PENDING_CALLS, ModuleFake, check_name},
 };
@@ -48,6 +48,7 @@ use crate::web::js::{
 struct Listener {
     id: u32,
     name: String,
+    platform_name: Option<Box<str>>,
     f: V,
 }
 
@@ -153,21 +154,7 @@ pub(crate) fn extend(cx: Ctx, host: Raw) -> Raw {
             js::call(cx, captures[0].raw(), UNDEFINED, &arguments)
         })?;
         js::define(cx, obj.raw(), "call", call, true)?;
-        let platform_on = js::get(cx, obj.raw(), "on")?;
-        let on = closure(cx, vec![platform_on], |cx, captures, args| {
-            let native_on = js::function(cx, c"on", on, 2)?;
-            let arguments = [args.get(0), args.get(1)];
-            let native_off = js::call(cx, native_on.raw(), UNDEFINED, &arguments)?;
-            let platform_off = js::call(cx, captures[0].raw(), UNDEFINED, &arguments)?;
-            let off = closure(cx, vec![native_off, platform_off], |cx, values, _| {
-                js::call(cx, values[0].raw(), UNDEFINED, &[])?;
-                js::call(cx, values[1].raw(), UNDEFINED, &[])?;
-                Ok(V::undefined())
-            })?;
-            crate::keymap::undo_with_owner(cx, &off);
-            Ok(off)
-        })?;
-        js::define(cx, obj.raw(), "on", on, true)?;
+        js::define(cx, obj.raw(), "on", closure(cx, Vec::new(), on)?, true)?;
         let params = bridge(cx)
             .map(|b| b.params())
             .filter(JsonValue::is_object)
@@ -198,47 +185,123 @@ pub(crate) fn extend(cx: Ctx, host: Raw) -> Raw {
     made.map_or(qjs::JS_EXCEPTION, V::take)
 }
 
-native! {
-    /// `on(name, listener)`: a function that stops listening, which goes by
-    /// itself with the owner it was added under (as `keymap.bind`'s
-    /// bindings do).
-    fn on(cx, _this, args) {
-        let name = name_arg(cx, args.get(0), "host.on")?;
-        if !js::is_function(cx, args.get(1)) {
-            return Err(type_error(cx, "host.on: the listener is not a function"));
+/// `on(name, listener)`: a function that stops listening, which goes by
+/// itself with the owner it was added under (as `keymap.bind`'s
+/// bindings do).
+fn on(cx: Ctx, _: &[V], args: Args<'_>) -> R<V> {
+    let name = name_arg(cx, args.get(0), "host.on")?;
+    if !js::is_function(cx, args.get(1)) {
+        return Err(type_error(cx, "host.on: the listener is not a function"));
+    }
+    let platform_name = if name.contains(char::REPLACEMENT_CHARACTER) {
+        crate::dom::with_str(cx, args.get(0), |s| (s != name).then(|| s.into())).ok_or(Throw)?
+    } else {
+        None
+    };
+    let state = channel(cx);
+    let id = state.next.get() + 1;
+    let off = closure(cx, Vec::new(), move |cx, _, _| {
+        let (gone, empty) = {
+            let mut listeners = channel(cx).listeners.borrow_mut();
+            let Some(i) = listeners.iter().position(|l| l.id == id) else {
+                return Ok(V::undefined());
+            };
+            (listeners.remove(i), listeners.is_empty())
+        };
+        // Freed with no borrow held.
+        drop(gone);
+        if empty {
+            let _ = crate::dom::set_handler(cx, ROOT_ID, EventKind::Host, UNDEFINED);
         }
-        let state = channel(cx);
-        let id = state.next.get() + 1;
-        state.next.set(id);
-        state.listeners.borrow_mut().push(Listener {
-            id,
-            name: name.clone(),
-            f: V::dup(cx, args.get(1)),
-        });
-        // What came before a listener did goes to it at the end of this
-        // turn: after the code adding it (and its neighbors) ran.
-        if state.inbox.borrow().has(&name) {
-            let name = js::string(cx, &name)?;
-            let mut job_args = [name.raw()];
-            // SAFETY: the job keeps its own reference to the argument.
-            if unsafe { qjs::JS_EnqueueJob(cx, Some(deliver_kept_job), 1, job_args.as_mut_ptr()) } < 0 {
-                return Err(Throw);
+        Ok(V::undefined())
+    })?;
+    let first = state.listeners.borrow().is_empty();
+    let rollback = || {
+        if !first {
+            return Throw;
+        }
+        let error = js::take_exception(cx);
+        let _ = crate::dom::set_handler(cx, ROOT_ID, EventKind::Host, UNDEFINED);
+        js::throw(cx, error)
+    };
+    if first {
+        let handler = js::function(cx, c"onHost", on_host_event, 1)?;
+        crate::dom::set_handler(cx, ROOT_ID, EventKind::Host, handler.raw())
+            .map_err(|_| rollback())?;
+    }
+    // What came before a listener did goes to it at the end of this
+    // turn: after the code adding it (and its neighbors) ran.
+    if state.inbox.borrow().has(&name) {
+        let mut job_args = [args.get(0)];
+        // SAFETY: the job keeps its own reference to the argument.
+        if unsafe { qjs::JS_EnqueueJob(cx, Some(deliver_kept_job), 1, job_args.as_mut_ptr()) } < 0 {
+            return Err(rollback());
+        }
+    }
+    state.next.set(id);
+    state.listeners.borrow_mut().push(Listener {
+        id,
+        name,
+        platform_name,
+        f: V::dup(cx, args.get(1)),
+    });
+    crate::keymap::undo_with_owner(cx, &off);
+    Ok(off)
+}
+
+fn snapshot(cx: Ctx, matches: impl Fn(&Listener) -> bool) -> Vec<V> {
+    let listeners = channel(cx).listeners.borrow();
+    listeners
+        .iter()
+        .filter(|l| matches(l))
+        .map(|l| l.f.clone_ref())
+        .collect()
+}
+
+native! {
+    /// The root's `Host` events of `type: "event"` (`{ event, payload }`; the
+    /// core takes the replies): the listeners of `event`, in the order they
+    /// were added, each with `payload`. A listener that throws leaves the next
+    /// ones called; the first error is thrown once they all ran.
+    fn on_host_event(cx, _this, args) {
+        let e = args.get(0);
+        let string = |key: &std::ffi::CStr| {
+            // SAFETY: a read of the handler's argument; the result is freed.
+            unsafe {
+                let v = V::own(cx, qjs::JS_GetPropertyStr(cx, e, key.as_ptr()));
+                qjs::JS_IsString(v.raw()).then(|| crate::dom::string_arg(cx, v.raw())).flatten()
+            }
+        };
+        if string(c"type").as_deref() != Some("event") {
+            return Ok(V::undefined());
+        }
+        let event = string(c"event");
+        // SAFETY: an owned result, freed below.
+        let payload = V::own(cx, unsafe { qjs::JS_GetPropertyStr(cx, e, c"payload".as_ptr()) });
+        let Some(event) = event else {
+            return Ok(V::undefined());
+        };
+        let mut first = None;
+        for f in snapshot(cx, |l| l.platform_name.as_deref().unwrap_or(&l.name) == event) {
+            let mut args = [payload.raw()];
+            // SAFETY: a call of an owned function with a borrowed argument,
+            // then its result.
+            unsafe {
+                let r = qjs::JS_Call(cx, f.raw(), UNDEFINED, 1, args.as_mut_ptr());
+                if V::checked(cx, r).is_err() {
+                    let error = js::take_exception(cx);
+                    // An interrupt stops them all.
+                    if qjs::JS_IsUncatchableError(error.raw()) {
+                        return Err(js::throw(cx, error));
+                    }
+                    first.get_or_insert(error);
+                }
             }
         }
-        let off = closure(cx, Vec::new(), move |cx, _, _| {
-            let gone = {
-                let mut listeners = channel(cx).listeners.borrow_mut();
-                listeners
-                    .iter()
-                    .position(|l| l.id == id)
-                    .map(|i| listeners.remove(i))
-            };
-            // Freed with no borrow held.
-            drop(gone);
-            Ok(V::undefined())
-        })?;
-        crate::keymap::undo_with_owner(cx, &off);
-        Ok(off)
+        if let Some(error) = first {
+            return Err(js::throw(cx, error));
+        }
+        Ok(V::undefined())
     }
 }
 
@@ -428,13 +491,7 @@ fn listens(cx: Ctx, name: &str) -> bool {
 /// Calls the listeners of `name` with `data`, oldest first; one that
 /// throws is reported and the others still run.
 fn dispatch(cx: Ctx, name: &str, data: &JsonValue) {
-    let listeners: Vec<V> = channel(cx)
-        .listeners
-        .borrow()
-        .iter()
-        .filter(|l| l.name == name)
-        .map(|l| l.f.clone_ref())
-        .collect();
+    let listeners = snapshot(cx, |l| l.name == name);
     let data = from_json(cx, data);
     for f in listeners {
         if js::call(cx, f.raw(), UNDEFINED, &[data.raw()]).is_err() {
@@ -612,7 +669,7 @@ const report = (v) => text(String(v));
     /// The texts reported since the last call.
     fn reported(host: &Host) -> Vec<String> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|op| match op {
                 Op::CreateText { text, .. } => Some(text),

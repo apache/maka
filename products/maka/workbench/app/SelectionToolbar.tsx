@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { Overlay, platform, Text, View } from 'nsh';
+import { Overlay, platform, Text, type Bounds } from 'nsh';
+import { Presence } from 'nsh/base';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
@@ -26,6 +27,7 @@ import {
   C,
   captionTextStyle,
   floatingStyle,
+  overlayMotionProps,
   PILL,
   quietFocusStyle,
   quietHoverStyle,
@@ -37,12 +39,12 @@ function ToolbarAction(props: {
   icon: IconName;
   label: string;
   selection: MessageSelection;
-  onRun(passage: string): boolean | void;
+  onRun(passage: string, pageBounds?: Bounds): boolean | void;
 }) {
-  const press = props.selection.bindPress((selected) => {
+  const press = props.selection.bindPress((selected, pageBounds) => {
     const text = selected?.trim();
     if (!text) return;
-    const accepted = props.onRun(selected!);
+    const accepted = props.onRun(selected!, pageBounds);
     if (accepted !== false) props.selection.clear();
   });
   return (
@@ -72,11 +74,12 @@ export function SelectionToolbar(props: {
   selection: MessageSelection;
   onQuote?(passage: string): boolean;
   onComment?(passage: string): boolean;
-  onAsk?(passage: string): boolean | void;
+  onAsk?(passage: string, anchorTop?: number): boolean | void;
 }) {
   if (platform.idiom === 'terminal') return null;
   const hasActions = () => !!(props.onQuote || props.onComment || props.onAsk);
   const target = () => (hasActions() ? props.selection.floating() : null);
+  const anim = () => overlayMotionProps('top', 'center');
   return (
     <If when={target() !== null}>
       <Overlay
@@ -86,9 +89,12 @@ export function SelectionToolbar(props: {
         offset={8}
         margin={8}
         onCancel={() => props.selection.clear()}
+        style={{ backgroundColor: 'transparent', pointerEvents: 'box-none' }}
       >
-        <View
-          focusable={false}
+        <Presence
+          when
+          class={anim().class}
+          startingClass={anim().startingClass}
           style={{
             ...floatingStyle(),
             flexDirection: 'row',
@@ -120,10 +126,10 @@ export function SelectionToolbar(props: {
               icon="ask"
               label={tr('Ask beside')}
               selection={props.selection}
-              onRun={(passage) => props.onAsk?.(passage)}
+              onRun={(passage, pageBounds) => props.onAsk?.(passage, pageBounds?.origin.y)}
             />
           </If>
-        </View>
+        </Presence>
       </Overlay>
     </If>
   );

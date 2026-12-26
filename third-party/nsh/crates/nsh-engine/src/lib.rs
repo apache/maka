@@ -24,12 +24,14 @@ pub mod gpu;
 #[cfg(feature = "shader")]
 mod frames;
 mod host_channel;
+mod host_profile;
 mod local_storage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod perf;
+pub mod plugin_surface;
 mod script;
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
@@ -43,6 +45,8 @@ mod storage;
 mod symbolicate;
 #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
 pub mod updates;
+#[cfg(feature = "shader")]
+mod vulkan_guard;
 
 // The typed API check (docs/dev/geometry.md, "Typed API"): the scan is
 // nsh-core's; this crate's lists are `unitless.txt` and `untyped.txt`.
@@ -68,10 +72,16 @@ pub use app_directory::app_dir_name;
 #[cfg(not(target_arch = "wasm32"))]
 pub use chunks::{ChunkLoad, ChunkLoader, ChunkSource};
 use crossbeam_channel::{Receiver, Sender};
+pub use host_profile::HOST_PARTS;
+#[cfg(feature = "js-core")]
+pub use host_profile::host_profile;
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
-    PayloadValue, TextEngine, element::JsEvent, platform::content_type, time::Instant,
+    PayloadValue, TextEngine,
+    element::{JsEvent, header::MenuLifetime},
+    platform::content_type,
+    time::Instant,
 };
 pub use nsh_core::{
     JsonValue,
@@ -81,9 +91,9 @@ pub use nsh_core::{
     js::{HostLimits, Limits},
     main_thread::MainThreadTask,
     platform::{
-        ColorScheme, Environment, FetchEvent, FetchOp, HostEnvironment, HourCycle, HttpBody,
-        HttpCache, HttpHead, HttpRequest, Idiom, Languages, Lifecycle, Locale, LocaleSettings,
-        MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
+        ColorScheme, DatePattern, Environment, FetchEvent, FetchOp, HostEnvironment, HourCycle,
+        HttpBody, HttpCache, HttpHead, HttpRequest, Idiom, Languages, Lifecycle, Locale,
+        LocaleSettings, MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
     },
     storage::{StorageBackend, StorageChange},
     time::Clock,
@@ -150,24 +160,55 @@ const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
 /// Maximum backoff when repeated collections cannot free cached unparented nodes.
 const IDLE_GC_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// The longest time between idle collections while display frames come
-/// one after another (an animation, a frame callback every frame): a
-/// collection there costs frames, one per [frame budget] it takes, so it
-/// waits for the frames to stop (then [`IDLE_GC_QUIET`]) up to this long.
+/// The longest time between idle collections while the engine answers one
+/// display frame after another ([`Message::paces_frames`]: an animation, a
+/// frame callback every frame, a scroll or a drag): a collection there
+/// costs frames, one per [frame budget] it takes, so it waits for them to
+/// stop (then [`IDLE_GC_QUIET`]) up to this long.
 /// Detached subtrees keep their views until then.
 ///
 /// [frame budget]: nsh_core::time::FRAME
 const IDLE_GC_LONGEST_ANIMATING: Duration = Duration::from_secs(30);
 
+/// How much the JS heap must grow after an idle collection before one runs
+/// between display frames: a collection there walks the whole heap (about
+/// 12 ms for 300k objects), and a heap that has not grown holds no garbage
+/// worth that frame, since acyclic garbage is already freed by reference
+/// counting. The larger of this and an eighth of the heap.
+const IDLE_GC_ANIMATING_GROWTH: u64 = 1 << 20;
+
+/// The longest an animation that never stops may put off an idle
+/// collection whose heap has not grown: cycles holding detached native
+/// views weigh little in the JS heap.
+const IDLE_GC_ANIMATING_CEILING: Duration = Duration::from_secs(300);
+
 /// How long after a display frame frames still count as continuous: a few
 /// frames at 60 Hz, so a frame skipped under load does not end it.
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
+
+/// Appends what a host handed over to the engine's op queue and its runs,
+/// which move to where the ops now are.
+#[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+pub(crate) fn append_taken(
+    out: &mut Vec<Op>,
+    runs: &mut Vec<std::ops::Range<usize>>,
+    taken: nsh_core::TakenOps,
+) {
+    let base = out.len();
+    runs.extend(taken.runs.into_iter().map(|r| base + r.start..base + r.end));
+    if out.is_empty() {
+        *out = taken.ops;
+    } else {
+        out.extend(taken.ops);
+    }
+}
 
 /// How long the loop goes on taking messages already queued before it turns
 /// ([`drive`]): what arrived together is coalesced into one turn, but a
 /// stream of messages each handled more slowly than the next arrives, so
 /// that the queue never empties, no longer holds the turn off (its timers,
 /// its commit, its collection) for as long as the stream lasts.
+#[cfg(not(target_arch = "wasm32"))]
 const COALESCE_LONGEST: Duration = nsh_core::time::FRAME;
 
 /// The shortest time between two deliveries of mouse motion: a frame at
@@ -192,6 +233,41 @@ impl From<Bundle> for App {
     fn from(bundle: Bundle) -> Self {
         App::Js(bundle)
     }
+}
+
+/// Give a desktop development host's app only its own arguments. The
+/// platform copies the launch into the standalone engine's context.
+#[doc(hidden)]
+pub fn dev_launch(args: impl Iterator<Item = String>) -> nsh_core::element::EngineContextGuard {
+    let cwd = std::env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    EngineContext::default()
+        .with(nsh_core::single_instance::SecondInstance::new(
+            args.collect(),
+            cwd,
+        ))
+        .enter()
+}
+
+/// Only the standalone desktop app owns the launch. An embedded view
+/// mounts a plain JS root in itself rather than an implicit main window
+/// (#3514, #4143), and must never see its host's command line.
+#[doc(hidden)]
+pub fn desktop_context(standalone: bool) -> EngineContext {
+    use nsh_core::single_instance::SecondInstance;
+
+    let context = EngineContext::default();
+    if standalone {
+        let launch = nsh_core::element::engine_context::<SecondInstance>()
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(SecondInstance::current);
+        return context.with(launch);
+    }
+    #[cfg(feature = "js-core")]
+    let context = with_inline_root(context);
+    context
 }
 
 impl App {
@@ -321,8 +397,39 @@ pub struct Bundle {
     /// them.
     #[cfg(feature = "js-core")]
     pub unloaded_extensions: Vec<UnloadedExtension>,
+    /// The requirements of the signed package the bundle came from
+    /// ([`Bundle::from_package`]): an engine whose UI sets do not meet them
+    /// ([`host_profile()`]) runs none of its code and reports why.
+    #[cfg(feature = "js-core")]
+    pub(crate) requirements: Option<Arc<nsh_package::Requirements>>,
     #[cfg(feature = "js-core")]
     coverage: Option<CoverageSink>,
+    #[cfg(feature = "js-core")]
+    space_bridge: Option<SpaceBridgeHandle>,
+    #[cfg(feature = "js-core")]
+    on_ready: Option<ReadyCallback>,
+}
+
+#[cfg(feature = "js-core")]
+#[derive(Clone)]
+struct SpaceBridgeHandle(Arc<dyn nsh_core::space_bridge::SpaceBridgeSink>);
+
+#[cfg(feature = "js-core")]
+impl std::fmt::Debug for SpaceBridgeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpaceBridgeHandle")
+    }
+}
+
+#[cfg(feature = "js-core")]
+#[derive(Clone)]
+struct ReadyCallback(Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(feature = "js-core")]
+impl std::fmt::Debug for ReadyCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadyCallback")
+    }
 }
 
 /// The code of an extension: as a bundle's.
@@ -408,15 +515,20 @@ pub struct UnloadedExtension {
 }
 
 /// How long an app on [`Bundle::trial`] runs past its first frame without
-/// a fatal error to be healthy.
+/// a fatal error, its engine and the platform's main thread still running,
+/// to be healthy.
 pub const TRIAL_PERIOD: Duration = Duration::from_secs(10);
 
 /// A run on trial ([`Bundle::trial`]): the engine tells it once whether
 /// the app is healthy or failed (later calls are its to ignore). A crash
-/// of the process tells it nothing.
+/// of the process tells it nothing, nor does an engine or a main thread
+/// that hangs.
 pub trait Trial: Send + Sync + std::fmt::Debug + 'static {
     /// The app ran [`TRIAL_PERIOD`] past its first frame, or its engine
-    /// stopped after the first frame, without a fatal error.
+    /// stopped after the first frame, without a fatal error. Past the
+    /// period, the engine queues a task for the platform's main thread and
+    /// calls it once that task has run, so both still run work. It is
+    /// called on the engine thread.
     fn healthy(&self);
     /// The app did not start, or its VM was stopped ([`AppError::is_fatal`]).
     fn failed(&self, error: &AppError);
@@ -526,6 +638,14 @@ pub enum BundleCode {
     Bytecode(Vec<u8>),
     /// JS source; slower to start than bytecode.
     Source(String),
+    /// Untrusted `<PluginSurface>` JS source verified, compiled under sandbox
+    /// limits, and cached locally on the child engine thread.
+    PluginSource {
+        /// JavaScript module source text (never precompiled bytecode).
+        source: String,
+        /// Optional expected 64-hex SHA-256 digest (optional `sha256:` prefix).
+        content_hash: Option<String>,
+    },
 }
 
 impl Default for Bundle {
@@ -551,6 +671,10 @@ impl Bundle {
             source_map_path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
+            #[cfg(feature = "js-core")]
+            space_bridge: None,
+            #[cfg(feature = "js-core")]
+            on_ready: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -566,7 +690,20 @@ impl Bundle {
             extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             unloaded_extensions: Vec::new(),
+            #[cfg(feature = "js-core")]
+            requirements: None,
         }
+    }
+
+    /// An untrusted `<PluginSurface>` JS source bundle compiled locally on
+    /// the child engine thread under sandbox limits and process-local caching.
+    pub fn plugin_source(source: String, content_hash: Option<String>) -> Self {
+        let mut bundle = Self::source(String::new());
+        bundle.code = BundleCode::PluginSource {
+            source,
+            content_hash,
+        };
+        bundle
     }
 
     /// A JS source bundle.
@@ -577,6 +714,10 @@ impl Bundle {
             source_map_path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
+            #[cfg(feature = "js-core")]
+            space_bridge: None,
+            #[cfg(feature = "js-core")]
+            on_ready: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -592,7 +733,28 @@ impl Bundle {
             extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             unloaded_extensions: Vec::new(),
+            #[cfg(feature = "js-core")]
+            requirements: None,
         }
+    }
+
+    /// Runs this bundle inside an isolated `<PluginSurface>` sandbox with the
+    /// given controlled `SpaceBridge` sink.
+    #[cfg(feature = "js-core")]
+    pub fn with_space_bridge(
+        mut self,
+        bridge: Arc<dyn nsh_core::space_bridge::SpaceBridgeSink>,
+    ) -> Self {
+        self.space_bridge = Some(SpaceBridgeHandle(bridge));
+        self
+    }
+
+    /// Invokes `callback` once after this bundle finishes loading and commits
+    /// its first frame without fatal errors.
+    #[cfg(feature = "js-core")]
+    pub fn with_on_ready(mut self, callback: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_ready = Some(ReadyCallback(callback));
+        self
     }
 
     /// Selects trusted source/package and home directory anchors. Supplying a
@@ -825,6 +987,7 @@ impl Bundle {
             bundle.policy.declared = Some(declared);
         }
         bundle.app_id = Some(package.app.id.clone());
+        bundle.requirements = Some(Arc::new(package.requirements.clone()));
         bundle.package = Some(Arc::new(PackageInfo {
             id: package.app.id.clone(),
             name: package.app.name.clone(),
@@ -856,64 +1019,106 @@ pub struct LoadedPackage {
     pub receipt: nsh_package::PackageReceipt,
 }
 
-/// Verifies the package `bytes` with `trust`, writes its assets under
-/// `assets_root` (`<root>/<app id>/<package hash>/`, once per package) and
-/// records its build (older builds of the app are refused from now on):
-/// [`verify_package`], then [`accept_package`].
+/// Verifies the package `bytes` with `trust` for a host that offers `host`
+/// (its [`host_profile()`]), writes its assets under `assets_root`
+/// (`<root>/<app id>/<package identity>/`, once per package) and records its
+/// build (older builds of the app are refused from now on):
+/// [`verify_package`], then [`accept_package`]. A package whose
+/// requirements `host` does not meet is refused before anything is written
+/// or accepted, its message naming every unmet one.
 #[cfg(feature = "js-core")]
 pub fn load_package(
     trust: &mut nsh_package::TrustStore,
     bytes: &[u8],
     assets_root: &std::path::Path,
+    host: &nsh_package::HostProfile,
 ) -> Result<LoadedPackage, String> {
-    let package = verify_package(trust, bytes, assets_root)?;
+    let package = verify_package(trust, bytes, assets_root, host)?;
     accept_package(trust, &package)?;
     Ok(package)
 }
 
 /// [`load_package`] without recording the build: the package is verified as
-/// strictly (signature, certificate, revocations, hashes, and its build not
-/// older than the highest accepted) and its assets written, but the builds
-/// accepted before keep verifying. An embedding app runs it, and once it
-/// decided the package is healthy (its first frame drawn, no fatal error for
-/// a while) calls [`accept_package`]; if it fails before, the app can go
-/// back to the package it ran before, which still verifies.
+/// strictly (signature, certificate, revocations, hashes, its build not
+/// older than the highest accepted, and its requirements against `host`)
+/// and its assets written, but the builds accepted before keep verifying.
+/// An embedding app runs it, and once it decided the package is healthy
+/// (its first frame drawn, no fatal error for a while) calls
+/// [`accept_package`]; if it fails before, the app can go back to the
+/// package it ran before, which still verifies.
 #[cfg(feature = "js-core")]
 pub fn verify_package(
     trust: &nsh_package::TrustStore,
     bytes: &[u8],
     assets_root: &std::path::Path,
+    host: &nsh_package::HostProfile,
 ) -> Result<LoadedPackage, String> {
     let package = trust
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
-    unpack_verified_package(package, assets_root)
+    runs_on(&package, host).map_err(|e| e.to_string())?;
+    unpack_verified_package(package, assets_root).map_err(|e| match e {
+        UnpackError::Bundle(e) | UnpackError::Write(e) => e,
+    })
 }
 
+/// Why [`unpack_verified_package`] failed.
+#[cfg(feature = "js-core")]
+pub(crate) enum UnpackError {
+    /// The package's bundle cannot be read.
+    Bundle(String),
+    /// Its assets could not be written: they may be another time.
+    Write(String),
+}
+
+/// Whether `host` meets `package`'s requirements. Its minimum runtime was
+/// checked when it was verified (with its own message), so only the nshm
+/// and the parts can be unmet here.
+#[cfg(feature = "js-core")]
+pub(crate) fn runs_on(
+    package: &nsh_package::VerifiedPackage,
+    host: &nsh_package::HostProfile,
+) -> Result<(), nsh_package::Unsatisfied> {
+    host.check(&package.requirements)
+}
+
+/// Held while a package's assets are written or deleted: callers at once do
+/// not write, or delete, the same ones.
+#[cfg(feature = "js-core")]
+pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// In the directory of a package's assets once they are all written.
+#[cfg(feature = "js-core")]
+pub(crate) const COMPLETE: &str = ".complete";
+
 /// Writes the assets of `package`, already verified, under `assets_root`
-/// (`<root>/<app id>/<package hash>/`, once per package): the second half
+/// (`<root>/<app id>/<package identity>/`, once per package): the second half
 /// of [`verify_package`], for callers that check the verified header first
-/// (`updates::open`) and so verify once.
+/// (`updates::open`) and so verify once. What a failure leaves there is not
+/// [`COMPLETE`]; it is not deleted, as another process may be writing it.
 #[cfg(feature = "js-core")]
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
     assets_root: &std::path::Path,
-) -> Result<LoadedPackage, String> {
-    let bundle = Bundle::from_package(&package)?;
+) -> Result<LoadedPackage, UnpackError> {
+    let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
-    let done = dir.join(".complete");
+    let done = dir.join(COMPLETE);
+    let _unpacked = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
     if !done.exists() {
-        let assets = dir.join("assets");
-        for (path, data) in &package.assets {
-            // Paths were checked (relative, no `..`) when the package was read.
-            let dest = assets.join(path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(&done, b"").map_err(|e| e.to_string())?;
+        let write = |path: &std::path::Path, data: &[u8]| {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, data))
+                .map_err(|err| format!("{}: {err}", path.display()))
+        };
+        // Paths were checked (relative, no `..`) when the package was read.
+        package
+            .assets
+            .iter()
+            .try_for_each(|(path, data)| write(&dir.join("assets").join(path), data))
+            .and_then(|()| write(&done, b""))
+            .map_err(UnpackError::Write)?;
     }
     Ok(LoadedPackage {
         bundle,
@@ -1014,6 +1219,12 @@ pub trait MountSink: Send + 'static {
         false
     }
 
+    /// [`Self::needs_tree_order`] only once a `zIndex` restacks a view: for
+    /// a platform whose native order is the tree's otherwise.
+    fn needs_tree_order_on_restack(&self) -> bool {
+        false
+    }
+
     /// Include the states views show as parts of a control
     /// ([`nsh_core::MountItem::ProjectStates`]): for a platform that marks
     /// a list's highlighted option itself, as a terminal does.
@@ -1054,6 +1265,15 @@ pub trait MountSink: Send + 'static {
         task.run();
     }
 
+    /// Measures the platform's header bar when a layout first needs its
+    /// height, in place of [`EngineConfig::header_heights`]: for a platform
+    /// where measuring is slow enough to delay the first frame. Called on
+    /// the engine's thread. `None` (the default): the configured heights.
+    #[doc(hidden)]
+    fn header_heights_source(&self) -> Option<nsh_core::HeaderHeightsSource> {
+        None
+    }
+
     /// The engine laid the app out at `size` ([`EngineControl::resize`]):
     /// called after the commit of the turn that applied the resize (if it
     /// changed anything, its batch came before), once per turn, with the
@@ -1084,6 +1304,15 @@ pub trait MountSink: Send + 'static {
     fn load_chunk(&self, _id: &str) -> bool {
         false
     }
+
+    /// The asset directories of the extensions the app installed while it
+    /// runs (`Extensions.install`) are now `dirs`, all of them. A platform
+    /// reading `asset:/` images or media itself looks `ext/<id>/…` up there
+    /// before anywhere else, and forgets what it read of them. Called on the
+    /// engine thread before the commit of the turn, so the views an
+    /// extension adds find its files.
+    #[doc(hidden)]
+    fn installed_extension_assets(&self, _dirs: &[std::path::PathBuf]) {}
 }
 
 /// Receives what happens to a request started by [`Network::fetch`], in
@@ -1123,6 +1352,10 @@ struct UpdaterOverNetwork {
         allow(dead_code)
     )]
     policy: Option<Policy>,
+    /// What the app offers packages ([`host_profile()`] of its engine's UI
+    /// sets): a download needing more is refused.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    host: nsh_package::HostProfile,
 }
 
 /// The extensions of a run and how they stand (`nsh/extensions`'
@@ -1173,10 +1406,13 @@ impl UpdaterOverNetwork {
         assets: Option<Arc<dyn Assets>>,
         bundle: &Bundle,
         extensions: ExtensionStates,
+        ui_sets: &[nsh_core::element::Registry],
     ) -> Option<Arc<dyn nsh_core::runtime::UpdaterHost>> {
         if assets.is_none() && bundle.updater_config.is_none() {
             return None;
         }
+        #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+        let _ = ui_sets;
         Some(Arc::new(UpdaterOverNetwork {
             network: network?,
             assets,
@@ -1184,6 +1420,8 @@ impl UpdaterOverNetwork {
             running: bundle.package.clone(),
             extensions,
             policy: Some(bundle.policy.clone()),
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: host_profile(ui_sets),
         }))
     }
 }
@@ -1201,9 +1439,26 @@ impl UpdaterOverNetwork {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            // A Rust app takes no packages of its code.
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: host_profile(&[]),
         }))
     }
 }
+
+// `nsh-core/updater` without `nsh-engine/updater` leaves the override of
+// `UpdaterHost::host_profile` below out, so `checkForPackage` would check a
+// package against the default profile (no runtime parts) while the launcher
+// runs it against `host_profile(ui_sets)` (#6671). Platforms turn on both.
+#[cfg(all(
+    feature = "js-core",
+    not(feature = "updater"),
+    not(target_arch = "wasm32")
+))]
+const _: () = assert!(
+    !nsh_core::runtime::UPDATER,
+    "nsh-core's `updater` feature is on without nsh-engine's: enable `nsh-engine/updater` too"
+);
 
 impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     fn config(&self) -> Option<Vec<u8>> {
@@ -1235,7 +1490,7 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
         roots: &[String],
         newer_than: u64,
     ) -> Result<nsh_core::runtime::PackageVersion, String> {
-        let app = updates::verify_download(file, updates, app_id, roots, newer_than)?;
+        let app = updates::verify_download(file, updates, app_id, roots, newer_than, &self.host)?;
         let mut version = nsh_core::runtime::PackageVersion::default();
         version.version = app.version;
         version.build = app.build;
@@ -1262,12 +1517,17 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
             .ok_or("the app has no update configuration")?;
         let policy = self.policy.as_ref().ok_or("the app runs no extensions")?;
         let app = updates::verify_extension_download(
-            file, updates, id, &config, policy, roots, newer_than,
+            file, updates, id, &config, policy, roots, newer_than, &self.host,
         )?;
         let mut version = nsh_core::runtime::PackageVersion::default();
         version.version = app.version;
         version.build = app.build;
         Ok(version)
+    }
+
+    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    fn host_profile(&self) -> nsh_package::HostProfile {
+        self.host.clone()
     }
 
     fn get(
@@ -1532,6 +1792,119 @@ pub trait Assets: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy)]
 pub struct EmbeddedHost;
 
+/// Maps extension ids to their extracted asset base directories
+/// (`<updates>/extensions/<id>/assets/<sha256>`) for runtime-installed
+/// extensions.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+pub(crate) type ExtensionAssetDirs =
+    Arc<std::sync::RwLock<std::collections::BTreeMap<String, std::path::PathBuf>>>;
+
+/// Updates the dynamic asset base directory for extension `id`, returning its
+/// previous value (if any) so activation failures can restore it cleanly.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+pub(crate) fn set_extension_asset_dir(
+    dirs: &ExtensionAssetDirs,
+    id: &str,
+    dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let mut map = dirs.write().unwrap_or_else(|e| e.into_inner());
+    match dir {
+        Some(path) => map.insert(id.to_owned(), path),
+        None => map.remove(id),
+    }
+}
+
+/// Overlays runtime-installed extension asset directories onto the host's
+/// `Assets` so `asset:/ext/<id>/…` reads work immediately after
+/// `Extensions.install` without restarting the app.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+struct DynamicAssets {
+    inner: Option<Arc<dyn Assets>>,
+    extension_dirs: ExtensionAssetDirs,
+}
+
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+impl DynamicAssets {
+    fn new(inner: Option<Arc<dyn Assets>>, extension_dirs: ExtensionAssetDirs) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            extension_dirs,
+        })
+    }
+}
+
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+impl Assets for DynamicAssets {
+    fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+        let stripped_query = uri.split(['?', '#']).next().unwrap_or(uri);
+        let rel = stripped_query
+            .strip_prefix("asset:/")
+            .unwrap_or(stripped_query)
+            .trim_start_matches('/');
+        let asset_url = format!("asset:/{rel}");
+        if let Some(rest) = rel.strip_prefix("ext/")
+            && let Some((id, _)) = rest.split_once('/')
+            && nsh_core::js::extension_of_chunk(&nsh_core::js::extension_chunk(id)) == Some(id)
+            && nsh_core::access::is_inside_assets(&asset_url)
+        {
+            let base = self
+                .extension_dirs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned();
+            if let Some(base) = base {
+                return updates::read_confined_asset(&base, rel).map_err(|e| format!("{uri}: {e}"));
+            }
+        }
+        match &self.inner {
+            Some(inner) => inner.read(uri),
+            None => Err(format!("asset not found: {uri}")),
+        }
+    }
+
+    fn url(&self, uri: &str) -> Option<String> {
+        self.inner.as_ref()?.url(uri)
+    }
+
+    fn base(&self) -> Option<nsh_core::image::loader::AssetBase> {
+        let inner = self.inner.as_ref().and_then(|a| a.base());
+        let extras: Vec<std::path::PathBuf> = self
+            .extension_dirs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        if extras.is_empty() {
+            return inner;
+        }
+        // Put runtime-installed extension asset roots ahead of launch-time
+        // directories so an upgraded extension's new assets win over an older
+        // launch-time copy until trial acceptance cleans it up.
+        let mut dirs = extras;
+        match inner {
+            Some(nsh_core::image::AssetBase::Http(url)) => {
+                return Some(nsh_core::image::AssetBase::Http(url));
+            }
+            Some(nsh_core::image::AssetBase::Directory(dir)) => {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+            Some(nsh_core::image::AssetBase::Directories(inner_dirs)) => {
+                for dir in inner_dirs {
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
+            }
+            None => {}
+        }
+        Some(nsh_core::image::AssetBase::Directories(dirs))
+    }
+}
+
 /// Engine settings.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -1670,6 +2043,8 @@ pub struct EnvironmentPins {
     pub reduce_motion: Option<bool>,
     /// The text size relative to the default (`Environment::font_scale`).
     pub font_scale: Option<f32>,
+    /// The embedding app's interface zoom (`Environment::ui_scale`).
+    pub ui_scale: Option<f32>,
     /// The safe area insets (`Environment::safe_area`).
     pub safe_area: Option<nsh_core::geometry::Edges<Points>>,
 }
@@ -1701,6 +2076,9 @@ impl EnvironmentPins {
         }
         if let Some(reduce_motion) = self.reduce_motion {
             environment.reduce_motion = reduce_motion;
+        }
+        if let Some(scale) = self.ui_scale {
+            environment.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             environment.font_scale = scale;
@@ -1764,6 +2142,13 @@ fn system_paths(
     paths
 }
 
+/// Content size override for the first `WindowKind::Normal` app window,
+/// carried on [`EngineConfig::context`] by
+/// [`EngineConfig::__set_first_window_size`] so adding it does not change
+/// [`EngineConfig`]'s struct fields.
+#[derive(Clone, Copy)]
+struct FirstWindowSize(Size<Points>);
+
 impl EngineConfig {
     /// `app` on a phone-sized surface (390 × 844 points, iOS's header
     /// heights) with nothing else: no network, assets, data directory or
@@ -1803,6 +2188,33 @@ impl EngineConfig {
             windows: None,
             login_item: None,
         }
+    }
+
+    /// Overrides the content size of the first `WindowKind::Normal` app
+    /// window opened by this engine (unless it restores kept bounds), so
+    /// `nsh test --target` honors `open(entry, { width, height })` over
+    /// `<Window defaultSize>` and `nsh.json`'s `window.defaultSize`.
+    /// Test-harness plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __set_first_window_size(&mut self, size: Size<Points>) {
+        self.context = self.context.clone().with(FirstWindowSize(size));
+    }
+
+    /// Runs `hook` on the engine thread after a panic is caught, before
+    /// the thread returns. The hook hops to the host's thread and must not
+    /// join this thread. Without one the thread still ends and the process
+    /// stays up. Platform plumbing, not app API: an embedded view does not
+    /// install one, so a host process is not quit out from under it.
+    #[doc(hidden)]
+    pub fn __on_engine_panic(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.context = self.context.clone().with(OnEnginePanic {
+                hook: std::sync::Arc::new(hook),
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = hook;
     }
 
     /// Where a runner opens the main window of an app with nsh.json
@@ -1916,7 +2328,8 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
-    Event(NodeId, EventKind, EventPayload),
+    TrayMenu(u32, Box<dyn FnOnce() + Send>),
+    Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -1936,6 +2349,42 @@ enum Message {
     /// The platform found no GPU to draw shader views with
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
+    /// The platform's main thread ran the task the trial's end queued
+    /// ([`Driver::trial_ends`]): the app is healthy, told on the engine
+    /// thread so the trial's files stay off the main thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    TrialHealthy(Arc<dyn Trial>),
+    /// A runtime `Extensions.install` request from JS.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionInstall(u64, nsh_js::runtime_extensions::Source),
+    /// Off-thread verification/staging result for a runtime `Extensions.install`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionInstallDone(
+        u64,
+        Box<Result<updates::RuntimeExtensionInstall, (String, Option<&'static str>)>>,
+    ),
+    /// A hot-installed extension's `activate(api)` completed cleanly: start
+    /// its `TRIAL_PERIOD` timer.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionActivated(String),
+    /// A failed runtime upgrade preserved or restored the previous working
+    /// generation: restore its state and refresh asset roots.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionRestored(String),
+    /// Dynamic extension assets changed on rollback: refresh `image_context`
+    /// and `system_asset_base`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionAssetsChanged,
+    /// A runtime `Extensions.uninstall` request from JS (after any disposer ran).
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionUninstall(u64, String),
+    /// Off-thread removal result for a runtime `Extensions.uninstall`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionUninstallDone(u64, String, Result<(), (String, Option<&'static str>)>),
+    /// A hot-installed extension survived its `TRIAL_PERIOD` with the main
+    /// thread answering: accept its build and mark it `Running`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionTrialHealthy(String, Arc<updates::ExtensionTrial>),
     ShaderPipelineRefused(NodeId, u64),
     ShaderFirstFrame(NodeId, u64),
     /// The displays (desktops).
@@ -1963,6 +2412,9 @@ enum Message {
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
+    /// The platform moved the heroes of page `id` back into their sources
+    /// itself ([`EngineControl::heroes_returned`]).
+    HeroesReturned(NodeId),
     /// A display frame, stamped with when it began ([`EngineControl::frame`]).
     Frame(Instant),
     States(NodeId, u16),
@@ -1994,6 +2446,10 @@ enum Message {
     /// The embedding app's event (`nsh/host`'s `host.on`): its name and
     /// data.
     HostEvent(String, nsh_core::JsonValue),
+    /// A parent `<PluginSurface>` JSON message delivered to `SpaceBridge.onMessage`.
+    SpaceJson(nsh_core::JsonValue),
+    /// A parent `<PluginSurface>` raw binary frame delivered to `SpaceBridge.onBinary`.
+    SpaceBinary(Vec<u8>),
     /// An event of one of this app's calls ([`HostSender`]): delivered as
     /// [`Message::HostEvent`], but never kept for the next app.
     CallerEvent(String, nsh_core::JsonValue),
@@ -2026,6 +2482,35 @@ enum Message {
     /// Sent by a dropped [`Engine`] (there is none in WebAssembly).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Shutdown,
+}
+
+impl Message {
+    /// Whether the platform sends this once a display frame while something
+    /// moves, for the engine to answer within that frame: a frame it asked
+    /// for, a scroll, a zoom, a window being resized, a gesture or a mouse
+    /// moving over a view that listens. A collection between two of them
+    /// drops frames ([`IDLE_GC_LONGEST_ANIMATING`]).
+    fn paces_frames(&self) -> bool {
+        matches!(
+            self,
+            Message::Frame(_)
+                | Message::Scroll(..)
+                | Message::InputScroll(..)
+                | Message::Zoom(..)
+                | Message::Resize(_)
+                | Message::RootSize(..)
+                | Message::Event(
+                    _,
+                    EventKind::Touch
+                        | EventKind::MouseMove
+                        | EventKind::Wheel
+                        | EventKind::Pinch
+                        | EventKind::BackProgress
+                        | EventKind::FloatingCursor,
+                    ..
+                )
+        )
+    }
 }
 
 /// A development update that replaces the app's changed modules in place,
@@ -2142,6 +2627,34 @@ pub struct EngineControl {
 impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
+        self.enqueue_event(id, event, payload, None);
+    }
+
+    /// Deliver the tray hook as a menu event, then let the platform show
+    /// the menu on the main thread after this turn's mount batch.
+    #[doc(hidden)]
+    pub fn prepare_tray_menu(&self, id: u32, ready: impl FnOnce() + Send + 'static) -> bool {
+        self.tx.send(Message::TrayMenu(id, Box::new(ready))).is_ok()
+    }
+
+    /// Retain the originating menu until the script has handled its selection.
+    #[doc(hidden)]
+    pub fn dispatch_header_action(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.enqueue_event(
+            nsh_core::ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            lifetime,
+        );
+    }
+
+    fn enqueue_event(
+        &self,
+        id: NodeId,
+        event: EventKind,
+        payload: EventPayload,
+        lifetime: Option<Arc<MenuLifetime>>,
+    ) {
         // A download's stop acknowledgement is recorded with the cleanup
         // sink before it is queued: the engine may stop after the send but
         // before it consumes the event, and that fact must not be lost.
@@ -2150,7 +2663,11 @@ impl EngineControl {
         self.downloads.dispatch(id, event, &payload);
         self.events_sent
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if self.tx.send(Message::Event(id, event, payload)).is_err() {
+        if self
+            .tx
+            .send(Message::Event(id, event, payload, lifetime))
+            .is_err()
+        {
             self.events_sent
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -2357,6 +2874,24 @@ impl EngineControl {
         let _ = self.tx.send(Message::ScreenHeader(id, height));
     }
 
+    /// The platform popped page `id` itself (the user's back gesture or a
+    /// back button): when the app takes the page out, the core moves none of
+    /// its heroes back into their sources (`ScreenConfig::hero_links`); a
+    /// hero the platform did not move leaves with the page, and its source
+    /// stays. For the page the pop shows leaving (the one popped, or the top
+    /// one of several), called when the platform ran its hero transition for
+    /// it, however many heroes that moved; not when it ran none (no support,
+    /// no links, refused), so the core moves the sources back from that page
+    /// itself. A pop taking several pages also calls it, always, for each
+    /// page with links under the top one: those pages never showed. Called
+    /// only once the platform's pop has completed, before each page's
+    /// `Dismiss` event and on the same queue, so it arrives first; never when
+    /// a back gesture starts or is cancelled.
+    #[doc(hidden)]
+    pub fn heroes_returned(&self, id: NodeId) {
+        let _ = self.tx.send(Message::HeroesReturned(id));
+    }
+
     /// Applies a development update in place. When it cannot be applied,
     /// [`MountSink::hot_update_failed`] asks the platform to reload.
     pub fn hot_update(&self, update: HotUpdate) {
@@ -2520,6 +3055,18 @@ impl EngineControl {
         let _ = self.tx.send(Message::Tokens(tokens.map(Box::new)));
     }
 
+    /// Delivers a JSON control message from a parent `<PluginSurface>` into
+    /// this child engine's `SpaceBridge.onMessage` listeners.
+    pub fn send_space_message(&self, data: nsh_core::JsonValue) {
+        let _ = self.tx.send(Message::SpaceJson(data));
+    }
+
+    /// Delivers raw bytes from a parent `<PluginSurface>` into this child
+    /// engine's `SpaceBridge.onBinary` listeners without JSON encoding.
+    pub fn send_space_binary(&self, bytes: Vec<u8>) {
+        let _ = self.tx.send(Message::SpaceBinary(bytes));
+    }
+
     /// Registers a font file the embedding app ships (TrueType, OpenType,
     /// WOFF or WOFF2) so every app this engine runs can name its family.
     /// Sent from [`Engine::start_with`]'s `setup`, it is registered before
@@ -2529,11 +3076,30 @@ impl EngineControl {
     }
 }
 
+/// Runs on the engine thread after a panic is caught, before the thread
+/// returns. Installed by a platform backend
+/// ([`EngineConfig::__on_engine_panic`]). Not a public type.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct OnEnginePanic {
+    hook: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OnEnginePanic {
+    fn call(&self) {
+        (self.hook)();
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A running engine. Dropping it stops the thread.
 pub struct Engine {
     control: EngineControl,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The engine thread panicked. Set before the panic hook runs, so a
+    /// host can see the thread is gone before `is_finished`.
+    panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Serializes shutdown with the embedding app's sends.
     host: HostChannel,
     /// Interrupts running JS when the engine stops.
@@ -2592,24 +3158,44 @@ impl Engine {
         let engine_quit_listeners = quit_listeners.clone();
         let host = config.host.clone();
         let engine_downloads = downloads.clone();
+        // Taken before `config` moves onto the thread. The hook runs after a
+        // panic is caught, so it must not be read from the thread-local
+        // context `run` drops while unwinding.
+        let on_lost = config.context.get::<OnEnginePanic>();
+        let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_panicked = panicked.clone();
         let thread = std::thread::Builder::new()
             .name("nsh-engine".into())
             .stack_size(ENGINE_STACK_SIZE)
             .spawn(move || {
-                run(
-                    config,
-                    make_text_engine,
-                    sink,
-                    (engine_tx, rx),
-                    engine_stop,
-                    engine_quit_listeners,
-                    engine_downloads,
-                    resources,
-                )
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(
+                        config,
+                        make_text_engine,
+                        sink,
+                        (engine_tx, rx),
+                        engine_stop,
+                        engine_quit_listeners,
+                        engine_downloads,
+                        resources,
+                    )
+                }))
+                .is_err();
+                if !panicked {
+                    return;
+                }
+                // The panic hook already logged it. The thread ends here, so
+                // the host can join it; a Dock click must not be delivered to
+                // a thread that no longer reads its queue.
+                thread_panicked.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(hook) = on_lost {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.call()));
+                }
             })?;
         Ok(Engine {
             control,
             thread: Some(thread),
+            panicked,
             host,
             stop,
             quit_listeners,
@@ -2636,6 +3222,17 @@ impl Engine {
     /// A handle for sending input from other threads.
     pub fn control(&self) -> EngineControl {
         self.control.clone()
+    }
+
+    /// The engine thread is still reading input. False after it panics, and
+    /// after it has returned. Platform plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __reading_input(&self) -> bool {
+        !self.panicked.load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
     }
 }
 
@@ -2703,6 +3300,8 @@ const QUIT_GRACE: Duration = Duration::from_millis(20);
 
 /// A resize this soon after the last is one of a burst, a window being
 /// dragged; this long after the last the burst is over ([`Core::set_resizing`]).
+/// So is a burst of commits that lay text out at other widths, whatever
+/// changed them ([`note_text_kept`]).
 const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2745,27 +3344,11 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     if let Some(trial) = &driver.trial {
         trial.healthy();
     }
-    with_autorelease_pool(|| drop(driver));
-}
-
-/// Tells `trial` the app is healthy [`TRIAL_PERIOD`] after its first frame
-/// (it ignores this after a fatal error).
-fn start_trial(trial: Arc<dyn Trial>) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let spawned = std::thread::Builder::new()
-            .name("nsh-trial".into())
-            .spawn(move || {
-                std::thread::sleep(TRIAL_PERIOD);
-                trial.healthy();
-            });
-        if let Err(err) = spawned {
-            log::error!("cannot time the app's trial: {err}");
-        }
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    for trial in driver.active_extension_trials.values() {
+        trial.healthy();
     }
-    // WebAssembly runs no packaged apps' updates.
-    #[cfg(target_arch = "wasm32")]
-    drop(trial);
+    with_autorelease_pool(|| drop(driver));
 }
 
 /// Runs the engine's loop until it stops.
@@ -2923,7 +3506,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// pump ends with work its bound left. The host then calls `pump` soon,
     /// instead of only at the deadline it returned or at the next input.
     /// What a pump wakes itself (a task waking another, a reply it hands
-    /// over) it runs without calling `wake`.
+    /// over) it runs without calling `wake`. If work is already queued,
+    /// this calls `wake` synchronously before returning.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         let tx = self.control.tx.clone();
         let pumping = self.pumping.clone();
@@ -3004,7 +3588,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
                 _ => false,
             };
             self.driver
-                .handle(Message::Event(id, kind, payload), &self.rx);
+                .handle(Message::Event(id, kind, payload, None), &self.rx);
             prevented
         })
     }
@@ -3016,6 +3600,19 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     #[doc(hidden)]
     pub fn key_interest(&self, id: NodeId) -> bool {
         self.driver.state.core.key_interest(id)
+    }
+
+    /// Whether JS committed ops no pump has taken yet: what a host callback
+    /// queued while the platform applied the last batch, after the pump
+    /// that produced it returned. A host that applies batches outside the
+    /// pump (the web's deferred `flush`) checks this after applying, so the
+    /// queued ops go on in the next turn now instead of waiting for the
+    /// next scheduled wake.
+    pub fn has_pending_ops(&self) -> bool {
+        self.driver
+            .script
+            .as_ref()
+            .is_some_and(Script::has_pending_ops)
     }
 
     /// Handles the input sent since the last call, runs what is due
@@ -3117,11 +3714,16 @@ struct Driver<M: TextEngine + 'static> {
     /// post-commit idle GC so cycles cannot exhaust tight limits.
     has_quota: bool,
 
+    /// Bytes the JS heap held right after the last idle collection.
+    heap_after_gc: u64,
+    /// When the last idle collection ran (`last_gc` also moves when one is
+    /// put off).
+    collected_at: Instant,
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
-    /// When the platform's last display frame ran on the engine
-    /// ([`IDLE_GC_LONGEST_ANIMATING`]).
+    /// When the engine last took a message of a display frame
+    /// ([`Message::paces_frames`], [`IDLE_GC_LONGEST_ANIMATING`]).
     last_display_frame: Option<Instant>,
     /// The queue of the JS calls Rust posts: its notify wakes the engine,
     /// as the core's task notify does ([`LocalEngine::set_wake`]).
@@ -3140,16 +3742,55 @@ struct Driver<M: TextEngine + 'static> {
     /// The engine's attachment to the embedding app's channel: its events
     /// come here while the engine runs.
     host_attachment: host_channel::HostAttachment,
-    /// [`Bundle::trial`], told the app is healthy when the engine stops
-    /// after its first frame. Only the native engine thread ([`run`]) stops
-    /// that way; WebAssembly has no such stop.
+    /// [`Bundle::trial`], told the app is healthy by the main thread once
+    /// [`TRIAL_PERIOD`] passed ([`Driver::trial_ends`]), or when the engine
+    /// stops after its first frame. Only the native engine thread ([`run`])
+    /// stops that way; WebAssembly runs no trial.
     #[cfg(not(target_arch = "wasm32"))]
     trial: Option<Arc<dyn Trial>>,
+    /// When the trial's period ends, on the engine's clock: [`TRIAL_PERIOD`]
+    /// after the first frame. `None` once the main thread was asked, or
+    /// without a trial.
+    #[cfg(not(target_arch = "wasm32"))]
+    trial_ends: Option<Instant>,
+    /// The engine's own queue, which the main thread answers the trial's
+    /// end on ([`Message::TrialHealthy`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    trial_tx: Sender<Message>,
+    /// Context needed to verify and stage runtime `Extensions.install` and
+    /// `Extensions.uninstall` requests off-thread.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    extension_runtime: Option<RuntimeExtensionContext>,
+    /// Shared asset overlay for runtime-installed extensions.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    dynamic_assets: Option<Arc<DynamicAssets>>,
+    /// Core image loader context kept so dynamic extension asset updates can
+    /// refresh `asset_base` without rebuilding the engine.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    image_context: nsh_core::image::loader::Context,
+    /// Deadlines for runtime-installed extensions currently on trial.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    extension_trial_ends: Vec<(Instant, String, Arc<updates::ExtensionTrial>)>,
+    /// Active runtime-installed extension trials whose `activate` succeeded
+    /// and that should be accepted on clean shutdown if not yet promoted.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    active_extension_trials: std::collections::HashMap<String, Arc<updates::ExtensionTrial>>,
     /// Tells the dropping [`Engine`] whether the app has quit listeners.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     /// The quit listeners run ([`Driver::quit`]): frames are not submitted
     /// any more.
     quitting: bool,
+}
+
+/// Immutable host configuration bound at startup for verifying, staging, and
+/// removing extensions at run time. Never falls back to replaceable package
+/// assets.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+struct RuntimeExtensionContext {
+    host: Option<updates::ExtensionHost>,
+    updates_dir: Option<std::path::PathBuf>,
+    extensions: ExtensionStates,
 }
 
 /// Resources opened once at engine launch and shared between [`Engine`] (the
@@ -3198,18 +3839,30 @@ impl<M: TextEngine + 'static> Driver<M> {
     ) -> Option<Self> {
         config.pinned.apply(&mut config.environment);
         drawn_shaders(&mut config.environment, false);
+        // WebAssembly runs no packaged apps' updates.
+        #[cfg(not(target_arch = "wasm32"))]
         let trial = match &config.app {
             App::Js(bundle) => bundle.trial.clone(),
             App::Rust(_) => None,
         };
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        updates::started();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let system_tx = tx.clone();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let host_bridge = config.host.bridge(tx.clone());
         let host_tx = tx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let trial_tx = tx.clone();
         let text_engine = Rc::new(text_engine);
         let access = resources.access;
-        let mut core = Core::new(text_engine.clone(), config.viewport);
+        // The app is laid out in its own points: the platform's divided by
+        // the UI scale (`Core::set_ui_scale`).
+        #[cfg(feature = "shader")]
+        nsh_gpu::register_builtin_gpu_canvas();
+        let app_env = config.environment.at_ui_scale();
+        let mut core = Core::new(text_engine.clone(), config.viewport / app_env.ui_scale);
+        core.set_ui_scale(app_env.ui_scale);
         // Explicit `<Window>` scenes default to `"platform"` (Windows and
         // Linux quit when the last window closes; macOS stays in the Dock),
         // while a plain root's implicit main window quits on close unless the
@@ -3224,7 +3877,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             core.set_quit_mode(mode);
         }
         core.set_content_culling(config.content_culling);
-        core.set_tree_order_tracking(sink.needs_tree_order());
+        if sink.needs_tree_order() {
+            core.set_tree_order_tracking(true);
+        } else {
+            core.set_tree_order_on_restack(sink.needs_tree_order_on_restack());
+        }
         core.set_projected_state_mounting(sink.needs_projected_states());
         // The runtime's JS-facing modules (`nsh/mobile`'s `TabBar`, `fs`,
         // `process`, `net`, ...) and the UI sets the host serves. Pure Rust
@@ -3259,10 +3916,27 @@ impl<M: TextEngine + 'static> Driver<M> {
         // reads files (where it has a file system: the desktops).
         let media_files = resources.media_files;
         core.set_media_files(media_files.clone());
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        let extension_assets: ExtensionAssetDirs = Default::default();
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        let (dynamic_assets, effective_assets): (
+            Option<Arc<DynamicAssets>>,
+            Option<Arc<dyn Assets>>,
+        ) = match &config.app {
+            App::Js(_) => {
+                let dyn_assets =
+                    DynamicAssets::new(config.assets.clone(), extension_assets.clone());
+                let as_trait: Arc<dyn Assets> = dyn_assets.clone();
+                (Some(dyn_assets), Some(as_trait))
+            }
+            App::Rust(_) => (None, config.assets.clone()),
+        };
+        #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+        let effective_assets = config.assets.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        core.set_image_context(nsh_core::image::loader::Context {
-            asset_base: config.assets.as_ref().and_then(|a| a.base()),
-            read_asset: config.assets.clone().map(|assets| {
+        let image_context = nsh_core::image::loader::Context {
+            asset_base: effective_assets.as_ref().and_then(|a| a.base()),
+            read_asset: effective_assets.clone().map(|assets| {
                 Arc::new(move |uri: &str| assets.read(uri)) as nsh_core::image::loader::ReadAsset
             }),
             access: access.clone(),
@@ -3271,7 +3945,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             disk: resources.image_cache,
             // The platform's, if it set one ([`nsh_core::image::loader::set_transport`]).
             transport: None,
-        });
+        };
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        core.set_image_context(image_context.clone());
+        #[cfg(all(not(feature = "js-core"), not(target_arch = "wasm32")))]
+        core.set_image_context(image_context);
         core.set_storage(app_storage(&config));
         core.set_data_dir(data_dir(&config));
         // What a Rust app's `prompt_for_update` checks with; a JS app's VM
@@ -3282,6 +3960,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 config.assets.clone(),
                 bundle,
                 extension_states(bundle),
+                &config.ui_sets,
             ),
             App::Rust(_) => UpdaterOverNetwork::of(config.network.clone(), config.assets.clone()),
         });
@@ -3292,19 +3971,27 @@ impl<M: TextEngine + 'static> Driver<M> {
         // Every VM reads the core's address where it is (`UrlScheme.url()`).
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let app_url = core.app_url_cell();
+        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        let media_session = core.media_session_cell();
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
-        core.set_font_scale(config.environment.font_scale);
-        core.set_font_weight_offset(config.environment.font_weight_offset);
-        core.set_class_environment(class_environment(&config.environment));
+        core.set_font_scale(app_env.font_scale);
+        core.set_font_weight_offset(app_env.font_weight_offset);
+        core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
-        core.set_safe_area(insets(&config.environment));
-        core.set_environment(ui_environment(&config.environment, config.viewport));
+        if let Some(source) = sink.header_heights_source() {
+            core.__set_header_heights_source(source);
+        }
+        core.set_safe_area(insets(&app_env));
+        core.set_environment(ui_environment(&app_env, config.viewport / app_env.ui_scale));
         // After the environment: a surface without a window takes no
         // attributes.
         if let Some(window) = config.app.main_window() {
             core.set_main_window(window);
+        }
+        if let Some(first) = config.context.get::<FirstWindowSize>() {
+            core.__set_first_window_size(first.0);
         }
         // WebAssembly has no threads for a runtime: tasks' timers are
         // `nsh_core::time`'s there, fired by the driver. Defer creating the
@@ -3365,11 +4052,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 message: format!("font failed: {uri}: {err}"),
                 package: late,
             });
-            let result = match config.assets.as_deref() {
-                Some(assets) => assets.read(font.uri),
-                None => Err("this host cannot load assets".to_owned()),
-            }
-            .and_then(|data| core.register_font_or_report(&data, report));
+            let result = register_asset_font(&mut core, config.assets.as_deref(), font.uri, report);
             if let Err(err) = result {
                 log::error!("font failed: {}: {err}", font.uri);
                 let message = format!("font failed: {}: {err}", font.uri);
@@ -3409,7 +4092,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     core.set_displays(list.clone());
                     displays = list;
                 }
-                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload) => {
+                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload, _) => {
                     core.component_event(nsh_core::ROOT_ID, EventKind::UrlScheme, &payload);
                     early_events_handled += 1;
                 }
@@ -3417,16 +4100,19 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
         }
         let js_tokens = core.tokens().clone();
+        let js_appearance = core.appearance();
         let state = State {
             core,
             late_fonts,
             published_content_height: None,
             js_tokens,
+            js_appearance,
             frame_requested: false,
             leftover_turns: 0,
             frame_turn: false,
             frames_seen: false,
             ops: Vec::new(),
+            op_runs: Vec::new(),
             binds: Vec::new(),
             events: Vec::new(),
             trace: config.trace,
@@ -3445,7 +4131,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             sets_seen: FxHashMap::default(),
             resized: None,
             roots_resized: Vec::new(),
+            screen: ScreenLengths {
+                viewport: config.viewport,
+                ..ScreenLengths::default()
+            },
             resize_burst_ends: None,
+            text_kept_until: None,
             window_state: WindowStateReport {
                 shown: config.environment.window_state,
                 ..WindowStateReport::default()
@@ -3477,7 +4168,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 abandoned: Vec::new(),
                 access: access.clone(),
                 hops: 0,
-                assets: config.assets.clone(),
+                assets: effective_assets.clone(),
                 #[cfg(not(target_arch = "wasm32"))]
                 runtime: config.runtime.clone(),
             },
@@ -3485,18 +4176,21 @@ impl<M: TextEngine + 'static> Driver<M> {
 
         let mut environment = config.environment;
         environment.window = config.viewport;
+        let environment = environment.at_ui_scale();
         let start = Instant::now();
         let mut driver = Driver {
             state,
             script: None,
             sink: sink.clone(),
-            assets: config.assets.clone(),
+            assets: effective_assets.clone(),
             stopped: false,
             last_gc: Instant::now(),
             gc_interval: IDLE_GC_INTERVAL,
             last_gc_unparented_seq: 0,
             last_gc_net_hops: 0,
             has_quota: config.limits.memory_bytes > 0 || config.limits.max_nodes < usize::MAX,
+            heap_after_gc: 0,
+            collected_at: Instant::now(),
             last_active: Instant::now(),
             last_display_frame: None,
             posts: posts.clone(),
@@ -3506,7 +4200,21 @@ impl<M: TextEngine + 'static> Driver<M> {
             clock_held: None,
             host_attachment: config.host.attach(host_tx, rx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
-            trial: trial.clone(),
+            trial,
+            #[cfg(not(target_arch = "wasm32"))]
+            trial_ends: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            trial_tx,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            extension_runtime: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            dynamic_assets,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            image_context,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            extension_trial_ends: Vec::new(),
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            active_extension_trials: std::collections::HashMap::new(),
             quit_listeners: Arc::default(),
             quitting: false,
         };
@@ -3515,6 +4223,36 @@ impl<M: TextEngine + 'static> Driver<M> {
                 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
                 let system = {
                     let extensions = extension_states(bundle);
+                    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                    let (extension_runtime, extension_assets_changed) = {
+                        let profile = host_profile(&config.ui_sets);
+                        driver.extension_runtime = Some(RuntimeExtensionContext {
+                            host: updates::read_extension_host(bundle, &profile),
+                            updates_dir: data_dir(&config).map(|d| d.join(updates::DIR)),
+                            extensions: extensions.clone(),
+                        });
+                        let runtime_tx = system_tx.clone();
+                        let runtime_handler: Rc<dyn Fn(nsh_js::runtime_extensions::Event)> =
+                            Rc::new(move |event| {
+                                use nsh_js::runtime_extensions::Event;
+                                let msg = match event {
+                                    Event::Install { request_id, source } => {
+                                        Message::ExtensionInstall(request_id, source)
+                                    }
+                                    Event::Uninstall { request_id, id } => {
+                                        Message::ExtensionUninstall(request_id, id)
+                                    }
+                                    Event::Activated(id) => Message::ExtensionActivated(id),
+                                    Event::Restored(id) => Message::ExtensionRestored(id),
+                                };
+                                let _ = runtime_tx.send(msg);
+                            });
+                        let assets_tx = system_tx.clone();
+                        let assets_changed: Rc<dyn Fn()> = Rc::new(move || {
+                            let _ = assets_tx.send(Message::ExtensionAssetsChanged);
+                        });
+                        (Some(runtime_handler), Some(assets_changed))
+                    };
                     script::SystemConfig {
                         access: (*access).clone(),
                         websocket: config.websocket.clone(),
@@ -3525,13 +4263,21 @@ impl<M: TextEngine + 'static> Driver<M> {
                             config.assets.clone(),
                             bundle,
                             extensions.clone(),
+                            &config.ui_sets,
                         ),
                         extensions,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_assets,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_runtime,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_assets_changed,
                         app_url: app_url.clone(),
+                        media_session: media_session.clone(),
                         data_dir: data_dir(&config),
                         // Nowhere on the web, where no file runs.
                         #[cfg(not(target_arch = "wasm32"))]
-                        asset_base: config.assets.as_ref().and_then(|a| a.base()),
+                        asset_base: effective_assets.as_ref().and_then(|a| a.base()),
                         #[cfg(target_arch = "wasm32")]
                         asset_base: None,
                         paths: resources
@@ -3542,6 +4288,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                         }),
                         host: Rc::new(host_bridge),
                         lazy_rows: config.content_culling,
+                        #[cfg(feature = "js-core")]
                         embedded: config.context.get::<EmbeddedHost>().is_some(),
                     }
                 };
@@ -3587,10 +4334,26 @@ impl<M: TextEngine + 'static> Driver<M> {
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for message in pending {
-            if let Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) = message {
-                moves.push(message);
-            } else if !handle(script, state, message) {
-                return None;
+            match message {
+                Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
+                    moves.push(message);
+                }
+                #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                Message::ExtensionInstall(..)
+                | Message::ExtensionInstallDone(..)
+                | Message::ExtensionActivated(..)
+                | Message::ExtensionRestored(..)
+                | Message::ExtensionAssetsChanged
+                | Message::ExtensionUninstall(..)
+                | Message::ExtensionUninstallDone(..)
+                | Message::ExtensionTrialHealthy(..) => {
+                    moves.push(message);
+                }
+                other => {
+                    if !handle(script, state, other) {
+                        return None;
+                    }
+                }
             }
         }
         // Workers may finish while the first bundle evaluates. Deliver their
@@ -3613,8 +4376,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             );
         }
         state.run_on_main_thread(&**sink);
-        if let Some(trial) = trial {
-            start_trial(trial);
+        if let Some(script) = script {
+            script.notify_ready();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if driver.trial.is_some() {
+            driver.trial_ends = Some(nsh_core::time::now() + TRIAL_PERIOD);
         }
         // A resize that came while the app started is in the first frame:
         // reported as a turn reports it, or a platform waiting for the
@@ -3632,6 +4399,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     /// When the loop wakes next for timers or throttled work (excluding idle GC).
+    #[cfg(not(target_arch = "wasm32"))]
     fn work_deadline(&self) -> Option<Instant> {
         if self.clock.is_manual() {
             None
@@ -3645,7 +4413,37 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// idle collection (the system's time, whatever the clock).
     fn deadline(&self) -> Option<Instant> {
         let gc_deadline = self.needs_gc().then(|| self.next_gc());
-        [self.work_deadline(), gc_deadline, self.state.perf_stats_at]
+        // The text kept for the next width only lets go of memory when it
+        // comes due, which changes nothing a test waits for: it wakes the
+        // loop, but is not part of `due` (a flush's report).
+        let due = if self.clock.is_manual() {
+            None
+        } else {
+            // So does the trial's end: on a manual clock, the turn that
+            // ends a move of it sees it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let trial_ends = self.trial_ends;
+            #[cfg(target_arch = "wasm32")]
+            let trial_ends = None;
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            let ext_trial_ends = self
+                .extension_trial_ends
+                .iter()
+                .map(|(ends, _, _)| *ends)
+                .min();
+            #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+            let ext_trial_ends = None;
+            [
+                self.due(),
+                self.state.text_kept_until,
+                trial_ends,
+                ext_trial_ends,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        };
+        [due, gc_deadline, self.state.perf_stats_at]
             .into_iter()
             .flatten()
             .min()
@@ -3709,10 +4507,178 @@ impl<M: TextEngine + 'static> Driver<M> {
         .min()
     }
 
+    /// Syncs the core image loader and JS system asset base with the current
+    /// runtime-installed extension asset directories and invalidates cached
+    /// decoded images so upgraded or removed assets take effect immediately.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn refresh_extension_asset_base(&mut self) {
+        let Some(dynamic) = &self.dynamic_assets else {
+            return;
+        };
+        nsh_core::image::loader::loader().clear();
+        let installed: Vec<_> = dynamic
+            .extension_dirs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        self.sink.installed_extension_assets(&installed);
+        let base = dynamic.base();
+        self.image_context.asset_base = base.clone();
+        self.state
+            .core
+            .set_image_context(self.image_context.clone());
+        if let Some(script) = &self.script {
+            script.set_system_asset_base(base);
+        }
+    }
+
+    /// Verifies and stages a runtime `Extensions.install` request off the
+    /// engine thread.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn start_extension_install(
+        &mut self,
+        request_id: u64,
+        source: nsh_js::runtime_extensions::Source,
+    ) {
+        let Some(ctx) = self.extension_runtime.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err((
+                        "this host runs no extensions".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        let Some(host) = ctx.host.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err((
+                        "the app has no valid host extension configuration".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        let Some(updates_dir) = ctx.updates_dir.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err((
+                        "the app has no data directory for extensions".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        let running_builds: std::collections::HashMap<String, u64> = ctx
+            .extensions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|info| {
+                matches!(
+                    info.state,
+                    nsh_core::runtime::ExtensionState::Running
+                        | nsh_core::runtime::ExtensionState::Trial
+                )
+            })
+            .map(|info| (info.id.clone(), info.build))
+            .collect();
+        let tx = self.trial_tx.clone();
+        let notify = self.state.net.notify.clone();
+        let runtime = self.state.net.runtime.get_or_insert_with(shared_runtime);
+        drop(runtime.spawn_blocking(move || {
+            let outcome =
+                updates::install_extension_runtime(source, &updates_dir, &host, &running_builds)
+                    .map_err(|msg| {
+                        if msg == "the app runs no extensions"
+                            || msg == "the app trusts no extension roots"
+                        {
+                            (msg, Some(nsh_core::element::codes::UNAVAILABLE))
+                        } else {
+                            (msg, None)
+                        }
+                    });
+            let _ = tx.send(Message::ExtensionInstallDone(request_id, Box::new(outcome)));
+            notify.wake();
+        }));
+    }
+
+    /// Cancels active trials and removes an extension's on-disk files off the
+    /// engine thread while preserving trust-store rollback floors. Runtime
+    /// registry and asset state are cleared only after disk removal succeeds.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn start_extension_uninstall(&mut self, request_id: u64, id: String) {
+        let Some(ctx) = self.extension_runtime.clone() else {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err((
+                        "this host runs no extensions".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        if ctx.host.is_none() {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err((
+                        "the app has no valid host extension configuration".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        }
+        let Some(updates_dir) = ctx.updates_dir.clone() else {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err((
+                        "the app has no data directory for extensions".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        if let Some(trial) = self.active_extension_trials.remove(&id) {
+            trial.cancel();
+        }
+        self.extension_trial_ends
+            .retain(|(_, existing, _)| existing != &id);
+        if let Some(script) = &self.script {
+            script.cancel_extension_trials(&id);
+        }
+        let tx = self.trial_tx.clone();
+        let notify = self.state.net.notify.clone();
+        let runtime = self.state.net.runtime.get_or_insert_with(shared_runtime);
+        drop(runtime.spawn_blocking(move || {
+            let result =
+                updates::uninstall_extension_runtime(&id, &updates_dir).map_err(|msg| (msg, None));
+            let _ = tx.send(Message::ExtensionUninstallDone(request_id, id, result));
+            notify.wake();
+        }));
+    }
+
     /// Handles one message; false on shutdown.
     fn handle(&mut self, message: Message, rx: &Receiver<Message>) -> bool {
         self.last_active = Instant::now();
-        if matches!(message, Message::Frame(_)) {
+        if message.paces_frames() {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
@@ -3755,6 +4721,24 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
+            Message::Event(id, EventKind::AuxClick, payload, lifetime) => {
+                // Preceding `onMouseUp` (or inner `onAuxClick`) handlers in the
+                // same turn may have removed or disabled the pressed target or
+                // an outer listener. Commit their ops and Rust bindings before
+                // deciding whether this `AuxClick` still dispatches.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                handle(
+                    self.script.as_ref(),
+                    &mut self.state,
+                    Message::Event(id, EventKind::AuxClick, payload, lifetime),
+                )
+            }
             Message::Advance(by, advance, done) => {
                 // Withdrawn, the move came too late for its sender: moving
                 // the clock now would move it under a later step.
@@ -3764,6 +4748,90 @@ impl<M: TextEngine + 'static> Driver<M> {
                 let running = self.advance(by, rx, self.frames_on_the_way());
                 done();
                 running
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionInstall(request_id, source) => {
+                self.start_extension_install(request_id, source);
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionInstallDone(request_id, result) => {
+                if let Some(script) = &self.script {
+                    let assets_changed = script.install_extension_done(request_id, *result);
+                    if assets_changed {
+                        self.refresh_extension_asset_base();
+                    }
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionActivated(id) => {
+                if let Some(script) = &self.script
+                    && let Some(trial) = script.on_extension_activated(&id)
+                {
+                    let ends = nsh_core::time::now() + TRIAL_PERIOD;
+                    self.extension_trial_ends
+                        .retain(|(_, existing, _)| existing != &id);
+                    self.extension_trial_ends
+                        .push((ends, id.clone(), trial.clone()));
+                    if let Some(old) = self.active_extension_trials.insert(id, trial) {
+                        old.cancel();
+                    }
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionRestored(id) => {
+                if let Some(script) = &self.script {
+                    script.on_extension_restored(&id);
+                    self.refresh_extension_asset_base();
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionAssetsChanged => {
+                self.refresh_extension_asset_base();
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionUninstall(request_id, id) => {
+                self.start_extension_uninstall(request_id, id);
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionUninstallDone(request_id, id, result) => {
+                let assets_changed = result.is_ok()
+                    && self
+                        .script
+                        .as_ref()
+                        .is_some_and(|script| script.finalize_extension_uninstall(&id));
+                if assets_changed {
+                    self.refresh_extension_asset_base();
+                }
+                if let Some(script) = &self.script {
+                    script.uninstall_extension_done(request_id, &id, result);
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionTrialHealthy(id, trial) => {
+                let same = self
+                    .active_extension_trials
+                    .get(&id)
+                    .is_some_and(|active| Arc::ptr_eq(active, &trial));
+                if same {
+                    let promoted = trial.try_accept();
+                    self.active_extension_trials.remove(&id);
+                    if let Some(script) = &self.script {
+                        let state = if promoted {
+                            nsh_core::runtime::ExtensionState::Running
+                        } else {
+                            nsh_core::runtime::ExtensionState::Failed
+                        };
+                        script.mark_extension_state(&id, state);
+                    }
+                }
+                true
             }
             Message::HoldClock(held, done) => {
                 // (Nothing holds the system's clock.)
@@ -3986,11 +5054,22 @@ impl<M: TextEngine + 'static> Driver<M> {
             state.resize_burst_ends = None;
             state.core.set_resizing(false);
         }
-        if state
+        if let Some(until) = state.text_kept_until
+            && until <= nsh_core::time::now()
+        {
+            match state.resize_burst_ends {
+                // A window's burst of resizes under way re-breaks the kept
+                // texts at its widths: they go when it ends.
+                Some(ends) => state.text_kept_until = Some(ends),
+                None => {
+                    state.text_kept_until = None;
+                    state.core.release_kept_text();
+                }
+            }
+        }
+        if let Some(mut env) = state
             .window_state
-            .settles
-            .is_some_and(|due| due <= nsh_core::time::now())
-            && let Some(mut env) = state.window_state.take_pending()
+            .settle(state.environment, nsh_core::time::now())
         {
             // Held back since before the platform may have found no GPU.
             drawn_shaders(&mut env, state.shaders_unavailable);
@@ -4018,7 +5097,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
+        // Only here: the pages this leaves are released below, before
+        // another message can reach what is in them (while quitting, by the
+        // next commit or with the core).
+        state.core.set_page_parting(true);
         let batch = state.commit(script);
+        state.core.set_page_parting(false);
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
@@ -4029,6 +5113,46 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The page this turn's batch replaced is freed now that the batch is
+        // on its way (`Core::set_page_parting`).
+        if !self.quitting && state.core.has_parted_pages() {
+            let batch = state.commit(script);
+            state.submit_mount(&**sink, batch);
+        }
+        // The trial's period is over: the main thread answers after this
+        // turn's batch, and the answer tells the trial the app is healthy
+        // here. An engine or a main thread that hangs never answers, so the
+        // package stays on trial and the next launch goes back, as after a
+        // crash.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .trial_ends
+            .is_some_and(|ends| ends <= nsh_core::time::now())
+        {
+            self.trial_ends = None;
+            if let Some(trial) = self.trial.clone() {
+                let tx = self.trial_tx.clone();
+                state.core.queue_main_thread_task(move || {
+                    let _ = tx.send(Message::TrialHealthy(trial));
+                });
+            }
+        }
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        if !self.extension_trial_ends.is_empty() {
+            let now = nsh_core::time::now();
+            let mut remaining = Vec::with_capacity(self.extension_trial_ends.len());
+            for (ends, id, trial) in self.extension_trial_ends.drain(..) {
+                if ends <= now {
+                    let tx = self.trial_tx.clone();
+                    state.core.queue_main_thread_task(move || {
+                        let _ = tx.send(Message::ExtensionTrialHealthy(id, trial));
+                    });
+                } else {
+                    remaining.push((ends, id, trial));
+                }
+            }
+            self.extension_trial_ends = remaining;
         }
         state.run_on_main_thread(&**sink);
         self.state
@@ -4172,10 +5296,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
     /// another.
     fn gc_longest(&self) -> Duration {
-        let animating = self
-            .last_display_frame
-            .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
-        if animating {
+        if self.animating() {
             IDLE_GC_LONGEST_ANIMATING
         } else {
             IDLE_GC_LONGEST
@@ -4183,10 +5304,18 @@ impl<M: TextEngine + 'static> Driver<M> {
         .max(self.effective_gc_interval())
     }
 
+    /// Whether the engine answers one display frame after another
+    /// ([`Message::paces_frames`]).
+    fn animating(&self) -> bool {
+        self.last_display_frame
+            .is_some_and(|at| at.elapsed() < ANIMATING_GAP)
+    }
+
     /// Whether the longest wait since the last idle collection is over, so
     /// that one is due even with messages queued ([`drive`]): a quiet
     /// moment waits for an empty queue, and a queue that never empties
     /// would otherwise never collect.
+    #[cfg(not(target_arch = "wasm32"))]
     fn collection_overdue(&self) -> bool {
         self.last_gc.elapsed() >= self.gc_longest()
     }
@@ -4203,9 +5332,25 @@ impl<M: TextEngine + 'static> Driver<M> {
         let before_inflight = self.state.net.inflight.len();
         let seq_before_gc = self.state.core.unparented_seq();
         let hops_before_gc = self.state.net.hops;
+        // Between display frames, only when there is garbage to free: the
+        // pause costs frames whatever it frees. Otherwise the next quiet
+        // moment (the frames stopping) collects.
+        if let Some(script) = &self.script
+            && self.animating()
+            && self.collected_at.elapsed() < IDLE_GC_ANIMATING_CEILING
+        {
+            let floor = self.heap_after_gc;
+            let growth = IDLE_GC_ANIMATING_GROWTH.max(floor / 8);
+            if script.heap_bytes() <= floor + growth {
+                self.last_gc = Instant::now();
+                return;
+            }
+        }
         let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
         if let Some(script) = &self.script {
             script.collect_garbage();
+            self.heap_after_gc = script.heap_bytes();
+            self.collected_at = Instant::now();
         }
         if let Some(start) = start {
             let pause = start.elapsed();
@@ -4278,6 +5423,39 @@ impl ScrollEvent {
     fn due(&self) -> Option<Instant> {
         self.last?.checked_add(self.throttle?)
     }
+
+    fn dispatch<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &mut Core<M>,
+        events: &mut Vec<JsEvent>,
+        id: NodeId,
+        now: Instant,
+    ) {
+        self.pending = false;
+        self.last = Some(now);
+        let (dx, dy) = (std::mem::take(&mut self.dx), std::mem::take(&mut self.dy));
+        let n = |v: f32| PayloadValue::Number(v as f64);
+        let payload = EventPayload::Map(vec![
+            (
+                "offset",
+                PayloadValue::Point(geometry::point(Points(self.x), Points(self.y))),
+            ),
+            (
+                "delta",
+                PayloadValue::Point(geometry::point(Points(dx), Points(dy))),
+            ),
+            ("contentSize", PayloadValue::Size(self.content)),
+            ("size", PayloadValue::Size(self.viewport)),
+            ("zoomScale", n(self.zoom)),
+        ]);
+        // A Rust component's scroll view is the component's.
+        if !deliver_component_event(script, core, events, id, EventKind::Scroll, &payload)
+            && let Some(script) = script
+        {
+            script.dispatch_event(id, EventKind::Scroll, &payload);
+        }
+    }
 }
 
 /// A scroll event throttle in milliseconds as a duration. Non-positive and
@@ -4325,6 +5503,57 @@ impl LateFontErrors {
     }
 }
 
+/// Whether `uri` targets an extension asset (`asset:/ext/…`) or contains a
+/// parent traversal segment (`..`) that could reach `ext/`, so font loading
+/// stays on [`Assets::read`] (and `DynamicAssets`'s extension confinement)
+/// instead of searching launch-time asset directories on disk.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_extension_asset_uri(uri: &str) -> bool {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let rel = path
+        .split_at_checked(7)
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("asset:/"))
+        .map_or(path, |(_, rest)| rest)
+        .trim_start_matches(['/', '\\']);
+    let mut segments = rel
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("ext") || first == ".." || segments.any(|segment| segment == "..")
+}
+
+/// Registers an `asset:/` font: tries file-backed registration lazily when
+/// the [`TextEngine`] supports it and `uri` is not an extension asset,
+/// falling back to reading the bytes into memory via [`Assets::read`].
+fn register_asset_font<M: TextEngine>(
+    core: &mut Core<M>,
+    assets: Option<&dyn Assets>,
+    uri: &str,
+    report: impl FnOnce(String) + 'static,
+) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(assets) = assets
+        && !is_extension_asset_uri(uri)
+    {
+        match core.register_font_file(|| assets.base()?.asset_file(uri)) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => {
+                log::debug!(
+                    "font file registration failed for {uri}, falling back to bytes: {err}"
+                );
+            }
+        }
+    }
+    match assets {
+        Some(assets) => assets.read(uri),
+        None => Err("this host cannot load assets".to_owned()),
+    }
+    .and_then(|data| core.register_font_or_report(&data, report))
+}
+
 struct State<M: TextEngine> {
     core: Core<M>,
     /// Fonts registered for the app that waited for the WOFF decoder and
@@ -4334,6 +5563,9 @@ struct State<M: TextEngine> {
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
     js_tokens: Arc<nsh_core::element::Tokens>,
+    /// The appearance override JS has (`colorScheme()`): the core's when it
+    /// was last sent.
+    js_appearance: nsh_core::platform::Appearance,
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
@@ -4360,6 +5592,9 @@ struct State<M: TextEngine> {
     /// every turn, or it would wait for good.
     frames_seen: bool,
     ops: Vec<Op>,
+    /// Where in `ops` each run of one component's props, which one element
+    /// update wrote together, begins and ends (sorted, not overlapping).
+    op_runs: Vec<std::ops::Range<usize>>,
     /// List render requests not yet sent to JS.
     binds: Vec<ListBind>,
     /// Events raised by the core (e.g. `onLoadMore`, `onLayout`).
@@ -4395,8 +5630,7 @@ struct State<M: TextEngine> {
     chunks: Option<chunks::Loads>,
     /// Development updates to apply.
     hot: Vec<HotUpdate>,
-    /// `onScroll` events: the latest offset per scroll view, sent once per
-    /// frame at most (and not more often than the view's throttle).
+    /// Latest offset and accumulated delta per view, coalesced within a scroll phase.
     scroll_events: FxHashMap<NodeId, ScrollEvent>,
     /// Touch moves not delivered yet: those queued in one frame become one.
     touch_move: Option<(NodeId, Box<nsh_core::TouchEvent>)>,
@@ -4416,9 +5650,15 @@ struct State<M: TextEngine> {
     /// The roots [`EngineControl::set_root_size`] sized this turn, each
     /// with its latest size ([`MountSink::root_resized`]).
     roots_resized: Vec<(NodeId, Size<Points>)>,
+    /// The sizes and areas the platform last reported, in its points: the
+    /// core gets them again in the app's when the UI scale changes.
+    screen: ScreenLengths,
     /// A resize before this time continues a burst of them
     /// ([`RESIZE_BURST_GAP`]).
     resize_burst_ends: Option<Instant>,
+    /// When the typesetting state texts kept for the next width goes
+    /// ([`note_text_kept`]).
+    text_kept_until: Option<Instant>,
     /// The window's bounds as the app reads them, held back while the
     /// window moves.
     window_state: WindowStateReport,
@@ -4550,6 +5790,14 @@ struct Inflight {
     reading: bool,
 }
 
+impl Drop for Net {
+    fn drop(&mut self) {
+        for (_, inflight) in self.inflight.drain() {
+            inflight.task.cancel();
+        }
+    }
+}
+
 impl Net {
     /// Whether no request waits for the network.
     fn idle(&self) -> bool {
@@ -4625,6 +5873,12 @@ impl Net {
         }
     }
 
+    fn track(&mut self, who: Requester, inflight: Inflight) {
+        if let Some(previous) = self.inflight.insert(who, inflight) {
+            previous.task.cancel();
+        }
+    }
+
     /// Makes `who`'s request, if the app may (else why not). Bundled files
     /// are the app's own: their requests need no capability.
     fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
@@ -4632,17 +5886,21 @@ impl Net {
             self.asset(who, request);
             return Ok(());
         }
-        if self.access.is_unrestricted() {
-            self.start(who, request, None);
-            return Ok(());
+        let unrestricted = self.access.is_unrestricted();
+        if !unrestricted {
+            // The request goes out with the URL the check granted: Rust's and
+            // `registerFont`'s URLs come as written, `fetch`'s already parsed.
+            match self.access.http_url(&request.method, &request.url) {
+                Some(url) => request.url = url.into_owned(),
+                None => return Err(access::refused(&request.method, &request.url)),
+            }
         }
-        // The request goes out with the URL the check granted: Rust's and
-        // `registerFont`'s URLs come as written, `fetch`'s already parsed.
-        match self.access.http_url(&request.method, &request.url) {
-            Some(url) => request.url = url.into_owned(),
-            None => return Err(access::refused(&request.method, &request.url)),
-        }
-        if request.follow_redirects {
+        // Followed here, by the same rules on every platform: their stacks
+        // disagree on methods, bodies and credentials. A browser follows as
+        // Fetch says and hides the redirects it does not follow, so on the
+        // web only hops to check are followed here.
+        let browser_follows = unrestricted && cfg!(target_arch = "wasm32");
+        if request.follow_redirects && !browser_follows {
             let hop = access::hop(&request);
             let followed = access::Followed { request, hops: 0 };
             self.start(who, hop, Some(followed));
@@ -4668,7 +5926,7 @@ impl Net {
             notify.wake();
         });
         let task = network.fetch(request, events);
-        self.inflight.insert(
+        self.track(
             id,
             Inflight {
                 task,
@@ -4689,7 +5947,7 @@ impl Net {
         let file = asset_file(&request.url).to_owned();
         self.hops += 1;
         let hop = self.hops;
-        self.inflight.insert(
+        self.track(
             who,
             Inflight {
                 task: Box::new(AssetTask),
@@ -4855,7 +6113,11 @@ impl Net {
                     return Some(Ok(FetchEvent::Head(head)));
                 };
                 match access::next(&self.access, followed, head) {
-                    access::Next::Done(head) => Some(Ok(FetchEvent::Head(head))),
+                    access::Next::Done(head) => {
+                        // Frees the request's body while the response's comes.
+                        inflight.followed = None;
+                        Some(Ok(FetchEvent::Head(head)))
+                    }
                     access::Next::Fail(message) => {
                         if let Some(i) = self.inflight.remove(&id) {
                             i.task.cancel();
@@ -5051,35 +6313,7 @@ impl<M: TextEngine> State<M> {
             if e.last.is_some() && e.due().is_none_or(|due| now < due) {
                 continue;
             }
-            e.pending = false;
-            e.last = Some(now);
-            let (dx, dy) = (std::mem::take(&mut e.dx), std::mem::take(&mut e.dy));
-            let n = |v: f32| PayloadValue::Number(v as f64);
-            let payload = EventPayload::Map(vec![
-                (
-                    "offset",
-                    PayloadValue::Point(geometry::point(Points(e.x), Points(e.y))),
-                ),
-                (
-                    "delta",
-                    PayloadValue::Point(geometry::point(Points(dx), Points(dy))),
-                ),
-                ("contentSize", PayloadValue::Size(e.content)),
-                ("size", PayloadValue::Size(e.viewport)),
-                ("zoomScale", n(e.zoom)),
-            ]);
-            // A Rust component's scroll view is the component's.
-            if !deliver_component_event(
-                script,
-                &mut self.core,
-                &mut self.events,
-                id,
-                EventKind::Scroll,
-                &payload,
-            ) && let Some(script) = script
-            {
-                script.dispatch_event(id, EventKind::Scroll, &payload);
-            }
+            e.dispatch(script, &mut self.core, &mut self.events, id, now);
         }
     }
 
@@ -5187,11 +6421,7 @@ impl<M: TextEngine> State<M> {
             let report = self
                 .late_fonts
                 .reporter(move |err| LateFontError::Script(format!("{late}: {err}")));
-            let result = match assets {
-                Some(assets) => assets.read(&uri),
-                None => Err("this host cannot load assets".to_owned()),
-            }
-            .and_then(|data| self.core.register_font_or_report(&data, report));
+            let result = register_asset_font(&mut self.core, assets, &uri, report);
             if let Err(err) = result {
                 script.report(
                     sink,
@@ -5284,12 +6514,12 @@ impl<M: TextEngine> State<M> {
                 // left to bind from the items it has: it applies those ops
                 // first, and the overscan waits for the next round, or a
                 // cell would be bound to an item that is gone.
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
                 let unapplied = !self.ops.is_empty();
                 for bind in binds {
                     script.bind_list(bind.list, &bind.binds);
                 }
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
                 // Taking ops publishes JS list sources. Their count/splice
                 // must reach the core before its queued indices read them.
                 let source_changed = |ops: &[Op]| {
@@ -5318,7 +6548,7 @@ impl<M: TextEngine> State<M> {
                         paced.cells += bind.binds.len();
                         script.bind_list(bind.list, &bind.binds);
                     }
-                    script.take_ops(&mut self.ops);
+                    script.take_ops(&mut self.ops, &mut self.op_runs);
                     source_pending = source_changed(&self.ops[ops..]);
                     paced.ops += self.ops.len() - ops;
                     paced.time += start.elapsed();
@@ -5336,7 +6566,7 @@ impl<M: TextEngine> State<M> {
             // order with Rust components' events and calls' results.
             self.deliver_events(script);
             if let Some(script) = script {
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
             }
             if let Some(js_start) = js_start {
                 js += js_start.elapsed();
@@ -5345,10 +6575,19 @@ impl<M: TextEngine> State<M> {
             let apply_start = start.is_some().then(Instant::now);
             // A stop drops the rest of the ops, releasing what they hold
             // for Rust classes.
-            let mut ops = self.ops.drain(..);
+            let total = self.ops.len();
+            let mut ops = self.ops.drain(..).peekable();
+            let mut runs = self.op_runs.drain(..).peekable();
+            let mut run_end = 0;
             while let Some(op) = ops.next() {
                 self.nodes_changed_since_gc |= changes_nodes(&op);
-                match self.core.apply(op) {
+                // How many ops after this one belong to its run of props.
+                let at = total - ops.len() - 1;
+                while let Some(run) = runs.next_if(|run| run.start <= at) {
+                    run_end = run.end;
+                }
+                let joinable = run_end.saturating_sub(at + 1);
+                match self.core.apply_run(op, &mut ops, joinable) {
                     Ok(()) => {}
                     Err(err) if err.is_fatal() => {
                         self.core.discard_ops(ops.by_ref());
@@ -5370,11 +6609,19 @@ impl<M: TextEngine> State<M> {
                 }
             }
             drop(ops);
+            drop(runs);
             release_spare_ops(&mut self.ops);
             if let Some(apply_start) = apply_start {
                 apply += apply_start.elapsed();
             }
             if let Some(batch) = self.core.commit() {
+                if !self.screen.insets.is_empty() {
+                    for item in &batch.items {
+                        if let nsh_core::MountItem::Delete { id } = item {
+                            self.screen.insets.retain(|r| r.0 != *id);
+                        }
+                    }
+                }
                 commits += 1;
                 match &mut merged {
                     Some(m) => extend_frame(&mut m.items, batch.items),
@@ -5400,6 +6647,17 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
+            // An appearance set from Rust (`set_color_scheme`) reaches what
+            // reads `colorScheme()` or `accentColor()` in JS, whose ops come
+            // in another round.
+            let reappearance = match script {
+                Some(script) if self.core.appearance() != self.js_appearance => {
+                    self.js_appearance = self.core.appearance();
+                    script.set_appearance(self.js_appearance);
+                    true
+                }
+                _ => false,
+            };
             // A language or a text size the app asked for reaches the core
             // and JS, whose views follow it in another round.
             let reapplied = self
@@ -5420,6 +6678,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
+                && !reappearance
                 && !reapplied
                 && !more_paced
                 && !urls
@@ -5429,6 +6688,7 @@ impl<M: TextEngine> State<M> {
                 break;
             }
         }
+        self.core.end_hot_update();
         self.leftover_turns = if self.work_left_over(script) {
             self.leftover_turns.saturating_add(1)
         } else {
@@ -5439,6 +6699,7 @@ impl<M: TextEngine> State<M> {
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
+        note_text_kept(self, nsh_core::time::now());
         let mut phases = self.core.take_commit_phases();
         phases.apply = apply;
         if let Some(start) = start
@@ -5510,7 +6771,9 @@ impl<M: TextEngine> State<M> {
     /// Publishes the settled turn, even when only its content height changed.
     fn submit_mount(&mut self, sink: &dyn MountSink, batch: Option<MountBatch>) -> bool {
         if sink.needs_content_height() {
-            let height = self.core.content_height();
+            // In the platform's points, as the batch's frames.
+            let scale = self.core.ui_scale();
+            let height = self.core.content_height().map(|h| h * scale);
             if batch.is_some() || height != self.published_content_height {
                 sink.submit_with_app_environment(
                     batch.unwrap_or_default(),
@@ -5573,7 +6836,9 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         file_requests: env.file_requests,
         notifications: env.notifications,
         audio: env.audio,
+        media_session: env.media_session,
         tab_bar: env.tab_bar,
+        liquid_glass: env.liquid_glass,
         cell: env.cell,
         web_input: env.web_input,
         web_evaluate: env.web_evaluate,
@@ -5657,18 +6922,22 @@ const WINDOW_SETTLE: Duration = Duration::from_millis(150);
 struct WindowStateReport {
     /// What the app reads.
     shown: Option<nsh_core::desktop::WindowState>,
-    /// The platform's latest environment while a move settles.
-    reported: Option<Environment>,
+    /// The platform's latest window state while a move or resize settles.
+    /// Stores only `window_state` rather than a full [`Environment`] snapshot
+    /// so settling cannot overwrite newer `Environment` fields (`window`,
+    /// `lifecycle`, `title_bar`, etc.) that arrived during [`WINDOW_SETTLE`].
+    reported: Option<Option<nsh_core::desktop::WindowState>>,
     /// When it has settled.
     settles: Option<Instant>,
 }
 
 impl WindowStateReport {
-    fn take_pending(&mut self) -> Option<Environment> {
+    fn take_pending(&mut self, mut current: Environment) -> Option<Environment> {
         self.settles = None;
-        let env = self.reported.take()?;
-        self.shown = env.window_state;
-        Some(env)
+        let window_state = self.reported.take()?;
+        self.shown = window_state;
+        current.window_state = window_state;
+        Some(current)
     }
     /// The environment the app gets of `env`, the platform's at `now`: its
     /// window state held back while it moves.
@@ -5681,11 +6950,11 @@ impl WindowStateReport {
         if moving {
             // The window moved again (not some other part of the
             // environment): it settles from now.
-            let moved = self.reported.map(|r| r.window_state) != Some(next);
+            let moved = self.reported != Some(next);
             if moved || self.settles.is_none() {
                 self.settles = Some(now + WINDOW_SETTLE);
             }
-            self.reported = Some(env);
+            self.reported = Some(next);
             env.window_state = self.shown;
         } else {
             self.reported = None;
@@ -5693,6 +6962,21 @@ impl WindowStateReport {
             self.shown = next;
         }
         env
+    }
+
+    /// Applies the held-back window state onto `current` once [`WINDOW_SETTLE`]
+    /// has elapsed without another move, preserving any newer fields on `current`.
+    fn settle(&mut self, mut current: Environment, now: Instant) -> Option<Environment> {
+        if self.settles.is_some_and(|due| due <= now)
+            && let Some(window_state) = self.reported.take()
+        {
+            self.settles = None;
+            self.shown = window_state;
+            current.window_state = window_state;
+            Some(current)
+        } else {
+            None
+        }
     }
 }
 
@@ -5729,6 +7013,9 @@ fn apply_environment<M: TextEngine>(
     if let Some(locale) = state.app_environment.locale {
         env.rtl = locale.right_to_left();
     }
+    // The app's points: the platform's divided by the UI scale.
+    let env = env.at_ui_scale();
+    let scaled = set_ui_scale(state, env.ui_scale);
     state.core.set_font_scale(env.font_scale);
     state.core.set_font_weight_offset(env.font_weight_offset);
     state.core.set_class_environment(class_environment(&env));
@@ -5737,6 +7024,173 @@ fn apply_environment<M: TextEngine>(
     state.core.set_environment(ui_environment(&env, window));
     if let Some(script) = script {
         script.set_environment(&env);
+    }
+    if scaled {
+        reapply_insets(script, state, env.ui_scale);
+    }
+}
+
+/// The sizes and areas the platform last reported, in its own points, which
+/// the core gets again in the app's when the UI scale changes
+/// ([`set_ui_scale`]).
+#[derive(Default)]
+struct ScreenLengths {
+    /// The surface's size ([`EngineControl::resize`]).
+    viewport: Size<Points>,
+    /// The sizes of the other roots ([`EngineControl::set_root_size`]).
+    roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
+    /// The insets screens and modals last reported (`EventKind::Insets`).
+    insets: Vec<(NodeId, EdgeInsets)>,
+    /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
+    overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
+    /// The other roots' overlay areas and rooms.
+    root_overlays: Vec<RootOverlay>,
+}
+
+/// A root's overlay area and room, as the platform reported them.
+type RootOverlay = (
+    NodeId,
+    Option<nsh_core::Bounds<Points>>,
+    Option<Size<Points>>,
+);
+
+/// Extracts the edge lengths of an `EventKind::Insets` map payload.
+fn parse_insets(payload: &EventPayload) -> Option<EdgeInsets> {
+    let EventPayload::Map(fields) = payload else {
+        return None;
+    };
+    let edge = |name| {
+        fields
+            .iter()
+            .find(|(k, _)| *k == name)
+            .and_then(|(_, v)| match v {
+                nsh_core::PayloadValue::Number(n) => Some(Points(*n as f32)),
+                _ => None,
+            })
+            .unwrap_or(Points::ZERO)
+    };
+    Some(EdgeInsets {
+        top: edge("top"),
+        right: edge("right"),
+        bottom: edge("bottom"),
+        left: edge("left"),
+    })
+}
+
+/// Re-delivers each screen's and modal's last reported `EventKind::Insets`
+/// converted to the new UI scale `scale`.
+fn reapply_insets<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, scale: f32) {
+    for &(id, raw) in &state.screen.insets {
+        let payload = nsh_core::navigation::insets_payload(raw.map(|e| *e / scale));
+        let _ = state.core.component_event(id, EventKind::Insets, &payload);
+        if let Some(script) = script
+            && state.core.listens(id, EventKind::Insets)
+        {
+            script.dispatch_event(id, EventKind::Insets, &payload);
+        }
+    }
+}
+
+/// Draws the surface at UI scale `scale` ([`Core::set_ui_scale`]): the
+/// core lays out again in a viewport of the app's points, and gets what
+/// the platform reported in them. Returns `true` when the scale changed.
+fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) -> bool {
+    if scale == state.core.ui_scale() {
+        return false;
+    }
+    state.core.set_ui_scale(scale);
+    let screen = &state.screen;
+    state.core.set_viewport(screen.viewport / scale);
+    for &(id, size, insets) in &screen.roots {
+        state
+            .core
+            .set_root_size(id, size / scale, insets.map(|i| *i / scale));
+    }
+    if let Some(area) = screen.overlay_area {
+        state.core.set_overlay_area(area.map(|a| a / scale));
+    }
+    for &(id, area, room) in &screen.root_overlays {
+        state
+            .core
+            .set_root_overlay_area(id, area.map(|a| a / scale));
+        state
+            .core
+            .set_root_overlay_room(id, room.map(|r| r / scale));
+    }
+    true
+}
+
+/// Converts what the platform reported in its own points in `message` to
+/// the app's at UI scale `s`, keeping in `screen` what the core needs again
+/// when the scale changes. Messages without lengths of the surface pass as
+/// they are.
+fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
+    let point = |p: &mut Point<Points>| *p = *p / s;
+    match message {
+        Message::Resize(size) => screen.viewport = *size,
+        Message::RootSize(id, size, insets) => match screen.roots.iter_mut().find(|r| r.0 == *id) {
+            Some(root) => *root = (*id, *size, *insets),
+            None => screen.roots.push((*id, *size, *insets)),
+        },
+        Message::Event(id, EventKind::Insets, payload, _) => {
+            if let Some(insets) = parse_insets(payload) {
+                match screen.insets.iter_mut().find(|r| r.0 == *id) {
+                    Some(entry) => entry.1 = insets,
+                    None => screen.insets.push((*id, insets)),
+                }
+            }
+        }
+        Message::OverlayArea(area) => screen.overlay_area = Some(*area),
+        Message::RootOverlayArea(id, area) => {
+            match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
+                Some(root) => root.1 = *area,
+                None => screen.root_overlays.push((*id, *area, None)),
+            }
+        }
+        Message::RootOverlayRoom(id, room) => {
+            match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
+                Some(root) => root.2 = *room,
+                None => screen.root_overlays.push((*id, None, *room)),
+            }
+        }
+        _ => {}
+    }
+    if s == 1.0 {
+        return;
+    }
+    match message {
+        Message::Event(_, EventKind::Insets, payload, _) => {
+            if let Some(insets) = parse_insets(payload) {
+                *payload = nsh_core::navigation::insets_payload(insets.map(|e| *e / s));
+            }
+        }
+        Message::Event(_, _, payload, _) => payload.unscale(s),
+        Message::Scroll(_, offset, _) => point(offset),
+        Message::KeyScrolled(_, nsh_core::scroll::KeyMove::Points(by)) => *by /= s,
+        Message::InputScroll(_, offset, content, viewport) => {
+            point(offset);
+            *content = *content / s;
+            *viewport = *viewport / s;
+        }
+        Message::ComponentSize(_, size) => *size = *size / s,
+        // The platform hears of its own size ([`MountSink::resized`]):
+        // the arms convert the core's copy.
+        Message::Resize(_) | Message::RootSize(..) => {}
+        Message::OverlayArea(area) => *area = area.map(|a| a / s),
+        Message::RootOverlayArea(_, area) => *area = area.map(|a| a / s),
+        Message::RootOverlayRoom(_, room) => *room = room.map(|r| r / s),
+        Message::OverlayPlaced(_, origin, _, size) => {
+            point(origin);
+            *size = *size / s;
+        }
+        Message::PressBeyondRoot(page)
+        | Message::PressBeyondRootOf(_, page)
+        | Message::PressOnNative(_, page) => point(page),
+        Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
+        // The environment is converted as a whole ([`apply_environment`]);
+        // displays and windows are in the screen's points; animation
+        // values are the app's.
+        _ => {}
     }
 }
 
@@ -5797,12 +7251,43 @@ fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
     state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
 }
 
+/// A commit that laid text out at another width kept its typesetting state
+/// for the next width ([`Core::take_text_kept`]), as a window's drag, a
+/// sidebar's or an animated width give one after another: it lasts until
+/// [`RESIZE_BURST_GAP`] passes with no width change, and is let go then
+/// (`Driver::turn`), or when a window's burst of resizes under way ends.
+///
+/// It is timed apart from that burst ([`note_resize_burst`]): a width the
+/// app changes starts none, so a lone resize after it is laid out whole.
+/// Keeping the state changes no layout, so it holds on a manual clock too,
+/// and ends in the turn after that clock passes the gap.
+fn note_text_kept<M: TextEngine>(state: &mut State<M>, now: Instant) {
+    if !state.core.take_text_kept() {
+        return;
+    }
+    let until = now + RESIZE_BURST_GAP;
+    state.text_kept_until = Some(state.text_kept_until.map_or(until, |u| u.max(until)));
+}
+
 /// Returns false on shutdown.
-fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
+fn handle<M: TextEngine>(
+    script: Option<&Script>,
+    state: &mut State<M>,
+    mut message: Message,
+) -> bool {
+    let ui_scale = state.core.ui_scale();
+    to_app_points(&mut message, ui_scale, &mut state.screen);
     match message {
-        Message::Event(id, event, mut payload) => {
+        Message::TrayMenu(id, ready) => {
+            let payload = EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]);
+            let event = Message::Event(nsh_core::ROOT_ID, EventKind::Menu, payload, None);
+            let running = handle(script, state, event);
+            state.core.queue_main_thread_task(ready);
+            return running;
+        }
+        Message::Event(id, event, mut payload, _lifetime) => {
             if event == EventKind::Press
-                && let Some(env) = state.window_state.take_pending()
+                && let Some(env) = state.window_state.take_pending(state.environment)
             {
                 apply_environment(script, state, env);
             }
@@ -5835,6 +7320,28 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             {
                 state.dispatch_mouse_moves(script);
             }
+            // A listener must see the old phase's last delta before it changes phase,
+            // even if the throttle would hold that delta until a later turn.
+            if matches!(
+                event,
+                EventKind::ScrollDragStart
+                    | EventKind::ScrollDragEnd
+                    | EventKind::MomentumStart
+                    | EventKind::MomentumEnd
+                    | EventKind::ScrollEnd
+            ) && let Some(scroll) = state.scroll_events.get_mut(&id)
+                && scroll.pending
+                && state.core.listens(id, event)
+                && state.core.listens(id, EventKind::Scroll)
+            {
+                scroll.dispatch(
+                    script,
+                    &mut state.core,
+                    &mut state.events,
+                    id,
+                    nsh_core::time::now(),
+                );
+            }
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
             if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
@@ -5849,6 +7356,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             // the runtime the keys of its lists' items; rows of other
             // lists go by their index.
             if event == EventKind::SelectionChange {
+                state.core.input_selected(id, &payload);
                 state.core.locate_selection(id, &mut payload);
                 state.core.name_selection_ends(&mut payload, |list, index| {
                     script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {
@@ -5873,6 +7381,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 if dismiss {
                     return true;
                 }
+            }
+            if state.core.blur_told(id, event) {
+                return true;
             }
             // A built-in menu yields to the app's around it, to a JS
             // listener as to a Rust one.
@@ -5915,6 +7426,13 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 if let Some(script) = script {
                     script.dispatch_event(id, event, &EventPayload::Touch(touch));
                 }
+                return true;
+            }
+            if matches!(
+                event,
+                EventKind::Message | EventKind::Binary | EventKind::Ready | EventKind::Error
+            ) && state.core.is_detached_plugin_surface(id)
+            {
                 return true;
             }
             let Some(script) = script else { return true };
@@ -5975,7 +7493,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::Resize(size) => {
             note_resize_burst(state, nsh_core::time::now());
-            state.core.set_viewport(size);
+            state.core.set_viewport(size / ui_scale);
             state.resized = Some(size);
         }
         Message::Wake => {}
@@ -6006,7 +7524,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::RootSize(id, size, insets) => {
             note_resize_burst(state, nsh_core::time::now());
-            state.core.set_root_size(id, size, insets);
+            state
+                .core
+                .set_root_size(id, size / ui_scale, insets.map(|i| *i / ui_scale));
             match state.roots_resized.iter_mut().find(|(i, _)| *i == id) {
                 Some((_, latest)) => *latest = size,
                 None => state.roots_resized.push((id, size)),
@@ -6031,6 +7551,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             press_outside(script, &mut state.core, pressed);
         }
         Message::ScreenHeader(id, height) => state.core.set_screen_header(id, height),
+        Message::HeroesReturned(id) => state.core.heroes_returned(id),
         Message::Frame(at) => {
             state.frame_requested = false;
             state.frame_turn = true;
@@ -6129,6 +7650,16 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 script.host_event(&name, data);
             }
         }
+        Message::SpaceJson(data) => {
+            if let Some(script) = script {
+                script.deliver_space_message(&data);
+            }
+        }
+        Message::SpaceBinary(bytes) => {
+            if let Some(script) = script {
+                script.deliver_space_binary(&bytes);
+            }
+        }
         Message::HostReply(id, result) => {
             if let Some(script) = script {
                 script.host_reply(id, result);
@@ -6150,6 +7681,19 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         // sent before it started for after the first frame.
         Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
             unreachable!("the driver moves the clock")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::TrialHealthy(trial) => trial.healthy(),
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        Message::ExtensionInstall(..)
+        | Message::ExtensionInstallDone(..)
+        | Message::ExtensionActivated(..)
+        | Message::ExtensionRestored(..)
+        | Message::ExtensionAssetsChanged
+        | Message::ExtensionUninstall(..)
+        | Message::ExtensionUninstallDone(..)
+        | Message::ExtensionTrialHealthy(..) => {
+            unreachable!("handled by Driver::handle")
         }
         Message::Shutdown => return false,
     }
@@ -6256,19 +7800,32 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// the paced ones) relay and restyle the same cells. Frames apart from
 /// each other by a layout animation are all kept: the platform animates
 /// each with the one before it (a list's rows set where they showed, then
-/// slide: `nsh_core`'s `list_motion.rs`). Once per turn, with `last` the
+/// slide: `nsh_core`'s `list_motion.rs`). A view focused in between keeps
+/// what was last set before its focus too: a platform may refuse a focus to
+/// a view without an area, or one that takes no focus yet, and nothing asks
+/// again once the later item places it. Once per turn, with `last` the
 /// reused buffer.
 fn keep_last_sets(
     frame: &mut Vec<nsh_core::MountItem>,
     last: &mut FxHashMap<(u8, NodeId, u32), usize>,
 ) {
+    use nsh_core::{Command, MountItem};
     last.clear();
+    let mut before_focus = Vec::new();
     let mut repeated = false;
     let mut run = 0;
     for (k, item) in frame.iter().enumerate() {
-        run += matches!(item, nsh_core::MountItem::LayoutAnimation(_)) as u32;
+        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
         if let Some(key) = sets_whole(item, run) {
             repeated |= last.insert(key, k).is_some();
+        } else if let MountItem::Command {
+            id,
+            command: Command::Focus | Command::FocusInPlace,
+        } = *item
+        {
+            // Its frame, style and events: what a focus depends on.
+            let sets = [(0, id, run), (2, id, 0), (4, id, 0)];
+            before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
         }
     }
     if !repeated {
@@ -6277,8 +7834,9 @@ fn keep_last_sets(
     let (mut k, mut run) = (0, 0);
     frame.retain(|item| {
         k += 1;
-        run += matches!(item, nsh_core::MountItem::LayoutAnimation(_)) as u32;
-        sets_whole(item, run).is_none_or(|key| last[&key] == k - 1)
+        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
+        sets_whole(item, run)
+            .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
     });
 }
 
@@ -6378,6 +7936,27 @@ fn media_files_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_launch_belongs_only_to_the_standalone_engine() {
+        use nsh_core::element::desktop::launch;
+
+        let args = vec!["--trace".to_owned(), "a b".to_owned(), String::new()];
+        let _host = super::dev_launch(args.clone().into_iter());
+        let standalone = super::desktop_context(true);
+        let embedded = super::desktop_context(false);
+        let _app = standalone.enter();
+        assert_eq!(launch().args, args);
+        assert_eq!(
+            launch().cwd,
+            std::env::current_dir().unwrap().to_string_lossy()
+        );
+        {
+            let _view = embedded.enter();
+            assert_eq!(launch(), Default::default());
+        }
+        assert_eq!(launch().args, args);
+    }
+
     #[test]
     fn platform_class_variants_match_only_their_own_os() {
         use nsh_core::tailwind::Platform;
@@ -6495,6 +8074,84 @@ mod tests {
         let mut elsewhere = a;
         elsewhere.display = Some(DisplayId(2));
         assert!(!super::moved_only(&a, &elsewhere));
+    }
+
+    #[test]
+    fn window_state_settle_does_not_revert_newer_environment_window() {
+        use std::time::Duration;
+
+        use nsh_core::{
+            desktop::{DisplayId, WindowMode, WindowPlacement, WindowState},
+            geometry::{Bounds, Edges, Point},
+        };
+
+        let mut report = super::WindowStateReport::default();
+        let t0 = super::Instant::now();
+        let make_state = |w: f32, h: f32| {
+            let bounds = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            let mut st = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+            st.mode = WindowMode::Normal;
+            st.minimized = false;
+            st.visible = true;
+            st.focused = true;
+            st.content_bounds = bounds;
+            st.display = Some(DisplayId(1));
+            st.scale_factor = 1.0;
+            st
+        };
+
+        let env0 = super::Environment {
+            window: Size::new(Points(1200.0), Points(800.0)),
+            window_state: Some(make_state(1200.0, 800.0)),
+            ..Default::default()
+        };
+        let applied0 = report.report(env0, t0);
+        assert_eq!(applied0.window_state, env0.window_state);
+        assert!(report.settles.is_none());
+
+        let env1 = super::Environment {
+            window: Size::new(Points(1000.0), Points(700.0)),
+            window_state: Some(make_state(1000.0, 700.0)),
+            ..env0
+        };
+        let t1 = t0 + Duration::from_millis(10);
+        let applied1 = report.report(env1, t1);
+        assert!(report.settles.is_some());
+        assert_eq!(applied1.window, Size::new(Points(1000.0), Points(700.0)));
+        assert_eq!(applied1.window_state, env0.window_state);
+
+        let mut current = applied1;
+        current.window = Size::new(Points(820.0), Points(560.0));
+        current.lifecycle = super::Lifecycle::Inactive;
+        current.title_bar = Edges {
+            top: Points(36.0),
+            left: Points(0.0),
+            right: Points(120.0),
+            bottom: Points(0.0),
+        };
+
+        // Before WINDOW_SETTLE elapses, nothing settles yet.
+        assert!(
+            report
+                .settle(current, t0 + Duration::from_millis(50))
+                .is_none()
+        );
+        assert!(report.settles.is_some());
+
+        // Once WINDOW_SETTLE elapses, window_state updates onto current without
+        // reverting newer fields on current.
+        let settled = report
+            .settle(current, t1 + super::WINDOW_SETTLE)
+            .expect("pending window state settles once deadline elapses");
+        assert_eq!(settled.window, Size::new(Points(820.0), Points(560.0)));
+        assert_eq!(settled.lifecycle, super::Lifecycle::Inactive);
+        assert_eq!(settled.title_bar, current.title_bar);
+        assert_eq!(settled.window_state, env1.window_state);
+        assert_eq!(report.shown, env1.window_state);
+        assert!(report.settles.is_none());
     }
 
     #[test]
@@ -7036,6 +8693,183 @@ mount(() => <View>
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
     }
+
+    #[test]
+    fn a_focused_view_keeps_what_was_set_before_its_focus() {
+        use nsh_core::{Bounds, Command, EventMask, Point};
+        let set = |id, y: f32| {
+            [
+                MountItem::Frame {
+                    id,
+                    frame: Bounds::new(
+                        Point::new(Points(0.0), Points(y)),
+                        Size::new(Points(10.0), Points(10.0)),
+                    ),
+                },
+                MountItem::Events {
+                    id,
+                    events: EventMask::default(),
+                },
+            ]
+        };
+        let focus = |id| MountItem::Command {
+            id,
+            command: Command::Focus,
+        };
+        // Each item as its view, and where its frame is (`None`: events,
+        // or the focus).
+        let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .map(|m| match m {
+                    MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
+                    MountItem::Events { id, .. } => ('e', *id, 0.0),
+                    MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        // Only the last set before the focus and the last of all, and only
+        // for the view focused.
+        let mut frame = Vec::new();
+        for y in [1.0, 2.0] {
+            frame.extend(set(4, y));
+            frame.extend(set(6, y));
+        }
+        frame.push(focus(4));
+        for y in [3.0, 4.0] {
+            frame.extend(set(4, y));
+            frame.extend(set(6, y));
+        }
+        assert_eq!(
+            kept(frame),
+            [
+                ('f', 4, 2.0),
+                ('e', 4, 0.0),
+                ('c', 4, 0.0),
+                ('f', 4, 4.0),
+                ('e', 4, 0.0),
+                ('f', 6, 4.0),
+                ('e', 6, 0.0),
+            ]
+        );
+        // Nothing set after the focus: nothing sent twice.
+        let mut frame = Vec::new();
+        frame.extend(set(4, 1.0));
+        frame.extend(set(4, 2.0));
+        frame.extend([focus(4), focus(4)]);
+        assert_eq!(
+            kept(frame),
+            [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn register_asset_font_skips_base_probes_on_byte_only_engine_and_extension_uris() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use nsh_core::{ApproxTextEngine, AttributedText, Points, Size, TextEngine, TextLayout};
+
+        use super::{Assets, Core, is_extension_asset_uri, register_asset_font};
+
+        for uri in [
+            "asset:/ext/demo/Old.ttf",
+            "asset:///EXT/demo/Old.ttf?v=1#frag",
+            "ASSET:/ext/demo/Old.ttf",
+            "asset:/\\ext\\demo\\Old.ttf",
+            "asset:/./ext/demo/Old.ttf",
+            "asset:/fonts/../ext/demo/Old.ttf",
+            "asset:/../ext/demo/Old.ttf",
+        ] {
+            assert!(is_extension_asset_uri(uri), "expected extension URI: {uri}");
+        }
+        for uri in [
+            "asset:/@app/fonts/Script.ttf",
+            "asset:/extra/Font.ttf",
+            "asset:/fonts/ext/Font.ttf",
+            "asset:/fonts/a..b.ttf",
+            "asset:/fonts/Script.ttf?next=../ext",
+            "asset:/",
+        ] {
+            assert!(
+                !is_extension_asset_uri(uri),
+                "expected non-extension URI: {uri}"
+            );
+        }
+
+        struct ByteOnlyFonts(ApproxTextEngine, Arc<Mutex<Vec<Vec<u8>>>>);
+
+        impl TextEngine for ByteOnlyFonts {
+            type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                self.0.prepare(text)
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                self.0.measure(prepared, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.0.layout(prepared, size)
+            }
+
+            fn register_font(&self, data: &[u8]) -> Result<(), String> {
+                self.1.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+        }
+
+        struct ProbeAssets {
+            base_calls: Arc<AtomicUsize>,
+            reads: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Assets for ProbeAssets {
+            fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+                self.reads.lock().unwrap().push(uri.to_owned());
+                Ok(b"fake-font-bytes".to_vec())
+            }
+
+            fn base(&self) -> Option<nsh_core::image::loader::AssetBase> {
+                self.base_calls.fetch_add(1, Ordering::SeqCst);
+                Some(nsh_core::image::loader::AssetBase::Directory(
+                    std::path::PathBuf::from("/nonexistent"),
+                ))
+            }
+        }
+
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        let base_calls = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let assets = ProbeAssets {
+            base_calls: base_calls.clone(),
+            reads: reads.clone(),
+        };
+        let mut core = Core::new(
+            ByteOnlyFonts(ApproxTextEngine, registered.clone()),
+            Size::new(Points(100.0), Points(100.0)),
+        );
+        register_asset_font(
+            &mut core,
+            Some(&assets),
+            "asset:/@app/fonts/Script.ttf",
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(base_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*reads.lock().unwrap(), ["asset:/@app/fonts/Script.ttf"]);
+        assert_eq!(*registered.lock().unwrap(), [b"fake-font-bytes".to_vec()]);
+    }
 }
 
 #[cfg(test)]
@@ -7097,6 +8931,31 @@ mod updater_range_tests {
     use nsh_core::runtime::UpdaterHost as _;
 
     use super::*;
+
+    /// `checkForPackage` checks a package against the profile the launcher
+    /// runs it against: the runtime parts of the app's UI sets and
+    /// standard modules, not the default (runtime only) profile (#6671).
+    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    #[test]
+    fn checks_packages_against_the_launchers_host_profile() {
+        let (net, _) = host_with(|_| Vec::new());
+        let bundle = Bundle {
+            updater_config: Some(Arc::from(&b"{}"[..])),
+            ..Default::default()
+        };
+        let sets = [nsh_base::registry()];
+        let updater =
+            UpdaterOverNetwork::host(Some(net), None, &bundle, ExtensionStates::default(), &sets)
+                .expect("an updater with a network and a configuration");
+        let checked = updater.host_profile();
+        assert_eq!(checked, host_profile(&sets));
+        for part in ["diff", "zlib"] {
+            assert!(
+                checked.parts.contains(part),
+                "the check-time profile lacks `{part}`"
+            );
+        }
+    }
 
     #[test]
     fn parses_content_range_headers() {
@@ -7240,6 +9099,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         (net, host)
     }
@@ -7293,6 +9154,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         let mut body = Vec::new();
         let err = host
@@ -7565,6 +9428,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         let url = format!("http://127.0.0.1:{redirect_port}/latest/app.tar.gz");
 
@@ -8024,6 +9889,31 @@ mount(App);
         );
     }
 
+    /// Starts `config`'s app and returns the first start that asks for no
+    /// display frame, or the last of 20. The budgets of the initial mount
+    /// ([`STARTUP_PACED_BIND_TIME`], and the core's for views) also end after
+    /// some milliseconds of the machine's time, so on a busy runner a start
+    /// that loses the processor leaves overscan for a display frame. One
+    /// over the budgets' counts leaves it on every start, so these tests
+    /// watch the counts, not the speed.
+    fn start_within_time(
+        config: impl Fn() -> EngineConfig,
+    ) -> (LocalEngine<ApproxTextEngine>, Arc<Seen>) {
+        let start = || {
+            let seen = Arc::new(Seen::default());
+            let engine = LocalEngine::start(config(), ApproxTextEngine, FrameSink(seen.clone()))
+                .expect("the app starts");
+            (engine, seen)
+        };
+        for _ in 1..20 {
+            let (engine, seen) = start();
+            if !seen.frame.load(Ordering::SeqCst) {
+                return (engine, seen);
+            }
+        }
+        start()
+    }
+
     /// Initial mount of a JS `<List>` settles its viewport and overscan on
     /// Frame 1 (before any display frame has been delivered) without trailing
     /// 5-7 extra post-first-present frames.
@@ -8063,13 +9953,13 @@ mount(App);
         let _ = std::fs::remove_dir_all(&dir);
         let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
         // SAFETY: compiled just now by this runtime.
-        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
-        config.viewport = Size::new(Points(400.0), Points(600.0));
-        config.content_culling = true;
-
-        let seen = Arc::new(Seen::default());
-        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
-            .expect("the app starts");
+        let bundle = unsafe { Bundle::bytecode(bytecode) };
+        let (engine, seen) = start_within_time(|| {
+            let mut config = EngineConfig::new(App::Js(bundle.clone()));
+            config.viewport = Size::new(Points(400.0), Points(600.0));
+            config.content_culling = true;
+            config
+        });
         let mut texts = FxHashMap::default();
         let mut pressable = None;
         receive(&seen, &mut texts, &mut pressable);
@@ -8124,15 +10014,14 @@ mount(App);
             }
         }
 
-        let mut config = EngineConfig::new(App::Rust(
-            nsh_core::element::Root::new::<RustBenchList>(|| ()),
-        ));
-        config.viewport = Size::new(Points(400.0), Points(600.0));
-        config.content_culling = true;
-
-        let seen = Arc::new(Seen::default());
-        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
-            .expect("the app starts");
+        let (engine, seen) = start_within_time(|| {
+            let mut config = EngineConfig::new(App::Rust(nsh_core::element::Root::new::<
+                RustBenchList,
+            >(|| ())));
+            config.viewport = Size::new(Points(400.0), Points(600.0));
+            config.content_culling = true;
+            config
+        });
         let mut texts = FxHashMap::default();
         let mut pressable = None;
         receive(&seen, &mut texts, &mut pressable);
@@ -8148,6 +10037,153 @@ mount(App);
                 "row {i} should be bound on Frame 1"
             );
         }
+    }
+
+    /// Rows of many views (a text and 38 more in 20 pt, about two views a
+    /// point) cap a JS `<List>`'s overscan near 250 pt: the 600 pt
+    /// viewport's rows bind first, and the cells laid out within the first
+    /// turn's budget set the cap the rest of the overscan binds within. So
+    /// about 55 cells are made, not the 90 the 600 pt of overscan of rows of
+    /// a few views needs (rows 0 to 89).
+    #[test]
+    fn initial_mount_js_list_of_costly_rows_caps_its_overscan() {
+        let texts = settle_js_app(
+            "costly-list",
+            r#"
+import { List, mount, Text, View } from "nsh";
+const rows = Array.from({ length: 1000 }, (_, i) => i);
+const marks = Array.from({ length: 38 }, (_, i) => i);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <List each={rows} estimatedItemSize={20} style={{ flex: 1 }}>
+        {(row) => (
+          <View style={{ height: 20, flexDirection: "row" }}>
+            <Text>{`row ${row()}`}</Text>
+            {marks.map(() => <View style={{ width: 2 }} />)}
+          </View>
+        )}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#,
+        );
+        let rows = rows_shown(&texts);
+        for i in 0..50 {
+            assert!(rows.contains(&i), "row {i} is bound");
+        }
+        assert!(
+            (50..=65).contains(&rows.len()),
+            "{} cells, rows {:?}..{:?}",
+            rows.len(),
+            rows.iter().min(),
+            rows.iter().max()
+        );
+    }
+
+    /// The same costly rows in a Rust `list(..)`, bound in the core: its
+    /// first window binds the viewport, and the overscan a round of the
+    /// same commit later, within the cap the viewport's rows set. A dense
+    /// list opened at full size makes no cells past the cap, and its
+    /// overscan's views are paced over the display frames that follow, as
+    /// any list's are.
+    #[test]
+    fn initial_mount_rust_list_of_costly_rows_caps_its_overscan() {
+        use nsh_core::prelude::*;
+
+        struct CostlyRows;
+
+        impl Component for CostlyRows {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                list(
+                    || 1000usize,
+                    move |at| {
+                        view()
+                            .h(px(20.0))
+                            .flex_row()
+                            .child(text(move || format!("row {}", at.index())))
+                            .children((0..38).map(|_| view().w(px(2.0))))
+                    },
+                )
+                .estimated_item_size(px(20.0))
+                .flex_1()
+            }
+        }
+
+        let mut config =
+            EngineConfig::new(App::Rust(nsh_core::element::Root::new::<CostlyRows>(|| ())));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        receive(&seen, &mut texts, &mut pressable);
+        // Their views take more than a turn's budget: they come over the
+        // display frames the engine asks for.
+        let mut frames = 0;
+        while frame(&mut engine, &seen) {
+            frames += 1;
+            assert!(frames < 200, "still settling after {frames} frames");
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        // The overscan's views are paced: not all in the first frame.
+        assert!(frames > 0, "the overscan's views came in the first frame");
+        let rows = rows_shown(&texts);
+        for i in 0..50 {
+            assert!(rows.contains(&i), "row {i} is bound");
+        }
+        assert!((50..=65).contains(&rows.len()), "{} cells", rows.len());
+    }
+
+    /// Starts the JS app `source` in a 400 by 600 pt viewport and runs the
+    /// display frames it asks for until it settles: the texts it shows.
+    fn settle_js_app(name: &str, source: &str) -> FxHashMap<NodeId, String> {
+        let dir = std::env::temp_dir().join(format!("nsh-engine-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, source).unwrap();
+        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: vec![nsh_base::registry().into()],
+            ..Default::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+        // SAFETY: compiled just now by this runtime.
+        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        let mut frames = 0;
+        while frame(&mut engine, &seen) {
+            frames += 1;
+            assert!(frames < 200, "still settling after {frames} frames");
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        texts
+    }
+
+    /// The rows the cells show (texts `row N`), each cell's last.
+    fn rows_shown(texts: &FxHashMap<NodeId, String>) -> Vec<u32> {
+        texts
+            .values()
+            .filter_map(|t| t.strip_prefix("row ")?.parse().ok())
+            .collect()
     }
 
     #[test]
@@ -8365,12 +10401,338 @@ mount(App);
         std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
         engine.pump();
         assert!(
-            engine.driver.state.resize_burst_ends.is_none(),
-            "resize burst ends after RESIZE_BURST_GAP"
-        );
-        assert!(
             offscreen_measures.load(Ordering::SeqCst) > 0,
             "offscreen wrapping text catches up once the burst clears"
         );
+        assert!(
+            engine.driver.state.resize_burst_ends.is_none(),
+            "resize burst ends after RESIZE_BURST_GAP"
+        );
+        // Catching up laid the held text out at its new width, which keeps
+        // its typesetting state one more gap ([`note_text_kept`]), without
+        // making the next resize one of a burst.
+        assert!(engine.driver.state.text_kept_until.is_some());
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(engine.driver.state.text_kept_until.is_none());
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+    }
+
+    /// A width the app changes itself (a sidebar's drag) keeps the
+    /// typesetting state of the texts it reflows from one width to the next,
+    /// as a window's resize does, and lets it go once the widths settle.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn texts_keep_their_typesetting_across_an_app_width_change() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use nsh_core::{
+            ApproxTextEngine, AttributedText, MountBatch, TextEngine, TextLayout, prelude::*,
+        };
+
+        use super::{App, EngineConfig, LocalEngine, MountSink, RESIZE_BURST_GAP};
+
+        struct CountingText {
+            inner: ApproxTextEngine,
+            prepares: Arc<AtomicUsize>,
+        }
+
+        impl TextEngine for CountingText {
+            type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                self.prepares.fetch_add(1, Ordering::SeqCst);
+                self.inner.prepare(text)
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                self.inner.measure(prepared, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.inner.layout(prepared, size)
+            }
+        }
+
+        struct NoopSink;
+        impl MountSink for NoopSink {
+            fn submit(&self, _: MountBatch) {}
+        }
+
+        #[component]
+        fn Pane() -> impl IntoElement {
+            view().w_full().child(text(
+                "a paragraph long enough to wrap at every width the pane is dragged to",
+            ))
+        }
+
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<Pane>()));
+        config.viewport = Size::new(Points(300.0), Points(400.0));
+        let mut engine = LocalEngine::start(
+            config,
+            CountingText {
+                inner: ApproxTextEngine,
+                prepares: prepares.clone(),
+            },
+            NoopSink,
+        )
+        .expect("engine starts");
+        engine.pump();
+        assert!(engine.driver.state.text_kept_until.is_none());
+
+        // Each move of the drag is a commit at another width that no
+        // resize message announced, as the app's own change makes one.
+        let drag = |engine: &mut LocalEngine<CountingText>, width: f32| {
+            let core = &mut engine.driver.state.core;
+            core.set_viewport(Size::new(Points(width), Points(400.0)));
+            engine.driver.state.commit(None);
+        };
+        drag(&mut engine, 280.0);
+        let after_first = prepares.load(Ordering::SeqCst);
+        assert!(engine.driver.state.text_kept_until.is_some());
+        for width in [260.0, 240.0, 220.0, 200.0] {
+            drag(&mut engine, width);
+        }
+        // It is no window's burst of resizes.
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+        assert_eq!(
+            prepares.load(Ordering::SeqCst),
+            after_first,
+            "the next widths re-break the text from the state it kept"
+        );
+
+        // The widths settled: the state goes, and the next width prepares
+        // the text again.
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(engine.driver.state.text_kept_until.is_none());
+        drag(&mut engine, 180.0);
+        assert_eq!(prepares.load(Ordering::SeqCst), after_first + 1);
+    }
+
+    /// A lone resize just after the app changed a width itself is laid out
+    /// whole: the typesetting state the app's change kept does not make the
+    /// resize one of a window's burst, which would hold far text at its old
+    /// height.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_resize_after_an_app_width_change_is_laid_out_whole() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use nsh_core::{
+            ApproxTextEngine, AttributedText, MountBatch, MountItem, TextEngine, TextLayout,
+            prelude::*,
+        };
+
+        use super::{App, EngineConfig, LocalEngine, MountSink};
+
+        const FAR: &str =
+            "offscreen wrapping paragraph a screen and more below the drag and resize";
+
+        struct CountingText {
+            inner: ApproxTextEngine,
+            far_measures: Arc<AtomicUsize>,
+        }
+
+        impl TextEngine for CountingText {
+            type Prepared = (bool, <ApproxTextEngine as TextEngine>::Prepared);
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                (text.text == FAR, self.inner.prepare(text))
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                if prepared.0 {
+                    self.far_measures.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.measure(&prepared.1, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.inner.layout(&prepared.1, size)
+            }
+        }
+
+        /// The heights of the frames a batch sets below the spacer: the
+        /// far text's.
+        fn far_heights(batch: &MountBatch) -> Vec<f32> {
+            batch
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MountItem::Frame { frame, .. } if frame.origin.y.0 >= 2000.0 => {
+                        Some(frame.size.height.0)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        struct Batches(Arc<Mutex<Vec<f32>>>);
+        impl MountSink for Batches {
+            fn submit(&self, batch: MountBatch) {
+                self.0.lock().unwrap().extend(far_heights(&batch));
+            }
+        }
+
+        #[component]
+        fn TallPage() -> impl IntoElement {
+            view().w_full().child(view().h(px(2000.0))).child(text(FAR))
+        }
+
+        let far_measures = Arc::new(AtomicUsize::new(0));
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<TallPage>()));
+        config.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut engine = LocalEngine::start(
+            config,
+            CountingText {
+                inner: ApproxTextEngine,
+                far_measures: far_measures.clone(),
+            },
+            Batches(submitted.clone()),
+        )
+        .expect("engine starts");
+        engine.pump();
+
+        // The app narrows the page itself: its texts keep their state.
+        engine
+            .driver
+            .state
+            .core
+            .set_viewport(Size::new(Points(300.0), Points(200.0)));
+        let batch = engine.driver.state.commit(None).expect("width commit");
+        let at_app_width = far_heights(&batch);
+        assert_eq!(at_app_width.len(), 1, "the far text was laid out again");
+        assert!(engine.driver.state.text_kept_until.is_some());
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+
+        // A window's resize right after it is the first of its burst: the
+        // far text is measured and laid out at the new width at once.
+        far_measures.store(0, Ordering::SeqCst);
+        submitted.lock().unwrap().clear();
+        engine
+            .control()
+            .resize(Size::new(Points(150.0), Points(200.0)));
+        engine.pump();
+        assert!(
+            far_measures.load(Ordering::SeqCst) > 0,
+            "the far text is not held"
+        );
+        let at_window_width = submitted.lock().unwrap().clone();
+        assert_eq!(
+            at_window_width.len(),
+            1,
+            "the far text takes its height at the new width"
+        );
+        assert!(
+            at_window_width[0] > at_app_width[0],
+            "narrower, it wraps to more lines: {at_window_width:?} after {at_app_width:?}"
+        );
+        assert!(
+            engine.driver.state.resize_burst_ends.is_some(),
+            "the resize armed a burst of its own"
+        );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod engine_thread_lost_tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use nsh_core::{
+        ApproxTextEngine, AttributedText, MountBatch, Points, Size, TextEngine, TextLayout,
+        prelude::*,
+    };
+
+    use super::{App, Engine, EngineConfig, MountSink, Root};
+
+    /// Panics the first time text is prepared, which the first frame does.
+    struct PanickingText {
+        inner: ApproxTextEngine,
+    }
+
+    impl TextEngine for PanickingText {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            let _ = text;
+            panic!("the engine thread");
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            self.inner.measure(prepared, max_width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            self.inner.layout(prepared, size)
+        }
+    }
+
+    struct NopSink;
+
+    impl MountSink for NopSink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = batch;
+        }
+    }
+
+    #[component]
+    fn Label() -> impl IntoElement {
+        view().child(text("hi"))
+    }
+
+    /// A panic ends the engine thread instead of leaving it dead under a
+    /// process that still answers the Dock. The hook runs, and dropping the
+    /// engine joins the thread.
+    #[test]
+    fn a_panic_on_the_engine_thread_ends_it_and_runs_the_hook() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let mut config = EngineConfig::new(App::Rust(Root::of::<Label>()));
+        config.__on_engine_panic(move || flag.store(true, Ordering::SeqCst));
+        let engine = Engine::start(
+            config,
+            || PanickingText {
+                inner: ApproxTextEngine,
+            },
+            NopSink,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ran.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ran.load(Ordering::SeqCst), "the panic hook did not run");
+        assert!(
+            !engine.__reading_input(),
+            "the engine thread is still reading"
+        );
+        drop(engine);
     }
 }

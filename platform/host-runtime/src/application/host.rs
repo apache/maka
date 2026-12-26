@@ -25,7 +25,8 @@ mod execution;
 mod lifecycle;
 mod local_peers;
 pub mod startup;
-pub use local_peers::call_root_client;
+pub mod update;
+pub use local_peers::{call_root_client, open_root_stream};
 pub mod websocket;
 pub use access::{Pairing, PeerPairingInvite, PeerPairingOptions, PeerPairingReceipt};
 pub mod protocol;
@@ -37,7 +38,10 @@ pub use protocol::{Configuration, LifecycleMode, Publication, Status, VERSION};
 use super::transport::{
     Catalogue, Endpoints, HostEndpoint, Peer, PeerPolicy, Peers, Server, wire, with_gateway,
 };
-use super::{Application, NativeRegistry, Result, RootIngressGrant};
+use super::{
+    Application, NativeRegistry, Result, RootIngressGrant, RootStream, RootStreamPeer,
+    RootStreamRegistry,
+};
 use crate::ipc::{LocalListener, LocalStream};
 pub use access::DirectoryPeerAccess;
 use access::{Authority, Principal};
@@ -45,7 +49,6 @@ use maka_config::access::PeerGrant;
 pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::deployment::DeploymentRef;
-use maka_remote_pairing::RelayEndpoint;
 pub use maka_remote_pairing::default_host_name;
 use protocol::{Connected, Opening, Request, Response, SessionControl};
 use sha2::Digest;
@@ -86,6 +89,7 @@ pub type RequestPermission = fn(
 
 #[derive(Clone)]
 pub struct Options {
+    pub update: Option<update::Handler>,
     pub request_permission: Option<RequestPermission>,
     pub generation: Option<String>,
     pub lifecycle_mode: LifecycleMode,
@@ -95,6 +99,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            update: None,
             request_permission: None,
             generation: None,
             lifecycle_mode: LifecycleMode::Service,
@@ -134,9 +139,9 @@ pub struct Host {
     access_grant: Mutex<String>,
     device_grant: String,
     root_ingress_grant: Option<RootIngressGrant>,
+    root_streams: Arc<RootStreamRegistry>,
     local_peers: Arc<local_peers::LocalPeerRouter>,
     access_gate: tokio::sync::Mutex<()>,
-    native_relays: Mutex<Vec<RelayEndpoint>>,
     remote_access: remote_access::Runtime,
     revoked_peers: broadcast::Sender<PeerId>,
     epoch: Uuid,
@@ -284,6 +289,8 @@ impl Host {
             let access_grant = publication_grant(&source, &configuration)?;
             let device_grant = device_grant(&source);
             let local_peers = Arc::new(local_peers::LocalPeerRouter::new());
+            let root_streams = Arc::new(RootStreamRegistry::default());
+            native.root_streams = Some(root_streams.clone());
             if let Some(inner) = native.root_router.take() {
                 native.root_router = Some(local_peers::CombinedRootRouter::new(
                     local_peers.clone(),
@@ -397,9 +404,9 @@ impl Host {
                 access_grant: Mutex::new(access_grant),
                 device_grant,
                 root_ingress_grant,
+                root_streams,
                 local_peers,
                 access_gate: tokio::sync::Mutex::new(()),
-                native_relays: Mutex::new(Vec::new()),
                 remote_access: remote_access::Runtime::default(),
                 // Keep room for a burst of peer revocations without disconnecting
                 // healthy peers. Subscribers still fail closed if they fall behind.
@@ -608,6 +615,11 @@ impl Host {
 
     pub fn root_owner(&self) -> &Arc<maka_event_log::root::RootOwner> {
         &self.root
+    }
+
+    /// Trusted embedding lookup for registered bidirectional native stream handlers.
+    pub fn root_stream_handler(&self, channel: &str) -> Option<super::RootStreamHandler> {
+        self.root_streams.get(channel)
     }
 
     pub fn root_id(&self) -> &str {
@@ -965,34 +977,67 @@ impl Host {
                         .map_err(|error| error.to_string())?;
                 wire::write(&mut output, &Response::ComputerPermissionRequested(result)).await
             }
-            Request::RemoteAccessStatus { invite_id } => {
+            Request::CanManageHost => {
+                let allowed = self.can_manage_host(&authority).await?;
+                wire::write(&mut output, &Response::CanManageHost(allowed)).await
+            }
+            Request::SetHostAdmin {
+                roster_id,
+                peer_id,
+                enabled,
+            } => {
                 authority.local()?;
+                let peer = PeerId::new(peer_id).map_err(|error| error.to_string())?;
+                let result = self.set_host_admin(roster_id, peer, enabled).await;
+                wire::write(&mut output, &Response::ServerDeviceAccessSet(result)).await
+            }
+            Request::RemoteAccessStatus { invite_id } => {
+                self.require_host_management(&authority).await?;
                 wire::write(
                     &mut output,
-                    &Response::RemoteAccessStatus(self.remote_access_status(invite_id).await),
+                    &Response::RemoteAccessStatus(
+                        self.remote_access_status(invite_id, matches!(authority, Authority::Local))
+                            .await
+                            .map(Box::new),
+                    ),
                 )
                 .await
             }
             Request::UpdateRemoteAccess(update) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
+                let result = self
+                    .request_remote_access_update(update)
+                    .await
+                    .map(|receipt| receipt.config);
+                wire::write(&mut output, &Response::RemoteAccessUpdated(result)).await
+            }
+            Request::UpdateRemoteAccessWithReceipt(update) => {
+                self.require_host_management(&authority).await?;
                 wire::write(
                     &mut output,
-                    &Response::RemoteAccessUpdated(self.request_remote_access_update(update).await),
+                    &Response::RemoteAccessUpdatedReceipt(
+                        self.request_remote_access_update(update).await,
+                    ),
                 )
                 .await
             }
             Request::JoinServer(request) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.request_server_join(request).await;
                 wire::write(&mut output, &Response::ServerJoined(result)).await
             }
             Request::LeaveServer => {
-                authority.local()?;
-                let result = self.request_server_leave().await;
+                self.require_host_management(&authority).await?;
+                let result = self.request_server_leave().await.map(|_| ());
                 wire::write(&mut output, &Response::ServerLeft(result)).await
             }
+            Request::LeaveServerWithReceipt => {
+                self.require_host_management(&authority).await?;
+                let result = self.request_server_leave().await;
+                wire::write(&mut output, &Response::ServerLeftReceipt(result)).await
+            }
             Request::BuiltinServerStatus => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 wire::write(
                     &mut output,
                     &Response::BuiltinServerStatus(self.builtin_server_status().await),
@@ -1000,32 +1045,36 @@ impl Host {
                 .await
             }
             Request::UpdateBuiltinServer(config) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.request_builtin_server_update(config).await;
                 wire::write(&mut output, &Response::BuiltinServerUpdated(result)).await
             }
             Request::BuiltinServerInvite(request) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.request_builtin_server_invite(request).await;
                 wire::write(&mut output, &Response::BuiltinServerInvited(result)).await
             }
             Request::PreparePeerPairing(options) => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.prepare_peer_pairing(options).await;
                 wire::write(&mut output, &Response::PeerPairingInvite(result)).await
             }
             Request::ListPeerPairings => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.list_peer_pairings().await;
                 wire::write(&mut output, &Response::PeerAccess(result)).await
             }
             Request::ListPeerAccess => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let result = self.list_peer_access().await;
                 wire::write(&mut output, &Response::PeerAccess(result)).await
             }
+            Request::HostUpdate { request } => {
+                let result = self.host_update(authority, request).await;
+                wire::write(&mut output, &Response::HostUpdate(result)).await
+            }
             Request::RevokePeerAccess { peer_id } => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let peer_id = PeerId::new(peer_id).map_err(|error| error.to_string())?;
                 let result = self.revoke_peer_access(peer_id).await;
                 wire::write(&mut output, &Response::Revoked(result)).await
@@ -1035,7 +1084,7 @@ impl Host {
                 peer_id,
                 allowed,
             } => {
-                authority.local()?;
+                self.require_host_management(&authority).await?;
                 let peer = PeerId::new(peer_id).map_err(|error| error.to_string())?;
                 let result = self
                     .set_server_device_access(roster_id, peer, allowed)
@@ -1100,6 +1149,120 @@ impl Host {
                     .clone()
                     .run_link(self.clone(), root_id, name, initiator, stream)
                     .await;
+                Ok(())
+            }
+            Request::OpenRootStream { channel } => {
+                let mut gate = Some(self.access_gate.lock().await);
+                let principal = match &authority {
+                    Authority::AuthenticatedPeer { peer_id } => {
+                        let Some(grant) = self.peer_grant(peer_id).await? else {
+                            drop(gate.take());
+                            return wire::write(&mut output, &Response::PeerAccessRevoked).await;
+                        };
+                        Principal::AuthenticatedPeer {
+                            id: peer_id.clone(),
+                            grant,
+                        }
+                    }
+                    Authority::CoLocatedRoot { .. } => {
+                        self.identify(&authority, opening.client_instance.as_deref())
+                            .await?
+                    }
+                    _ => {
+                        drop(gate.take());
+                        return wire::write(
+                            &mut output,
+                            &Response::RootStream(Err(
+                                "Root stream requires an authenticated peer Root".into(),
+                            )),
+                        )
+                        .await;
+                    }
+                };
+                let (peer, peer_id_for_revoke) = match principal {
+                    Principal::AuthenticatedPeer {
+                        id,
+                        grant: PeerGrant::Root(root_id),
+                    } => (
+                        RootStreamPeer::Server {
+                            root_id,
+                            co_located: false,
+                        },
+                        Some(id),
+                    ),
+                    Principal::CoLocatedRoot { root_id, .. } => (
+                        RootStreamPeer::Server {
+                            root_id,
+                            co_located: true,
+                        },
+                        None,
+                    ),
+                    _ => {
+                        drop(gate.take());
+                        return wire::write(
+                            &mut output,
+                            &Response::RootStream(Err(
+                                "Root stream requires a Root peer grant".into()
+                            )),
+                        )
+                        .await;
+                    }
+                };
+                let mut revoked_rx = peer_id_for_revoke
+                    .as_ref()
+                    .map(|_| self.revoked_peers.subscribe());
+                drop(gate.take());
+                let Some(handler) = self.root_streams.get(&channel) else {
+                    return wire::write(
+                        &mut output,
+                        &Response::RootStream(Err(format!(
+                            "Root stream channel '{channel}' is unavailable"
+                        ))),
+                    )
+                    .await;
+                };
+                wire::write(
+                    &mut output,
+                    &Response::RootStream(Ok(self.source.state_domain.clone())),
+                )
+                .await?;
+                tokio::io::AsyncWriteExt::flush(&mut output)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let cancel = self.stop.child_token();
+                let revoke_task = if let (Some(peer_id), Some(mut rx)) =
+                    (peer_id_for_revoke, revoked_rx.take())
+                {
+                    let cancel = cancel.clone();
+                    Some(tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => break,
+                                msg = rx.recv() => match msg {
+                                    Ok(revoked) if revoked == peer_id => {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    Ok(_) => continue,
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let stream: RootStream = Box::new(tokio::io::join(input.inner, output));
+                handler(peer, stream, cancel.clone()).await;
+                cancel.cancel();
+                if let Some(task) = revoke_task {
+                    task.abort();
+                }
                 Ok(())
             }
             Request::Retire {
@@ -1381,6 +1544,15 @@ impl Host {
                 let result = async {
                     let connected = Connected {
                         version: VERSION,
+                        update_supported: opening.client_instance.is_some()
+                            && self.supports_host_update()
+                            && matches!(
+                                &session.principal,
+                                Principal::AuthenticatedPeer {
+                                    grant: PeerGrant::Device,
+                                    ..
+                                }
+                            ),
                         epoch: self.epoch,
                         session: id,
                         source,

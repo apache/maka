@@ -22,7 +22,7 @@ import { currentLocale, tr } from './locale';
 import { formatDuration } from './duration';
 import { formatCompactCount, formatCount } from './numberFormat';
 import { TokenCount } from './TokenCount';
-import { cleanup, computed, inputAction, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, computed, inputAction, platform, Scroll, signal, Text, View } from 'nsh';
 import type {
   ExecutorTurnUsage,
   PromptCacheUsage,
@@ -33,9 +33,19 @@ import type {
   UsageModelAttempt,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
-import { Button, C, controlStyle, controlHoverStyle, quietFocusStyle } from './ui';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
-import { SettingsButton } from './SettingsPage';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  controlStyle,
+  fontSizes,
+  fontWeights,
+  lineWidth,
+  prettyTextClass,
+  quietFocusStyle,
+  radius,
+} from './ui';
+import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 
 type Reading =
   | { kind: 'loading'; checked: number }
@@ -87,6 +97,17 @@ function positiveCount(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
 
+export function executorCompactTokenSummary(usage: ExecutorTurnUsage): string {
+  const total = positiveCount(usage.totalTokens);
+  if (total !== null) return formatCompactCount(total);
+  const input = positiveCount(usage.tokens.input_tokens);
+  const output = positiveCount(usage.tokens.output_tokens);
+  if (input !== null && output !== null) return formatCompactCount(input + output);
+  if (input !== null) return formatCompactCount(input);
+  if (output !== null) return formatCompactCount(output);
+  return '';
+}
+
 export function executorUsageSummary(usage: ExecutorTurnUsage, exact = false): string {
   const format = exact ? formatCount : formatCompactCount;
   const total = positiveCount(usage.totalTokens);
@@ -99,34 +120,6 @@ export function executorUsageSummary(usage: ExecutorTurnUsage, exact = false): s
   ]
     .filter(Boolean)
     .join(' · ');
-}
-
-export function ExecutorTokenCounts(props: {
-  usage: ExecutorTurnUsage;
-  style: NonNullable<Parameters<typeof TokenCount>[0]['style']>;
-}) {
-  const counts = () => {
-    const { totalTokens, tokens } = props.usage;
-    const counters =
-      totalTokens != null
-        ? ([[totalTokens, '{count} tokens']] as const)
-        : ([
-            [tokens.input_tokens, '{count} input tokens'],
-            [tokens.output_tokens, '{count} output tokens'],
-          ] as const);
-    return counters.flatMap(([value, label]) => (value == null ? [] : [{ label, value }]));
-  };
-  return (
-    <Each of={counts()} key={(counter) => counter.label}>
-      {(counter) => (
-        <TokenCount
-          value={counter().value}
-          format={(count) => tr(counter().label, { count })}
-          style={props.style}
-        />
-      )}
-    </Each>
-  );
 }
 
 /** Read original turn accounting at one captured usage fence, including across retries. */
@@ -255,45 +248,123 @@ export function TurnUsage(props: {
       ? withCoverage(`$${sum.value.toFixed(6)}`, sum.reported, requests.length)
       : tr('Unavailable');
   };
+  const metricValueStyle = () => ({
+    ...captionTextStyle,
+    color: C.text,
+    fontWeight: fontWeights.medium,
+    fontVariant: ['tabular-nums'] as ['tabular-nums'],
+  });
+  const renderMetricRow = (row: {
+    label(): string;
+    value?: () => string;
+    count?: () => { value: number; format?: (count: string) => string } | null;
+    index(): number;
+  }) => (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        minHeight: platform.idiom === 'terminal' ? 16 : 34,
+        gap: 16,
+        ...(row.index() > 0 ? { borderTopWidth: lineWidth(), borderTopColor: C.lineSoft } : {}),
+      }}
+    >
+      <Text style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.secondary }}>
+        {row.label()}
+      </Text>
+      <View style={{ flexShrink: 0, alignItems: 'flex-end' }}>
+        <If
+          when={Boolean(row.count?.())}
+          else={
+            <Text style={[metricValueStyle(), { userSelect: 'text' }]}>
+              {row.value?.() ?? tr('Unavailable')}
+            </Text>
+          }
+        >
+          <TokenCount
+            value={row.count?.()?.value ?? 0}
+            label={row.label()}
+            format={row.count?.()?.format}
+            style={metricValueStyle()}
+          />
+        </If>
+      </View>
+    </View>
+  );
+  const reportedRows = () => {
+    const rows: { key: string; label: string; value?: string; numeric?: number }[] = [];
+    if (props.promptCache) {
+      rows.push({
+        key: 'cache-hit',
+        label: tr('Cache hit rate'),
+        value: cacheHitRate(props.promptCache),
+      });
+    }
+    for (const counter of reportedCounters()) {
+      if (typeof counter.value === 'number') {
+        rows.push({
+          key: counter.label,
+          label: counter.label,
+          numeric: counter.value,
+        });
+      } else {
+        rows.push({
+          key: counter.label,
+          label: counter.label,
+          value: counter.value,
+        });
+      }
+    }
+    return rows;
+  };
+  const showReportedCard = () =>
+    reportedRows().length > 0 &&
+    (!!props.reported || reading().kind !== 'ready' || attempts().length === 0);
   return (
-    <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
-      <DialogHeader title={props.reported ? tr('Turn usage') : tr('Main model usage')} />
+    <ModalDialog
+      size="form"
+      dismissOnBackdrop
+      onCancel={props.close}
+      style={platform.idiom === 'terminal' ? { padding: 8, gap: 8 } : undefined}
+    >
+      <DialogHeader
+        title={props.reported ? tr('Turn usage') : tr('Main model usage')}
+        trailing={<DialogClose onPress={props.close} />}
+      />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
         <View style={{ gap: 8 }}>
-          <If when={props.promptCache}>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 16 }}>
-              <Text style={{ flex: 1, color: C.secondary }}>{tr('Cache hit rate')}</Text>
-              <Text style={[{ color: C.text }, { userSelect: 'text' }]}>
-                {cacheHitRate(props.promptCache!)}
-              </Text>
+          <If when={showReportedCard()}>
+            <View
+              style={{
+                backgroundColor: C.card,
+                borderRadius: radius(10),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
+              }}
+            >
+              <Each of={reportedRows()} key={(row) => row.key}>
+                {(row, idx) =>
+                  renderMetricRow({
+                    label: () => row().label,
+                    value: () => row().value ?? '',
+                    count: () => (row().numeric !== undefined ? { value: row().numeric! } : null),
+                    index: idx,
+                  })
+                }
+              </Each>
             </View>
           </If>
-          <If when={!!props.reported}>
-            <Each of={reportedCounters()} key={(counter) => counter.label}>
-              {(counter) => (
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 16 }}>
-                  <Text style={{ flex: 1, color: C.secondary }}>{counter().label}</Text>
-                  <If
-                    when={typeof counter().value === 'number'}
-                    else={
-                      <Text style={{ color: C.text, userSelect: 'text' }}>{counter().value}</Text>
-                    }
-                  >
-                    <TokenCount label={counter().label} value={counter().value as number} />
-                  </If>
-                </View>
-              )}
-            </Each>
-          </If>
           <If when={!props.reported && reading().kind === 'loading'}>
-            <Text style={{ color: C.muted }}>
+            <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
               {tr('Reading original usage… {count} records checked', {
                 count: (reading() as Extract<Reading, { kind: 'loading' }>).checked,
               })}
             </Text>
           </If>
           <If when={reading().kind === 'failed'}>
-            <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
+            <Text style={[{ ...captionTextStyle, color: C.danger }, { userSelect: 'text' }]}>
               {reading().kind === 'failed'
                 ? renderText((reading() as Extract<Reading, { kind: 'failed' }>).message)
                 : ''}
@@ -312,58 +383,76 @@ export function TurnUsage(props: {
             </Button>
           </If>
           <If when={reading().kind === 'ready' && attempts().length === 0}>
-            <Text style={{ color: C.muted }}>
+            <Text class={prettyTextClass} style={{ ...captionTextStyle, color: C.muted }}>
               {tr(
                 'No model usage is recorded for this turn in this conversation. Copied and imported history does not add model charges.',
               )}
             </Text>
           </If>
           <If when={reading().kind === 'ready' && attempts().length > 0}>
-            <Text style={{ color: C.muted }}>
+            <Text
+              style={{
+                fontSize: fontSizes.small,
+                lineHeight: 16,
+                color: C.muted,
+                fontVariant: ['tabular-nums'],
+              }}
+            >
               {tr('turn.main_model_requests_count', {
                 count: attempts().length,
               })}
             </Text>
-            <Each of={counters()} key={(counter) => counter.key}>
-              {(counter) => {
-                const count = computed(() => total(attempts(), counter().key));
-                return (
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 16 }}>
-                    <Text style={{ flex: 1, color: C.secondary }}>{counter().label}</Text>
-                    <If
-                      when={count() !== null}
-                      else={<Text style={{ color: C.text }}>{tr('Unavailable')}</Text>}
-                    >
-                      <TokenCount
-                        label={counter().label}
-                        value={count()!.value}
-                        format={(value) =>
-                          withCoverage(value, count()!.reported, attempts().length)
-                        }
-                      />
-                    </If>
-                  </View>
-                );
+            <View
+              style={{
+                backgroundColor: C.card,
+                borderRadius: radius(10),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
               }}
-            </Each>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 16 }}>
-              <Text style={{ flex: 1, color: C.secondary }}>{tr('Recorded cost')}</Text>
-              <Text style={[{ color: C.text }, { userSelect: 'text' }]}>{cost()}</Text>
+            >
+              <If when={props.promptCache}>
+                {renderMetricRow({
+                  label: () => tr('Cache hit rate'),
+                  value: () => (props.promptCache ? cacheHitRate(props.promptCache) : ''),
+                  index: () => 0,
+                })}
+              </If>
+              <Each of={counters()} key={(counter) => counter.key}>
+                {(counter, idx) => {
+                  const count = computed(() => total(attempts(), counter().key));
+                  const rowIndex = () => idx() + (props.promptCache ? 1 : 0);
+                  return renderMetricRow({
+                    label: () => counter().label,
+                    value: () => tr('Unavailable'),
+                    count: () => {
+                      const c = count();
+                      if (c === null) return null;
+                      return {
+                        value: c.value,
+                        format: (formatted) =>
+                          withCoverage(formatted, c.reported, attempts().length),
+                      };
+                    },
+                    index: rowIndex,
+                  });
+                }}
+              </Each>
+              {renderMetricRow({
+                label: () => tr('Recorded cost'),
+                value: cost,
+                index: () => counters().length + (props.promptCache ? 1 : 0),
+              })}
             </View>
-            <Text style={{ color: C.muted }}>
+            <Text
+              class={prettyTextClass}
+              style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}
+            >
               {tr('Auxiliary requests and tools are counted separately.')}
             </Text>
           </If>
         </View>
       </Scroll>
-      <DialogFooter>
-        <SettingsButton
-          label={tr('Close')}
-          accessibilityLabel={tr('Close turn usage')}
-          autoFocus
-          onPress={props.close}
-        />
-      </DialogFooter>
     </ModalDialog>
   );
 }

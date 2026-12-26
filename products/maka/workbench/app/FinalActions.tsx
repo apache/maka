@@ -18,20 +18,25 @@
  */
 
 import { CompactReplyFooter } from './CompactReplyFooter';
+import { formatDuration } from './duration';
+import { formatCompactCount } from './numberFormat';
 import { replyDetails, replyMetrics } from './replyDetails';
 import { UiError, errorText, message as uiMessage, renderText } from './text';
 import { tr } from './locale';
 import { toast } from './toastStore';
-import { cleanup, computed, inputAction, signal, Text, View } from 'nsh';
-import type { JSX } from 'nsh';
+import { cleanup, computed, inputAction, platform, signal, Text, View } from 'nsh';
+import type { Bounds, JSX } from 'nsh';
+import { Menu, MenuItem } from 'nsh/base';
 import { useHost } from './host';
 import { sameHistoryRow, type Row } from './history';
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import { Icon } from './Icon';
 import { MessageCopy } from './MessageCopy';
 import {
   createMessageExporter,
   isMessageExportSupported,
   MessageExportButton,
+  MessageExportSubmenu,
   resolveHistoryExportMessages,
   type MessageExporter,
 } from './MessageExportMenu';
@@ -39,19 +44,25 @@ import { MessageQuote } from './MessageQuote';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
 import type { MessageMenu } from './messageMenu';
 import type { MessageSelection } from './messageSelection';
-import { ExecutorTokenCounts, TurnUsage } from './TurnUsage';
+import { executorCompactTokenSummary, executorUsageSummary, TurnUsage } from './TurnUsage';
 import {
   Button,
   C,
+  captionTextStyle,
   controlDisabledStyle,
-  controlStyle,
+  dropdownMotionProps,
+  floatingStyle,
+  fontSizes,
   IconButton,
+  isTouchIdiom,
+  menuRowHoverStyle,
+  menuRowStyle,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
+  radius,
   textTooltip,
-  fontSizes,
-  menuDetailTextStyle,
 } from './ui';
 
 type Target = {
@@ -79,6 +90,8 @@ export function FinalActions(props: {
   fork?(action: Extract<SessionAction, { kind: 'fork' }>): Promise<void>;
   /** Another action on this turn, after the fork. */
   extra?: JSX.Element;
+  /** Compact icons belonging to the host message row (e.g. Sources, Show source) grouped before metrics. */
+  trailingIcons?: JSX.Element;
   menu?: MessageMenu;
   selection?: MessageSelection;
   compact?: boolean;
@@ -88,7 +101,7 @@ export function FinalActions(props: {
   comment?(quote: QuoteRef): boolean;
   /** Asks a side question beside this reply. */
   side?: {
-    ask(row: Row, passage: string | null): boolean | void;
+    ask(row: Row, passage: string | null, anchorTop?: number): boolean | void;
     canAsk?(row: Row): boolean;
   };
   exporter?: MessageExporter;
@@ -159,9 +172,11 @@ export function FinalActions(props: {
     props.selection?.current()?.trim() ? tr('Ask about the selection beside') : tr('Ask beside');
   const canAskBeside = () =>
     props.side !== undefined && target() !== null && props.side.canAsk?.(props.row()) !== false;
-  const askBeside = (passage: string | null) => {
+  const askBeside = (passage: string | null, pageBounds?: Bounds) => {
     if (!canAskBeside()) return;
-    if (props.side?.ask(props.row(), passage?.trim() ? passage : null) !== false) {
+    if (
+      props.side?.ask(props.row(), passage?.trim() ? passage : null, pageBounds?.origin.y) !== false
+    ) {
       props.selection?.clear();
     }
   };
@@ -174,7 +189,8 @@ export function FinalActions(props: {
       action: () => {
         if (!canAskBeside()) return null;
         const passage = props.selection?.current() ?? null;
-        return () => askBeside(passage);
+        const pageBounds = props.selection?.currentPageBounds?.();
+        return () => askBeside(passage, pageBounds);
       },
     });
 
@@ -187,7 +203,7 @@ export function FinalActions(props: {
     });
   const copy = () => (
     <MessageCopy
-      compact={props.compact}
+      compact
       row={props.row}
       ownerKey={props.ownerKey}
       sessionId={props.sessionId}
@@ -231,7 +247,7 @@ export function FinalActions(props: {
   const quote = () =>
     props.quote ? (
       <MessageQuote
-        compact={props.compact}
+        compact
         menuOnly={props.compact}
         row={props.row}
         ownerKey={props.ownerKey}
@@ -269,31 +285,61 @@ export function FinalActions(props: {
   const closeUsage = () => {
     if (alive) usage.set(null);
   };
+  const compactMetricsText = () => {
+    const row = props.row();
+    const { elapsed } = replyMetrics(row);
+    const reported = reportedUsage();
+    let tokenText = reported ? executorCompactTokenSummary(reported) : '';
+    if (!tokenText) {
+      const nativeTokens = row.replyInfo?.usage ?? row.timing?.modelTokens;
+      if (nativeTokens) {
+        const input =
+          typeof nativeTokens.input_tokens === 'number' && nativeTokens.input_tokens > 0
+            ? nativeTokens.input_tokens
+            : 0;
+        const output =
+          typeof nativeTokens.output_tokens === 'number' && nativeTokens.output_tokens > 0
+            ? nativeTokens.output_tokens
+            : 0;
+        const sum = input + output;
+        if (sum > 0) tokenText = formatCompactCount(sum);
+      }
+    }
+    const parts = [elapsed == null ? '' : formatDuration(elapsed, 'tenths'), tokenText].filter(
+      Boolean,
+    );
+    return parts.join(' · ');
+  };
+  const fullMetricsTooltip = () => {
+    const full = replyDetails(props.row());
+    const reported = reportedUsage();
+    const extra = reported ? executorUsageSummary(reported, true) : '';
+    const detail = [full, extra].filter(Boolean).join(' · ');
+    return detail
+      ? `${detail}\n${tr("View this turn's model usage")}`
+      : tr("View this turn's model usage");
+  };
+  const hasOverflowMenu = () => props.fork !== undefined || canExport();
+  const canOpenUsage = () =>
+    target()?.position.kind !== 'imported' &&
+    (target()?.position.kind === 'live' || Boolean(reportedUsage())) &&
+    target()?.turnId !== undefined;
   return (
-    <View style={{ gap: 8, maxWidth: '100%' }}>
+    <View style={{ gap: 6, maxWidth: '100%' }}>
       <View
         style={{
           flexDirection: 'row',
           flexWrap: 'wrap',
           alignItems: 'center',
-          gap: 8,
+          gap: platform.idiom === 'terminal' ? 8 : isTouchIdiom() ? 4 : 2,
         }}
       >
         {copy()}
-        {exportAction()}
-        <If when={props.fork !== undefined}>
-          <IconButton
-            label={tr('Fork from this turn')}
-            tooltip={pending() ? tr('Creating fork…') : undefined}
-            icon="fork"
-            disabled={pending() || target() === null}
-            onPress={inputAction(fork, target())}
-          />
-        </If>
         {props.extra}
         {quote()}
         <If when={canAskBeside()}>
           <IconButton
+            compact
             label={askLabel()}
             icon="ask"
             focusable={props.selection?.current()?.trim() ? false : undefined}
@@ -302,39 +348,123 @@ export function FinalActions(props: {
               : { onPress: () => askBeside(null) })}
           />
         </If>
+        {props.trailingIcons}
+        <If when={hasOverflowMenu()}>
+          <Menu
+            offset={4}
+            margin={8}
+            {...dropdownMotionProps()}
+            popupStyle={{ ...floatingStyle(), minWidth: 168 }}
+            trigger={
+              <Button
+                pressScale="icon"
+                accessibilityLabel={tr('More')}
+                tooltip={textTooltip(() => tr('More'))}
+                disabled={target() === null}
+                style={{
+                  width: platform.idiom === 'terminal' || isTouchIdiom() ? 32 : 24,
+                  height: platform.idiom === 'terminal' || isTouchIdiom() ? 32 : 24,
+                  borderRadius: radius(PILL),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                }}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Icon
+                  name="more"
+                  size={platform.idiom === 'terminal' || isTouchIdiom() ? 16 : 14}
+                  color={C.muted}
+                />
+              </Button>
+            }
+          >
+            <If when={props.fork !== undefined}>
+              <MenuItem
+                accessibilityLabel={tr('Fork from this turn')}
+                disabled={pending() || target() === null}
+                onSelect={inputAction(fork, target())}
+                style={menuRowStyle()}
+                hoverStyle={menuRowHoverStyle()}
+                focusStyle={menuRowHoverStyle()}
+              >
+                <Icon name="fork" size={14} color={C.secondary} />
+                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                  {pending() ? tr('Creating fork…') : tr('Fork from this turn')}
+                </Text>
+              </MenuItem>
+            </If>
+            <If when={canExport()}>
+              <MessageExportSubmenu exporter={exporter} />
+            </If>
+          </Menu>
+        </If>
         <If
-          when={target()?.position.kind === 'imported'}
-          else={
-            <Button
-              accessibilityLabel={tr("View this turn's model usage")}
-              tooltip={textTooltip(() => tr("View this turn's model usage"))}
-              disabled={
-                (target()?.position.kind !== 'live' && !reportedUsage()) ||
-                target()?.turnId === undefined
-              }
-              onPress={inputAction(showUsage, target())}
-              style={{ ...controlStyle(), paddingHorizontal: 8 }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
-                {replyDetails(props.row()) ||
-                  tr(reportedUsage() ? 'Turn usage' : 'Main model usage')}
-              </Text>
-            </Button>
+          when={
+            Boolean(compactMetricsText()) ||
+            Boolean(replyDetails(props.row())) ||
+            canOpenUsage() ||
+            target()?.position.kind === 'imported'
           }
         >
-          <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
-            {replyDetails(props.row()) || tr('Duration and token usage were not recorded.')}
-          </Text>
-        </If>
-        <If when={reportedUsage()}>
-          <ExecutorTokenCounts
-            usage={reportedUsage()!}
-            style={{ color: C.muted, ...menuDetailTextStyle }}
-          />
+          <If when={platform.idiom !== 'terminal'}>
+            <View
+              style={{
+                width: 1,
+                height: 12,
+                backgroundColor: C.lineSoft,
+                marginHorizontal: 4,
+              }}
+            />
+          </If>
+          <If
+            when={target()?.position.kind === 'imported'}
+            else={
+              <Button
+                accessibilityLabel={tr("View this turn's model usage")}
+                tooltip={textTooltip(fullMetricsTooltip)}
+                disabled={!canOpenUsage()}
+                onPress={inputAction(showUsage, target())}
+                style={{
+                  minHeight: platform.idiom === 'terminal' ? 16 : 24,
+                  paddingHorizontal: 6,
+                  borderRadius: radius(6),
+                  justifyContent: 'center',
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Text
+                  style={{
+                    color: C.muted,
+                    fontSize: fontSizes.caption,
+                    lineHeight: 16,
+                    fontVariant: ['tabular-nums'],
+                  }}
+                >
+                  {compactMetricsText() ||
+                    replyDetails(props.row()) ||
+                    tr(reportedUsage() ? 'Turn usage' : 'Main model usage')}
+                </Text>
+              </Button>
+            }
+          >
+            <Text
+              style={{
+                color: C.muted,
+                fontSize: fontSizes.caption,
+                lineHeight: 16,
+                paddingHorizontal: 4,
+                fontVariant: ['tabular-nums'],
+              }}
+            >
+              {compactMetricsText() ||
+                replyDetails(props.row()) ||
+                tr('Duration and token usage were not recorded.')}
+            </Text>
+          </If>
         </If>
       </View>
 

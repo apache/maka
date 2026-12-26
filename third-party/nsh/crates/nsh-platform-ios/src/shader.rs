@@ -298,6 +298,57 @@ impl Shaders {
         }
     }
 
+    /// The app went to the background: lets go of the bitmaps pictures are
+    /// drawn into (a shared backdrop's, and each view's children and
+    /// backdrop canvases), kept only so the next picture at the same size
+    /// does not allocate. The shaders were given their pixels already, and
+    /// the next picture makes its canvas again. The device and the views'
+    /// frames stay, so nothing shows differently or compiles again on
+    /// return.
+    pub(crate) fn trim(&mut self) {
+        self.shared_canvas = None;
+        for state in self.views.values_mut() {
+            state.canvas = None;
+            state.backdrop_canvas = None;
+        }
+    }
+
+    /// Gives it a shared canvas and a view `id` in `host` holding a
+    /// children and a backdrop canvas, as pictures leave them.
+    #[cfg(test)]
+    pub(crate) fn hold_canvases_for_tests(&mut self, id: NodeId, host: &UIView) {
+        let size = (8, 4, 2.0);
+        let mut state = ShaderState {
+            host: host.retain(),
+            layer: frames_layer(host, SHADER_Z),
+            mask: None,
+            view: surface_view(),
+            role: ShaderRole::Fill,
+            children: None,
+            scale: size.2,
+            stale: false,
+            backdrop_stale: false,
+            masked: false,
+            canvas: None,
+            backdrop_canvas: None,
+        };
+        assert!(Canvas::of(&mut state.canvas, size).is_some());
+        assert!(Canvas::of(&mut state.backdrop_canvas, size).is_some());
+        assert!(Canvas::shared(&mut self.shared_canvas, size).is_some());
+        self.views.insert(id, state);
+    }
+
+    /// How many canvases it holds: the shared one and its views'.
+    #[cfg(test)]
+    pub(crate) fn canvases_for_tests(&self) -> usize {
+        usize::from(self.shared_canvas.is_some())
+            + self
+                .views
+                .values()
+                .map(|s| usize::from(s.canvas.is_some()) + usize::from(s.backdrop_canvas.is_some()))
+                .sum::<usize>()
+    }
+
     /// Whether `id` is a shader view.
     pub(crate) fn has(&self, id: NodeId) -> bool {
         self.views.contains_key(&id)
@@ -480,13 +531,24 @@ impl Shaders {
     /// A transition starts ([`nsh_core::MountItem::ShaderTransition`],
     /// before the rest of its batch): the children as they show now (or
     /// the running transition's frame) are its `from`.
-    pub(crate) fn start_transition(&mut self, id: NodeId, duration: std::time::Duration) {
+    pub(crate) fn start_transition(
+        &mut self,
+        id: NodeId,
+        duration: std::time::Duration,
+        reverse: bool,
+    ) {
         let Some(Some(renderer)) = self.renderer.get() else {
             return;
         };
         let Some(s) = self.views.get_mut(&id) else {
             return;
         };
+        // Back to the value the run left: it turns around from where it is.
+        if reverse && s.view.reverse_transition(Instant::now()) {
+            s.mark(true);
+            self.wake();
+            return;
+        }
         let bounds = s.host.bounds().size;
         let unmasked = s.sync_size(bounds, s.scale);
         if bounds.width <= 0.0 || bounds.height <= 0.0 || s.view.is_collapsed() {
@@ -1239,7 +1301,7 @@ impl Canvas {
         CGContext::scale_ctm(Some(context), scale, -scale);
         CGContext::translate_ctm(Some(context), -origin.0, -origin.1);
         // The layer is rendered on the main thread, which owns it.
-        layer.renderInContext(context);
+        nsh_platform_apple::layer_picture::render(layer, context);
         CGContext::restore_g_state(Some(context));
         let stride = CGBitmapContextGetBytesPerRow(Some(context));
         let data = CGBitmapContextGetData(Some(context)).cast::<u8>();
@@ -1289,7 +1351,7 @@ fn render(
         CGContext::translate_ctm(Some(&context), 0.0, ph as CGFloat);
         CGContext::scale_ctm(Some(&context), scale, -scale);
         CGContext::translate_ctm(Some(&context), -origin.0, -origin.1);
-        layer.renderInContext(&context);
+        nsh_platform_apple::layer_picture::render(layer, &context);
     }
     out
 }
@@ -1624,6 +1686,27 @@ mod tests {
         // What it drew before is cleared.
         let (pixels, ..) = canvas.render(&CALayer::new(), (0.0, 0.0));
         assert!(pixels.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_layer_that_cuts_its_group_does_not_erase_the_picture() {
+        let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(4.0, 4.0));
+        let red = CALayer::new();
+        red.setFrame(bounds);
+        let color = objc2_core_graphics::CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
+        red.setBackgroundColor(Some(&color));
+        // As the shape UIKit cuts the tint of Liquid Glass to.
+        let cut = CALayer::new();
+        cut.setFrame(bounds);
+        // SAFETY: Core Animation takes filter names (strings) here.
+        unsafe { cut.setCompositingFilter(Some(objc2_foundation::ns_string!("destIn"))) };
+        red.addSublayer(&cut);
+        let mut slot = None;
+        let canvas = Canvas::of(&mut slot, (4, 4, 1.0)).unwrap();
+        let (kept, ..) = canvas.render(&red, (0.0, 0.0));
+        assert_eq!(kept[..4], [255, 0, 0, 255], "a shader's picture");
+        let page = render(&red, (0.0, 0.0), 4, 4, 1.0);
+        assert_eq!(page[..4], [255, 0, 0, 255], "a page's picture");
     }
 
     #[test]

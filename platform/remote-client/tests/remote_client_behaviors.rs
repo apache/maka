@@ -17,7 +17,7 @@
  * under the License.
  */
 
-#![cfg(not(target_os = "ios"))]
+#![cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 
 #[path = "remote_client_behaviors/fleet.rs"]
 mod fleet;
@@ -426,6 +426,7 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
+        let first_pairing = profile.pairing_id();
         saved.save(profile).unwrap();
         let data = std::fs::read_to_string(&profiles).unwrap();
         let ticket = SignedPairingTicket::parse_and_verify_uri(&invite.uri, now).unwrap();
@@ -450,10 +451,31 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
         ));
         client.close().await.unwrap();
 
-        let saved = SavedHosts::load(profiles).unwrap();
+        let mut saved = SavedHosts::load(&profiles).unwrap();
         let profile = saved.get(&invite.root_id).unwrap();
+        assert_eq!(profile.pairing_id(), first_pairing);
+        let replacement = host
+            .prepare_peer_pairing(PeerPairingOptions {
+                host_name: "Logs fixture".into(),
+                label: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        let pending = PendingPairing::begin(&identity, &replacement.uri, now, auth(), &saved)
+            .await
+            .unwrap();
+        let (_, sas) = accepted.recv().await.unwrap();
+        let redeemed = pending.redeem(&sas, None).await.unwrap();
+        saved.save(redeemed.profile().clone()).unwrap();
+        drop(redeemed);
+        let reopened = SavedHosts::load(profiles).unwrap();
+        let paired = reopened.get(&invite.root_id).unwrap();
+        assert_eq!(paired.host_peer_id(), ticket.payload().host_peer_id);
+        assert_ne!(paired.pairing_id(), first_pairing);
+
         let identity = DeviceIdentity::load_or_create(&identity_path).unwrap();
-        let mut reconnected = profile.reconnect(&identity, auth()).await.unwrap();
+        let mut reconnected = paired.reconnect(&identity, auth()).await.unwrap();
         assert_eq!(accepted.recv().await.unwrap().0, peer_id);
         read_logs(&reconnected).await;
         assert!(host.revoke_peer_access(peer_id).await.unwrap());
@@ -469,7 +491,7 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
                 .is_err()
         );
         assert!(matches!(
-            profile.reconnect(&identity, auth()).await,
+            paired.reconnect(&identity, auth()).await,
             Err(maka_remote_client::RemoteClientError::PeerAccessRevoked)
         ));
 

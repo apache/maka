@@ -1,8 +1,8 @@
 ---
 title: 设备与环境
 description: 读取窗口尺寸、配色方案、字体缩放、安全区域、平台、像素密度和布局方向，并在它们变化时作出响应。
-order: 47
-group: ui
+order: 100
+group: interaction
 demo: guide-device
 ---
 
@@ -234,7 +234,7 @@ text("Today")
 
 对于不会自动跟随文字的布局，读取 `font_scale()` 来调整，例如文字变大时把横排改为竖排：Rust 中 `.style_when(|| font_scale() > 1.3, |s| s.flex_col())`，TSX 中 `flexDirection: fontScale() > 1.3 ? "column" : "row"`。
 
-文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。
+文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。要放大整个界面，嵌入它的应用可以设置[界面缩放](#界面缩放)。
 
 `set_font_scale(Some(1.3))`（TSX：`nsh` 中的 `setFontScale(1.3)`）让应用的文字使用自己的大小，用于应用内的文字大小设置。桌面应用就靠它提供这项设置：在 macOS 上，不设置它时 `fontScale()` 始终为 1。设置后 `font_scale()` 立即读到新值，所有允许字体缩放的文字重新排版，和用户修改系统设置时一样。系统设置变化时它保持不变，也优先于[宿主应用](#在嵌入它的应用中)设置的文字大小；`None`（`"system"`）恢复跟随它们。在 TSX 中，传入的值不是大于 0 的有限数时会抛出 `TypeError`。这个设置只在应用运行期间有效：要记住用户的选择，就把它存起来，启动时再设置一次。
 
@@ -326,6 +326,7 @@ text(move || if twelve_hour.get() { "3:00 PM" } else { "15:00" })
 除了语言，系统还保存几项用户如何读时间、星期和度量的设置（iPhone 和 Mac 上的“语言与地区”、Android 的地区偏好、Windows 的“区域”）：
 
 - `hour_cycle`（TSX：`hourCycle`）：12 小时制或 24 小时制，用 `Intl` 对小时周期的命名：`h12`（`12:30 PM`）、`h23`（`00:30`），以及较少见的 `h11`（`0:30 PM`）和 `h24`（`24:30`）。
+- `short_date_pattern`（TSX：`shortDatePattern`）：短日期格式，ICU / CLDR 日期模式（`M/d/yy`、`dd.MM.y`、`y-MM-dd`）。Linux 和 Web 不提供这项设置，那里是所在地区的（常见语言用 CLDR 的，否则是 `y-MM-dd`）。
 - `first_day_of_week`（TSX：`firstDayOfWeek`）：每周从哪一天开始，即日历的第一列；TSX 按 ISO 8601 编号，1 是星期一，7 是星期日。
 - `measurement_system`（TSX：`measurementSystem`）：`metric`（公制）、`us`（英尺、英里、磅、加仑）或 `uk`（公制，但距离用英里、容量用品脱）。
 - `temperature_unit`（TSX：`temperatureUnit`）：`celsius` 或 `fahrenheit`。
@@ -393,6 +394,14 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 
 嵌入在原生应用中的 NSH 应用，会跟随宿主应用自己设置的语言和文字大小：嵌入 API 设置的语言和文字大小（Rust 中 [GPUI](./gpui.md)、[macOS](./macos.md)、[Linux](./linux.md) 和 [Windows](./windows.md) 的 `AppView::set_locale` 和 `set_font_scale`，[iOS](./ios.md) 上 Swift 的 `locale` 和 `fontScale`，[Android](./android.md) 上 Java 的 `setLocale` 和 `setFontScale`）代替系统的语言和文字大小。`locale()`、`localeSettings()` 的偏好语言（宿主应用的语言排在最前）、`Intl`、`fontScale()` 和文字会立即跟随，就像跟随系统设置的变化一样；宿主清除设置后恢复为系统的值。原生应用允许用户选择自己的语言或文字大小时使用它们。应用自己设置的语言和文字大小（`setLocale`、`setFontScale`）优先于宿主应用的设置。
 
+### 界面缩放
+
+提供界面缩放的桌面应用（如代码编辑器和浏览器）可以把整个 NSH 应用放大或缩小：Rust 中 GPUI、macOS、Linux 和 Windows 的 `AppView::set_ui_scale(1.25)`，iOS 上 Swift 的 `uiScale`，Android 上 Java 的 `setUiScale`，[网页](./web.md)上的 `uiScale` 选项和 `player.setUiScale`。文字、间距、尺寸、圆角、边框、阴影、图片和图标一起放大，并对齐到整设备像素，细线仍保持一个像素宽。倍数范围是 0.5 到 3（默认 1）；超出范围的值取边界值，不是大于 0 的数时按 1 处理。
+
+应用不用为此做任何事：它仍按自己的点布局，窗口相应缩小为原来的几分之一。`windowSize()` 和尺寸类别读到的是这个窗口，所以宽窗口放大后可能切换到较窄的断点，和浏览器缩放网页时一样；`pixelRatio()` 是屏幕每点的像素数乘以倍数；事件中的位置、布局和滚动位置都是应用自己的点。倍数变化时应用就地重新布局：视图保留状态和焦点，滚动视图开头显示的内容不变。系统绘制的部分保持系统的大小：菜单、提示框、选择器、标题栏和文本光标；网页视图的框随应用放大，网页内容保留自己的缩放。
+
+界面缩放和文字大小是两种惯例。文字大小是手机的系统设置：放大文字和随文字定尺寸的框，其他长度不变。界面缩放是桌面应用的设置：放大整个界面。两者相乘：文字大小 1.2、界面缩放 1.25 时，文字按 1.5 倍绘制。`fontScale()` 只读文字大小。
+
 ## 在后台
 
 `lifecycle()`（TSX 中同名）表示用户是否正在使用应用。应用在前台时为 `active`；仍可见但焦点在另一个应用或窗口上（或系统在它上面显示了内容：应用切换器、来电，在 Android 上是通知栏或系统对话框）时为 `inactive`；不可见时为 `background`：手机上在后台、桌面上已最小化、Web 上是隐藏的标签页。与所有访问器一样，它会更新读取它的地方，因此 effect 可以在后台暂停实时数据、轮询或视频，并在用户回来时恢复：
@@ -456,7 +465,7 @@ effect(move || {
 
 在中国大陆销售的 iPhone 上，应用第一次联网时系统会询问用户是否允许它使用无线数据，用户回答之前应用的请求都会失败。在此之前 `cellularData` 为 `"unknown"`：在 `"unknown"` 时失败的请求等它变化后再重试；在 `"restricted"`（用户选了「关闭」，或蜂窝网络下只允许 WLAN）时失败的请求应告诉用户，`nsh/mobile` 的 `AppSettings.open()` 会打开应用在「设置」里的页面，用户在那里修改。
 
-iOS 和 macOS 跟随系统的路径监视器（Network.framework），iOS 另外跟随 CoreTelephony 的蜂窝数据状态。Android 跟随默认网络（`ConnectivityManager`，需要 `ACCESS_NETWORK_STATE` 权限，`nsh package` 和 Android SDK 的 AAR 都会声明；没有这个权限时 kind 保持 `"unknown"`）。Web 读取 `navigator.onLine`，以及浏览器提供时的 `navigator.connection`（桌面浏览器不报告链路：在线时为 `"unknown"`）。Windows、Linux、GPUI 和终端报告 `"unknown"`。有路由不代表一定能连上：`online` 的链路上服务器仍可能不可达，应用仍要处理失败的请求。在测试中，`nsh/test` 的 `app.setNetworkState({ kind: "none" })` 让设备离线（[测试](./testing-and-trace.md#操作步骤)）。
+iOS 和 macOS 跟随系统的路径监视器（Network.framework），iOS 另外跟随 CoreTelephony 的蜂窝数据状态。Android 跟随默认网络（`ConnectivityManager`，需要 `ACCESS_NETWORK_STATE` 权限，`nsh package` 和 Android SDK 的 AAR 都会声明；没有这个权限时 kind 保持 `"unknown"`）。Windows 跟随当前活动的互联网连接配置文件（`Windows.Networking.Connectivity.NetworkInformation`）。Web 读取 `navigator.onLine`，以及浏览器提供时的 `navigator.connection`（桌面浏览器不报告链路：在线时为 `"unknown"`）。Linux、GPUI 和终端报告 `"unknown"`。有路由不代表一定能连上：`online` 的链路上服务器仍可能不可达，应用仍要处理失败的请求。在测试中，`nsh/test` 的 `app.setNetworkState({ kind: "none" })` 让设备离线（[测试](./testing-and-trace.md#操作步骤)）。
 
 ## 安全区域
 
@@ -604,7 +613,8 @@ let haptics_supported = os() == Os::Ios || (os() == Os::Android && os_version().
 安全区域和键盘高度都来自浏览器，并实时跟随。
 
 在终端中（[终端后端](./tui.md)），`platform.idiom` 为 `"terminal"`，`platform.desktop` 为 `true`，`platform.os` 是本机自己的系统。
-`colorScheme()` 跟随终端的背景色，`reduceMotion()` 为 `true`，安全区域和键盘高度为 0。
+`colorScheme()` 跟随终端的背景色，`reduceMotion()` 为 `true`，键盘高度为 0。终端至少有两行时，挂载 `ToastStack`
+会在根视图底部留出一行安全区，其他 inset 均为 0。
 
 ## 应用数据目录
 

@@ -1,0 +1,5 @@
+{
+  "name": "live-seek",
+  "id": "com.longbridge.nsh.android.liveseek.tests",
+  "android": { "usesCleartextTraffic": true }
+}

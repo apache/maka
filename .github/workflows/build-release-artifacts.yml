@@ -73,10 +73,9 @@ jobs:
         with:
           node-version: "26"
 
-      - name: Update Rust and add Linux ARM64 target
-        run: |
-          rustup update stable --no-self-update
-          rustup target add aarch64-unknown-linux-gnu
+      - uses: ./.github/actions/setup-forge
+        with:
+          targets: aarch64-unknown-linux-gnu
 
       - uses: actions/setup-python@v7
         with:
@@ -123,8 +122,13 @@ jobs:
         include:
           - target: darwin-arm64
             runner: macos-latest
+            variant: desktop
           - target: win32-x64
             runner: windows-latest
+            variant: desktop
+          - target: linux-x64-gnu
+            runner: ubuntu-latest
+            variant: headless
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MAKA_UPDATE_REPO: ${{ github.repository }}
@@ -140,9 +144,10 @@ jobs:
           channel: ${{ inputs.channel }}
           version: ${{ inputs.version }}
           target: ${{ matrix.target }}
+          variant: ${{ matrix.variant }}
           pack_npm: ${{ inputs.pack_npm }}
 
-  build-linux-x64:
+  build-linux-x64-desktop:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -160,6 +165,7 @@ jobs:
           channel: ${{ inputs.channel }}
           version: ${{ inputs.version }}
           target: linux-x64-gnu
+          variant: desktop
           pack_npm: ${{ inputs.pack_npm }}
 
   build-linux-arm64:
@@ -167,6 +173,10 @@ jobs:
     if: >-
       !cancelled() &&
       (needs.v8-linux-arm64.result == 'success' || needs.v8-linux-arm64.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [desktop, headless]
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     env:
@@ -184,12 +194,15 @@ jobs:
           channel: ${{ inputs.channel }}
           version: ${{ inputs.version }}
           target: linux-arm64-gnu
+          variant: ${{ matrix.variant }}
           pack_npm: ${{ inputs.pack_npm }}
           staged_v8_artifact: ${{ inputs.v8_linux_arm64_pinned != 'true' && 'v8-linux-arm64-staged' || '' }}
           save_v8_cache: "false"
 
   compat-gate:
-    needs: [build-linux-x64]
+    env:
+      MAKA_BUILD_VERSION: ${{ inputs.version }}
+    needs: [build-linux-x64-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:

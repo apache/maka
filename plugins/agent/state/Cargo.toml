@@ -21,8 +21,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
+
+[[test]]
+name = "state_integration"
+path = "tests/state_integration.rs"
 
 [dependencies]
+maka-room-runtime.workspace = true
 hex.workspace = true
 sha2.workspace = true
 maka-agent-facts.workspace = true
@@ -39,10 +45,10 @@ maka-session-state.workspace = true
 
 schemars.workspace = true
 thiserror.workspace = true
+simdutf8 = "0.1.5"
 unicode-normalization = "0.1.26"
 tokio-util.workspace = true
 regex = "1.13.2"
-regex-syntax = "0.8"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -17,8 +17,19 @@
  * under the License.
  */
 
-import type { HistoryRowAddress, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
-import { Button, durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
+import type { TurnNavigationItem } from './turnNavigationCore';
+import {
+  Button,
+  dropdownMotionProps,
+  durations,
+  easeOut,
+  lineWidth,
+  motion,
+  radius,
+  textTooltip,
+  tooltipMotionProps,
+  fontWeights,
+} from './ui';
 import {
   Canvas,
   cleanup,
@@ -33,7 +44,7 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ViewRef } from 'nsh';
-import { Popover, Tooltip } from 'nsh/base';
+import { Popover, Presence, Tooltip } from 'nsh/base';
 import { pixelRatio, platform, windowSize } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 
@@ -134,7 +145,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
               width: 26,
               height: 2,
               backgroundColor: props.distance === 0 || active() ? C.text : C.secondary,
-              opacity: active() || props.distance === 0 ? 1 : 0.4,
+              opacity: active() || props.distance === 0 ? 1 : props.distance <= 2 ? 0.5 : 0.24,
               transformOrigin: 'left',
               transform: [
                 { scaleX: Math.max(markerScale[props.distance] ?? 0, active() ? 14 / 26 : 6 / 26) },
@@ -183,19 +194,7 @@ function RailFade(props: { bottom: boolean; height: number }) {
   );
 }
 
-export type TurnNavigationItem = {
-  turnKey: string;
-  label: string;
-  order: HistoryOrder;
-  anchor:
-    | { kind: 'loaded'; position: HistoryRowAddress }
-    | {
-        kind: 'landmark';
-        through: number;
-        position: HistoryRowAddress;
-        lastPosition: HistoryRowAddress;
-      };
-};
+export type { TurnNavigationItem };
 
 function NavigationMark(props: {
   item(): TurnNavigationItem;
@@ -289,6 +288,7 @@ function NavigationMark(props: {
   const tooltip = () => (
     <Tooltip
       placement={leftTurnRail() ? 'right' : 'left'}
+      {...tooltipMotionProps(leftTurnRail() ? 'right' : 'left')}
       delay={150}
       offset={8}
       margin={16}
@@ -360,6 +360,7 @@ function NavigationMark(props: {
           align="center"
           offset={6}
           margin={12}
+          {...dropdownMotionProps('right', 'center')}
           onOpenChange={({ open, reason }) => {
             if (!open && reason !== 'triggerPress') {
               close();
@@ -585,41 +586,55 @@ export function TurnNavigation(props: {
  * (an expanded tool is being read), so the button resumes rather than descends.
  */
 export function ReturnToLatest(props: { visible: boolean; paused?: boolean; activate(): void }) {
+  const terminal = platform.idiom === 'terminal';
   return (
-    <If when={props.visible}>
-      <View
-        style={[
-          {
-            position: 'absolute',
-            left: 0,
-            right: 0,
-            bottom: 8,
-            alignItems: 'center',
-          },
-          { pointerEvents: 'box-none' },
-        ]}
+    <Presence
+      when={props.visible}
+      class={
+        terminal
+          ? undefined
+          : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+      }
+      startingClass={terminal ? undefined : 'opacity-0 translate-y-[8px] scale-[0.96]'}
+      endingClass={
+        terminal
+          ? undefined
+          : `opacity-0 translate-y-[6px] scale-[0.96] duration-${motion.overlayExit}`
+      }
+      style={[
+        {
+          position: 'absolute',
+          left: 0,
+          right: 0,
+          bottom: 8,
+          alignItems: 'center',
+        },
+        { pointerEvents: props.visible ? 'box-none' : 'none' },
+      ]}
+    >
+      <Button
+        accessibilityLabel={props.paused ? tr('Resume following') : tr('Return to latest')}
+        disabled={!props.visible}
+        onPress={() => {
+          if (props.visible) props.activate();
+        }}
+        style={{
+          ...controlStyle(),
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          backgroundColor: C.cardRaised,
+        }}
+        surface="filled"
+        focusStyle={quietFocusStyle()}
       >
-        <Button
-          accessibilityLabel={props.paused ? tr('Resume following') : tr('Return to latest')}
-          onPress={props.activate}
-          style={{
-            ...controlStyle(),
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-            backgroundColor: C.cardRaised,
-          }}
-          surface="filled"
-          focusStyle={quietFocusStyle()}
-        >
-          <If when={!props.paused}>
-            <Icon name="latest" color={C.secondary} />
-          </If>
-          <Text style={{ ...captionTextStyle, color: C.text }}>
-            {props.paused ? tr('Resume following') : tr('Latest')}
-          </Text>
-        </Button>
-      </View>
-    </If>
+        <If when={!props.paused}>
+          <Icon name="latest" color={C.secondary} />
+        </If>
+        <Text style={{ ...captionTextStyle, color: C.text }}>
+          {props.paused ? tr('Resume following') : tr('Latest')}
+        </Text>
+      </Button>
+    </Presence>
   );
 }

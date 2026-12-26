@@ -1,7 +1,7 @@
 ---
 title: Text
 description: Showing text with the text element in TSX and Rust - nested spans and links, inline views, fonts and decorations, truncation, system text size, selection and onTextLayout.
-order: 35
+order: 60
 group: ui
 ---
 
@@ -198,7 +198,7 @@ a nested `<Text>` they move its characters (a third or a fifth of the surroundin
 length moves them that far (`verticalAlign: 4`, `"0.25rem"`, a negative one lowers them; a percentage is of the
 span's line height). The line grows to hold the moved characters. The classes are `align-super`, `align-sub` and
 `align-[4px]`; in Rust `.align_super()` and `.align_sub()`. On an inline view or image they
-raise or lower the baseline it stands on. They are drawn on macOS, iOS, Android and the web; Linux, Windows and GPUI
+raise or lower the baseline it stands on. They are drawn on macOS, iOS, Windows, Android and the web; Linux and GPUI
 lay shifted characters on the baseline for now, and move inline views.
 
 ```tsx
@@ -248,6 +248,7 @@ baseline. A view without text (an image, a colored box) stands on its bottom edg
 | `textDecorationThickness`, `textUnderlineOffset` | Points, or `"auto"` (thickness also `"from-font"`) | `.text_decoration_thickness(px(..))`, `.underline_offset(px(..))` |
 | `textShadow` | CSS's `text-shadow`, a shadow behind the glyphs: `"2px 2px 4px rgb(0 0 0 / 0.6)"` (offsets, blur, color), or its layers as numbers, `[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`; several layers draw as the widest | `.text_shadow([TextShadow { .. }])`, `.text_shadow_sm()`, ..., `.text_shadow_color(..)` |
 | `fontVariant` | OpenType features: `["tabular-nums"]`, `"small-caps"`, `"oldstyle-nums"`, `"lining-nums"`, `"proportional-nums"` | `.tabular_nums()`, `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.proportional_nums()` |
+| `fontFeatureSettings`, `fontVariationSettings` | CSS text: OpenType features by tag (`"'liga' off"`), and the axes of a variable font (`"'GRAD' 150, 'wdth' 75"`); see [Fonts](./fonts.md#variable-fonts) | `.font_feature_settings(..)`, `.font_variation_settings(..)` |
 | `writingDirection` | `"auto"`, `"ltr"`, `"rtl"`: the base direction of the paragraph | `.writing_direction(WritingDirection::Rtl)` |
 | `fontSmoothing` | Inherited glyph rendering. The default is `"auto"`, which uses platform rendering. Choose `"antialiased"` for lighter grayscale rendering on macOS. | `.font_smoothing(FontSmoothing::Antialiased)` |
 
@@ -315,6 +316,8 @@ text(move || total.get())
 
 The Tailwind classes `line-clamp-*`, `text-ellipsis` and `text-clip` set the same keys, and `truncate` (`.truncate()`) is one line cut with an ellipsis; as style keys they also take state styles and variants.
 
+On the desktops and in desktop browsers, a text that is cut shows all of itself in a hint while the pointer rests on it, and a text that fits shows none. There is nothing to add or to work out: AppKit's expansion tooltips do the same. The hint has the theme's popover look. A [`tooltip`](../elements/tooltip.md) on the text or on an element around it shows instead, as does a link's destination, and a text with `textOverflow: "clip"` shows none.
+
 A text whose width comes from its content (absolutely positioned, or aligned to a side of a column rather than stretched across it) is never narrower than its longest word, as on the web: given less room, its words stay whole and the text takes the width of the longest. A text given its width (a width, a maximum width, or the width of a column it stretches across) keeps that width, and a word longer than it breaks between characters.
 
 `whitespace-nowrap` (`.whitespace_nowrap()`) keeps a text on one line; with `overflow-hidden text-ellipsis` that line ends in an ellipsis, as with `truncate`. `text-pretty` (`.text_pretty()`) wraps without leaving a word or two alone on the last line: a last line shorter than a quarter of the box takes words from the lines above, without adding a line. With `line-clamp-*` it does the same while the text fits within the clamp, and leaves a text cut at the clamp as it is. `whitespace-normal` (`.whitespace_normal()`) wraps as usual. Set on a view, they reach the texts inside it, as CSS's `white-space` does:
@@ -348,9 +351,11 @@ text("Tab label").max_font_size_multiplier(1.3).text_size(px(13.0))
 
 Prefer limiting the scale over turning it off: large text is an accessibility setting people rely on.
 
+On Android 12 and newer, text, inputs and canvases also follow the system's bold text setting: each weight is drawn as much heavier as in the system's own text views. A heavier text can be wider, so leave it room to wrap.
+
 ## Selection
 
-The style key `userSelect: "text"` (`.select_text()`, the class `select-text`) lets the user select and copy the text, as in the system's own text views: a long press selects the word under the finger, the handles move the selection's ends, and the edit menu offers Copy and Select All (iOS adds Look Up, Translate and Share; Android Share). A selection stays inside one text block. The style key `selectionColor` (`.selection_color(..)`, `selection:text-*`) colors the highlight and the handles. `userSelect` set on a view reaches the texts inside it that set none.
+The style key `userSelect: "text"` (`.select_text()`, the class `select-text`) lets the user select and copy the text, as in the system's own text views: a long press selects the word under the finger, the handles move the selection's ends, and the edit menu offers Copy and Select All (iOS adds Look Up, Translate and Share; Android Share). A selection stays inside one text block. The style key `selectionColor` (`.selection_color(..)`, `selection:bg-*`) colors the highlight and the handles. An opaque color is a tint, which the highlight draws at the opacity of the system's own; a color with an alpha of its own is the highlight as written (`selection:bg-primary/20`). `userSelect` set on a view reaches the texts inside it that set none.
 
 In desktop browsers text is selectable by default, as on a web page, except inside interactive elements (views with press or touch handlers, such as buttons and pressable rows); `userSelect: "none"` (`.select_none()`, the class `select-none`) keeps a text unselectable there. Phone and tablet browsers follow the native rule.
 
@@ -392,7 +397,7 @@ text(move || body.get()).on(EventKind::TextLayout, move |e: &EventPayload| {
 })
 ```
 
-Each line has `text`, `x`, `y`, `width`, `height`, `ascender`, `descender`, `capHeight` and `xHeight` (`cap_height` and `x_height` in Rust). Use it to show a "Read more" button only when text was cut, or to align other content with a baseline.
+Each line has `text`, `x`, `y`, `width`, `height`, `ascender`, `descender`, `capHeight` and `xHeight` (`cap_height` and `x_height` in Rust). Use it to align other content with a baseline or to follow how many lines a text takes. `text` holds the source characters of the line, also those an ellipsis stands for; a cut text [shows them itself](#truncation).
 
 ## Accessibility
 

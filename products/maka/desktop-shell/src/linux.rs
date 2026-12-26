@@ -34,7 +34,7 @@ use nsh_platform_linux::{AppOptions, AppView, gtk4 as gtk, on_tray_lost, tray_re
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, sync::watch};
@@ -68,6 +68,7 @@ fn run_deferred(
     connect_rx: tokio::sync::oneshot::Receiver<Result<(Connection, Root), String>>,
     runtime: tokio::runtime::Runtime,
 ) -> Result<(), String> {
+    crate::relaunch::remember_executable();
     let runtime_slot = Rc::new(RefCell::new(Some(runtime)));
     let handle = runtime_slot
         .borrow()
@@ -92,10 +93,10 @@ fn run_deferred(
             startup_exit_tx,
         );
     glib::set_prgname(Some(APP_ID));
-    let app = gtk::Application::builder()
-        .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
+    let app = build_gtk_application();
+    let active_view = Rc::new(RefCell::new(Weak::new()));
+    let pending_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(invitation_arg()));
+    wire_open_handler(&app, &active_view, &pending_uri);
     let pending = RefCell::new(Some((
         startup_config,
         startup_host,
@@ -191,6 +192,8 @@ fn run_deferred(
         let updater_ref = Rc::clone(&updater_activate);
         let updating_ref = Rc::clone(&updating_activate);
         let startup_error_ref = Rc::clone(&startup_error_activate);
+        let view_slot = Rc::clone(&active_view);
+        let uri_slot = Rc::clone(&pending_uri);
         glib::MainContext::default().spawn_local(async move {
             let Ok(Some(outcome)) = done_rx.await else {
                 return;
@@ -239,6 +242,10 @@ fn run_deferred(
             let current = ConnectedView::new((endpoint, epoch), shell.attach(config));
             placement.restore(&window);
             view.load_with_config(current.config.clone());
+            *view_slot.borrow_mut() = Rc::downgrade(&view);
+            if let Some(uri) = uri_slot.borrow_mut().take() {
+                view.open_url(&uri);
+            }
             let quit = Rc::new(Quit {
                 residency: Cell::new(Residency::Running),
                 placement,
@@ -263,18 +270,19 @@ fn run_deferred(
         });
         window.present();
     });
-    let result = app.run_with_args::<&str>(&[]);
+    let result = run_gtk_application(&app);
     let _ = quit_tx.send(true);
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     if let Some(updater) = updater_slot.borrow_mut().take() {
         updater.wait_for_in_flight_swap();
     }
     if let Some(detach) = detach_slot.borrow_mut().take() {
-        let quit_host = updating_slot
+        let updating = updating_slot
             .borrow()
             .as_ref()
-            .is_none_or(|rx| !*rx.borrow());
-        glib::MainContext::default().block_on(detach.start(quit_host));
+            .is_some_and(|rx| *rx.borrow());
+        let disposition = ShutdownDisposition::resolve(updating, crate::relaunch::is_restarting());
+        glib::MainContext::default().block_on(detach.start(disposition));
     } else if let Some(runtime) = runtime_slot.borrow_mut().take() {
         runtime.shutdown_background();
     }
@@ -288,7 +296,65 @@ fn run_deferred(
     }
 }
 
+fn invitation_arg() -> Option<String> {
+    std::env::args_os().skip(1).find_map(|arg| {
+        let uri = arg.to_str()?;
+        uri.starts_with("maka://room-invite/v1?")
+            .then(|| uri.to_owned())
+    })
+}
+
+fn build_gtk_application() -> gtk::Application {
+    let flags = if std::env::var_os("MAKA_HOST_ROOT").is_some() {
+        gio::ApplicationFlags::NON_UNIQUE | gio::ApplicationFlags::HANDLES_OPEN
+    } else {
+        gio::ApplicationFlags::HANDLES_OPEN
+    };
+    gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(flags)
+        .build()
+}
+
+fn wire_open_handler(
+    app: &gtk::Application,
+    active_view: &Rc<RefCell<Weak<AppView>>>,
+    pending_uri: &Rc<RefCell<Option<String>>>,
+) {
+    let view_slot = Rc::clone(active_view);
+    let uri_slot = Rc::clone(pending_uri);
+    app.connect_open(move |app, files, _| {
+        let uri = files.iter().find_map(|file| {
+            let uri = file.uri();
+            uri.as_str()
+                .starts_with("maka://room-invite/v1?")
+                .then(|| uri.to_string())
+        });
+        if let Some(uri) = uri {
+            if let Some(view) = view_slot.borrow().upgrade() {
+                view.open_url(&uri);
+            } else {
+                *uri_slot.borrow_mut() = Some(uri);
+            }
+        }
+        if let Some(window) = app.active_window() {
+            window.present();
+        } else {
+            app.activate();
+        }
+    });
+}
+
+fn run_gtk_application(app: &gtk::Application) -> glib::ExitCode {
+    let mut args = vec!["maka-desktop-shell".to_owned()];
+    if let Some(uri) = invitation_arg() {
+        args.push(uri);
+    }
+    app.run_with_args(&args)
+}
+
 fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Result<(), String> {
+    crate::relaunch::remember_executable();
     let Connection {
         bindings,
         config,
@@ -318,10 +384,10 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     let updater_exit = std::sync::Arc::clone(&updater);
     let shell = shell.with_updater(updater);
     glib::set_prgname(Some(APP_ID));
-    let app = gtk::Application::builder()
-        .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
+    let app = build_gtk_application();
+    let active_view = Rc::new(RefCell::new(Weak::new()));
+    let pending_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(invitation_arg()));
+    wire_open_handler(&app, &active_view, &pending_uri);
     let start = RefCell::new(Some((config, placement, endpoint, epoch, root, requests)));
     let closing = detach.clone();
     let updating_exit = updating_rx.clone();
@@ -349,6 +415,10 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         window.set_child(Some(&view.widget()));
         placement.restore(&window);
         view.load_with_config(current.config.clone());
+        *active_view.borrow_mut() = Rc::downgrade(&view);
+        if let Some(uri) = pending_uri.borrow_mut().take() {
+            view.open_url(&uri);
+        }
         let focus = active.clone();
         window.connect_is_active_notify(move |window| {
             focus.send_replace(window.is_active());
@@ -378,12 +448,14 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         );
         window.present();
     });
-    let result = app.run_with_args::<&str>(&[]);
+    let result = run_gtk_application(&app);
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     updater_exit.wait_for_in_flight_swap();
     // Run host::quit only after GTK exits and any in-flight update swap settles,
     // matching AppKit and Direct2D so closing never races the live UI.
-    glib::MainContext::default().block_on(detach.start(!*updating_exit.borrow()));
+    let disposition =
+        ShutdownDisposition::resolve(*updating_exit.borrow(), crate::relaunch::is_restarting());
+    glib::MainContext::default().block_on(detach.start(disposition));
     if result == glib::ExitCode::SUCCESS {
         Ok(())
     } else {
@@ -679,8 +751,17 @@ fn follow(
                 PutResult::Accepted => {}
                 PutResult::DeferredToShutdown => return,
                 PutResult::QuitNow(bindings) => {
-                    if !*updating.borrow() {
-                        let _ = runtime.spawn(host::quit(bindings)).await;
+                    match ShutdownDisposition::resolve(
+                        *updating.borrow(),
+                        crate::relaunch::is_restarting(),
+                    ) {
+                        ShutdownDisposition::Quit => {
+                            let _ = runtime.spawn(host::quit(bindings)).await;
+                        }
+                        ShutdownDisposition::Detach => {
+                            let _ = runtime.spawn(detach_bindings(bindings)).await;
+                        }
+                        ShutdownDisposition::Drop => {}
                     }
                     return;
                 }
@@ -697,6 +778,33 @@ fn follow(
 /// Detaches the client once: its tasks stop and its Host connection closes.
 #[derive(Clone)]
 struct Detach(Rc<RefCell<DetachState>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownDisposition {
+    Quit,
+    Detach,
+    Drop,
+}
+
+impl ShutdownDisposition {
+    fn resolve(updating: bool, restarting: bool) -> Self {
+        if updating {
+            Self::Drop
+        } else if restarting {
+            Self::Detach
+        } else {
+            Self::Quit
+        }
+    }
+}
+
+async fn detach_bindings(bindings: Bindings) {
+    match tokio::time::timeout(host::DETACH_LIMIT, bindings.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("maka-desktop-shell: Host cleanup: {error}"),
+        Err(_) => eprintln!("maka-desktop-shell: Host cleanup did not finish in time"),
+    }
+}
 
 enum PutResult {
     Accepted,
@@ -741,26 +849,32 @@ impl Detach {
     }
 
     /// Starts detaching (once) after GTK exits and returns a future that ends when it has.
-    fn start(&self, quit_host: bool) -> impl Future<Output = ()> + use<> {
+    fn start(&self, disposition: ShutdownDisposition) -> impl Future<Output = ()> + use<> {
         let mut state = self.0.borrow_mut();
         if !state.started {
             state.quitting = true;
             state.started = true;
             let done = state.done.clone();
-            match state.bindings.take() {
-                Some(bindings) if quit_host => {
+            match (state.bindings.take(), disposition) {
+                (Some(bindings), ShutdownDisposition::Quit) => {
                     state.runtime.spawn(async move {
                         host::quit(bindings).await;
                         done.send_replace(true);
                     });
                 }
-                Some(_bindings) => {
+                (Some(bindings), ShutdownDisposition::Detach) => {
+                    state.runtime.spawn(async move {
+                        detach_bindings(bindings).await;
+                        done.send_replace(true);
+                    });
+                }
+                (Some(_bindings), ShutdownDisposition::Drop) => {
                     done.send_replace(true);
                 }
                 // Between two Hosts no client is connected; a move under way
                 // (the stale client closing, or the next Host being reached)
                 // finishes first.
-                None => {
+                (None, _) => {
                     let mut moving = state.moving.subscribe();
                     state.runtime.spawn(async move {
                         let _ = moving.wait_for(|moving| !*moving).await;

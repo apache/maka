@@ -101,7 +101,7 @@ text("The answer is ")
 
 ### 链接
 
-带按压处理函数的片段就是链接：按在它的字符上由该片段处理，按在其他位置则由段落处理。鼠标停在片段的字符上时，片段采用它的悬停样式（`hoverStyle`、`hover:`、`.hover(..)`）；按住链接时，链接采用它的按下样式（`activeStyle`、`active:`、`.active(..)`）；段落其余部分保持原样。鼠标停在链接里的片段上时，悬停的是链接：把样式写在链接上。在终端和浏览器里，每个链接也是一个键盘焦点停靠点：Tab 依次到达段落里的链接，Return 按下获得焦点的那一个。
+带按压处理函数的片段就是链接：按在它的字符上由该片段处理，按在其他位置则由段落处理。鼠标停在片段的字符上时，片段采用它的悬停样式（`hoverStyle`、`hover:`、`.hover(..)`）；按住链接时，链接采用它的按下样式（`activeStyle`、`active:`、`.active(..)`）；段落其余部分保持原样。鼠标停在链接里的片段上时，悬停的是链接：把样式写在链接上。在 Android、终端和浏览器里，每个链接也是一个键盘焦点停靠点：Tab 依次到达段落里的链接，Return 按下获得焦点的那一个。
 
 ```tsx tabs
 <Text style={{ fontSize: 15 }} onPress={() => log("整句话")}>
@@ -201,10 +201,10 @@ JSX 文本遵循 React 的规则：除文本首尾外，每行都会去掉首尾
 | `adjustsFontSizeToFit` | `.shrink_to_fit(min_scale)` | `boolean` | `false` | 缩小字号，直到文本能放进其行数（`numberOfLines`）和盒子。 |
 | `minimumFontScale` | `.shrink_to_fit(min_scale)` | `number` | | `adjustsFontSizeToFit` 最多缩小到的比例（0..1；至少 0.1）。 |
 | `userSelect`（样式） | `.select_text()`、`.select_none()` | `"auto" \| "none" \| "text"` | `"auto"` | `"text"`：用户可以选择文本的任意范围：长按选中一个词，拖动选择柄扩展，编辑菜单复制。`"auto"` 取外层视图的设置；都没有设置时文字不可选择，但桌面浏览器除外：在那里文字默认可选，交互元素里的除外；设为 `"none"` 在那里也不可选择。 |
-| `selectionColor`（样式） | `.selection_color(..)` | `ColorValue` | 平台的强调色 | 选区高亮和选择柄的颜色。 |
+| `selectionColor`（样式） | `.selection_color(..)` | `ColorValue` | 平台的强调色 | 选区高亮和选择柄的颜色。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮（`selection:bg-primary/20`）。选择柄用这个颜色去掉透明度后的不透明色，和系统的一样醒目；全透明的颜色连同高亮一起隐藏选择柄。iOS 上单段可选文本的高亮由 UIKit 从这个不透明色（文本的 tint）推导。 |
 | `onTextLayout` | | `(e: { lines: TextLayoutLine[] }) => void` | | 每次布局后给出排好的各行。 |
 
-Tailwind 类 `select-text`、`select-none` 和 `select-auto` 设置 `userSelect`，`line-clamp-*` 设置 `numberOfLines`，`text-ellipsis` 和 `text-clip` 设置 `textOverflow`，`truncate` 是单行并以省略号截断。选区高亮和选择柄的颜色由样式键 `selectionColor`（`selection:text-*`）设置，默认为平台的强调色。
+Tailwind 类 `select-text`、`select-none` 和 `select-auto` 设置 `userSelect`，`line-clamp-*` 设置 `numberOfLines`，`text-ellipsis` 和 `text-clip` 设置 `textOverflow`，`truncate` 是单行并以省略号截断。选区高亮和选择柄的颜色由样式键 `selectionColor`（`selection:bg-*`）设置，默认为平台的强调色。iOS 上单段可选文本显示 UIKit 的高亮，由 UIKit 把这个颜色作为文本的 tint 来绘制。
 
 ## 文本样式
 
@@ -251,7 +251,7 @@ Rust 用 `measure_text(..)` 在布局之前测量字符串。
 
 ## 平台说明
 
-- 选区在一个文本块（一个文本及其片段）之内。iOS 显示其编辑菜单（拷贝、全选、查询、翻译、共享），Android 显示浮动工具栏（复制、全选、分享）。
+- 选区在一个文本块（一个文本及其片段）之内。iOS 显示其编辑菜单（拷贝、全选、查询、翻译、共享），Android 显示浮动工具栏（复制、全选、分享，以及已安装应用提供的操作，如翻译）。
 - 在 iOS 上，非实线单线的文本装饰线（`double`、`dotted`、`dashed`、`wavy`）由 NSH 自行绘制。
 - iOS 上的文本绘制纯色背景和外阴影。
 - [`nsh` 的设备 API](../modules/nsh.md#device) 的 `fontScale()`（Rust 中为 `font_scale()`）给出当前系统的文字缩放比例；应用设置了自己的文字大小（`setFontScale`）时给出应用的值。

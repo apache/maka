@@ -10,7 +10,7 @@ use nsh_core::{
 
 use super::spacex;
 use crate::{
-    assets::{LOGO, PACIFICO},
+    assets::LOGO,
     ui::{
         Card, DemoPage, Finish, Finished, IconName, MONO, caption, colors, press, radius, rgb_a,
         tints,
@@ -106,9 +106,9 @@ fn links(tapped: Signal<&'static str>) -> Card {
         .child(caption("Pressed", Some(move || tapped.get())))
 }
 
-/// A selectable view whose selection menu has the app's own items after
+/// A selectable view whose context menu has the app's own items instead of
 /// the system's: Highlight and Define say what they were chosen on.
-fn selection_menu() -> Card {
+fn context_menu() -> Card {
     let selected = signal(String::new());
     let chosen = signal(String::from("nothing yet"));
     let act = move |action: &'static str| {
@@ -116,15 +116,15 @@ fn selection_menu() -> Card {
     };
     Card::new()
         .icon(IconName::Text)
-        .title("Selection menu")
-        .subtitle("The app's actions after Copy and Select All")
+        .title("Context menu")
+        .subtitle("The app's actions replace Copy and Select All")
         .child(
             view()
                 .selectable(true)
                 .on_text_selection_change(move |e: &TextSelectionEvent| {
                     selected.set(e.text.clone())
                 })
-                .selection_menu(vec![
+                .context_menu(vec![
                     MenuItem::new("Highlight").on_select(act("Highlight")),
                     MenuItem::separator(),
                     MenuItem::new("Define").on_select(act("Define")),
@@ -208,19 +208,9 @@ fn fonts() -> Card {
         .title("Type")
         .subtitle("Custom fonts, weights, styles, spacing")
         .child(specimen(
-            "Custom font",
-            Some("Pacifico-Regular.ttf"),
-            true,
-            text("Custom fonts")
-                .font_family(PACIFICO.family)
-                .text_size(px(34.0))
-                .text_color(colors::ACCENT)
-                .line_height(px(52.0)),
-        ))
-        .child(specimen(
             "Weight, style, spacing",
             Some("fontWeight, fontStyle"),
-            false,
+            true,
             text("")
                 .text_size(px(17.0))
                 .text_color(colors::TEXT)
@@ -529,7 +519,7 @@ pub(crate) fn TextDemo() -> impl IntoElement {
     let likes = signal(3_u32);
     DemoPage::new()
         .card(move || links(tapped))
-        .card(selection_menu)
+        .card(context_menu)
         .card(move || inline(likes))
         .card(fonts)
         .card(scaling)

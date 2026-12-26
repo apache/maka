@@ -29,7 +29,6 @@ proptest.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 futures-util.workspace = true
-maka-sandbox.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,3 +37,6 @@ jsonschema.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+
+[target.'cfg(all(not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+maka-sandbox.workspace = true

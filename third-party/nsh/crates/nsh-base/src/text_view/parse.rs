@@ -57,6 +57,25 @@ impl Request {
                 _ => self.input == parsed.input,
             }
     }
+    fn continues_source(&self, previous: &Self) -> bool {
+        let same_non_streaming_options = MarkdownOptions {
+            streaming: false,
+            ..self.options
+        } == MarkdownOptions {
+            streaming: false,
+            ..previous.options
+        };
+        self.source_id == previous.source_id
+            && same_non_streaming_options
+            && self.extensions == previous.extensions
+            && self.plugins == previous.plugins
+            && match (&self.input, &previous.input) {
+                (Input::Markdown(current), Input::Markdown(old)) => {
+                    current.starts_with(old.as_ref())
+                }
+                _ => self.input == previous.input,
+            }
+    }
     fn parser(&self) -> Parser {
         // Configure plugins (which may create non-Send ParseOptions callbacks)
         // entirely on the CPU worker; only owned source/configuration crosses.
@@ -157,6 +176,8 @@ impl SourceOrigin {
 
 pub(super) fn document(
     props: TextViewProps,
+    markdown_source: Signal<Option<SharedString>>,
+    stream_backlog: Signal<bool>,
     plugins: MarkdownPlugins,
     scope: Scope<TextViewEvent>,
 ) -> DocumentState {
@@ -170,8 +191,12 @@ pub(super) fn document(
     let work = stored(Work::default());
     let incremental = stored(super::markdown::Incremental::default());
     effect(move || {
+        let mut options = props.options.get();
+        if stream_backlog.get() {
+            options.streaming = true;
+        }
         let request = Request {
-            input: if let Some(source) = props.markdown.get() {
+            input: if let Some(source) = markdown_source.get() {
                 Input::Markdown(source)
             } else if let Some(source) = props.html.get() {
                 Input::Html(source)
@@ -179,7 +204,7 @@ pub(super) fn document(
                 Input::Document(props.document.get().unwrap_or_default())
             },
             source_id: props.source_id.get(),
-            options: props.options.get(),
+            options,
             extensions: props.extensions.get(),
             plugins: plugins.clone(),
         };
@@ -190,9 +215,8 @@ pub(super) fn document(
                 let previous = work.latest.replace(request.clone());
                 work.pending = false;
                 previous.as_ref().is_none_or(|old| {
-                    !(request.admits(old)
-                        || (request.options.streaming
-                            && request.source_id == old.source_id
+                    !(request.continues_source(old)
+                        || (request.source_id == old.source_id
                             && request.options == old.options
                             && request.extensions == old.extensions
                             && request.plugins == old.plugins
@@ -230,7 +254,7 @@ pub(super) fn document(
             let replacement = work
                 .latest
                 .as_ref()
-                .is_none_or(|previous| !request.admits(previous));
+                .is_none_or(|previous| !request.continues_source(previous));
             work.latest = Some(request.clone());
             work.pending = true;
             if work.running {
@@ -240,7 +264,10 @@ pub(super) fn document(
                 (true, replacement)
             }
         });
-        if shown.with(|old| old.as_ref().is_none_or(|old| !request.admits(old))) {
+        if shown.with(|old| {
+            old.as_ref()
+                .is_none_or(|old| !request.continues_source(old))
+        }) {
             document.set(request.literal());
             shown.replace(None);
         }

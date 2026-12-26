@@ -87,23 +87,15 @@ impl DiffModel {
     pub(crate) fn compute_with(old: &str, new: &str, ignore_whitespace: bool) -> DiffModel {
         let old_starts = line_starts(old);
         let new_starts = line_starts(new);
-        let hunks = if ignore_whitespace {
-            let old_lines = without_whitespace(old, &old_starts);
-            let new_lines = without_whitespace(new, &new_starts);
-            let mut input = InternedInput::default();
-            input.reserve(old_lines.len() as u32, new_lines.len() as u32);
-            input.update_before(old_lines.iter().map(String::as_str));
-            input.update_after(new_lines.iter().map(String::as_str));
-            let hunks = diff_hunks(&input);
-            debug_assert_eq!(old_lines.len(), input.before.len());
-            debug_assert_eq!(new_lines.len(), input.after.len());
-            hunks
-        } else {
-            let input = InternedInput::new(old, new);
-            debug_assert_eq!(old_starts.len(), input.before.len());
-            debug_assert_eq!(new_starts.len(), input.after.len());
-            diff_hunks(&input)
-        };
+        let hunks = diff_range(
+            old,
+            &old_starts,
+            0..old_starts.len(),
+            new,
+            &new_starts,
+            0..new_starts.len(),
+            ignore_whitespace,
+        );
         DiffModel {
             old_lines: old_starts.len(),
             new_lines: new_starts.len(),
@@ -270,6 +262,58 @@ impl DiffModel {
         (ra, rb)
     }
 
+    /// A model of `old` and `new` whose changes lie inside `blocks`, those of a
+    /// patch ([`FilePatch::blocks`](super::patch::FilePatch::blocks) for exact
+    /// matching, or [`FilePatch::runs`](super::patch::FilePatch::runs) when
+    /// ignoring whitespace): each range's lines are diffed alone, as
+    /// [`DiffModel::compute_with`] does, to leave out the lines both sides have
+    /// in it (ignoring whitespace when `ignore_whitespace`). The lines between
+    /// ranges are equal, or skipped by the patch headers, so no diff runs
+    /// across them.
+    pub(crate) fn within(
+        old: &str,
+        new: &str,
+        blocks: &[Hunk],
+        ignore_whitespace: bool,
+    ) -> DiffModel {
+        let mut model = DiffModel::joined(old, new, Vec::new());
+        let mut hunks = Vec::with_capacity(blocks.len());
+        // A malformed patch can count a line the text does not have.
+        let clamp =
+            |lines: &Range<usize>, count: usize| lines.start.min(count)..lines.end.min(count);
+        for block in blocks {
+            let block = Hunk {
+                old: clamp(&block.old, model.old_lines),
+                new: clamp(&block.new, model.new_lines),
+            };
+            if block.old.is_empty() && block.new.is_empty() {
+                continue;
+            }
+            if block.old.is_empty() || block.new.is_empty() {
+                hunks.push(block);
+                continue;
+            }
+            hunks.extend(
+                diff_range(
+                    old,
+                    &model.old_starts,
+                    block.old.clone(),
+                    new,
+                    &model.new_starts,
+                    block.new.clone(),
+                    ignore_whitespace,
+                )
+                .into_iter()
+                .map(|hunk| Hunk {
+                    old: hunk.old.start + block.old.start..hunk.old.end + block.old.start,
+                    new: hunk.new.start + block.new.start..hunk.new.end + block.new.start,
+                }),
+            );
+        }
+        model.hunks = hunks;
+        model
+    }
+
     /// A model of `old` and `new` whose hunks are given, not computed: the
     /// hunks of several files' models, moved to where each file's lines
     /// start in the joined texts (`files::join`).
@@ -355,14 +399,43 @@ fn diff_hunks<T: AsRef<[u8]>>(input: &InternedInput<T>) -> Vec<Hunk> {
         .collect()
 }
 
-/// The lines of `text` (by the index `starts`) without their whitespace, each
-/// with its line break as it is: a line's whitespace removed, the line break
-/// kept, so a missing final line break still differs.
-fn without_whitespace(text: &str, starts: &[usize]) -> Vec<String> {
-    starts
-        .iter()
-        .enumerate()
-        .map(|(line, &start)| {
+/// The hunks of `old_lines` in `old` against `new_lines` in `new`.
+fn diff_range(
+    old: &str,
+    old_starts: &[usize],
+    old_lines: Range<usize>,
+    new: &str,
+    new_starts: &[usize],
+    new_lines: Range<usize>,
+    ignore_whitespace: bool,
+) -> Vec<Hunk> {
+    if ignore_whitespace {
+        let before = without_whitespace(old, old_starts, old_lines);
+        let after = without_whitespace(new, new_starts, new_lines);
+        let mut input = InternedInput::default();
+        input.reserve(before.len() as u32, after.len() as u32);
+        input.update_before(before.iter().map(String::as_str));
+        input.update_after(after.iter().map(String::as_str));
+        debug_assert_eq!(before.len(), input.before.len());
+        debug_assert_eq!(after.len(), input.after.len());
+        diff_hunks(&input)
+    } else {
+        let before = &old[lines_span(old, old_starts, old_lines.clone())];
+        let after = &new[lines_span(new, new_starts, new_lines.clone())];
+        let input = InternedInput::new(before, after);
+        debug_assert_eq!(old_lines.len(), input.before.len());
+        debug_assert_eq!(new_lines.len(), input.after.len());
+        diff_hunks(&input)
+    }
+}
+
+/// The lines `lines` of `text` (by the index `starts`) without their whitespace,
+/// each with its line break as it is: a line's whitespace removed, the line
+/// break kept, so a missing final line break still differs.
+fn without_whitespace(text: &str, starts: &[usize], lines: Range<usize>) -> Vec<String> {
+    lines
+        .map(|line| {
+            let start = starts[line];
             let end = starts.get(line + 1).copied().unwrap_or(text.len());
             let (content, line_break) = match text[start..end].strip_suffix('\n') {
                 Some(content) => (content, "\n"),

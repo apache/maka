@@ -24,8 +24,9 @@ import type {
   ModelAttemptId,
   AgentObservation,
   AgentPreviewPage,
+  AgentRunRecovery,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { modelPartRowId, stableRowId, type Row } from './history.ts';
+import { chatTurnVisibility, modelPartRowId, stableRowId, type Row } from './history.ts';
 import { updateToolActivity, type ToolActivity } from './toolActivity.ts';
 
 type Cut = Extract<AgentPreviewPage, { kind: 'cut' }>;
@@ -55,11 +56,18 @@ type Seat = {
   startSequence: number;
   closedAt: number | null;
 };
+export type LiveRecovery = {
+  runId: RunId;
+  kind: AgentRunRecovery;
+  sequence: number;
+};
+
 type Overlay = {
   rows: LiveRow[];
   tools: ToolActivity[];
   parts: LivePart[];
   closedStarts: number[];
+  recovery: LiveRecovery | null;
 };
 
 /** Byte assembly for one attempt; display lifetime belongs to TranscriptOverlay. */
@@ -219,8 +227,43 @@ export class TranscriptOverlay {
   private tailThrough: number | null = 0;
   private observedThrough = 0;
   private activeRun: RunId | null | undefined;
+  private recovery: LiveRecovery | null = null;
+  private recoveryAttempt: ModelAttemptId | null = null;
 
-  snapshot(): Overlay {
+  private clearRecovery() {
+    this.recovery = null;
+    this.recoveryAttempt = null;
+  }
+
+  private clearRecoveryOnAttemptOutput(runId: RunId, attemptId: ModelAttemptId, sequence: number) {
+    if (
+      this.recovery?.runId === runId &&
+      attemptId !== this.recoveryAttempt &&
+      sequence >= this.recovery.sequence
+    ) {
+      this.clearRecovery();
+    }
+  }
+
+  private hasLiveOutput(runId: RunId) {
+    return (
+      this.rows.some(
+        (row) =>
+          row.runId === runId &&
+          row.closedAt === null &&
+          row.text.length > 0 &&
+          row.attemptId !== this.recoveryAttempt,
+      ) ||
+      this.tools.some(
+        (tool) =>
+          tool.runId === runId &&
+          tool.attemptId !== undefined &&
+          tool.attemptId !== this.recoveryAttempt,
+      )
+    );
+  }
+
+  snapshot(chatTurns?: ReadonlyMap<string, readonly Row[]>): Overlay {
     const starts = new Set<number>();
     for (const row of this.rows)
       if (!row.preview && row.closedAt !== null) starts.add(row.startSequence);
@@ -229,13 +272,31 @@ export class TranscriptOverlay {
     // The event cursor can reach a preview's dependency before history has rendered it.
     const through = this.tailThrough;
     const loaded = (sequence: number) => through !== null && sequence <= through;
+    const visibility = new Map<string, boolean>();
+    const visible = (turnId: string | undefined) => {
+      if (!chatTurns) return true;
+      if (turnId === undefined) return false;
+      const known = visibility.get(turnId);
+      if (known !== undefined) return known;
+      const show = chatTurnVisibility(chatTurns.get(turnId)) === 'visible';
+      visibility.set(turnId, show);
+      return show;
+    };
+    const recovery =
+      this.recovery && (this.activeRun === undefined || this.recovery.runId === this.activeRun)
+        ? this.recovery
+        : null;
     return {
-      rows: this.rows.filter((row) => !row.preview || loaded(row.startSequence)),
+      rows: this.rows.filter(
+        (row) => visible(row.turnId) && (!row.preview || loaded(row.startSequence)),
+      ),
       tools: this.tools.filter(
-        (tool) => tool.previewOrder === undefined || loaded(tool.startSequence),
+        (tool) =>
+          visible(tool.turnId) && (tool.previewOrder === undefined || loaded(tool.startSequence)),
       ),
       parts: this.parts,
       closedStarts: [...starts],
+      recovery,
     };
   }
 
@@ -286,12 +347,39 @@ export class TranscriptOverlay {
           field: part.textKind === 'thinking' ? 'thinking' : 'body',
         }))
       : [];
+    if (!run) {
+      this.clearRecovery();
+    } else if (run.recovery) {
+      if (this.hasLiveOutput(run.runId)) {
+        this.clearRecovery();
+      } else if (
+        !this.recovery ||
+        this.recovery.runId !== run.runId ||
+        observed.through >= this.recovery.sequence
+      ) {
+        if (this.recovery?.runId !== run.runId) this.recoveryAttempt = null;
+        this.recovery = { runId: run.runId, kind: run.recovery, sequence: observed.through };
+      }
+    } else if (
+      this.recovery &&
+      (this.recovery.runId !== run.runId || observed.through >= this.recovery.sequence)
+    ) {
+      this.clearRecovery();
+    }
     this.retireCovered();
   }
 
   page(page: AgentPreviewPage) {
     if (page.kind === 'cut') {
       if (this.activeRun !== undefined && page.runId !== this.activeRun) return;
+      if (
+        this.recovery &&
+        page.runId === this.recovery.runId &&
+        page.attemptId !== this.recoveryAttempt &&
+        page.parts.some((part) => part.field.kind === 'tool_input' || part.text.length > 0)
+      ) {
+        this.clearRecovery();
+      }
       this.close(
         page.dependsOn,
         (row) =>
@@ -327,6 +415,7 @@ export class TranscriptOverlay {
       case 'opened':
         if (sequence >= this.observedThrough) {
           this.activeRun = runId;
+          if (this.recovery?.runId !== runId) this.clearRecovery();
           this.close(sequence, (row) => row.runId !== runId);
           this.closeSeats(sequence, (_, seat) => seat.runId !== runId);
           this.tools = this.tools.filter((tool) => tool.runId === runId);
@@ -355,6 +444,7 @@ export class TranscriptOverlay {
         break;
       case 'delta': {
         if (!fact.text) break;
+        this.clearRecoveryOnAttemptOutput(runId, fact.attemptId, sequence);
         const part = this.parts.find(
           (part) =>
             part.runId === runId &&
@@ -382,6 +472,7 @@ export class TranscriptOverlay {
         break;
       }
       case 'part_committed':
+        this.clearRecoveryOnAttemptOutput(runId, fact.attemptId, sequence);
         this.assembly.commit(runId, fact.stepId, fact.attemptId, fact.ordinal);
         this.parts = this.parts.filter(
           (part) =>
@@ -410,6 +501,7 @@ export class TranscriptOverlay {
         );
         break;
       case 'tool_input_ready':
+        this.clearRecoveryOnAttemptOutput(runId, fact.attemptId, sequence);
         this.assembly.retireTool(runId, fact.stepId, fact.attemptId, fact.toolUseId);
         break;
       case 'step_ended':
@@ -432,9 +524,42 @@ export class TranscriptOverlay {
             part.stepId !== fact.stepId ||
             part.attemptId !== fact.attemptId,
         );
+        if (fact.interrupted) {
+          if (
+            !this.recovery ||
+            this.recovery.runId !== runId ||
+            sequence >= this.recovery.sequence
+          ) {
+            this.recovery = {
+              runId,
+              kind:
+                this.recovery?.runId === runId &&
+                this.recovery.kind === 'transport_fallback' &&
+                this.recoveryAttempt === fact.attemptId
+                  ? 'transport_fallback'
+                  : 'interrupted',
+              sequence,
+            };
+            this.recoveryAttempt = fact.attemptId;
+          }
+        } else if (this.recovery?.runId === runId && sequence >= this.recovery.sequence) {
+          this.clearRecovery();
+        }
+        break;
+      case 'transport_fallback':
+        if (!this.recovery || this.recovery.runId !== runId || sequence >= this.recovery.sequence) {
+          this.recovery = { runId, kind: 'transport_fallback', sequence };
+          this.recoveryAttempt = fact.attemptId;
+        }
+        break;
+      case 'stop_requested':
+        if (this.recovery?.runId === runId && sequence >= this.recovery.sequence) {
+          this.clearRecovery();
+        }
         break;
       case 'ended':
         if (sequence >= this.observedThrough) this.activeRun = null;
+        if (this.recovery?.runId === runId) this.clearRecovery();
         this.close(sequence, (row) => row.runId === runId);
         this.closeSeats(sequence, (_, seat) => seat.runId === runId);
         this.parts = this.parts.filter((part) => part.runId !== runId);

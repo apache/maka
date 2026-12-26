@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use nsh_core::{
     Bounds, EventKind, NodeId, Point, Points,
-    selection::{KeptRows, SelectionModel, SelectionTexts, marker_of},
+    selection::{
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, expand_hit_frame, marker_of,
+    },
 };
 use ratatui_core::{
     buffer::Buffer,
@@ -36,6 +38,7 @@ pub(crate) struct Scene<'a> {
 pub(crate) struct Selection {
     root: Option<NodeId>,
     model: SelectionModel,
+    occluders: Vec<Rect>,
     dragging: bool,
     taking: bool,
     start: Point<Points>,
@@ -71,6 +74,8 @@ struct Texts<'a> {
     geometry: Vec<&'a Geometry>,
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 impl<'a> Texts<'a> {
@@ -107,6 +112,9 @@ impl<'a> Texts<'a> {
             tree,
             geometry: texts,
             markers,
+            document: tree
+                .get(root)
+                .and_then(|view| view.props.selection_document.clone()),
         }
     }
 
@@ -152,6 +160,16 @@ impl SelectionTexts for Texts<'_> {
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.geometry[i].text_frame.expect("text geometry")
     }
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        let frame = self.frame(i);
+        let margins = self
+            .tree
+            .get(self.geometry[i].id)
+            .map_or((Points::ZERO, Points::ZERO), |view| {
+                view.props.selection_margins
+            });
+        expand_hit_frame(frame, margins)
+    }
     fn marker(&self, i: usize) -> Option<&str> {
         self.markers[i].as_deref()
     }
@@ -159,6 +177,12 @@ impl SelectionTexts for Texts<'_> {
         self.tree
             .get(self.geometry[i].id)
             .is_some_and(|view| view.props.continues_text)
+    }
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.tree.get(self.geometry[i].id)?.props.document_line
     }
     fn offset_at(&self, i: usize, point: Point<Points>) -> u32 {
         let point = point - self.frame(i).origin;
@@ -245,6 +269,7 @@ impl Selection {
         *self = Self {
             reported: self.reported.take(),
             kept: std::mem::take(&mut self.kept),
+            occluders: std::mem::take(&mut self.occluders),
             ..Self::default()
         };
     }
@@ -607,26 +632,51 @@ impl Selection {
             self.model.drag(&texts, self.point);
         }
         for (i, range) in self.model.ranges(&texts) {
-            let origin = texts.frame(i).origin;
             let geometry = texts.geometry[i];
-            for (bounds, glyph) in &texts.layout(i).glyphs {
-                if glyph.start >= range.end || glyph.end <= range.start {
+            let visible = geometry.visible.intersection(buffer.area);
+            if visible.is_empty() {
+                continue;
+            }
+            self.occluders.clear();
+            let mut hit_area = None;
+            for hit in hits.iter().rev() {
+                if !hit.area.intersects(visible) {
                     continue;
+                }
+                if hit.node == geometry.id {
+                    hit_area = Some(hit.area);
+                    break;
+                }
+                if hit.area.intersection(visible) == visible {
+                    break;
+                }
+                self.occluders.push(hit.area);
+            }
+            let Some(hit_area) = hit_area else {
+                continue;
+            };
+            let visible = visible.intersection(hit_area);
+            if visible.is_empty() {
+                continue;
+            }
+
+            let origin = texts.frame(i).origin;
+            let glyphs = &texts.layout(i).glyphs;
+            let start = glyphs.partition_point(|(_, glyph)| glyph.end <= range.start);
+            for (bounds, glyph) in &glyphs[start..] {
+                if glyph.start >= range.end {
+                    break;
                 }
                 let rect = CellBounds::new(
                     Bounds::new(origin + bounds.origin, bounds.size),
                     cells,
                     area,
                 )
-                .clipped(geometry.visible.intersection(buffer.area));
+                .clipped(visible);
                 for y in rect.y..rect.bottom() {
                     for x in rect.x..rect.right() {
-                        if hits
-                            .iter()
-                            .rev()
-                            .find(|hit| hit.area.contains(Position::new(x, y)))
-                            .is_some_and(|hit| hit.node == geometry.id)
-                        {
+                        let pos = Position::new(x, y);
+                        if !self.occluders.iter().any(|area| area.contains(pos)) {
                             buffer[(x, y)].set_style(
                                 ratatui_core::style::Style::default()
                                     .add_modifier(Modifier::REVERSED),

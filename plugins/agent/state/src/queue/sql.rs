@@ -265,7 +265,7 @@ fn sent_by(requester: &StopRequester, source: &RootSourceMessage) -> bool {
 fn held(request: &PreparedRequest, source: &RootSourceMessage) -> bool {
     is_interactive(request, source) && !sent_by(&StopRequester::User, source)
 }
-fn derived_id(tag: &[u8], parts: &[&[u8]]) -> FactId {
+pub(super) fn derived_id(tag: &[u8], parts: &[&[u8]]) -> FactId {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(tag);
@@ -589,6 +589,62 @@ pub(super) fn refresh_room_enqueue(
         }
     }
     Ok(())
+}
+
+/// Refresh queue revision and active Run head inside a Bot choice settlement transaction.
+/// Returns `true` when the enqueue will execute as `Placement::Steering`, or `false` when
+/// it executes as `Placement::Followup` (including graceful fallback if the target Run
+/// stopped or completed during the preparation window).
+pub(super) fn refresh_bot_choice_enqueue(
+    c: &Connection,
+    session: &str,
+    command: &mut QueueCommand,
+) -> Result<bool, StoreError> {
+    let already_recorded: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_queue_events WHERE session=? AND id=?)",
+        params![session, command.id.to_string()],
+        |r| r.get(0),
+    )?;
+    if already_recorded {
+        return Ok(matches!(
+            &command.edit,
+            QueueEdit::Enqueue {
+                placement: Placement::Steering { .. },
+                ..
+            }
+        ));
+    }
+    command.expected_revision = revision(c, session)?;
+    if let QueueEdit::Enqueue {
+        placement: placement @ Placement::Steering { .. },
+        ..
+    } = &mut command.edit
+        && let Placement::Steering { run, .. } = *placement
+    {
+        let (_, actual_head, stopped, terminal) = run_head(c, run)?;
+        if !stopped && !terminal {
+            *placement = Placement::Steering {
+                run,
+                expected_head: actual_head,
+            };
+            return Ok(true);
+        }
+        // Target Run stopped or completed during preparation; deliver cleanly as a Followup turn.
+        *placement = Placement::Followup;
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+pub(super) fn run_is_stopped(c: &Connection, run: RunId) -> Result<bool, StoreError> {
+    let stopped: Option<bool> = c
+        .query_row(
+            "SELECT stopped != 0 FROM agent_runs WHERE run=?1",
+            [run.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(stopped.unwrap_or(true))
 }
 
 fn previous(
@@ -1388,7 +1444,7 @@ pub(crate) fn rebuild_queue_projections(c: &Connection) -> Result<(), StoreError
     Ok(())
 }
 
-pub(super) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
+pub(crate) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
     replay_queue_events(
         c,
         session,

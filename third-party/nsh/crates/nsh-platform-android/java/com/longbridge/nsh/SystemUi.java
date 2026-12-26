@@ -1,5 +1,6 @@
 package com.longbridge.nsh;
 
+import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -9,9 +10,11 @@ import android.os.Build;
 import android.text.SpannableString;
 import android.text.style.ForegroundColorSpan;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 
 /** System UI driven from JS: the status bar, alerts and action sheets. */
 final class SystemUi {
@@ -23,6 +26,22 @@ final class SystemUi {
             context = ((ContextWrapper) context).getBaseContext();
         }
         return null;
+    }
+
+    /**
+     * Keeps {@code window}, about to show over {@code app}, out of screenshots, recordings and Recents where the
+     * window {@code app} is in is kept out of them ({@code FLAG_SECURE}): the flag is each window's own. That window
+     * is the activity's, or a dialog of the host's.
+     */
+    static void matchSecure(View app, Window window) {
+        ViewGroup.LayoutParams at = app.getRootView().getLayoutParams();
+        if (!(at instanceof WindowManager.LayoutParams)) {
+            // In no window yet: an activity made again shows its dialogs anew before its own window.
+            Activity activity = activity(app.getContext());
+            if (activity == null) return;
+            at = activity.getWindow().getAttributes();
+        }
+        window.setFlags(((WindowManager.LayoutParams) at).flags, WindowManager.LayoutParams.FLAG_SECURE);
     }
 
     /**
@@ -40,7 +59,6 @@ final class SystemUi {
      * The status bar while {@code window} is on top: the activity's, or an
      * open dialog's own window (which the bar follows while it is up).
      */
-    @SuppressWarnings("deprecation")
     static void statusBar(Window window, int style, boolean hidden, boolean night) {
         if (window == null) return;
         boolean darkIcons = style == 2 || (style == 0 && !night);
@@ -56,12 +74,40 @@ final class SystemUi {
                 c.show(WindowInsets.Type.statusBars());
             }
         } else {
-            View decor = window.getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            flags = darkIcons ? flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            flags = hidden ? flags | View.SYSTEM_UI_FLAG_FULLSCREEN : flags & ~View.SYSTEM_UI_FLAG_FULLSCREEN;
-            decor.setSystemUiVisibility(flags);
+            LegacySystemBars.statusBar(window.getDecorView(), darkIcons, hidden);
         }
+    }
+
+    /** Whether the status bar is hidden over the window {@code view} is in. */
+    static boolean statusBarHidden(View view) {
+        if (Build.VERSION.SDK_INT >= 30) return hides(view, WindowInsets.Type.statusBars());
+        return LegacySystemBars.statusBarHidden(view);
+    }
+
+    /**
+     * Whether {@code view}'s window hides the bar of {@code type} (API 30+): one the device does not have is not
+     * visible either.
+     */
+    @TargetApi(30)
+    private static boolean hides(View view, int type) {
+        WindowInsets insets = view.getRootWindowInsets();
+        return insets != null && !insets.isVisible(type)
+                && !insets.getInsetsIgnoringVisibility(type).equals(android.graphics.Insets.NONE);
+    }
+
+    /**
+     * Hides the navigation bar over {@code window} where the window {@code under} is in hides it, a swipe showing it
+     * the same way: the bars follow the window with the focus.
+     */
+    static void matchNavigationBar(View under, Window window) {
+        if (Build.VERSION.SDK_INT < 30) {
+            LegacySystemBars.matchNavigationBar(under, window.getDecorView());
+            return;
+        }
+        WindowInsetsController from = under.getWindowInsetsController(), to = window.getInsetsController();
+        if (from == null || to == null || !hides(under, WindowInsets.Type.navigationBars())) return;
+        to.setSystemBarsBehavior(from.getSystemBarsBehavior());
+        to.hide(WindowInsets.Type.navigationBars());
     }
 
     /**
@@ -69,7 +115,6 @@ final class SystemUi {
      * ({@code element.requestFullscreen()} in a web view); a swipe from the edge shows them for a moment, as in a
      * browser's full screen. Returns what {@link #restoreBars} puts back (null: nothing was changed).
      */
-    @SuppressWarnings("deprecation")
     static int[] hideBars(View root) {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = root.getWindowInsetsController();
@@ -88,14 +133,10 @@ final class SystemUi {
             c.hide(bars);
             return before;
         }
-        int flags = root.getSystemUiVisibility();
-        root.setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-        return new int[] {flags};
+        return new int[] {LegacySystemBars.hideBars(root)};
     }
 
     /** Shows the bars {@link #hideBars} hid on {@code root}'s window again, as they were. */
-    @SuppressWarnings("deprecation")
     static void restoreBars(View root, int[] before) {
         if (before == null) return;
         if (Build.VERSION.SDK_INT >= 30) {
@@ -105,7 +146,7 @@ final class SystemUi {
             if (before[1] != 0) c.show(before[1]);
             return;
         }
-        root.setSystemUiVisibility(before[0]);
+        LegacySystemBars.restoreBars(root, before[0]);
     }
 
     /**
@@ -218,8 +259,11 @@ final class SystemUi {
             shown.getWindow().setSoftInputMode(
                     android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         }
-        // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
-        if (shown.getWindow() != null) AppFocus.watch(shown.getWindow().getDecorView());
+        if (shown.getWindow() != null) {
+            matchSecure(mounter.host, shown.getWindow());
+            // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+            AppFocus.watch(shown.getWindow().getDecorView());
+        }
         shown.show();
         TestAgent.shownDialog = shown;
         mounter.dialogs.put(dialogId, shown);
@@ -246,14 +290,37 @@ final class SystemUi {
             for (int k = 0; k < Math.min(texts.length, 3); k++) {
                 android.widget.Button button = shown.getButton(which[k]);
                 int color = styles[texts.length - 1 - k] == 2 && destructive != 0 ? destructive : buttonColor;
-                if (button != null && color != 0) button.setTextColor(color);
+                // All flat when any is in the app's colors, so the bar is all of one kind.
+                if (button != null && (buttonColor != 0 || destructive != 0)) appButton(button, color);
             }
         } else {
             // The sheet's cancel button.
             android.widget.Button button = shown.getButton(AlertDialog.BUTTON_NEGATIVE);
-            if (button != null && buttonColor != 0) button.setTextColor(buttonColor);
+            if (button != null && buttonColor != 0) appButton(button, buttonColor);
         }
         if (field != null) followTextField(shown, field, styles, required);
+    }
+
+    /**
+     * Draws an alert's {@code button} with the app's text {@code color} on a borderless background, so the text is on
+     * the alert's surface, the color it was chosen for: some device themes fill or outline the buttons in the user's
+     * accent color (a Motorola's pill), where the app's color may not be readable. A {@code color} of 0 keeps the
+     * theme's text color.
+     */
+    private static void appButton(android.widget.Button button, int color) {
+        if (color != 0) button.setTextColor(color);
+        android.util.TypedValue value = new android.util.TypedValue();
+        if (!button.getContext().getTheme().resolveAttribute(android.R.attr.selectableItemBackground, value, true)
+                || value.resourceId == 0) return;
+        // The padding is the style's: a borderless background has none of its own to put in its place.
+        int start = button.getPaddingStart(), top = button.getPaddingTop();
+        int end = button.getPaddingEnd(), bottom = button.getPaddingBottom();
+        button.setBackgroundTintList(null);
+        button.setBackgroundResource(value.resourceId);
+        button.setPaddingRelative(start, top, end, bottom);
+        // A filled button's style lifts it while pressed: a borderless one stays flat.
+        button.setStateListAnimator(null);
+        button.setElevation(0);
     }
 
     /**
@@ -502,18 +569,51 @@ final class SystemUi {
         }
     }
 
-    /** {@code Clipboard.writeText}: a plain text clip. */
-    static void setClipboard(Context context, String text) {
-        android.content.ClipboardManager clipboard =
-                (android.content.ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText(null, text));
+    /**
+     * The text menu's Share: the system's share sheet with {@code text}. Nothing shows when no app takes text, or for a
+     * text larger than an intent carries (one binder transaction, as {@link #setClip}).
+     */
+    static void shareText(Context context, String text) {
+        android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(android.content.Intent.EXTRA_TEXT, text);
+        android.content.Intent chooser = android.content.Intent.createChooser(send, null);
+        if (activity(context) == null) chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            context.startActivity(chooser);
+        } catch (RuntimeException e) {
+            android.util.Log.w("nsh", "the selected text was not shared", e);
+        }
     }
 
-    /** {@code Clipboard.write}: a clip of text with its HTML, which apps that read formatting paste. */
+    /** {@code Clipboard.writeText}: a plain text clip. */
+    static void setClipboard(Context context, String text) {
+        setClip(context, android.content.ClipData.newPlainText(null, text));
+    }
+
+    /**
+     * {@code Clipboard.write}: a clip of text with its HTML, which apps that read formatting paste; the text alone
+     * when the two together are more than the clipboard takes.
+     */
     static void setClipboardHtml(Context context, String text, String html) {
+        if (!setClip(context, android.content.ClipData.newHtmlText(null, text, html))) setClipboard(context, text);
+    }
+
+    /**
+     * Puts {@code clip} on the clipboard: whether it took it. A clip goes to the system in one binder transaction, of
+     * about 1 MB at most, and {@code setPrimaryClip} throws for a larger one: the clipboard keeps what it had.
+     */
+    private static boolean setClip(Context context, android.content.ClipData clip) {
         android.content.ClipboardManager clipboard =
                 (android.content.ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newHtmlText(null, text, html));
+        if (clipboard == null) return false;
+        try {
+            clipboard.setPrimaryClip(clip);
+            return true;
+        } catch (RuntimeException e) {
+            android.util.Log.w("nsh", "the clipboard did not take the text", e);
+            return false;
+        }
     }
 
     /**

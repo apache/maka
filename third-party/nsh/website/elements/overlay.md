@@ -102,7 +102,8 @@ With `anchor`, NSH places it next to the anchor:
   content wider than it, such as a paragraph, wraps to fit, and its percentage sizes and insets (`w-full`,
   `max-w-[50%]`) are against that room. On the desktops the room is the screen the window is on, less the taskbar,
   the menu bar or the Dock: an anchored overlay reaches past the window's edges, as the system's own menus do (see
-  the platform notes).
+  the platform notes). On macOS a window above the Dock and the menu bar (`level: "aboveDock"` or `"screenSaver"`) is
+  drawn over them, and its overlays reach over them too, short of the camera housing.
 
 An anchored overlay follows its anchor: when the anchor scrolls, moves or changes size, the overlay moves with it in
 the same frame NSH lays it out. `onPosition` tells where it went, so an arrow can point at the anchor or a long menu can
@@ -126,7 +127,8 @@ opens again with that room still set, it goes above as soon as it fits there who
 An overlay reports what usually closes a popup and leaves the decision to you:
 
 - `onPressOutside` fires when a finger or a mouse button goes down outside the overlay, its anchor and the overlays
-  inside it. The press goes on to what is under it.
+  inside it. The press goes on to what is under it. A right click does not: see
+  [Keep the context menus around a panel](#keep-the-context-menus-around-a-panel).
 - `onCancel` fires on Escape, the Android back button and VoiceOver's escape gesture on iOS, for the top overlay that
   listens to it only, in the window where the key is pressed: each window of the app's own closes its own overlays. It
   takes them before the pages and `BackHandler`. A [Dialog](./dialog.md) opened above the overlay takes them first;
@@ -134,6 +136,107 @@ An overlay reports what usually closes a popup and leaves the decision to you:
 
 To block the screen behind a popup, put a second overlay under it with `class="inset-0"` and an `onPress` that closes
 both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./popover.md) work.
+
+To animate a popup out, keep the overlay mounted while its exit animation runs and set `closing` until you remove it.
+A closing overlay is still drawn, but it no longer hears `onPressOutside` or `onCancel`: presses outside, Escape and
+the back button go to what is under it, as if it were already gone.
+
+```tsx
+<Overlay anchor={anchor} closing={leaving} onPressOutside={close} onCancel={close}>
+  …
+</Overlay>
+```
+
+### Keep the context menus around a panel
+
+While an open overlay listens to `onPressOutside`, a right click outside it does not reach the view under the pointer.
+That view hears no `onContextMenu`. A menu needs this: the first click closes the menu and opens nothing else.
+
+A panel beside a list does not. To close the panel and open a row's menu in one click, leave `onPressOutside` out.
+Listen on the content around the panel instead:
+
+```tsx tabs
+import { Overlay, signal, Text, View } from "nsh";
+import { Menu } from "nsh/desktop";
+
+function Files(props: { names: string[] }) {
+  const open = signal(true);
+  const close = () => open.set(false);
+  return (
+    <View class="flex-1 flex-row">
+      <View class="flex-1" onTouchStartCapture={close} onContextMenu={close}>
+        <Each of={props.names}>
+          {(name) => (
+            <View
+              onContextMenu={(e) => {
+                close();
+                Menu.popup([{ label: `Rename ${name()}` }], e.pagePosition);
+              }}
+            >
+              <Text>{name()}</Text>
+            </View>
+          )}
+        </Each>
+      </View>
+      <If when={open()}>
+        <View class="w-64">
+          <Text>Details</Text>
+          <Overlay onCancel={close} />
+        </View>
+      </If>
+    </View>
+  );
+}
+```
+
+```rust tabs
+use nsh_core::{
+    TouchPhase,
+    element::{
+        TouchEvent,
+        desktop::{MenuItem, popup_menu_at},
+    },
+    prelude::*,
+};
+
+fn files(names: Vec<String>) -> impl IntoElement {
+    let open = signal(true);
+    view()
+        .flex_1()
+        .flex_row()
+        .child(
+            view()
+                .flex_1()
+                .on_touch(move |e: &TouchEvent| {
+                    if e.phase == TouchPhase::Start {
+                        open.set(false);
+                    }
+                })
+                .on_context_menu(move |_: &ContextMenuEvent| open.set(false))
+                .children(names.into_iter().map(move |name| {
+                    let rename = format!("Rename {name}");
+                    view()
+                        .on_context_menu(move |e: &ContextMenuEvent| {
+                            open.set(false);
+                            let _ = popup_menu_at(vec![MenuItem::new(rename.clone())], e.page_position);
+                        })
+                        .child(text(name))
+                })),
+        )
+        .child(when(move || open.get(), move || {
+            view()
+                .w(px(256.0))
+                .child(text("Details"))
+                .child(overlay().on_cancel(move || open.set(false)))
+        }))
+}
+```
+
+- `onTouchStartCapture` (Rust: `.on_touch(..)`) hears a finger or the primary mouse button, and the press still reaches
+  the row. The event's `pageX` and `pageY` tell where it went down.
+- A right click sends no touch, and only the nearest view with `onContextMenu` hears it. Each row therefore closes the
+  panel itself, and the content's own handler hears right clicks beside the rows.
+- The empty overlay hears Escape and back. Without `onPressOutside`, it does not hold back right clicks.
 
 ## Props
 
@@ -144,6 +247,7 @@ both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | How it lines up with the anchor along that side. |
 | `offset` | `.offset(px(..))` | `number` | `0` | The gap between the anchor and the overlay. |
 | `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area (on the desktops, of the screen's work area). |
+| `closing` | `.closing(..)` | `boolean` | `false` | It is on its way out: presses outside, Escape and back go to what is under it. |
 | `children` | `.child(..)` | `JSX.Element` | none | What it shows. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Its look and, without an anchor, where it is. |
 

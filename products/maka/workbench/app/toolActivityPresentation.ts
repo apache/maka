@@ -173,10 +173,25 @@ export function activityFailure(original: unknown): ToolProjection | null {
 const SESSION_UNAVAILABLE_DIAGNOSTIC =
   'Session or Room was not found or is archived; check the ID with SessionList';
 
+const FAILURE_MESSAGE_KEYS = {
+  scheduler_disabled: 'Automations are disabled in settings.',
+  scheduler_authorization_changed: 'Target conversation settings changed. Edit and save to resume.',
+  scheduler_task_missing: 'This automation no longer exists.',
+  scheduler_trigger_pending: 'This automation is delivering a message. Try again in a moment.',
+  scheduler_task_not_ready: 'This automation is not ready to run right now.',
+  scheduler_execution_unavailable:
+    'The target conversation is unavailable. Edit to pick an active conversation.',
+  scheduler_task_terminal: 'Finished automations cannot be edited.',
+} as const;
+
 function readableFailureMessage(message: string): string {
-  return message === 'agent_session_unavailable' || message === SESSION_UNAVAILABLE_DIAGNOSTIC
-    ? tr('Conversation is unavailable')
-    : message;
+  if (message === 'agent_session_unavailable' || message === SESSION_UNAVAILABLE_DIAGNOSTIC) {
+    return tr('Conversation is unavailable');
+  }
+  if (Object.hasOwn(FAILURE_MESSAGE_KEYS, message)) {
+    return tr(FAILURE_MESSAGE_KEYS[message as keyof typeof FAILURE_MESSAGE_KEYS]);
+  }
+  return message;
 }
 
 export function activityProjection(

@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { parseMarkdownLink } from './markdownLink';
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
 import { parseSafeRemoteImageUrl } from './remoteImageUrl';
@@ -190,7 +191,7 @@ export function createHost(application: UiHost) {
   }
 
   async function markdownSource(sessionId: string, target: string) {
-    const link = nativeHost.markdownLink(target);
+    const link = parseMarkdownLink(target);
     if (link.kind === 'attachment') {
       const read = { sessionId, source: { kind: 'artifact' as const, id: link.id }, offset: 0 };
       return {
@@ -345,7 +346,7 @@ export function createHost(application: UiHost) {
           ).closeMediaViewer(token)
       : undefined,
     async openLink(target: string, sessionId: string) {
-      const link = nativeHost.markdownLink(target);
+      const link = parseMarkdownLink(target);
       if (link.kind === 'attachment') {
         const descriptor = await query('agent', 'attachmentDescriptor', {
           sessionId,
@@ -446,6 +447,10 @@ export function createHost(application: UiHost) {
     systemPermissionAction: (sessionId: string, requestId: string, action: string) =>
       nativeHost.systemPermissionAction(sessionId, requestId, action),
     stageIntake: (input: ComposerIntake) => nativeHost.stageIntake(input),
+    pickStagedAttachments: () =>
+      typeof nativeHost.pickStagedAttachments === 'function'
+        ? nativeHost.pickStagedAttachments()
+        : Promise.resolve({ kind: 'unsupported' as const }),
     recentWorkspaces: () => nativeHost.recentWorkspaces(),
     setRecentWorkspace: (path: string) => nativeHost.setRecentWorkspace(path),
     recentModel: () => nativeHost.recentModel() as Promise<RecentModel | null>,
@@ -539,6 +544,7 @@ const HOST_CONTEXT = Symbol.for('maka.hostContext');
 const sharedHost = globalThis as { [HOST_CONTEXT]?: ReturnType<typeof context<Host | null>> };
 const hostContext = (sharedHost[HOST_CONTEXT] ??= context<Host | null>(null));
 export const HostProvider = hostContext.Provider;
+export const useOptionalHost = hostContext;
 export function useHost(): Host {
   const host = hostContext();
   if (host === null) throw new Error('A bound application Host must be provided.');
@@ -596,6 +602,7 @@ export async function terminalMutation<M extends Method<'terminal', 'mutation'>>
 ): Promise<Output<'terminal', M>> {
   const observed = await scope.terminal(method, input);
   if (!object(observed) || !object(observed.reply)) throw new Error('Invalid terminal receipt.');
+  if (typeof observed.cleanupError === 'string') throw new Error(observed.cleanupError);
   const reply = observed.reply as unknown as OperationReply;
   if (reply.receipt.kind !== 'recorded' || reply.receipt.outcome.kind !== 'returned')
     throw new Error(

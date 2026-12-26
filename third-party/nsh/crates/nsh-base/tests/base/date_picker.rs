@@ -37,6 +37,10 @@ use nsh_testing::Headless;
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
     controlled: bool,
+    /// Initial `value` (and `default_value` when uncontrolled).
+    initial: DateTime,
+    /// Controlled, `on_change` records the pick without updating `value`.
+    reject_change: bool,
     /// Controlled, the app sets `value` to a range's start too.
     holds_start: bool,
     range: bool,
@@ -72,6 +76,8 @@ struct HarnessProps {
 fn props() -> HarnessProps {
     HarnessProps {
         controlled: false,
+        initial: DateTime::Single(None),
+        reject_change: false,
         holds_start: false,
         range: false,
         time: false,
@@ -111,8 +117,8 @@ fn show(p: &PickedDate) -> String {
 /// toggles `disabled`; F12 opens it when `open` is controlled.
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
-    let value = signal(DateTime::Single(None));
-    let committed = signal(DateTime::Single(None));
+    let value = signal(props.initial);
+    let committed = signal(props.initial);
     let open = signal(false);
     let disabled = signal(props.disabled);
     on_key("f10", move |_| disabled.update(|d| *d = !*d));
@@ -134,6 +140,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .child(text(name))
     };
     let holds_start = props.holds_start;
+    let reject_change = props.reject_change;
     let mut el = date_picker()
         .range(props.range)
         .disabled(disabled)
@@ -165,7 +172,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         )
         .on_change(move |v: &PickedDate| {
             push(show(v));
-            if controlled {
+            if controlled && !reject_change {
                 value.set(v.value);
             }
         })
@@ -612,6 +619,29 @@ fn a_preset_is_the_value_and_closes_the_popup() {
         app.log(),
         "open:true:TriggerPress 2026-10-19..2026-10-25 open:false:Select"
     );
+}
+
+#[test]
+fn the_presets_are_one_stop_of_tab_and_the_arrows_move_between_them() {
+    let mut app = start(HarnessProps {
+        presets: true,
+        range: true,
+        apply: true,
+        ..props()
+    });
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.see("10-28^");
+    assert_eq!(tab_to(&mut app, "shift+tab"), "Header");
+    // After the header, the presets' column is one stop, entered at its
+    // first preset; Down moves to the next and Return chooses it, which
+    // reports it and asks to close as a press does.
+    app.press_key("tab").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    app.press_key("down").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    app.press_key("enter").unwrap();
+    app.log_ends("focus:Header 2026-10-19..2026-10-25 open:false:Select");
 }
 
 #[test]
@@ -1638,4 +1668,26 @@ fn a_controlled_open_date_picker_hides_and_blocks_selection_while_disabled() {
     app.press_key("enter").unwrap();
     app.closed();
     assert_eq!(app.heard().as_deref(), Some("2026/10/29"));
+}
+
+#[test]
+fn a_controlled_date_picker_keeps_its_selected_day_when_on_change_rejects_a_pick() {
+    // With `timePrecision` on desktop, picking a day leaves the popup open;
+    // when the controlled `onChange` rejects the pick, the open calendar stays
+    // on the controlled value instead of highlighting the rejected day.
+    let initial = DateTime::Single(Some(d(2026, 10, 14).and_hms_opt(9, 30, 0).unwrap()));
+    let mut app = start(HarnessProps {
+        controlled: true,
+        initial,
+        reject_change: true,
+        time: true,
+        ..props()
+    });
+    app.press("id:trigger").unwrap();
+    app.see("10-14*^");
+    app.press("label:2026-10-20").unwrap();
+    app.log_ends("2026-10-20T09:30");
+    app.see("10-14*");
+    app.see("10-20");
+    assert_eq!(app.heard().as_deref(), Some("2026/10/14 09:30"));
 }

@@ -26,7 +26,6 @@ mod clipboard;
 mod composer_input;
 pub mod desktop_permissions;
 pub mod host;
-mod live_image;
 mod locales;
 pub mod reload;
 
@@ -39,6 +38,13 @@ use tokio::sync::watch;
 /// workbench counts as in the background.
 #[derive(Clone)]
 pub struct Foreground(pub watch::Receiver<bool>);
+
+/// Enables shell-quoted file path recognition on plain-text pastes.
+/// Only terminal shells install this in the engine context because terminal
+/// emulators deliver dragged files as bracketed-paste text rather than native
+/// OS file drops.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerminalPastePaths;
 
 /// Reads and previews interface scale from the shell's pixel renderer.
 /// The shell puts it in the engine context.
@@ -369,7 +375,7 @@ mod tests {
         let dec_12_1200z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_076_800);
         start_export_fixture(
             "selection-context-copy.tsx",
-            (800.0, 900.0),
+            (800.0, 1080.0),
             Some(nsh_engine::Clock::manual(dec_12_1200z)),
             Environment {
                 os: Os::MacOs,
@@ -377,6 +383,16 @@ mod tests {
                 ..Environment::default()
             },
         )
+    }
+
+    fn select_export_action(app: &mut nsh_testing::Headless, action: &str) {
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        let item = format!("role:menuitem[{action}]");
+        app.wait_for(&item).unwrap();
+        app.press(&item).unwrap();
+        app.wait_for_gone("role:menuitem", std::time::Duration::from_secs(3))
+            .unwrap();
     }
 
     #[test]
@@ -390,10 +406,7 @@ mod tests {
         // Standard MessageRow: right-click submenu triggers async readOriginal + exportMessageText
         // even after ContextMenu immediately unmounts on MenuItem select.
         app.right_click("text:/Alpha beta gamma/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Export as Markdown]").unwrap();
-        app.press("role:menuitem[Export as Markdown]").unwrap();
+        select_export_action(&mut app, "Export as Markdown");
         app.wait_for(
             "text:export-state:text:md:assistant|toast:info:Exported Markdown to /tmp/out.md",
         )
@@ -401,10 +414,7 @@ mod tests {
 
         // RoomMessageRow (context-menu only entrypoint): copy as image completes after popup closes.
         app.right_click("text:/Room one two three/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Copy as image]").unwrap();
-        app.press("role:menuitem[Copy as image]").unwrap();
+        select_export_action(&mut app, "Copy as image");
         app.wait_for(
             "text:export-state:image:copy:room:truncated=false|toast:info:Copied message as image.",
         )
@@ -412,20 +422,14 @@ mod tests {
 
         // BotReply: truncated copy & save image exports both surface warning toasts.
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Copy as image]").unwrap();
-        app.press("role:menuitem[Copy as image]").unwrap();
+        select_export_action(&mut app, "Copy as image");
         app.wait_for(
             "text:export-state:image:copy:bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
         )
         .unwrap();
 
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Save as image]").unwrap();
-        app.press("role:menuitem[Save as image]").unwrap();
+        select_export_action(&mut app, "Save as image");
         app.wait_for(
             "text:export-state:image:save:bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
         )
@@ -502,7 +506,7 @@ mod tests {
         app.wait_for("text:/Room one two three/").unwrap();
         app.wait_for("text:/Bot apple banana/").unwrap();
         app.wait_for(
-            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|history=none|prompt=none",
+            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|reloads=0|system=none|lang=none|history=none|prompt=none",
         )
         .unwrap();
 
@@ -515,7 +519,7 @@ mod tests {
         );
         app.press_key("escape").unwrap();
 
-        // Drag-selecting text in MessageRow exposes Quick Q&A and opens QuickQuestionPanel with quoted context.
+        // Drag-selecting text in MessageRow exposes Quick Q&A and auto-submits the selection directly.
         app.drag(
             "text:/Alpha beta gamma/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -527,16 +531,31 @@ mod tests {
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
 
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Ask about the selected text…").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:Ask a follow-up").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=true\\|closes=0\\|staleCancelled=false\\|samples=1\\|reloads=0\\|system=selection\\|lang=en/")
+            .unwrap();
+
+        // Hot-reloading the plugin (fresh activate() instance remounting with preserved panel.params)
+        // must never re-submit the already-consumed selection request.
+        app.press("role:button[Hot reload Quick Q&A]").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=1/").unwrap();
         assert!(
             app.screen()
-                .matches("text:/quick-qa:enabled=true\\|open=true\\|closes=0/")
+                .matches("text:/samples=1\\|reloads=1/")
                 .unwrap(),
-            "Quick Q&A panel must open through QuickQaTool.openFromSelection"
+            "hot-reloading with preserved panel.params must not trigger a duplicate sample"
+        );
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "selection Quick Q&A must auto-submit instead of staging a pending quote banner"
+        );
+        assert!(
+            !app.screen().matches("text:/prompt=> /").unwrap(),
+            "selection auto-submit must send the selected text cleanly without blockquote/template prefix"
         );
 
-        // From-selection panel menu must offer Close (not Back), and clearing the quote removes the banner.
+        // From-selection panel menu must offer Close (not Back).
         app.press("role:button[Launcher actions]").unwrap();
         app.wait_for("role:menuitem[Close]").unwrap();
         assert!(
@@ -545,15 +564,13 @@ mod tests {
         );
         app.press_key("escape").unwrap();
 
-        app.press("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Quick question").unwrap();
-        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
-        // Escape in fromSelection mode invokes input.close() directly.
+        // Escape in fromSelection mode invokes input.close() directly once streaming finishes.
         app.press_key("escape").unwrap();
         app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=1/")
             .unwrap();
 
-        // Selecting text in RoomMessageRow opens Quick Q&A, submits with quoted context, clears quote, and streams answer.
+        // Selecting text in RoomMessageRow auto-submits with the selection system prompt,
+        // and the follow-up input remains usable with the default system prompt.
         app.drag(
             "text:/Room one two three/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -563,28 +580,23 @@ mod tests {
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("text:/samples=2\\|reloads=1\\|system=selection/")
+            .unwrap();
 
-        app.type_text("text:Ask about the selected text…", "What is this?")
+        app.type_text("text:Ask a follow-up", "What is this?")
             .unwrap();
         app.press_key("enter").unwrap();
-        app.wait_for("text:/Quick answer:/").unwrap();
         app.wait_for("text:What is this?").unwrap();
-        assert!(
-            !app.screen().matches("role:button[Remove quote]").unwrap(),
-            "pending quote must clear after submitting the quick question"
-        );
-        assert!(
-            app.screen()
-                .matches("text:/prompt=> .+\\|\\|What is this\\?/")
-                .unwrap(),
-            "submitted prompt must use language-neutral Markdown blockquote + question"
-        );
-        // Switching to QuickQaTool's history scope must surface the saved turn with a compact quote detail.
-        app.press("role:button[Show QA history]").unwrap();
-        app.wait_for("text:/history=What is this\\?::.+/").unwrap();
+        app.wait_for("text:/samples=3\\|reloads=1\\|system=default.*\\|prompt=What is this\\?/")
+            .unwrap();
 
-        // Selecting text in BotReply also triggers Quick Q&A cleanly and closes via Close menu item.
+        // Switching to QuickQaTool's history scope must surface the saved selection turn.
+        app.press("role:button[Show QA history]").unwrap();
+        app.wait_for("text:/history=[^|]+::/").unwrap();
+
+        // Switching runtime UI locale via currentLocale.set('zh-CN') updates the emitted
+        // selection system prompt language instruction dynamically.
+        app.press("role:button[Switch locale zh-CN]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -592,9 +604,11 @@ mod tests {
         )
         .unwrap();
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
-        app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("role:menuitem[快问快答]").unwrap();
+        app.press("role:menuitem[快问快答]").unwrap();
+        app.wait_for("text:/samples=4\\|reloads=1\\|system=selection\\|lang=zh-CN/")
+            .unwrap();
+        app.press("role:button[Switch locale en]").unwrap();
         app.press("role:button[Launcher actions]").unwrap();
         app.wait_for("role:menuitem[Close]").unwrap();
         app.press("role:menuitem[Close]").unwrap();
@@ -628,23 +642,9 @@ mod tests {
         app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=0/")
             .unwrap();
 
-        // 1. Consecutive selection replacement before submit must remount the panel, clear unsent draft,
-        // and replace pendingQuote cleanly without stale cleanup wiping the newer quote.
-        app.hover("text:/Alpha beta gamma/").unwrap();
-        app.drag(
-            "text:/Alpha beta gamma/",
-            nsh_core::Point::new(px(120.0), px(0.0)),
-            nsh_testing::DragOptions::default(),
-        )
-        .unwrap();
-        app.right_click("text:/Alpha beta gamma/").unwrap();
-        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
-        app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.type_text("text:Ask about the selected text…", "unsent draft")
-            .unwrap();
-        app.wait_for("text:unsent draft").unwrap();
-
+        // 1. Start a slow selection auto-submit stream and type an unsent follow-up draft.
+        app.press("role:button[Arm slow stream]").unwrap();
+        app.hover("text:/Room one two three/").unwrap();
         app.drag(
             "text:/Room one two three/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -654,21 +654,13 @@ mod tests {
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Ask about the selected text…").unwrap();
-        assert!(
-            !app.screen().matches("text:unsent draft").unwrap(),
-            "re-opening Quick Q&A with a new selection must reset unsent draft"
-        );
+        app.wait_for("text:/Stale streaming partial/").unwrap();
+        app.type_text("text:Ask a follow-up", "unsent draft")
+            .unwrap();
+        app.wait_for("text:unsent draft").unwrap();
+
         // 2. Retriggering Quick Q&A mid-stream:
         //    a) If openPanel is rejected (e.g. launcher conversation refuses to close), active stream is NOT reset.
-        //    b) Once openPanel commits, mounting QuickQaPanelView resets the stale run, blocks late chunks,
-        //       and lets the fresh selection submit immediately in a new thread.
-        app.type_text("text:Ask about the selected text…", "Slow question")
-            .unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:/Stale streaming partial/").unwrap();
-
         app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
@@ -690,6 +682,8 @@ mod tests {
             "active quick-qa transcript must remain intact when openPanel is rejected"
         );
 
+        //    b) Once openPanel commits, mounting QuickQaPanelView aborts the stale run, clears unsent draft,
+        //       auto-submits the fresh selection cleanly, and drops any late chunks from the superseded stream.
         app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
@@ -700,16 +694,17 @@ mod tests {
         app.right_click("text:/Bot apple banana/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
         app.wait_for("text:/staleCancelled=true/").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=0\\|system=selection/")
+            .unwrap();
+        assert!(
+            !app.screen().matches("text:unsent draft").unwrap(),
+            "re-opening Quick Q&A with a new selection must reset unsent follow-up draft"
+        );
 
         // Force the superseded stream to emit late progress + finished events: it must not resurrect.
         app.press("role:button[Release stale stream]").unwrap();
-        app.type_text("text:Ask about the selected text…", "Fresh question?")
-            .unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:/Quick answer:/").unwrap();
-        app.wait_for("text:Fresh question?").unwrap();
         assert!(
             !app.screen().matches("text:/STALE_RESURRECTED/").unwrap(),
             "late events from a cancelled quick-qa run must never overwrite the new thread"
@@ -722,7 +717,7 @@ mod tests {
         );
         assert!(
             app.screen().matches("text:/samples=1/").unwrap(),
-            "fresh question must complete cleanly as a single new sample"
+            "fresh selection must complete cleanly as a single new sample"
         );
     }
 
@@ -736,10 +731,7 @@ mod tests {
 
         // Enter multi-select from the 2nd message (userRow), then check the 1st (assistantRow).
         app.right_click("text:/User first second/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        select_export_action(&mut app, "Select messages");
 
         app.wait_for("text:1 message selected").unwrap();
         app.wait_for("role:button[Export as Markdown]").unwrap();
@@ -779,10 +771,7 @@ mod tests {
         // Enter multi-select from Room agent message and trigger a cancelled save dialog:
         // selection mode and selection count must stay preserved.
         app.right_click("text:/mercury venus earth/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
 
         app.press("role:button[Export as plain text]").unwrap();
@@ -805,10 +794,7 @@ mod tests {
 
         // BotReply entrypoint enters multi-select and Cancel exits cleanly.
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
         app.press("role:button[Cancel]").unwrap();
         assert!(
@@ -872,10 +858,9 @@ mod tests {
             "successful batch Copy image must exit multi-select mode"
         );
 
-        // Enter via Export button again and run batch Save image with truncated warning toast.
-        app.press("role:button[Export] >> nth=0").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        // Enter via assistant More -> Export submenu and run batch Save image with truncated warning toast.
+        app.press("role:button[More] >> nth=0").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
         app.press("role:button[Select message] >> nth=3").unwrap();
         app.wait_for("text:2 messages selected").unwrap();
@@ -978,10 +963,7 @@ mod tests {
         // pane so pressing Escape immediately exits multi-select and restores hover Export buttons.
         app.press("role:button[Focus sibling pane]").unwrap();
         app.right_click("text:/User first second/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
 
         app.press_key("escape").unwrap();
@@ -1121,6 +1103,11 @@ mod tests {
             Some("https://apache.org/licenses/LICENSE-2.0")
         );
 
+        app.wait_for_gone(
+            "role:menuitem[Copy link]",
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
         app.right_click("role:link[Blank Source Link]").unwrap();
         assert!(
             !app.screen().matches("role:menuitem[Copy link]").unwrap(),
@@ -1279,23 +1266,27 @@ mod tests {
             "SelectionToolbar must omit Ask beside during an active Bot turn"
         );
 
-        // Quoting from the active Bot turn puts the quote into DraftQuotes, whose Ask beside
-        // button must stay hidden rather than falling back to the earlier finished turn t0.
         app.press("role:button[Quote]").unwrap();
         app.wait_for("role:button[Remove quote]").unwrap();
         assert!(
             !app.screen().matches("role:button[Ask beside]").unwrap(),
-            "DraftQuotes Ask beside must stay disabled while quoting from an active Bot turn"
+            "Ask beside must stay hidden while quoting from an active Bot turn"
         );
 
-        // Finishing the active turn restores Ask beside on both BotReply and DraftQuotes,
-        // and DraftQuotes Ask beside anchors to the newly finished turn t1 (fact bf2), not t0.
         app.press("role:button[Toggle bot active turn]").unwrap();
         app.wait_for("text:/active=false/").unwrap();
-        app.wait_for("role:button[Ask beside] >> nth=1").unwrap();
-        app.press("role:button[Ask beside] >> nth=1").unwrap();
-        app.wait_for("text:bot-side:draft-ask:bf2|opened=side-unmatched|active=false")
-            .unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=0").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Ask beside] >> nth=1")
+                .unwrap(),
+            "DraftQuotes must not render an Ask beside button"
+        );
+        app.press("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "Remove quote in DraftQuotes must still clear the draft quote"
+        );
     }
 
     #[test]
@@ -1328,9 +1319,6 @@ mod tests {
             .unwrap();
         app.press_key("escape").unwrap();
 
-        // 2. When an active Bot turn is quoted into DraftQuotes, Ask beside must hide consistently
-        //    across assistantRow (FinalActions footer + context menu + SelectionToolbar), BotReply,
-        //    and DraftQuotes, then return once the active turn finishes.
         app.press("role:button[Toggle bot active turn]").unwrap();
         app.wait_for("text:/active=true/").unwrap();
         app.drag(
@@ -1345,7 +1333,7 @@ mod tests {
 
         assert!(
             !app.screen().matches("role:button[Ask beside]").unwrap(),
-            "running draft quote must hide Ask beside across FinalActions, BotReply, and DraftQuotes"
+            "running draft quote must hide Ask beside across FinalActions and BotReply"
         );
         app.right_click("text:/Alpha beta gamma/").unwrap();
         assert!(
@@ -1366,10 +1354,20 @@ mod tests {
             "running draft quote must hide Ask beside in MessageRow SelectionToolbar"
         );
 
-        // Finishing the active turn restores Ask beside across all three surfaces.
         app.press("role:button[Toggle bot active turn]").unwrap();
         app.wait_for("text:/active=false/").unwrap();
-        app.wait_for("role:button[Ask beside] >> nth=2").unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=1").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Ask beside] >> nth=2")
+                .unwrap(),
+            "DraftQuotes must not render an Ask beside button"
+        );
+        app.press("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "Remove quote in DraftQuotes must remain functional"
+        );
     }
 
     #[test]
@@ -1508,5 +1506,144 @@ mod tests {
         app.set_environment("resume active", |e| e.lifecycle = Lifecycle::Active)
             .unwrap();
         app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
+    }
+
+    #[test]
+    fn reply_footer_timestamps_render_for_assistant_and_bot_without_duplicates() {
+        use nsh_core::platform::{Environment, HourCycle, Idiom, LocaleSettings, Os, TimeZone};
+        use std::time::{Duration, SystemTime};
+
+        let dec_12_2000z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_105_600);
+        let mut locale_settings = LocaleSettings::default();
+        locale_settings.time_zone = TimeZone::UTC;
+        locale_settings.hour_cycle = HourCycle::H23;
+        // Tall viewport keeps all fixture rows unclipped so scoped assertions inspect every branch.
+        let mut app = start_export_fixture(
+            "reply-footer-timestamp.tsx",
+            (800.0, 1800.0),
+            Some(nsh_engine::Clock::manual(dec_12_2000z)),
+            Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                locale_settings,
+                ..Environment::default()
+            },
+        );
+
+        app.wait_for("id:msg-desktop >> text:19:30").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-desktop >> text:19:30 >> nth=1")
+                .unwrap(),
+            "desktop assistant timestamp should appear once"
+        );
+
+        app.wait_for("id:msg-quick >> text:19:31 · quick-model · 1.2s")
+            .unwrap();
+
+        app.wait_for("id:msg-compact >> text:19:32").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-compact >> text:19:32 >> nth=1")
+                .unwrap(),
+            "compact assistant reply must not render duplicate timestamps"
+        );
+
+        // Streaming live row has actionRow open via hasSources, yet must withhold timestamp until finalOutput.
+        app.wait_for("id:msg-streaming >> text:Streaming assistant answer")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-streaming >> text:19:33")
+                .unwrap(),
+            "streaming assistant row must not display a footer timestamp before completion"
+        );
+
+        app.wait_for("id:msg-invalid-ts >> text:only-model · 0.8s")
+            .unwrap();
+
+        app.wait_for("id:msg-local-quick >> text:19:39 · 0.4s · local-model")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-local-quick >> text:/19:39/ >> nth=1")
+                .unwrap(),
+            "localQuickReply must not render duplicate timestamps"
+        );
+
+        app.wait_for("id:bot-text >> text:19:34").unwrap();
+        app.wait_for("id:bot-text >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-text >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-text >> role:button[Ask beside]")
+            .unwrap();
+
+        app.wait_for("id:bot-attachment >> text:19:35").unwrap();
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-attachment >> role:button[{action}]"))
+                    .unwrap(),
+                "attachment-only BotReply must not expose {action}"
+            );
+        }
+
+        app.wait_for("id:bot-choice >> text:19:36").unwrap();
+        app.wait_for("id:bot-choice >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-choice >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-choice >> role:button[Ask beside]")
+            .unwrap();
+
+        app.wait_for("id:bot-discovery >> text:Proactive discovery")
+            .unwrap();
+        app.wait_for("id:bot-discovery >> text:19:40").unwrap();
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-discovery >> role:button[{action}]"))
+                    .unwrap(),
+                "discovery-only BotReply must not expose {action}"
+            );
+        }
+
+        assert!(
+            !app.screen().matches("id:bot-empty >> text:19:37").unwrap(),
+            "empty BotReply must not render a footer timestamp"
+        );
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-empty >> role:button[{action}]"))
+                    .unwrap(),
+                "empty BotReply must not expose {action}"
+            );
+        }
+
+        app.wait_for("id:bot-invalid-ts >> text:Bot invalid timestamp reply")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Ask beside]")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:bot-invalid-ts >> text:/NaN|Invalid Date/")
+                .unwrap(),
+            "invalid BotReply timestamp must not render NaN or Invalid Date"
+        );
+
+        app.wait_for("id:bot-compact >> text:19:38 · 0.5s · bot-model")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:bot-compact >> text:/19:38/ >> nth=1")
+                .unwrap(),
+            "compact BotReply must not render duplicate timestamps"
+        );
     }
 }

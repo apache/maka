@@ -157,6 +157,21 @@ export function isReplyWithActions(
   );
 }
 
+export function recentReplyTarget(ordinal: number) {
+  let lastKey: string | undefined;
+  return (chunks: readonly AgentHistoryChunk[]) => {
+    for (let i = chunks.length - 1; i >= 0; i--) {
+      const chunk = chunks[i]!;
+      if (!isReplyWithActions(chunk) || !chunk.totalBytes) continue;
+      const key = historyRowKey(chunk.position);
+      if (key === lastKey) continue;
+      lastKey = key;
+      if (--ordinal === 0) return chunk.position;
+    }
+    return null;
+  };
+}
+
 export function modelPartRowId({ stepId, attemptId, ordinal }: NonNullable<Row['modelPart']>) {
   return `model/${stepId}/${attemptId}/${ordinal}`;
 }
@@ -174,8 +189,64 @@ export function stableRowId(
   throw new Error('Transcript row has neither a source address nor a live message identity.');
 }
 
+function roomOrigin(origin: MessageOrigin | null | undefined): boolean {
+  return origin?.kind === 'room' || origin?.kind === 'room_space';
+}
+
 export function activityMessage(origin: MessageOrigin | null | undefined): boolean {
-  return origin?.kind === 'automation' || senderSession(origin) !== null;
+  return (
+    roomOrigin(origin) ||
+    origin?.kind === 'automation' ||
+    origin?.kind === 'discovery' ||
+    senderSession(origin) !== null
+  );
+}
+
+type ChatRow = Pick<Row, 'role' | 'field' | 'origin' | 'turnId' | 'position' | 'work'>;
+
+function chatInput(row: ChatRow) {
+  if ((row.role !== 'user' || row.field !== 'body') && !(row.work && row.origin)) return;
+  if (!roomOrigin(row.origin)) return 'visible';
+  return row.work && row.position?.kind === 'live' ? 'folded' : 'room';
+}
+
+export function roomTurnNeedsBackfill(rows: readonly ChatRow[] | undefined) {
+  if (!rows) return false;
+  let room = false;
+  for (const row of rows) {
+    const input = chatInput(row);
+    if (input === 'visible') return false;
+    if (input) room = true;
+  }
+  return room;
+}
+
+export function roomOnlyTurns(rows: Iterable<ChatRow>): Set<string> {
+  const room = new Set<string>();
+  const visible = new Set<string>();
+  for (const row of rows) {
+    const input = chatInput(row);
+    if (!input) continue;
+    const key = historyTurnKey(row);
+    if (key === undefined) continue;
+    if (input === 'room') room.add(key);
+    else visible.add(key);
+  }
+  for (const key of visible) room.delete(key);
+  return room;
+}
+
+export function chatTurnVisibility(rows: readonly ChatRow[] | undefined) {
+  if (!rows) return 'unknown';
+  let room = false;
+  let content = false;
+  for (const row of rows) {
+    const input = chatInput(row);
+    if (input === 'visible' || input === 'folded') return 'visible';
+    if (input === 'room') room = true;
+    if (row.role !== 'compaction') content = true;
+  }
+  return room ? 'room' : content ? 'visible' : 'unknown';
 }
 
 /** Expanded rows can come from a newer read than the surrounding window. */
@@ -189,6 +260,7 @@ export function historyRowThrough(
 export function historyFollowTail(
   rows: readonly Row[],
   view: 'chat' | 'conversation' = 'chat',
+  botChat = false,
 ): Row | undefined {
   if (view === 'conversation') return rows.at(-1);
   return rows.findLast(
@@ -200,7 +272,7 @@ export function historyFollowTail(
         (row.role === 'assistant' ||
           row.role === 'failure' ||
           row.role === 'compaction' ||
-          (row.role === 'user' && !activityMessage(row.origin)))),
+          (row.role === 'user' && (botChat || !activityMessage(row.origin))))),
   );
 }
 
@@ -228,7 +300,14 @@ export function historyFollowPosition(
   };
   for (const row of live) if (!row.preview && row.closedAt != null) consider(row.startSequence);
   for (const sequence of closedStarts) consider(sequence);
-  if (start !== undefined) return { kind: 'event', sequence: start };
+  const tailSequence =
+    last?.work?.end.position.kind === 'live'
+      ? last.work.end.position.sequence
+      : last?.position?.kind === 'live'
+        ? last.position.sequence
+        : undefined;
+  if (last && start !== undefined && (tailSequence === undefined || start <= tailSequence))
+    return { kind: 'event', sequence: start };
   if (last?.work) return { kind: 'after', cursor: last.work.end };
   return last
     ? {
@@ -261,7 +340,7 @@ export function openingUserMessage(
 
 /** Whether the user wrote this message, rather than the Host generating it (a scheduled execution). */
 export function userAuthored(row: Row): boolean {
-  return row.origin === undefined;
+  return !row.work && row.origin === undefined;
 }
 
 /** Whether replaying the displayed text retains all material in the original user input. */
@@ -303,14 +382,26 @@ export function messageBytes(text: string): number {
 }
 
 // History windows can contain tails or gaps; previews are assembled from byte zero.
-export function hasTextPrefix(row: Row): boolean {
-  if (!row.fragments) return row.prefix === true;
+function prefixBytes(row: Row): number | null {
+  if (!row.fragments?.length || row.totalBytes === undefined) return null;
   let offset = 0;
   for (const fragment of row.fragments) {
-    if (fragment.offset !== offset) return false;
+    if (fragment.offset !== offset) return null;
     offset += messageBytes(fragment.text);
   }
-  return row.fragments.length > 0 && row.totalBytes !== undefined && offset <= row.totalBytes;
+  return offset <= row.totalBytes ? offset : null;
+}
+
+export function hasTextPrefix(row: Row): boolean {
+  return row.fragments ? prefixBytes(row) !== null : row.prefix === true;
+}
+
+export function hasCompleteBody(row: Row): boolean {
+  if (row.fragments) return prefixBytes(row) === row.totalBytes;
+  return (
+    row.prefix === true &&
+    (row.totalBytes === undefined || messageBytes(row.text) === row.totalBytes)
+  );
 }
 
 export function historyMetadata(
@@ -404,6 +495,12 @@ export function applyWorkTailThought(
       },
     },
   };
+}
+
+/** Advance a tail WorkGroup's checked metadata fence after a confirmed empty/tailThought follow. */
+export function advanceWorkMetadataThrough(row: Row, through: number): Row {
+  if (!row.work || (row.metadataThrough != null && row.metadataThrough >= through)) return row;
+  return { ...row, metadataThrough: through };
 }
 
 /** Return the next `after` cursor for an open steps window at tail, catching up stale thoughts before `window.last`. */
@@ -633,6 +730,7 @@ export class HistoryRows {
       if (
         row.role === 'user' &&
         row.field === 'body' &&
+        !row.work &&
         row.position &&
         row.fragments?.[0]?.offset === 0
       )

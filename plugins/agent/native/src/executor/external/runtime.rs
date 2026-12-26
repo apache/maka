@@ -20,6 +20,7 @@
 use super::*;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use maka_process::isolated::TaskOwner;
+use std::ffi::OsString;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
@@ -336,23 +337,12 @@ impl ResolvedCommand<'_> {
     }
 
     pub fn command(&self, cwd: &str) -> maka_process::Command {
-        self.command_with_defaults(cwd, &[])
-    }
-
-    pub fn command_with_defaults(
-        &self,
-        cwd: &str,
-        defaults: &[(&str, &str)],
-    ) -> maka_process::Command {
         let mut command = maka_process::Command::new(&self.executable, cwd);
         for arg in &self.prefix_args {
             command.arg(arg);
         }
         for arg in &self.configuration.args {
             command.arg(arg);
-        }
-        for &(key, value) in defaults {
-            command.env(key, value);
         }
         for (key, value) in &self.configuration.env {
             command.env(key, value);
@@ -366,21 +356,32 @@ enum Candidate {
     Batch(PathBuf),
 }
 
-fn configured_search_path(config: &NativeCommand) -> Option<std::ffi::OsString> {
-    #[cfg(windows)]
-    let configured_path = config
-        .env
+pub(super) fn configured_env(
+    config: &NativeCommand,
+    names: &[&str],
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> Option<OsString> {
+    names
         .iter()
-        .rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-        .map(|(_, value)| value);
-    #[cfg(not(windows))]
-    let configured_path = config.env.get("PATH");
-    configured_path
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"))
+        .find_map(|name| {
+            #[cfg(windows)]
+            let configured = config
+                .env
+                .iter()
+                .rfind(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value);
+            #[cfg(not(windows))]
+            let configured = config.env.get(*name);
+            configured.map(OsString::from)
+        })
+        .or_else(|| names.iter().find_map(|name| inherited(name)))
 }
 
-pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
+fn configured_search_path(config: &NativeCommand) -> Option<OsString> {
+    configured_env(config, &["PATH"], |name| std::env::var_os(name))
+}
+
+fn candidate_paths(config: &NativeCommand, cwd: &str) -> Vec<Candidate> {
     let executable = std::path::Path::new(&config.executable);
     let mut candidates = Vec::new();
     let mut push_candidate = |path: PathBuf| {
@@ -425,7 +426,7 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
         add_candidates(std::path::Path::new(cwd).join(executable));
     } else {
         let Some(search) = configured_search_path(config) else {
-            return Resolution::Missing;
+            return candidates;
         };
         for directory in std::env::split_paths(&search) {
             if directory.as_os_str().is_empty() {
@@ -439,6 +440,66 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
             add_candidates(directory.join(executable));
         }
     }
+    candidates
+}
+
+async fn executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) struct Located {
+    pub(super) launcher: PathBuf,
+    pub(super) identity: PathBuf,
+}
+
+pub(super) async fn locate(config: &NativeCommand, cwd: &str) -> Option<Located> {
+    for candidate in candidate_paths(config, cwd) {
+        match candidate {
+            Candidate::Native(executable) => {
+                if executable_file(&executable).await {
+                    return Some(Located {
+                        identity: executable.clone(),
+                        launcher: executable,
+                    });
+                }
+            }
+            #[cfg(windows)]
+            Candidate::Batch(executable) => {
+                if !tokio::fs::metadata(&executable)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    continue;
+                }
+                if let Some((unwrapped, _, shim_target)) =
+                    unwrap_windows_cmd_shim(&executable, config, cwd).await
+                {
+                    return Some(Located {
+                        identity: shim_target.unwrap_or(unwrapped),
+                        launcher: executable,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
+    let candidates = candidate_paths(config, cwd);
     resolve_candidates(config, cwd, candidates).await
 }
 
@@ -454,24 +515,15 @@ async fn resolve_candidates<'a>(
     for candidate in candidates {
         match candidate {
             Candidate::Native(executable) => {
-                if let Ok(metadata) = tokio::fs::metadata(&executable).await {
-                    if !metadata.is_file() {
-                        continue;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if metadata.permissions().mode() & 0o111 == 0 {
-                            continue;
-                        }
-                    }
-                    return Resolution::Native(ResolvedCommand {
-                        executable,
-                        prefix_args: Vec::new(),
-                        shim_target: None,
-                        configuration: config,
-                    });
+                if !executable_file(&executable).await {
+                    continue;
                 }
+                return Resolution::Native(ResolvedCommand {
+                    executable,
+                    prefix_args: Vec::new(),
+                    shim_target: None,
+                    configuration: config,
+                });
             }
             #[cfg(windows)]
             Candidate::Batch(executable) => {
@@ -594,11 +646,77 @@ pub(super) async fn command(
     Ok(resolve(config, cwd).await.require()?.command(cwd))
 }
 
+fn codex_no_proxy(mut exclusions: OsString) -> OsString {
+    if exclusions
+        .to_string_lossy()
+        .split(',')
+        .any(|entry| matches!(entry.trim(), "*" | "127.0.0.1"))
+    {
+        return exclusions;
+    }
+    if !exclusions.is_empty() {
+        exclusions.push(",");
+    }
+    exclusions.push("127.0.0.1");
+    exclusions
+}
+
+fn codex_proxy_env(
+    config: &NativeCommand,
+    inherited: impl Fn(&str) -> Option<OsString>,
+    system_bypass: Option<&str>,
+) -> Option<[(&'static str, OsString); 2]> {
+    let env = |names: &[&str]| configured_env(config, names, &inherited);
+    if system_bypass.is_none()
+        && ![
+            ["HTTP_PROXY", "http_proxy"],
+            ["HTTPS_PROXY", "https_proxy"],
+            ["ALL_PROXY", "all_proxy"],
+        ]
+        .iter()
+        .any(|names| env(names).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let exclusions = env(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+    // A nonempty NO_PROXY suppresses hyper-util's Windows ProxyOverride lookup.
+    let exclusions = if exclusions.is_empty() {
+        system_bypass
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.strip_prefix("*.").unwrap_or(entry))
+            .collect::<Vec<_>>()
+            .join(",")
+            .into()
+    } else {
+        exclusions
+    };
+    let value = codex_no_proxy(exclusions);
+    Some([("no_proxy", value.clone()), ("NO_PROXY", value)])
+}
+
 async fn foreground_codex(
     config: &NativeCommand,
     cwd: &str,
 ) -> Result<maka_process::Command, Error> {
     let mut command = command(config, cwd).await?;
+    #[cfg(windows)]
+    let system_bypass = maka_network::Policy::windows_proxy_bypass()
+        .await
+        .map_err(|e| Error::Provider(e.to_string()))?;
+    #[cfg(not(windows))]
+    let system_bypass: Option<String> = None;
+    if let Some(overrides) = codex_proxy_env(
+        config,
+        |name| std::env::var_os(name),
+        system_bypass.as_deref(),
+    ) {
+        for (name, value) in overrides {
+            command.env(name, value);
+        }
+    }
     command.args(["app-server", "--listen", "stdio://"]);
     Ok(command)
 }
@@ -633,7 +751,7 @@ impl DeferredHistory {
 )]
 pub(super) async fn execute(
     runtime: ExternalRuntime,
-    external: &External,
+    external: &Arc<External>,
     cwd: &str,
     request: Value,
     journal: &mut journal::ProtocolSession,
@@ -643,6 +761,7 @@ pub(super) async fn execute(
     deferred_history: Option<DeferredHistory>,
     owner: TaskOwner,
 ) -> Result<Outcome, Error> {
+    let is_antigravity = runtime == ExternalRuntime::Native(NativeRuntime::Antigravity);
     let observation = journal.observation();
     let stopped = CancellationToken::new();
     let done = CancellationToken::new();
@@ -666,6 +785,13 @@ pub(super) async fn execute(
         result
     };
     let ((), result) = tokio::join!(biased; monitor, work);
+    if is_antigravity
+        && matches!(result, Ok(Outcome::Completed { .. }))
+        && !observation.raw.is_cancelled()
+        && !observation.retired.is_cancelled()
+    {
+        external.maybe_update_antigravity(cwd);
+    }
     result
 }
 #[expect(
@@ -761,6 +887,7 @@ async fn execute_observed(
                             output,
                             bridge,
                             steering,
+                            maka_section: external.codex_maka_section.clone(),
                         },
                     )
                     .await
@@ -948,6 +1075,12 @@ impl From<RpcError> for Error {
     }
 }
 
+pub(super) enum OptionalRpc {
+    Ok(Value),
+    Rejected(String),
+    TimedOut,
+}
+
 pub(super) struct Pipe {
     wire: Wire,
     next_id: u64,
@@ -955,6 +1088,7 @@ pub(super) struct Pipe {
     parsing: Option<BoxFuture<'static, Result<Value, Error>>>,
     encoding: Option<BoxFuture<'static, Result<String, Error>>>,
     events: std::collections::VecDeque<(Value, usize)>,
+    ignored_responses: std::collections::BTreeSet<u64>,
     pub(super) setup_usage: Option<Value>,
     pub cancellation: CancellationToken,
     pub retired: CancellationToken,
@@ -984,11 +1118,43 @@ impl Pipe {
             parsing: None,
             encoding: None,
             events: Default::default(),
+            ignored_responses: Default::default(),
             setup_usage: None,
             cancellation: stop.clone(),
             retired: observation.retired.clone(),
             stop,
             observation: Some(observation),
+            exited: CancellationToken::new(),
+            failed,
+            watch_failed: CancellationToken::new(),
+            exit_deadline: None,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn duplex(
+        input: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        reader: BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+        stop: CancellationToken,
+        retired: CancellationToken,
+        failed: CancellationToken,
+    ) -> Self {
+        Self {
+            wire: Wire::Lines {
+                input,
+                reader,
+                buffer: Vec::new(),
+            },
+            next_id: 0,
+            line_bytes: 0,
+            parsing: None,
+            encoding: None,
+            events: Default::default(),
+            ignored_responses: Default::default(),
+            setup_usage: None,
+            cancellation: stop.clone(),
+            retired,
+            stop,
+            observation: None,
             exited: CancellationToken::new(),
             failed,
             watch_failed: CancellationToken::new(),
@@ -1096,7 +1262,16 @@ impl Pipe {
                 () = failed.cancelled() => return Err(Error::Unknown),
                 () = watch_failed.cancelled() => return Err(Error::Unknown),
                 () = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => return Err(Error::Unknown),
-                value = self.line() => return value,
+                value = self.line() => {
+                    let value = value?;
+                    if value.get("method").is_none()
+                        && let Some(id) = value.get("id").and_then(Value::as_u64)
+                        && self.ignored_responses.remove(&id)
+                    {
+                        continue;
+                    }
+                    return Ok(value);
+                }
                 () = exited.cancelled(), if deadline.is_none() => {},
             }
         }
@@ -1135,6 +1310,50 @@ impl Pipe {
     }
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.request_with(method, params, |_| {}).await
+    }
+    pub async fn request_optional(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<OptionalRpc, Error> {
+        let id = self.begin(method, params).await?;
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            let value = tokio::select! {
+                biased;
+                value = self.next_wire() => value?,
+                () = &mut deadline => {
+                    self.ignored_responses.insert(id);
+                    return Ok(OptionalRpc::TimedOut);
+                }
+            };
+            if value.get("id").and_then(Value::as_u64) == Some(id) && value.get("method").is_none()
+            {
+                if value.get("error").is_some() {
+                    let code = value
+                        .pointer("/error/code")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| Error::Invalid("Native RPC rejection has no code".into()))?;
+                    let reason = string(&value, "/error/message")?;
+                    return Ok(OptionalRpc::Rejected(format!(
+                        "Native {method} rejected ({code}): {reason}"
+                    )));
+                }
+                return value
+                    .get("result")
+                    .cloned()
+                    .map(OptionalRpc::Ok)
+                    .ok_or_else(|| Error::Invalid("Native RPC has no result".into()));
+            }
+            if value.get("method").is_some() && value.get("id").is_some() {
+                return self.unsupported(value).await;
+            }
+            if value["method"] == "thread/tokenUsage/updated" {
+                self.setup_usage = Some(value);
+            }
+        }
     }
     pub async fn request_with(
         &mut self,
@@ -1419,6 +1638,7 @@ async fn pipe_owned<P: PipeProtocol<Output = Outcome>>(
                 parsing: None,
                 encoding: None,
                 events: Default::default(),
+                ignored_responses: Default::default(),
                 setup_usage: None,
                 cancellation: cancellation.clone(),
                 retired: retired.clone(),
@@ -1662,6 +1882,7 @@ async fn pipe_unowned<P: PipeProtocol>(
                     parsing: None,
                     encoding: None,
                     events: Default::default(),
+                    ignored_responses: Default::default(),
                     setup_usage: None,
                     cancellation,
                     retired: retired.clone(),
@@ -1766,6 +1987,75 @@ pub(super) fn string<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, Err
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::Invalid(format!("Native response missing {pointer}")))
+}
+
+#[test]
+fn codex_preserves_proxy_exclusions_and_bypasses_host_mcp_idempotently() {
+    for (original, expected) in [
+        ("", "127.0.0.1"),
+        ("example.org,10.0.0.0/8", "example.org,10.0.0.0/8,127.0.0.1"),
+        ("127.0.0.10", "127.0.0.10,127.0.0.1"),
+        ("example.org, 127.0.0.1 ", "example.org, 127.0.0.1 "),
+        ("*", "*"),
+    ] {
+        let exclusions = codex_no_proxy(original.into());
+        assert_eq!(exclusions, expected);
+        assert_eq!(codex_no_proxy(exclusions), expected);
+    }
+}
+
+#[test]
+fn codex_proxy_exclusions_follow_command_precedence_and_sync_both_spellings() {
+    let mut config = NativeCommand {
+        executable: "codex".into(),
+        args: vec![],
+        env: Default::default(),
+    };
+    let inherited = |key: &str| match key {
+        "http_proxy" => Some("http://proxy.test".into()),
+        "NO_PROXY" => Some("host.test".into()),
+        _ => None,
+    };
+    let both = |value: &str| {
+        Some([
+            ("no_proxy", OsString::from(value)),
+            ("NO_PROXY", value.into()),
+        ])
+    };
+    assert_eq!(codex_proxy_env(&config, |_| None, None), None);
+    assert_eq!(
+        codex_proxy_env(&config, inherited, None),
+        both("host.test,127.0.0.1")
+    );
+    config.env.insert("no_proxy".into(), "command.test".into());
+    assert_eq!(
+        codex_proxy_env(&config, inherited, Some("system.test")),
+        both("command.test,127.0.0.1")
+    );
+    config.env.insert("no_proxy".into(), String::new());
+    assert_eq!(codex_proxy_env(&config, inherited, None), both("127.0.0.1"));
+    let bypass = " localhost; *.corp.internal ;127.*;10.*;192.168.*;;<local>";
+    assert_eq!(
+        codex_proxy_env(&config, inherited, Some(bypass)),
+        both("localhost,corp.internal,127.*,10.*,192.168.*,<local>,127.0.0.1")
+    );
+    config.env.clear();
+    assert_eq!(
+        codex_proxy_env(&config, |_| None, Some("")),
+        both("127.0.0.1")
+    );
+    assert_eq!(
+        codex_proxy_env(&config, |_| None, Some("localhost;*.corp.test")),
+        both("localhost,corp.test,127.0.0.1")
+    );
+    #[cfg(windows)]
+    {
+        config.env.insert("No_PrOxY".into(), "mixed.test".into());
+        assert_eq!(
+            codex_proxy_env(&config, inherited, None),
+            both("mixed.test,127.0.0.1")
+        );
+    }
 }
 
 #[cfg(all(test, windows))]

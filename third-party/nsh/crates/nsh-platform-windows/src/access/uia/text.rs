@@ -2,30 +2,74 @@
 //! text in UTF-16 units, as RichEdit counts them, so that screen readers
 //! read the character, word and line at the caret and the selection.
 //!
-//! Lines are the text's own (split at line breaks), not the field's
-//! wrapped rows; a secure field exposes no text.
+//! Navigation uses logical lines. Geometry follows RichEdit's displayed
+//! rows, including soft wraps. A secure field exposes no text.
 
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
 use windows::{
     Win32::{
-        Foundation::E_OUTOFMEMORY,
-        System::{Com::SAFEARRAY, Ole::SafeArrayCreateVector, Variant::VARIANT},
-        System::{Ole::SafeArrayPutElement, Variant::VT_R8},
+        Foundation::{E_INVALIDARG, E_OUTOFMEMORY},
+        System::{
+            Com::SAFEARRAY,
+            Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
+            Variant::{VARENUM, VARIANT, VT_R8, VT_UNKNOWN},
+        },
         UI::Accessibility::*,
     },
-    core::{AsImpl, BOOL, BSTR, Error, Interface, Ref, Result, implement},
+    core::{BOOL, BSTR, Error, Interface, Ref, Result, implement},
 };
 
-use super::{Target, Var, none, not_supported, simple, target};
+use super::{
+    Target, Var, bounds_to_uia_rect, dialog_input_provider, none, not_available, not_supported,
+    simple, surface_of, target,
+};
 
-/// The field's text (UTF-16) and selection.
-fn content(t: &Target) -> (Vec<u16>, (u32, u32)) {
-    let v = crate::text_input::accessible_value(&t.view).unwrap_or_default();
-    let text: Vec<u16> = v.text.encode_utf16().collect();
-    let len = text.len() as u32;
-    let (a, b) = v.selection;
-    (text, (a.min(len), b.min(len)))
+mod geometry;
+
+/// What backs a UIA Text pattern: a mounted `Input` view or an active drawn
+/// alert dialog's text field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    View(nsh_core::NodeId),
+    DialogInput(u64),
+}
+
+enum Resolved {
+    View(Target),
+    Dialog(
+        std::rc::Rc<crate::surface::Surface>,
+        Box<crate::system::DialogAccess>,
+    ),
+}
+
+fn resolve(key: u64, source: Source) -> Result<Resolved> {
+    match source {
+        Source::View(id) => Ok(Resolved::View(target(key, id)?)),
+        Source::DialogInput(serial) => {
+            let surface = surface_of(key)?;
+            let dialog =
+                crate::system::dialog_access(&surface, serial).ok_or_else(not_available)?;
+            if dialog.input.is_none() {
+                return Err(not_available());
+            }
+            Ok(Resolved::Dialog(surface, Box::new(dialog)))
+        }
+    }
+}
+
+/// The field's cached text (UTF-16) and clamped selection.
+fn content(resolved: &Resolved) -> (Arc<[u16]>, (u32, u32)) {
+    match resolved {
+        Resolved::View(t) => {
+            crate::text_input::accessible_utf16(&t.view).unwrap_or_else(|| (Arc::from([]), (0, 0)))
+        }
+        Resolved::Dialog(_, d) => d
+            .input
+            .as_ref()
+            .map(|i| (Arc::from(i.utf16.as_slice()), i.selection))
+            .unwrap_or_else(|| (Arc::from([]), (0, 0))),
+    }
 }
 
 /// Whether offset `i` starts a `unit` in `w` (0 and the end always do).
@@ -46,13 +90,28 @@ fn is_start(unit: TextUnit, w: &[u16], i: usize) -> bool {
     }
 }
 
+// A field has one page. Jump straight to its edges for document-sized
+// units, even when the caret is in the middle of a long input.
+fn whole(unit: TextUnit) -> bool {
+    !matches!(
+        unit,
+        TextUnit_Character | TextUnit_Word | TextUnit_Line | TextUnit_Paragraph
+    )
+}
+
 fn next_start(unit: TextUnit, w: &[u16], i: usize) -> usize {
+    if whole(unit) {
+        return w.len();
+    }
     (i + 1..=w.len())
         .find(|&j| is_start(unit, w, j))
         .unwrap_or(w.len())
 }
 
 fn prev_start(unit: TextUnit, w: &[u16], i: usize) -> usize {
+    if whole(unit) {
+        return 0;
+    }
     (0..i.min(w.len()))
         .rev()
         .find(|&j| is_start(unit, w, j))
@@ -93,26 +152,26 @@ fn move_by(unit: TextUnit, w: &[u16], mut i: usize, count: i32) -> (usize, i32) 
     (i, moved)
 }
 
-/// The Text pattern of input `id`.
+/// The Text pattern of an input view or drawn alert dialog text field.
 #[implement(ITextProvider)]
 pub(super) struct Text {
     pub(super) key: u64,
-    pub(super) id: nsh_core::NodeId,
+    pub(super) source: Source,
 }
 
 /// A range of an input's text.
 #[implement(ITextRangeProvider)]
 struct Range {
     key: u64,
-    id: nsh_core::NodeId,
+    source: Source,
     start: Cell<u32>,
     end: Cell<u32>,
 }
 
-fn range(key: u64, id: nsh_core::NodeId, start: u32, end: u32) -> ITextRangeProvider {
+fn range(key: u64, source: Source, start: u32, end: u32) -> ITextRangeProvider {
     Range {
         key,
-        id,
+        source,
         start: Cell::new(start),
         end: Cell::new(end.max(start)),
     }
@@ -121,72 +180,91 @@ fn range(key: u64, id: nsh_core::NodeId, start: u32, end: u32) -> ITextRangeProv
 
 /// A SAFEARRAY of `ranges`, which UIA frees.
 fn ranges(ranges: &[ITextRangeProvider]) -> Result<*mut SAFEARRAY> {
-    // SAFETY: a new array, filled with live interface pointers (AddRef'd).
-    unsafe {
-        let array = SafeArrayCreateVector(
-            windows::Win32::System::Variant::VT_UNKNOWN,
-            0,
-            ranges.len() as u32,
-        );
-        if array.is_null() {
-            return Err(Error::from_hresult(E_OUTOFMEMORY));
-        }
+    array(VT_UNKNOWN, ranges.len(), |array| {
         for (i, r) in ranges.iter().enumerate() {
-            SafeArrayPutElement(array, &(i as i32), r.as_raw())?;
+            // SAFETY: live interface pointers, AddRef'd by the VT_UNKNOWN array.
+            unsafe { SafeArrayPutElement(array, &(i as i32), r.as_raw())? };
         }
-        Ok(array)
-    }
+        Ok(())
+    })
 }
 
-fn empty_array(vt: windows::Win32::System::Variant::VARENUM) -> Result<*mut SAFEARRAY> {
-    // SAFETY: an empty array.
-    let array = unsafe { SafeArrayCreateVector(vt, 0, 0) };
+/// Transfer ownership to UIA only once every element was copied.
+fn array(
+    vt: VARENUM,
+    count: usize,
+    fill: impl FnOnce(*mut SAFEARRAY) -> Result<()>,
+) -> Result<*mut SAFEARRAY> {
+    let count = i32::try_from(count).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+    // SAFETY: one dimension, indexed from zero.
+    let array = unsafe { SafeArrayCreateVector(vt, 0, count as u32) };
     if array.is_null() {
-        Err(Error::from_hresult(E_OUTOFMEMORY))
-    } else {
-        Ok(array)
+        return Err(Error::from_hresult(E_OUTOFMEMORY));
     }
+    if let Err(err) = fill(array) {
+        // SAFETY: the array and any references already stored still belong to us.
+        let _ = unsafe { SafeArrayDestroy(array) };
+        return Err(err);
+    }
+    Ok(array)
 }
 
 impl ITextProvider_Impl for Text_Impl {
     fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
-        let t = target(self.key, self.id)?;
-        let (_, (a, b)) = content(&t);
-        ranges(&[range(self.key, self.id, a.min(b), a.max(b))])
+        let r = resolve(self.key, self.source)?;
+        let (_, (a, b)) = content(&r);
+        ranges(&[range(self.key, self.source, a.min(b), a.max(b))])
     }
 
     fn GetVisibleRanges(&self) -> Result<*mut SAFEARRAY> {
-        ranges(&[self.DocumentRange()?])
+        let r = resolve(self.key, self.source)?;
+        match &r {
+            Resolved::View(t) => {
+                // The keyboard sink's own text does not represent the editor's rows.
+                if crate::access::is_editor_sink(&t.view.state()) {
+                    return ranges(&[self.DocumentRange()?]);
+                }
+                let (w, _) = content(&r);
+                let visible = geometry::visible(t, &w);
+                if visible.is_empty() {
+                    return ranges(&[range(self.key, self.source, 0, 0)]);
+                }
+                let providers: Vec<_> = visible
+                    .into_iter()
+                    .map(|span| range(self.key, self.source, span.start, span.end))
+                    .collect();
+                ranges(&providers)
+            }
+            Resolved::Dialog(_, _) => ranges(&[self.DocumentRange()?]),
+        }
     }
 
     fn RangeFromChild(&self, _child: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
         Err(not_supported())
     }
 
-    fn RangeFromPoint(&self, _point: &UiaPoint) -> Result<ITextRangeProvider> {
-        let t = target(self.key, self.id)?;
-        let (_, (a, _)) = content(&t);
-        Ok(range(self.key, self.id, a, a))
+    fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(E_INVALIDARG.into());
+        }
+        let r = resolve(self.key, self.source)?;
+        let (w, (caret, _)) = content(&r);
+        let at = match &r {
+            Resolved::View(t) => geometry::at_point(t, &w, point).unwrap_or(caret),
+            Resolved::Dialog(_, _) => caret,
+        };
+        Ok(range(self.key, self.source, at, at))
     }
 
     fn DocumentRange(&self) -> Result<ITextRangeProvider> {
-        let t = target(self.key, self.id)?;
-        let (w, _) = content(&t);
-        Ok(range(self.key, self.id, 0, w.len() as u32))
+        let r = resolve(self.key, self.source)?;
+        let (w, _) = content(&r);
+        Ok(range(self.key, self.source, 0, w.len() as u32))
     }
 
     fn SupportedTextSelection(&self) -> Result<SupportedTextSelection> {
         Ok(SupportedTextSelection_Single)
     }
-}
-
-/// Our own range behind `r` (UIA hands back the ranges it got from us).
-fn ours(r: Ref<ITextRangeProvider>) -> Result<(u32, u32)> {
-    let r = r.ok()?;
-    // SAFETY: UIA passes server-side providers back unwrapped: every range
-    // it has from this provider is a `Range`.
-    let r: &Range = unsafe { r.as_impl() };
-    Ok((r.start.get(), r.end.get()))
 }
 
 fn endpoint(e: TextPatternRangeEndpoint, (s, end): (u32, u32)) -> u32 {
@@ -198,36 +276,40 @@ fn endpoint(e: TextPatternRangeEndpoint, (s, end): (u32, u32)) -> u32 {
 }
 
 impl Range_Impl {
-    fn text(&self) -> Result<(Target, Vec<u16>)> {
-        let t = target(self.key, self.id)?;
-        let (w, _) = content(&t);
+    /// Offsets are local to one input. Node ids can repeat on another surface.
+    fn same_input(&self, other: Ref<ITextRangeProvider>) -> Result<Option<(u32, u32)>> {
+        let r = other.ok()?.cast_object_ref::<Range>()?;
+        Ok((r.key == self.key && r.source == self.source).then(|| (r.start.get(), r.end.get())))
+    }
+
+    fn text(&self) -> Result<(Resolved, Arc<[u16]>)> {
+        let r = resolve(self.key, self.source)?;
+        let (w, _) = content(&r);
         // The text may have changed under the range.
         let len = w.len() as u32;
         self.start.set(self.start.get().min(len));
         self.end.set(self.end.get().clamp(self.start.get(), len));
-        Ok((t, w))
+        Ok((r, w))
     }
 
     fn set(&self, start: usize, end: usize) {
         self.start.set(start as u32);
         self.end.set(end.max(start) as u32);
     }
-
-    fn whole(unit: TextUnit) -> bool {
-        !matches!(
-            unit,
-            TextUnit_Character | TextUnit_Word | TextUnit_Line | TextUnit_Paragraph
-        )
-    }
 }
 
 impl ITextRangeProvider_Impl for Range_Impl {
     fn Clone(&self) -> Result<ITextRangeProvider> {
-        Ok(range(self.key, self.id, self.start.get(), self.end.get()))
+        Ok(range(
+            self.key,
+            self.source,
+            self.start.get(),
+            self.end.get(),
+        ))
     }
 
     fn Compare(&self, other: Ref<ITextRangeProvider>) -> Result<BOOL> {
-        Ok((ours(other)? == (self.start.get(), self.end.get())).into())
+        Ok((self.same_input(other)? == Some((self.start.get(), self.end.get()))).into())
     }
 
     fn CompareEndpoints(
@@ -237,18 +319,14 @@ impl ITextRangeProvider_Impl for Range_Impl {
         oe: TextPatternRangeEndpoint,
     ) -> Result<i32> {
         let a = endpoint(e, (self.start.get(), self.end.get())) as i64;
-        let b = endpoint(oe, ours(other)?) as i64;
+        let b = endpoint(oe, self.same_input(other)?.ok_or(E_INVALIDARG)?) as i64;
         Ok((a - b).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
     }
 
     fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> Result<()> {
         let (_, w) = self.text()?;
-        if Self::whole(unit) {
-            self.set(0, w.len());
-        } else {
-            let (s, e) = enclosing(unit, &w, self.start.get() as usize);
-            self.set(s, e);
-        }
+        let (s, e) = enclosing(unit, &w, self.start.get() as usize);
+        self.set(s, e);
         Ok(())
     }
 
@@ -269,43 +347,55 @@ impl ITextRangeProvider_Impl for Range_Impl {
     ) -> Result<ITextRangeProvider> {
         let (_, w) = self.text()?;
         let (s, e) = (self.start.get() as usize, self.end.get() as usize);
-        let fold = |c: u16| {
-            if ignore_case.as_bool() {
-                char::from_u32(c.into())
-                    .map(|c| c.to_lowercase().next().unwrap_or(c) as u32 as u16)
-                    .unwrap_or(c)
-            } else {
-                c
-            }
-        };
-        let hay: Vec<u16> = w[s..e].iter().copied().map(fold).collect();
-        let needle: Vec<u16> = text.to_string().encode_utf16().map(fold).collect();
-        if needle.is_empty() || needle.len() > hay.len() {
+        let raw_needle: &[u16] = text;
+        if raw_needle.is_empty() || raw_needle.len() > e.saturating_sub(s) {
             return none();
         }
-        let mut at =
-            (0..=hay.len() - needle.len()).filter(|&i| hay[i..i + needle.len()] == needle[..]);
-        let found = if backward.as_bool() {
-            at.next_back()
+        let fold = |c: u16| {
+            char::from_u32(c.into())
+                .map(|c| c.to_lowercase().next().unwrap_or(c) as u32 as u16)
+                .unwrap_or(c)
+        };
+        let found = if ignore_case.as_bool() {
+            let hay: Vec<u16> = w[s..e].iter().copied().map(fold).collect();
+            let needle: Vec<u16> = raw_needle.iter().copied().map(fold).collect();
+            let mut at =
+                (0..=hay.len() - needle.len()).filter(|&i| hay[i..i + needle.len()] == needle[..]);
+            if backward.as_bool() {
+                at.next_back()
+            } else {
+                at.next()
+            }
         } else {
-            at.next()
+            let hay = &w[s..e];
+            let mut at = (0..=hay.len() - raw_needle.len())
+                .filter(|&i| hay[i..i + raw_needle.len()] == *raw_needle);
+            if backward.as_bool() {
+                at.next_back()
+            } else {
+                at.next()
+            }
         };
         match found {
             Some(i) => Ok(range(
                 self.key,
-                self.id,
+                self.source,
                 (s + i) as u32,
-                (s + i + needle.len()) as u32,
+                (s + i + raw_needle.len()) as u32,
             )),
             None => none(),
         }
     }
 
     fn GetAttributeValue(&self, id: UIA_TEXTATTRIBUTE_ID) -> Result<VARIANT> {
-        let t = target(self.key, self.id)?;
+        let r = resolve(self.key, self.source)?;
         let var = if id == UIA_IsReadOnlyAttributeId {
-            let v = crate::text_input::accessible_value(&t.view).unwrap_or_default();
-            Var::bool(v.read_only)
+            let read_only = match &r {
+                Resolved::View(t) => crate::text_input::accessible_flags(&t.view)
+                    .is_some_and(|(read_only, _)| read_only),
+                Resolved::Dialog(_, _) => false,
+            };
+            Var::bool(read_only)
         } else {
             // SAFETY: plain call.
             let unknown = unsafe { UiaGetReservedNotSupportedValue()? };
@@ -315,19 +405,49 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
-        empty_array(VT_R8)
+        let (r, w) = self.text()?;
+        let values = match &r {
+            Resolved::View(t) => geometry::rectangles(t, &w, self.start.get()..self.end.get()),
+            Resolved::Dialog(surface, d) => d
+                .input
+                .as_ref()
+                .and_then(|i| i.rect)
+                .map(|rect| {
+                    let uia = bounds_to_uia_rect(surface, d.window, rect);
+                    vec![uia.left, uia.top, uia.width, uia.height]
+                })
+                .unwrap_or_default(),
+        };
+        array(VT_R8, values.len(), |array| {
+            for (i, value) in values.iter().enumerate() {
+                // SAFETY: one f64 per VT_R8 element, copied by SafeArrayPutElement.
+                unsafe { SafeArrayPutElement(array, &(i as i32), (value as *const f64).cast())? };
+            }
+            Ok(())
+        })
     }
 
     fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
-        let t = target(self.key, self.id)?;
-        Ok(simple(self.key, Some(&t.view)))
+        let r = resolve(self.key, self.source)?;
+        match r {
+            Resolved::View(t) => Ok(simple(self.key, Some(&t.view))),
+            Resolved::Dialog(_, d) => Ok(dialog_input_provider(self.key, d.serial)),
+        }
     }
 
     fn GetText(&self, max: i32) -> Result<BSTR> {
         let (_, w) = self.text()?;
-        let (s, mut e) = (self.start.get() as usize, self.end.get() as usize);
+        let (mut s, mut e) = (self.start.get() as usize, self.end.get() as usize);
         if max >= 0 {
-            e = e.min(s + max as usize);
+            e = e.min(s.saturating_add(max as usize));
+        }
+        // The limit can split a surrogate pair, and an edit can leave either
+        // endpoint inside one. Trim only the returned slice, never the range.
+        if s < e && !is_start(TextUnit_Character, &w, s) {
+            s += 1;
+        }
+        if s < e && !is_start(TextUnit_Character, &w, e) {
+            e -= 1;
         }
         Ok(BSTR::from_wide(&w[s..e]))
     }
@@ -338,12 +458,9 @@ impl ITextRangeProvider_Impl for Range_Impl {
             return Ok(0);
         }
         let degenerate = self.start.get() == self.end.get();
-        if Self::whole(unit) {
-            return Ok(0);
-        }
-        let (start, _) = enclosing(unit, &w, self.start.get() as usize);
-        let from = if count > 0 || degenerate {
-            self.start.get() as usize
+        let start = self.start.get() as usize;
+        let from = if !degenerate && count < 0 {
+            enclosing(unit, &w, start).0
         } else {
             start
         };
@@ -363,6 +480,10 @@ impl ITextRangeProvider_Impl for Range_Impl {
         } else {
             move_by(unit, &w, from, count)
         };
+        // A failed Move must leave even a partial unit unchanged.
+        if moved == 0 {
+            return Ok(0);
+        }
         if degenerate {
             self.set(at, at);
         } else {
@@ -380,17 +501,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
     ) -> Result<i32> {
         let (_, w) = self.text()?;
         let at = endpoint(e, (self.start.get(), self.end.get())) as usize;
-        let (to, moved) = if Self::whole(unit) {
-            if count > 0 && at < w.len() {
-                (w.len(), 1)
-            } else if count < 0 && at > 0 {
-                (0, -1)
-            } else {
-                (at, 0)
-            }
-        } else {
-            move_by(unit, &w, at, count)
-        };
+        let (to, moved) = move_by(unit, &w, at, count);
         self.place(e, to as u32);
         Ok(moved)
     }
@@ -401,14 +512,26 @@ impl ITextRangeProvider_Impl for Range_Impl {
         other: Ref<ITextRangeProvider>,
         oe: TextPatternRangeEndpoint,
     ) -> Result<()> {
-        let to = endpoint(oe, ours(other)?);
+        let to = endpoint(oe, self.same_input(other)?.ok_or(E_INVALIDARG)?);
         self.place(e, to);
         Ok(())
     }
 
     fn Select(&self) -> Result<()> {
-        let t = target(self.key, self.id)?;
-        crate::text_input::set_selection(&t.view, self.start.get(), self.end.get());
+        let r = resolve(self.key, self.source)?;
+        match r {
+            Resolved::View(t) => {
+                crate::text_input::set_selection(&t.view, self.start.get(), self.end.get());
+            }
+            Resolved::Dialog(surface, d) => {
+                let _ = crate::system::set_dialog_input_selection(
+                    &surface,
+                    d.serial,
+                    self.start.get(),
+                    self.end.get(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -420,12 +543,16 @@ impl ITextRangeProvider_Impl for Range_Impl {
         Err(not_supported())
     }
 
-    fn ScrollIntoView(&self, _top: BOOL) -> Result<()> {
+    fn ScrollIntoView(&self, top: BOOL) -> Result<()> {
+        let (r, w) = self.text()?;
+        if let Resolved::View(t) = &r {
+            geometry::scroll_into_view(t, &w, self.start.get()..self.end.get(), top.as_bool());
+        }
         Ok(())
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
-        empty_array(windows::Win32::System::Variant::VT_UNKNOWN)
+        ranges(&[])
     }
 }
 
@@ -448,11 +575,135 @@ impl Range_Impl {
 }
 
 #[cfg(test)]
+mod geometry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn range_endpoints_belong_to_one_input() {
+        let start = TextPatternRangeEndpoint_Start;
+        let end = TextPatternRangeEndpoint_End;
+        let selection = range(1, Source::View(2), 1, 4);
+        // SAFETY: all the ranges are live COM objects on this thread.
+        unsafe {
+            let original = selection.Clone().unwrap();
+            for other in [
+                range(1, Source::View(3), 1, 4),
+                range(2, Source::View(2), 1, 4),
+            ] {
+                assert!(!selection.Compare(&other).unwrap().as_bool());
+                assert_eq!(
+                    selection
+                        .CompareEndpoints(start, &other, end)
+                        .unwrap_err()
+                        .code(),
+                    E_INVALIDARG
+                );
+                assert_eq!(
+                    selection
+                        .MoveEndpointByRange(start, &other, end)
+                        .unwrap_err()
+                        .code(),
+                    E_INVALIDARG
+                );
+                assert!(selection.Compare(&original).unwrap().as_bool());
+            }
+            assert!(selection.CompareEndpoints(start, &original, end).unwrap() < 0);
+            selection
+                .MoveEndpointByRange(start, &original, end)
+                .unwrap();
+            assert!(
+                selection
+                    .Compare(&range(1, Source::View(2), 4, 4))
+                    .unwrap()
+                    .as_bool()
+            );
+        }
+    }
+
+    pub(super) fn mounted_input(
+        text: &str,
+    ) -> (std::rc::Rc<crate::surface::Surface>, nsh_core::NodeId) {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::surface::Surface;
+
+        let surface = Surface::new(Default::default());
+        let id = 2;
+        for item in [
+            MountItem::Create {
+                id,
+                kind: ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        crate::text_input::value(&surface.view(id).unwrap(), text, 0);
+        (surface, id)
+    }
+
+    #[test]
+    fn get_text_keeps_surrogate_pairs_intact() {
+        let (surface, id) = mounted_input("xa😀b");
+        let span = range(surface.key(), Source::View(id), 1, 5);
+        let emoji = range(surface.key(), Source::View(id), 2, 4);
+        // SAFETY: calls on live ranges of this thread's mounted input.
+        unsafe {
+            for (limit, expected) in [(0, ""), (1, "a"), (2, "a"), (3, "a😀"), (-1, "a😀b")] {
+                assert_eq!(&span.GetText(limit).unwrap()[..], w(expected));
+            }
+            assert!(emoji.GetText(1).unwrap().is_empty());
+            assert_eq!(&emoji.GetText(2).unwrap()[..], w("😀"));
+
+            // An edit can leave both old endpoints inside surrogate pairs.
+            crate::text_input::value(&surface.view(id).unwrap(), "x😀😀b", 0);
+            assert!(emoji.GetText(-1).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn move_at_document_boundaries() {
+        let (surface, id) = mounted_input("first last");
+        let selection = range(surface.key(), Source::View(id), 1, 3);
+        let caret = range(surface.key(), Source::View(id), 3, 3);
+        // SAFETY: calls on live ranges of this thread's mounted input.
+        unsafe {
+            assert_eq!(selection.Move(TextUnit_Word, -1).unwrap(), 0);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "ir");
+            assert_eq!(selection.Move(TextUnit_Word, 4).unwrap(), 1);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "last");
+            assert_eq!(selection.Move(TextUnit_Document, -1).unwrap(), 0);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "last");
+            let partial = range(surface.key(), Source::View(id), 7, 9);
+            assert_eq!(partial.Move(TextUnit_Word, -1).unwrap(), -1);
+            assert_eq!(partial.GetText(-1).unwrap().to_string(), "first ");
+
+            let end = range(surface.key(), Source::View(id), 10, 10);
+            assert_eq!(caret.Move(TextUnit_Document, 1).unwrap(), 1);
+            assert!(caret.Compare(&end).unwrap().as_bool());
+            assert_eq!(caret.Move(TextUnit_Document, 1).unwrap(), 0);
+            assert_eq!(caret.Move(TextUnit_Page, -2).unwrap(), -1);
+            let start = range(surface.key(), Source::View(id), 0, 0);
+            assert!(caret.Compare(&start).unwrap().as_bool());
+            caret.ExpandToEnclosingUnit(TextUnit_Document).unwrap();
+            assert_eq!(caret.GetText(-1).unwrap().to_string(), "first last");
+            let moved = caret
+                .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Document, -1)
+                .unwrap();
+            assert_eq!(moved, -1);
+            assert!(caret.Compare(&start).unwrap().as_bool());
+        }
     }
 
     #[test]

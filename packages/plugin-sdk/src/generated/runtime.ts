@@ -94,17 +94,22 @@ export type RuntimeProtocol =
   | AgentExecutors
   | AgentExternalAgentsRead
   | AgentExternalAgents
+  | AgentExternalAcpCandidatesRead
+  | AgentExternalAcpCandidates
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
   | ExecutorSetupResult
   | ExecutorSetupProgress
   | ComputerConfiguration
-  | ComputerEvaluate
-  | ComputerReplState
-  | ComputerResult
+  | DesktopRequest
+  | BrowserRequest
+  | ComputerReply
   | ComputerWatchStage
   | ComputerStageSnapshot
+  | HostCapabilities
+  | DecisionPolicy
+  | BotChoiceAutoExpire
   | ComputerWatchFrames
   | ComputerFrameNotice
   | ComputerReadFrame
@@ -532,6 +537,11 @@ export type UiContribution =
 export type SettingsSection = 'channels';
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
 /**
+ * UI runtime hosting a Room Space's client surface.
+ */
+export type RoomSpaceUiRuntime = 'nsh' | 'webview';
+export type RoomSpaceCapability = 'reliable' | 'datagram' | 'bulk' | 'media';
+/**
  * A fixed committed source for continuation; no runtime or permission claim.
  */
 export type DeploymentInstances =
@@ -740,10 +750,6 @@ export type McpTransport =
         [k: string]: string | undefined;
       };
     };
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentWorkspaceAccess = 'read_only' | 'workspace_write' | 'danger_full_access';
 export type AgentToolInput = ('json' | 'skill' | 'web') | 'shell';
 export type AgentToolResult = 'json' | 'image' | 'computer';
@@ -914,6 +920,7 @@ export type AgentModelsRead =
   | {
       kind: 'start';
       query?: string;
+      limit?: number | null;
     }
   | {
       kind: 'continue';
@@ -939,6 +946,7 @@ export type AgentModelsPage =
 export type AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -969,6 +977,7 @@ export type AgentModelResult =
   | {
       kind: 'unavailable';
       message: string;
+      temporary?: boolean;
     };
 export type AgentGlobalInstructionsView =
   | {
@@ -1107,19 +1116,275 @@ export type ExecutorSetupProgress = {
  * Executables and transport addresses are exclusively Host configuration.
  */
 export type Desktop = 'auto' | 'local' | 'windows';
-export type ComputerReplState = 'fresh' | 'ready' | 'reset_required';
-export type ComputerResult =
+export type DesktopTarget =
+  | string
   | {
-      kind: 'completed';
-      artifact: string;
-      state: ComputerReplState;
+      app?: string | null;
+      windowId?: number | null;
+    };
+export type DesktopStep =
+  | {
+      op: 'apps';
     }
   | {
-      kind: 'failed';
-      message: string;
-      state: ComputerReplState;
+      op: 'windows';
+    }
+  | {
+      op: 'open';
+      app: string;
+    }
+  | {
+      op: 'observe';
+      include?: DesktopObserve;
+    }
+  | {
+      op: 'move';
+      target: ComputerTarget;
+    }
+  | {
+      op: 'click';
+      target: ComputerTarget;
+      button?: ComputerButton;
+      count?: number | null;
+    }
+  | {
+      op: 'type';
+      text: string;
+      target?: ComputerTarget | null;
+      clear?: boolean;
+      submit?: boolean;
+    }
+  | {
+      op: 'press';
+      /**
+       * Key or chord, e.g. "Enter", "Escape", "cmd+l", "ctrl+shift+p".
+       */
+      keys: string;
+      /**
+       * Optional hold duration in milliseconds before release.
+       */
+      durationMs?: number | null;
+    }
+  | {
+      op: 'hold';
+      /**
+       * Key or mouse button to hold within this batch (e.g. "shift", "cmd", "mouse_left"); auto-released on batch end.
+       */
+      target: string;
+      /**
+       * Optional element or [x, y] coordinate to move to before pressing a mouse button.
+       */
+      at?: ComputerTarget | null;
+    }
+  | {
+      op: 'release';
+      /**
+       * Previously held key or mouse button to release.
+       */
+      target: string;
+    }
+  | {
+      op: 'scroll';
+      /**
+       * Horizontal scroll delta in logical pixels.
+       */
+      dx?: number;
+      /**
+       * Vertical scroll delta in logical pixels (positive scrolls down).
+       */
+      dy: number;
+      target?: ComputerTarget | null;
+    }
+  | {
+      op: 'drag';
+      /**
+       * Drag start (used with to, or prepended before path).
+       */
+      from?: ComputerTarget | null;
+      /**
+       * Drag end (used with from, or appended after path).
+       */
+      to?: ComputerTarget | null;
+      /**
+       * Ordered waypoints for a single continuous stroke without releasing the mouse button.
+       */
+      path?: ComputerTarget[] | null;
+    }
+  | {
+      op: 'inspect';
+      /**
+       * Logical pixel crop rectangle [x, y, width, height] within the current frame.
+       *
+       * @minItems 4
+       * @maxItems 4
+       */
+      rect: [number, number, number, number];
+    }
+  | {
+      op: 'wait';
+      ms: number;
+    };
+export type DesktopObserve = 'auto' | 'screenshot' | 'ax' | 'both' | 'none';
+/**
+ * Element handle "@<id>" from the latest observation, or [x, y] logical screenshot coordinates (top-left origin).
+ */
+export type ComputerTarget = string | [number, number];
+export type ComputerButton = 'left' | 'middle' | 'right';
+export type BrowserStep =
+  | {
+      op: 'tabs';
+      action?: ComputerTabs;
+      tab?: string | null;
+    }
+  | {
+      op: 'open';
+      url: string;
+    }
+  | {
+      op: 'navigate';
+      url: string;
+    }
+  | {
+      op: 'observe';
+      include?: BrowserInclude;
+    }
+  | {
+      op: 'move';
+      target: ComputerTarget;
+    }
+  | {
+      op: 'click';
+      target: ComputerTarget;
+      button?: ComputerButton;
+      count?: number | null;
+    }
+  | {
+      op: 'type';
+      text: string;
+      target?: ComputerTarget | null;
+      clear?: boolean;
+      submit?: boolean;
+    }
+  | {
+      op: 'press';
+      keys: string;
+      durationMs?: number | null;
+    }
+  | {
+      op: 'hold';
+      target: string;
+      /**
+       * Optional element or [x, y] coordinate to move to before pressing a mouse button.
+       */
+      at?: ComputerTarget | null;
+    }
+  | {
+      op: 'release';
+      target: string;
+    }
+  | {
+      op: 'scroll';
+      dx?: number;
+      dy: number;
+      target?: ComputerTarget | null;
+    }
+  | {
+      op: 'drag';
+      /**
+       * Drag start (used with to, or prepended before path).
+       */
+      from?: ComputerTarget | null;
+      /**
+       * Drag end (used with from, or appended after path).
+       */
+      to?: ComputerTarget | null;
+      /**
+       * Ordered waypoints for a single continuous stroke without releasing the mouse button.
+       */
+      path?: ComputerTarget[] | null;
+    }
+  | {
+      op: 'inspect';
+      /**
+       * Logical pixel crop rectangle [x, y, width, height] within the current frame.
+       *
+       * @minItems 4
+       * @maxItems 4
+       */
+      rect: [number, number, number, number];
+    }
+  | {
+      op: 'wait';
+      ms: number;
+    }
+  | {
+      op: 'eval_js';
+      /**
+       * JavaScript expression or async function body evaluated in the page; return value is placed in results[i].
+       */
+      script: string;
+    }
+  | {
+      op: 'upload';
+      target: ComputerTarget;
+      paths: string[];
+    }
+  | {
+      op: 'download';
+      target: ComputerTarget;
+      timeoutMs?: number | null;
+    };
+export type ComputerTabs = 'list' | 'attach' | 'release';
+export type BrowserInclude = 'auto' | 'screenshot' | 'dom' | 'both' | 'none';
+export type ComputerElement =
+  | {
+      id?: string | null;
+      role: string;
+      name: string;
+      /**
+       * @minItems 2
+       * @maxItems 2
+       */
+      point: [number, number];
+      value?: string | null;
+      checked?: boolean | null;
+      focused?: boolean | null;
+      /**
+       * @minItems 4
+       * @maxItems 4
+       */
+      bounds?: [number, number, number, number] | null;
+    }
+  | {
+      role: string;
+      name: string;
+      type: string;
+    };
+export type ImageDetail = 'auto' | 'low' | 'high' | 'original';
+/**
+ * Canonical references; client admission must reject host-owned Session context.
+ */
+export type StorageRef =
+  | {
+      kind: 'session_context';
+      sessionId: string;
+      refId: string;
+    }
+  | {
+      kind: 'session_file';
+      sessionId: string;
+      relativePath: string;
+    }
+  | {
+      kind: 'workspace_file';
+      relativePath: string;
+    }
+  | {
+      kind: 'external_file';
+      absolutePath: string;
     };
 export type ComputerStageTargetKind = 'app' | 'browser';
+export type BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type ComputerPresentationResult =
   | {
       kind: 'presented';
@@ -1604,6 +1869,7 @@ export type UsageToolStatus = 'success' | 'error' | 'unknown';
  * Breakdown selected for a bounded summary page.
  */
 export type UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+export type UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
 export type SettingsPricingResult =
   | {
       kind: 'updated';
@@ -1688,9 +1954,17 @@ export type ImageGenerationPolicy =
     }
   | {
       mode: 'target';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
     };
+export type DictationTarget = {
+  kind: 'connection';
+  connectionId: string;
+  protocol: DictationProtocol;
+  model?: string | null;
+};
+export type DictationProtocol = 'deepseek_tools_asr' | 'openai_audio_transcriptions';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -1783,6 +2057,18 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'storage_lifecycle';
       value: StorageLifecyclePolicy;
+    }
+  | {
+      kind: 'remote_model_sharing';
+      value: RemoteModelSharingPolicy;
+    }
+  | {
+      kind: 'dictation';
+      value: DictationPolicy;
+    }
+  | {
+      kind: 'bot_choice_auto_expire';
+      value: BotChoiceAutoExpire;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -2483,7 +2769,7 @@ export type SkillPreparation =
     };
 export type SkillInvocationFailure = SkillRequestFailure;
 export type AgentSessionKind = 'agent' | 'room';
-export type AgentSessionFilter = 'all' | 'archived' | 'needs_you';
+export type AgentSessionFilter = 'all' | 'archived' | 'needs_you' | 'active' | 'active_or_unread';
 export type AgentSessionPosition =
   | {
       kind: 'start';
@@ -2494,12 +2780,12 @@ export type AgentSessionPosition =
     }
   | {
       kind: 'after';
-      revision: string;
+      revision?: string | null;
       cursor: string;
     }
   | {
       kind: 'before';
-      revision: string;
+      revision?: string | null;
       cursor: string;
     };
 export type AgentSessionListScope =
@@ -2525,6 +2811,14 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type SpaceId = string;
+export type PackageRef2 = string;
+export type AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: ProviderRef;
+    };
+export type ProviderRef = string;
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -2568,6 +2862,13 @@ export type AgentGoalChange =
       tokenBudget?: number | null;
       start: boolean;
       approval: AgentGoalApproval;
+    }
+  | {
+      kind: 'edit';
+      sessionId: string;
+      goalId: string;
+      revision: number;
+      objective: string;
     }
   | {
       kind: 'control';
@@ -3013,6 +3314,7 @@ export type AgentImportsPage =
   | {
       kind: 'catalog';
       source: AgentImportSourceRef;
+      archiveStatusUnknown?: boolean;
       /**
        * @maxItems 16
        */
@@ -3327,9 +3629,11 @@ export type AgentImportsPage =
     }
   | {
       kind: 'unavailable';
+      detail?: string | null;
     }
   | {
       kind: 'invalid';
+      detail?: string | null;
     };
 export type AgentImportLocation =
   | {
@@ -3344,6 +3648,14 @@ export type AgentImportLocation =
       kind: 'open_code';
       path: string;
       database: string;
+    }
+  | {
+      kind: 'antigravity';
+      path: string;
+    }
+  | {
+      kind: 'deepseek_harness';
+      path: string;
     };
 export type AgentImportRecordKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'note';
 export type AgentImportChange =
@@ -3758,7 +4070,6 @@ export type AgentInteractionKind =
   | 'permissions'
   | 'form'
   | 'client_capability'
-  | 'computer_app'
   | 'system_permission';
 export type InteractionAnswer =
   | {
@@ -3802,13 +4113,6 @@ export type InteractionAnswer =
       decision: Decision;
     }
   | {
-      kind: 'computer_app';
-      decision: ComputerAppDecision;
-    }
-  | {
-      kind: 'computer_app_cancel';
-    }
-  | {
       kind: 'system_permission_cancel';
     };
 export type Decision = 'allow' | 'deny';
@@ -3827,7 +4131,6 @@ export type PermissionDecision =
  */
 export type PermissionScope = 'once' | 'run' | 'session';
 export type FormValue = string | number | boolean | string[];
-export type ComputerAppDecision = 'once' | 'session' | 'always' | 'deny';
 export type AgentInteractionResult =
   | {
       kind: 'recorded';
@@ -3885,14 +4188,9 @@ export type InteractionRequest =
       basis?: PermissionBasis | null;
     }
   | {
-      kind: 'computer_app';
+      kind: 'historical';
       toolUseId: string;
-      nativeOperationId: string;
-      target: GrantTarget;
-      basis: PermissionBasis;
-      display: ComputerAppDisplay;
-      allowAlways: boolean;
-      authorityRevision: number;
+      summary: string;
     }
   | {
       kind: 'system_permission';
@@ -3924,10 +4222,6 @@ export type SessionApprovalAnswer =
   | {
       kind: 'client_capability';
       decision: ApprovalAllow;
-    }
-  | {
-      kind: 'computer_app';
-      decision: ComputerAppApproval;
     };
 export type ApprovalAllow = 'allow';
 export type PermissionApproval = {
@@ -3935,7 +4229,6 @@ export type PermissionApproval = {
   permissions: Permissions;
   scope: PermissionScope;
 };
-export type ComputerAppApproval = 'once' | 'session' | 'always';
 export type AuthorizationObligation =
   | {
       kind: 'external';
@@ -4006,7 +4299,7 @@ export type FormField1 =
     };
 export type FormFormat = 'email' | 'uri' | 'date' | 'date-time';
 export type GrantCapability =
-  | ('browser' | 'computer_use' | 'computer_audio' | 'desktop_mcp' | 'mcp')
+  | ('browser' | 'computer_audio' | 'desktop_mcp' | 'mcp')
   | 'browser_download'
   | 'browser_history'
   | 'browser_upload';
@@ -4027,14 +4320,7 @@ export type GrantScope =
       kind: 'mcp_tool';
       serverId: string;
       toolName: string;
-    }
-  | {
-      kind: 'computer_app';
-      platform: ComputerAppPlatform;
-      applicationId: string;
     };
-export type ComputerAppPlatform = 'macos' | 'windows';
-export type ComputerAppRisk = 'low' | 'high';
 /**
  * A macOS privacy grant (TCC) that the Host process itself needs before native
  * Computer Use can run. This is operating-system state the user changes in
@@ -4089,8 +4375,8 @@ export type InteractionOutcome =
       committedAt: number;
     }
   | {
-      kind: 'computer_app_decision';
-      decision: ComputerAppDecision;
+      kind: 'historical_decision';
+      decision: string;
       committedAt: number;
     }
   | {
@@ -4468,6 +4754,15 @@ export type AgentDeliveryFact =
        * The model/executor completed; this says nothing about tool business success.
        */
       completed: boolean;
+      interrupted?: boolean;
+    }
+  | {
+      kind: 'transport_fallback';
+      stepId: StepId;
+      attemptId: ModelAttemptId;
+    }
+  | {
+      kind: 'stop_requested';
     }
   | {
       kind: 'part_committed';
@@ -4545,6 +4840,10 @@ export type AgentContentKind = 'text' | 'thinking';
  */
 export type AgentRunBackend = 'model' | 'executor';
 export type AgentRunState = 'admitted' | 'running' | 'waiting_for_user';
+/**
+ * Live recovery state while an active run is retrying after an interruption.
+ */
+export type AgentRunRecovery = 'interrupted' | 'transport_fallback';
 export type AgentDiagnosticPosition =
   | {
       kind: 'latest';
@@ -4741,6 +5040,12 @@ export type MessageOrigin =
       hopCount?: number | null;
     }
   | {
+      kind: 'room_space';
+      roomId: string;
+      spaceId: string;
+      seatId: string;
+    }
+  | {
       kind: 'automation';
       automationId: string;
       title: string;
@@ -4753,10 +5058,16 @@ export type MessageOrigin =
   | {
       kind: 'bot_worker';
       sessionId: string;
+      runId?: RunId | null;
     }
   | {
       kind: 'discovery_report';
       sessionId: string;
+    }
+  | {
+      kind: 'discovery';
+      taskId: string;
+      title: string;
     };
 export type AgentRoomAuthor =
   | {
@@ -4770,6 +5081,21 @@ export type AgentRoomAuthor =
       kind: 'remote';
       rootId: string;
       sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
+      ownerName?: string | null;
     };
 export type AgentDeliveryPage =
   | {
@@ -4794,10 +5120,6 @@ export type AgentDeliveryPage =
   | {
       kind: 'interactions';
       pending: AgentPendingInteractions;
-    }
-  | {
-      kind: 'computer_apps';
-      apps: AgentComputerApps;
     };
 /**
  * Current display material, independent of the durable Events cursor.
@@ -5005,6 +5327,14 @@ export type AgentRoomActor =
   | {
       kind: 'session';
       sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 /**
  * Derived execution outcome for a Room mention delivery.
@@ -5303,7 +5633,6 @@ export type AgentToolImageFrame =
       kind: 'complete';
       detail?: ImageDetail | null;
     };
-export type ImageDetail = 'auto' | 'low' | 'high' | 'original';
 export type AgentToolImagePage = {
   kind: 'ready';
   through: number;
@@ -5326,6 +5655,10 @@ export type AgentAttachmentImageSource =
       kind: 'room';
       messageId: string;
       attachmentIndex: number;
+    }
+  | {
+      kind: 'room_avatar';
+      avatarId: string;
     }
   | {
       kind: 'uploaded';
@@ -5903,6 +6236,18 @@ export interface PackageEntries {
   hosts?: string[];
   ui?: boolean;
   composition?: boolean;
+  roomSpaces?: RoomSpaceSummary[];
+}
+/**
+ * Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+ */
+export interface RoomSpaceSummary {
+  id: string;
+  displayName: string;
+  description?: string;
+  uiRuntime?: RoomSpaceUiRuntime;
+  defaultCompanionSpaces?: string[];
+  capabilities?: RoomSpaceCapability[];
 }
 export interface DeploymentReplace {
   expectedRevision: number;
@@ -6572,8 +6917,11 @@ export interface WebProbe {
 export interface AgentModelsCursor {
   query: string;
   offset: number;
+  limit?: number | null;
 }
 export interface AgentModelChoice {
+  hostRootId?: string | null;
+  hostName?: string | null;
   /**
    * Provider preset behind this connection, independent of its editable display name.
    */
@@ -6595,6 +6943,7 @@ export interface ModelServiceTier {
   [k: string]: unknown | undefined;
 }
 export interface AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: ExecutorSettings;
 }
@@ -6657,6 +7006,19 @@ export interface AgentExternalRuntime {
   installation: AgentExternalInstallation;
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;
+}
+export interface AgentExternalAcpCandidatesRead {
+  probe?: boolean;
+}
+export interface AgentExternalAcpCandidates {
+  candidates: AgentExternalAcpCandidate[];
+}
+export interface AgentExternalAcpCandidate {
+  name: string;
+  executable: string;
+  args: string[];
+  configured: boolean;
+  configuredId?: string | null;
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
@@ -6769,17 +7131,69 @@ export interface ComputerBrowserPreparationHeader {
    */
   value: string;
 }
-export interface ComputerEvaluate {
-  code: string;
+export interface DesktopRequest {
   /**
-   * Execution budget. Trusted consent and macOS/Windows native waits pause it.
-   * Ordinary asynchronous waits remain charged. Interrupted REPLs require reset.
+   * Target window ("w<id>", app name, or { app, windowId }) or "screen". Omit to reuse the current target or frontmost window.
    */
-  timeout_ms?: number;
+  target?: DesktopTarget | null;
   /**
-   * Short, user-facing description of this call, in the user’s language.
+   * Latest observation ID from a prior reply; aborts with stale_observation if the target changed.
    */
-  title?: string | null;
+  observation?: string | null;
+  /**
+   * Sequential steps; stops automatically on context change or user input. Omit to observe the target.
+   */
+  steps?: DesktopStep[];
+  /**
+   * Post-batch capture mode ("auto" returns screenshot + AX elements; "none" skips capture and frame emission).
+   */
+  observe?: DesktopObserve;
+}
+export interface BrowserRequest {
+  /**
+   * Attached tab handle (from reply.target or tabs.attach). Omit to reuse the active tab.
+   */
+  target?: string | null;
+  /**
+   * Latest observation ID from a prior reply; aborts with stale_observation if the document changed.
+   */
+  observation?: string | null;
+  /**
+   * Steps run in order and stop on navigation or changes to the document, dialog, tab visibility, or geometry. Same-page clicks may go undetected. Omit to observe the active tab.
+   */
+  steps?: BrowserStep[];
+  /**
+   * Post-batch capture mode ("auto" returns screenshot + DOM elements; "none" skips capture and frame emission).
+   */
+  observe?: BrowserInclude;
+}
+export interface ComputerReply {
+  target?: string | null;
+  observation?: string | null;
+  executed: number;
+  stop?: ComputerStop | null;
+  unknownStep?: number | null;
+  elements: ComputerElement[];
+  frame?: ComputerFrame | null;
+  results: unknown[];
+  error?: string | null;
+}
+export interface ComputerStop {
+  reason: string;
+  nextStep: number;
+}
+export interface ComputerFrame {
+  width: number;
+  height: number;
+  image: ImageOutput;
+}
+/**
+ * Host-issued image evidence keeps bytes out of the canonical execution log.
+ */
+export interface ImageOutput {
+  detail?: ImageDetail | null;
+  mimeType: string;
+  ref: StorageRef;
 }
 export interface ComputerWatchStage {
   sessionId: string;
@@ -6790,12 +7204,23 @@ export interface ComputerStageSnapshot {
   revision: number;
   targets: ComputerStageTarget[];
   activeTargetId?: string | null;
+  phase?: 'idle' | 'live' | 'finished' | 'stopped' | null;
+  mode?: 'background' | 'browser' | 'drive' | null;
 }
 export interface ComputerStageTarget {
   id: string;
   revision: number;
   title: string;
   kind: ComputerStageTargetKind;
+}
+export interface HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
+  computerRisk: boolean;
 }
 export interface ComputerWatchFrames {
   sessionId: string;
@@ -6980,6 +7405,7 @@ export interface AgentAnswerPage {
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -7033,6 +7459,7 @@ export interface SettingsUsagePage {
 }
 export interface UsageModelAttempt {
   requestId: string;
+  admissionSequence: number;
   origin: UsageOrigin;
   sessionId?: string | null;
   binding?: ModelBinding | null;
@@ -7053,6 +7480,7 @@ export interface AgentStepLink {
  * Public model identity. Credentials and provider handles never belong here.
  */
 export interface ModelBinding {
+  host_root_id?: string | null;
   connection_id: string;
   connection_slug: string;
   model: string;
@@ -7189,11 +7617,13 @@ export interface UsageToolSummary {
 }
 export interface UsageGroupCursor {
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   key?: string | null;
 }
 export interface SettingsUsageSummaryRead {
   range: SettingsUsageRange;
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   cursor: UsageGroupCursor | null;
 }
 export interface PricingUpdate {
@@ -7214,12 +7644,16 @@ export interface SettingsAssistantPreferences {
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
+  gitBashCandidates: string[];
   decisions: DecisionPolicy;
   promptTemplates: PromptTemplate[];
   imageGeneration: ImageGenerationPolicy;
   imageGenerationChoices: SettingsImageGenerationChoice[];
   imageGenerationResolved?: SettingsImageGenerationChoice | null;
   storageLifecycle: StorageLifecyclePolicy;
+  remoteModelSharing: RemoteModelSharingPolicy;
+  dictation: DictationPolicy;
+  botChoiceAutoExpire?: BotChoiceAutoExpire;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7244,10 +7678,6 @@ export interface ShellPolicy {
   executable: string;
   titles: boolean;
 }
-export interface DecisionPolicy {
-  recommendTools: boolean;
-  recommendSkills: boolean;
-}
 export interface PromptTemplate {
   id: string;
   name: string;
@@ -7266,6 +7696,17 @@ export interface StorageLifecyclePolicy {
   coldArchiveAfterDays?: number | null;
   archiveExplicitlyArchived?: boolean;
   pruneStaleTracesAfterDays?: number | null;
+}
+export interface RemoteModelSharingPolicy {
+  enabled?: boolean;
+  allowCoLocated?: boolean;
+  shareExternalAgents?: boolean;
+}
+export interface DictationPolicy {
+  target?: DictationTarget | null;
+  allowLoopback?: boolean;
+  language?: string | null;
+  prompt?: string | null;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -7954,14 +8395,13 @@ export interface AgentList {
   titleQuery?: string;
 }
 export interface AgentCreate {
+  hostCapabilities?: HostCapabilities;
   /**
    * Immutable memory privacy boundary; descendants inherit it.
    */
   incognito?: boolean;
-  /**
-   * Rooms receive messages without running a model. Their mentions address Agent sessions.
-   */
   kind?: AgentSessionKind;
+  layout?: RoomLayout | null;
   /**
    * Apply a file-driven Agent Role by slug at creation.
    */
@@ -7993,6 +8433,26 @@ export interface AgentCreate {
   title: string;
   labels: string[];
   workspace: AgentWorkspaceSelection;
+}
+export interface RoomLayout {
+  primary: SpaceId;
+  spaces: SpaceBinding[];
+  bindings: ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface SpaceBinding {
+  id: SpaceId;
+  package: PackageRef2;
+  entry: string;
+  config: unknown;
+  authority: AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface ServiceBinding {
+  consumer: SpaceId;
+  service: string;
+  provider: SpaceId;
+  [k: string]: unknown | undefined;
 }
 export interface AgentGoalRead {
   sessionId: string;
@@ -8131,6 +8591,9 @@ export interface AgentScheduledDetail {
   misfire: Misfire;
   approved: boolean;
   pendingFire?: string | null;
+  scriptState?: unknown;
+  lastDedupeKey?: string | null;
+  consecutiveErrors?: number;
 }
 export interface AgentScheduledInvestigation {
   sessionId: string;
@@ -8193,6 +8656,10 @@ export interface RecallQuery {
    */
   facts_after?: number | null;
   /**
+   * Continue the older tool-message scan at the returned exclusive row boundary.
+   */
+  tool_before?: number | null;
+  /**
    * An explicit caller-selected result budget; omission retains all matching results.
    */
   limit?: number | null;
@@ -8203,6 +8670,7 @@ export interface RecallQuery {
 export interface AgentRecallPage {
   facts: RecallFact[];
   nextFactsAfter?: number | null;
+  nextToolBefore?: number | null;
   titles: AgentSession[];
   passages: AgentRecallPassage[];
   complete: boolean;
@@ -8225,6 +8693,8 @@ export interface MemoryMetadata {
   temporal: MemoryTemporal;
 }
 export interface AgentSession {
+  hostCapabilities?: HostCapabilities;
+  hostCapabilityCeiling?: HostCapabilities | null;
   incognito?: boolean;
   kind: AgentSessionKind;
   appliedRole?: AppliedRole | null;
@@ -8333,6 +8803,7 @@ export interface AgentImportSourceRef {
 }
 export interface AgentImportQuery {
   text: string;
+  cwd?: string | null;
   includeArchived: boolean;
   cursor: string | null;
 }
@@ -8353,6 +8824,7 @@ export interface AgentImportEntry {
   cwd: string | null;
   updatedAt: number | null;
   archived: boolean;
+  importedSessionId: string | null;
 }
 export interface AgentImportPreview {
   selection: AgentImportSelection;
@@ -8361,6 +8833,7 @@ export interface AgentImportPreview {
   records: number;
   bytes: number;
   incompleteTail: boolean;
+  attachmentsUnavailable?: boolean;
   /**
    * @maxItems 8
    */
@@ -8459,6 +8932,10 @@ export interface AgentProjectLocation {
   project: AgentProject | null;
 }
 export interface AgentFork {
+  /**
+   * Optional narrowing within the source session's authority. Omit to inherit the source session's host capabilities.
+   */
+  hostCapabilities?: HostCapabilities;
   sessionId: string;
   expectedRevision: number;
   position: AgentForkPosition;
@@ -8489,6 +8966,7 @@ export interface AgentDirectory {
   path: string;
 }
 export interface AgentMetadata {
+  hostCapabilities?: HostCapabilities | null;
   /**
    * Omission preserves the conversation's position in the catalog.
    */
@@ -8731,7 +9209,7 @@ export interface AgentAttachment {
 }
 export interface AgentMarkRead {
   sessionId: string;
-  messageId: string;
+  messageId?: string | null;
 }
 export interface AgentWatch {
   sessionId: string;
@@ -8813,12 +9291,6 @@ export interface GrantTarget {
   capability: GrantCapability;
   scope: GrantScope;
   [k: string]: unknown | undefined;
-}
-export interface ComputerAppDisplay {
-  name: string;
-  appPath: string;
-  risk?: ComputerAppRisk | null;
-  warning?: string | null;
 }
 export interface SystemPermissionApplicationLocation {
   fileUrl: string;
@@ -9026,10 +9498,19 @@ export interface AgentGitDiffRead {
 export interface TerminalList {
   sessionId: string;
   offset?: number;
+  /**
+   * Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),
+   * `false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.
+   */
+  humanOnly?: boolean | null;
 }
 export interface TerminalTarget {
   sessionId: string;
   ref: string;
+  /**
+   * Optional visibility guard: when set, rejects resources outside that visibility scope.
+   */
+  humanOnly?: boolean | null;
 }
 /**
  * Exclusive cursor in this original target's native Data/Resize log. A Data
@@ -9054,6 +9535,11 @@ export interface TerminalStart {
    */
   command?: string | null;
   size?: TerminalSize | null;
+  cwd?: string | null;
+  /**
+   * Launch as a human-only terminal invisible to the model.
+   */
+  humanOnly?: boolean | null;
 }
 export interface TerminalController {
   target: TerminalTarget;
@@ -9062,6 +9548,10 @@ export interface TerminalController {
 export interface TerminalControl {
   controller: TerminalController;
   sequence: number;
+  /**
+   * Raw UTF-8 terminal input, mutually exclusive with `actions`.
+   */
+  input?: string | null;
   actions?: RawAction[];
   size?: TerminalSize | null;
 }
@@ -9128,6 +9618,7 @@ export interface QuestionResponse {
 export interface AgentSessionPage {
   revision: string;
   needsYouCount: number;
+  totalCount?: number | null;
   /**
    * @maxItems 32
    */
@@ -9197,6 +9688,7 @@ export interface AgentRun {
   runId: RunId;
   turnId: string;
   state: AgentRunState;
+  recovery?: AgentRunRecovery | null;
 }
 export interface AgentPart {
   startSequence: number;
@@ -9241,6 +9733,10 @@ export interface AgentHistoryRead {
   includeThinking?: boolean;
   view?: HistoryView;
   thought?: Cursor | null;
+  /**
+   * Sequence fence at which the caller's tail WorkGroup was last summarized.
+   */
+  workThrough?: number | null;
 }
 /**
  * Byte offset in one message field's UTF-8 text, not a bearer capability.
@@ -9266,6 +9762,7 @@ export interface AgentHistoryLandmarks {
   landmarks: AgentHistoryLandmark[];
 }
 export interface AgentHistoryLandmark {
+  roomReply?: AgentRoomReply | null;
   importedTurn: number | null;
   order: HistoryOrder;
   lastOrder: HistoryOrder;
@@ -9277,6 +9774,11 @@ export interface AgentHistoryLandmark {
    * The Host's attribution of the Turn's opening message, when it generated it.
    */
   origin?: MessageOrigin | null;
+}
+export interface AgentRoomReply {
+  sessionId: string;
+  messageId: string;
+  [k: string]: unknown | undefined;
 }
 /**
  * Lexicographic tree order: original marker sequences followed by the leaf
@@ -9320,19 +9822,6 @@ export interface AgentQueueEntry {
   messageId: string;
   kind: AgentQueueKind;
   preview: string;
-}
-export interface AgentComputerApps {
-  entries: AgentComputerAppActivityState[];
-}
-export interface AgentComputerAppActivityState {
-  activity: ComputerAppActivity;
-  stopped: boolean;
-}
-export interface ComputerAppActivity {
-  execution: ExecutionIdentity;
-  operationId: string;
-  target: GrantTarget;
-  display: ComputerAppDisplay;
 }
 export interface AgentQueueMessage {
   sessionId: string;
@@ -9417,6 +9906,9 @@ export interface ModelPartIdentity {
  * Display preview only; the original input retains complete text and provenance.
  */
 export interface HistoryQuote {
+  sourceMessageId?: string | null;
+  sourceTurnId?: string | null;
+  sourceSessionId?: string | null;
   text: string;
   label?: string | null;
   truncated: boolean;
@@ -9480,10 +9972,17 @@ export interface HistoryFoldedWork {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryWorkImage {
   position: HistoryRowAddress;
   image?: number | null;
+}
+export interface HistoryReportedAttachment {
+  attachmentId: string;
+  sessionId: string;
 }
 export interface HistoryWorkGroup {
   end: Cursor;
@@ -9502,6 +10001,10 @@ export interface HistoryWorkGroup {
    */
   firstToolUseId?: string | null;
   /**
+   * The latest shown step's tool, when it is one (matches `last_call`).
+   */
+  lastToolUseId?: string | null;
+  /**
    * Presentation key of the group's latest shown tool call, when that tool has one.
    */
   lastToolPresentation?: string | null;
@@ -9510,6 +10013,9 @@ export interface HistoryWorkGroup {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryToolCall {
   /**
@@ -9608,6 +10114,7 @@ export interface AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
+  ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
   workspacePath: string;
@@ -9616,6 +10123,7 @@ export interface AgentRoomMember {
   archived?: boolean;
   unavailable?: boolean;
   addedAt?: number | null;
+  avatarId?: string | null;
 }
 export interface AgentHistorySearch {
   sessionId: string;

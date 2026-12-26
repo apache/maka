@@ -12,6 +12,8 @@
 //!   (by path, or by name on the `PATH`): the types it lacks are added to
 //!   its `MimeType`, and a URL field code to its `Exec` when it has none,
 //!   every other line kept as it is;
+//! - one a development run of the app left behind (`nsh run`, ended before
+//!   it could remove it): it is NSH's, and goes ([`remove_leftover`]);
 //! - one that starts another executable (another copy of the app): it is
 //!   left alone. The copies share the application id, so whichever runs
 //!   gets the other's links through GApplication.
@@ -37,11 +39,59 @@ static EXEC_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The key that marks an entry NSH wrote, which it may rewrite.
 const GENERATED: &str = "X-NSH-Generated";
 
+/// The key that marks the entry `nsh run` writes for the app it runs in
+/// place (crates/nsh-cli/src/run.rs), hidden from launchers.
+const DEVELOPMENT: &str = "X-NSH-Development";
+
 /// Sets the arguments the desktop entry starts the executable with before
 /// the URL: a development host names the app it runs (`--app-id …`),
 /// which a release runner reads from its package.
 pub fn set_exec_args(args: Vec<String>) {
     *EXEC_ARGS.lock().unwrap_or_else(|e| e.into_inner()) = args;
+}
+
+/// Removes the hidden entry of an earlier `nsh run` of the app that was
+/// killed: it comes before the one its package installed, and so hides the
+/// app from launchers.
+pub(crate) fn remove_leftover(app_id: &str) {
+    let Ok(exe) = nsh_core::restart::program_path() else {
+        return;
+    };
+    let path = glib::user_data_dir()
+        .join("applications")
+        .join(format!("{app_id}.desktop"));
+    let Ok(Some(text)) = read(&path) else {
+        return;
+    };
+    let this = exe.canonicalize().unwrap_or(exe);
+    let starts_this =
+        |program: &str| resolve(program).is_some_and(|p| p.canonicalize().is_ok_and(|p| p == this));
+    if !leftover(&text, starts_this) {
+        return;
+    }
+    // A run holds the lock from before it writes the entry until it removed
+    // it (`run_lock` of crates/nsh-cli/src/run.rs).
+    let lock = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join(format!("nsh-run-{app_id}.lock"));
+    let lock = std::fs::OpenOptions::new().append(true).open(lock).ok();
+    // Kept until the entry is gone: a run that starts meanwhile waits for it.
+    if lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(&path) {
+        log::warn!("nsh: cannot remove {}: {e}", path.display());
+    }
+}
+
+/// Whether the entry `text` is a development run's, and not of the run that
+/// started this executable (`starts_this` of its program).
+fn leftover(text: &str, starts_this: impl Fn(&str) -> bool) -> bool {
+    value(text, DEVELOPMENT).is_some_and(|v| v == "true")
+        && !value(text, "Exec")
+            .and_then(|exec| program(&exec))
+            .is_some_and(|program| starts_this(&program))
 }
 
 /// Makes the app's desktop entry open `schemes` and the files of
@@ -72,7 +122,14 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
     let this = exe.canonicalize().unwrap_or_else(|_| exe.clone());
     let starts_this =
         |program: &str| resolve(program).is_some_and(|p| p.canonicalize().is_ok_and(|p| p == this));
-    let plan = plan(current.as_deref(), &ours, app_id, &types, starts_this);
+    // `nsh run` started it: with arguments (a TSX app's host), or naming the
+    // app's directory (a Rust app's runner).
+    let development = !args.is_empty() || std::env::var_os("NSH_APP_DIR").is_some();
+    let plan = if development && installed(current.as_deref(), app_id, starts_this) {
+        Plan::Foreign
+    } else {
+        plan(current.as_deref(), &ours, app_id, &types, starts_this)
+    };
     if plan == Plan::Foreign {
         log::info!(
             "nsh: {} starts another copy of the app; leaving it as it is",
@@ -185,6 +242,20 @@ enum Plan {
     Write(String),
     /// It starts another executable: left alone.
     Foreign,
+}
+
+/// Whether `current` is the entry NSH wrote for an installed copy of the app,
+/// which a development run leaves alone: rewritten, it would hide the
+/// installed app from launchers, or start the development build, long after
+/// the run.
+fn installed(current: Option<&str>, app_id: &str, starts_this: impl Fn(&str) -> bool) -> bool {
+    current.is_some_and(|text| {
+        written_by_nsh(text, app_id)
+            && value(text, "NoDisplay").is_none_or(|v| v != "true")
+            && !value(text, "Exec")
+                .and_then(|exec| program(&exec))
+                .is_some_and(|program| starts_this(&program))
+    })
 }
 
 /// What the entry `current` (`None`: there is none) needs: NSH's own, `ours`,
@@ -436,7 +507,8 @@ fn entry(
         escape(app_id)
     ));
     if !args.is_empty() {
-        text.push_str("NoDisplay=true\n");
+        // Its run's to remove, as the one `nsh run` writes.
+        text.push_str(&format!("NoDisplay=true\n{DEVELOPMENT}=true\n"));
     }
     let types: String = types.all.iter().map(|kind| format!("{kind};")).collect();
     text.push_str(&format!("MimeType={types}\n{GENERATED}=true\n"));
@@ -475,7 +547,7 @@ fn launch_args_from(
                 Err(arg) => {
                     let path = Path::new(&arg);
                     let file = gio::File::for_path(path);
-                    (path.is_file() && file_types.iter().any(|t| t.matches(path)))
+                    nsh_core::file_type::opens_path(file_types, path)
                         .then(|| file.uri().to_string())
                 }
             }
@@ -485,7 +557,7 @@ fn launch_args_from(
 
 /// The `file://` URL of `arg` (a path, relative to `cwd` or the process's
 /// directory, or a `file:` URL) when it names an existing file of one of
-/// `file_types`.
+/// `file_types`, or a folder when one of them is folders (`inode/directory`).
 pub(crate) fn file_url(
     arg: &str,
     cwd: Option<&std::path::Path>,
@@ -499,7 +571,7 @@ pub(crate) fn file_url(
         None => gio::File::for_commandline_arg(arg),
     };
     let path = file.path()?;
-    (path.is_file() && file_types.iter().any(|t| t.matches(&path))).then(|| file.uri().to_string())
+    nsh_core::file_type::opens_path(file_types, &path).then(|| file.uri().to_string())
 }
 
 /// Whether `arg` is a URL of one of `schemes`.
@@ -547,6 +619,80 @@ mod tests {
     }
 
     #[test]
+    fn folders_open_when_the_app_declares_inode_directory() {
+        let dir = std::env::temp_dir().join(format!("nsh-links-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let parse = |json: &str| {
+            nsh_core::file_type::file_types_from_json(&json.parse::<nsh_core::JsonValue>().unwrap())
+        };
+        let text = parse(r#"[{ "name": "Text", "extensions": ["txt"] }]"#);
+        let folders = parse(
+            r#"[{ "name": "Text", "extensions": ["txt"] },
+                { "name": "Folder", "contentTypes": ["public.folder"], "mimeTypes": ["inode/directory"] }]"#,
+        );
+        // Undeclared: a folder is dropped, a file of the types still passes.
+        assert_eq!(file_url("project", Some(&dir), &text), None);
+        assert!(file_url("notes.txt", Some(&dir), &text).is_some());
+        // Declared: the folder comes as its `file://` URL.
+        let url = file_url("project", Some(&dir), &folders).unwrap();
+        assert!(
+            url.starts_with("file:///") && url.ends_with("/project"),
+            "{url}"
+        );
+        let program = std::ffi::OsString::from("/opt/b/b");
+        let folder = dir.join("project").into_os_string();
+        assert_eq!(
+            launch_args_from([program.clone(), folder.clone()], &[], &text),
+            ["/opt/b/b"]
+        );
+        assert_eq!(
+            launch_args_from([program, folder.clone()], &[], &folders),
+            ["/opt/b/b".to_owned(), folder.into_string().unwrap()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_is_the_entry_of_another_executables_run() {
+        let run = "[Desktop Entry]\nType=Application\nName=com.a.b\nExec=/x/nsh-linux-host\n\
+                   StartupWMClass=com.a.b\nTerminal=false\nNoDisplay=true\n\
+                   X-NSH-Development=true\n";
+        let starts = |exe: &'static str| move |program: &str| program == exe;
+        // The installed app finds it; the run itself needs it.
+        assert!(leftover(run, starts("/usr/lib/com.a.b/B")));
+        assert!(!leftover(run, starts("/x/nsh-linux-host")));
+        // An installer's, the user's and NSH's own stay.
+        let other = run.replace("X-NSH-Development=true\n", "");
+        assert!(!leftover(&other, starts("/usr/lib/com.a.b/B")));
+        let own = run.replace(DEVELOPMENT, GENERATED);
+        assert!(!leftover(&own, starts("/usr/lib/com.a.b/B")));
+    }
+
+    /// A run of an app with links does not hide its installed copy (#7724).
+    #[test]
+    fn a_development_run_leaves_the_installed_copys_entry() {
+        let types = types(&["b"], &[]);
+        let installed_at = |exe: &str, args: &[String]| {
+            let text = entry("com.a.b", "B", Path::new(exe), args, &types, None);
+            installed(Some(&text), "com.a.b", |program| {
+                program == "/x/nsh-linux-host"
+            })
+        };
+        assert!(installed_at("/usr/lib/com.a.b/B", &[]));
+        // Its own, and the hidden one of an earlier host, are rewritten.
+        assert!(!installed_at("/x/nsh-linux-host", &[]));
+        let host_args = ["--app-id".to_owned(), "com.a.b".to_owned()];
+        assert!(!installed_at("/old/nsh-linux-host", &host_args));
+        assert!(!installed(None, "com.a.b", |_| false));
+        // The hidden one is a leftover to the installed app.
+        let host = Path::new("/x/nsh-linux-host");
+        let hidden = entry("com.a.b", "B", host, &host_args, &types, None);
+        assert!(leftover(&hidden, |program| program == "/usr/lib/com.a.b/B"));
+    }
+
+    #[test]
     fn links_are_urls_of_the_schemes() {
         let schemes = vec!["myapp".to_owned()];
         assert!(is_link("myapp://open/1", &schemes));
@@ -575,7 +721,7 @@ mod tests {
         let args = ["--app-id".to_owned(), "a%b".to_owned()];
         let e = entry("com.a.b", "B", exe, &args, &types(&["b", "bb"], &[]), None);
         assert!(
-            e.contains("Exec=\"/opt/my \\\\\"b\\\\\"/b\" \"--app-id\" \"a%%b\" %u\n"),
+            e.contains("Exec=\"/opt/my \\\\\"b\\\\\"/b\" --app-id \"a%%b\" %u\n"),
             "{e}"
         );
         assert_eq!(
@@ -601,10 +747,14 @@ mod tests {
         );
         assert_eq!(
             e,
-            "[Desktop Entry]\nType=Application\nName=B C\nExec=\"/opt/b/b\" %U\n\
+            "[Desktop Entry]\nType=Application\nName=B C\nExec=/opt/b/b %U\n\
              TryExec=/opt/b/b\nIcon=/opt/b/com.a.b.png\nStartupWMClass=com.a.b\n\
              Terminal=false\nMimeType=x-scheme-handler/b;video/mp4;\nX-NSH-Generated=true\n"
         );
+        // A plain path stays unquoted: xdg-open's generic launcher runs the
+        // first word as written, so a quoted one names no program (#6609).
+        let e = entry("a", "A", Path::new("/home/me/app/app"), &[], &types, None);
+        assert!(e.contains("\nExec=/home/me/app/app %U\n"), "{e}");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use nsh_core::{
 use super::{
     DiffAnnotation, DiffExpand, DiffIndicators, DiffLayout, DiffSeparator, DiffSide, DiffViewPart,
     DiffViewProps,
-    controller::{Dv, RowCell, Span, Tint},
+    controller::{Dv, Look, RowCell, Span, Tint},
     geometry,
     layout::Row,
     review::HoverPart,
@@ -80,6 +80,7 @@ impl Column {
 pub(crate) fn render(dv: Dv) -> impl IntoElement {
     let props = dv.props;
     let (scroll_dv, layout_dv) = (dv.clone(), dv.clone());
+    let (start_dv, wheel_dv) = (dv.clone(), dv.clone());
     let height = {
         let dv = dv.clone();
         move || dv.rows_height()
@@ -98,6 +99,8 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         .line_height(move || {
             nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
         })
+        .on_scroll_drag_start(move |_: &Point<Points>| start_dv.user_scrolled())
+        .on_wheel(move |_: &WheelEvent| wheel_dv.user_scrolled())
         .on_scroll(move |e: &ScrollEvent| {
             let y = e.offset.y;
             scroll_dv.content_scroll_y.set(y);
@@ -150,7 +153,7 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
                 .child(separators(dv.clone(), rows))
                 .child(super::files::headers(dv.clone(), rows))
                 .child(hunk_actions(dv.clone(), rows))
-                .child(annotations(dv.clone()))
+                .child(annotations(dv.clone(), rows))
                 .child(add_controls(dv.clone())),
         )
         .child(
@@ -549,6 +552,13 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
             dv.st.borrow().wrap_columns
         })
     };
+    let document = {
+        let dv = dv.clone();
+        move || {
+            dv.rev.get();
+            Some(dv.st.borrow_mut().document(column.side()))
+        }
+    };
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
     let mut el = scroll().horizontal().flex_1();
@@ -572,8 +582,10 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
             // selects the code across its rows, never into the other side
             // of a split view, and the gutter's numbers and signs, the
             // separators and the app's controls (all outside it) stay out.
+            // Only the rows in view are mounted: the document has the rest.
             view()
                 .selectable(true)
+                .__selection_document(document)
                 .relative()
                 .min_w(relative(1.0))
                 .w(width)
@@ -604,6 +616,7 @@ fn line_row(
         .child(dynamic(move || {
             let cell = cell.get()?;
             let tint = cell.kind;
+            let line_look = cell.line;
             let mut list = vec![DiffViewPart::Line];
             match tint {
                 Tint::Added => list.push(DiffViewPart::LineAdded),
@@ -638,6 +651,17 @@ fn line_row(
                 });
                 el = el.on_press(move || dv.number_press(row, side));
             }
+            // The app's decorations' look of the row, over its tint and
+            // under its text.
+            if !line_look.is_empty() {
+                el = el.child(look(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .pointer_events(PointerEvents::None),
+                    line_look,
+                ));
+            }
             for (index, spans) in lines.into_iter().enumerate() {
                 let spans = spans
                     .into_iter()
@@ -650,7 +674,9 @@ fn line_row(
                 // The platform's own highlight: the line selection's tint is
                 // the theme's selection color, and the two stay apart.
                 let line = text("")
-                    .when(tint != Tint::Filler, |t| t.select_text())
+                    .when(tint != Tint::Filler, |t| {
+                        t.select_text().__document_line(row as u32)
+                    })
                     // A wrapped line's later parts continue its first:
                     // a copy gives the line whole.
                     .when(index > 0, |t| t.continues_text(true))
@@ -689,9 +715,45 @@ fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {
             Tint::Deleted => (DELETED, DiffViewPart::WordDeleted),
             _ => (ADDED, DiffViewPart::WordAdded),
         };
-        el = part(el.bg(color.opacity(0.3)), props, which);
+        el = el.bg(color.opacity(0.3));
+        if span.look.is_empty() {
+            el = part(el, props, which);
+        } else {
+            // The word's part, then the app's decorations over it.
+            let Look { class, style } = span.look;
+            el = el
+                .app_class(move || {
+                    props.classes.with(|c| {
+                        let joined: Vec<&str> = c
+                            .get(which)
+                            .map(|s| s.as_str())
+                            .into_iter()
+                            .chain(class.as_deref())
+                            .collect();
+                        (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
+                    })
+                })
+                .inline_style(move || {
+                    props
+                        .styles
+                        .with(|s| merge_styles(s.get(which).into_iter().chain(style.as_ref())))
+                });
+        }
+    } else {
+        el = look(el, span.look);
     }
     el.into_element()
+}
+
+/// `el` with the classes and style the app's decorations give it.
+fn look<E: Element>(mut el: E, look: Look) -> E {
+    if let Some(class) = look.class {
+        el = el.app_class(Some(class));
+    }
+    if let Some(style) = look.style {
+        el = el.inline_style(style);
+    }
+    el
 }
 
 /// The separators in view, across the view.
@@ -848,24 +910,48 @@ fn hunk_actions(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
 }
 
 /// The app's annotations whose lines show, under their lines across their
-/// side (split) or the view, as tall as they lay out.
-fn annotations(dv: Dv) -> impl IntoElement {
+/// side (split) or the view, as tall as they lay out. One is made the first
+/// time its row is among the rows made (`rows`: the ones in view and a reach
+/// around them) and stays made while its line is in the diff (`State::shown`);
+/// the others wait, as tall as the ones that showed (`State::place`).
+fn annotations(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     let props = dv.props;
     let list = {
         let dv = dv.clone();
         computed(move || {
             dv.rev.get();
             if props.render_annotation.get().is_none() {
+                // The cards go: what was made of them goes too, or the ones
+                // far from the view would be made again with the renderer.
+                dv.st.borrow_mut().cards_gone();
+                return Vec::new();
+            }
+            // Nothing to make (the rows are not read: no scroll makes this
+            // list again).
+            if dv.st.borrow().annotations.is_empty() {
                 return Vec::new();
             }
             let split = props.layout.get() == DiffLayout::Split;
-            let st = dv.st.borrow();
-            st.annotations
-                .iter()
-                .zip(&st.placed)
-                .filter(|(_, placed)| placed.is_some())
-                .map(|(annotation, _)| (annotation.clone(), split))
-                .collect::<Vec<_>>()
+            let rows = rows.get();
+            let mut made = Vec::new();
+            {
+                let mut st = dv.st.borrow_mut();
+                let st = &mut *st;
+                // One that was made stays made while its line shows; one
+                // whose line is collapsed goes, and comes back near the view
+                // only.
+                for (annotation, placed) in st.annotations.iter().zip(&st.placed) {
+                    let Some((row, _)) = placed else {
+                        st.shown.remove(&annotation.id);
+                        continue;
+                    };
+                    if rows.binary_search(row).is_ok() || st.shown.contains(&annotation.id) {
+                        st.shown.insert(annotation.id.clone());
+                        made.push((annotation.clone(), split));
+                    }
+                }
+            }
+            made
         })
     };
     each(

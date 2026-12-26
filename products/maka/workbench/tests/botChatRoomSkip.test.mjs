@@ -1,0 +1,374 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  botTurnActivity,
+  botTurnEnding,
+  createBotTranscriptCore,
+  shouldAcknowledgeBotReply,
+} from '../app/botTranscriptCore.ts';
+import {
+  HistoryRows,
+  historyFollowPosition,
+  historyFollowTail,
+  roomOnlyTurns,
+  roomTurnNeedsBackfill,
+  chatTurnVisibility,
+  userAuthored,
+} from '../app/history.ts';
+import { projectProcessGroups, turnOutcome } from '../app/processGroups.ts';
+import { buildTurnNavigationItems } from '../app/turnNavigationCore.ts';
+
+const SESSION = 'bot-session';
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+const row = (id, text, sequence, extra = {}) => ({
+  key: `live:${sequence}/body`,
+  messageId: id,
+  field: 'body',
+  role: 'assistant',
+  text,
+  position: { kind: 'live', sequence, itemIndex: 0 },
+  order: { path: [sequence], itemIndex: 0 },
+  fragments: [{ offset: 0, text }],
+  ...extra,
+});
+
+test('outboxStatus tracks initial Bot outbox sync lifecycle from loading to ready or failed', async () => {
+  let releasePage;
+  const botHost = {
+    query: async (_endpoint, _method, input) => {
+      if (input.limit === 0) return { sessionId: SESSION, isBot: true, through: 1, messages: [] };
+      return await new Promise((resolve) => {
+        releasePage = () =>
+          resolve({
+            sessionId: SESSION,
+            isBot: true,
+            through: 1,
+            messages: [
+              {
+                sequence: 1,
+                messageId: 'm1',
+                index: 0,
+                text: 'Ready reply',
+                at: 1,
+                turnId: 'turn-1',
+              },
+            ],
+          });
+      });
+    },
+    subscribe: async () => ({
+      next: () => new Promise(() => {}),
+      close: async () => {},
+    }),
+  };
+  const botCore = createBotTranscriptCore(
+    botHost,
+    SESSION,
+    () => {},
+    undefined,
+    () => SESSION,
+  );
+  await settle();
+  assert.equal(botCore.outboxStatus(), 'loading');
+  releasePage();
+  await settle();
+  await settle();
+  assert.equal(botCore.outboxStatus(), 'ready');
+  assert.deepEqual(
+    botCore.forTurn('turn-1').map((entry) => entry.text),
+    ['Ready reply'],
+  );
+  botCore.close();
+
+  const failingCore = createBotTranscriptCore(
+    {
+      query: async () => {
+        throw new Error('persistent failure');
+      },
+      subscribe: async () => ({
+        next: () => new Promise(() => {}),
+        close: async () => {},
+      }),
+    },
+    SESSION,
+    () => {},
+    async () => {},
+    () => SESSION,
+  );
+  for (let i = 0; i < 10; i++) await settle();
+  assert.equal(failingCore.outboxStatus(), 'failed');
+  failingCore.close();
+});
+
+test('bot chat follow tail preserves host-origin anchor and closedStarts never skips past tail', () => {
+  const direct = row('u-1', 'Direct', 10, {
+    role: 'user',
+    field: 'body',
+    turnId: 'turn-1',
+    fragments: [{ offset: 0, text: 'Direct' }],
+  });
+  const workerAnchor = row('u-2', 'Worker report', 20, {
+    role: 'user',
+    field: 'body',
+    turnId: 'turn-2',
+    origin: { kind: 'bot_worker', sessionId: 'worker-1' },
+    fragments: [{ offset: 0, text: 'Worker report' }],
+  });
+
+  // Ordinary chat skips activity user rows, while Bot Chat keeps SendUser host-origin anchors.
+  assert.equal(historyFollowTail([direct, workerAnchor], 'chat', false), direct);
+  assert.equal(historyFollowTail([direct, workerAnchor], 'chat', true), workerAnchor);
+
+  // closedStarts after the loaded tail must not jump past intervening rows.
+  assert.deepEqual(historyFollowPosition(direct, [], [25]), {
+    kind: 'after',
+    cursor: { position: direct.position, field: 'body', offset: 0 },
+  });
+  // closedStarts at or before the loaded tail re-reads from that earlier start seat.
+  assert.deepEqual(historyFollowPosition(workerAnchor, [], [15]), {
+    kind: 'event',
+    sequence: 15,
+  });
+  // Without a loaded tail, follow starts from the beginning rather than skipping ahead.
+  assert.deepEqual(historyFollowPosition(undefined, [], [25]), { kind: 'start' });
+});
+
+test('roomOnlyTurns identifies turns initiated solely by a Room while preserving direct and mixed turns', () => {
+  const directUser = row('d1', 'Hi', 1, { role: 'user', field: 'body', turnId: 'direct' });
+  const roomOnlyUser = row('r1', 'From room', 2, {
+    role: 'user',
+    field: 'body',
+    turnId: 'room-only',
+    origin: { kind: 'room', sessionId: 'room-1', messageId: 'rm-1', author: { kind: 'human' } },
+  });
+  const mixedDirect = row('m1', 'Direct start', 3, {
+    role: 'user',
+    field: 'body',
+    turnId: 'mixed',
+  });
+  const mixedRoom = row('m2', 'Interleaved room', 4, {
+    role: 'user',
+    field: 'body',
+    turnId: 'mixed',
+    origin: { kind: 'room', sessionId: 'room-1', messageId: 'rm-2', author: { kind: 'human' } },
+  });
+  const sessionUser = row('s1', 'From session', 5, {
+    role: 'user',
+    field: 'body',
+    turnId: 'from-session',
+    origin: { kind: 'session', execution: { sessionId: 'other' } },
+  });
+
+  const hidden = roomOnlyTurns([directUser, roomOnlyUser, mixedDirect, mixedRoom, sessionUser]);
+  assert.deepEqual([...hidden], ['room-only']);
+});
+
+test('shouldAcknowledgeBotReply clears unread at or past the latest reply and when pushed above history tail', () => {
+  const base = {
+    latest: { turnId: 'turn-reply', at: 1000 },
+    displayKeys: ['row/1', 'bot/turn-reply', 'quiet/2', 'quiet/3'],
+    visibleRows: new Set(['bot/turn-reply']),
+    reading: 'chat',
+    ready: true,
+    atHistoryTail: true,
+    historyFollowPaused: false,
+    innerReaderOpen: false,
+    historyBelow: false,
+    navigating: false,
+    running: false,
+    outboxReady: true,
+    hasTurnInHistory: true,
+    hasOlderHistory: false,
+    earliestRowTimestamp: 900,
+  };
+
+  // Directly visible reply acknowledges.
+  assert.equal(shouldAcknowledgeBotReply(base), true);
+  // Scrolled past the reply into subsequent quiet turns at the bottom still acknowledges.
+  assert.equal(
+    shouldAcknowledgeBotReply({ ...base, visibleRows: new Set(['quiet/2', 'quiet/3']) }),
+    true,
+  );
+  // Scrolled up above the reply does not prematurely acknowledge.
+  assert.equal(shouldAcknowledgeBotReply({ ...base, visibleRows: new Set(['row/1']) }), false);
+  // Trajectory view does not acknowledge unseen Bot Chat replies.
+  assert.equal(shouldAcknowledgeBotReply({ ...base, reading: 'trajectory' }), false);
+
+  // Reply pushed above the loaded history tail window by subsequent quiet/room turns
+  // acknowledges once the user reaches the bottom of the tail.
+  assert.equal(
+    shouldAcknowledgeBotReply({
+      ...base,
+      latest: { turnId: 'turn-older', at: 500 },
+      displayKeys: ['quiet/10', 'quiet/11'],
+      visibleRows: new Set(['quiet/11']),
+      hasTurnInHistory: false,
+      hasOlderHistory: true,
+      earliestRowTimestamp: 900,
+    }),
+    true,
+  );
+
+  // Brand-new outbox reply whose turn has not yet arrived in history does not prematurely acknowledge.
+  assert.equal(
+    shouldAcknowledgeBotReply({
+      ...base,
+      latest: { turnId: 'turn-brand-new', at: 2000 },
+      displayKeys: ['quiet/10', 'quiet/11'],
+      visibleRows: new Set(['quiet/11']),
+      hasTurnInHistory: false,
+      hasOlderHistory: true,
+      earliestRowTimestamp: 900,
+    }),
+    false,
+  );
+});
+
+test('Room Space wakes stay in the trajectory and never replace direct input', () => {
+  const wake = row('w', 'Space wake', 2, {
+    role: 'user',
+    turnId: 'turn',
+    origin: { kind: 'room_space', roomId: 'room-1', spaceId: 'wake', seatId: 'agent-1' },
+  });
+  const mention = row('r', 'Mention', 1, {
+    role: 'user',
+    turnId: 'turn',
+    origin: { kind: 'room', sessionId: 'room-1', messageId: 'rm-1', author: { kind: 'human' } },
+  });
+  const direct = row('d', 'Direct', 1, { role: 'user', turnId: 'turn' });
+  assert.deepEqual([...roomOnlyTurns([wake])], ['turn']);
+  const folded = { ...wake, text: '', messageId: undefined, work: { messages: 1 } };
+  assert.equal(roomOnlyTurns([folded]).size, 0);
+  assert.equal(roomOnlyTurns([folded, wake]).size, 0);
+  const fork = { kind: 'snapshot', path: ['branch'], snapshot: 's' };
+  const inherited = { ...folded, position: { ...wake.position, ...fork } };
+  assert.equal(roomOnlyTurns([inherited]).size, 1);
+  assert.equal(roomOnlyTurns([{ ...inherited, origin: mention.origin }]).size, 1);
+  const human = { ...direct, position: { ...direct.position, ...fork } };
+  assert.equal(roomOnlyTurns([inherited, human]).size, 0);
+  const mixed = { ...inherited, origin: undefined, work: { messages: 2 } };
+  assert.equal(roomOnlyTurns([mixed, { ...wake, position: inherited.position }]).size, 0);
+  assert.equal(userAuthored(mixed), false);
+  const scheduled = { ...folded, origin: { kind: 'automation', automationId: 'a', title: 'A' } };
+  assert.equal(roomOnlyTurns([scheduled, wake]).size, 0);
+  const thought = { ...scheduled, role: 'assistant', field: 'thinking', position: human.position };
+  assert.equal(roomOnlyTurns([inherited, thought]).size, 0);
+  assert.deepEqual([...roomOnlyTurns([mention, wake])], ['turn']);
+  assert.equal(roomOnlyTurns([direct, wake]).size, 0);
+  assert.equal(roomOnlyTurns([wake, direct]).size, 0);
+  assert.equal(historyFollowTail([direct, wake], 'chat'), direct);
+  assert.equal(historyFollowTail([direct, wake], 'conversation'), wake);
+  assert.equal(historyFollowTail([direct, wake], 'chat', true), wake);
+
+  const projected = projectProcessGroups({
+    rows: [direct, wake],
+    toolActivity: [],
+    activeTurnId: 'turn',
+  });
+  assert.deepEqual(
+    projected.entries.map((entry) => entry.kind),
+    ['message', 'process'],
+  );
+  assert.equal(projected.rowsById.get(projected.entries[0].rowId), direct);
+  assert.equal(projected.rowsById.get(projected.entries[1].rowIds[0]), wake);
+});
+
+test('folded live Room inputs need earlier pages without hiding an admitted mixed turn', () => {
+  const direct = row('d', 'Direct', 1, { role: 'user', turnId: 'turn' });
+  for (const kind of ['room', 'room_space']) {
+    const wake = row('w', 'Wake', 2, { role: 'user', turnId: 'turn', origin: { kind } });
+    const folded = { ...wake, messageId: undefined, text: '', work: { messages: 1 } };
+    assert.equal(roomTurnNeedsBackfill([folded]), true);
+    assert.equal(roomTurnNeedsBackfill([folded, wake]), true);
+    assert.equal(roomTurnNeedsBackfill([direct, folded, wake]), false);
+    assert.equal(roomOnlyTurns([folded, wake]).size, 0);
+    assert.equal(chatTurnVisibility([folded, wake]), 'visible');
+    assert.equal(chatTurnVisibility([wake]), 'room');
+    assert.equal(chatTurnVisibility([wake, direct]), 'visible');
+  }
+});
+
+test('Bot projection keeps compaction and explicit replies without a spurious unanswered note', () => {
+  const compact = row('c', '', 3, {
+    turnId: 'turn',
+    role: 'compaction',
+    timing: { startedAt: 1, finished: { outcome: 'completed', at: 3 } },
+    compaction: { durationMs: 2 },
+  });
+  const direct = row('d', 'Hello', 1, { role: 'user', turnId: 'turn' });
+  const sleep = row('s', '', 2, {
+    role: 'tool_call',
+    turnId: 'turn',
+    tool: {
+      toolUseId: 'sleep',
+      call: { name: 'sleep', position: { kind: 'live', sequence: 2, itemIndex: 0 } },
+    },
+  });
+  const ending = (rows, sent) => {
+    const section = projectProcessGroups({ rows, toolActivity: [], activeTurnId: null });
+    const turn = section.turns.get('turn');
+    assert.equal(turnOutcome(turn), 'completed');
+    assert.ok(
+      section.entries.some(
+        (entry) => entry.kind === 'message' && section.rowsById.get(entry.rowId) === compact,
+      ),
+    );
+    return botTurnEnding({
+      finished: !turn.active,
+      outcome: turnOutcome(turn),
+      sent,
+      activity: botTurnActivity(section.rowsById.values()).get('turn'),
+    });
+  };
+  assert.equal(ending([compact], false), 'other');
+  assert.equal(ending([compact], true), 'replied');
+  assert.equal(ending([direct, compact], false), 'unanswered');
+  assert.equal(ending([direct, sleep, compact], false), 'quiet');
+  assert.equal(ending([{ ...direct, foldedWork: { slept: true } }, compact], false), 'quiet');
+});
+
+test('a folded wake anchors the Bot SendUser reply without creating a direct prompt', () => {
+  const rows = new HistoryRows();
+  const anchor = row(undefined, '', 1, {
+    role: 'user',
+    turnId: 'sent',
+    origin: null,
+    work: { messages: 1 },
+  });
+  rows.put([anchor]);
+  assert.equal(historyFollowTail(rows.ordered, 'chat', true), anchor);
+  const navigation = (messages) =>
+    buildTurnNavigationItems({
+      landmarks: { through: 1, items: [] },
+      userRows: rows.userRows.values(),
+      rowsByTurn: rows.byTurn,
+      reading: 'chat',
+      botView: 'bot',
+      botMessagesForTurn: () => messages,
+    });
+  assert.deepEqual(navigation([]), []);
+  const [reply] = navigation([{ turnId: 'sent', text: 'Personal alert' }]);
+  assert.equal(reply.label, 'Personal alert');
+  assert.equal(reply.botReply, true);
+  assert.deepEqual(reply.anchor.position, anchor.position);
+});

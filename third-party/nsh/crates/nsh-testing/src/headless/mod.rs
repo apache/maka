@@ -365,6 +365,11 @@ enum RouteWait {
 /// click: the platforms' default double-click time.
 const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How far a press may land from the last, along each axis, to count as
+/// its next click: GTK's default double-click distance, and the iOS
+/// backend's `CLICK_DISTANCE`.
+const CLICK_DISTANCE: f32 = 5.0;
+
 /// An app on a headless engine ([`start`]) and what it shows ([`Screen`]),
 /// driven by steps: press views, type into inputs, scroll, go back, wait
 /// for what it shows.
@@ -436,10 +441,10 @@ pub struct Headless {
     /// The color the user picks on the screen ([`Headless::on_screen_color`]).
     screen_color: Option<nsh_core::Hsla>,
     /// The paths the user picks in the open dialog
-    /// ([`Headless::on_pick_paths`]).
+    /// ([`Headless::on_open_dialog`]).
     picked_paths: Vec<std::path::PathBuf>,
     /// The path the user chooses in the save dialog
-    /// ([`Headless::on_pick_save_path`]).
+    /// ([`Headless::on_save_dialog`]).
     save_path: Option<std::path::PathBuf>,
     /// The URLs whose images fail to load ([`Headless::fail_images`]).
     failing_images: Vec<stub::Url>,
@@ -508,9 +513,10 @@ pub struct Headless {
     /// The embedding app's channel with the app (`EngineConfig::host`),
     /// which the test plays.
     host: nsh_engine::HostChannel,
-    /// The last press: its view and when, for counting a double press as
-    /// the platforms do ([`CLICK_INTERVAL`]).
-    last_press: Option<(NodeId, nsh_core::time::Instant, u32)>,
+    /// The last press: its view, when, where (in the root) and its click
+    /// count, for counting a double press as the platforms do
+    /// ([`CLICK_INTERVAL`], [`CLICK_DISTANCE`]).
+    last_press: Option<(NodeId, nsh_core::time::Instant, Point<Points>, u32)>,
     /// Where the app's `nsh/host` calls go (the web page's host).
     #[cfg(feature = "js")]
     host_calls: Option<HostCalls>,
@@ -522,9 +528,47 @@ pub struct Headless {
     /// The page's history, for an app started at a page's address
     /// ([`Headless::start_at_page`]).
     history: Option<browser::History>,
+    /// Isolated `<PluginSurface>` slots hosted by this headless run, retaining
+    /// props across `Remove` -> `Insert` re-attachments while stopping the
+    /// child VM immediately on `Remove`.
+    plugin_surfaces: std::collections::HashMap<NodeId, HeadlessPluginSurfaceSlot>,
+    /// Safe UI sets (`nsh/base` only) forwarded into child `<PluginSurface>` VMs.
+    plugin_ui_sets: Vec<nsh_core::element::Registry>,
     /// The app's turn to have its fakes installed, while its sets give
     /// any; last, so it ends after the engine stopped.
     _fakes_turn: Option<FakesTurn>,
+}
+
+struct HeadlessPluginSurfaceSlot {
+    props: Option<nsh_core::PluginSurfaceProps>,
+    props_dirty: bool,
+    size: Option<Size<Points>>,
+    running: Option<HeadlessPluginSurface>,
+}
+
+struct HeadlessPluginSurface {
+    engine: Engine,
+    batches: Receiver<MountBatch>,
+    errors: Receiver<AppError>,
+    screen: Screen,
+    size: Size<Points>,
+}
+
+struct HeadlessBridgeSink {
+    control: EngineControl,
+    id: NodeId,
+}
+
+impl nsh_core::space_bridge::SpaceBridgeSink for HeadlessBridgeSink {
+    fn post_message(&self, data: nsh_core::JsonValue) {
+        self.control
+            .dispatch_event(self.id, EventKind::Message, EventPayload::Json(data));
+    }
+
+    fn post_binary(&self, bytes: Vec<u8>) {
+        self.control
+            .dispatch_event(self.id, EventKind::Binary, EventPayload::Binary(bytes));
+    }
 }
 
 /// The fakes installed for the headless apps running in the process, and
@@ -703,6 +747,12 @@ impl Headless {
         let viewport = config.viewport;
         let clock = config.clock.clone();
         let host = config.host.clone();
+        let plugin_ui_sets: Vec<nsh_core::element::Registry> = config
+            .ui_sets
+            .iter()
+            .filter(|r| r.specifier() == Some("nsh/base"))
+            .cloned()
+            .collect();
         let system_bar = system_bar(&config);
         let Launched {
             engine,
@@ -774,6 +824,8 @@ impl Headless {
             host_posts: None,
             windows,
             history: None,
+            plugin_surfaces: std::collections::HashMap::new(),
+            plugin_ui_sets,
             _fakes_turn: fakes_turn,
         })
     }
@@ -1325,6 +1377,13 @@ impl Headless {
         }
         self.report_windows();
         self.engine.control().set_environment(self.environment);
+        for slot in self.plugin_surfaces.values() {
+            if let Some(child) = &slot.running {
+                let mut child_env = self.environment;
+                child_env.window = child.size;
+                child.engine.control().set_environment(child_env);
+            }
+        }
         self.done()
     }
 
@@ -1407,20 +1466,21 @@ impl Headless {
 
     /// The platform has file dialogs, a file manager and a trash
     /// ([`nsh_core::platform::Environment::file_requests`]), and the user
-    /// picks `paths` whenever the app shows the open dialog (`pick_paths`;
-    /// none cancels). Opening, revealing and trashing paths then succeed
-    /// without touching them (trashing says nowhere they went); every
-    /// request is in [`Screen::file_requests`].
-    pub fn on_pick_paths(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
+    /// picks `paths` whenever the app shows an open dialog
+    /// (`FileDialog::open_file` / `open_files` / `open_folder` /
+    /// `open_folders`; none cancels). Opening, revealing and trashing paths
+    /// then succeed without touching them (trashing says nowhere they went);
+    /// every request is in [`Screen::file_requests`].
+    pub fn on_open_dialog(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
         self.picked_paths = paths;
-        self.set_environment("onPickPaths", |env| env.file_requests = true)
+        self.set_environment("onOpenDialog", |env| env.file_requests = true)
     }
 
-    /// As [`Headless::on_pick_paths`], for the save dialog
-    /// (`pick_save_path`): the user chooses `path`; `None` cancels.
-    pub fn on_pick_save_path(&mut self, path: Option<std::path::PathBuf>) -> Result<(), String> {
+    /// As [`Headless::on_open_dialog`], for the save dialog
+    /// (`FileDialog::save_file`): the user chooses `path`; `None` cancels.
+    pub fn on_save_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), String> {
         self.save_path = path;
-        self.set_environment("onPickSavePath", |env| env.file_requests = true)
+        self.set_environment("onSaveDialog", |env| env.file_requests = true)
     }
 
     /// Leaves the picks steps ask for to the caller: a step returns with
@@ -1568,6 +1628,7 @@ impl Headless {
     fn apply(&mut self, batch: &MountBatch) {
         let focused = self.screen.focused();
         let before = focused.or(self.screen.key_focus());
+        self.stop_detached_plugin_surfaces_in_batch(batch);
         self.screen.apply(batch);
         self.selection_batch_applied();
         for (id, states) in self.screen.take_restated() {
@@ -1578,6 +1639,7 @@ impl Headless {
         self.modals_closed();
         self.leave_covered_pages();
         self.leave_disabled_views();
+        self.leave_hidden_views();
         self.exited |= batch.items.iter().any(|item| {
             matches!(
                 item,
@@ -1610,6 +1672,10 @@ impl Headless {
                     command: Command::SelectAll,
                 } => self.select_all_in(*id),
                 MountItem::Command {
+                    id,
+                    command: Command::SetSelection { start, end },
+                } => self.set_selection_in(*id, *start, *end),
+                MountItem::Command {
                     id: ROOT_ID,
                     command: Command::SetAppUrl(url),
                 } => self.set_page_url(url, false),
@@ -1625,6 +1691,64 @@ impl Headless {
                     id: ROOT_ID,
                     command: Command::PushAppUrl(url),
                 } => self.set_page_url(url, true),
+                MountItem::NativeProps {
+                    id,
+                    props: nsh_core::NativeProps::PluginSurface(props),
+                } => {
+                    let slot = self.plugin_surfaces.entry(*id).or_insert_with(|| {
+                        HeadlessPluginSurfaceSlot {
+                            props: None,
+                            props_dirty: false,
+                            size: None,
+                            running: None,
+                        }
+                    });
+                    if slot.props.as_ref() != Some(props.as_ref()) {
+                        slot.props = Some((**props).clone());
+                        slot.props_dirty = true;
+                    }
+                }
+                MountItem::Frame { id, frame } => {
+                    if let Some(slot) = self.plugin_surfaces.get_mut(id)
+                        && frame.size.width.0 > 0.0
+                        && frame.size.height.0 > 0.0
+                    {
+                        slot.size = Some(frame.size);
+                    }
+                }
+                MountItem::Delete { id } => {
+                    self.plugin_surfaces.remove(id);
+                }
+                _ => {}
+            }
+        }
+        self.reconcile_plugin_surfaces();
+        for item in &batch.items {
+            match item {
+                MountItem::Command {
+                    id,
+                    command: Command::PluginMessage(data),
+                } => {
+                    if let Some(child) = self
+                        .plugin_surfaces
+                        .get(id)
+                        .and_then(|slot| slot.running.as_ref())
+                    {
+                        child.engine.control().send_space_message(data.clone());
+                    }
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::PluginBinary(bytes),
+                } => {
+                    if let Some(child) = self
+                        .plugin_surfaces
+                        .get(id)
+                        .and_then(|slot| slot.running.as_ref())
+                    {
+                        child.engine.control().send_space_binary(bytes.clone());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1742,8 +1866,8 @@ impl Headless {
                 EventPayload::file_answer(id, paths),
             );
         }
-        if self.screen.take_back_asked() {
-            self.go_back(false);
+        if let Some(window) = self.screen.take_back_asked() {
+            self.go_back_to(self.screen.back_target_in(window));
         }
         // A page's history follows its pages, dialogs and address.
         self.sync_history();
@@ -1797,6 +1921,15 @@ impl Headless {
             }
             control.resize(size);
             control.set_environment(self.environment);
+        }
+        // `windowSize()` is the app's primary window's size, as on a
+        // desktop platform; the hidden host's only while it shows none.
+        if let Some(windows) = &self.windows {
+            let size = windows.primary_size().unwrap_or(self.viewport);
+            if size != self.environment.window {
+                self.environment.window = size;
+                control.set_environment(self.environment);
+            }
         }
     }
 
@@ -1874,12 +2007,235 @@ impl Headless {
         self.drain();
     }
 
+    /// Active `<PluginSurface>` node IDs currently attached and running in this headless run.
+    pub fn plugin_surface_ids(&self) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self
+            .plugin_surfaces
+            .iter()
+            .filter(|(_, slot)| slot.running.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Inspects the live native rendered [`Screen`] of a running `<PluginSurface>`.
+    pub fn plugin_surface_screen(&mut self, id: NodeId) -> Option<&Screen> {
+        self.drain_plugin_surfaces();
+        self.plugin_surfaces
+            .get(&id)
+            .and_then(|slot| slot.running.as_ref())
+            .map(|child| &child.screen)
+    }
+
+    /// Returns the [`EngineControl`] of a running `<PluginSurface>` (e.g. for dispatching synthetic input).
+    pub fn plugin_surface_control(&self, id: NodeId) -> Option<EngineControl> {
+        self.plugin_surfaces
+            .get(&id)
+            .and_then(|slot| slot.running.as_ref())
+            .map(|child| child.engine.control())
+    }
+
+    /// Consumes logical `Remove` items in batch order before `self.screen.apply`
+    /// overwrites parent links, so a same-batch `Remove -> Insert` (including on
+    /// an ancestor wrapper) stops the prior child VM and rebuilds cleanly on
+    /// reconcile — matching macOS's `MountItem::Remove` behavior.
+    fn stop_detached_plugin_surfaces_in_batch(&mut self, batch: &MountBatch) {
+        if !self.plugin_surfaces.values().any(|s| s.running.is_some())
+            || !batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Remove { .. }))
+        {
+            return;
+        }
+        let mut parent_override: std::collections::HashMap<NodeId, Option<NodeId>> =
+            std::collections::HashMap::new();
+        let is_in_subtree = |screen: &Screen,
+                             overrides: &std::collections::HashMap<NodeId, Option<NodeId>>,
+                             mut node: NodeId,
+                             ancestor: NodeId| {
+            loop {
+                if node == ancestor {
+                    return true;
+                }
+                let parent = match overrides.get(&node) {
+                    Some(p) => *p,
+                    None => screen.parent_of(node),
+                };
+                let Some(parent) = parent else {
+                    return false;
+                };
+                node = parent;
+            }
+        };
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    parent_override.insert(*child, Some(*parent));
+                }
+                MountItem::Remove { id } => {
+                    for (&plugin_id, slot) in &mut self.plugin_surfaces {
+                        if slot.running.is_some()
+                            && is_in_subtree(&self.screen, &parent_override, plugin_id, *id)
+                        {
+                            slot.running = None;
+                        }
+                    }
+                    parent_override.insert(*id, None);
+                }
+                MountItem::Delete { id } => {
+                    self.plugin_surfaces.remove(id);
+                    parent_override.insert(*id, None);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn reconcile_plugin_surfaces(&mut self) {
+        let ids: Vec<NodeId> = self.plugin_surfaces.keys().copied().collect();
+        let parent_control = self.engine.control();
+        for id in ids {
+            let attached = self.screen.is_attached(id);
+            let measured_size = self
+                .screen
+                .bounds_in_root(id)
+                .map(|b| b.size)
+                .filter(|s| s.width.0 > 0.0 && s.height.0 > 0.0);
+            let Some(slot) = self.plugin_surfaces.get_mut(&id) else {
+                continue;
+            };
+            if let Some(size) = measured_size {
+                slot.size = Some(size);
+            }
+            if !attached {
+                // Detaching (`Remove`) stops and drops the child engine/VM
+                // immediately while retaining `slot.props` for a later `Insert`.
+                slot.running = None;
+                continue;
+            }
+            // Align with macOS: never fabricate the parent window's viewport
+            // size as the child surface's size before non-zero layout bounds.
+            let size = slot.size.unwrap_or_default();
+            let has_source = slot.props.as_ref().is_some_and(|p| p.source.is_some());
+            if !has_source {
+                slot.running = None;
+                slot.props_dirty = false;
+                continue;
+            }
+            if slot.running.is_some() && !slot.props_dirty {
+                if let Some(child) = slot.running.as_mut()
+                    && size != child.size
+                    && size.width.0 > 0.0
+                    && size.height.0 > 0.0
+                {
+                    child.size = size;
+                    child.screen.set_viewport(size);
+                    let mut child_env = self.environment;
+                    child_env.window = size;
+                    let control = child.engine.control();
+                    control.resize(size);
+                    control.set_environment(child_env);
+                }
+                continue;
+            }
+            // Stop any prior child VM before starting the replacement.
+            slot.running = None;
+            slot.props_dirty = false;
+            let Some(props) = slot.props.as_ref() else {
+                continue;
+            };
+            let bridge: Arc<dyn nsh_core::space_bridge::SpaceBridgeSink> =
+                Arc::new(HeadlessBridgeSink {
+                    control: parent_control.clone(),
+                    id,
+                });
+            let ready_control = parent_control.clone();
+            let on_ready: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                ready_control.dispatch_event(id, EventKind::Ready, EventPayload::None);
+            });
+            let mut child_env = self.environment;
+            child_env.window = size;
+            match nsh_engine::plugin_surface::prepare_plugin_surface(
+                props,
+                size,
+                child_env,
+                self.plugin_ui_sets.clone(),
+                bridge,
+                Some(on_ready),
+            ) {
+                Ok(config) => match launch(config, Vec::new(), || ApproxTextEngine, None) {
+                    Ok(launched) => {
+                        let mut screen = Screen::default();
+                        screen.set_viewport(size);
+                        screen.set_native_header(false);
+                        slot.running = Some(HeadlessPluginSurface {
+                            engine: launched.engine,
+                            batches: launched.batches,
+                            errors: launched.errors,
+                            screen,
+                            size,
+                        });
+                    }
+                    Err(err) => {
+                        parent_control.dispatch_event(
+                            id,
+                            EventKind::Error,
+                            EventPayload::Error {
+                                message: format!("failed to start plugin surface: {err}"),
+                            },
+                        );
+                    }
+                },
+                Err(message) => {
+                    parent_control.dispatch_event(
+                        id,
+                        EventKind::Error,
+                        EventPayload::Error { message },
+                    );
+                }
+            }
+        }
+    }
+
+    fn drain_plugin_surfaces(&mut self) -> bool {
+        {
+            let mut activity = false;
+            let mut forwarded_errors: Vec<(NodeId, String)> = Vec::new();
+            for (&id, slot) in &mut self.plugin_surfaces {
+                let Some(child) = slot.running.as_mut() else {
+                    continue;
+                };
+                while let Ok(batch) = child.batches.try_recv() {
+                    child.screen.apply(&batch);
+                    activity = true;
+                }
+                while let Ok(err) = child.errors.try_recv() {
+                    forwarded_errors.push((id, err.message));
+                    activity = true;
+                }
+            }
+            for (id, message) in forwarded_errors {
+                self.engine.control().dispatch_event(
+                    id,
+                    EventKind::Error,
+                    EventPayload::Error { message },
+                );
+            }
+            activity
+        }
+    }
+
     /// Applies the batches that came, without waiting.
     fn drain(&mut self) -> bool {
         self.tick_held_press();
         let mut applied = false;
         while let Ok(batch) = self.batches.try_recv() {
             self.apply(&batch);
+            applied = true;
+        }
+        if self.drain_plugin_surfaces() {
             applied = true;
         }
         self.animator.tick(&mut self.screen);
@@ -1933,7 +2289,11 @@ impl Headless {
             } else {
                 wake
             };
-            let timeout = wake.saturating_duration_since(Instant::now());
+            self.drain_plugin_surfaces();
+            let mut timeout = wake.saturating_duration_since(Instant::now());
+            if self.plugin_surfaces.values().any(|s| s.running.is_some()) {
+                timeout = timeout.min(Duration::from_millis(10));
+            }
             crossbeam_channel::select_biased! {
                 recv(self.errors) -> error => {
                     if let Ok(error) = error {
@@ -1975,6 +2335,21 @@ impl Headless {
         Some(batch)
     }
 
+    /// Once the quiet window has elapsed, a finite animation can end only
+    /// on a frame or with another batch. On the system clock, passing the
+    /// elapsed deadline to `pump` would poll and flush the engine between
+    /// frames. A manual clock takes its frames immediately.
+    fn quiet_deadline(&self, quiet_at: Instant, end: Instant) -> Instant {
+        match self.animator.next_frame() {
+            Some(frame)
+                if frame > quiet_at && !self.clock.is_manual() && self.animator.finishing() =>
+            {
+                frame.min(end)
+            }
+            _ => quiet_at.min(end),
+        }
+    }
+
     /// Applies batches until none comes for `quiet` and no native
     /// animation that ends by itself runs, or for `limit` at most: false if
     /// the limit ended it.
@@ -1987,7 +2362,7 @@ impl Headless {
             if self.clock.is_manual() && self.clock.now() >= clock_end {
                 return false;
             }
-            match self.pump((last + quiet).min(end)) {
+            match self.pump(self.quiet_deadline(last + quiet, end)) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {
@@ -2254,7 +2629,7 @@ impl Headless {
                 Some(at) if !framing => at,
                 _ => now + FRAME,
             };
-            match self.pump(wake.min(last + QUIET).min(end)) {
+            match self.pump(self.quiet_deadline(last + QUIET, wake.min(end))) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {}
@@ -2411,15 +2786,40 @@ impl Headless {
     }
 
     /// The step `back`: goes back as the user does (a header's back button,
-    /// the back key): in the newest modal, else the whole screen, the
-    /// innermost stack that can go back tells its top page (`onBackPress`,
-    /// when it listens) and pops it (`onDismiss`) unless the page keeps the
-    /// user (`popOnBack={false}`); without one, the newest dialog gets a
-    /// close attempt (`onCancel`, reason `"cancel"`) and closes when
-    /// `closeOnEscape`. Fails when there is nothing to go back from.
+    /// the back key, or Escape on desktop OSes). On macOS, Windows, and Linux,
+    /// Escape keymap bindings (including open `<Overlay onCancel>` components
+    /// such as `Popover`, `Menu`, and `Select`) and a focused `closeOnEscape`
+    /// app window dismiss first, matching those native hosts (and TUI); on the
+    /// web, the real host runs `history.back()`, not Escape, so `back` goes
+    /// straight to navigation. Otherwise, in the newest modal, else the whole
+    /// screen, the innermost stack that can go back tells its top page
+    /// (`onBackPress`, when it listens) and pops it (`onDismiss`) unless the
+    /// page keeps the user (`popOnBack={false}`); without one, the newest
+    /// dialog gets a close attempt (`onCancel`, reason `"cancel"`) and closes
+    /// when `closeOnEscape`. Fails when there is nothing to go back from.
     pub fn back(&mut self) -> Result<(), String> {
         self.step("back");
-        if !self.go_back(true) {
+        if matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux)
+            && self.desktop_escape_back()
+        {
+            return self.done();
+        }
+        if !self.go_back() {
+            return Err(format!(
+                "{}; {}",
+                failure::NOTHING_TO_GO_BACK_FROM,
+                self.on_screen()
+            ));
+        }
+        self.done()
+    }
+
+    /// Runs [`Self::go_back`] as a settled `"back"` step without re-running
+    /// desktop Escape keymap/window checks (for callers like
+    /// `keyboard.press("escape")` that have already run them).
+    pub(super) fn back_step(&mut self) -> Result<(), String> {
+        self.step("back");
+        if !self.go_back() {
             return Err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
@@ -2451,20 +2851,23 @@ impl Headless {
         self.done()
     }
 
-    /// Goes back as a platform does; false when nothing could. `ask`: the
+    /// Goes back as a platform does; false when nothing could. The
     /// root's back listener hears it first, outside dialogs (the overlays'
     /// `onCancel`, `BackHandler`; what none takes comes back as the app's
     /// `Command::Back`, which goes back without asking).
-    fn go_back(&mut self, ask: bool) -> bool {
+    fn go_back(&mut self) -> bool {
         let control = self.engine.control();
         let target = self.screen.back_target();
-        if ask
-            && !matches!(target, Back::Close { .. })
-            && self.screen.hears(ROOT_ID, EventKind::BackPress)
+        if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
         {
             control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
             return true;
         }
+        self.go_back_to(target)
+    }
+
+    fn go_back_to(&mut self, target: Back) -> bool {
+        let control = self.engine.control();
         match target {
             Back::Pop(screen) => {
                 // Platforms tell a page that listens of every back press.
@@ -2764,9 +3167,10 @@ impl Headless {
     /// The step `press(<selector>)`: presses what `selector` names, as a
     /// tap does ([`Screen::press_target`]: `"Save"` presses the button
     /// whose test id, label or text it is), sending the view's
-    /// `onPressDown`, `onPressUp` and `onPress`, inside a finger going down
-    /// and lifting on it as platforms report it to the views around it
-    /// that listen to touches (an overlay's `onPressOutside` hears it). A
+    /// `onPressDown` once a finger went down on it, then `onPressUp` and
+    /// `onPress` once it lifted, as platforms report it to the views around
+    /// it that listen to touches (an overlay's `onPressOutside` hears it;
+    /// a responder hears `onResponderRelease` before `onPress`). A
     /// text field that listens to presses takes the focus first, as a tap
     /// in it does.
     pub fn press(&mut self, selector: &str) -> Result<(), String> {
@@ -2886,12 +3290,15 @@ impl Headless {
             None => self.screen.press_point(&parsed, id),
         });
         let payload = self.press_payload(id, inside);
-        for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
-            self.send(id, kind, payload.clone());
-        }
+        self.send(id, EventKind::PressDown, payload.clone());
+        // The finger lifts before the press ends, as platforms report it:
+        // `onResponderRelease` and `onTouchEnd` come before `onPressUp`
+        // and `onPress`.
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, at, down);
         }
+        self.send(id, EventKind::PressUp, payload.clone());
+        self.send(id, EventKind::Press, payload);
         self.done()
     }
 
@@ -2917,19 +3324,20 @@ impl Headless {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
-        for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
-            self.send(id, kind, payload.clone());
-        }
+        self.send(id, EventKind::PressDown, payload.clone());
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
+        self.send(id, EventKind::PressUp, payload.clone());
+        self.send(id, EventKind::Press, payload);
         self.done()
     }
 
     /// A press at `at` in `view` (else the view's center), in that view
     /// and in the root, with the modifier keys held (`keyboard.down`). Presses on one view within
-    /// [`CLICK_INTERVAL`] of each other count up (`clicks` 2 is a double
-    /// press), as the platforms count them. `None` when the view has no
+    /// [`CLICK_INTERVAL`] and [`CLICK_DISTANCE`] of each other count up (`clicks` 2 is a double
+    /// press), as the platforms count them: a press elsewhere on the same view (another cell of a
+    /// canvas) is a first click. `None` when the view has no
     /// bounds.
     fn press_payload(&mut self, view: NodeId, at: Option<Point<Points>>) -> EventPayload {
         // In a terminal a press gives the stop it is on (or in) the
@@ -2953,14 +3361,6 @@ impl Headless {
         let Some(bounds) = self.screen.bounds_in_root(view) else {
             return EventPayload::None;
         };
-        let now = self.clock.now();
-        let clicks = match self.last_press {
-            Some((last, at, clicks)) if last == view && now.duration_since(at) < CLICK_INTERVAL => {
-                clicks + 1
-            }
-            _ => 1,
-        };
-        self.last_press = Some((view, now, clicks));
         let position = at.unwrap_or_else(|| {
             point(
                 Points(bounds.size.width.0 / 2.0),
@@ -2973,6 +3373,19 @@ impl Headless {
             .screen
             .point_in_root(view, position)
             .unwrap_or(bounds.origin + position);
+        let now = self.clock.now();
+        let clicks = match self.last_press {
+            Some((last, at, from, clicks))
+                if last == view
+                    && now.duration_since(at) < CLICK_INTERVAL
+                    && (page_position.x - from.x).abs().0 <= CLICK_DISTANCE
+                    && (page_position.y - from.y).abs().0 <= CLICK_DISTANCE =>
+            {
+                clicks + 1
+            }
+            _ => 1,
+        };
+        self.last_press = Some((view, now, page_position, clicks));
         EventPayload::Press(PressEvent {
             position,
             page_position,
@@ -3026,10 +3439,10 @@ impl Headless {
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
-        self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
+        self.send(id, EventKind::PressUp, payload);
         self.done()
     }
 
@@ -3069,10 +3482,10 @@ impl Headless {
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
-        self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
+        self.send(id, EventKind::PressUp, payload);
         self.done()
     }
 
@@ -3177,23 +3590,19 @@ impl Headless {
             return;
         }
         let mut text = nsh_core::text_edit::pasted(text, input.config.multiline);
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if let Some(max) = input.config.max_length {
             let room = (max as usize).saturating_sub(kept);
             text.truncate(clip_chars(&text, room).len());
         }
-        if text.is_empty() {
+        // Inserting nothing over a selection deletes it, as the platforms
+        // do (a terminal empties its hidden input this way).
+        if text.is_empty() && range.is_empty() {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push_str(&text);
+        input.replace(range, &text);
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3215,7 +3624,8 @@ impl Headless {
             return;
         };
         if !input.valued_while_composing {
-            input.text.push_str(&composed);
+            let range = input.edit_range();
+            input.replace(range, &composed);
             input.count += 1;
             let payload = EventPayload::Text {
                 text: input.text.clone(),
@@ -3229,9 +3639,11 @@ impl Headless {
     /// The step `submit(<selector>)`: the return key in the input
     /// `selector` names, as its `submitBehavior` says: `onSubmit`
     /// (and the focus leaves it, by default in a single line), or a line
-    /// break in a multiline input.
+    /// break in a multiline input. While an input method is composing,
+    /// the return key commits the composition and submits nothing, as
+    /// `keyboard.press("enter")` does.
     pub fn submit(&mut self, selector: &str) -> Result<(), String> {
-        let id = self.input_step(selector, format!("submit({selector})"))?;
+        let id = self.focus_step(selector, format!("submit({selector})"))?;
         if !self.software_keyboard_visible() {
             self.input_with(InputModality::Keyboard);
         }
@@ -3372,6 +3784,9 @@ impl Headless {
     /// The key `c` in input `id`: its text grows by it, within
     /// `maxLength`.
     fn key(&mut self, id: NodeId, c: char) {
+        if self.screen.input(id).is_none_or(|i| !i.config.editable) {
+            return;
+        }
         self.key_press(
             id,
             &if c == '\n' {
@@ -3383,12 +3798,9 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if input
             .config
             .max_length
@@ -3396,10 +3808,7 @@ impl Headless {
         {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push(c);
+        input.replace(range, c.encode_utf8(&mut [0; 4]));
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3426,13 +3835,34 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        input.selected_all = true;
-        let end = input.text.encode_utf16().count() as f64;
+        input.select_all();
+        self.report_selected(id);
+    }
+
+    /// `setSelection(start, end)` on input `id`: UTF-16 offsets of its text
+    /// are selected, so the next edit replaces them, reported as the
+    /// platforms report a selection.
+    fn set_selection_in(&mut self, id: NodeId, start: u32, end: u32) {
+        let Some(input) = self.screen.input_mut(id) else {
+            return;
+        };
+        input.select_utf16(start, end);
+        self.report_selected(id);
+    }
+
+    /// `onSelectionChange` of input `id` with what is selected in it.
+    fn report_selected(&self, id: NodeId) {
+        let Some(input) = self.screen.input(id) else {
+            return;
+        };
+        let range = input.edit_range();
+        let start = input.text[..range.start].encode_utf16().count() as f64;
+        let end = input.text[..range.end].encode_utf16().count() as f64;
         self.send(
             id,
             EventKind::SelectionChange,
             EventPayload::Map(vec![
-                ("start", PayloadValue::Number(0.0)),
+                ("start", PayloadValue::Number(start)),
                 ("end", PayloadValue::Number(end)),
             ]),
         );
@@ -3440,13 +3870,13 @@ impl Headless {
 
     /// The user's edit of input `id`: `onChangeText` with `payload` and
     /// the caret it leaves ([`Self::report_selection`]), in the order the
-    /// platform reports them. AppKit tells of the selection
-    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`),
-    /// so an app reads the caret against the text it set last, not against
-    /// the value it sets for this edit; GTK and Win32 report the text
-    /// first.
+    /// platform reports them. AppKit and UIKit tell of the selection
+    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`,
+    /// `textViewDidChange:`), so an app reads the caret against the text it
+    /// set last, not against the value it sets for this edit; Android, GTK
+    /// and Win32 report the text first.
     pub(crate) fn report_edit(&self, id: NodeId, payload: EventPayload) {
-        let selection_first = self.environment.os == Os::MacOs;
+        let selection_first = matches!(self.environment.os, Os::MacOs | Os::Ios);
         if selection_first {
             self.report_selection(id);
         }
@@ -3467,7 +3897,7 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
-        let end = PayloadValue::Number(input.text.encode_utf16().count() as f64);
+        let end = PayloadValue::Number(input.caret_utf16() as f64);
         self.send(
             id,
             EventKind::SelectionChange,
@@ -3482,6 +3912,15 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
+        // The platforms give a Return during a composition to the input
+        // method: it commits what is composed and submits nothing.
+        if input.composition.is_some() {
+            self.commit_composition(id);
+            return;
+        }
+        if !input.config.editable {
+            return;
+        }
         let behavior = input.config.submit();
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3536,7 +3975,7 @@ impl Headless {
                 .map_or(Points::ZERO, |s| if s.horizontal { s.x } else { s.y })
         };
         let start = at(&self.screen);
-        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
+        let mut target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
         if (target - start).abs() < px(0.5) {
             return Err(format!(
                 "`{selector}` cannot scroll by {}: it is at {} of {}",
@@ -3550,11 +3989,13 @@ impl Headless {
             EventPayload::Scroll(s.map_or(Point::default(), |s| point(s.x, s.y)))
         };
         self.send(id, EventKind::ScrollDragStart, offset(&self.screen));
-        // The core may shift the offset meanwhile (`ScrollBy`): each frame
-        // moves on from where the view is.
+        // The core or the app may shift the offset meanwhile (`ScrollBy`,
+        // `scrollTo`): as under a finger, the drag's end moves with it.
         let mut frames = ((target - start).abs() / SCROLL_STEP).ceil() as usize * 2 + 10;
+        let mut set = start;
         loop {
             let now = at(&self.screen);
+            target = (target + now - set).clamp(Points::ZERO, self.screen.scroll_end(id));
             if (target - now).abs() < px(0.5) || frames == 0 {
                 break;
             }
@@ -3564,6 +4005,7 @@ impl Headless {
             } else {
                 (now - SCROLL_STEP).max(target)
             };
+            set = next;
             let Some(scroll) = self.screen.scroll_mut(id) else {
                 break;
             };
@@ -3587,7 +4029,7 @@ impl Headless {
     /// of the view `selector` names, turning by `dx`/`dy` points (positive:
     /// content moves up / left, as DOM's `deltaY`/`deltaX`). A pointer
     /// there reaches the innermost view at that place (a dialog over the
-    /// window first, as the screen model hit-tests a pointer): on Linux
+    /// window first, as the screen model hit-tests a pointer): on Linux and Android
     /// the nearest enabled view around it that listens hears the wheel
     /// (`onWheel`), and, when no scroll view is nearer than it nor is it
     /// one, it takes the wheel — nothing scrolls. A listener that only
@@ -3595,7 +4037,8 @@ impl Headless {
     /// the platform's own rule picks move — along the wheel's axis (a
     /// vertical wheel over a horizontal carousel scrolls the page around
     /// it), with room left that way (an inner one passing it on at its
-    /// edge). A view that hosts native content scrolls itself: no scroll
+    /// edge); a diagonal one also moves the scroll view across that one. A
+    /// view that hosts native content scrolls itself: no scroll
     /// view around it moves. Where nothing takes it, nothing moves.
     pub fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
@@ -3626,13 +4069,12 @@ impl Headless {
         };
         let hit = self.screen.hit_pointer_at(page, named);
         // The platforms whose views hear the wheel (`onWheel`: macOS,
-        // Windows, Linux and the web) give the nearest enabled listener
-        // around the pointer the event; the phones and tablets have no
-        // wheel.
+        // Windows, Linux, Android and the web) give the nearest enabled
+        // listener around the pointer the event.
         let mut took = false;
         if matches!(
             self.environment.os,
-            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+            Os::MacOs | Os::Windows | Os::Linux | Os::Android | Os::Web
         ) && let Some((listener, takes)) = self.screen.wheel_listener(hit, delta, self.held.ctrl)
         {
             let local = self.screen.local_point(listener, page).unwrap_or_default();
@@ -3653,27 +4095,33 @@ impl Headless {
         }
         // Where nothing listens and no scroll view a wheel by this delta
         // moves is around the pointer, nothing moves.
-        let Some(scroll) = self.screen.wheel_scroll(hit, delta) else {
+        let scrolls = self.screen.wheel_scrolls(hit, delta);
+        if scrolls.is_empty() {
             return self.done();
-        };
+        }
+        for (scroll, delta) in scrolls {
+            self.wheel_by(scroll, delta);
+        }
+        self.display_frame();
+        self.done()
+    }
+
+    /// Moves `scroll` by a wheel's `delta`, within its content.
+    fn wheel_by(&mut self, scroll: NodeId, delta: Point<Points>) {
         let horizontal = self.screen.scroll(scroll).is_some_and(|s| s.horizontal);
         // A horizontal view moves by a horizontal wheel, or by a vertical
         // one where nothing around it scrolls vertically, as the core's
         // choice ([`nsh_core::input::scroll_target`]) has it.
-        let distance = if horizontal {
-            if delta.x.0 != 0.0 {
-                delta.x.0
-            } else {
-                delta.y.0
-            }
+        let distance = if horizontal && delta.x.0 != 0.0 {
+            delta.x
         } else {
-            delta.y.0
+            delta.y
         };
         let start = self
             .screen
             .scroll(scroll)
             .map_or(Points::ZERO, |s| if horizontal { s.x } else { s.y });
-        let target = (start + Points(distance)).clamp(Points::ZERO, self.screen.scroll_end(scroll));
+        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(scroll));
         if let Some(state) = self.screen.scroll_mut(scroll) {
             if horizontal {
                 state.x = target;
@@ -3685,8 +4133,6 @@ impl Headless {
             self.animator
                 .scrolled(scroll, point(x, y), &mut self.screen);
         }
-        self.display_frame();
-        self.done()
     }
 }
 
@@ -3749,7 +4195,7 @@ mod tests {
         KeyCapture, WheelDelta,
         element::{Root, input},
         keymap::{Keystroke, When},
-        platform::Os,
+        platform::{Idiom, Os},
         prelude::*,
     };
 
@@ -3763,6 +4209,51 @@ mod tests {
             .child(text("the guide").test_id("guide").underline())
             .child(" or ")
             .child(text("this").test_id("marked").bg(rgb(0xfde68a)))
+    }
+
+    #[test]
+    fn a_long_animation_waits_for_frames_past_the_quiet_window() {
+        use nsh_core::animation::{AnimationOp, Driver, Easing};
+
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Linked>())).unwrap();
+        app.first_render().unwrap();
+        let quiet_at = Instant::now();
+        let end = quiet_at + SETTLE;
+        assert_eq!(app.quiet_deadline(quiet_at, end), quiet_at);
+        // A progress bar that runs for the length of a song.
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            }));
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::Start {
+                node: 1,
+                animation: 1,
+                driver: Driver::Timing {
+                    to: 1.0,
+                    duration_ms: 240_000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }));
+        app.animator.tick(&mut app.screen);
+        let frame = app.animator.next_frame().unwrap();
+        assert!(frame > quiet_at);
+        assert_eq!(app.quiet_deadline(quiet_at, end), frame.min(end));
+        assert_eq!(app.quiet_deadline(quiet_at, quiet_at), quiet_at);
+
+        // Both ways of settling still respect their limits and leave the
+        // animation running for the next step.
+        let limit = QUIET + FRAME * 2;
+        let started = Instant::now();
+        assert!(!app.idle_on_system_clock(limit));
+        assert!(started.elapsed() >= limit);
+        let started = Instant::now();
+        assert!(!app.quiet(QUIET, limit));
+        assert!(started.elapsed() >= limit);
+        assert!(app.animator.finishing());
     }
 
     #[test]
@@ -3828,6 +4319,113 @@ mod tests {
             );
         }
         assert!(screen.span_style("text:after").unwrap().italic);
+    }
+
+    #[component]
+    fn TextBeforeSpanId() -> impl IntoElement {
+        view()
+            .child(text("price"))
+            .child(text("Amount: ").child(text("$10").test_id("price").italic()))
+    }
+
+    #[component]
+    fn SpanIdBeforeText() -> impl IntoElement {
+        view()
+            .child(text("Amount: ").child(text("$10").test_id("price").italic()))
+            .child(text("price"))
+    }
+
+    #[test]
+    fn span_style_prefers_test_id_across_text_views_over_text() {
+        for make_app in [
+            || Headless::start(EngineConfig::new(crate::windowed_root::<TextBeforeSpanId>())),
+            || Headless::start(EngineConfig::new(crate::windowed_root::<SpanIdBeforeText>())),
+        ] {
+            let mut app = make_app().unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            assert!(screen.span_style("price").unwrap().italic);
+            assert!(screen.span_style("id:price").unwrap().italic);
+            assert!(!screen.span_style("text:price").unwrap().italic);
+        }
+    }
+
+    #[component]
+    fn TextBeforeEmptySpanId() -> impl IntoElement {
+        view()
+            .child(text("empty").italic())
+            .child(text("Other ").child(text("").test_id("empty")))
+    }
+
+    #[component]
+    fn EmptySpanIdBeforeText() -> impl IntoElement {
+        view()
+            .child(text("Other ").child(text("").test_id("empty")))
+            .child(text("empty").italic())
+    }
+
+    #[test]
+    fn span_style_prefers_empty_test_id_span_across_text_views_over_text() {
+        for make_app in [
+            || {
+                Headless::start(EngineConfig::new(crate::windowed_root::<
+                    TextBeforeEmptySpanId,
+                >()))
+            },
+            || {
+                Headless::start(EngineConfig::new(crate::windowed_root::<
+                    EmptySpanIdBeforeText,
+                >()))
+            },
+        ] {
+            let mut app = make_app().unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            let err = screen.span_style("empty").unwrap_err();
+            assert!(
+                err.contains("has no characters"),
+                "expected empty-span error, got: {err}"
+            );
+            assert!(screen.span_style("text:empty").unwrap().italic);
+        }
+    }
+
+    #[component]
+    fn SpanStyleAmbiguityAndScope() -> impl IntoElement {
+        view()
+            .child(text("A ").child(text("$1").test_id("dup").italic()))
+            .child(text("B ").child(text("$2").test_id("dup")))
+            .child(text("plain"))
+            .child(text("plain"))
+            .child(view().test_id("card").child(text("dup").underline()))
+    }
+
+    #[test]
+    fn span_style_preserves_ambiguity_and_scope_fallback() {
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<
+            SpanStyleAmbiguityAndScope,
+        >()))
+        .unwrap();
+        app.first_render().unwrap();
+        let screen = app.screen();
+        let dup_err = screen.span_style("dup").unwrap_err();
+        assert!(
+            dup_err.contains("matches 2 spans"),
+            "expected 2 testID matches (excluding text view), got: {dup_err}"
+        );
+        let plain_err = screen.span_style("plain").unwrap_err();
+        assert!(
+            plain_err.contains("matches 2 spans"),
+            "expected 2 text matches, got: {plain_err}"
+        );
+        // Inside `id:card`, no span has `testID="dup"`, so fallback matches the text `"dup"`.
+        assert!(
+            screen
+                .span_style("id:card >> dup")
+                .unwrap()
+                .decoration
+                .underline
+        );
     }
 
     /// A count and a button that adds one.
@@ -3997,6 +4595,40 @@ mod tests {
         app.wait_for("text:seen: at 10 12 in 10 22").unwrap();
         app.press("id:pad").unwrap();
         app.wait_for("text:seen: at 40 20 in 40 30").unwrap();
+    }
+
+    /// A pad that shows the click count of the last press on it.
+    #[component]
+    fn ClickCount() -> impl IntoElement {
+        let seen = signal(0_u32);
+        view()
+            .child(view().test_id("pad").w(px(200.0)).h(px(40.0)).on(
+                EventKind::Press,
+                move |p: &EventPayload| {
+                    if let EventPayload::Press(e) = p {
+                        seen.set(e.clicks);
+                    }
+                },
+            ))
+            .child(text(move || format!("clicks: {}", seen.get())))
+    }
+
+    /// Two quick presses on one view count as a double press only when the
+    /// second lands near the first, as the platforms count them (GTK's
+    /// double-click distance): a press on another part of the same view (a
+    /// canvas's other cell) is a first click.
+    #[test]
+    fn a_quick_press_far_from_the_last_is_a_first_click() {
+        let mut config = EngineConfig::new(Root::of::<ClickCount>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_at("id:pad", point(px(10.0), px(10.0))).unwrap();
+        app.wait_for("text:clicks: 1").unwrap();
+        app.press_at("id:pad", point(px(150.0), px(10.0))).unwrap();
+        assert!(app.shows("clicks: 1"), "{:?}", app.screen().texts());
+        app.press_at("id:pad", point(px(152.0), px(13.0))).unwrap();
+        assert!(app.shows("clicks: 2"), "{:?}", app.screen().texts());
     }
 
     #[component]
@@ -4207,6 +4839,191 @@ mod tests {
                 app.wait_for(pressed)
                     .unwrap_or_else(|e| panic!("{os:?}: {e}"));
             }
+        }
+    }
+
+    /// Two titled pages in a stack, the second over the first with a
+    /// button at the bar's end, and a page with a title item and one with
+    /// its header hidden.
+    #[component]
+    fn TitledPages() -> impl IntoElement {
+        let page = signal("message");
+        nsh_core::element::stack()
+            .flex_1()
+            .child(
+                nsh_core::element::screen()
+                    .title("Inbox")
+                    .child(text("inbox list")),
+            )
+            .child(dynamic(move || match page.get() {
+                "message" => nsh_core::element::screen()
+                    .title("Message")
+                    .header_right(
+                        view()
+                            .test_id("reply")
+                            .size(px(44.0))
+                            .on_press(move || page.set("titled")),
+                    )
+                    .child(text("message body"))
+                    .into_element(),
+                "titled" => nsh_core::element::screen()
+                    .title("Thread")
+                    .header_title(text("Thread item"))
+                    .child(
+                        view()
+                            .test_id("hide")
+                            .size(px(44.0))
+                            .on_press(move || page.set("bare")),
+                    )
+                    .into_element(),
+                _ => nsh_core::element::screen()
+                    .title("Bare")
+                    .header_visible(false)
+                    .child(text("bare body"))
+                    .into_element(),
+            }))
+    }
+
+    /// iOS's and Android's bars show a page's `title` themselves: headless
+    /// runs show it in the bar's row, a header on iOS (as its navigation
+    /// bar marks it) and plain text on Android, unless a title item stands
+    /// in for it or the header is hidden. Desktops show the page's own
+    /// header only.
+    #[test]
+    fn a_system_bar_shows_the_page_title() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<TitledPages>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            assert!(screen.shows("Message"), "{os:?}: {:?}", screen.texts());
+            assert!(!screen.shows("Inbox"), "{os:?}: {:?}", screen.texts());
+            assert_eq!(
+                screen.count("role:header[Message]").unwrap(),
+                usize::from(os == Os::Ios),
+                "{os:?}"
+            );
+            // In the bar's row, before the button at its end.
+            let title = screen.layout("text:Message").unwrap().expect("the title");
+            let reply = screen.layout("id:reply").unwrap().expect("the button");
+            assert_eq!(title.bounds.size.height, px(44.0), "{os:?}: {title:?}");
+            assert_eq!(title.bounds.origin.y, px(0.0), "{os:?}: {title:?}");
+            assert!(
+                title.bounds.origin.x + title.bounds.size.width <= reply.bounds.origin.x,
+                "{os:?}: {title:?} {reply:?}"
+            );
+            // A title item stands in for the bar's title.
+            app.press("id:reply").unwrap();
+            app.wait_for("Thread item").unwrap();
+            assert!(!app.shows("Thread"), "{os:?}: {:?}", app.screen().texts());
+            // A hidden header shows no title.
+            app.press("id:hide").unwrap();
+            app.wait_for("bare body").unwrap();
+            assert!(!app.shows("Bare"), "{os:?}: {:?}", app.screen().texts());
+            // Back on the first page, its title is in the bar.
+            app.back().unwrap();
+            app.wait_for("inbox list").unwrap();
+            assert!(app.shows("Inbox"), "{os:?}: {:?}", app.screen().texts());
+        }
+        let mut config = EngineConfig::new(crate::windowed_root::<TitledPages>());
+        config.viewport = Size::new(px(390.0), px(800.0));
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.shows("message body"), "{:?}", app.screen().texts());
+        assert!(!app.shows("Message"), "{:?}", app.screen().texts());
+    }
+
+    /// The app's own bar over a stack whose page hides its header.
+    #[component]
+    fn BarOverStack() -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(view().test_id("bar").h(px(44.0)).on_press(|| {}))
+            .child(
+                nsh_core::element::stack().flex_1().child(
+                    nsh_core::element::screen()
+                        .title("Bare")
+                        .header_visible(false)
+                        .child(text("bare body")),
+                ),
+            )
+    }
+
+    /// A hidden header takes its title with it: iOS and Android draw nothing
+    /// above the stack, so a press on what the app shows there reaches it.
+    #[test]
+    fn a_hidden_header_covers_nothing_above_its_stack() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<BarOverStack>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            assert!(!app.shows("Bare"), "{os:?}: {:?}", app.screen().texts());
+            app.press("id:bar")
+                .unwrap_or_else(|error| panic!("{os:?}: {error}"));
+        }
+    }
+
+    /// A control over a stack whose page has a large title and shows its
+    /// header or hides it.
+    #[component]
+    fn ControlOverStack() -> impl IntoElement {
+        let shown = signal(false);
+        let presses = signal(0_u32);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("above")
+                    .h(px(44.0))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text(move || format!("Presses: {}", presses.get()))),
+            )
+            .child(
+                nsh_core::element::stack().flex_1().child(
+                    nsh_core::element::screen()
+                        .title("Page")
+                        .header_large_title(true)
+                        .header_visible(move || shown.get())
+                        .child(
+                            view()
+                                .test_id("toggle")
+                                .size(px(44.0))
+                                .on_press(move || shown.update(|s| *s = !*s)),
+                        ),
+                ),
+            )
+    }
+
+    /// A page's title never stands over a control above the stack: a
+    /// hidden header has none, and a shown one keeps it in the bar, which
+    /// has a row more for a large title on iOS only.
+    #[test]
+    fn a_page_title_leaves_the_controls_above_the_stack_pressable() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<ControlOverStack>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let press_above = |app: &mut Headless, header: &str, presses: u32| {
+                app.press("id:above")
+                    .unwrap_or_else(|e| panic!("{os:?}, header {header}: {e}"));
+                app.wait_for(&format!("Presses: {presses}")).unwrap();
+            };
+            assert!(!app.shows("Page"), "{os:?}: {:?}", app.screen().texts());
+            press_above(&mut app, "hidden", 1);
+            app.press("id:toggle").unwrap();
+            app.wait_for("Page").unwrap();
+            press_above(&mut app, "shown", 2);
+            app.press("id:toggle").unwrap();
+            app.wait_for_gone("Page", Duration::from_secs(1)).unwrap();
+            press_above(&mut app, "hidden again", 3);
         }
     }
 
@@ -5174,6 +5991,121 @@ mod tests {
         );
     }
 
+    #[component]
+    fn ReadonlyFields() -> impl IntoElement {
+        let locked = nsh_core::element::reduce_motion;
+        let single = signal("Locked".to_owned());
+        let multi = signal("Line1".to_owned());
+        let keys = signal(0_u32);
+        let changes = signal(0_u32);
+        let submits = signal(0_u32);
+        let blurs = signal(0_u32);
+        let selected = signal((0_u32, 0_u32));
+        view()
+            .child(
+                input()
+                    .test_id("single")
+                    .focusable(true)
+                    .readonly(true)
+                    .submit_behavior(SubmitBehavior::BlurAndSubmit)
+                    .value(move || single.get())
+                    .on_change(move |t: &str| {
+                        changes.update(|n| *n += 1);
+                        single.set(t.to_owned());
+                    })
+                    .on_key_press(move |_: &str| keys.update(|n| *n += 1))
+                    .on_submit(move |_: &str| submits.update(|n| *n += 1))
+                    .on_blur(move || blurs.update(|n| *n += 1))
+                    .on_selection_change(move |s: &nsh_core::element::Selection| {
+                        selected.set((s.start, s.end))
+                    }),
+            )
+            .child(
+                input()
+                    .test_id("multi")
+                    .focusable(true)
+                    .multiline(true)
+                    .readonly(locked)
+                    .value(move || multi.get())
+                    .on_change(move |t: &str| {
+                        changes.update(|n| *n += 1);
+                        multi.set(t.to_owned());
+                    })
+                    .on_key_press(move |_: &str| keys.update(|n| *n += 1))
+                    .on_submit(move |_: &str| submits.update(|n| *n += 1)),
+            )
+            .child(text(move || {
+                format!(
+                    "keys={} changes={} submits={} blurs={} sel={}..{}",
+                    keys.get(),
+                    changes.get(),
+                    submits.get(),
+                    blurs.get(),
+                    selected.get().0,
+                    selected.get().1,
+                )
+            }))
+    }
+
+    #[test]
+    fn readonly_input_ignores_keyboard_edits_and_return_while_allowing_select_and_escape() {
+        let mut config = EngineConfig::new(crate::windowed_root::<ReadonlyFields>());
+        config.environment.os = Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let single_id = app.screen().id("id:single").unwrap();
+
+        // Tab focuses the readonly single-line input because it is explicitly focusable.
+        app.press_key("tab").unwrap();
+        assert_eq!(app.screen().focused(), Some(single_id));
+
+        // Character input, Backspace, and Return must not edit, fire onKeyPress/onSubmit,
+        // or blur the readonly field.
+        app.press_key("a").unwrap();
+        app.press_key("backspace").unwrap();
+        app.press_key("enter").unwrap();
+        assert_eq!(app.screen().input_text("id:single"), Ok(Some("Locked")));
+        assert_eq!(app.screen().focused(), Some(single_id));
+        app.wait_for("keys=0 changes=0 submits=0 blurs=0 sel=0..0")
+            .unwrap();
+
+        // Select All still works on a readonly input, and edits over the selection stay blocked.
+        app.press_key("mod+a").unwrap();
+        app.wait_for("keys=0 changes=0 submits=0 blurs=0 sel=0..6")
+            .unwrap();
+        app.press_key("x").unwrap();
+        app.press_key("backspace").unwrap();
+        app.press_key("enter").unwrap();
+        assert_eq!(app.screen().input_text("id:single"), Ok(Some("Locked")));
+        assert_eq!(app.screen().focused(), Some(single_id));
+        app.wait_for("keys=0 changes=0 submits=0 blurs=0 sel=0..6")
+            .unwrap();
+
+        // Escape still leaves the readonly field (reporting Escape via onKeyPress).
+        app.press_key("escape").unwrap();
+        assert_eq!(app.screen().focused(), None);
+        app.wait_for("keys=1 changes=0 submits=0 blurs=1 sel=0..6")
+            .unwrap();
+
+        // Focus editable multiline input, type normally, then flip it to readonly while focused.
+        app.type_text("id:multi", "!").unwrap();
+        assert_eq!(app.screen().input_text("id:multi"), Ok(Some("Line1!")));
+        app.wait_for("keys=2 changes=1 submits=0 blurs=1 sel=0..6")
+            .unwrap();
+
+        app.set_environment("lock", |env| env.reduce_motion = true)
+            .unwrap();
+        app.settle();
+        app.press_key("z").unwrap();
+        app.press_key("backspace").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("shift+enter").unwrap();
+        assert_eq!(app.screen().input_text("id:multi"), Ok(Some("Line1!")));
+        app.wait_for("keys=2 changes=1 submits=0 blurs=1 sel=0..6")
+            .unwrap();
+    }
+
     /// A chat composer: a multiline input that submits on return, and a
     /// single-line one beside it.
     #[component]
@@ -5264,6 +6196,44 @@ mod tests {
             error.starts_with("`id:rows` cannot scroll by 10: it is at "),
             "{error}"
         );
+    }
+
+    /// Rows whose app moves the list 1000 points on as it passes 100 and
+    /// 3000, as a chat does when older messages land above.
+    #[component]
+    fn ShiftedRows() -> impl IntoElement {
+        let rows = element_ref();
+        scroll()
+            .test_id("rows")
+            .flex_1()
+            .element_ref(&rows)
+            .on_scroll(move |e: &ScrollEvent| {
+                let y = e.offset.y.0;
+                if (100.0..200.0).contains(&y) || (3000.0..3100.0).contains(&y) {
+                    rows.scroll_to(point(px(0.0), e.offset.y + px(1000.0)), false);
+                }
+            })
+            .children((0..100).map(|i| view().h(px(50.0)).child(text(format!("Row {i}")))))
+    }
+
+    #[test]
+    fn a_drag_keeps_the_offset_the_app_moved_meanwhile() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<ShiftedRows>())).unwrap();
+        app.first_render().unwrap();
+        let Pick::One(rows) = app
+            .screen()
+            .scroll_view(&Selector::parse("id:rows").unwrap())
+        else {
+            panic!("one list");
+        };
+        let y = |app: &Headless| app.screen().scroll(rows).unwrap().y;
+        // The drag moves 500 on its own, the app 1000 more.
+        app.scroll("id:rows", px(500.0)).unwrap();
+        assert_eq!(y(&app), px(1500.0));
+        // Not past the end: 2000 on its own and 1000 from the app pass it.
+        app.scroll("id:rows", px(2000.0)).unwrap();
+        assert_eq!(y(&app), app.screen().scroll_end(rows));
     }
 
     /// A card that pans, a button, a pad listening to touches and a list
@@ -5529,6 +6499,71 @@ mod tests {
         app.press_at("id:pad", point(px(5.0), px(5.0))).unwrap();
         assert!(app.shows("Held 0 ms"), "{:?}", app.screen().texts());
         assert!(app.shows("Long presses 2 presses 2"));
+    }
+
+    /// A pad that lists, in order, the touches and presses it hears.
+    #[component]
+    fn OrderPad() -> impl IntoElement {
+        let heard = signal(Vec::<&'static str>::new());
+        let log = move |what| heard.update(|h| h.push(what));
+        view()
+            .flex_1()
+            .child(text(move || heard.get().join(" ")))
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(80.0))
+                    .long_press_delay(300.0)
+                    .on_touch(move |e: &nsh_core::TouchEvent| match e.phase {
+                        nsh_core::TouchPhase::Start => log("down"),
+                        nsh_core::TouchPhase::End => log("lift"),
+                        _ => {}
+                    })
+                    .on_press_down(move || log("pressDown"))
+                    .on_long_press(move || log("longPress"))
+                    .on_press_up(move || log("pressUp"))
+                    .on_press(move || log("press"))
+                    .child(text("Pad")),
+            )
+    }
+
+    #[test]
+    fn a_press_ends_after_its_finger_lifts() {
+        // As platforms report a tap (macOS, iOS): the finger lifts (a
+        // responder's `onResponderRelease`), then the press ends. A view
+        // that pairs the two, as a canvas counting clicks does, sees the
+        // same order in tests as on a device.
+        type Step = fn(&mut Headless) -> Result<(), String>;
+        let steps: [(&str, Step, &str); 4] = [
+            (
+                "press",
+                |a| a.press("id:pad"),
+                "down pressDown lift pressUp press",
+            ),
+            (
+                "pressAt",
+                |a| a.press_at("id:pad", point(px(5.0), px(5.0))),
+                "down pressDown lift pressUp press",
+            ),
+            (
+                "longPress",
+                |a| a.long_press("id:pad"),
+                "down pressDown longPress lift pressUp",
+            ),
+            (
+                "longPressAt",
+                |a| a.long_press_at("id:pad", point(px(5.0), px(5.0))),
+                "down pressDown longPress lift pressUp",
+            ),
+        ];
+        for (name, step, heard) in steps {
+            let mut config = EngineConfig::new(crate::windowed_root::<OrderPad>());
+            config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            step(&mut app).unwrap();
+            assert!(app.shows(heard), "{name}: {:?}", app.screen().texts());
+        }
     }
 
     /// A drawer's pans: one from the window's left edge across a row (a
@@ -5850,6 +6885,51 @@ mod tests {
     }
 
     #[test]
+    fn an_auto_focused_input_keeps_the_focus_over_the_calls_before_it() {
+        // A menu's trigger given the focus back, then the field its choice
+        // made (#7994).
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        let Pick::One(trigger) = app.screen().view(&Selector::parse("id:after").unwrap()) else {
+            panic!("one view after the region");
+        };
+        let field = 9001;
+        app.apply(&MountBatch {
+            items: vec![
+                MountItem::Command {
+                    id: trigger,
+                    command: Command::Focus,
+                },
+                MountItem::Create {
+                    id: field,
+                    kind: nsh_core::ViewKind::Input,
+                },
+                MountItem::Input {
+                    id: field,
+                    config: Box::new(nsh_core::InputConfig {
+                        auto_focus: true,
+                        ..Default::default()
+                    }),
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: field,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: field,
+                    frame: nsh_core::Bounds::new(
+                        nsh_core::Point::new(Points(0.0), Points(0.0)),
+                        nsh_core::Size::new(Points(120.0), Points(30.0)),
+                    ),
+                },
+            ],
+        });
+        assert_eq!(app.screen().focused(), Some(field));
+        assert_eq!(app.screen().key_focus(), None);
+    }
+
+    #[test]
     fn a_closed_dialog_gives_no_focus_back_into_a_view_that_turned_disabled() {
         let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
         app.first_render().unwrap();
@@ -5923,6 +7003,96 @@ mod tests {
         assert_eq!(focus(&app), None);
         app.press_key("return").unwrap();
         assert_eq!(app.screen().count("text:presses 0"), Ok(1));
+    }
+
+    /// A pane with a button and an input: F1 toggles its `visibility`, F2
+    /// its `display`. The text says how often what it holds was blurred.
+    #[component]
+    fn HidingPane() -> impl IntoElement {
+        let unseen = signal(false);
+        let gone = signal(false);
+        let blurs = signal(0_u32);
+        on_key("f1", move |_| unseen.update(|h| *h = !*h));
+        on_key("f2", move |_| gone.update(|h| *h = !*h));
+        view()
+            .flex_1()
+            .child(text(move || format!("blurs {}", blurs.get())))
+            .child(
+                view()
+                    .style_when(move || unseen.get(), |s| s.invisible())
+                    .style_when(move || gone.get(), |s| s.hidden())
+                    .child(
+                        view()
+                            .test_id("inner")
+                            .h(px(20.0))
+                            .on_press(|| {})
+                            .on_blur(move || blurs.update(|n| *n += 1))
+                            .child(text("inner")),
+                    )
+                    .child(
+                        input()
+                            .test_id("field")
+                            .h(px(20.0))
+                            .on_blur(move |_: &()| blurs.update(|n| *n += 1)),
+                    ),
+            )
+    }
+
+    /// Hides [`HidingPane`]'s pane both ways with the focus on its button,
+    /// then in its input: whether the focus left each time.
+    fn focus_leaves_a_hiding_pane(os: Os, idiom: Idiom) -> [bool; 4] {
+        let mut config = EngineConfig::new(crate::windowed_root::<HidingPane>());
+        config.environment.os = os;
+        config.environment.idiom = idiom;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let mut blurs = 0;
+        [
+            ("inner", "f1"),
+            ("inner", "f2"),
+            ("field", "f1"),
+            ("field", "f2"),
+        ]
+        .map(|(id, hide)| {
+            let Pick::One(id) = app
+                .screen()
+                .view(&Selector::parse(&format!("id:{id}")).unwrap())
+            else {
+                panic!("{id} is shown");
+            };
+            app.move_focus(Some(id));
+            app.settle();
+            app.press_key(hide).unwrap();
+            let left = app
+                .screen()
+                .focused()
+                .or(app.screen().key_focus())
+                .is_none();
+            blurs += u32::from(left);
+            let told = format!("text:blurs {blurs}");
+            assert_eq!(app.screen().count(&told), Ok(1), "{os:?} {hide}");
+            app.press_key(hide).unwrap();
+            app.move_focus(None);
+            app.settle();
+            blurs += u32::from(!left);
+            left
+        })
+    }
+
+    #[test]
+    fn a_view_that_hides_gives_up_the_focus_as_on_the_desktops_and_the_web() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            assert_eq!(
+                focus_leaves_a_hiding_pane(os, Idiom::Desktop),
+                [true; 4],
+                "{os:?}"
+            );
+        }
+        // UIKit keeps the first responder in a view that hides.
+        assert_eq!(
+            focus_leaves_a_hiding_pane(Os::Ios, Idiom::Phone),
+            [false; 4]
+        );
     }
 
     /// A page with two buttons and a dialog over it, open at first, with
@@ -6077,9 +7247,8 @@ mod tests {
             }))
     }
 
-    /// One Escape in a dialog's focused field closes the dialog on macOS,
-    /// Linux and the web, as native dialogs do; on Windows it only leaves
-    /// the field, and the next one closes the dialog.
+    /// One Escape in a dialog's focused field closes the dialog on the
+    /// desktops and the web, as native dialogs do.
     #[test]
     fn escape_in_a_dialogs_field_closes_the_dialog() {
         for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
@@ -6097,12 +7266,6 @@ mod tests {
             };
             assert_eq!(app.screen().focused(), Some(field), "{os:?}");
             app.press_key("escape").unwrap();
-            if os == Os::Windows {
-                app.wait(Duration::from_millis(100)).unwrap();
-                assert_eq!(app.screen().focused(), None, "{os:?}: the field is left");
-                assert_eq!(app.screen().count("id:field"), Ok(1), "{os:?}");
-                app.press_key("escape").unwrap();
-            }
             app.wait_for_gone("id:field", Duration::from_secs(2))
                 .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         }
@@ -7038,8 +8201,7 @@ mod tests {
         view()
             .child(text(move || format!("Saved {}", saved.get())))
             .child(text("Save").on_press(move |_: &()| {
-                let dialog = nsh_core::file_dialog::SaveDialog::new().file_name("Untitled.md");
-                let path = pick_save_path(dialog);
+                let path = file_dialog().file_name("Untitled.md").save_file();
                 spawn(async move {
                     let path = match path.await {
                         Ok(Some(path)) => path,
@@ -7061,7 +8223,7 @@ mod tests {
         app.press("Save").unwrap();
         app.wait_for("Saved unavailable").unwrap();
         assert!(app.screen().file_requests().is_empty());
-        app.on_pick_save_path(None).unwrap();
+        app.on_save_dialog(None).unwrap();
         app.press("Save").unwrap();
         app.wait_for("Saved cancelled").unwrap();
         // Absolute on every OS the tests run on: reveal refuses the rest.
@@ -7070,7 +8232,7 @@ mod tests {
         } else {
             "/docs/a.md"
         };
-        app.on_pick_save_path(Some(docs.into())).unwrap();
+        app.on_save_dialog(Some(docs.into())).unwrap();
         app.press("Save").unwrap();
         app.wait_for(&format!("Saved {docs} true")).unwrap();
         let requests = app.screen().file_requests();
@@ -7312,7 +8474,12 @@ mod tests {
         nsh_core::element::desktop::window()
             .id("main")
             .default_size(Size::new(px(1280.0), px(820.0)))
-            .content(|| view().flex_1().test_id("root"))
+            .content(|| {
+                view().flex_1().test_id("root").child(text(|| {
+                    let size = nsh_core::element::window();
+                    format!("window {}x{}", size.width.0, size.height.0)
+                }))
+            })
     }
 
     /// Waits for view `selector` to be laid out at `want`, and fails with
@@ -7345,12 +8512,15 @@ mod tests {
         // No size given: the window's own default size.
         let mut app = start(false);
         laid_out_at(&mut app, "id:root", Size::new(px(1280.0), px(820.0)));
+        // `windowSize()` is that window's, not the hidden host's.
+        reports_window(&mut app, "window 1280x820");
 
         // A size given: the window is that size, as laid out and as the
         // platform reports it.
         let mut app = start(true);
         let viewport = Size::new(px(1440.0), px(1200.0));
         laid_out_at(&mut app, "id:root", viewport);
+        reports_window(&mut app, "window 1440x1200");
         let state = app.window_state("main").unwrap().unwrap();
         assert_eq!(state.content_bounds.size, viewport);
 
@@ -7358,14 +8528,29 @@ mod tests {
         let short = Size::new(px(1440.0), px(700.0));
         app.set_viewport(short).unwrap();
         laid_out_at(&mut app, "id:root", short);
+        reports_window(&mut app, "window 1440x700");
     }
 
-    /// `root` on Linux, the platform whose views get the keyboard focus
-    /// (a ref's `focus()`, Tab) and the wheel.
+    /// Waits for the app to show `want` (its `windowSize()`), and fails with
+    /// what it shows.
+    fn reports_window(app: &mut Headless, want: &str) {
+        let selector = format!("text:{want}");
+        let waited = app.wait_until(&selector, Duration::from_secs(2), |s| {
+            s.layout(&selector).ok().flatten().is_some()
+        });
+        assert!(waited.is_ok(), "the app does not show {want:?}");
+    }
+
+    /// `root` on a Linux desktop.
     fn start_linux(root: Root) -> Headless {
+        start_as(root, Os::Linux, Idiom::Desktop)
+    }
+
+    /// `root` on `os`, in a window or on a screen of `idiom`.
+    fn start_as(root: Root, os: Os, idiom: Idiom) -> Headless {
         let mut config = EngineConfig::new(root);
-        config.environment.os = nsh_core::platform::Os::Linux;
-        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        config.environment.os = os;
+        config.environment.idiom = idiom;
         Headless::start(config).unwrap()
     }
 
@@ -7766,6 +8951,183 @@ mod tests {
         );
     }
 
+    /// A rule around an input takes the keys the input lets on wherever the
+    /// platform's fields let them on (#7672); a phone's keep them all.
+    #[test]
+    fn a_capture_rule_around_an_input_works_as_on_the_platform() {
+        for (os, idiom, captures) in [
+            (Os::MacOs, Idiom::Desktop, true),
+            (Os::Windows, Idiom::Desktop, true),
+            (Os::Linux, Idiom::Desktop, true),
+            (Os::Web, Idiom::Desktop, true),
+            (Os::Ios, Idiom::Phone, false),
+            (Os::Android, Idiom::Phone, false),
+        ] {
+            let mut app = start_as(crate::windowed_root::<InputPanels>(), os, idiom);
+            app.first_render().unwrap();
+            app.type_text("id:a-input", "x").unwrap();
+            app.press_key("f6").unwrap();
+            app.press_key("tab").unwrap();
+            let heard = if captures {
+                "keys: A:F6:true A:Tab:true"
+            } else {
+                "keys:"
+            };
+            let texts = app.screen().texts();
+            assert!(texts.contains(&heard), "{os:?}: {texts:?}");
+            assert!(app.shows("b focused false"), "{os:?}: {texts:?}");
+        }
+    }
+
+    /// A focused view hears its keys and its rule takes them on every
+    /// platform, as a hardware keyboard's reach one on a phone too.
+    #[test]
+    fn a_focused_view_hears_and_captures_its_keys_on_every_platform() {
+        for (os, idiom) in [
+            (Os::MacOs, Idiom::Desktop),
+            (Os::Windows, Idiom::Desktop),
+            (Os::Linux, Idiom::Desktop),
+            (Os::Web, Idiom::Desktop),
+            (Os::Ios, Idiom::Phone),
+            (Os::Android, Idiom::Phone),
+        ] {
+            let mut app = start_as(crate::windowed_root::<FocusPads>(), os, idiom);
+            app.first_render().unwrap();
+            app.press("id:focus-first").unwrap();
+            app.press_key("j").unwrap();
+            assert!(
+                app.shows("key first j"),
+                "{os:?}: {:?}",
+                app.screen().texts()
+            );
+        }
+    }
+
+    /// A terminal's host reads and delivers the keys itself: the driver
+    /// gives a focused view none there, unlike in a desktop's window.
+    #[test]
+    fn a_terminal_leaves_the_focused_views_keys_to_its_host() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux] {
+            for (idiom, hears) in [(Idiom::Desktop, true), (Idiom::Terminal, false)] {
+                let mut app = start_as(crate::windowed_root::<KeyBubble>(), os, idiom);
+                app.first_render().unwrap();
+                app.press_key("tab").unwrap();
+                assert!(app.screen().key_focus().is_some(), "{os:?} {idiom:?}");
+                assert!(app.shows("down none"), "{os:?} {idiom:?}");
+                app.press_key("left").unwrap();
+                for heard in ["down ArrowLeft", "ancestor ArrowLeft false", "up ArrowLeft"] {
+                    assert_eq!(app.shows(heard), hears, "{heard} on {os:?} {idiom:?}");
+                }
+            }
+        }
+    }
+
+    /// A pad that captures every key and logs its presses (`+`, a repeat
+    /// `*`) and releases (`-`), with `!` for a captured one; Mod+K is the
+    /// app's. `typing`: it takes typed text too.
+    fn pad_capturing_all(typing: bool) -> impl IntoElement {
+        let pad = element_ref();
+        let presses = signal(0);
+        let heard = signal(String::from("keys:"));
+        let log = move |mark: &str, e: &KeyEvent| {
+            let captured = if e.default_prevented { "!" } else { "" };
+            heard.update(|h| h.push_str(&format!(" {mark}{}{captured}", e.key.as_ref())));
+        };
+        on_key("mod+k", |_| {});
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(40.0))
+                    .focusable(true)
+                    .element_ref(&pad)
+                    .capture_keys(KeyCapture::All)
+                    .on_press(move |_: &()| {
+                        pad.focus();
+                        presses.update(|n| *n += 1);
+                    })
+                    .on_key_down(move |e: &KeyEvent| log(if e.repeat { "*" } else { "+" }, e))
+                    .on_key_up(move |e: &KeyEvent| log("-", e))
+                    .when(typing, |pad| pad.on_text_input(|_: &str| {})),
+            )
+            .child(text(move || heard.get()))
+            .child(text(move || format!("pressed {}", presses.get())))
+    }
+
+    #[component]
+    fn CapturesAll() -> impl IntoElement {
+        pad_capturing_all(false)
+    }
+
+    #[component]
+    fn TypesAndCaptures() -> impl IntoElement {
+        pad_capturing_all(true)
+    }
+
+    /// What the pad heard of `keys`, on `os`.
+    fn pad_hears(root: Root, os: Os, keys: &[&str], repeats: usize) -> String {
+        let idiom = if matches!(os, Os::Ios | Os::Android) {
+            Idiom::Phone
+        } else {
+            Idiom::Desktop
+        };
+        let mut app = start_as(root, os, idiom);
+        app.first_render().unwrap();
+        app.press("id:pad").unwrap();
+        for key in keys {
+            app.hold_key(key, repeats).unwrap();
+        }
+        // Only the press that focused it.
+        assert!(app.shows("pressed 1"), "{:?}", app.screen().texts());
+        let texts = app.screen().texts();
+        texts[0].trim_start_matches("keys:").trim().to_owned()
+    }
+
+    #[test]
+    fn capturing_every_key_leaves_the_platform_its_own() {
+        let hears = |os, key| pad_hears(crate::windowed_root::<CapturesAll>(), os, &[key], 0);
+        assert_eq!(hears(Os::MacOs, "cmd+j"), "+j! -j!");
+        assert_eq!(hears(Os::MacOs, "cmd+h"), "+h -h");
+        assert_eq!(hears(Os::Windows, "alt+f4"), "+F4 -F4");
+        assert_eq!(hears(Os::Windows, "ctrl+q"), "+q! -q!");
+    }
+
+    /// UIKit gives a held key once, no release of a key the keymap took and
+    /// none of a captured Tab, a key command there.
+    #[test]
+    fn ios_reports_the_transitions_uikit_gives() {
+        let root = crate::windowed_root::<CapturesAll>;
+        let keys = &["j", "mod+k", "tab"];
+        assert_eq!(pad_hears(root(), Os::Ios, keys, 1), "+j! -j! +Tab!");
+        assert_eq!(
+            pad_hears(root(), Os::Android, keys, 1),
+            "+j! *j! -j! -k! +Tab! *Tab! -Tab!"
+        );
+    }
+
+    /// Typed text goes to `onTextInput` through the input method, which
+    /// leaves the view its release (not on Android); Space presses nothing
+    /// there. The other keys are raw.
+    #[test]
+    fn a_view_taking_text_hears_no_raw_press_of_what_it_types() {
+        let root = crate::windowed_root::<TypesAndCaptures>;
+        let keys = &["j", "space", "left"];
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web, Os::Ios] {
+            assert_eq!(
+                pad_hears(root(), os, keys, 0),
+                "-j! - ! +ArrowLeft! -ArrowLeft!",
+                "{os:?}"
+            );
+        }
+        assert_eq!(
+            pad_hears(root(), Os::Android, keys, 0),
+            "+ArrowLeft! -ArrowLeft!"
+        );
+        assert_eq!(pad_hears(root(), Os::MacOs, &["alt+j"], 0), "-j!");
+        assert_eq!(pad_hears(root(), Os::Windows, &["alt+j"], 0), "+j! -j!");
+    }
+
     #[test]
     fn a_multiline_input_keeps_tab_but_lets_function_keys_go() {
         let mut app = start_linux(crate::windowed_root::<InputPanels>());
@@ -7972,7 +9334,17 @@ mod tests {
 
     #[test]
     fn the_wheel_reaches_a_listener_and_otherwise_scrolls_the_scroll_view() {
-        let mut app = start_linux(crate::windowed_root::<Wheeled>());
+        check_wheel(start_linux(crate::windowed_root::<Wheeled>()));
+    }
+
+    #[test]
+    fn android_wheel_reaches_a_listener_and_otherwise_scrolls() {
+        let mut config = EngineConfig::new(crate::windowed_root::<Wheeled>());
+        config.environment.os = nsh_core::platform::Os::Android;
+        check_wheel(Headless::start(config).unwrap());
+    }
+
+    fn check_wheel(mut app: Headless) {
         app.first_render().unwrap();
         let Pick::One(rows) = app
             .screen()
@@ -8288,6 +9660,21 @@ mod tests {
         // Tab still moves on to the next stop.
         app.press_key("tab").unwrap();
         app.wait_for("next true").unwrap();
+    }
+
+    #[test]
+    fn shift_f10_opens_the_context_menu_on_windows() {
+        let mut config = EngineConfig::new(crate::windowed_root::<KeyDefaults>());
+        config.environment.os = nsh_core::platform::Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_key("tab").unwrap();
+        app.wait_for("menu false").unwrap();
+        // As the Windows host does, Shift+F10 asks the view around the
+        // focus for its context menu.
+        app.press_key("shift+f10").unwrap();
+        app.wait_for("menu true").unwrap();
     }
 
     /// A pad that disables itself on Delete while it has the keyboard
@@ -8681,6 +10068,29 @@ mod tests {
         assert_eq!(app.screen().scroll(page).unwrap().y, px(60.0));
     }
 
+    #[test]
+    fn a_diagonal_wheel_scrolls_a_view_along_each_axis() {
+        let mut app = start_linux(crate::windowed_root::<WheelAxes>());
+        app.first_render().unwrap();
+        let at = |app: &Headless, s: &str| match app.screen().view(&Selector::parse(s).unwrap()) {
+            Pick::One(id) => {
+                let scroll = app.screen().scroll(id).unwrap();
+                (scroll.x, scroll.y)
+            }
+            _ => panic!("{s} is shown"),
+        };
+        // One that drifts sideways moves the page only.
+        app.wheel("id:slide", point(px(5.0), px(12.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, Points::ZERO);
+        assert_eq!(at(&app, "id:page").1, px(12.0));
+        app.wheel("id:slide", point(px(8.0), px(3.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, px(8.0));
+        assert_eq!(at(&app, "id:page").1, px(12.0));
+        app.wheel("id:slide", point(px(-6.0), px(-12.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, px(2.0));
+        assert_eq!(at(&app, "id:page").1, Points::ZERO);
+    }
+
     #[component]
     fn KeyBack() -> impl IntoElement {
         let held = signal(false);
@@ -8775,6 +10185,43 @@ mod tests {
         )
         .unwrap();
         app.wait_for("Ends 3@6 4@6").unwrap();
+    }
+
+    /// A line wrapped into two texts, the second continuing the first
+    /// (`continues_text`, DiffView's soft wrap), in a selectable view.
+    #[component]
+    fn WrappedLine() -> impl IntoElement {
+        let copied = signal(String::new());
+        let area = element_ref();
+        view()
+            .flex_1()
+            .items_start()
+            .child(text("Select all").on_press(move || area.select_all()))
+            .child(
+                view()
+                    .selectable(true)
+                    .element_ref(&area)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        copied.set(e.text.to_string());
+                    })
+                    .child(text("time zone "))
+                    .child(text("DEFAULT now()").continues_text(true)),
+            )
+            .child(text(move || format!("Copied [{}]", copied.get())))
+    }
+
+    /// The selected text joins a wrapped line's parts as the platforms'
+    /// copies do: with nothing between them, the space it wrapped at kept
+    /// (#6110).
+    #[test]
+    fn a_selection_joins_a_wrapped_lines_parts() {
+        let mut config = EngineConfig::new(crate::windowed_root::<WrappedLine>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Select all").unwrap();
+        app.wait_for("Copied [time zone DEFAULT now()]").unwrap();
     }
 
     /// A gate a stalled engine waits at until the test opens it (30 s at
@@ -8969,6 +10416,85 @@ mod tests {
     }
 
     #[component]
+    fn QuotedReply() -> impl IntoElement {
+        let selected = signal(String::new());
+        let quoted = signal(String::from("nothing"));
+        view()
+            .flex_1()
+            .items_start()
+            .child(
+                view()
+                    .selectable(true)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        selected.set(e.text.clone());
+                    })
+                    .child(text("alpha beta gamma")),
+            )
+            .child(
+                view()
+                    .on_press(move || quoted.set(selected.get_untracked()))
+                    .child(text("Reply")),
+            )
+            .child(
+                nsh_base::editor()
+                    .test_id("editor")
+                    .default_value("let x = 1;")
+                    .w(px(200.0))
+                    .h(px(60.0)),
+            )
+            .child(text("outside"))
+            .child(text(move || {
+                format!("Selected {}; quoted {}", selected.get(), quoted.get())
+            }))
+    }
+
+    #[test]
+    fn a_press_on_a_button_keeps_the_selection_it_acts_on() {
+        let mut config = EngineConfig::new(crate::windowed_root::<QuotedReply>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let select = |app: &mut Headless| {
+            app.drag(
+                "alpha beta gamma",
+                point(px(-200.0), px(0.0)),
+                DragOptions::default(),
+            )
+            .unwrap();
+        };
+        let state = |app: &Headless| -> String {
+            let texts = app.screen().texts();
+            texts
+                .into_iter()
+                .find(|t| t.starts_with("Selected "))
+                .unwrap()
+                .to_string()
+        };
+        // A real click: the pointer goes down and up, a hair apart.
+        let click = |app: &mut Headless, target: &str| {
+            app.drag(target, point(px(1.0), px(0.0)), DragOptions::default())
+                .unwrap();
+        };
+        select(&mut app);
+        let passage = state(&app)
+            .trim_start_matches("Selected ")
+            .trim_end_matches("; quoted nothing")
+            .to_string();
+        assert!(!passage.is_empty());
+
+        click(&mut app, "Reply");
+        assert_eq!(state(&app), format!("Selected {passage}; quoted {passage}"));
+
+        // A view that takes the keyboard, and blank space, still end it.
+        click(&mut app, "text:let x = 1;");
+        assert_eq!(state(&app), format!("Selected ; quoted {passage}"));
+        select(&mut app);
+        click(&mut app, "outside");
+        assert_eq!(state(&app), format!("Selected ; quoted {passage}"));
+    }
+
+    #[component]
     fn DraggingSelection() -> impl IntoElement {
         let state = signal(String::from("none"));
         let nested_input = element_ref();
@@ -9060,5 +10586,102 @@ mod tests {
         // Programmatic ref.selectAll() on the nested Input still selects the enclosing area.
         app.press("id:select-from-input").unwrap();
         assert_eq!(read_state(&app), "alpha beta gamma:false");
+    }
+
+    #[component]
+    fn CompositionSubmitField() -> impl IntoElement {
+        let submits = signal(0_u32);
+        let events = signal(Vec::<String>::new());
+        let record = move |entry: String| events.update(|log| log.push(entry));
+        view()
+            .child(
+                input()
+                    .test_id("raw")
+                    .on_focus(move |_: &()| record("focus".into()))
+                    .on_blur(move |_: &()| record("blur".into()))
+                    .on_change(move |value: &str| record(format!("change:{value}")))
+                    .on_selection_change(move |s: &nsh_core::element::Selection| {
+                        record(format!("sel:{}-{}", s.start, s.end))
+                    })
+                    .on_composition_change(move |c: &nsh_core::element::Composition| {
+                        record(if c.composing {
+                            format!("comp:{}", c.text)
+                        } else {
+                            "comp:end".into()
+                        })
+                    })
+                    .on_key_press(move |key: &str| record(format!("key:{key}")))
+                    .on_submit(move |value: &str| {
+                        record(format!("submit:{value}"));
+                        submits.update(|n| *n += 1);
+                    }),
+            )
+            .child(text(move || format!("raw={}", submits.get())))
+            .child(text(move || format!("events={}", events.get().join(","))).test_id("log"))
+    }
+
+    #[test]
+    fn submit_during_a_composition_commits_then_submits_like_enter() {
+        let run = |os: Os, via_submit: bool| {
+            let mut config = EngineConfig::new(crate::windowed_root::<CompositionSubmitField>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let raw_id = app.screen().id("id:raw").unwrap();
+            let read_events = |app: &Headless| {
+                app.screen()
+                    .texts()
+                    .into_iter()
+                    .find(|t| t.starts_with("events="))
+                    .expect("events text")
+                    .trim_start_matches("events=")
+                    .to_owned()
+            };
+            let press_return = |app: &mut Headless| {
+                if via_submit {
+                    app.submit("id:raw").unwrap();
+                } else {
+                    app.press_key("enter").unwrap();
+                }
+            };
+
+            app.type_text("id:raw", "hel").unwrap();
+            app.compose("id:raw", "ni").unwrap();
+
+            press_return(&mut app);
+            let after_first = read_events(&app);
+            assert_eq!(app.screen().input_text("id:raw"), Ok(Some("helni")));
+            assert_eq!(app.screen().count("text:raw=0"), Ok(1));
+            assert_eq!(app.screen().focused(), Some(raw_id));
+
+            press_return(&mut app);
+            let after_second = read_events(&app);
+            assert_eq!(app.screen().input_text("id:raw"), Ok(Some("helni")));
+            assert_eq!(app.screen().count("text:raw=1"), Ok(1));
+            assert_eq!(app.screen().focused(), None);
+
+            (after_first, after_second)
+        };
+
+        for (os, commit_suffix) in [
+            (Os::MacOs, "comp:ni,sel:5-5,change:helni,comp:end"),
+            (Os::Windows, "comp:ni,change:helni,sel:5-5,comp:end"),
+        ] {
+            let (submit_first, submit_second) = run(os, true);
+            let (enter_first, enter_second) = run(os, false);
+
+            assert_eq!(submit_first, enter_first, "{os:?}");
+            assert_eq!(submit_second, enter_second, "{os:?}");
+            assert!(
+                submit_first.ends_with(commit_suffix),
+                "{os:?}: {submit_first}"
+            );
+            assert_eq!(
+                submit_second,
+                format!("{submit_first},key:Enter,submit:helni,blur"),
+                "{os:?}"
+            );
+        }
     }
 }

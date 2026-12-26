@@ -29,15 +29,12 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
+import { Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
+import { WorkbenchInput as Input } from '../WorkbenchInput';
 import { ChoiceIndicator } from '../ChoiceIndicator';
 import { Icon } from '../Icon';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from '../codeBlockLook';
-import {
-  handleTextViewLinkContextMenuSelect,
-  LinkContextMenu,
-  textViewLinkContextMenu,
-} from '../LinkContextMenu';
+import { LinkContextMenu, MessageTextView } from '../LinkContextMenu';
 import { tr } from '../locale';
 import { MarkdownImageView } from '../MarkdownImage';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
@@ -56,7 +53,9 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
+  tooltipMotionProps,
   inputBorderRadius,
   inputTextStyle,
   ink,
@@ -208,6 +207,7 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
         padding: pad(),
         gap: 12,
         ...specSheet(12),
+        overflow: 'hidden',
       }}
     >
       <If when={title() || description() || ctx.hasSlot('header')}>
@@ -478,12 +478,12 @@ function renderMarkdown(ctx: SpecElementRenderContext): JSX.Element {
   const runtime = useSpecRuntime();
   const content = () => String(ctx.props().content ?? '');
   return (
-    <TextView
+    <MessageTextView
       markdown={content()}
       selectable
       options={{ preserveLineBreaks: true }}
-      contextMenu={textViewLinkContextMenu({ canOpen: Boolean(runtime.openLink) })}
-      onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
+      sessionId={runtime.sessionId}
+      canOpen={Boolean(runtime.openLink)}
       onLinkPress={(e) => {
         const target = e.target;
         if (runtime.openLink && (!target || target.isLive())) {
@@ -599,15 +599,68 @@ function renderStatusLine(ctx: SpecElementRenderContext): JSX.Element {
     }
   };
 
+  const hasDetail = () => {
+    const detail = p().detail;
+    return typeof detail === 'string' && detail.length > 0;
+  };
+
   return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0 }}>
-      <Icon name={iconInfo().icon} color={iconInfo().color} />
-      <Text style={[{ ...secondaryTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}>
-        {String(p().label ?? '')}
-      </Text>
-      <If when={typeof p().detail === 'string' && p().detail}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{String(p().detail)}</Text>
-      </If>
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 8,
+        minWidth: 0,
+        maxWidth: '100%',
+        flexShrink: 1,
+      }}
+    >
+      <View
+        style={{
+          height: secondaryTextStyle.lineHeight,
+          justifyContent: 'center',
+          flexShrink: 0,
+        }}
+      >
+        <Icon name={iconInfo().icon} color={iconInfo().color} />
+      </View>
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          columnGap: 8,
+          rowGap: 2,
+        }}
+      >
+        <Text
+          style={{
+            ...secondaryTextStyle,
+            color: C.text,
+            flexShrink: 1,
+            minWidth: 0,
+            maxWidth: '100%',
+          }}
+        >
+          {String(p().label ?? '')}
+        </Text>
+        <If when={hasDetail()}>
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.muted,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: '100%',
+            }}
+          >
+            {String(p().detail)}
+          </Text>
+        </If>
+      </View>
     </View>
   );
 }
@@ -1489,27 +1542,25 @@ function renderOverlaySheet(ctx: SpecElementRenderContext, size: 'form' | 'edito
   };
 
   return (
-    <If when={isOpen()}>
-      <ModalDialog size={size} onCancel={close}>
-        <DialogHeader
-          title={String(p().title ?? '')}
-          detail={typeof p().description === 'string' ? (p().description as string) : undefined}
-        />
-        <Scroll style={{ maxHeight: 420 }}>
-          <View style={{ gap: 12 }}>{ctx.children()}</View>
-        </Scroll>
-        <DialogFooter>
-          <Button
-            accessibilityLabel={tr('Close')}
-            onPress={close}
-            style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-            focusStyle={controlFocusStyle()}
-          >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Close')}</Text>
-          </Button>
-        </DialogFooter>
-      </ModalDialog>
-    </If>
+    <ModalDialog open={isOpen()} size={size} onCancel={close}>
+      <DialogHeader
+        title={String(p().title ?? '')}
+        detail={typeof p().description === 'string' ? (p().description as string) : undefined}
+      />
+      <Scroll style={{ maxHeight: 420 }}>
+        <View style={{ gap: 12 }}>{ctx.children()}</View>
+      </Scroll>
+      <DialogFooter>
+        <Button
+          accessibilityLabel={tr('Close')}
+          onPress={close}
+          style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
+          focusStyle={controlFocusStyle()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Close')}</Text>
+        </Button>
+      </DialogFooter>
+    </ModalDialog>
   );
 }
 
@@ -1519,6 +1570,7 @@ function renderPopover(ctx: SpecElementRenderContext): JSX.Element {
     <Popover
       offset={6}
       margin={8}
+      {...dropdownMotionProps()}
       popupStyle={{ ...floatingStyle(), padding: 12, maxWidth: 320 }}
       trigger={
         <Button
@@ -1556,7 +1608,7 @@ function renderTooltip(ctx: SpecElementRenderContext): JSX.Element {
     <View
       focusable
       tooltip={
-        <Tooltip style={tooltipStyle()}>
+        <Tooltip {...tooltipMotionProps()} style={tooltipStyle()}>
           <Text style={tooltipTextStyle()}>{tipText()}</Text>
         </Tooltip>
       }
@@ -2060,6 +2112,7 @@ function renderSelect(ctx: SpecElementRenderContext): JSX.Element {
         offset={4}
         margin={8}
         align="start"
+        {...dropdownMotionProps('bottom', 'start')}
         onChange={({ value }) => {
           if (value !== null) {
             own.set(value);
@@ -2671,6 +2724,7 @@ function renderDropdownMenu(ctx: SpecElementRenderContext): JSX.Element {
       offset={4}
       margin={8}
       align="start"
+      {...dropdownMotionProps('bottom', 'start')}
       popupStyle={{ ...floatingStyle(), minWidth: 180 }}
       trigger={
         <Button
@@ -2878,6 +2932,7 @@ function renderLink(ctx: SpecElementRenderContext): JSX.Element {
     <LinkContextMenu
       style={{ alignSelf: 'flex-start' }}
       url={href}
+      sessionId={runtime.sessionId}
       onOpen={runtime.openLink ? open : undefined}
       trigger={
         <Button

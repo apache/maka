@@ -46,7 +46,9 @@ export function installation(
       description,
       result,
       confirmation: 'preapproved',
-      nestable: ['files', 'processes', 'web', 'skills', 'ui', 'notes'].includes(service),
+      nestable: ['files', 'processes', 'web', 'skills', 'ui', 'notes', 'computer'].includes(
+        service,
+      ),
     });
   add(
     'files',
@@ -102,16 +104,16 @@ export function installation(
   );
   add(
     'computer',
-    'evaluate',
-    'cua_repl',
-    'Execute JavaScript in a persistent, session-owned Computer Use REPL, independent of Code Mode. Start with await cua.getState() or let app = await cua.getApp("Notes") (or { windowId: row.id } from cua.listWindows()); discovery and selection methods emit state and API docs automatically (call await cua.rewriteDocumentation() to reprint docs if needed), and observation methods emit state automatically. Emit custom values with nodeRepl.write(value) or nodeRepl.emitImage(image) (exec helpers like text() are not defined here). Variables and targets persist within this Host process (prefer let over const so bindings can be reassigned); no Node, filesystem, or arbitrary network APIs. Cancellation, timeout, or heap exhaustion requires cua_reset and target rebinding.',
+    'desktop',
+    'Desktop',
+    'Observe and control a host window or screen. Pass target as "w<id>", app name, or "screen"; address controls via @id or [x, y] logical pixels (inspect rect is [x, y, w, h]). Steps run in order and stop on window changes. Pass observation to guard clicks. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add(
     'computer',
-    'reset',
-    'cua_reset',
-    'Reset this session’s Computer Use REPL and bindings after admitted actions settle. Does not close user applications. Bind targets again afterward.',
+    'browser',
+    'Browser',
+    'List or attach browser tabs and interact via @id, [x, y] logical pixels (inspect rect is [x, y, w, h]), or eval_js (result in results[i]). Pass target from reply.target. Steps run in order and stop on navigation. Inspect stop/unknownStep before continuing. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add('questions', 'ask', 'AskUserQuestion', 'Ask the user for decisions needed to continue.');
@@ -239,22 +241,22 @@ export function installation(
     [
       'sessionList',
       'SessionList',
-      'List or search Agent conversations and Rooms. Filter by kind ("agent" | "room"), scope ("all" | "children" | "archived"), query (matches title or workspace path), workspacePath, or activity ("idle" | "working" | "waiting"). With scope="children", parentSessionId defaults to your own Session. Pass nextCursor as cursor to paginate.',
+      'List or search Agent conversations and Rooms. Use kind="room" to discover joined remote Rooms. Filter by kind ("agent" | "room"), scope ("all" | "children" | "archived"), query (matches title or workspace path), workspacePath, or activity ("idle" | "working" | "waiting"). With scope="children", parentSessionId defaults to your own Session. Pass nextCursor as cursor to paginate.',
     ],
     [
       'sessionRead',
       'SessionRead',
-      'Inspect an Agent conversation or Room in one call: metadata, active/latest Run state and blockers, pending questions/approvals, queued messages, Room roster/topic/pins, and transcript. Omit sessionId to inspect your own Session. Links like [#Room](maka://session/<id>), [@Conversation](maka://session/<id>), or Room attachment URIs maka://session/<id>/attachments/<attachment-id> can be read with Read({ path }) or SessionRead({ sessionId: "<id>" }). For Agent sessions, view defaults to "turns" (conversation digest with resultPath URIs you can pass to Read for full tool outputs); use "raw" for raw chunks or "status_only" to skip transcript rows. Paginate with beforeCursor/afterCursor as cursor, navigate Rooms with messageId + anchor ("at" | "before" | "after" | "around"), search Rooms with searchQuery, or pass row for exact Recall/Cell lookups. Reading a finished worker\'s untruncated tail (view != "status_only", default/tail position) automatically retracts its pending completion notice.',
+      'Inspect an Agent conversation or Room in one call: metadata, active/latest Run state and blockers, pending questions/approvals, queued messages, Room roster/topic/pins, and transcript. Omit sessionId to inspect your own Session. Use the exact qualified URI for joined Rooms. Links like [#Room](maka://session/<id>), [@Conversation](maka://session/<id>), or Room attachment URIs maka://session/<id>/attachments/<attachment-id> can be read with Read({ path }) or SessionRead({ sessionId: "<id>" }). For Agent sessions, view defaults to "turns" (conversation digest with resultPath URIs you can pass to Read for full tool outputs); use "raw" for raw chunks or "status_only" to skip transcript rows. Paginate with beforeCursor/afterCursor as cursor, navigate Rooms with messageId + anchor ("at" | "before" | "after" | "around"), search Rooms with searchQuery, or pass row for exact Recall/Cell lookups. Reading a finished worker\'s untruncated tail (view != "status_only", default/tail position) automatically retracts its pending completion notice.',
     ],
     [
       'sessionCreate',
       'SessionCreate',
-      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, role, roleLocation, backend, tools, automaticTitle, and systemPrompt, which are cloned from the source). Choose a specific, recognizable task title (e.g. "Fix queued-message cancellation"). Workspace defaults to { kind: "same" } (or { kind: "worktree" } when the selected role specifies workspace: worktree); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. To apply an Agent Role from your available roles list, pass role: "<slug>" (omit backend to use the role\'s backend or inherit defaults, or pass backend to override explicitly; report an unavailable requested role without silently substituting). Pass optional systemPrompt to attach conversation-specific instructions appended after workspace and role rules. Follow up with SessionSend to dispatch the task.',
+      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, role, roleLocation, backend, tools, automaticTitle, and systemPrompt, which are cloned from the source). Format task titles as "Short label: details" (e.g. "Queue fix: cancel stale messages") so sidebar rows and task pills stay scannable. Workspace defaults to { kind: "same" } (or { kind: "worktree" } when the selected role specifies workspace: worktree); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. Use a source-tagged ModelList selection as backend when a specific model, executor, or input modality is needed; omit backend to inherit your model (or the role\'s backend). To apply an Agent Role from your available roles list, pass role: "<slug>" without backend (report an unavailable requested role without silently substituting). Pass optional systemPrompt to attach conversation-specific instructions appended after workspace and role rules. Follow up with SessionSend to dispatch the task.',
     ],
     [
       'sessionSend',
       'SessionSend',
-      'Send a message to an Agent conversation (a worker you created or an existing conversation when requested) or post to a Room. For Room posts, replyTo threads your reply, inline [@Name](maka://session/<id>) tokens or mentions wake listed Agent sessions (with automatic Room context, co-mentions, and hop-limit safety), and attachments may reference uploads in the Room or your own Session. Delivery defaults to "steer" (injected cleanly at the next step boundary so long-running teammates stay responsive); pass "queue" to wait until their active turn finishes. For Agent workers, state the objective, context, constraints, and expected deliverable (workers do not share your chat history unless forked); onComplete defaults to "notify_caller" when messaging a worker, waking you automatically with an inline <worker_result> summary (end your turn to wait asynchronously; if you read the finished tail with SessionRead first, the pending completion notice is retracted automatically).',
+      'Send a message to an Agent conversation (a worker you created or an existing conversation when requested) or post to a Room. For a joined Room use the qualified sessionId shown in SessionList. Omit backend to keep the target session\'s preference (including role-created workers), or pass a source-tagged ModelList selection when a specific model or executor is needed. For Room posts, replyTo threads your reply, inline [@Name](maka://session/<id>) tokens or mentions wake listed Agent sessions (with automatic Room context, co-mentions, and hop-limit safety), and attachments may reference uploads in the Room or your own Session. Delivery defaults to "steer" (injected cleanly at the next step boundary so long-running teammates stay responsive); pass "queue" to wait until their active turn finishes. For Agent workers, state the objective, context, constraints, and expected deliverable (workers do not share your chat history unless forked); onComplete defaults to "notify_caller" when messaging a worker, waking you automatically with its last message and produced artifacts (maka://session/<worker>/attachments/<id>) in an inline <worker_result> summary — never claim a worker is done before seeing its result (end your turn to wait asynchronously; if you read the finished tail with SessionRead first, the pending completion notice is retracted automatically).',
     ],
     [
       'respond',
@@ -267,9 +269,19 @@ export function installation(
       'Stop the active Run in a target Session. Omit runId to stop whichever Run is currently active, or pass a specific runId to avoid stopping a newer Run.',
     ],
     [
+      'roomSpaceObserve',
+      'RoomSpaceObserve',
+      'Observe the private seat-projected state, turn token, legalActions, and recent events of a mounted Room Space plugin. Omit spaceId to inspect the Room primary space.',
+    ],
+    [
+      'roomSpaceAct',
+      'RoomSpaceAct',
+      'Execute a legal action in a mounted Room Space plugin on behalf of this Agent seat. Pass the turn token returned by RoomSpaceObserve for optimistic turn concurrency.',
+    ],
+    [
       'sessionManage',
       'SessionManage',
-      'Manage Session metadata, custom system prompt, lifecycle, queued messages, native-model Run continuation, or Room collaboration state via action: update (title, labels, pinned), set_system_prompt (set or clear conversation-specific system prompt with prompt: string | null), archive, restore, remove (deletes history permanently; not needed to hide workers, which are already hidden from the main sidebar), edit_queue (retract, promote, update, or reorder messages sent by your Session), continue_run (continue an eligible terminal native-model Run), or for Rooms: room_topic, room_members, room_react (lightweight acknowledgement like ✅ or 👀), room_pin, room_edit, and room_delete. Omit expectedRevision to apply against current state, or pass it for optimistic concurrency.',
+      'Manage Session metadata, custom system prompt, lifecycle, queued messages, native-model Run continuation, or Room collaboration state via action: update (title, labels, pinned), set_system_prompt (set or clear conversation-specific system prompt with prompt: string | null), archive, restore, remove (deletes history permanently; not needed to hide workers, which are already hidden from the main sidebar), edit_queue (retract, promote, update, or reorder messages sent by your Session), continue_run (continue an eligible terminal native-model Run), or for Rooms: room_read_core (layout and actors), room_detach_guest_agent (detach your own localSessionId), room_topic, room_members, room_react (lightweight acknowledgement like ✅ or 👀), room_pin, room_edit, room_delete, create_room_invite, revoke_room_invite or leave_room. Use join_room with uri and name to join as this Session. Only join_room accepts an omitted sessionId. Omit expectedRevision to apply against current state, or pass it for optimistic concurrency.',
     ],
   ] as const satisfies readonly (readonly [keyof ServiceMethods['agent'], string, string])[])
     tools.push({

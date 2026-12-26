@@ -48,9 +48,9 @@ export interface SectionSurfaceOptions {
 }
 
 /**
- * The flat surface a section's content sits on (the gallery's `Card`): the
- * card color, one hairline edge, no shadow, corners of `density.surface`
- * (10 with a pointer, 16 on a touch screen). In the terminal a border whose
+ * The surface a section's content sits on (the gallery's `Card`): the
+ * card color in one crisp hairline edge (`finish.card`), corners of
+ * `density.surface` (10 with a pointer, 16 on a touch screen). In the terminal a border whose
  * row and column on each side the padding fills out, so the content starts
  * one Cell inside it. Spread it into a view's `style`, then add the layout
  * (`overflow: "hidden"` for content that reaches its edges).
@@ -65,6 +65,7 @@ export function sectionSurface(o?: SectionSurfaceOptions): ViewStyle {
     borderCurve: "continuous",
     borderWidth: 1,
     borderColor: colors.border,
+    ...finish.card,
     ...(o?.padded ? { padding: density.pad } : {}),
   };
 }
@@ -76,6 +77,16 @@ export function sectionSurface(o?: SectionSurfaceOptions): ViewStyle {
  */
 export function insetSurface(): ViewStyle {
   return { backgroundColor: colors.inset, borderWidth: 1, borderColor: colors.line, borderRadius: radius.inset, borderCurve: "continuous", ...finish.inset };
+}
+
+/**
+ * Where content shows once it is chosen (a stage before a photo opens, a
+ * drop target): a dashed outline in the `faint` color, which stays clear on
+ * the card in both appearances (the `border` hairline nearly vanishes
+ * dashed on the dark card). Add the corners of what takes its place.
+ */
+export function emptySurface(): ViewStyle {
+  return { borderWidth: 1, borderStyle: "dashed", borderColor: colors.faint, borderCurve: "continuous" };
 }
 
 /** How far a row's hover fill reaches past its content on each side, and its

@@ -21,13 +21,14 @@ import { computed, keymap, platform, View } from 'nsh';
 import { quickToolsSettings } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { appearance } from './appearance';
 import { appUpdater } from './appUpdater';
+import { canRestartDesktop } from './chrome';
 import { tr } from './locale';
 import {
   SettingsBody,
   SettingsButton,
   SettingsRow,
   SettingsSection,
-  SettingsSegmented,
+  SettingsSelect,
 } from './SettingsPage';
 import {
   ALL_TRAY_SYSTEM_ACTIONS,
@@ -54,13 +55,15 @@ function systemActionLabel(id: TraySystemActionId): string {
     case 'quick-launcher':
       return tr('Quick launcher');
     case 'maka-bot':
-      return 'Maka Bot';
+      return tr('Baka');
     case 'settings':
       return tr('Settings');
     case 'customize-menu':
       return platform.os === 'macos' ? tr('Customize menu bar') : tr('Customize tray menu');
     case 'check-updates':
       return tr('Check for updates');
+    case 'restart':
+      return tr('Restart Maka');
     case 'quit':
       return tr('Quit Maka');
   }
@@ -74,6 +77,8 @@ function knownQuickToolLabel(key: string): string {
       return tr('Clipboard history');
     case 'quick-notes-ui/tool/notes':
       return tr('Notes');
+    case 'quick-notes-ui/todos/todos':
+      return tr('Tasks');
     case 'calculator-ui/tool/calc':
       return tr('Calculator');
     case 'quick-library-ui/links/links':
@@ -81,7 +86,7 @@ function knownQuickToolLabel(key: string): string {
     case 'quick-library-ui/snippets/snippets':
       return tr('Text Snippets');
     case 'quick-chat-ui/tool/bot':
-      return 'Maka Bot';
+      return tr('Baka');
     case 'quick-chat-ui/tool/sessions':
       return tr('Session chat');
     case 'quick-qa-ui/tool/history':
@@ -116,7 +121,10 @@ export function TrayMenuSettings() {
   });
   const unaddedSystem = computed(() =>
     ALL_TRAY_SYSTEM_ACTIONS.filter(
-      (id) => !hasTraySystemAction(items(), id) && (id !== 'check-updates' || updatesAvailable()),
+      (id) =>
+        !hasTraySystemAction(items(), id) &&
+        (id !== 'check-updates' || updatesAvailable()) &&
+        (id !== 'restart' || canRestartDesktop()),
     ),
   );
   const unaddedTools = computed(() =>
@@ -124,12 +132,29 @@ export function TrayMenuSettings() {
   );
 
   const clickDescription = () => {
-    if (trayMenuPreferences.clickMode() === 'menu') {
+    const mode = trayMenuPreferences.clickMode();
+    if (mode === 'menu') {
       return mac
         ? tr('Press and drag down to select a menu item on release.')
         : tr('Open the menu on primary click.');
     }
-    return tr('Focus the Maka window on primary click and open the menu on secondary click.');
+    if (mode === 'quick-launcher') {
+      if (!quickToolsEnabled()) {
+        return tr(
+          'Quick tools are turned off, so clicking opens the menu below until you turn them back on.',
+        );
+      }
+      return mac
+        ? tr(
+            'Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.',
+          )
+        : tr('Toggle Quick launcher on primary click and open the menu on secondary click.');
+    }
+    return mac
+      ? tr(
+          'Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.',
+        )
+      : tr('Focus the Maka window on primary click and open the menu on secondary click.');
   };
 
   const formatShortcut = (raw: string | undefined): string | undefined => {
@@ -199,13 +224,19 @@ export function TrayMenuSettings() {
       </If>
 
       <SettingsSection>
-        <SettingsSegmented
+        <SettingsSelect
           label={mac ? tr('Clicking the menu bar icon') : tr('Clicking the system tray icon')}
           description={clickDescription()}
           value={trayMenuPreferences.clickMode()}
           choices={[
             { value: 'menu', title: tr('Open menu') },
-            { value: 'focus', title: tr('Focus window') },
+            { value: 'focus', title: mac ? tr('Toggle window') : tr('Focus window') },
+            {
+              value: 'quick-launcher',
+              title: tr('Quick launcher'),
+              disabled:
+                !quickToolsEnabled() && trayMenuPreferences.clickMode() !== 'quick-launcher',
+            },
           ]}
           change={(value) => trayMenuPreferences.setClickMode(value as TrayClickMode)}
         />
@@ -256,11 +287,13 @@ export function TrayMenuSettings() {
               const id = () => (current() as Extract<TrayMenuEntry, { kind: 'system' }>).id;
               const hiddenByQuickTools = () => id() === 'quick-launcher' && !quickToolsEnabled();
               const hiddenByUpdates = () => id() === 'check-updates' && !updatesAvailable();
-              const hidden = () => hiddenByQuickTools() || hiddenByUpdates();
+              const hiddenByRestart = () => id() === 'restart' && !canRestartDesktop();
+              const hidden = () => hiddenByQuickTools() || hiddenByUpdates() || hiddenByRestart();
               const description = () => {
                 if (id() === 'quit') return tr('Always kept in the menu');
                 if (hiddenByQuickTools()) return tr('Hidden while quick tools are off');
                 if (hiddenByUpdates()) return tr('Hidden while updates are unavailable');
+                if (hiddenByRestart()) return tr('Hidden while restart is unavailable');
                 const shortcut = systemShortcut(id());
                 return shortcut ? `${tr('System')} · ${shortcut}` : tr('System');
               };

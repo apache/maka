@@ -4,9 +4,10 @@
 //! one below it while a transition runs): the others are hidden
 //! (`NSView.hidden`), so they are neither drawn nor picked. Changes of the
 //! app's screens are reconciled at the end of each batch, once every item
-//! is applied: a new top screen slides in from the right over the previous
-//! one (which moves left a bit); a top screen the app removes slides out as
-//! the image it last showed (rendered from its layers when it is detached,
+//! is applied: a new top screen shows at once, or with its `animation`: a
+//! `"slide"` comes in from the right over the previous one (which moves
+//! left a bit), and a top screen the app removes slides out as the image it
+//! last showed (rendered from its layers when it is detached,
 //! before the same batch tears its content down). The rendering leaves
 //! out what other processes draw, web pages and videos: their live views
 //! go with the image ([`crate::native::lend`]), so they do not go blank
@@ -56,7 +57,6 @@ use nsh_core::{
         modal_in_offset, modal_out_offset, pop_offsets, push_offsets, transition_payload,
     },
 };
-use nsh_engine::ColorScheme;
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
 };
@@ -424,10 +424,6 @@ fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
     }
 }
 
-fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
-}
-
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
     Bounds {
         origin: Point {
@@ -654,7 +650,7 @@ fn image_of(surface: &Surface, view: &NshView) -> Option<CFRetained<CGImage>> {
         if detached {
             layer.setGeometryFlipped(true);
         }
-        layer.renderInContext(&context);
+        nsh_platform_apple::layer_picture::render(&layer, &context);
         if detached {
             layer.setGeometryFlipped(false);
         }
@@ -817,7 +813,7 @@ impl Nav {
     fn screen(&mut self, surface: &Surface, view: &NshView) -> &mut ScreenNav {
         self.screens
             .entry(view.id())
-            .or_insert_with(|| ScreenNav::new(view, dark(surface)))
+            .or_insert_with(|| ScreenNav::new(view, crate::system::dark(surface)))
     }
 
     /// Ends the transitions `which` selects at once.
@@ -949,6 +945,7 @@ impl Nav {
                 pointer_events,
                 ..
             } => {
+                crate::native::detach_plugins_in_subtree(surface, &view);
                 view.unparent();
                 view.state_mut().props_mut().pointer_events = pointer_events;
                 view.state_mut().modal_exiting = false;
@@ -1067,6 +1064,14 @@ impl Nav {
             .get(&id)
             .filter(|_| !reduce && surface.shaders.renderer().is_some())
             .cloned()
+    }
+
+    /// Whether page `id` comes and goes with a motion, its own or its
+    /// shader's, rather than at once.
+    fn screen_moves(&self, surface: &Surface, id: NodeId) -> bool {
+        let animation = self.screens.get(&id).map(|s| s.config.animation);
+        Self::screen_motion(surface, animation.unwrap_or_default()).is_some()
+            || self.shader(surface, id).is_some()
     }
 
     /// Forgets stack `id`, deleted (its screens with it): it is reconciled
@@ -1347,6 +1352,7 @@ impl Nav {
         set_fade(&view, 1.0);
         if live_fade {
             view.state_mut().modal_exiting = true;
+            crate::native::detach_plugins_in_subtree(surface, &view);
             // It has left the input scope, even while AppKit composites
             // its glass and backdrop. Restore this prop if it is reused.
             let pointer_events = std::mem::replace(
@@ -1533,7 +1539,7 @@ impl Nav {
     /// Colors the screens' backgrounds for the appearance, when it changed
     /// since they were colored.
     fn follow_appearance(&mut self, surface: &Surface) {
-        let dark = dark(surface);
+        let dark = crate::system::dark(surface);
         if self.dark.replace(dark).is_none_or(|d| d == dark) {
             return;
         }
@@ -1573,7 +1579,7 @@ pub(crate) fn focus_scope_of(
 /// Whether `view` is in the focus scope of the window it is in.
 pub(crate) fn in_focus_scope(surface: &Surface, view: &NSView) -> bool {
     view.window()
-        .is_some_and(|window| view.isDescendantOf(&focus_scope_of(surface, &window)))
+        .is_some_and(|window| crate::view::is_descendant(view, &focus_scope_of(surface, &window)))
 }
 
 /// Goes back (the newest modal, the innermost stack or the app's
@@ -1591,15 +1597,17 @@ fn go_back_in(surface: &Rc<Surface>, root: &NshView) -> bool {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
     let key = surface.key();
     dispatch2::DispatchQueue::main().exec_async(move || {
         if let Some(surface) = Surface::with_key(key)
+            && let Some(root) = crate::window::root_view(&surface, window)
             && let Ok(mut nav) = surface.nav.try_borrow_mut()
         {
-            crate::surface::quiet(|| nav.default_back(&surface, &surface.root));
+            crate::surface::quiet(|| nav.default_back(&surface, &root));
         }
     });
 }
@@ -1737,13 +1745,18 @@ pub(crate) fn stack_changed(surface: &Rc<Surface>, stack: &NshView, added: Optio
         image: None,
     });
     // The top screen just left: keep what it shows before the rest of the
-    // batch takes its content apart.
-    if added.is_none()
-        && st.image.is_none()
-        && let Some(top) = st.top.clone()
-        && !top.has_parent()
+    // batch takes its content apart, unless it goes at once.
+    let left = st
+        .top
+        .clone()
+        .filter(|top| added.is_none() && st.image.is_none() && !top.has_parent());
+    if let Some(top) = left
+        && nav.screen_moves(surface, top.id())
     {
-        st.image = shot(surface, &top).map(|image| (top.id(), image));
+        let image = shot(surface, &top).map(|image| (top.id(), image));
+        if let Some(st) = nav.stacks.get_mut(&id) {
+            st.image = image;
+        }
     }
     if let Some(screen) = added.filter(|v| v.kind() == ViewKind::Screen) {
         nav.screen(surface, screen);

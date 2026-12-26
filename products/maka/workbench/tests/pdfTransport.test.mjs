@@ -438,3 +438,62 @@ test('createPdfRangeBridge bounds concurrency, in-flight byte budget, and queue 
 
   assert.equal(replies.filter((r) => r.type === 'range_response').length, 3);
 });
+
+test('PDF selection messages carry one bounded, page-specific excerpt or invalidate the selection', () => {
+  const anchor = { left: 0, top: 0.25, right: 1, bottom: 0.5 };
+  const selection = { type: 'selection', docId: 5, seq: 8, page: 2, text: '预算 😀', anchor };
+  const parse = (overrides) =>
+    parseViewerInboundMessage(JSON.stringify({ ...selection, ...overrides }));
+  assert.deepEqual(parse({ type: 'selection_start' }), {
+    type: 'selection_start',
+    docId: 5,
+    seq: 8,
+  });
+  assert.deepEqual(parse({ action: 'send' }), selection);
+  assert.deepEqual(parse({ anchor: null }), { ...selection, anchor: null });
+  const start = { run: 0, offset: 0, left: '12.5%', top: '32%' };
+  const end = { ...start, offset: selection.text.length };
+  const range = { start, end };
+  assert.deepEqual(parse({ range }), { ...selection, range });
+  assert.deepEqual(parse({ range: { start: { ...start, extra: 1 }, end } }), {
+    ...selection,
+    range,
+  });
+  const clear = { type: 'clear', docId: 5, seq: 9 };
+  assert.deepEqual(parse({ ...clear, cancelPress: 'true' }), clear);
+  assert.deepEqual(parse({ ...clear, cancelPress: true }), { ...clear, cancelPress: true });
+  assert.deepEqual(parse({ ...clear, cancelPress: false }), { ...clear, cancelPress: false });
+  for (const bytes of [3999, 4000, 4001]) {
+    const text = '金额😀' + 'x'.repeat(bytes - 10);
+    assert.equal(Buffer.byteLength(text), bytes);
+    assert.deepEqual(
+      parse({ text }),
+      bytes > 4000 ? { type: 'clear', docId: 5, seq: 8 } : { ...selection, text },
+    );
+  }
+  for (const invalid of [
+    { page: 0 },
+    { range: null },
+    { range: { start } },
+    { range: { start: end, end: start } },
+    { range: { start, end: { ...end, offset: -1 } } },
+    { range: { start, end: { ...end, run: 1.5 } } },
+    { range: { start, end: { ...end, top: '0'.repeat(1024) } } },
+    { page: 1.5 },
+    { text: '  ' },
+    { text: [] },
+    { anchor: { ...anchor, left: -0.1 } },
+    { anchor: { ...anchor, right: 1.1 } },
+    { anchor: { ...anchor, top: 0.5 } },
+    { anchor: { ...anchor, bottom: '1' } },
+  ])
+    assert.deepEqual(parse(invalid), { type: 'clear', docId: 5, seq: 8 });
+  for (const type of ['selection_start', 'selection', 'clear', 'blocked', 'dock', 'open_ask']) {
+    const event = { type, reason: 'page' };
+    for (const invalid of [{ docId: 0 }, { seq: -1 }, { seq: 1.2 }, { seq: 2 ** 53 }]) {
+      assert.equal(parse({ ...event, ...invalid }), null);
+    }
+  }
+  assert.equal(parse({ type: 'send' }), null);
+  assert.equal(parse({ type: 'pin' }), null);
+});

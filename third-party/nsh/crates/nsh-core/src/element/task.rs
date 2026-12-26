@@ -62,7 +62,30 @@ impl Wake for TaskWaker {
 
 /// What a component or a task asks of the platform, applied by the core.
 pub(crate) enum Action {
+    /// About a frame of a drag and drop (its session): `core/drag.rs`.
+    DragTick(u64),
+    /// A drop destination's JS `canDrop` answered for a drag (its
+    /// session): whether it takes the value.
+    DropAnswer {
+        session: u64,
+        target: NodeId,
+        ask: u32,
+        takes: bool,
+    },
     Command(NodeId, Command),
+    /// The temporary file of a video's `blob:` or `data:` source is written,
+    /// or could not be.
+    #[cfg(not(target_arch = "wasm32"))]
+    VideoWritten(crate::core::VideoWritten),
+    /// The temporary file of a player's `blob:` or `data:` source is written,
+    /// or could not be.
+    #[cfg(not(target_arch = "wasm32"))]
+    AudioWritten(crate::core::AudioWritten),
+    /// The key that fired binding `binding` goes on to the bindings below it
+    /// ([`super::KeyBindingHandle::pass_on`]).
+    PassKey {
+        binding: u32,
+    },
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
     /// ([`super::ElementRef::focus_back`]). With `past`, to the stop after
@@ -157,7 +180,9 @@ pub(crate) enum Action {
         AnswerSlot<Result<Vec<u8>, super::JsError>>,
     ),
     /// A notification's request ([`crate::notifications`]).
-    Notification(NotificationAction),
+    Notification(NotificationRequest),
+    /// A media session update ([`crate::media_session`]).
+    MediaSession(MediaSessionRequest),
     /// Reads whether the app launches at login (`None`) or turns it on
     /// (`Some(true)`) or off; whether it is on after it, or why it could
     /// not be read or changed, resolves the slot.
@@ -187,6 +212,9 @@ pub(crate) enum Action {
     /// ([`crate::single_instance::SecondInstance`]) resolves the slot, those
     /// that came before first.
     NextSecondInstance(AnswerSlot<crate::single_instance::SecondInstance>),
+    /// The next text another app shared to the app ([`crate::share_text`])
+    /// resolves the slot, those that came before first.
+    NextOpenText(AnswerSlot<crate::share_text::SharedText>),
     /// The next address move the app did not make
     /// ([`crate::url_scheme::AppUrlChange`]) resolves the slot.
     NextAppUrlChange(AnswerSlot<crate::url_scheme::AppUrlChange>),
@@ -309,6 +337,8 @@ pub(crate) enum AudioAction {
     Open {
         command: crate::audio::AudioCommand,
         sink: crate::audio::AudioSink,
+        /// The media type and bytes of a player's `blob:` URL.
+        blob: Option<(String, crate::image::ImageData)>,
     },
     /// A command of an open sound or player; an unload or close ends it.
     Command(crate::audio::AudioCommand),
@@ -317,7 +347,7 @@ pub(crate) enum AudioAction {
 }
 
 /// What the app asks about notifications ([`Action::Notification`]).
-pub(crate) enum NotificationAction {
+pub(crate) enum NotificationRequest {
     /// The permission; with `ask`, the user is asked first when they were
     /// not yet. The answer resolves the slot.
     Permission {
@@ -335,17 +365,38 @@ pub(crate) enum NotificationAction {
     CloseAll,
     /// Sets the app's badge.
     SetBadge(u32),
-    /// The id of the next notification pressed resolves the slot.
-    NextPress(AnswerSlot<String>),
+    /// The next press resolves the slot.
+    NextPress(AnswerSlot<crate::notifications::NotificationPress>),
+}
+
+/// What the app asks of the system's media controls ([`Action::MediaSession`]).
+pub(crate) enum MediaSessionRequest {
+    /// Sets or clears track metadata.
+    SetMetadata(Option<crate::media_session::MediaMetadata>),
+    /// Sets the playback state.
+    SetPlaybackState(crate::media_session::MediaSessionPlaybackState),
+    /// Sets or clears a transport action handler.
+    SetAction {
+        action: crate::media_session::MediaSessionAction,
+        id: u64,
+        handler: Option<Rc<dyn Fn()>>,
+    },
+    /// Clears `action` only when its current registration id is `id`.
+    ClearActionIf {
+        action: crate::media_session::MediaSessionAction,
+        id: u64,
+    },
 }
 
 /// A request on local paths waiting for the platform's answer
 /// ([`Action::FileRequest`]).
 pub(crate) enum FileAnswer {
-    /// The paths picked in the open dialog, none when cancelled.
-    OpenDialog(AnswerSlot<Result<Option<Vec<std::path::PathBuf>>, String>>),
-    /// The path chosen in the save dialog, none when cancelled.
-    SaveDialog(AnswerSlot<Result<Option<std::path::PathBuf>, String>>),
+    /// One path picked in a dialog (`open_file`, `open_folder`, `save_file`),
+    /// `None` when cancelled.
+    SinglePath(AnswerSlot<Result<Option<std::path::PathBuf>, String>>),
+    /// Paths picked in a multi-select open dialog (`open_files`,
+    /// `open_folders`), empty when cancelled.
+    MultiplePaths(AnswerSlot<Result<Vec<std::path::PathBuf>, String>>),
     /// The path opened or showed in the file manager, or why not.
     Done(AnswerSlot<Result<(), String>>),
     /// Where the trashed item went, or why it was not.
@@ -357,13 +408,13 @@ impl FileAnswer {
     /// `error`.
     pub(crate) fn deliver(self, mut paths: Vec<std::path::PathBuf>, error: Option<String>) {
         match self {
-            FileAnswer::OpenDialog(slot) => slot.borrow_mut().deliver(match error {
-                Some(error) => Err(error),
-                None => Ok((!paths.is_empty()).then_some(paths)),
-            }),
-            FileAnswer::SaveDialog(slot) => slot.borrow_mut().deliver(match error {
+            FileAnswer::SinglePath(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),
                 None => Ok((!paths.is_empty()).then(|| paths.swap_remove(0))),
+            }),
+            FileAnswer::MultiplePaths(slot) => slot.borrow_mut().deliver(match error {
+                Some(error) => Err(error),
+                None => Ok(paths),
             }),
             FileAnswer::Done(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),

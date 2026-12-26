@@ -257,6 +257,7 @@ fn unpremultiply(pixels: &mut [u8]) {
 
 /// Straight BGRA `pixels` encoded as PNG with WIC (initializes COM on the
 /// calling thread when needed).
+#[cfg(feature = "media")]
 pub(crate) fn encode_bgra_png(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     // SAFETY: initializes COM on this thread for WIC; balanced by
     // `CoUninitialize` below when it succeeded (S_OK or S_FALSE).
@@ -659,6 +660,37 @@ mod tests {
         describe().unwrap_or_else(|e| format!("unknown ({e})"))
     }
 
+    /// The summed coverage of `text` filled in `color` at 1x.
+    fn text_ink(color: u32) -> u64 {
+        let ops = vec![
+            CanvasOp::Font(nsh_core::canvas::CanvasFont::parse("14px Consolas").unwrap()),
+            CanvasOp::FillStyle(Paint::Color(Color(color))),
+            CanvasOp::FillText {
+                text: "[Mon 2026-12-21 08:12:14]".into(),
+                x: Num::Const(2.0),
+                y: Num::Const(16.0),
+                max_width: None,
+            },
+        ];
+        let data = job(ops, (240, 24), 1.0).paint().unwrap().read().unwrap();
+        data.as_chunks::<4>().0.iter().map(|p| p[3] as u64).sum()
+    }
+
+    /// Light text drops NSH's extra gamma but keeps the system's, so it
+    /// carries as much more ink than dark text as native Windows apps draw
+    /// (white on black vs black on white is about +9% to +21% with system
+    /// grayscale params), not the +23% of gamma 2.0 nor the +5% of gamma 1.
+    #[test]
+    fn light_text_is_as_heavy_as_native() {
+        if gfx::get().is_err() {
+            return;
+        }
+        let dark = text_ink(0x0000_00ff);
+        let light = text_ink(0xffff_ffff);
+        assert!(light * 100 < dark * 125, "light {light} vs dark {dark}");
+        assert!(light * 100 > dark * 107, "light {light} vs dark {dark}");
+    }
+
     #[test]
     fn a_drawing_paints_y_down_at_its_scale() {
         if gfx::get().is_err() {
@@ -705,6 +737,7 @@ mod tests {
         let image = CanvasBitmap {
             frame: crate::image::Frame::from_bgra(w, h, data),
             scale: 2.0,
+            vector: true,
         };
         let uri: Arc<str> = Arc::from("asset:/mark.svg");
         let draw = |source, dest: [f32; 4]| CanvasOp::DrawImage {

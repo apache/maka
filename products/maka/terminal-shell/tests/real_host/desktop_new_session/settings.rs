@@ -27,7 +27,6 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
 
     // 1. Wide desktop: draft & Rooms mode preservation, idempotent mod+, / mod+g,
     // focused-input Escape blur, Select Escape isolation, and Back to app / Escape return.
-    // Focus the editable composer before waiting for its input target, not the reverse.
     let desktop = Desktop::open_config(
         &fixture,
         &fixture.address,
@@ -39,9 +38,6 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
         None,
     )
     .await;
-    desktop.press("Focus message composer").await;
-    desktop.target_after(None).await;
-    desktop.type_text("PRESERVED_SETTINGS_DRAFT").await;
     desktop.press("Open settings").await;
 
     let back = desktop.control("Back to app").await;
@@ -61,6 +57,9 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     desktop.press("Settings section Models").await;
     desktop.control("Default model").await;
     desktop.press("Back to app").await;
+    desktop.press("Focus message composer").await;
+    desktop.target_after(None).await;
+    desktop.type_text("PRESERVED_SETTINGS_DRAFT").await;
     desktop.press("Open settings").await;
     desktop.control("Default model").await;
 
@@ -165,7 +164,7 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     )
     .await;
     narrow.press("Expand session browser").await;
-    narrow.press("Open settings").await;
+    narrow.press_until("Open settings", "Back to app").await;
     let narrow_back = narrow.control("Back to app").await;
     let narrow_general = narrow.control("Settings section General").await;
     let narrow_content = narrow.control("Edit personalization").await;

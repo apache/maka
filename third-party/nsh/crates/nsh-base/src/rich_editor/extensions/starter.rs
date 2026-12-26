@@ -267,8 +267,9 @@ pub mod nodes {
         )
     }
 
-    /// An inline image with a `src`, an `alt`, a `title`, a `width` and a
-    /// `height`.
+    /// An image with a `src`, an `alt`, a `title`, a `width` and a `height`:
+    /// a block, or part of the text with the option `inline` of
+    /// [`kit::image`].
     pub fn image() -> (String, NodeSpec) {
         (
             "image".into(),
@@ -290,8 +291,7 @@ pub mod nodes {
                     attrs.insert("height".into(), get("height"));
                     Some(attrs)
                 })],
-                inline: true,
-                group: Some("inline".into()),
+                group: Some("block".into()),
                 draggable: true,
                 attrs: vec![
                     ("src".into(), attr(None)),
@@ -657,6 +657,16 @@ pub fn schema() -> Schema {
     starter_manager().schema().clone()
 }
 
+/// The starter schema with `image`'s option `inline`.
+#[cfg(test)]
+pub(crate) fn inline_image_schema() -> Schema {
+    let kit = kit::starter_kit().configure(serde_json::json!({ "image": { "inline": true } }));
+    ExtensionManager::with_core(vec![kit])
+        .expect("the starter kit is valid")
+        .schema()
+        .clone()
+}
+
 // The core extensions and the starter kit, resolved once.
 fn starter_manager() -> &'static ExtensionManager {
     static MANAGER: OnceLock<ExtensionManager> = OnceLock::new();
@@ -813,7 +823,7 @@ pub fn keymap(schema: &Schema) -> Vec<(String, BoxCommand)> {
 /// compiled expressions are kept per thread rather than recompiled on every
 /// editor mount.
 pub(super) fn regex(pattern: &str) -> Regex {
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<String, Regex>> =
             std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     }

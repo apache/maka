@@ -4,11 +4,13 @@
 //! by Core Animation during the main thread's transaction commit: a page
 //! that shows a hundred new texts spends that commit allocating a backing
 //! store per text and running CoreText into each. Instead, the engine
-//! thread paints the texts of a batch it hands over ([`prerender`]) into
+//! thread paints the texts of a batch it hands over ([`prerender_into`]) into
 //! IOSurfaces, in parallel, before the batch leaves it; the main thread
 //! sets a surface as the content layer's `contents` ([`show`]), which the
 //! window server shows as it is. The page's first frame shows its text,
-//! and the commit only carries the surfaces.
+//! and the commit only carries the surfaces. A batch with many new texts
+//! leaves as soon as each has its place, and the main thread waits for the
+//! painting once it has put the views in ([`Painting`]).
 //!
 //! Most of a batch's texts share a few atlas surfaces ([`Atlas`]), each
 //! text's layer showing its own place through `contentsRect`: Core
@@ -71,9 +73,12 @@ const BGRA: i32 = 0x4247_5241;
 /// (`view::content_density`), past which the main thread draws it.
 const MAX_SIDE: usize = 4096;
 
-/// Below this many texts a batch's are painted on the engine thread alone:
-/// a thread costs more than the few it would take over.
-const PER_THREAD: usize = 8;
+/// The fewest texts a thread paints: a batch of up to this many is painted
+/// on the engine thread alone. Waking GCD's threads costs more than the few
+/// dozen texts each would take over: a page whose texts keep changing (a
+/// quotes feed, about 100 batches a second) used about a quarter more CPU
+/// sharing them 8 a thread, for the same latency.
+const PER_THREAD: usize = 256;
 
 /// At most this many threads paint a batch's texts.
 const MAX_THREADS: usize = 8;
@@ -95,9 +100,11 @@ pub(crate) struct Raster {
     layout: TextLayout,
 }
 
-// SAFETY: the surface is written only while it is made, on one thread;
-// after that it is only read (shown), and IOSurfaces are shared between
-// threads and processes. The text and layout are `Send` themselves.
+// SAFETY: the surface is written only until the batch's texts are painted;
+// a main thread that has it before then only hands it to a layer, and waits
+// for the painting before anything reads it ([`Painting::wait`]). After that
+// it is only read (shown), and IOSurfaces are shared between threads and
+// processes. The text and layout are `Send` themselves.
 unsafe impl Send for Raster {}
 
 impl Raster {
@@ -110,13 +117,34 @@ impl Raster {
 /// The rasters of a batch's texts, by view, and of the texts it moves out
 /// of sparse atlases ([`State::moves`]).
 #[derive(Default)]
-pub(crate) struct Rasters(FxHashMap<NodeId, Raster>, Vec<Moved>);
+pub(crate) struct Rasters(FxHashMap<NodeId, Raster>, Vec<Moved>, Option<Painting>);
+
+/// The painting of a batch handed over before its texts were painted
+/// ([`HAND_OVER`]). The engine thread holds the lock from before the batch
+/// leaves it until the last text is painted, so a main thread that is done
+/// first waits on it, lending it its priority. It holds the texts not
+/// painted: all of them until the end, should painting panic.
+#[derive(Clone)]
+pub(crate) struct Painting(Arc<std::sync::Mutex<Vec<NodeId>>>);
+
+impl Painting {
+    /// Waits until the texts are painted; those that could not be, which the
+    /// main thread is to draw.
+    pub(crate) fn wait(self) -> Vec<NodeId> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|err| err.into_inner()))
+    }
+}
 
 /// A text painted again, unchanged, into a new atlas, for its layer to show
 /// instead of its place in the old one (the atlas's address).
 pub(crate) type Moved = (NodeId, Raster, usize);
 
 impl Rasters {
+    /// Whether it painted nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty() && self.1.is_empty()
+    }
+
     /// The raster of `id`'s text, if it was painted for `text` and
     /// `layout`.
     pub(crate) fn take(
@@ -130,6 +158,12 @@ impl Rasters {
         } else {
             None
         }
+    }
+
+    /// The painting still going on, if the batch did not wait for it: the
+    /// pictures are not to reach the screen before [`Painting::wait`].
+    pub(crate) fn painting(&mut self) -> Option<Painting> {
+        self.2.take()
     }
 
     /// The views whose texts it painted.
@@ -185,12 +219,15 @@ impl Rasters {
     }
 }
 
-/// What [`prerender`] remembers across a surface's batches so a text
+/// What [`prerender_into`] remembers across a surface's batches so a text
 /// updated without a new `MountItem::Frame` (such as a recycled `<List>`
 /// cell whose relative frame did not change) still paints off the main
 /// thread at its known view size.
 #[derive(Default)]
 pub(crate) struct State {
+    /// Tests share batches smaller than [`PER_THREAD`] texts a thread.
+    #[cfg(test)]
+    per_thread: Option<usize>,
     /// Last known `MountItem::Frame` of each live node (origin + size).
     frames: FxHashMap<NodeId, Bounds<Points>>,
     /// Parent of each live node in the mounted tree, for off-screen culling.
@@ -215,6 +252,8 @@ pub(crate) struct State {
     atlases: FxHashMap<usize, AtlasUse>,
     /// Counts the batches that painted texts.
     batches: u64,
+    /// When the last batch came ([`now`]), for [`State::compaction_due`].
+    last_batch: u64,
 }
 
 /// A text in an atlas, as [`State::homes`] knows it.
@@ -249,8 +288,17 @@ const MOVE_SPARSE: usize = 4;
 /// again into a new one ([`State::moves`]).
 const MOVE_WASTE: usize = 256 << 10;
 
-/// At most this many texts a batch moves.
+/// At most this many texts a batch (or a [`compact`] pass) moves.
 const MOVE_MAX: usize = 64;
+
+/// Once no batch came for this long, the texts that stay in sparse atlases
+/// are painted again ([`compact`])...
+pub(crate) const COMPACT_QUIET: Duration = QUIET;
+
+/// ...if a later batch came after the atlas's: those the last batch (or a
+/// compaction, which counts no batch) painted are as full as their texts
+/// pack, and moving them again would not make them fuller.
+const COMPACT_AGE: u64 = 1;
 
 /// What [`State::moves`] paints again: a text, unchanged.
 struct Move {
@@ -348,25 +396,17 @@ impl State {
     }
 
     /// The texts to paint again: those of the atlases few of whose texts
-    /// are still there after [`MOVE_AGE`] batches.
+    /// are still there after `age` batches ([`MOVE_AGE`] while batches
+    /// come, [`COMPACT_AGE`] once they keep quiet).
     ///
     /// A layer showing its place in an atlas holds all of it: one text that
     /// stays while the batch's others change or go keeps the whole surface
     /// (up to 2048 × 2048 pixels, 16 MiB) for as long as it shows. Painted
     /// again together, the texts that stay fill an atlas of their own, and
     /// the old one goes back to the pool once their layers show the new.
-    fn moves(&mut self) -> Vec<Move> {
-        let batch = self.batches;
-        let sparse: FxHashSet<(usize, u64)> = self
-            .atlases
-            .iter()
-            .filter(|(_, a)| {
-                batch.saturating_sub(a.batch) >= MOVE_AGE
-                    && a.live * MOVE_SPARSE <= a.area
-                    && a.area - a.live >= MOVE_WASTE
-            })
-            .map(|(key, a)| (*key, a.batch))
-            .collect();
+    fn moves(&mut self, age: u64) -> Vec<Move> {
+        let sparse: FxHashSet<(usize, u64)> =
+            self.sparse(age).map(|(key, a)| (*key, a.batch)).collect();
         if sparse.is_empty() {
             return Vec::new();
         }
@@ -397,8 +437,33 @@ impl State {
         moves
     }
 
+    /// The atlases at least `age` batches old that hold at most a
+    /// [`MOVE_SPARSE`]th of their pixels in texts, and [`MOVE_WASTE`] unused.
+    fn sparse(&self, age: u64) -> impl Iterator<Item = (&usize, &AtlasUse)> {
+        let batch = self.batches;
+        self.atlases.iter().filter(move |(_, a)| {
+            batch.saturating_sub(a.batch) >= age
+                && a.live * MOVE_SPARSE <= a.area
+                && a.area - a.live >= MOVE_WASTE
+        })
+    }
+
+    /// When [`compact`] has texts to move ([`State::compaction_due_at`]).
+    pub(crate) fn compaction_due(&self) -> Option<Duration> {
+        self.compaction_due_at(now())
+    }
+
+    /// When [`compact`] has texts to move at `now` ([`now`]): `None` if no
+    /// atlas is sparse, else how long until no batch came for
+    /// [`COMPACT_QUIET`] (zero once none did).
+    fn compaction_due_at(&self, now: u64) -> Option<Duration> {
+        self.sparse(COMPACT_AGE).next()?;
+        let quiet = Duration::from_nanos(now.saturating_sub(self.last_batch));
+        Some(COMPACT_QUIET.saturating_sub(quiet))
+    }
+
     /// The texts of `atlases` that painted (`rasters`) are there now.
-    fn settle(&mut self, atlases: &[Atlas<'_>], rasters: &FxHashMap<NodeId, Raster>) {
+    fn settle(&mut self, atlases: &[Atlas], rasters: &FxHashMap<NodeId, Raster>) {
         for atlas in atlases {
             let key = surface_key(&atlas.surface);
             self.atlases.insert(
@@ -442,29 +507,82 @@ fn surface_key(surface: &IOSurfaceRef) -> usize {
     surface as *const IOSurfaceRef as usize
 }
 
+/// [`prerender_into`], for its rasters alone.
+#[cfg(test)]
+pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+    let mut out = Rasters::default();
+    prerender_into(batch, scale, state, |_, rasters| out = rasters);
+    out
+}
+
 /// Paints the texts of `batch` that are new, re-laid out, or resized at
 /// the backing `scale` using each view's latest `MountItem::Frame` size in
 /// `state`, on the engine thread and as many others as there are texts to
 /// share (up to [`MAX_THREADS`]). Each view's last text item counts: the
 /// earlier are replaced before anything draws. Same-layout updates at the
 /// same view size are skipped so partial color redraws keep their backing
-/// store.
-pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
-    let rasters = paint_batch(batch, scale, state);
+/// store. `hand_over` gets the batch and its rasters once they are painted
+/// or, with at least [`HAND_OVER`] new texts in atlases, before
+/// ([`Rasters::painting`]).
+pub(crate) fn prerender_into<B: std::borrow::Borrow<MountBatch>>(
+    batch: B,
+    scale: CGFloat,
+    state: &mut State,
+    hand_over: impl FnOnce(B, Rasters),
+) {
+    let (jobs, moves) = jobs(batch.borrow(), scale, state);
+    if jobs.is_empty() && moves.is_empty() {
+        hand_over(batch, Rasters::default());
+    } else {
+        paint(jobs, moves, per_thread(state), scale, state, |rasters| {
+            hand_over(batch, rasters)
+        });
+    }
+    // Once painted: a compaction waiting for the state then sees a batch
+    // that just came, and leaves its fresh atlases alone.
+    state.last_batch = now();
     // The texts the batch replaces or deletes let go of their surfaces once
     // the main thread has applied it: [`POOL`] looks at them when the
     // batches keep quiet.
     POOL.batch(now(), collect_after);
+}
+
+/// Paints again, into atlases of their own, the texts that stay in sparse
+/// atlases ([`State::moves`]) once no batch came for [`COMPACT_QUIET`]
+/// ([`State::compaction_due`]): while batches come, an atlas waits
+/// [`MOVE_AGE`] of them, which never come once the load stops, and a few
+/// texts that stay on screen would keep whole atlases for as long as they
+/// show. The rasters carry only those moved ([`Rasters::take_moved`]),
+/// [`MOVE_MAX`] at most: the caller asks again until none is.
+pub(crate) fn compact(scale: CGFloat, state: &mut State) -> Rasters {
+    if !(scale.is_finite() && scale > 0.0) {
+        return Rasters::default();
+    }
+    let moves = state.moves(COMPACT_AGE);
+    if moves.is_empty() {
+        return Rasters::default();
+    }
+    let mut rasters = Rasters::default();
+    paint(Vec::new(), moves, per_thread(state), scale, state, |r| {
+        rasters = r
+    });
+    // The old atlases go back to the pool once the main thread shows the
+    // new ones: the pool looks at them when this keeps quiet too.
+    POOL.batch(now(), collect_after);
     rasters
 }
 
-/// [`prerender`]'s painting.
-fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+/// The texts of `batch` to paint, and those to move out of sparse atlases.
+fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec<Move>) {
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
+    let mut created: FxHashSet<NodeId> = FxHashSet::default();
     for (i, item) in batch.items.iter().enumerate() {
         match item {
             MountItem::Create { id, kind } => {
+                if *kind == ViewKind::Text {
+                    created.insert(*id);
+                }
                 state.frames.remove(id);
                 state.parents.remove(id);
                 state.transformed.remove(id);
@@ -502,9 +620,16 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
             MountItem::AnimationBindings { id, .. } => {
                 state.transformed.insert(*id);
             }
-            MountItem::ScrollBy { id, .. } => {
-                state.scrolls.insert(*id, (f32::NAN, f32::NAN));
-            }
+            MountItem::ScrollBy { id, dx, dy } => match state.scrolls.get_mut(id) {
+                Some((sx, sy)) if sx.is_finite() && sy.is_finite() => {
+                    *sx += dx.0;
+                    *sy += dy.0;
+                }
+                Some(_) => {}
+                None => {
+                    state.scrolls.insert(*id, (dx.0, dy.0));
+                }
+            },
             MountItem::Command { id, command } => match command {
                 Command::Desktop(cmd) if matches!(&**cmd, DesktopCommand::OpenWindow(_)) => {
                     state.parents.remove(id);
@@ -539,7 +664,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
         }
     }
     if !(scale.is_finite() && scale > 0.0) {
-        return Rasters::default();
+        return Default::default();
     }
     // A text the batch changes is painted again or drawn on the main
     // thread: it leaves its atlas either way. One sent again as it was
@@ -556,8 +681,8 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
         }
     }
     state.batches += 1;
-    let moves = state.moves();
-    let jobs: Vec<Job<'_>> = texts
+    let moves = state.moves(MOVE_AGE);
+    let jobs: Vec<Job> = texts
         .into_iter()
         .filter_map(|(id, i)| {
             let MountItem::Text {
@@ -586,35 +711,61 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
             if state.off_screen(id) {
                 return None;
             }
+            // A text that clips keeps its underlines inside its box
+            // (`view.rs` `desired_content_bounds`).
+            let below = if state.clips.get(&id).copied().unwrap_or(false) {
+                0.0
+            } else {
+                super::underline_overflow(layout)
+            };
             Some(Job {
                 id,
-                text,
-                layout,
+                created: created.contains(&id),
+                text: text.clone(),
+                layout: layout.clone(),
                 content: *content,
                 // Its content layer's size: a nowrap line past the box
-                // widens it, unless the view clips (not known here: such a
+                // widens it, and underlines below the box lengthen
+                // it, unless the view clips (not known here: such a
                 // text draws on the main thread, `show` refusing the size).
                 size: CGSize::new(
                     super::overflow_width(text, *content, size.width.0 as CGFloat, false),
-                    size.height.0 as CGFloat,
+                    size.height.0 as CGFloat + below,
                 ),
             })
         })
         .collect();
-    if jobs.is_empty() && moves.is_empty() {
-        return Rasters::default();
-    }
+    (jobs, moves)
+}
+
+/// Paints `jobs` and `moves` (texts that stay, into atlases of their own),
+/// and hands their rasters over: painted, or before with [`HAND_OVER`] new
+/// texts in atlases.
+fn paint(
+    jobs: Vec<Job>,
+    moves: Vec<Move>,
+    per_thread: usize,
+    scale: CGFloat,
+    state: &mut State,
+    hand_over: impl FnOnce(Rasters),
+) {
     // Most of a batch's texts share a few atlas surfaces: Core Animation's
     // commit pays per distinct picture a layer shows (about 15µs each), not
     // per pixel, so a page of 240 short texts commits a handful.
     let (mut atlases, mut jobs) = Atlas::pack(jobs, scale);
+    let created = atlases
+        .iter()
+        .flat_map(|atlas| &atlas.jobs)
+        .filter(|(job, _)| job.created)
+        .count();
     // The texts that stay go to atlases of their own, which they fill.
-    let moving: Vec<Job<'_>> = moves
+    let moving: Vec<Job> = moves
         .iter()
         .map(|m| Job {
             id: m.id,
-            text: &m.text,
-            layout: &m.layout,
+            created: false,
+            text: m.text.clone(),
+            layout: m.layout.clone(),
             content: m.content,
             size: m.size,
         })
@@ -666,13 +817,72 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
             });
         }
     }
-    for job in &jobs {
-        targets.push(Target { job, atlas: None });
+    if created >= HAND_OVER {
+        // The long texts first: their surfaces are taken as they are painted.
+        let alone: Vec<Target<'_>> = jobs.iter().map(|job| Target { job, atlas: None }).collect();
+        let mut rasters = paint_all(alone, per_thread, scale);
+        rasters.extend(
+            targets
+                .iter()
+                .filter_map(|t| Some((t.job.id, t.raster(scale)?))),
+        );
+        state.settle(&atlases, &rasters);
+        let moved = take_moves(&moves, &mut rasters);
+        let painting = Painting(Arc::default());
+        let failed = painting.0.clone();
+        let mut failed = failed.lock().unwrap_or_else(|err| err.into_inner());
+        failed.extend(targets.iter().map(|target| target.job.id));
+        hand_over(Rasters(rasters, moved, Some(painting)));
+        let painted = paint_all(targets, per_thread, scale);
+        unlock(&locked);
+        failed.retain(|id| !painted.contains_key(id));
+        return;
     }
+    targets.extend(jobs.iter().map(|job| Target { job, atlas: None }));
+    let mut rasters = paint_all(targets, per_thread, scale);
+    unlock(&locked);
+    state.settle(&atlases, &rasters);
+    let moved = take_moves(&moves, &mut rasters);
+    hand_over(Rasters(rasters, moved, None));
+}
+
+/// The fewest texts with new views, in atlases, for a batch to leave before
+/// they are painted: the main thread makes the views meanwhile, and waits for
+/// the painting before the pictures can reach the screen ([`Painting`]). Texts
+/// that change in views they have give it too little to do meanwhile: a quotes
+/// feed handed over early costs the main thread a fifth more time.
+const HAND_OVER: usize = 64;
+
+/// The rasters of `moves`, taken out of `rasters`.
+fn take_moves(moves: &[Move], rasters: &mut FxHashMap<NodeId, Raster>) -> Vec<Moved> {
+    moves
+        .iter()
+        .filter_map(|m| Some((m.id, rasters.remove(&m.id)?, m.from)))
+        .collect()
+}
+
+/// Ends the writing into atlases [`paint`] locked.
+fn unlock(locked: &[&Atlas]) {
+    for atlas in locked {
+        // SAFETY: locked by `paint`, and every thread painting into it is done.
+        unsafe {
+            atlas
+                .surface
+                .unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut())
+        };
+    }
+}
+
+/// Paints `targets` on this thread and as many others as they are worth.
+fn paint_all(
+    mut targets: Vec<Target<'_>>,
+    per_thread: usize,
+    scale: CGFloat,
+) -> FxHashMap<NodeId, Raster> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
-        .min(targets.len().div_ceil(PER_THREAD))
+        .min(targets.len().div_ceil(per_thread))
         .max(1);
     let mut rasters = FxHashMap::default();
     if threads == 1 {
@@ -701,20 +911,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
             rasters.extend(share.into_inner().unwrap_or_default());
         }
     }
-    for atlas in locked {
-        // SAFETY: locked above, and every thread painting into it is done.
-        unsafe {
-            atlas
-                .surface
-                .unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut())
-        };
-    }
-    state.settle(&atlases, &rasters);
-    let moved = moves
-        .iter()
-        .filter_map(|m| Some((m.id, rasters.remove(&m.id)?, m.from)))
-        .collect();
-    Rasters(rasters, moved)
+    rasters
 }
 
 /// The most pixels wide an atlas is.
@@ -742,11 +939,9 @@ const ATLAS_STEP: usize = 32;
 const ATLAS_WIDTHS: [usize; 3] = [512, 1024, ATLAS_WIDTH];
 
 /// A text's own surface is up to this many pixels wider than its picture
-/// (and its [`ATLAS_GAP`]), and up to [`ATLAS_STEP`] taller: few enough
-/// sizes for the pool to reuse while a window is resized. The extra rows
-/// and columns are at most `128 × h + 64 × w` pixels: an eighth more for a
-/// paragraph 1024 pixels wide, up to about three times the pixels of a
-/// single wide line (1100 × 20 takes 1152 × 64, 288 KiB).
+/// (and its [`ATLAS_GAP`]), with height stepped by [`standalone_height`]
+/// (at most 25% vertical headroom above 256 px): few enough sizes for the
+/// pool to reuse while a window is resized or a streaming text grows.
 const SURFACE_STEP_X: usize = 128;
 
 /// `side` pixels and the [`ATLAS_GAP`] to clear past them, rounded up to a
@@ -755,20 +950,52 @@ fn stepped(side: usize, step: usize) -> usize {
     ((side + ATLAS_GAP).div_ceil(step) * step).min(MAX_SIDE)
 }
 
+/// Standalone text surface height: keeps [`ATLAS_STEP`] up to 256 px and
+/// uses `<= 1.25×` steps above it (64 / 128 / 256 / 512 px) so a streaming
+/// text growing from 40 px to [`MAX_SIDE`] reuses pooled tiers instead of
+/// allocating a fresh kernel `IOSurface` per line, without over-allocating
+/// tall live texts past 25%.
+fn standalone_height(h: usize) -> usize {
+    let step = if h <= 256 {
+        ATLAS_STEP
+    } else if h <= 512 {
+        64
+    } else if h <= 1024 {
+        128
+    } else if h <= 2048 {
+        256
+    } else {
+        512
+    };
+    stepped(h, step)
+}
+
+/// Standalone text surface height bounds `(min_h, max_h, alloc_h)`:
+/// `min_h` covers the picture plus [`ATLAS_GAP`], `alloc_h` is
+/// [`standalone_height`], and `max_h` allows reusing an existing pooled
+/// surface up to `1.25× min_h` (or `alloc_h` for heights `<= 256` px where
+/// [`ATLAS_STEP`] exceeds 25%).
+fn standalone_height_range(h: usize) -> (usize, usize, usize) {
+    let min_h = (h + ATLAS_GAP).min(MAX_SIDE);
+    let alloc_h = standalone_height(h);
+    let max_h = (min_h + min_h / 4).max(alloc_h).min(MAX_SIDE);
+    (min_h, max_h, alloc_h)
+}
+
 /// A text's place in an atlas: x, y, width and height in pixels from its
 /// top left.
 type Place = (usize, usize, usize, usize);
 
 /// A surface a batch's texts share, each in its own place.
-struct Atlas<'a> {
+struct Atlas {
     surface: CFRetained<IOSurfaceRef>,
-    jobs: Vec<(Job<'a>, Place)>,
+    jobs: Vec<(Job, Place)>,
 }
 
-impl<'a> Atlas<'a> {
+impl Atlas {
     /// Packs the small texts of `jobs` into atlases, in shelves of the
     /// tallest first; the rest, to paint into surfaces of their own.
-    fn pack(jobs: Vec<Job<'a>>, scale: CGFloat) -> (Vec<Atlas<'a>>, Vec<Job<'a>>) {
+    fn pack(jobs: Vec<Job>, scale: CGFloat) -> (Vec<Atlas>, Vec<Job>) {
         let (mut small, alone): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
             job.pixels(scale)
                 .is_some_and(|(w, h)| w <= ATLAS_ITEM_WIDTH && h <= ATLAS_ITEM_HEIGHT)
@@ -792,8 +1019,8 @@ impl<'a> Atlas<'a> {
             .find(|&width| width >= max_w && est_area <= width * width)
             .unwrap_or(ATLAS_WIDTH);
         // Each page's texts and the height they take.
-        let mut pages: Vec<(Vec<(Job<'a>, Place)>, usize)> = Vec::new();
-        let mut page: Vec<(Job<'a>, Place)> = Vec::new();
+        let mut pages: Vec<(Vec<(Job, Place)>, usize)> = Vec::new();
+        let mut page: Vec<(Job, Place)> = Vec::new();
         // The shelf being filled: its top, height and next free x.
         let (mut top, mut shelf, mut x) = (0, 0, 0);
         for job in small {
@@ -839,15 +1066,15 @@ impl<'a> Atlas<'a> {
 
 /// A text to paint, and the atlas it goes into, if any (locked).
 struct Target<'a> {
-    job: &'a Job<'a>,
-    atlas: Option<(&'a Atlas<'a>, Place)>,
+    job: &'a Job,
+    atlas: Option<(&'a Atlas, Place)>,
 }
 
 // SAFETY: threads paint disjoint places of a locked atlas; IOSurfaces are
 // shared between threads.
 unsafe impl Sync for Target<'_> {}
 unsafe impl Send for Target<'_> {}
-unsafe impl Sync for Atlas<'_> {}
+unsafe impl Sync for Atlas {}
 
 /// Paints `targets` on this thread: an atlas's texts through one bitmap
 /// context over the whole atlas, made when this thread first paints into
@@ -857,17 +1084,17 @@ fn paint_share<'a>(
     targets: impl Iterator<Item = &'a Target<'a>>,
     scale: CGFloat,
 ) -> Vec<(NodeId, Raster)> {
-    let mut contexts: Vec<(*const Atlas<'_>, Option<CFRetained<CGContext>>)> = Vec::new();
+    let mut contexts: Vec<(*const Atlas, Option<CFRetained<CGContext>>)> = Vec::new();
     let mut painted = Vec::new();
     for target in targets {
         let raster = match target.atlas {
             None => target.job.paint(scale),
             Some((atlas, place)) => {
-                let key: *const Atlas<'_> = atlas;
+                let key: *const Atlas = atlas;
                 let at = match contexts.iter().position(|(a, _)| *a == key) {
                     Some(at) => at,
                     None => {
-                        // SAFETY: `paint_batch` keeps the atlas locked for
+                        // SAFETY: `paint` keeps the atlas locked for
                         // writing until every paint thread is done, and
                         // this context, dropped here, only writes where
                         // `Target::paint_in` clips it to.
@@ -889,6 +1116,15 @@ fn paint_share<'a>(
         CGContext::flush(cx.as_deref());
     }
     painted
+}
+
+/// The fewest texts a thread paints: [`PER_THREAD`], or a test's own.
+fn per_thread(#[allow(unused_variables)] state: &State) -> usize {
+    #[cfg(test)]
+    if let Some(n) = state.per_thread {
+        return n;
+    }
+    PER_THREAD
 }
 
 /// Runs `work` for each of `0..n` on GCD's threads (and this one), back
@@ -940,18 +1176,31 @@ unsafe fn atlas_context(atlas: &IOSurfaceRef) -> Option<CFRetained<CGContext>> {
 }
 
 impl Target<'_> {
+    /// The raster of its place in its atlas, painted or not yet.
+    fn raster(&self, scale: CGFloat) -> Option<Raster> {
+        let (atlas, place) = self.atlas?;
+        Some(Raster {
+            surface: atlas.surface.clone(),
+            place: Some(place),
+            size: self.job.size,
+            scale,
+            text: self.job.text.clone(),
+            layout: self.job.layout.clone(),
+        })
+    }
+
     /// Paints its text into its `place` of `atlas` through `cx`, a
     /// context over the whole atlas ([`atlas_context`]).
     fn paint_in(
         &self,
         cx: &CGContext,
-        atlas: &Atlas<'_>,
+        atlas: &Atlas,
         (x, y, w, h): Place,
         scale: CGFloat,
     ) -> Option<Raster> {
         let laid = self.job.layout.downcast::<CoreTextLayout>()?;
         let surface = &atlas.surface;
-        // SAFETY: the atlas is locked for writing by `paint_batch` until
+        // SAFETY: the atlas is locked for writing by `paint` until
         // every thread is done; this place (`w` × `h` pixels at `x`, `y`,
         // and the gaps to its right and below) is disjoint from every other
         // paint thread's, and the shelf's top band was cleared before they
@@ -983,30 +1232,25 @@ impl Target<'_> {
         // y down from the place's top, in points, as [`paint_at`]'s.
         CGContext::translate_ctm(c, x as CGFloat, top);
         CGContext::scale_ctm(c, scale, -scale);
-        super::paint(cx, self.job.text, laid, self.job.content, None, None);
+        super::paint(cx, &self.job.text, laid, self.job.content, None, None);
         CGContext::restore_g_state(c);
-        Some(Raster {
-            surface: surface.clone(),
-            place: Some((x, y, w, h)),
-            size: self.job.size,
-            scale,
-            text: self.job.text.clone(),
-            layout: self.job.layout.clone(),
-        })
+        self.raster(scale)
     }
 }
 
 /// A text of a batch to paint.
-struct Job<'a> {
+struct Job {
     id: NodeId,
-    text: &'a Arc<AttributedText>,
-    layout: &'a TextLayout,
+    /// Its view is new in this batch.
+    created: bool,
+    text: Arc<AttributedText>,
+    layout: TextLayout,
     content: nsh_core::Bounds<Points>,
     /// Its view's size (points).
     size: CGSize,
 }
 
-impl Job<'_> {
+impl Job {
     /// The portion of the layer (from top-left, in points) that actually
     /// receives ink. Wide flex-stretched views with short left-aligned text
     /// pack only their tight ink box instead of empty trailing whitespace;
@@ -1020,7 +1264,9 @@ impl Job<'_> {
         if !self.text.text.is_empty()
             && let Some(tight) = laid.tight_size()
         {
-            let (pad_x, pad_y) = super::paint_margins(self.text);
+            let (pad_x, pad_y) = super::paint_margins(&self.text);
+            // Underlines can reach past the tight box.
+            let pad_y = pad_y.max(super::underline_overflow(&self.layout) + 2.0);
             let w = (self.content.origin.x.0 as CGFloat + tight.width + pad_x)
                 .min(self.size.width)
                 .max(1.0);
@@ -1048,13 +1294,15 @@ impl Job<'_> {
     fn paint(&self, scale: CGFloat) -> Option<Raster> {
         let laid = self.layout.downcast::<CoreTextLayout>()?;
         let (w, h) = self.pixels(scale)?;
-        // A stepped size, so that a text whose size changes every frame (a
-        // paragraph while its window is resized) paints into a pooled
-        // surface rather than a new one per frame: a new surface's memory
-        // faults its pages in again, which cost more than its painting. The
-        // picture is the surface's top left `w` × `h`, shown through
-        // `contentsRect` as an atlas place is.
-        let surface = POOL.take(stepped(w, SURFACE_STEP_X), stepped(h, ATLAS_STEP))?;
+        // A stepped size (plus `[min_h, 1.25·min_h]` height reuse in the pool),
+        // so that a text whose size changes every frame (a window resize or a
+        // streaming text growing line by line) paints into a pooled surface
+        // rather than faulting a new kernel IOSurface per frame. The picture
+        // is the surface's top left `w` × `h`, shown through `contentsRect`
+        // as an atlas place is.
+        let sw = stepped(w, SURFACE_STEP_X);
+        let (min_h, max_h, alloc_h) = standalone_height_range(h);
+        let surface = POOL.take_fit(sw, min_h, max_h, alloc_h)?;
         let (sw, sh) = (surface.width(), surface.height());
         // SAFETY: the surface is this thread's alone (new, or a pooled one
         // nothing else holds or shows, see [`Pool::take`]): locked for
@@ -1080,7 +1328,7 @@ impl Job<'_> {
                 }
             }
             let painted = paint_into(&surface, (w, h), scale, |cx| {
-                super::paint(cx, self.text, laid, self.content, None, None);
+                super::paint(cx, &self.text, laid, self.content, None, None);
             });
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
             painted?;
@@ -1259,6 +1507,8 @@ struct PoolState {
     bytes: usize,
     /// Counts the surfaces taken, to tell the least recently used.
     clock: u64,
+    #[cfg(test)]
+    allocations: usize,
 }
 
 struct Pooled {
@@ -1309,6 +1559,8 @@ impl Pool {
                 sizes: FxHashMap::with_hasher(rustc_hash::FxBuildHasher),
                 bytes: 0,
                 clock: 0,
+                #[cfg(test)]
+                allocations: 0,
             }),
             dirty: AtomicBool::new(false),
             last_batch: AtomicU64::new(0),
@@ -1387,23 +1639,36 @@ impl Pool {
         again
     }
 
-    /// A surface of `w` × `h` pixels to paint into: a free pooled one, or a
-    /// new one, kept to be reused once nothing shows it.
+    /// A surface of exact size `w` × `h` pixels (used by atlases).
+    fn take(&self, w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
+        self.take_fit(w, h, h, h)
+    }
+
+    /// A surface of width `w` and height in `min_h..=max_h` (allocating
+    /// `w` × `alloc_h` on miss), kept in the pool to reuse once nothing shows
+    /// it. Checks exact `(w, alloc_h)` first, then the smallest free surface
+    /// of width `w` whose height fits `min_h..=max_h`.
     ///
     /// The pool is locked only to look a surface up and to keep a new one:
     /// making an IOSurface is a call into the kernel, and a batch's paint
     /// threads all take surfaces at once. While a window is resized every
     /// text's size is new, so each take makes one: made under the lock,
     /// the threads would wait on each other's and paint in turn.
-    fn take(&self, w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
+    fn take_fit(
+        &self,
+        w: usize,
+        min_h: usize,
+        max_h: usize,
+        alloc_h: usize,
+    ) -> Option<CFRetained<IOSurfaceRef>> {
         let Ok(mut pool) = self.state.lock() else {
-            return surface(w, h);
+            return surface(w, alloc_h);
         };
         pool.clock += 1;
         let clock = pool.clock;
         if let Some(pooled) = pool
             .sizes
-            .get_mut(&(w, h))
+            .get_mut(&(w, alloc_h))
             .and_then(|list| list.iter_mut().find(|p| p.free()))
             && pooled.keep()
         {
@@ -1412,12 +1677,39 @@ impl Pool {
             self.dirty.store(true, Ordering::SeqCst);
             return Some(pooled.surface.clone());
         }
+        if min_h < max_h {
+            let mut best: Option<(usize, usize)> = None;
+            for (&(sw, sh), list) in &pool.sizes {
+                if sw != w || sh < min_h || sh > max_h || sh == alloc_h {
+                    continue;
+                }
+                if best.is_some_and(|(bh, _)| sh >= bh) {
+                    continue;
+                }
+                if let Some(idx) = list.iter().position(Pooled::free) {
+                    best = Some((sh, idx));
+                }
+            }
+            if let Some((sh, idx)) = best
+                && let Some(pooled) = pool.sizes.get_mut(&(w, sh)).and_then(|l| l.get_mut(idx))
+                && pooled.keep()
+            {
+                pooled.used = clock;
+                pooled.free_since = None;
+                self.dirty.store(true, Ordering::SeqCst);
+                return Some(pooled.surface.clone());
+            }
+        }
         drop(pool);
-        let surface = surface(w, h)?;
+        let surface = surface(w, alloc_h)?;
         let Ok(mut pool) = self.state.lock() else {
             return Some(surface);
         };
-        let list = pool.sizes.entry((w, h)).or_default();
+        #[cfg(test)]
+        {
+            pool.allocations += 1;
+        }
+        let list = pool.sizes.entry((w, alloc_h)).or_default();
         if list.len() >= POOL_PER_SIZE {
             return Some(surface);
         }
@@ -1578,8 +1870,9 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::{
-        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, MOVE_AGE, POOL, Place, Pool, QUIET, RETRIES,
-        Raster, Rasters, SURFACE_STEP_X, State, prerender, stepped, surface_key,
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, COMPACT_QUIET, HAND_OVER, MOVE_AGE, POOL,
+        Painting, Place, Pool, QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State, compact,
+        prerender, prerender_into, stepped, surface_key,
     };
 
     /// What the probe layer paints.
@@ -1866,12 +2159,16 @@ mod tests {
 
     #[test]
     fn a_batch_shared_by_threads_paints_each_text_as_core_animation_draws_it() {
-        // Past `PER_THREAD` texts a share each: painted on several threads,
-        // each through its own context over the one atlas.
-        packs_into_one_atlas(20..20 + 6 * super::PER_THREAD as u32);
+        // Past 8 texts a share each: painted on several threads, each
+        // through its own context over the one atlas.
+        packs_into_one_atlas_shared(20..20 + 6 * 8, Some(8));
     }
 
     fn packs_into_one_atlas(ids: std::ops::Range<u32>) {
+        packs_into_one_atlas_shared(ids, None);
+    }
+
+    fn packs_into_one_atlas_shared(ids: std::ops::Range<u32>, per_thread: Option<usize>) {
         let engine = CoreTextEngine::default();
         let scale: CGFloat = 2.0;
         let mut items = Vec::new();
@@ -1889,7 +2186,11 @@ mod tests {
             items.push(item.clone());
             views.push((item, view));
         }
-        let mut rasters = prerender(&MountBatch { items }, scale, &mut State::default());
+        let mut state = State {
+            per_thread,
+            ..State::default()
+        };
+        let mut rasters = prerender(&MountBatch { items }, scale, &mut state);
         let mut taken = Vec::new();
         for (item, view) in &views {
             let MountItem::Text {
@@ -1999,6 +2300,69 @@ mod tests {
                 .take_moved()
                 .is_empty()
         );
+        drop(kept);
+    }
+
+    /// Once no batch came for `COMPACT_QUIET`, the texts that stay in a
+    /// sparse atlas move without waiting for `MOVE_AGE` batches, which
+    /// never come once the load stops; a full atlas stays as it is.
+    #[test]
+    fn texts_that_stay_in_a_sparse_atlas_move_once_the_batches_keep_quiet() {
+        let engine = CoreTextEngine::default();
+        let scale: CGFloat = 2.0;
+        let mut items = Vec::new();
+        let mut texts = Vec::new();
+        for id in 100..160 {
+            let (item, size) = text_item(&engine, id);
+            items.push(MountItem::Frame {
+                id,
+                frame: Bounds::new(Point::default(), size),
+            });
+            items.push(item.clone());
+            texts.push(item);
+        }
+        let mut state = State::default();
+        let mut first = prerender(&MountBatch { items }, scale, &mut state);
+        assert_eq!(state.compaction_due_at(u64::MAX), None, "a full atlas");
+        let kept: Vec<Raster> = texts[..2]
+            .iter()
+            .map(|item| {
+                let MountItem::Text {
+                    id, text, layout, ..
+                } = item
+                else {
+                    unreachable!()
+                };
+                first.take(*id, text, layout).expect("a raster")
+            })
+            .collect();
+        drop(first);
+        let old = surface_key(&kept[0].surface);
+        let deletes = (102..160).map(|id| MountItem::Delete { id }).collect();
+        assert!(
+            prerender(&MountBatch { items: deletes }, scale, &mut state)
+                .take_moved()
+                .is_empty()
+        );
+        let last = state.last_batch;
+        assert_eq!(state.compaction_due_at(last), Some(COMPACT_QUIET));
+        let quiet = last + COMPACT_QUIET.as_nanos() as u64;
+        assert_eq!(state.compaction_due_at(quiet), Some(Duration::ZERO));
+        let mut moved = compact(scale, &mut state).take_moved();
+        moved.sort_unstable_by_key(|(id, _, _)| *id);
+        let ids: Vec<nsh_core::NodeId> = moved.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(ids, vec![100, 101]);
+        for (id, raster, from) in &moved {
+            assert_eq!(*from, old);
+            assert_ne!(surface_key(&raster.surface), old, "a new surface");
+            let MountItem::Text { text, layout, .. } = &texts[(*id - 100) as usize] else {
+                unreachable!()
+            };
+            assert!(raster.shows(text, layout));
+        }
+        // Moved once: the new atlas holds only them.
+        assert_eq!(state.compaction_due_at(u64::MAX), None);
+        assert!(compact(scale, &mut state).is_empty());
         drop(kept);
     }
 
@@ -2867,6 +3231,96 @@ mod tests {
         ]
     }
 
+    /// A page of `n` texts in the root.
+    fn page(n: usize) -> MountBatch {
+        let engine = CoreTextEngine::default();
+        let mut items = Vec::new();
+        for i in 0..n {
+            let id = 60_000 + i as u32;
+            items.extend(create_and_insert(
+                id,
+                0.0,
+                (i % 8) as f32 * 20.0,
+                80.0,
+                20.0,
+            ));
+            items.push(positioned_text_item(&engine, id, &format!("Row {i}"), 0.0));
+        }
+        MountBatch { items }
+    }
+
+    #[test]
+    fn a_page_of_texts_is_handed_over_before_they_are_painted() {
+        for (n, before) in [(HAND_OVER - 1, false), (HAND_OVER, true)] {
+            let mut handed = None;
+            prerender_into(page(n), 2.0, &mut State::default(), |_, mut rasters| {
+                let painting = rasters.painting();
+                assert_eq!(painting.is_some(), before, "{n} texts");
+                if let Some(Painting(painting)) = &painting {
+                    assert!(painting.try_lock().is_err(), "still to be painted");
+                }
+                handed = Some((rasters, painting));
+            });
+            let (rasters, painting) = handed.expect("handed over");
+            assert_eq!(rasters.ids().count(), n);
+            if let Some(painting) = painting {
+                assert!(painting.wait().is_empty(), "every text is painted");
+            }
+            // Each has ink in its place.
+            for raster in rasters.0.values() {
+                let (x, y, w, h) = raster.place.expect("in an atlas");
+                let surface = &raster.surface;
+                // SAFETY: the surface is locked for reading while its memory
+                // is read, inside the raster's place.
+                let ink = unsafe {
+                    assert_eq!(
+                        surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()),
+                        0
+                    );
+                    let base = surface.base_address().as_ptr().cast::<u8>();
+                    let row = surface.bytes_per_row();
+                    let ink =
+                        (y..y + h).any(|r| (x..x + w).any(|c| *base.add(r * row + c * 4 + 3) != 0));
+                    surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+                    ink
+                };
+                assert!(ink);
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_waits_for_its_painting_and_draws_what_was_not_painted() {
+        let _views = detached_views_lock();
+        let surface = mounted_surface();
+        let batch = page(2);
+        let mut rasters = prerender(&batch, 2.0, &mut State::default());
+        let painting = Painting(Arc::default());
+        rasters.2 = Some(painting.clone());
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let painter = std::thread::spawn(move || {
+            let mut failed = painting.0.lock().unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            // The second text could not be painted.
+            failed.push(60_001);
+            std::time::Instant::now()
+        });
+        is_locked.recv().unwrap();
+        apply_rasters(&surface, &batch, rasters);
+        let applied = std::time::Instant::now();
+        assert!(
+            applied >= painter.join().unwrap(),
+            "waited for the painting"
+        );
+        let needs_display = |id: u32| {
+            let view = surface.mounter.borrow().views[&id].clone();
+            view.shown_layer().expect("a text layer").needsDisplay()
+        };
+        assert!(!needs_display(60_000), "shows its picture");
+        assert!(needs_display(60_001), "drawn by the main thread");
+    }
+
     /// A text item whose ink starts `x` points into its view, so a redrawn
     /// replacement is distinguishable from the one it replaces by position.
     fn positioned_text_item(engine: &CoreTextEngine, id: u32, label: &str, x: f32) -> MountItem {
@@ -2971,6 +3425,102 @@ mod tests {
         &**a as *const IOSurfaceRef
     }
 
+    fn wrapped_text_item(
+        engine: &CoreTextEngine,
+        id: u32,
+        label: &str,
+        width: f32,
+    ) -> (MountItem, Size<Points>) {
+        let mut text = AttributedText::default();
+        text.push(
+            label,
+            ResolvedTextStyle {
+                font_size: Points(16.0),
+                line_height: Points(22.0),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, Some(Points(width)));
+        let layout = engine.layout(&prepared, size);
+        (
+            MountItem::Text {
+                id,
+                text,
+                layout,
+                content: Bounds::new(Point::default(), size),
+            },
+            size,
+        )
+    }
+
+    /// Renders `layer` (a text view's own layer or its leaf-hosting parent
+    /// layer) as seen through a scroll viewport starting at `(scroll_x, scroll_y)`
+    /// of size `width × height` in top-down points. Because detached `NSView`s
+    /// outside an `NSWindow` do not wire subview layers into their superview's
+    /// layer tree, rendering the layer that directly owns the text content
+    /// layer tests Core Animation's exact unclipped `kCAGravityBottomLeft`
+    /// compositing at the scrolled viewport window.
+    fn render_at_scroll_offset(
+        layer: &CALayer,
+        scroll_x: CGFloat,
+        scroll_y: CGFloat,
+        width: usize,
+        height: usize,
+    ) -> Pixels {
+        // SAFETY: a constant of CoreGraphics.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
+        // SAFETY: the context owns its buffer; `width` × `height` 'BGRA' pixels.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                width,
+                height,
+                8,
+                width * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            )
+        }
+        .expect("a bitmap context");
+        let detached = layer.superlayer().is_none() && !layer.isGeometryFlipped();
+        if detached {
+            layer.setGeometryFlipped(true);
+        }
+        objc2_core_graphics::CGContext::translate_ctm(
+            Some(&context),
+            -scroll_x,
+            height as CGFloat + scroll_y,
+        );
+        objc2_core_graphics::CGContext::scale_ctm(Some(&context), 1.0, -1.0);
+        layer.renderInContext(&context);
+        if detached {
+            layer.setGeometryFlipped(false);
+        }
+        read_bitmap(&context)
+    }
+
+    fn alpha_in_rect(pixels: &Pixels, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+        (y0.min(pixels.h)..y1.min(pixels.h)).any(|y| {
+            (x0.min(pixels.w)..x1.min(pixels.w))
+                .any(|x| pixels.rgba[(y * pixels.w + x) * 4 + 3] != 0)
+        })
+    }
+
+    fn content_sublayer(view: &crate::view::NshView) -> Retained<CALayer> {
+        if view.is_leaf_layer() {
+            return view.shown_layer().expect("a leaf text layer");
+        }
+        let host = view.ns().layer().expect("a view-backed text layer");
+        // SAFETY: main/test-thread read of the view's own sublayers.
+        let sublayers = unsafe { host.sublayers() }.expect("a content sublayer");
+        sublayers
+            .iter()
+            .find(|l| l.delegate().is_some())
+            .expect("a text content sublayer with a delegate")
+    }
+
     /// A hidden text already marked stale keeps its new text and layout but
     /// must not keep the atlas its unshown raster pins. Its visible sibling
     /// in the same batch shows that atlas normally, and showing the text
@@ -2994,7 +3544,7 @@ mod tests {
         let sibling = mounted_view(&surface, SIBLING);
         let hidden_layer = hidden.shown_layer().expect("a text layer");
         let sibling_layer = sibling.shown_layer().expect("a text layer");
-        let old_contents = layer_contents(&hidden_layer).expect("the old raster is shown");
+        let _old_contents = layer_contents(&hidden_layer).expect("the old raster is shown");
         let old_pixels = layer_pixels(&hidden_layer);
         assert!(
             alpha_before(&old_pixels, 70),
@@ -3021,7 +3571,16 @@ mod tests {
         );
         assert!(hidden.is_stale(), "the hidden text waits to be drawn again");
         assert!(!has_pending_raster(&hidden));
-        assert_eq!(layer_contents(&hidden_layer), Some(old_contents));
+        assert_eq!(
+            layer_contents(&hidden_layer),
+            None,
+            "the stale hidden text drops its outdated contents"
+        );
+        assert_eq!(
+            hidden_layer.contentsRect(),
+            crate::text::UNIT_RECT,
+            "the cleared layer resets its contentsRect"
+        );
 
         let batch = MountBatch {
             items: vec![
@@ -3041,9 +3600,10 @@ mod tests {
         assert!(hidden.is_stale(), "it still waits to be drawn again");
         assert_eq!(
             layer_contents(&hidden_layer),
-            Some(old_contents),
-            "the old contents stay until the text shows again"
+            None,
+            "the stale hidden text keeps no outdated contents"
         );
+        assert_eq!(hidden_layer.contentsRect(), crate::text::UNIT_RECT);
         assert_eq!(
             layer_contents(&sibling_layer),
             Some(atlas),
@@ -3155,6 +3715,334 @@ mod tests {
         );
     }
 
+    /// A text out of sight when it is mounted (a list's overscan rows) is
+    /// not drawn into a backing store of Core Animation's in the next
+    /// commit: it waits, as one changed out of sight does, and draws once
+    /// it shows.
+    #[test]
+    fn a_text_mounted_out_of_sight_draws_when_it_shows() {
+        let _guard = detached_views_lock();
+        const HIDDEN: u32 = 711;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = Vec::new();
+        items.extend(create_and_insert(HIDDEN, 0.0, 0.0, 180.0, 32.0));
+        items.push(hidden_item(HIDDEN, true));
+        items.push(positioned_text_item(&engine, HIDDEN, "below the fold", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let hidden = mounted_view(&surface, HIDDEN);
+        let layer = hidden.shown_layer().expect("a text layer");
+        assert!(hidden.is_stale(), "it waits until it shows");
+        assert!(
+            !layer.needsDisplay(),
+            "Core Animation does not draw it in the next commit"
+        );
+        assert_eq!(layer_contents(&layer), None, "it holds no picture");
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![hidden_item(HIDDEN, false)],
+            },
+            &mut state,
+        );
+        assert!(!hidden.is_stale(), "the shown text was revisited");
+        layer.displayIfNeeded();
+        assert!(
+            alpha_from(&layer_pixels(&layer), 0),
+            "it draws once it shows"
+        );
+    }
+
+    /// The texts of a row out of sight go in with no layers, and all get
+    /// them, in the row's order and at their places, once the row shows.
+    #[test]
+    fn a_row_out_of_sight_gets_its_layers_when_it_shows() {
+        let _guard = detached_views_lock();
+        const ROW: u32 = 731;
+        const TEXTS: [u32; 3] = [732, 733, 734];
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = vec![MountItem::Create {
+            id: ROW,
+            kind: ViewKind::View,
+        }];
+        for (i, id) in TEXTS.into_iter().enumerate() {
+            let [create, frame, _] =
+                create_and_insert(id, i as f32 * 90.0, 6.0 + i as f32, 80.0, 20.0);
+            items.extend([
+                create,
+                MountItem::Insert {
+                    parent: ROW,
+                    child: id,
+                    before: None,
+                },
+                frame,
+                positioned_text_item(&engine, id, "cell", 4.0),
+            ]);
+        }
+        // The surface is 200 points high.
+        items.push(frame_item(ROW, 0.0, 500.0, 300.0, 32.0));
+        items.push(MountItem::Insert {
+            parent: ROOT_ID,
+            child: ROW,
+            before: None,
+        });
+        submit(&surface, &MountBatch { items }, &mut state);
+        let texts = TEXTS.map(|id| mounted_view(&surface, id));
+        for text in &texts {
+            assert!(text.is_leaf_layer(), "a leaf of its row");
+            assert!(text.is_stale(), "it waits until it shows");
+            assert!(!text.has_layer(), "it costs no layer until then");
+        }
+
+        // One moved, and one faded, before they show.
+        let mut faded = Box::<ViewStyle>::default();
+        faded.opacity = 0.5;
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    frame_item(TEXTS[1], 95.0, 9.0, 80.0, 20.0),
+                    MountItem::ViewStyle {
+                        id: TEXTS[2],
+                        style: faded,
+                    },
+                ],
+            },
+            &mut state,
+        );
+        assert!(texts.iter().all(|t| !t.has_layer()), "still out of sight");
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![frame_item(ROW, 0.0, 40.0, 300.0, 32.0)],
+            },
+            &mut state,
+        );
+        let layers = texts.each_ref().map(|t| {
+            assert!(!t.is_stale() && t.has_layer(), "it shows");
+            t.shown_layer().expect("its layer")
+        });
+        let host = layers[0].superlayer().expect("in its row's layer");
+        // SAFETY: a test-thread read of the layer tree.
+        let order: Vec<_> = unsafe { host.sublayers() }
+            .expect("the texts")
+            .iter()
+            .filter(|l| layers.contains(l))
+            .collect();
+        assert_eq!(order, layers, "in the row's order");
+        assert_eq!(layers[1].position(), CGPoint::new(95.0, 9.0));
+        assert_eq!(layers[2].opacity(), 0.5);
+        for layer in &layers {
+            layer.displayIfNeeded();
+            assert!(alpha_from(&layer_pixels(layer), 0), "it draws");
+        }
+    }
+
+    /// A text with no layer yet gets one when something asks where it is,
+    /// and a text put in before it goes below it.
+    #[test]
+    fn asking_for_a_layer_out_of_sight_makes_it() {
+        let _guard = detached_views_lock();
+        const FIRST: u32 = 741;
+        const SECOND: u32 = 742;
+        const BETWEEN: u32 = 743;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = Vec::new();
+        for (id, y) in [(FIRST, 0.0), (SECOND, 44.0)] {
+            items.extend(create_and_insert(id, 0.0, y, 180.0, 32.0));
+            items.push(hidden_item(id, true));
+            items.push(positioned_text_item(&engine, id, "text", 4.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        let (first, second) = (
+            mounted_view(&surface, FIRST),
+            mounted_view(&surface, SECOND),
+        );
+        assert!(!first.has_layer() && !second.has_layer());
+
+        let mut items = create_and_insert(BETWEEN, 0.0, 88.0, 180.0, 32.0).to_vec();
+        items[2] = MountItem::Insert {
+            parent: ROOT_ID,
+            child: BETWEEN,
+            before: Some(SECOND),
+        };
+        items.push(positioned_text_item(&engine, BETWEEN, "between", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let between = mounted_view(&surface, BETWEEN);
+        let layers = [&first, &between, &second].map(|t| t.shown_layer().expect("its layer"));
+        let host = layers[0].superlayer().expect("in the root's layer");
+        // SAFETY: a test-thread read of the layer tree.
+        let order: Vec<_> = unsafe { host.sublayers() }
+            .expect("the texts")
+            .iter()
+            .filter(|l| layers.contains(l))
+            .collect();
+        assert_eq!(order, layers);
+        assert!(layers[0].isHidden() && layers[2].isHidden());
+        assert_eq!(layers[2].position(), CGPoint::new(0.0, 44.0));
+        assert!(!layers[2].needsDisplay(), "it is drawn once it shows");
+    }
+
+    /// A text its own animation brings into sight, with no batch, frame or
+    /// scroll to tell of it, asks to be drawn although it has no layer whose
+    /// transform would have changed.
+    #[test]
+    fn an_animation_into_sight_draws_a_text_with_no_layer() {
+        let _guard = detached_views_lock();
+        const LABEL: u32 = 751;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        // The surface is 200 points high.
+        let mut items = create_and_insert(LABEL, 0.0, 260.0, 180.0, 32.0).to_vec();
+        let mut style = Box::<ViewStyle>::default();
+        style
+            .transform
+            .push(nsh_core::TransformKind::TranslateY, 0.0);
+        items.push(MountItem::ViewStyle { id: LABEL, style });
+        items.push(positioned_text_item(&engine, LABEL, "toast", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let label = mounted_view(&surface, LABEL);
+        assert!(label.is_stale() && !label.has_layer());
+
+        let mut values = nsh_core::animation::AnimValues::default();
+        values.transform[0] = Some(-160.0);
+        label.state_mut().set_anim(values);
+        label.moved();
+        assert!(surface.needs_revisit(), "it may show now");
+        surface.revisit_if_moved();
+        assert!(!label.is_stale() && label.has_layer(), "it shows");
+    }
+
+    /// A scale taken away and given back while the text had no layer, or
+    /// around its making, still draws it at that scale.
+    #[test]
+    fn a_scale_changed_with_no_layer_stays_sharp() {
+        let _guard = detached_views_lock();
+        const ROW: u32 = 761;
+        const LABEL: u32 = 762;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let scaled = |scale: f32| {
+            let mut style = Box::<ViewStyle>::default();
+            style.transform.push(nsh_core::TransformKind::Scale, scale);
+            MountItem::ViewStyle { id: LABEL, style }
+        };
+
+        let [create, frame, _] = create_and_insert(LABEL, 0.0, 0.0, 180.0, 32.0);
+        let items = vec![
+            MountItem::Create {
+                id: ROW,
+                kind: ViewKind::View,
+            },
+            create,
+            MountItem::Insert {
+                parent: ROW,
+                child: LABEL,
+                before: None,
+            },
+            frame,
+            scaled(2.0),
+            positioned_text_item(&engine, LABEL, "label", 4.0),
+            // The surface is 200 points high.
+            frame_item(ROW, 0.0, 600.0, 300.0, 32.0),
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: ROW,
+                before: None,
+            },
+        ];
+        submit(&surface, &MountBatch { items }, &mut state);
+        let label = mounted_view(&surface, LABEL);
+        assert!(!label.has_layer());
+        let one = |item| MountBatch { items: vec![item] };
+        submit(&surface, &one(scaled(1.0)), &mut state);
+        assert!(!label.has_layer());
+
+        submit(
+            &surface,
+            &one(frame_item(ROW, 0.0, 40.0, 300.0, 32.0)),
+            &mut state,
+        );
+        assert!(label.has_layer(), "it shows");
+        let plain = label.shown_layer().unwrap().contentsScale();
+        submit(&surface, &one(scaled(2.0)), &mut state);
+        // Densities go in steps, up to the next.
+        assert!(label.shown_layer().unwrap().contentsScale() >= plain * 2.0);
+    }
+
+    /// Texts moved to another row, or made views, before they had a layer.
+    #[test]
+    fn a_text_with_no_layer_moves_and_becomes_a_view() {
+        let _guard = detached_views_lock();
+        const ROWS: [u32; 2] = [771, 772];
+        const TEXTS: [u32; 3] = [773, 774, 775];
+        const BOX: u32 = 776;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let insert = |parent, child, before| MountItem::Insert {
+            parent,
+            child,
+            before,
+        };
+
+        let mut items = Vec::new();
+        // The surface is 200 points high.
+        for (row, y) in ROWS.into_iter().zip([500.0, 540.0]) {
+            let [_, frame, insert] = create_and_insert(row, 0.0, y, 300.0, 32.0);
+            let kind = ViewKind::View;
+            items.extend([MountItem::Create { id: row, kind }, frame, insert]);
+        }
+        for (i, id) in TEXTS.into_iter().enumerate() {
+            let [create, frame, _] = create_and_insert(id, i as f32 * 90.0, 6.0, 80.0, 20.0);
+            let row = ROWS[usize::from(i == 2)];
+            items.extend([create, insert(row, id, None), frame]);
+            items.push(positioned_text_item(&engine, id, "cell", 4.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        let texts = TEXTS.map(|id| mounted_view(&surface, id));
+        assert!(texts.iter().all(|t| t.is_leaf_layer() && !t.has_layer()));
+
+        // The first goes after the last; what is left gets a view beside it.
+        let mut items = vec![
+            MountItem::Remove { id: TEXTS[0] },
+            insert(ROWS[1], TEXTS[0], None),
+        ];
+        let kind = ViewKind::View;
+        items.push(MountItem::Create { id: BOX, kind });
+        items.push(frame_item(BOX, 200.0, 0.0, 20.0, 20.0));
+        items.push(insert(ROWS[0], BOX, None));
+        for (row, y) in ROWS.into_iter().zip([0.0, 40.0]) {
+            items.push(frame_item(row, 0.0, y, 300.0, 32.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        let [moved, alone, last] = texts.each_ref().map(|t| t.shown_layer().unwrap());
+        assert!(texts.iter().all(|t| !t.is_stale()), "all show");
+        let host = last.superlayer().expect("in the second row's layer");
+        // SAFETY: a test-thread read of the layer tree.
+        let order: Vec<_> = unsafe { host.sublayers() }
+            .expect("the texts")
+            .iter()
+            .filter(|l| *l == last || *l == moved)
+            .collect();
+        assert_eq!(order, [last, moved], "in the order they went in");
+        assert_ne!(alone.superlayer(), Some(host));
+        assert!(alone.superlayer().is_some());
+    }
+
     /// A leaf text emptied at a zero frame (a `display: none` panel) and
     /// given its frame back draws on its own surface: what Core Animation
     /// shows of that picture is all of it, not the place its text had in
@@ -3216,5 +4104,672 @@ mod tests {
             alpha_before(&shown, 70),
             "the text is drawn again at the left"
         );
+    }
+
+    /// A text drawn tall while narrow and then reflowed shorter above a scroll
+    /// viewport becomes stale out of sight. Its old `kCAGravityBottomLeft`
+    /// bitmap must be cleared rather than protruding below its shrunken bounds
+    /// into the visible viewport; scrolling back must draw the new wide text
+    /// immediately.
+    #[test]
+    fn offscreen_stale_text_shrinking_vertically_does_not_overflow_into_viewport() {
+        let _guard = detached_views_lock();
+        const SCROLL: u32 = 731;
+        const COLUMN: u32 = 732;
+        const ABOVE: u32 = 733;
+        const COPY: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let (narrow_item, narrow_size) = wrapped_text_item(&engine, ABOVE, COPY, 110.0);
+        let (wide_item, wide_size) = wrapped_text_item(&engine, ABOVE, COPY, 290.0);
+        assert!(
+            narrow_size.height.0 >= 110.0 && wide_size.height.0 <= 60.0,
+            "narrow height ({}) must clearly exceed wide height ({})",
+            narrow_size.height.0,
+            wide_size.height.0
+        );
+        let scroll_top = wide_size.height.0.ceil() + 20.0;
+        assert!(
+            narrow_size.height.0 > scroll_top + 20.0,
+            "narrow text must initially reach into viewport below y={scroll_top}"
+        );
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: SCROLL,
+                        kind: ViewKind::Scroll,
+                    },
+                    frame_item(SCROLL, 0.0, 0.0, 300.0, 200.0),
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: SCROLL,
+                        before: None,
+                    },
+                    MountItem::ScrollConfig {
+                        id: SCROLL,
+                        horizontal: false,
+                        scrollbar_visible: false,
+                        replaced: false,
+                        mirrored: false,
+                        scroll_value: None,
+                        pull_value: None,
+                        keyboard_dismiss: Default::default(),
+                    },
+                    MountItem::ScrollContent {
+                        id: SCROLL,
+                        size: Size::new(Points(300.0), Points(600.0)),
+                    },
+                    MountItem::Create {
+                        id: COLUMN,
+                        kind: ViewKind::View,
+                    },
+                    frame_item(COLUMN, 0.0, 0.0, 300.0, 600.0),
+                    MountItem::Insert {
+                        parent: SCROLL,
+                        child: COLUMN,
+                        before: None,
+                    },
+                    MountItem::Create {
+                        id: ABOVE,
+                        kind: ViewKind::Text,
+                    },
+                    frame_item(ABOVE, 0.0, 0.0, 110.0, narrow_size.height.0),
+                    MountItem::Insert {
+                        parent: COLUMN,
+                        child: ABOVE,
+                        before: None,
+                    },
+                    narrow_item,
+                    MountItem::ScrollBy {
+                        id: SCROLL,
+                        dx: Points(0.0),
+                        dy: Points(scroll_top),
+                    },
+                ],
+            },
+            &mut state,
+        );
+
+        let column = mounted_view(&surface, COLUMN);
+        let above = mounted_view(&surface, ABOVE);
+        assert!(above.is_leaf_layer(), "plain text under column is a leaf");
+        let host_layer = column.ns().layer().expect("column layer");
+        let above_layer = content_sublayer(&above);
+        assert!(
+            layer_contents(&above_layer).is_some(),
+            "initially visible narrow text drew into its layer"
+        );
+        let before = render_at_scroll_offset(&host_layer, 0.0, scroll_top as CGFloat, 300, 200);
+        assert!(
+            alpha_in_rect(&before, 0, 0, 120, 60),
+            "narrow text reaches into the top of the scrolled viewport before widening"
+        );
+
+        // Container widens: the paragraph reflows shorter and now ends above `scroll_top`.
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    frame_item(ABOVE, 0.0, 0.0, 290.0, wide_size.height.0),
+                    wide_item,
+                ],
+            },
+            &mut state,
+        );
+        assert!(above.is_stale(), "reflowed text above viewport is stale");
+        let after = render_at_scroll_offset(&host_layer, 0.0, scroll_top as CGFloat, 300, 200);
+        assert!(
+            !alpha_in_rect(&after, 0, 0, 300, 200),
+            "old narrow-tall bitmap must not hang down into the scroll viewport"
+        );
+        assert_eq!(
+            layer_contents(&above_layer),
+            None,
+            "stale offscreen text drops its oversized old bitmap"
+        );
+        assert_eq!(
+            above_layer.contentsRect(),
+            crate::text::UNIT_RECT,
+            "cleared stale text resets contentsRect to unit rect"
+        );
+
+        // Scroll back to top: the text is revisited immediately and paints the wide layout.
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![MountItem::ScrollBy {
+                    id: SCROLL,
+                    dx: Points(0.0),
+                    dy: Points(-scroll_top),
+                }],
+            },
+            &mut state,
+        );
+        assert!(!above.is_stale(), "scrolling back revisits the text");
+        above_layer.displayIfNeeded();
+        assert_eq!(above_layer.contentsRect(), crate::text::UNIT_RECT);
+        let back = render_at_scroll_offset(&host_layer, 0.0, 0.0, 300, 200);
+        let wide_h = wide_size.height.0.ceil() as usize;
+        assert!(
+            alpha_in_rect(&back, 140, 0, 290, wide_h),
+            "wide layout renders across the expanded width on the first visible frame"
+        );
+        assert!(
+            !alpha_in_rect(&back, 0, wide_h + 6, 300, 200),
+            "nothing from the old tall bitmap remains below the wide box"
+        );
+    }
+
+    /// Symmetric horizontal case: a text drawn wide and then reflowed narrower
+    /// to the left of a horizontal scroll viewport must not leak its old wide
+    /// bitmap rightward into the viewport.
+    #[test]
+    fn offscreen_stale_text_shrinking_horizontally_does_not_overflow_into_viewport() {
+        let _guard = detached_views_lock();
+        const SCROLL: u32 = 741;
+        const ROW: u32 = 742;
+        const LEFT: u32 = 743;
+        const COPY: &str = "alpha beta gamma delta epsilon";
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let (wide_item, wide_size) = wrapped_text_item(&engine, LEFT, COPY, 260.0);
+        let (narrow_item, narrow_size) = wrapped_text_item(&engine, LEFT, COPY, 80.0);
+        assert!(
+            wide_size.width.0 > 150.0 && narrow_size.width.0 <= 85.0,
+            "wide ({}) vs narrow ({})",
+            wide_size.width.0,
+            narrow_size.width.0
+        );
+        let scroll_left = 100.0;
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: SCROLL,
+                        kind: ViewKind::Scroll,
+                    },
+                    frame_item(SCROLL, 0.0, 0.0, 200.0, 160.0),
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: SCROLL,
+                        before: None,
+                    },
+                    MountItem::ScrollConfig {
+                        id: SCROLL,
+                        horizontal: true,
+                        scrollbar_visible: false,
+                        replaced: false,
+                        mirrored: false,
+                        scroll_value: None,
+                        pull_value: None,
+                        keyboard_dismiss: Default::default(),
+                    },
+                    MountItem::ScrollContent {
+                        id: SCROLL,
+                        size: Size::new(Points(600.0), Points(160.0)),
+                    },
+                    MountItem::Create {
+                        id: ROW,
+                        kind: ViewKind::View,
+                    },
+                    frame_item(ROW, 0.0, 0.0, 600.0, 160.0),
+                    MountItem::Insert {
+                        parent: SCROLL,
+                        child: ROW,
+                        before: None,
+                    },
+                    MountItem::Create {
+                        id: LEFT,
+                        kind: ViewKind::Text,
+                    },
+                    frame_item(LEFT, 0.0, 0.0, 260.0, wide_size.height.0),
+                    MountItem::Insert {
+                        parent: ROW,
+                        child: LEFT,
+                        before: None,
+                    },
+                    wide_item,
+                    MountItem::ScrollBy {
+                        id: SCROLL,
+                        dx: Points(scroll_left),
+                        dy: Points(0.0),
+                    },
+                ],
+            },
+            &mut state,
+        );
+
+        let row = mounted_view(&surface, ROW);
+        let left = mounted_view(&surface, LEFT);
+        let host_layer = row.ns().layer().expect("row layer");
+        let left_layer = content_sublayer(&left);
+        let before = render_at_scroll_offset(&host_layer, scroll_left as CGFloat, 0.0, 200, 160);
+        assert!(
+            alpha_in_rect(&before, 0, 0, 140, 40),
+            "wide text initially reaches into the horizontally scrolled viewport"
+        );
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    frame_item(LEFT, 0.0, 0.0, 80.0, narrow_size.height.0),
+                    narrow_item,
+                ],
+            },
+            &mut state,
+        );
+        assert!(left.is_stale());
+        let after = render_at_scroll_offset(&host_layer, scroll_left as CGFloat, 0.0, 200, 160);
+        assert!(
+            !alpha_in_rect(&after, 0, 0, 200, 160),
+            "old wide bitmap must not protrude rightward into the viewport"
+        );
+        assert_eq!(layer_contents(&left_layer), None);
+        assert_eq!(left_layer.contentsRect(), crate::text::UNIT_RECT);
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![MountItem::ScrollBy {
+                    id: SCROLL,
+                    dx: Points(-scroll_left),
+                    dy: Points(0.0),
+                }],
+            },
+            &mut state,
+        );
+        assert!(!left.is_stale());
+        left_layer.displayIfNeeded();
+        let back = render_at_scroll_offset(&host_layer, 0.0, 0.0, 200, 160);
+        assert!(
+            alpha_in_rect(&back, 0, 0, 80, narrow_size.height.0.ceil() as usize),
+            "narrow wrapped layout draws on scroll back"
+        );
+        assert!(
+            !alpha_in_rect(&back, 90, 0, 200, 160),
+            "nothing from the old wide bitmap remains past the narrow box"
+        );
+    }
+
+    /// View-backed (non-leaf) texts also leave `masksToBounds` off (#5341).
+    /// Their content sublayer must clear stale offscreen bitmaps identically
+    /// to leaf texts while preserving `masksToBounds == false`.
+    #[test]
+    fn offscreen_stale_view_backed_text_clears_outdated_contents() {
+        let _guard = detached_views_lock();
+        const SCROLL: u32 = 751;
+        const ABOVE: u32 = 752;
+        const COPY: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let (narrow_item, narrow_size) = wrapped_text_item(&engine, ABOVE, COPY, 110.0);
+        let (wide_item, wide_size) = wrapped_text_item(&engine, ABOVE, COPY, 290.0);
+        let scroll_top = wide_size.height.0.ceil() + 20.0;
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: SCROLL,
+                        kind: ViewKind::Scroll,
+                    },
+                    frame_item(SCROLL, 0.0, 0.0, 300.0, 200.0),
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: SCROLL,
+                        before: None,
+                    },
+                    MountItem::ScrollConfig {
+                        id: SCROLL,
+                        horizontal: false,
+                        scrollbar_visible: false,
+                        replaced: false,
+                        mirrored: false,
+                        scroll_value: None,
+                        pull_value: None,
+                        keyboard_dismiss: Default::default(),
+                    },
+                    MountItem::ScrollContent {
+                        id: SCROLL,
+                        size: Size::new(Points(300.0), Points(600.0)),
+                    },
+                    MountItem::Create {
+                        id: ABOVE,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Events {
+                        id: ABOVE,
+                        events: {
+                            let mut events = nsh_core::EventMask::default();
+                            events.set(nsh_core::EventKind::Press, true);
+                            events
+                        },
+                    },
+                    frame_item(ABOVE, 0.0, 0.0, 110.0, narrow_size.height.0),
+                    MountItem::Insert {
+                        parent: SCROLL,
+                        child: ABOVE,
+                        before: None,
+                    },
+                    narrow_item,
+                    MountItem::ScrollBy {
+                        id: SCROLL,
+                        dx: Points(0.0),
+                        dy: Points(scroll_top),
+                    },
+                ],
+            },
+            &mut state,
+        );
+
+        let above = mounted_view(&surface, ABOVE);
+        assert!(!above.is_leaf_layer(), "interactive text is view-backed");
+        let view_layer = above.ns().layer().expect("view layer");
+        assert!(
+            !view_layer.masksToBounds(),
+            "non-clipping text view keeps masksToBounds off (#5341)"
+        );
+        let content_layer = content_sublayer(&above);
+        let before = render_at_scroll_offset(&view_layer, 0.0, scroll_top as CGFloat, 300, 200);
+        assert!(
+            alpha_in_rect(&before, 0, 0, 120, 60),
+            "narrow view-backed text initially reaches past scroll_top"
+        );
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    frame_item(ABOVE, 0.0, 0.0, 290.0, wide_size.height.0),
+                    wide_item,
+                ],
+            },
+            &mut state,
+        );
+        assert!(above.is_stale());
+        let after = render_at_scroll_offset(&view_layer, 0.0, scroll_top as CGFloat, 300, 200);
+        assert!(
+            !alpha_in_rect(&after, 0, 0, 300, 200),
+            "view-backed stale text must not leak old pixels into the viewport"
+        );
+        assert_eq!(layer_contents(&content_layer), None);
+        assert_eq!(content_layer.contentsRect(), crate::text::UNIT_RECT);
+        assert!(
+            !view_layer.masksToBounds(),
+            "fix does not re-enable masksToBounds (#5341)"
+        );
+    }
+
+    /// A text marked `cut` and resized offscreen via `MountItem::Frame` alone
+    /// goes stale through `NshView::content_resized`; it must also clear its
+    /// outdated bitmap instead of leaking past the shrunken box.
+    #[test]
+    fn offscreen_cut_text_resized_by_frame_clears_outdated_contents() {
+        let _guard = detached_views_lock();
+        const SCROLL: u32 = 761;
+        const COLUMN: u32 = 762;
+        const ABOVE: u32 = 763;
+        const COPY: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let (narrow_item, narrow_size) = wrapped_text_item(&engine, ABOVE, COPY, 110.0);
+        // Box slightly shorter than content so `cut` is set after initial draw.
+        let initial_h = (narrow_size.height.0 - 10.0).max(100.0);
+        let scroll_top = 60.0;
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: SCROLL,
+                        kind: ViewKind::Scroll,
+                    },
+                    frame_item(SCROLL, 0.0, 0.0, 300.0, 200.0),
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: SCROLL,
+                        before: None,
+                    },
+                    MountItem::ScrollConfig {
+                        id: SCROLL,
+                        horizontal: false,
+                        scrollbar_visible: false,
+                        replaced: false,
+                        mirrored: false,
+                        scroll_value: None,
+                        pull_value: None,
+                        keyboard_dismiss: Default::default(),
+                    },
+                    MountItem::ScrollContent {
+                        id: SCROLL,
+                        size: Size::new(Points(300.0), Points(600.0)),
+                    },
+                    MountItem::Create {
+                        id: COLUMN,
+                        kind: ViewKind::View,
+                    },
+                    frame_item(COLUMN, 0.0, 0.0, 300.0, 600.0),
+                    MountItem::Insert {
+                        parent: SCROLL,
+                        child: COLUMN,
+                        before: None,
+                    },
+                    MountItem::Create {
+                        id: ABOVE,
+                        kind: ViewKind::Text,
+                    },
+                    frame_item(ABOVE, 0.0, 0.0, 110.0, initial_h),
+                    MountItem::Insert {
+                        parent: COLUMN,
+                        child: ABOVE,
+                        before: None,
+                    },
+                    narrow_item,
+                    MountItem::ScrollBy {
+                        id: SCROLL,
+                        dx: Points(0.0),
+                        dy: Points(scroll_top),
+                    },
+                ],
+            },
+            &mut state,
+        );
+
+        let column = mounted_view(&surface, COLUMN);
+        let above = mounted_view(&surface, ABOVE);
+        assert!(
+            above.state().text.as_ref().is_some_and(|t| t.cut.get()),
+            "initial draw shorter than content sets cut"
+        );
+        let host_layer = column.ns().layer().expect("column layer");
+        let above_layer = content_sublayer(&above);
+        let before = render_at_scroll_offset(&host_layer, 0.0, scroll_top as CGFloat, 300, 200);
+        assert!(
+            alpha_in_rect(&before, 0, 0, 120, 60),
+            "initial cut text reaches past scroll_top"
+        );
+
+        // Shrink frame alone above `scroll_top`: triggers `content_resized`.
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![frame_item(ABOVE, 0.0, 0.0, 290.0, 30.0)],
+            },
+            &mut state,
+        );
+        assert!(above.is_stale());
+        let after = render_at_scroll_offset(&host_layer, 0.0, scroll_top as CGFloat, 300, 200);
+        assert!(
+            !alpha_in_rect(&after, 0, 0, 300, 200),
+            "cut text shrunk offscreen via Frame must not leak old pixels"
+        );
+        assert_eq!(layer_contents(&above_layer), None);
+        assert_eq!(above_layer.contentsRect(), crate::text::UNIT_RECT);
+    }
+
+    #[test]
+    fn scroll_by_preserves_offscreen_text_culling() {
+        let engine = CoreTextEngine::default();
+        let mut state = State::default();
+        const SCROLL: u32 = 801;
+        const VISIBLE: u32 = 802;
+        const OFFSCREEN_ABOVE: u32 = 803;
+
+        let setup = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: SCROLL,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: SCROLL,
+                    before: None,
+                },
+                frame_item(SCROLL, 0.0, 0.0, 400.0, 300.0),
+                MountItem::Create {
+                    id: VISIBLE,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Insert {
+                    parent: SCROLL,
+                    child: VISIBLE,
+                    before: None,
+                },
+                frame_item(VISIBLE, 0.0, 1050.0, 300.0, 40.0),
+                MountItem::Create {
+                    id: OFFSCREEN_ABOVE,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Insert {
+                    parent: SCROLL,
+                    child: OFFSCREEN_ABOVE,
+                    before: None,
+                },
+                frame_item(OFFSCREEN_ABOVE, 0.0, 50.0, 300.0, 40.0),
+            ],
+        };
+        let _ = prerender(&setup, 2.0, &mut state);
+
+        // Simulate a live scroll offset of y=500 followed by a prepend anchor
+        // ScrollBy(+500) in the same batch that mounts both visible and far-above text.
+        state.scrolls.insert(SCROLL, (0.0, 500.0));
+        let prepend = MountBatch {
+            items: vec![
+                MountItem::ScrollBy {
+                    id: SCROLL,
+                    dx: Points(0.0),
+                    dy: Points(500.0),
+                },
+                positioned_text_item(&engine, VISIBLE, "visible row", 0.0),
+                positioned_text_item(&engine, OFFSCREEN_ABOVE, "prepended far above", 0.0),
+            ],
+        };
+        let rasters = prerender(&prepend, 2.0, &mut state);
+        assert!(
+            rasters.0.contains_key(&VISIBLE),
+            "visible text at y=1050 (scroll y=1000) should still prerender"
+        );
+        assert!(
+            !rasters.0.contains_key(&OFFSCREEN_ABOVE),
+            "offscreen prepended text at y=50 (scroll y=1000) must stay culled after ScrollBy"
+        );
+    }
+
+    #[test]
+    fn standalone_height_caps_vertical_headroom_at_25_percent() {
+        for h in 1..=256 {
+            assert_eq!(super::standalone_height(h), stepped(h, ATLAS_STEP));
+        }
+        for h in 257..=super::MAX_SIDE {
+            let sh = super::standalone_height(h);
+            let min_h = (h + ATLAS_GAP).min(super::MAX_SIDE);
+            assert!(sh >= min_h && sh <= super::MAX_SIDE, "h={h} sh={sh}");
+            assert!(
+                sh * 4 <= min_h * 5,
+                "h={h} min_h={min_h} sh={sh} exceeded 1.25x vertical headroom"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_fit_reuses_within_headroom_and_bounds_streaming_allocs() {
+        let pool = Pool::new();
+        let sw = stepped(1400, SURFACE_STEP_X);
+
+        // Growing 40 -> 4000 px in 40 px steps (100 steps) allocates far fewer
+        // IOSurfaces than linear 32 px stepping (100 allocs).
+        let mut shown = None;
+        for step in 1..=100 {
+            let h = step * 40;
+            let (min_h, max_h, alloc_h) = super::standalone_height_range(h);
+            let next = pool.take_fit(sw, min_h, max_h, alloc_h).expect("surface");
+            assert!(next.height() >= min_h && next.height() <= max_h);
+            shown = Some(next);
+        }
+        let grow_allocs = pool.state.lock().unwrap().allocations;
+        assert!(
+            grow_allocs <= 45,
+            "expected <= 45 IOSurface allocations for 100-step 40..4000 stream, got {grow_allocs}"
+        );
+        drop(shown);
+
+        // Shrinking or jittering within [min_h, 1.25*min_h] reuses an existing
+        // free surface without allocating a new one.
+        let before_shrink = pool.state.lock().unwrap().allocations;
+        let h = 3400; // alloc_h = 3584, 1.25 * 3402 = 4252 -> reuses free 3584 or 4096
+        let (min_h, max_h, alloc_h) = super::standalone_height_range(h);
+        let reused = pool
+            .take_fit(sw, min_h, max_h, alloc_h)
+            .expect("reused surface");
+        assert!(reused.height() >= min_h && reused.height() <= max_h);
+        assert_eq!(pool.state.lock().unwrap().allocations, before_shrink);
+    }
+
+    #[test]
+    #[ignore = "streaming IOSurface allocation benchmark"]
+    fn bench_streaming_text_pool_allocs() {
+        let sw = stepped(1400, SURFACE_STEP_X);
+        for &(label, steps, delta) in &[("100x+40px", 100usize, 40usize), ("200x+20px", 200, 20)] {
+            let pool_before = Pool::new();
+            let mut shown = None;
+            for step in 1..=steps {
+                let h = step * delta;
+                shown = Some(pool_before.take(sw, stepped(h, ATLAS_STEP)).unwrap());
+            }
+            drop(shown);
+            let before_allocs = pool_before.state.lock().unwrap().allocations;
+            let before_buckets = pool_before.state.lock().unwrap().sizes.len();
+
+            let pool_after = Pool::new();
+            let mut shown = None;
+            for step in 1..=steps {
+                let h = step * delta;
+                let (min_h, max_h, alloc_h) = super::standalone_height_range(h);
+                shown = Some(pool_after.take_fit(sw, min_h, max_h, alloc_h).unwrap());
+            }
+            drop(shown);
+            let after_allocs = pool_after.state.lock().unwrap().allocations;
+            let after_buckets = pool_after.state.lock().unwrap().sizes.len();
+            println!(
+                "stream {label} (40..4000px): before allocs={before_allocs} buckets={before_buckets} -> after allocs={after_allocs} buckets={after_buckets}"
+            );
+        }
     }
 }

@@ -251,28 +251,52 @@ impl Owner {
         bytes.copy_from_slice(&digest[..16]);
         let id = SnapshotId::try_from(uuid::Uuid::from_bytes(bytes))
             .map_err(|error| error.to_string())?;
-        let guard = selected
-            .revision_guard(&writer, input.expected_revision)
-            .map_err(fork_failure)?;
-        let cancellation = scope.cancellation.child_token();
-        let capture =
-            history.capture_fork_snapshot(id, input.position.clone(), guard, cancellation.clone());
-        tokio::pin!(capture);
-        let capture = tokio::select! {
-            biased;
-            _=self.stop.cancelled()=> {cancellation.cancel();capture.await},
-            capture=&mut capture=>capture,
-        };
-        let captured = match capture {
-            Ok(captured) => captured,
-            Err(_) if scope.cancellation.is_cancelled() || self.stop.is_cancelled() => {
-                return Err("agent_fork_cancelled".into());
+        let mut repaired = false;
+        let captured = loop {
+            let guard = selected
+                .revision_guard(&writer, input.expected_revision)
+                .map_err(fork_failure)?;
+            let cancellation = scope.cancellation.child_token();
+            let capture = history.capture_fork_snapshot(
+                id,
+                input.position.clone(),
+                guard,
+                cancellation.clone(),
+            );
+            tokio::pin!(capture);
+            let capture = tokio::select! {
+                biased;
+                _=self.stop.cancelled()=> {cancellation.cancel();capture.await},
+                capture=&mut capture=>capture,
+            };
+            match capture {
+                Ok(captured) => break captured,
+                Err(_) if scope.cancellation.is_cancelled() || self.stop.is_cancelled() => {
+                    return Err("agent_fork_cancelled".into());
+                }
+                Err(error)
+                    if !repaired
+                        && matches!(error.underlying(), StoreError::InvalidTransition(_)) =>
+                {
+                    repaired = true;
+                    let idle = !self.runs.state().await.busy(&input.session_id)
+                        && !self.mcp_projects.has_any_client(&input.session_id);
+                    if idle
+                        && self
+                            .repair_historical_lost_bridge(&input.session_id)
+                            .await?
+                    {
+                        continue;
+                    }
+                    fork_failure(error);
+                    return Ok(rejected(Rejection::HistoryUnavailable));
+                }
+                Err(error) if matches!(error.underlying(), StoreError::InvalidTransition(_)) => {
+                    fork_failure(error);
+                    return Ok(rejected(Rejection::HistoryUnavailable));
+                }
+                Err(error) => return publication_error(error),
             }
-            Err(error) if matches!(error.underlying(), StoreError::InvalidTransition(_)) => {
-                fork_failure(error);
-                return Ok(rejected(Rejection::HistoryUnavailable));
-            }
-            Err(error) => return publication_error(error),
         };
         let snapshot = captured.snapshot();
         let parent = source.configuration;
@@ -286,23 +310,45 @@ impl Owner {
         } else {
             self.mcp_projects.base_ready().await
         };
-        let (incognito, parent_session_id, tools, permissions, caller_fence) =
-            match self.agent_caller(scope).await? {
-                None => (
-                    parent.incognito,
-                    None,
-                    parent.tools,
-                    parent.permissions,
-                    None,
-                ),
-                Some(caller) => (
-                    parent.incognito || caller.incognito,
-                    Some(caller.session_id),
-                    intersect_tools(parent.tools, caller.tools),
-                    cap_permissions(parent.permissions, &caller.permissions),
-                    Some(caller.fence),
-                ),
-            };
+        let caller = self.agent_caller(scope).await?;
+        let checkpoint_managed = self.store.checkpoint_execution().is_some();
+        let ceiling = if checkpoint_managed {
+            HostCapabilities::default()
+        } else {
+            let base = parent
+                .host_capability_ceiling
+                .unwrap_or(HostCapabilities::ALL);
+            caller.as_ref().map_or(base, |caller| {
+                base.intersect(parent.host_capabilities)
+                    .intersect(caller.host_capabilities)
+            })
+        };
+        let inherited_host_capabilities = if caller.is_some() {
+            ceiling
+        } else {
+            parent.host_capabilities.intersect(ceiling)
+        };
+        let fork_host_ceiling = if caller.is_some() || checkpoint_managed {
+            Some(ceiling)
+        } else {
+            parent.host_capability_ceiling
+        };
+        let (incognito, parent_session_id, tools, permissions, caller_fence) = match caller {
+            None => (
+                parent.incognito,
+                None,
+                parent.tools,
+                parent.permissions,
+                None,
+            ),
+            Some(caller) => (
+                parent.incognito || caller.incognito,
+                Some(caller.session_id),
+                intersect_tools(parent.tools, caller.tools),
+                cap_permissions(parent.permissions, &caller.permissions),
+                Some(caller.fence),
+            ),
+        };
         let tools = tools.map(|names| {
             names
                 .into_iter()
@@ -341,6 +387,10 @@ impl Owner {
             labels: input.labels,
             workspace,
             permissions,
+            host_capabilities: input
+                .host_capabilities
+                .intersect(inherited_host_capabilities),
+            host_capability_ceiling: fork_host_ceiling,
             native_access_before_external,
             boundary_revision: 0,
         };
@@ -732,6 +782,7 @@ mod tests {
 
     fn sample_backend(model: &str) -> BackendPreference {
         BackendPreference::Model {
+            host_root_id: None,
             connection_id: "conn-1".into(),
             model_id: model.into(),
             service_tier: None,

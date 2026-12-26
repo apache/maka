@@ -6,11 +6,16 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles the iOS icon, and `ios.launchScreen`'s color and image named in `UILaunchScreen`, for the version
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons, the
+  `ios.launchScreen` color and image named in `UILaunchScreen` and the app's own `ios/Assets.xcassets`, whose icon sets
+  are alternate icons (`--include-all-app-icons`), for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment
   target); device builds check entitlements against the profile,
   which keeps the app's values in place of its own). iOS: `.app`, `.ipa` with `--sign <identity>
   --profile <file.mobileprovision>` (entitlements come from the profile; icons are compiled by `actool` into `Assets.car`).
+  Development hosts compile `.icon` documents as `AppIcon` so the fallback names stay fixed. The unbundled
+  macOS host takes the `.icns` as `--icon`. The iOS host hashes the document including its layers before
+  reusing the signed catalog; its shared test host takes only the project's icon, not its bundle identity.
   `ios.extensions` and `macos.extensions` list prebuilt `.appex` bundles the app builds itself
   (`crates/nsh-cli/src/app_extensions.rs`): packages copy them into `PlugIns/` (iOS) or `Contents/PlugIns/` (macOS)
   with the app's version and sign them inside-out before the app; iOS device packages take one
@@ -29,13 +34,16 @@
   WebKitGTK 6.0 (the runner's default `webview` feature, `linux.md`) must be installed where it runs. macOS:
   `<name>.app` with the release runner (`crates/nsh-macos-app`) as `Contents/MacOS/<executable>`,
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
-  `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`, signed ad hoc
-  (`codesign -s -`) by default or with `--sign <identity>` (`--options runtime --timestamp`, Hardened Runtime) and
-  verified with `codesign --verify --deep --strict`; `--run` opens it. `--profile <file.provisionprofile>` embeds the
+  `window`), the icon as `AppIcon.icns` (`sips`) or `Assets.car` and an `.icns` (`actool`), any `macos.extensions` in `Contents/PlugIns/`, signed only
+  with `--sign` (`-` ad hoc; an identity adds `--options runtime --timestamp`, Hardened Runtime) and then verified with
+  `codesign --verify --deep --strict`. The assets' extended attributes are cleared first (`codesign` refuses Finder
+  information), then the code among them is signed (`app_assets.rs`). Without `--sign` it stays unsigned (the linker's ad hoc signature on the
+  executable still runs it on the Mac that built it), its entitlements written next to it and no update archive made;
+  `--run` opens it. `--profile <file.provisionprofile>` embeds the
   app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
   from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
-  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes
-  cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
+  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, the extended attributes of
+  all of it cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
   Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
@@ -47,6 +55,12 @@
   `<stem>.zip`. No tools are needed; `--run` launches the executable.
   GPUI is the backend for embedding in GPUI and GPUI Kit apps (below), which ship it in their own executable: `nsh
   package` refuses `--target gpui` and names this OS's target, the one backend each desktop packages apps with.
+- A Rust module registers files from its crate's `assets/` directory with `registry.assets(assets!())`
+  or limits them to Windows with `registry.assets_for(&[Os::Windows], assets!())`. The files must exist
+  when the crate compiles. On Windows, the CLI copies them under `nsh\assets\` before creating the ZIP
+  and copying it for the updater (`crates/nsh-cli/src/windows.rs`). A helper that expects files beside
+  the launcher needs a separate staging step. If you copy files into the output directory after
+  packaging, rebuild the archive and any updater payload to include them.
 - iOS device packages check that the runner contains an `arm64` slice and default
   `UIRequiredDeviceCapabilities` to `["arm64"]` (overridable with `ios.infoPlist`). Before signing,
   the CLI writes Xcode's `DT*` metadata and `BuildMachineOSBuild` from the active toolchain
@@ -90,12 +104,24 @@
   keeps the whole package rather than a list that a new JNI lookup would have to extend, including the
   package-private `NshView.handle` field custom Rust hosts read. Hosts packaging the Java sources or `classes.jar`
   themselves include the same consumer rule, plus rules keeping their own JNI bridge names.
+- The AARs carry `baseline-prof.txt` (`AAR_BASELINE_PROFILE` in `crates/xtask/src/android.rs`), the runtime's Java code
+  as a baseline profile. An app's Gradle build merges it into the profile it packages. A store that installs apps with
+  their profile, as Google Play does, then has the code compiled at the install instead of interpreted until the
+  device next optimizes apps while idle; installed otherwise, `androidx.profileinstaller` has that optimization
+  compile all of it. Hosts packaging `classes.jar` themselves add the two rules to their own profile.
 - Fonts the host ships: `NshView.registerFont(byte[])` and `NshAppView.registerFont(_:)` register a TrueType, OpenType, WOFF or WOFF2 file with the view, before a load or while an app runs. Apps then set `fontFamily` to the family name in the file and do not import it, so the file is not packed into each bundle. The same file registered again is kept once.
 - Embedding: iOS apps link `NativeShell.xcframework` and `import NativeShell` (Swift: `NshAppView`, a `UIView`;
-  `NshTrust`, `NshPackage`, `NshLimits`, `NshError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
-  `*Dev` / `-dev` variants can also load from a dev server. See `examples/embed-*`. Rust desktop apps use the platform
+  `NshTrust`, `NshPackage`, `NshLimits`, `NshError`, `NshAppError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
+  `*Dev` / `-dev` variants can also load from a dev server. See `examples/embed-*`. An app that fetches packages itself
+  reads the host profile its trust store checks them against (`signed-packages.md` "A host's profile"), to tell the
+  service it fetches from which builds it runs: Swift `NshTrust.hostProfile` and Java `NshTrust.getHostProfile()`
+  (static, over `nsh_host_profile` and `Native.hostProfile`) return the platform's `host_profile()` of the UI sets its
+  engines serve, serialized as `HostProfile` is, so no model of it is kept in Swift or Java. Rust desktop apps use the platform
   crate itself: `nsh_platform_linux::AppView` (a GTK widget), `nsh_platform_macos::AppView` (an `NSView`) or
   `nsh_platform_windows::AppView` (a child window of the app's `HWND`, run by the app's message loop; `windows.md`).
+  Rust in an Android app embeds with `nsh::AppView` (`nsh-platform-android` `view.rs`), which makes an `NshView` and
+  hands its `SurfaceOptions` to the `Host` that view creates (`Native.create`'s `making`). Its device test is
+  `python3 crates/nsh-platform-android/tests/app-view/run.py`.
   An embedded macOS view draws no window background of its own: to show what is behind the window (a
   `macos={{ backdrop }}` with `behindWindow`, a translucent panel), the embedding app makes its `NSWindow`
   nonopaque with a clear `backgroundColor` itself. `AppOptions::transparent` supplies a custom `run_app` host's
@@ -120,7 +146,7 @@
   views by name — Swift `NshAppView.register(component:) { context in … }` (`NshComponent`: `view`, `setProp`,
   `command`), Java `NshView.registerComponent(name, factory)` (`NshComponent`), Rust `AppView::register_component`
   (`NativeComponent`) — one registry per view, no globals. An app's own crate (`nsh.json` `"rust"`) registers into
-  the hosts and runners nsh generates for it with `#[native_components(<platform>)]` (Windows, macOS, Linux, iOS:
+  the hosts and runners nsh generates for it with `#[native_components(<platform>)]` (Windows, macOS, Linux, iOS, the terminal:
   the platform's `set_components`, which every `AppView` calls on its registry when it is made; Android:
   `nsh::components!`, which `NshView` queries before host code registers its own, so a name registered
   on the view afterwards replaces the crate's; a process-wide function as `set_ui_sets`' sets are, which only the
@@ -167,6 +193,16 @@
   the box is empty, so a component can size itself. Content masks are
   rectangles: rounded corners do not cut a component (videos follow them).
   `crates/gpui/nsh-platform-gpui/examples/embed.rs` runs `examples/embedded` with its badge as a GPUI element.
+- **Native component keyboard focus** (#5404): the Rust `NativeComponent` traits of Windows, macOS, iOS, Android
+  and Linux have `focus(nsh_core::FocusDirection) -> bool` and `blur()`, and `ComponentContext` has `focus_next()` /
+  `focus_previous()`. A component is a Tab stop only when its element is `focusable` (`ViewProps::focus_stop`;
+  components declare nothing by default, so existing ones are unchanged). When NSH's keyboard focus comes to its view
+  the backend calls `focus` with `Forward` (Tab), `Backward` (Shift + Tab) or `Programmatic` (`ref.focus()`, a press);
+  a component with native controls of its own focuses the first, last or current one and returns true. Leaving the
+  view calls `blur`. While its own control has the keys, the component calls `focus_next` / `focus_previous` when
+  Tab leaves its last or first control: the backend moves NSH's focus to the stop after or before the component's
+  view, as Tab from it would (WinUI `TakeFocusRequested` / `NavigateFocus`, AppKit's key view loop, Android
+  `focusSearch`). GPUI keeps its own `focus_handle`.
 - **Watched scroll views** (`NshView.watchScroll`, `NshScrollHandle`): native UI of the host that moves with the
   app's content in every frame (a sheet the end of the content pulls up) follows a `<Scroll>` by its `nativeID`, on
   the UI thread, in the frame of the scroll: `onScroll` through JS would be a frame late. `nativeID` (not `testID`,
@@ -294,14 +330,21 @@
   the apps' `Picker.pickImages` with it: `EngineConfig::picker` (GPUI: `AppView::set_picker`, from the next load) gets
   every pick's `PickRequest` and returns a future of `PickedFile`s (bytes as `ImageData`, which may come from any
   thread), and the core resolves the pick with them (cut to the limit, sizes, types and extensions filled in from the
-  bytes), sending no `Command::PickImages`. `PickerBackend::pick_files` answers `Picker.pickFiles` the same way (a
-  backend that does not implement it cancels those picks; the platform's picker is still not shown). The capability check comes first, so a pick the app is not granted never
+  bytes), sending no `Command::PickImages`. `PickerBackend::pick_files` answers `Picker.pickFiles`
+  the same way (a backend that does not implement it cancels those picks; the platform's picker is still not shown). The capability check comes first, so a pick the app is not granted never
   reaches it. Where no backend is set, the platform's picker shows (`images.md` "Picked images"): on iOS and Android it
   needs nothing of the embedding app (PhotosUI is loaded on first use; Android's result comes to a headless fragment of
   the view's activity).
 - **The host's own recognizer** (`nsh-extra`'s `speech::SpeechBackend`): an embedding app that recognizes speech
   its own way gives the module its recognizer with `nsh_extra::speech::set_backend`, process-wide; the apps'
   `Speech` sessions then reach it instead of the platform's recognizer, after the module's capability check.
+- **The host's share sheet.** `nsh_extra::share::set_backend` installs a process-wide `ShareBackend`. The module
+  checks grants and content before calling the host. The host returns a `ShareFuture` that resolves when the sheet
+  closes. A later share on the same engine dismisses the pending share and drops its future.
+- **The host's location service.** `nsh_extra::location::set_backend` installs a process-wide `LocationBackend`.
+  The host handles authorization and reports fixes or errors through a `LocationSink`. Each call to `start` returns
+  a `LocationControl` for that stream. The module stops it after the first result for `current`, or when the app
+  stops or drops the watch. Both setters take `None` to restore the platform default for new requests.
 - **The host's locale and text size** (`nsh_core::platform::HostEnvironment`): an embedding app that lets its users
   pick a language or a text size of its own gives them to its views in place of the system's: Rust `AppView::set_locale(Option<Locale>)`
   / `set_font_scale(Option<f32>)` (GPUI, AppKit, GTK, Win32; GPUI's take `cx`), Swift `NshAppView.locale` / `fontScale`
@@ -316,6 +359,51 @@
   sets them: the engine keeps them (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them
   over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
   hold through later reports until the app clears them.
+- **The host's appearance** (not part of `HostEnvironment`: the app's own appearance must still win, which only the
+  platform's resolution knows): Rust `AppView::set_appearance(Appearance)` on every platform (GPUI's takes `cx`),
+  Swift `NshAppView.appearance` (C `nsh_app_set_appearance`). `Light` / `Dark` stand in for the system's mode and
+  `System` follows it again; the app's appearance (`nsh.json`, `setColorScheme`) is resolved over it as over the
+  system's. GPUI, Win32 and GTK keep the host's flag on the surface (`Surface::host_dark`) and read it in place of the
+  system's dark flag where they build the environment (GTK's widgets and dialogs follow the environment's scheme).
+  AppKit keeps it on the surface too, but gives it to AppKit as the root view's `NSAppearance` when the app has none
+  (`system::appearance`), so the hosted AppKit views, the app's windows and popup panels follow it, and the scheme
+  is read back from the root's effective appearance. UIKit sets it as the container's
+  `overrideUserInterfaceStyle`, which the surface's view inherits unless the app's own style overrides it there,
+  and modals the app shows under `System` take it (`system::HOST_APPEARANCE`).
+- **The host's UI scale** (`HostEnvironment::ui_scale`, `Environment::ui_scale`): a desktop host with an interface
+  zoom setting (as a code editor's or a browser's zoom) draws the app larger or smaller as a whole: Rust
+  `AppView::set_ui_scale(f32)` (GPUI, AppKit, GTK, Win32; GPUI's takes `cx`), Swift `NshAppView.uiScale` (C
+  `nsh_app_set_ui_scale`), Java `NshView.setUiScale`, the web player's `uiScale` option and `setUiScale`. It goes
+  where the text size goes (over the system's environment), held to `UI_SCALE_RANGE` (0.5–3) by `clamp_ui_scale`, a
+  value that is not finite and positive counting as 1. The text size and the UI scale are two conventions: the text
+  size is a phone's system setting, which grows text and what text sizes and keeps every other length; the UI scale
+  is a desktop app's zoom, which grows every length together. They multiply: text is drawn at font size × text size ×
+  UI scale.
+
+  It is done once, in the core, at its border with the platform (`core/ui_scale.rs`, `text/ui_scale.rs`), so every
+  backend gets it without code of its own. The app, its components and the core lay out in the app's points, in a
+  viewport the scale times smaller; the engine converts what comes in (`Environment::at_ui_scale` for the window,
+  safe area, keyboard and title bar, the pixel ratio times the scale; `to_app_points` for the messages: events'
+  positions, screens' and modals' `onInsets`, scroll offsets, sizes the platform reports, overlay areas, reapplying
+  those stored lengths and `onInsets` when the scale changes), and `Core::scale_mount` converts each batch
+  as it leaves (frames with their edges on device pixels, borders and outlines on whole device pixels and never under
+  one, radii, shadows, transforms' translations, scroll content, insets and snaps, canvases under a scale, view props'
+  hit slop, overlay anchors, pan offsets and ripple radii, headers and sheet heights, inputs' text styles, scroll,
+  edit-menu and popup-menu commands). Text is typeset by the platform's
+  engine at the size it is drawn at (`UiScaled` wraps the engine: lengths go in times the scale, measurements come back
+  divided), so glyphs are sharp and lines break as they show. Animated lengths (translations, sticky offsets) are bound
+  through a node of the core's that multiplies the app's value by the scale (odd ids, released with the app's), and the
+  values the platform feeds (scroll, pull, pan) are divided by it (`AnimationOp::SetInputScale`, `Graph::input_points`).
+  At 1.0 nothing is converted: the batches are byte for byte the ones without a scale (`core/tests/ui_scale.rs`).
+
+  A change lays the surface out again as `Core::remount` does (views, their state and focus stay) and scrolls each
+  scroll view to the offset it had in the app's points, so the content at its start stays there. The app reads its
+  own points everywhere: `windowSize()` is the window divided by the scale (a wide window zoomed in reaches a narrower
+  breakpoint, as a browser's does), `pixelRatio()` is the display's times the scale. The desktop's window API
+  (`nsh/desktop`'s windows, displays) stays in the screen's points. What the system draws keeps the system's size:
+  menus and context menus, alerts, pickers, the edit menu, scroll bars of the platform, title bars, carets and
+  selection handles, pull-to-refresh spinners; the content of web views keeps its page zoom (the view's frame grows)
+  and a shader's uniforms are the app's numbers.
 - **The host's own floating UI** (the safe area): a host that draws its own UI over the view (a tab bar floating over
   the content) adds it to the safe area, so the app's content scrolls under that UI and still ends clear of it
   (`safeAreaInsets()`, `env(safe-area-inset-*)`). On iOS that is UIKit's own: the surface reads the view's
@@ -333,16 +421,16 @@
   `theme`, `light` and `dark` sections, values as CSS writes them; `components.md` "The theme"); it is parsed on the
   calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets, and a file that does not
   parse is an error (Swift throws `NshError`, Java an `IllegalArgumentException`, C returns it) that changes nothing.
-  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the
-  app's theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the
-  same names, per appearance, the app's colors derived from them (`ring: var(--primary)`) follow them, a `var()`
-  they name and do not set is the app's token, the app's others stay, and classes naming the changed tokens
-  (`bg-primary`, `rounded-(--radius)`) are resolved again at once, as are Rust components reading `theme()`. Each
-  platform keeps them on its surface and starts every engine with them (`Engine::start_with`), so they are in the
-  first frame of every app loaded later, a development reload included; `None` / `nil` / `null` gives the app its
-  own theme back. One the file gives only in `light` (or `theme`) is that color in dark mode too, as in a theme
-  file, so an override that differs in dark mode names it in `dark`; one it gives only in `dark` keeps the app's
-  light color. GPUI's `AppView::set_theme` /
+  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the app's
+  theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the same
+  names, per appearance, the app's colors and numbers derived from them (`ring: var(--primary)`,
+  `radius-sm: calc(var(--radius) - 4px)`) follow them, a `var()` they name and do not set is the app's token (in
+  `calc()` too), the app's others stay, and classes naming the changed tokens (`bg-primary`, `rounded-(--radius)`) are
+  resolved again at once, as are Rust components reading `theme()`. Each platform keeps them on its surface and starts
+  every engine with them (`Engine::start_with`), so they are in the first frame of every app loaded later, a
+  development reload included; `None` / `nil` / `null` gives the app its own theme back. One the file gives only in
+  `light` (or `theme`) is that color in dark mode too, as in a theme file, so an override that differs in dark mode
+  names it in `dark`; one it gives only in `dark` keeps the app's light color. GPUI's `AppView::set_theme` /
   `set_theme_json` (below) give a whole theme instead, the default's where the file is silent; GPUI's surface keeps
   the two apart and sends the overrides over the theme (`Tokens::over`), so each stays when the other changes.
 - **The iOS SDK** (`crates/xtask/src/ios.rs`): per platform slice (device, simulator, Catalyst) a static
@@ -358,17 +446,44 @@
   `-dead_strip` the linker only warns and keeps one of them, which the other runtime then unwinds with).
   Hiding the symbols is not always enough: an image's compact unwind table encodes at most three personality routines,
   and an app that already has the Objective-C and C++ ones plus another Rust library's (`rust_eh_personality`, which
-  NSH's local copy then adds to) fails to link with "Too many personality routines for compact unwind". `--dynamic`
+  NSH's local copy then adds to) fails to link with "Too many personality routines for compact unwind". NSH uses the
+  Objective-C one too (`nsh-platform-apple/src/sound_calls.m`), so it counts even when the app has none. `--dynamic`
   builds dynamic frameworks instead (the Swift module and the runtime object linked with `swiftc -emit-library`,
   `-dead_strip`, installed at `@rpath/NativeShell.framework/NativeShell`), which the app embeds: the runtime gets an
   image, and an unwind table, of its own.
   `cargo xtask ios-embed` options: `--dynamic`; `--x86-64-simulator` adds the x86_64 simulator architecture (merged
   with arm64 by `lipo`: apps whose simulator builds run under Rosetta; `rustup target add x86_64-apple-ios`);
-  `--no-catalyst` and `--no-dev` leave out the Catalyst slice and `NativeShellDev`. The C functions return errors as strings
+  `--no-catalyst` and `--no-dev` leave out the Catalyst slice and `NativeShellDev`; `--runtime` builds an embedding
+  app's own runtime crate in place of `nsh-platform-ios` (below). The C functions return errors as strings
   (`nsh_string_free`) that Swift throws as `NshError`; the error handler's context is released by a callback.
   `NativeShell`'s logs go to the unified log under the host app's bundle identifier (`nsh_platform_apple::unified_log`,
   installed by the first `nsh_app_create` or `nsh_trust_create` unless the process has a logger; `macos.md` "Packaged
   apps' logs"); `NativeShellDev`'s go to the dev server while connected, to stderr otherwise (`dev.rs`).
+- **An embedding app's own UI sets** (`crates/xtask/src/runtime.rs`): a Swift or Kotlin app cannot call a platform
+  crate's `set_ui_sets`, so packages it runs could import only `nsh/base`. To serve its own Rust UI sets (or a Rust
+  nshm), the app keeps a small runtime crate in its own workspace and builds the SDK from it:
+  `cargo xtask ios-embed --runtime <crate>` and `cargo xtask android-embed --runtime <crate>` build that crate as the
+  Rust part instead of `nsh-platform-ios` / `nsh-platform-android` and pack it with everything else unchanged (the
+  Swift module, the exported C ABI, the Java runtime, the manifest and R8 rules, the ELF checks), with this checkout's
+  release profiles and Cargo configuration, into `<the crate's target directory>/nsh/embed/{ios,android}`. The crate:
+  - depends on this checkout's platform crates and `nsh-base`, by path or by git at the checkout's commit, with the
+    platform crate's default features as the official runtime has them (the tasks add `embed` and `dev`). The tasks
+    refuse any other source among what the crate builds with (the rest of its workspace does not count), and with
+    git, uncommitted changes to the Swift module or Java runtime they pack. A dependency built on a released NSH crate
+    (a Rust nshm) gets this checkout's through `[patch.crates-io]` in the app's workspace, as this workspace does;
+  - calls `ui_sets!` once, the same on both platforms: `nsh_platform_ios::ui_sets!` on iOS (`ios-embed` enables the
+    feature that serves the sets itself, so the app's other iOS builds linking `nsh-platform-ios` are unaffected),
+    `nsh::ui_sets!` (`nsh-platform-android`) on Android, where its library, of any name and crate type, is built as a
+    `cdylib` and packed as `libnsh.so`;
+  - passes `nsh/base` and its own sets: `ui_sets!(vec![nsh_base::registry(), app_ui::registry()])`.
+
+  Its lock decides third-party versions, and the tasks build with `--locked`. To keep them the official runtime's,
+  copy this checkout's `Cargo.lock` into the app's workspace and let Cargo update it once without `--locked`
+  (`cargo update --workspace`: it adds the app's own crates and keeps the other versions). The sets are read each
+  time an engine starts (a Rust host's `set_ui_sets` still wins over them), and also make the host profile signed
+  packages are checked against. The tasks check the built library for the C ABI or `JNI_OnLoad` and the crate's sets
+  before packing it. Packages import the sets as an app with `"rust"` in `nsh.json` does, built with an `nsh` that
+  can describe them.
 
 ## GPUI and GPUI Kit apps
 
@@ -444,7 +559,8 @@ NSH draws (`src/layers.rs`).
   (`nsh_engine::support_dir()`) on the desktops, where `AppOptions::data_dir` names one app's directory instead (the
   release runners set it from `nsh.json` `dataDir`, the development hosts from `--data-dir`), `Application Support/nsh` on iOS,
   `filesDir/nsh` on Android. `AppOptions::storage`, `NshAppView.storageDirectory` and `NshView.setStorageDirectory`
-  override one app's place from the next load. `nsh_core::prelude::data_dir()` reads the same engine data
+  override one app's place from the next load. A `StorageBackend` of the host's own whose `write` returns before the
+  change is kept implements `flush` as well: TS promises wait for it. `nsh_core::prelude::data_dir()` reads the same engine data
   directory as `process.dataDir` from the reactive runtime.
 - **Native extension files.** The engine resolves `nsh_core::data_dir()` and `nsh_core::cache_dir()` before
   evaluating app code and carries them in the per-engine context. The data path agrees with
@@ -462,6 +578,10 @@ NSH draws (`src/layers.rs`).
   ones, other code's) never reach `press`; they go to the native handler of `set_foreign_handler`. On Android,
   `NshView.handleNotificationIntent` hands an intent without NSH's mark that may be another notification's press to
   `nsh::notifications::set_foreign_handler`'s handler in the same way.
+- **Media session.** System media controls (`nsh`'s `MediaSession`: Now Playing, SMTC, MPRIS, Android `MediaSession` +
+  `Notification.MediaStyle`, `navigator.mediaSession`) are process- or page-wide, so embedded views keep
+  `Environment::media_session` `false` while standalone hosts (`run_app`, `AppActivity`, `DevActivity`, top-level web
+  pages) turn it on: an embedded surface never claims its host app's media session.
 - **Caches.** An app's caches (today the images it downloads, `nsh_core::image::DiskCache`) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
   `CacheLocation` (`System`, `Dir`, `Off`) and a `CachePolicy` per kind (`Default`, `MaxSize(ByteSize)`, `Off`),
@@ -481,6 +601,9 @@ NSH draws (`src/layers.rs`).
   key. The embedding app's `on_error` keeps hearing the app's errors next to the overlay; connecting again replaces
   the session. `dev` keeps the optional parts the app's build chose ([features.md](features.md)), so an app
   importing a part its release leaves out fails here as it would there. `crates/gpui/nsh-platform-gpui/examples/embed.rs` takes a dev server's URL.
+  AppKit, Win32 and GTK have the same `AppView::connect_dev_server(url)` (taking `self: &Rc<Self>`), over the
+  `dev::start` their host binaries (`nsh-*-host`) use: the surface's error handler becomes the overlay's (these
+  views have no `on_error`), and logs reach the terminal once the embedding app called `dev::init_logging`.
 - **Errors.** `AppView::on_app_error` hears every error of the app (also logged) as an `AppError` (`nsh_engine`,
   re-exported): its `kind` (`Load`: the bundle did not start; `Uncaught`: an exception escaped a callback, the app goes
   on; `Stopped`: the VM was stopped, reported once; `HotUpdate`; `Asset`), `is_fatal()` (`Load` or `Stopped`: no JS
@@ -488,8 +611,14 @@ NSH draws (`src/layers.rs`).
   mapped to the sources when the bundle has a source map), and the signed `package` it came from (`PackageInfo`: id,
   name, version, build, SHA-256; `Bundle::package`, set by `Bundle::from_package`). `AppView::on_error` is the same
   handler with the error's text. The engine reports them through `MountSink::report`, whose default calls
-  `MountSink::report_error` with the text, so the other platforms' text callbacks (`NshAppView.onError`,
-  `NshView.ErrorListener`) are unchanged.
+  `MountSink::report_error` with the text. The iOS and Android SDKs pass the kind, the message and the stack on:
+  Swift `NshAppView.onAppError` (`NshAppError`, over `nsh_app_set_app_error_handler` and the iOS
+  `AppView::on_app_error`) and Java `NshView.setAppErrorListener` (`NshAppError`). There the text callbacks
+  (`NshAppView.onError`, `AppView::set_error_handler`, `NshView.ErrorListener`) are handlers of their own: with both
+  set, both hear each error, the text one first. What the SDK reports itself (a bundle it cannot read, an engine that
+  could not be made, a package run twice on iOS) is `Load`. On Android an engine that could not be made reaches the
+  typed listener only. The kind crosses as an integer: `app_error_kind` in `embed.rs` with `NSH_APP_ERROR_*` in
+  `nsh.h`, and in `host.rs` with the constants of `NshAppError.java`; a new `AppErrorKind` is added to both.
 
 ## TestFlight uploads
 

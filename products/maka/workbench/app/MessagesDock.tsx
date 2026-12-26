@@ -21,7 +21,7 @@ import { Button, textTooltip } from './ui';
 import { errorText, message as uiMessage, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { keymap } from 'nsh';
 import { Clipboard } from 'nsh';
 import { platform } from 'nsh';
@@ -34,6 +34,7 @@ import type {
   ComposerSendStatus,
   ComposerSession,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { queueOrder, visibleQueuedEntries, type QueueMove } from './queueOrder';
 import { PendingMessage } from './PendingMessage';
 import {
   C,
@@ -96,17 +97,9 @@ export function createMessagesDock(
 ) {
   const queue = session.queue;
   const connected = session.connected;
+  const order = computed(() => queueOrder(queue.snapshot()));
   const sends = computed(() => session.sends());
-  const items = computed(
-    () =>
-      queue
-        .snapshot()
-        ?.entries.filter(
-          (row) =>
-            (row.kind === 'followup' || row.kind === 'held') &&
-            row.origin?.kind !== 'session_completion',
-        ) ?? [],
-  );
+  const items = computed(() => visibleQueuedEntries(queue.snapshot()));
   type Message =
     | { kind: 'send'; id: string; status: ComposerSendStatus }
     | { kind: 'queued'; id: string; entry: ReturnType<typeof items>[number] };
@@ -154,10 +147,7 @@ export function createMessagesDock(
     editing()
       ? uiMessage('This message is no longer queued. Your edit is kept.')
       : uiMessage('This message is no longer queued.');
-  const change = async (
-    expectedRevision: number,
-    edit: Exclude<AgentQueueAction, { kind: 'reorder' }>,
-  ) => {
+  const change = async (expectedRevision: number, edit: AgentQueueAction) => {
     if (!alive || !connected() || busy()) return false;
     const promoting = edit.kind === 'promote' ? edit.messageId : undefined;
     if (expectedRevision !== revision()) {
@@ -214,6 +204,12 @@ export function createMessagesDock(
       if (alive) busy.set(null);
     }
     return null;
+  };
+  const move = (request: QueueMove) => {
+    if (!alive || !connected() || busy() || editing()) return;
+    const action = order().move(request);
+    if (!action) return setError(changedMessage());
+    void change(request.revision, action);
   };
   const act = async (request: RowAction) => {
     if (!alive || !connected() || request.sessionId !== queue.sessionId || busy()) return;
@@ -378,6 +374,32 @@ export function createMessagesDock(
                 {(row) => {
                   const number = () =>
                     items().findIndex((item) => item.messageId === row().messageId) + 1;
+                  const moveButton = (direction: -1 | 1) => (
+                    <Button
+                      accessibilityLabel={
+                        direction < 0
+                          ? tr('Move {name} up', { name: row().preview || number() })
+                          : tr('Move {name} down', { name: row().preview || number() })
+                      }
+                      tooltip={textTooltip(() => (direction < 0 ? tr('Move up') : tr('Move down')))}
+                      disabled={
+                        !connected() ||
+                        busy() !== null ||
+                        editing() !== null ||
+                        !order().canMove(row().messageId, direction)
+                      }
+                      disabledStyle={{ opacity: 0.4 }}
+                      onPress={inputAction(move, {
+                        messageId: row().messageId,
+                        direction,
+                        revision: revision(),
+                      })}
+                      style={actionStyle()}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Icon name={direction < 0 ? 'up' : 'down'} color={C.muted} />
+                    </Button>
+                  );
                   const request = (kind: RowAction['kind']): RowAction => ({
                     sessionId: queue.sessionId,
                     revision: revision(),
@@ -403,6 +425,15 @@ export function createMessagesDock(
                       >
                         {row().preview}
                       </Text>
+                      <If
+                        when={
+                          order().canMove(row().messageId, -1) ||
+                          order().canMove(row().messageId, 1)
+                        }
+                      >
+                        {moveButton(-1)}
+                        {moveButton(1)}
+                      </If>
                       <Button
                         accessibilityLabel={tr('Edit queued message {number}', {
                           number: number(),

@@ -29,6 +29,11 @@ on:
       - "crates/nsh-platform-windows/**"
       - "crates/nsh-testing/**"
       - "crates/nsh-base/**"
+      - "crates/nsh-extra/**"
+      - "crates/nsh-platform-android/**"
+      - "crates/nsh-platform-apple/**"
+      - "crates/nsh-platform-ios/**"
+      - "crates/nsh-platform-macos/**"
       - "crates/nsh-windows-app/**"
       - "crates/nsh-windows-host/**"
       - "crates/xtask/**"
@@ -49,7 +54,8 @@ permissions:
 
 concurrency:
   group: windows-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Main's runs finish: with hours of queue, each would cancel the last.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # CI builds each crate once: no incremental state and no debug info
@@ -77,13 +83,22 @@ jobs:
     environment:
       name: ci-debounce
       deployment: false
+    # One job for everything Windows: the lints, the unit tests, the tests in
+    # windows and the gnullvm runner need the same command line and
+    # dependencies, which jobs of their own each built again
+    # (docs/dev/workflow.md "CI"). The tests in windows and gnullvm's run
+    # even when an earlier step failed.
     runs-on: windows-latest
+    # Without a cache: a new lockfile or compiler builds every dependency.
+    timeout-minutes: 180
     env:
       # QuickJS is C: bindgen needs libclang, which the image's LLVM has.
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
       # rustc can overflow its default stack on the `windows` crate's
       # bindings (STATUS_STACK_BUFFER_OVERRUN).
       RUST_MIN_STACK: "268435456"
+      LLVM_MINGW_VERSION: "20261117"
+      LLVM_MINGW: llvm-mingw-20261117-ucrt-x86_64
     steps:
       - uses: actions/checkout@v6
 
@@ -91,13 +106,20 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-pc-windows-gnullvm
 
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
       - name: Cargo
+        id: cargo
         uses: ./.github/actions/cargo
         with:
           cache: windows
+          # And this file: a cache is saved once, and holds what the job
+          # built then.
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/windows.yml
 
       # Cargo retries oversized compiler commands with an argument file when
       # it receives the Windows launch error directly from starting rustc.
@@ -122,65 +144,33 @@ jobs:
 
       # Tests need no display: they open no window.
       - name: Test
+        id: test
         run: cargo test -p nsh-platform-windows -p nsh-windows-host -p nsh-windows-app -p nsh-cli -p nsh-dev -p xtask
 
-      # The apps with Rust crates build a host of their own from the
-      # workspace the steps above built, so they stay in this job.
+      # The tests above linked it already, for the ones that run it
+      # (`crates/nsh-cli/tests`): with other packages or none of the tests'
+      # features, Cargo would build NSH's crates again.
+      - name: Take the command line the tests built
+        id: cli
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        shell: bash
+        run: '[[ -x target/debug/nsh.exe ]] || cargo build -p nsh-cli'
+
+      # The apps with Rust crates build a host of their own.
       - name: Run the Rust examples' tests in Win32 windows
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         shell: bash
         run: |
-          cargo build -p nsh-cli
           run() { ./target/debug/nsh test "$@" --target windows; }
           run examples/rust-exports/App.test.tsx
           run examples/gallery-rs/App.test.tsx
 
-  # The TSX examples' tests in Win32 windows, with the platform's input
-  # (`nsh test --target windows`): those a real platform runs (real time).
-  # The job of its own takes the build these need, and runs it beside the
-  # lints and unit tests above.
-  examples:
-    needs: changed
-    # Nothing for drafts or a pull request being closed, nor for a scheduled
-    # run when main has not changed since the last one.
-    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
-    # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
-    # push cancels this run before it takes one.
-    environment:
-      name: ci-debounce
-      deployment: false
-    runs-on: windows-latest
-    env:
-      # QuickJS is C: bindgen needs libclang, which the image's LLVM has.
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      # rustc can overflow its default stack on the `windows` crate's
-      # bindings (STATUS_STACK_BUFFER_OVERRUN).
-      RUST_MIN_STACK: "268435456"
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      # huacnlee/cargo, and the dependencies' builds: main's runs save
-      # them, pull requests restore them.
-      - name: Cargo
-        uses: ./.github/actions/cargo
-        with:
-          cache: windows
-
-      # Cargo retries oversized compiler commands with an argument file when
-      # it receives the Windows launch error directly from starting rustc.
-      - name: Use the toolchain compiler directly
-        shell: pwsh
-        run: |
-          $rustc = rustup which rustc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "RUSTC=$rustc" >> $env:GITHUB_ENV
-
+      # The TSX examples' tests in Win32 windows, with the platform's input
+      # (`nsh test --target windows`): those a real platform runs (real time).
       - name: Run the examples' tests in Win32 windows
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         shell: bash
         run: |
-          cargo build -p nsh-cli
           run() { ./target/debug/nsh test "$@" --target windows; }
           run examples/counter
           for file in clock-pause combobox-click context-menu copy-selection-windows device dock form gestures hover keymap-defaults links navigation network photos resizable shortcuts storage timers; do
@@ -188,46 +178,44 @@ jobs:
           done
           run examples/gallery/tests/environment.test.tsx --filter appearance
 
-  # The release runner on x86_64-pc-windows-gnullvm (#1644): linked again by
-  # `nsh package` from its link kit with only the parts an app imports, with
-  # rust-lld and the mingw-w64 runtime alone (no Visual Studio). Builds it,
-  # runs `nsh/base`'s tests there, and packages the counter from the kit.
-  gnullvm:
-    needs: changed
-    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
-    environment:
-      name: ci-debounce
-      deployment: false
-    runs-on: windows-latest
-    env:
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      RUST_MIN_STACK: "268435456"
-      LLVM_MINGW_VERSION: "20261117"
-      LLVM_MINGW: llvm-mingw-20261117-ucrt-x86_64
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnullvm
-
-      - name: Cargo
-        uses: ./.github/actions/cargo
-        with:
-          cache: windows-gnullvm
-
-      - name: Use the toolchain compiler directly
-        shell: pwsh
+      # The same host with its windows cloaked: input, menus, the system's
+      # dialogs and screenshots work as in shown windows.
+      - name: Run tests in Win32 windows off the screen
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
+        shell: bash
         run: |
-          $rustc = rustup which rustc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "RUSTC=$rustc" >> $env:GITHUB_ENV
+          run() { ./target/debug/nsh test "$@" --target windows --headless; }
+          run examples/counter
+          for file in context-menu hover keymap-defaults navigation storage; do
+            run "examples/gallery/tests/$file.test.tsx"
+          done
 
+      # The steps below build NSH's crates twice more. A pull request that
+      # changes the lockfile also builds dependencies next to the ones it
+      # restored, and the disk ran out in the last step. Nothing below reads
+      # the builds of the crates above: the command line itself is in the
+      # checkout's `target`. The dependencies' builds stay, for the cache.
+      - name: Remove the builds the next steps do not use
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
+        shell: bash
+        run: |
+          df -h || true
+          targets="$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}")/targets"
+          find "$targets" -mindepth 1 -maxdepth 1 ! -name shared-deps -exec rm -rf {} + ||
+            echo "::warning::Some builds could not be removed; the disk may run out below."
+          df -h || true
+
+      # The release runner on x86_64-pc-windows-gnullvm (#1644): linked again
+      # by `nsh package` from its link kit with only the parts an app imports,
+      # with rust-lld and the mingw-w64 runtime alone (no Visual Studio).
+      # Builds it, runs `nsh/base`'s tests there, and packages the counter
+      # from the kit. Last: mingw's tools go first on the PATH.
       # The C code (QuickJS, zstd, ring) and the runner's link need a mingw
       # toolchain; bindgen's libclang rejects the gnullvm triple, so it is
       # given mingw's.
       - name: Set up llvm-mingw
+        id: mingw
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
         shell: bash
         run: |
           curl -sSfL -o "$RUNNER_TEMP/llvm-mingw.zip" \
@@ -241,13 +229,23 @@ jobs:
             echo "CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang"
             echo "CXX_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang++"
             echo "AR_x86_64_pc_windows_gnullvm=llvm-ar"
+            # llvm-mingw defaults to _WIN32_WINNT 0x601 (Windows 7), which hides
+            # Windows 8+ APIs such as SystemTimeToTzSpecificLocalTimeEx that
+            # QuickJS (quickjs-jit 0.15.2) calls.
+            echo "CFLAGS_x86_64_pc_windows_gnullvm=-D_WIN32_WINNT=0x0A00"
             echo "BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm=--target=x86_64-w64-mingw32 -isystem $m/include"
           } >> "$GITHUB_ENV"
 
-      - name: Test nsh/base
+      # Optimized: its tests run longer than they compile.
+      - name: Test nsh/base on gnullvm
+        if: ${{ !cancelled() && steps.mingw.outcome == 'success' }}
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: "1"
         run: cargo test -p nsh-base --target x86_64-pc-windows-gnullvm
 
       - name: Package the counter from the runner's link kit
+        id: package
+        if: ${{ !cancelled() && steps.mingw.outcome == 'success' && steps.cli.outcome == 'success' }}
         shell: bash
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
@@ -259,9 +257,21 @@ jobs:
           mkdir -p "$rt"
           cp target/x86_64-pc-windows-gnullvm/release/nsh-windows-app.exe "$rt/"
           node crates/nsh-windows-app/script/link-kit.js "$RUNNER_TEMP/linkargs.txt" "$rt/nsh-windows-app.link"
-          cargo build -p nsh-cli
           NSH_RUNTIME="$RUNNER_TEMP/runtime" ./target/debug/nsh package examples/counter --target windows -o "$RUNNER_TEMP/out" -v
           full=$(stat -c %s "$rt/nsh-windows-app.exe")
           app=$(stat -c %s "$RUNNER_TEMP"/out/*/*.exe)
           echo "runner $full bytes, the counter's $app bytes"
           (( app < full * 9 / 10 ))
+
+      # The action saves them when the whole job succeeds. This does when only
+      # tests in windows failed: every step that builds dependencies ran, and
+      # a cache missing some would stay until its key changes.
+      - name: Save the dependencies' builds
+        if: ${{ failure() && github.ref == 'refs/heads/main' && steps.test.outcome == 'success' && steps.package.outcome == 'success' && steps.cargo.outputs.saved != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/git/db/
+            ~/.cargo/targets/shared-deps/
+          key: ${{ steps.cargo.outputs.key }}

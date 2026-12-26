@@ -1,7 +1,7 @@
 ---
 title: 开发服务器与调试
 description: 用 nsh run 和 nsh dev 运行 TSX 和 Rust 应用，连接模拟器、Android 模拟器和真机，并使用重新构建、模块热替换、日志、错误浮层和经 source map 映射的调用栈。
-order: 60
+order: 20
 group: tools
 ---
 
@@ -50,8 +50,9 @@ nsh dev App.tsx --server-only       # server only
 - **`windows`**（Windows）在一个 1200×800 的窗口中运行 Win32 开发宿主，行为相同；即使关闭控制台，宿主也不会比 `nsh run`
   活得更久。需要 Windows 10 1809 及以上（[Windows](./windows.md)）。
 - **`ios`** 将开发宿主安装到模拟器中，启动它并指向开发服务器，然后持续监听。模拟器与 Mac 共享网络，因此宿主通过
-  `127.0.0.1` 即可访问服务器。停止 `nsh run`（Ctrl-C）会关闭宿主，否则它会接入下一次会话。需要 Xcode。
-- **`android`** 安装开发宿主 APK（同样只在运行时有变化时才安装），执行 `adb reverse tcp:<port> tcp:<port>`，使设备
+  `127.0.0.1` 即可访问服务器；已配对的 iPhone 或 iPad（`--device`，用 `--sign` 和 `--profile` 签名）通过 Mac 的局域网地址访问，
+  Mac 没有局域网地址时，经 USB 线走设备的 CoreDevice 隧道访问。停止 `nsh run`（Ctrl-C）会关闭宿主，否则它会接入下一次会话。需要 Xcode。
+- **`android`** 安装开发宿主 APK（运行时或清单有变化时会重新构建），执行 `adb reverse tcp:<port> tcp:<port>`，使设备
   自己的 `127.0.0.1` 能访问到服务器，然后启动它。支持模拟器或 USB 连接的设备。需要 Android SDK（`ANDROID_HOME`）。
   `nsh run` 结束时（包括 Ctrl-C）会停止宿主并移除这条端口转发，因此该宿主不会接入下一次会话。
 
@@ -77,7 +78,7 @@ nsh dev App.tsx --server-only
 ```
 
 ```text
-✓ built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
+✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
   devices on this network: ws://192.168.1.20:8790/ws
 ```
@@ -138,11 +139,16 @@ TSX 的开发构建为每个源文件保留一个模块。保存时，NSH 重新
 - **只有你编辑过的组件会重新渲染。** 每个顶层组件（返回 JSX 的首字母大写函数）都被包裹在一个稳定的代理中。当它的代码
   （或它可能用到的、所在模块的其余代码）发生变化时，它的实例会用新代码重新渲染；代码没有变化的组件则保留其实例，以及
   其中的 signal 和状态。修改一个按钮的样式，屏幕会停留在原处，输入框文本和滚动位置都不变。
+- **正在输入的输入框保留焦点。** 它所在的组件重新渲染后，输入框仍有焦点，光标位置不变，手机上的键盘也不收起。
+  保存在组件外的 signal 里的文本同样保留。`Editor` 和 `RichEditor` 只保留焦点，不保留光标位置；在浏览器中，只有当浏览器
+  窗口处于活动状态时，输入框才会保留焦点。
 - **变化的模块会重新运行**，导入了变化模块且自身无法接收该更新的模块也会重新运行，一直到入口为止。因此模块级代码会
   重新运行，但下面这些会保留状态：
 - **顶层 signal 和导航栈保留状态。** 在模块顶层用 `signal(…)` 或 `createNavStack(…)` 创建的 `const`，只要初始化表达式不变，
   编辑后仍保留原值（导航栈保留它的页面）。想重新开始，就改一下初始化表达式（比如 `signal(0)` 改成 `signal(10)`）。
 - **顶层的 `context()` 对象保持同一身份**，只采用新的默认值，因此位于不同模块的 provider 和 consumer 依然能对应上。
+- **顶层的 `effect`、`computed` 和 `resource` 会重新创建。** 旧的 `effect` 在模块重新运行前结束。旧的 `computed` 和
+  `resource` 只有在还被读取时才继续运行，比如你没有编辑的组件还在用它。在 Web 上，旧的都会继续运行，直到你刷新页面。
 - **编辑入口时，应用保持挂载。** `mount(App)`（或 `mount(() => <App />)`）用同一个组件再次运行时，会保留已挂载的内容，
   只有你编辑过的组件重新渲染。如果编辑的是 `App` 本身，它会连同子组件一起重新渲染，子组件的状态从头开始。
   但模块顶层创建的导航器保留路由，已经 push 的页面不会退回。如果 `mount` 调用本身变了（换了组件或 props），应用会重新挂载。
@@ -226,7 +232,11 @@ Mac 应用还会把日志写到它的标准错误所指向的地方：启动它�
 运行时 Xcode 控制台也会显示，scheme 中设了 `OS_ACTIVITY_MODE=disable` 时也一样。
 
 Android 应用写入 logcat（`adb logcat -s nsh`），Windows 应用写入调试器输出（`OutputDebugString`，DebugView 和 Visual
-Studio 会显示），Linux 应用写入标准错误。
+Studio 会显示），Linux 应用写入标准错误。在 Android 上，Rust 代码 panic 时也会记录一条以 `panic:` 开头的错误，包含线程、位置和
+消息，应用装了自己的日志器时也一样。
+
+应用也可以自己收集这些日志：应用自己的 crate 在 `#[native_module]` 入口中安装的 `log` 日志器（`log::set_logger`）会取代 NSH 的日志器，
+并沿用它设置的级别，未捕获的异常和未处理的 Promise 拒绝也会交给它。macOS、iOS、Windows、Linux 和 Android 都支持。
 
 #### 桌面上的日志文件和级别
 
@@ -316,6 +326,29 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 `nsh build` 把 source map 写为 `bundle.js.map`；从文件夹加载 bundle 的嵌入式应用会从 bundle 旁边读取它，
 [签名包](./signed-packages.md)中也带有它，除非把它放在包旁边、再用 `nsh symbolicate` 映射（[已发布包的报错](./signed-packages.md#已发布包的报错)）。
 
+### 打包应用的报错
+
+`nsh package` 把 source map 写到包的旁边，不放进应用，所以你分发出去的应用里没有源码：
+
+```text
+✓ Wrote the source map to .nsh/out/Notes-macos.map (6.1 KB)
+```
+
+打包后的应用在日志里记录 bundle 中的位置，用 `nsh symbolicate` 换成源码位置，一段调用栈或整个日志文件都可以：
+
+```sh
+nsh symbolicate .nsh/out/Notes-macos.map app.log
+```
+
+```text
+2026-12-23T11:01:06.399Z ERROR js: uncaught exception: Error: boom
+    at a (App.tsx:4:3)
+```
+
+文件名是 `<Name>-<target>.map`，下次为同一目标运行 `nsh package` 时会被覆盖。source map 只对应同时生成的那次构建，
+请随每个发布版本各存一份；它包含应用的原始源码，上传安装包时不要一起上传。Rust 应用没有 bundle，不会生成；
+Web 也不生成，浏览器报告的是站点自身文件中的位置。
+
 ## 调试技巧
 
 - **编辑后没有任何更新**：查看终端是否有构建错误；宿主上的浮层也会显示它。
@@ -325,6 +358,8 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 - **某些操作很慢**：用 [`nsh test --trace`](./testing-and-trace.md) 以无界面方式复现，它会打印每一个原生视图操作；
   或者给 TSX 应用加上 `--trace` 运行。
 - **编辑器中出现类型错误**：`nsh run` 和 `nsh dev` 会保持 `.nsh/types` 为最新；参见[项目结构](./project-structure.md)。
+- **网页视图里的页面行为不对**：在 `nsh run` 和 `nsh dev` 中用网页引擎的开发者工具打开它（见[检查页面](./web-view-and-video.md#检查页面)）；
+  打包后的应用，页面不能被检查。
 
 ## 另请参阅
 

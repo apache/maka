@@ -277,7 +277,7 @@ before any default, so a dead key or an input method composes there as if the in
 types characters (`å`, and the U.S. layout's dead keys such as Option+E), so it moves with them. Space, which activates
 the focused button, and other keys are not captured, and `defaultPrevented` is set on the moved key. A chat screen puts it on the view holding a
 `selectable` transcript and the message `Input`, rather than focusing the input from `onKeyDown`, which runs after
-the platform already handled the key. Linux and macOS implement it today; other platforms treat it as `"none"`
+the platform already handled the key. Linux, macOS and Windows implement it today; other platforms treat it as `"none"`
 until they do.
 Inside the top overlay that closes on Escape (a `Popover`, a `Sheet`), a focused view whose rule, or an enabled
 ancestor's within that overlay, captures `escape` takes Escape before the overlay does: an editor in a popover
@@ -302,6 +302,22 @@ function Pad() {
 }
 ```
 
+### Input methods on custom views
+
+A focusable view that listens with `onTextInput` (`{ text }`; Rust `.on_text_input(..)`) takes text from an input method
+while it holds the keyboard focus. The backend activates its input context, places the candidate window at the view's
+top left where the platform supports positioning, delivers committed text — or characters a key types directly — as
+`onTextInput`, and reports the composition's start, changes and end (including cancellation on blur, view removal, or
+handler removal) as `onCompositionChange`, matching a focused `Input`. While composing, raw keys stay with the input
+method and do not reach `onKeyDown` or app keymap bindings. Without an `onTextInput` listener, a focusable view opens
+no composition, so stray typing stays inert.
+
+```tsx
+<View focusable onTextInput={(e) => jumpTo(e.text)} onKeyDown={(e) => move(e.key)}>
+  <Text>Type a name</Text>
+</View>
+```
+
 The Rust API is also exercised by the Linux-desktop headless driver; Rust UI sets can expose app-specific
 components and events to TSX. Input sources differ: a terminal that reports only strokes (legacy terminals) sends
 no synthetic releases, repeats or codes; a terminal speaking the kitty keyboard protocol reports releases and
@@ -312,7 +328,8 @@ DOM name) and `code` only from a real scan code, so a synthetic `adb shell input
 A `focusable` view takes the hardware keyboard's focus; Tab and Shift+Tab move between the stops and go to the
 embedding Android host at the first and last one, and while no view has the focus the first arrow key moves it to the
 first stop on screen. A `keymap` binding on that arrow keeps the key for the app, as does a `captureKeys` rule of a
-view that hears it. See `docs/dev/tooling.md` and each platform's development page
+view that hears it. On a page with nothing to focus the arrows scroll it, as do Space, Page Up, Page Down, Home and
+End. See `docs/dev/tooling.md` and each platform's development page
 for what its source reports.
 
 On iOS, a hardware keyboard reports `UIKey.characters` as `key` (its case and layout kept) and maps

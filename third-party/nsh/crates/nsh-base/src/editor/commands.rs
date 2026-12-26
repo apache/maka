@@ -291,12 +291,44 @@ fn visual_column(text: &str, tab: usize) -> usize {
     })
 }
 
+/// Whether the `close` after `inner` ends a comment that starts in `inner`,
+/// after another one has ended there, as in ` a */ x /* b `. Read from the
+/// end, so that a `close` that ends no comment (`"**/*.ts"`) does not count.
+fn ends_second_comment(inner: &str, open: &str, close: &str) -> bool {
+    let mut depth = 1;
+    let mut parts = inner.rsplit(close).peekable();
+    while let Some(part) = parts.next() {
+        let opens = part.matches(open).count();
+        if opens >= depth {
+            return parts.peek().is_some();
+        }
+        depth = depth - opens + 1;
+    }
+    false
+}
+
 /// Line breaks as the buffer keeps them (`\n`).
 fn normalize(text: &str) -> String {
     if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {
         text.to_owned()
+    }
+}
+
+/// Where a vertical move starts and the column goal it keeps. Extending
+/// keeps the head and goal; otherwise a selection collapses to its edge
+/// in the direction of travel and drops an old goal.
+fn vertical_origin(selection: Selection, select: bool, rows: isize) -> Selection {
+    if select || selection.is_empty() {
+        selection
+    } else {
+        let offset = if rows < 0 {
+            selection.start()
+        } else {
+            selection.end()
+        };
+        Selection::caret(offset)
     }
 }
 
@@ -712,8 +744,9 @@ impl Editing<'_> {
             .all()
             .iter()
             .map(|&s| {
+                let origin = vertical_origin(s, select, rows);
                 let (head, goal) =
-                    movement::vertical(self.buffer, self.layout, s.head, s.goal, rows);
+                    movement::vertical(self.buffer, self.layout, origin.head, origin.goal, rows);
                 let anchor = if select { s.anchor } else { head };
                 Selection {
                     anchor,
@@ -733,9 +766,11 @@ impl Editing<'_> {
             .all()
             .iter()
             .map(|&s| {
-                let (row, _) = self.layout.locate(self.buffer.clip(s.head));
+                let origin = vertical_origin(s, select, rows);
+                let (row, _) = self.layout.locate(self.buffer.clip(origin.head));
                 let by = self.layout.paged(row, rows) - row as isize;
-                let (head, goal) = movement::vertical(self.buffer, self.layout, s.head, s.goal, by);
+                let (head, goal) =
+                    movement::vertical(self.buffer, self.layout, origin.head, origin.goal, by);
                 let anchor = if select { s.anchor } else { head };
                 Selection {
                     anchor,
@@ -1237,7 +1272,7 @@ impl Editing<'_> {
     }
 
     /// Wraps the selection (a caret: its line's text) in `open` and `close`,
-    /// or unwraps it when it is wrapped.
+    /// or unwraps it when one comment wraps all of it.
     fn toggle_block_comment(&self, plan: &mut Plan, s: Selection, open: &str, close: &str) {
         let range = if s.is_empty() {
             let line = self.buffer.line_of(s.head);
@@ -1246,9 +1281,11 @@ impl Editing<'_> {
             s.range()
         };
         let text = self.buffer.slice(range.clone());
-        if text.len() >= open.len() + close.len() && text.starts_with(open) && text.ends_with(close)
-        {
-            let inner = &text[open.len()..text.len() - close.len()];
+        let inner = text
+            .strip_prefix(open)
+            .and_then(|text| text.strip_suffix(close))
+            .filter(|inner| !ends_second_comment(inner, open, close));
+        if let Some(inner) = inner {
             let lead = open.len() + usize::from(inner.starts_with(' '));
             let trail = close.len() + usize::from(inner.len() > 1 && inner.ends_with(' '));
             plan.edit(range.start..range.start + lead, "");
@@ -2091,6 +2128,259 @@ mod tests {
     }
 
     #[test]
+    fn vertical_moves_collapse_multiline_selections_in_travel_direction() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff";
+        let forward = Selection::new(6, 23);
+        let backward = Selection::new(23, 6);
+
+        for selection in [forward, backward] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Up { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 1,
+                    head: 1,
+                    goal: Some(px(10.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Down { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 28,
+                    head: 28,
+                    goal: Some(px(30.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_moves_discard_stale_goal_on_same_line_selections() {
+        let text = "0123456789\nabcdefghij\nABCDEFGHIJ";
+        let stale_goal = Some(px(80.0));
+
+        for selection in [
+            Selection {
+                anchor: 13,
+                head: 16,
+                goal: stale_goal,
+            },
+            Selection {
+                anchor: 16,
+                head: 13,
+                goal: stale_goal,
+            },
+        ] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Up { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 2,
+                    head: 2,
+                    goal: Some(px(20.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Down { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 27,
+                    head: 27,
+                    goal: Some(px(50.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_moves_clamp_selections_at_document_boundaries() {
+        let text = "abcd\nefgh\nijkl";
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::single(Selection::new(1, 7));
+        t.run(Command::Up { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[Selection {
+                anchor: 0,
+                head: 0,
+                goal: Some(px(10.0)),
+            }]
+        );
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::single(Selection::new(13, 7));
+        t.run(Command::Down { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[Selection {
+                anchor: 14,
+                head: 14,
+                goal: Some(px(30.0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn page_moves_collapse_selections_from_travel_direction() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh";
+        let forward = Selection::new(6, 28);
+        let backward = Selection::new(28, 6);
+
+        for selection in [forward, backward] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::PageUp { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 0,
+                    head: 0,
+                    goal: Some(px(10.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::PageDown { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 39,
+                    head: 39,
+                    goal: Some(px(30.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn shift_vertical_moves_extend_from_head_and_keep_goal() {
+        let text = "0123456789\n1234567890\nabcdefghij\nABCDEFGHIJ\nklmnopqrst\nuvwxyzABCD\nEFGHIJKLMN\nOPQRSTUVWX";
+        let goal = Some(px(60.0));
+        let forward = Selection {
+            anchor: 13,
+            head: 37,
+            goal,
+        };
+        let backward = Selection {
+            anchor: 37,
+            head: 13,
+            goal,
+        };
+
+        for (selection, command, expected) in [
+            (
+                forward,
+                Command::Up { select: true },
+                Selection {
+                    anchor: 13,
+                    head: 28,
+                    goal,
+                },
+            ),
+            (
+                forward,
+                Command::PageUp { select: true },
+                Selection {
+                    anchor: 13,
+                    head: 6,
+                    goal,
+                },
+            ),
+            (
+                backward,
+                Command::Down { select: true },
+                Selection {
+                    anchor: 37,
+                    head: 28,
+                    goal,
+                },
+            ),
+            (
+                backward,
+                Command::PageDown { select: true },
+                Selection {
+                    anchor: 37,
+                    head: 50,
+                    goal,
+                },
+            ),
+        ] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(command);
+            assert_eq!(t.selections.all(), &[expected]);
+        }
+    }
+
+    #[test]
+    fn vertical_moves_collapse_each_selection_and_merge_carets() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh";
+        let selections = vec![Selection::new(1, 17), Selection::new(36, 22)];
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(selections.clone(), 0);
+        t.run(Command::Up { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[
+                Selection {
+                    anchor: 0,
+                    head: 0,
+                    goal: Some(px(10.0)),
+                },
+                Selection {
+                    anchor: 17,
+                    head: 17,
+                    goal: Some(px(20.0)),
+                },
+            ]
+        );
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(selections, 0);
+        t.run(Command::Down { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[
+                Selection {
+                    anchor: 22,
+                    head: 22,
+                    goal: Some(px(20.0)),
+                },
+                Selection {
+                    anchor: 39,
+                    head: 39,
+                    goal: Some(px(10.0)),
+                },
+            ]
+        );
+
+        let text = "abcd\nefgh\nij\nkl";
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(vec![Selection::new(0, 2), Selection::new(5, 11)], 0);
+        t.run(Command::Up { select: false });
+        assert_eq!(t.selections.all(), &[Selection::caret(0)]);
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(vec![Selection::new(15, 13), Selection::new(13, 1)], 0);
+        t.run(Command::Down { select: false });
+        assert_eq!(t.selections.all(), &[Selection::caret(15)]);
+    }
+
+    #[test]
     fn matching_bracket_toggles_on_empty_pairs() {
         static WIDE_BRACKETS: LanguageConfig = LanguageConfig {
             name: "Wide",
@@ -2389,6 +2679,65 @@ mod tests {
 
         let mut t = Test::plain("aˇ");
         assert_eq!(t.run(Command::ToggleBlockComment), Outcome::Nothing);
+    }
+
+    /// Runs both commands that write block comments; HTML and CSS have no
+    /// line comment.
+    #[track_caller]
+    fn assert_block_comment(language: &str, marked: &str, expected: &str) {
+        for command in [Command::ToggleComment, Command::ToggleBlockComment] {
+            let mut t = Test::with(language::language(language), marked);
+            t.run(command);
+            assert_eq!(t.buffer.text(), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn toggle_block_comment_unwraps_one_comment() {
+        assert_block_comment("css", "«/* a */»", "a");
+        assert_block_comment("css", "/* a */ˇ", "a");
+        assert_block_comment("html", "«<!-- <p>\n</p> -->»", "<p>\n</p>");
+    }
+
+    #[test]
+    fn toggle_block_comment_wraps_text_between_two_comments() {
+        assert_block_comment("css", "«/* a */ x /* b */»", "/* /* a */ x /* b */ */");
+        assert_block_comment("css", "/* a */ x /* b */ˇ", "/* /* a */ x /* b */ */");
+        assert_block_comment(
+            "html",
+            "«<!-- a -->\n<p>x</p>\n<!-- b -->»",
+            "<!-- <!-- a -->\n<p>x</p>\n<!-- b --> -->",
+        );
+        // An opening delimiter inside the first comment.
+        assert_block_comment(
+            "css",
+            "«/* src/*.css */ x /* b */»",
+            "/* /* src/*.css */ x /* b */ */",
+        );
+        // The second comment has one in it.
+        let mut t = Test::rust("«/* a */ x /* b /* c */ d */»");
+        t.run(Command::ToggleBlockComment);
+        assert_eq!(t.buffer.text(), "/* /* a */ x /* b /* c */ d */ */");
+    }
+
+    #[test]
+    fn toggle_block_comment_twice_restores_the_text() {
+        for (language, text) in [
+            ("rust", "x /* a */ y"),
+            ("rust", "/* a */ x /* b */"),
+            // A closing delimiter that ends no comment.
+            ("typescript", r#"["**/*.ts", "**/*.tsx"]"#),
+            ("fsharp", "List.fold (*) 1 xs"),
+        ] {
+            let language = language::language(language);
+            let (open, close) = language.block_comment.unwrap();
+            let mut t = Test::with(language, &format!("«{text}»"));
+            t.run(Command::ToggleBlockComment);
+            assert_eq!(t.buffer.text(), format!("{open} {text} {close}"));
+            t.selections = Selections::new(vec![Selection::new(0, t.buffer.len())], 0);
+            t.run(Command::ToggleBlockComment);
+            assert_eq!(t.buffer.text(), text);
+        }
     }
 
     #[test]

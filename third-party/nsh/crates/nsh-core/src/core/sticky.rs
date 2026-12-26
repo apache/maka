@@ -22,7 +22,7 @@
 //! scrolls the other way keeps it in place. A zoomable scroll view does
 //! not pin sticky views.
 
-use super::{Core, Key, Kind, NO_KEY, list::StickyRange};
+use super::{Core, Key, NO_KEY, list::StickyRange};
 use crate::{animation::AnimationProp, text::TextEngine};
 
 impl<M: TextEngine> Core<M> {
@@ -43,6 +43,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.sticky_changed = true;
         if was != is {
+            self.invalidate_parent_column(key);
             self.sync_reclaim_self(key);
             self.restack(key);
         }
@@ -172,7 +173,7 @@ impl<M: TextEngine> Core<M> {
         let (block_start, block_end) = if parent == view {
             let v = &self.nodes[view as usize];
             let end = match (&v.list, v.scroll.as_ref().and_then(|s| s.content)) {
-                (Some(list), _) => list.content_len(),
+                (Some(list), _) => list.border_start + list.content_len(),
                 (None, Some(content)) => main(content.width.0, content.height.0),
                 (None, None) => f32::INFINITY,
             };
@@ -227,12 +228,10 @@ impl<M: TextEngine> Core<M> {
             if k == self.root || n.kind.is_root() {
                 return None;
             }
-            match n.kind {
-                Kind::Scroll => return Some((k, n.scroll.as_ref()?.horizontal)),
-                Kind::List if n.list.as_ref().is_some_and(|l| !l.parent) => {
-                    return Some((k, n.list.as_ref()?.horizontal));
-                }
-                _ => {}
+            if let Some(scroll) = &n.scroll
+                && n.list.as_ref().is_none_or(|l| !l.parent)
+            {
+                return (!scroll.behavior.zooms()).then_some((k, scroll.horizontal));
             }
             k = n.parent;
         }

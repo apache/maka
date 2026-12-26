@@ -41,8 +41,10 @@ thiserror.workspace = true
 tokio.workspace = true
 unicode-normalization = "0.1.26"
 uuid.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
+maka-capabilities = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

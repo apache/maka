@@ -317,6 +317,7 @@ export function createDingTalkSettingsStore(
     }
   };
 
+  let loadedOnce = false;
   const load = async (silent = false) => {
     if (!settings || disposed) {
       if (!disposed) loading.set(false);
@@ -335,6 +336,8 @@ export function createDingTalkSettingsStore(
       );
       accounts.set(own);
       installations.set(snap.installations ?? []);
+      loadedOnce = true;
+      if (!silent || errorKey() === 'error.loadFailed') errorKey.set(null);
       if (editingAccountId() && !own.some((a) => a.id === editingAccountId())) {
         resetForm();
       }
@@ -614,7 +617,8 @@ export function createDingTalkSettingsStore(
     mount() {
       mountedCount += 1;
       if (mountedCount === 1) {
-        void load(false);
+        if (loadedOnce) errorKey.set(null);
+        void load(loadedOnce);
         refreshTimer = setInterval(() => {
           if (!busy() && !disposed) void load(true);
         }, REFRESH_INTERVAL_MS);
@@ -637,10 +641,17 @@ export function attachDingTalkSettingsNavigation<Element>(
   input: SettingsPageInput<Element> | undefined,
   store: Pick<DingTalkSettingsStore, 'isDirty' | 'resetForm' | 'busy' | 'editingAccountId'>,
   title: () => string,
+  options?: {
+    onReset?: () => void;
+    back?: () => boolean;
+  },
 ) {
   const discard = createSettingsDiscard(
     () => store.isDirty(),
-    () => store.resetForm(),
+    () => {
+      store.resetForm();
+      options?.onReset?.();
+    },
   );
   const navigation: SettingsPageNavigation<Element> = {
     title,
@@ -652,8 +663,10 @@ export function attachDingTalkSettingsNavigation<Element>(
       if (discard.back()) return false;
       if (store.editingAccountId()) {
         store.resetForm();
+        options?.onReset?.();
         return false;
       }
+      if (options?.back?.()) return false;
       return true;
     },
   };

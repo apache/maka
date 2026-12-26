@@ -1,12 +1,22 @@
 // The JSX facade delegates node ownership, value reconciliation, prop
 // decoding and layout operations to Rust.
 const PLATFORM_PROPS = new Set(["ios", "android", "macos", "windows", "desktop", "web"]);
+// The props whose value is an element (`ELEMENT_PROPS` in nsh-js' `dom.rs`).
+// A function may give one (a development bundle's component is its hot
+// proxy's memo): followed as a bound prop. Reading one builds the element
+// (`tooltip={<Tooltip>…</Tooltip>}` is a getter in a props object), so what
+// reads a whole props object in one effect (a component's props, a list's, a
+// spread) leaves these to effects of their own (`bindElement`): read with
+// the others, the element would be built again each time any of them
+// changed, and a `Tooltip` on screen would go with the one replaced.
+export const FOLLOWED = new Set(["tooltip", "dragPreview"]);
 
 export function createDom(invoke, values, reactive, live, wake) {
   const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap(), platformKeys = new WeakMap();
+  const ownedNodes = new Map();
   let touches, measure, hot, platform, base;
   const prototype = Object.create(null);
-  for (const name of ["focus", "blur", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "commitComposition", "sendInput", "load", "seek", "captureFrame"]) {
+  for (const name of ["focus", "blur", "requestPointerLock", "exitPointerLock", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "postBinary", "insertText", "commitComposition", "sendInput", "load", "seek", "captureFrame"]) {
     prototype[name] = function (argument) { const id = values.nodeIds.get(this); if (id === undefined) throw new TypeError("nsh: not a node"); return call(314, [id, name, argument]); };
   }
   // A page's web view is an iframe whose document the app may not read:
@@ -28,16 +38,47 @@ export function createDom(invoke, values, reactive, live, wake) {
   prototype.measure = function () { return measure(this); };
   prototype.measureScrollPosition = function () { return measure(this, "scrollPosition"); };
   const finalizers = new FinalizationRegistry(id => {
-    if (live()) { invoke(307, [id]); values.nodes.delete(id); wake(); }
+    if (live() && !values.closed) { invoke(307, [id]); values.nodes.delete(id); wake(); }
   });
+  values.releaseNode = id => {
+    const target = values.nodes.get(id)?.deref();
+    values.nodes.delete(id);
+    if (target) {
+      finalizers.unregister(target);
+      handlers.delete(target);
+      heldProps.delete(target);
+      owners.delete(target);
+      platformKeys.delete(target);
+    }
+  };
   const node = (id, text = false) => {
     const existing = values.nodes.get(id)?.deref();
     if (existing) return existing;
     const value = Object.create(prototype);
     values.nodeIds.set(value, id);
-    owners.set(value, reactive.getOwner());
+    const owner = reactive.getOwner();
+    owners.set(value, owner);
     values.nodes.set(id, new WeakRef(value));
-    if (id !== 1) finalizers.register(value, id);
+    if (id !== 1) {
+      finalizers.register(value, id, value);
+      if (owner && typeof reactive.cleanup === "function") {
+        // Nodes created under a reactive owner (including a re-running
+        // renderEffect/memo) are marked disposed on cleanup and released once
+        // detached and the outermost call unwinds; caching and re-inserting
+        // such a node across batches is therefore rejected as a released node.
+        const key = values.accessorKey ? values.accessorKey(owner[0], owner[1]) : `${owner[0]}:${owner[1]}`;
+        let list = ownedNodes.get(key);
+        if (!list) {
+          list = [];
+          ownedNodes.set(key, list);
+          reactive.cleanup(() => {
+            ownedNodes.delete(key);
+            if (live() && !values.closed && list.length) { invoke(317, [list]); wake(); }
+          });
+        }
+        list.push(id);
+      }
+    }
     return value;
   };
   values.makeNode = node;
@@ -48,6 +89,12 @@ export function createDom(invoke, values, reactive, live, wake) {
     wake();
     return result;
   };
+  const inputs = new WeakSet();
+  const element = tag => {
+    const node = call(300, [tag]);
+    if (tag === "input") inputs.add(node);
+    return node;
+  };
   const ref = (target, node, name) => {
     if (values.signals.has(target)) { target.set(node); return true; }
     if (values.memos.has(target)) throw new TypeError("a ref cannot be a memo, which is read-only");
@@ -55,7 +102,9 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (typeof name === "string") throw new TypeError(`ref={${name}}: binding cannot be assigned and is neither a signal nor a function`);
     return false;
   };
-  const prop = (node, name, value) => {
+  // `bound`: the running effect sets it alone, and sets it again when what
+  // it reads changes.
+  const prop = (node, name, value, bound = false) => {
     if (name === "children") return;
     // A write of a name a platform prop set: the platform prop sets it
     // again even when unchanged (`platformProps` marks its own writes fresh).
@@ -64,10 +113,10 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (touches?.isProp(name)) { touches.set(node,name,value,owners.get(node)); return; }
     if (name === "panActivation") touches?.gate(node,value);
     if (name === "ref") { ref(value, node); return; }
-    // A `tooltip` given by a function (in a development bundle an app's
-    // component is its hot proxy's memo) follows what it gives, as QuickJS'
-    // renderer does (`followed` in nsh-js' `dom.rs`).
-    if (name === "tooltip" && typeof value === "function") { bindProp(node, name, value); return; }
+    // A `tooltip` or `dragPreview` given by a function (in a development
+    // bundle an app's component is its hot proxy's memo) follows what it
+    // gives, as QuickJS' renderer does (`followed` in nsh-js' `dom.rs`).
+    if (FOLLOWED.has(name) && typeof value === "function") { bindProp(node, name, value); return; }
     if (/^on[A-Z]/.test(name)) {
       let events = handlers.get(node);
       if (!events) handlers.set(node, events = new Map());
@@ -75,10 +124,12 @@ export function createDom(invoke, values, reactive, live, wake) {
       call(305, [node, name, typeof value === "function"]);
       return;
     }
-    // The browser's selection menu cannot take the app's items.
-    if (name === "selectionMenu") return;
+    // The browser keeps its own selection menu.
+    if (name === "contextMenu") return;
     if (PLATFORM_PROPS.has(name)) { platformProps(node, name, value); return; }
-    call(303, [node, name, value]);
+    // Rust sets an input's bound text again after a write that changes
+    // nothing, for which no effect runs (`Dom::edited` in `dom.rs`).
+    call(303, bound && name === "value" ? [node, name, value, true] : [node, name, value]);
     hold(node, name, value);
   };
   const hold = (node, name, value) => {
@@ -91,7 +142,7 @@ export function createDom(invoke, values, reactive, live, wake) {
   // had and this one has not unset; the other platforms' are ignored, as
   // QuickJS' renderer does (`platform_props` in nsh-js' `dom.rs`). An
   // unchanged key is set again only when it is a followed `tooltip`
-  // function or a base prop of the same name wrote over it.
+  // function (or `dragPreview`) or a base prop of the same name wrote over it.
   const platformProps = (node, name, value) => {
     const previous = heldProps.get(node)?.get(name);
     hold(node, name, value);
@@ -102,7 +153,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     const set = (key, value) => {
       const full = name === "windows" ? `windows.${key}` : key;
       const same = Object.hasOwn(old, key) && old[key] === value;
-      if (same && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+      if (same && keys.get(full) === false && !(FOLLOWED.has(key) && typeof value === "function")) return;
       prop(node, full, value);
       if (value === undefined) keys.delete(full); else keys.set(full, false);
     };
@@ -141,9 +192,12 @@ export function createDom(invoke, values, reactive, live, wake) {
   // As QuickJS's insert (Solid's insertExpression): a returned function gets
   // an effect of its own and each function of an array a memo of its own;
   // tracked by the outer effect, what they read would make the components again.
-  const insert = (parent, value, before = null) => {
+  const insertInto = (parent, value, before = null, clear = false) => {
     let previous = [];
     const show = value => { previous = call(308, [parent, value, previous, before]); };
+    if (clear && typeof reactive.cleanup === "function") {
+      reactive.cleanup(() => { if (live() && previous.length) show(null); });
+    }
     const run = value => {
       if (typeof value === "function") {
         value = value();
@@ -154,11 +208,12 @@ export function createDom(invoke, values, reactive, live, wake) {
     };
     reactive.renderEffect(() => run(value));
   };
+  const insert = (parent, value, before = null) => insertInto(parent, value, before, false);
   const append = (parent, child) => {
     if (values.nodeIds.has(child)) call(302, [parent, child, null]);
     else insert(parent, child);
   };
-  const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+  const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
   // A static subtree the compiler packed, `[tag, props, ...children]` (a
   // child a nested array or raw text), made node by node as `element`,
   // `prop`, `text` and `append` make it: QuickJS' renderer sends each
@@ -184,7 +239,8 @@ export function createDom(invoke, values, reactive, live, wake) {
   };
   const each = (source, render, key) => {
     const id = call(310, []);
-    reactive.cleanup(() => call(312, [id]));
+    let gone = false;
+    reactive.cleanup(() => { gone = true; call(312, [id]); });
     // A function a row renders (an `<If>` whose branch is an expression)
     // gets a memo under the row's root, as QuickJS' rows do
     // (`own_row_output` in nsh-js' `dom.rs`): called by the list's memo,
@@ -199,36 +255,91 @@ export function createDom(invoke, values, reactive, live, wake) {
     };
     return reactive.computed(() => {
       const items = source();
+      // Reading the items may let the rows go: in a list's cell, the row read brings the list up to date,
+      // which may dispose the cell while this runs. No one takes what this gives then.
+      if (gone) return [];
       return reactive.untracked(() => call(311, [id, items, factory, key]));
     });
   };
-  const merge = (...sources) => new Proxy(Object.create(null), {
-    get(_, name) {
-      for (let i = sources.length - 1; i >= 0; i--) {
-        const source = typeof sources[i] === "function" ? sources[i]() : sources[i];
-        if (source && name in source) return source[name];
-      }
-    },
-    // `"children" in props` (components with a children slot) asks the
-    // sources, not the empty target.
-    has(_, name) {
-      return sources.some(source => {
-        const value = typeof source === "function" ? source() : source;
-        return value != null && name in value;
-      });
-    },
-    ownKeys() { return [...new Set(sources.flatMap(source => Reflect.ownKeys((typeof source === "function" ? source() : source) ?? {})))]; },
-    getOwnPropertyDescriptor(_, name) { return { enumerable: true, configurable: true }; },
-  });
-  // A spread that changes (`{...props()}`) is a function returning the
-  // props: called in the effect, which follows what it reads.
-  const spread = (node, source) => {
+  // The object a spread's source gives: itself, or what a function (a spread
+  // that changes, `{...props()}`) returns. What is no object (`{...undefined}`,
+  // `{...(on && props)}`) gives none.
+  const object = value => typeof value === "object" && value !== null ? value : undefined;
+  const given = source => object(typeof source === "function" ? source() : source);
+  // The same for merged props, which call a function for each prop that is read.
+  const givenOne = source => object(typeof source === "function" ? reactive.sharedReads(source) : source);
+  // The source whose `name` the merged props have: the last that has one.
+  const sourceOf = (sources, name) => {
+    for (let i = sources.length - 1; i >= 0; i--) {
+      const source = givenOne(sources[i]);
+      if (source !== undefined && name in source) return source;
+    }
+  };
+  // Props read from `sources` on every access. What is assigned to them goes
+  // over what the sources give, which stay as they are: a component's
+  // `ref={props.x}` assigns the element to an `x` no one passed, as to the
+  // copy nsh-js makes (`merge_copy`).
+  const merge = (...sources) => {
+    const assigned = Object.create(null);
+    const props = new Proxy(assigned, {
+      get: (_, name) => sourceOf(sources, name)?.[name],
+      // `"children" in props` (components with a children slot) asks the
+      // sources, not the target.
+      has: (_, name) => sourceOf(sources, name) !== undefined,
+      ownKeys: () => [...new Set(sources.flatMap(source => Reflect.ownKeys(givenOne(source) ?? {})))],
+      getOwnPropertyDescriptor(_, name) {
+        const source = sourceOf(sources, name);
+        const property = source && Object.getOwnPropertyDescriptor(source, name);
+        return property && { ...property, configurable: true };
+      },
+      set(_, name, value, receiver) {
+        const source = sourceOf(sources, name);
+        const property = source && Object.getOwnPropertyDescriptor(source, name);
+        // Its setter takes the value; a getter alone refuses it.
+        if (property && !("value" in property)) return Reflect.set(source, name, value);
+        if (sources.at(-1) !== assigned) sources.push(assigned);
+        // An object made from the props takes the value itself.
+        return Reflect.set(assigned, name, value, receiver === props ? assigned : receiver);
+      },
+    });
+    return props;
+  };
+  // Has element prop `name` of `node` follow `props`' in an effect of its own,
+  // which owns the element it reads: once (`bound` has the names the calling
+  // effect did so for), the first time `props` have it (they may gain it
+  // later: `{...props()}`). The new effect is the view's owner's, not the
+  // calling one's: that one runs again for the other props, which must leave
+  // the element as it is.
+  const bindElement = (bound, node, name, props, read = () => props[name]) => {
+    if (bound.has(name) || !(name in props)) return;
+    bound.add(name);
+    reactive.runWithOwner(owners.get(node), () => bindProp(node, name, read));
+  };
+  // A function's props are read in the effect, which follows what it reads.
+  // `skip` has as keys the attributes written after the spread (the compiler
+  // passes them), which win over it: they are left out, or a run after theirs
+  // would set the spread's values over them.
+  const spread = (node, source, skip = {}) => {
     let keys = [];
+    const bound = new Set();
+    // An element is left to an effect of its own. Not one a function gives as
+    // a plain value: that is of this call of it, as the handlers beside it
+    // are, and the effect would call it again.
+    const apart = (props, key) => FOLLOWED.has(key) && (typeof source !== "function" || bound.has(key) || Object.getOwnPropertyDescriptor(props, key)?.get !== undefined);
     reactive.renderEffect(() => {
-      const props = typeof source === "function" ? source() ?? {} : source;
-      const next = Object.keys(props);
-      for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
-      for (const key of next) prop(node, key, props[key]);
+      const props = given(source) ?? {};
+      const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
+      // The effect of an element that is gone reads that it is.
+      for (const key of keys) if (!next.includes(key) && !bound.has(key)) prop(node, key, undefined);
+      for (const key of next) {
+        // `children` builds the content, which the element's own children render.
+        if (key === "children") continue;
+        // An input's text is followed by itself: set with the other props, it
+        // would go over what the user types whenever one of them changed.
+        if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
+        else if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
+        else prop(node, key, props[key]);
+      }
       keys = next;
     });
   };
@@ -242,13 +353,16 @@ export function createDom(invoke, values, reactive, live, wake) {
     // player started (`player.baseURL`), not the realm's document's.
     setBase(value) { base = value; },
     rootProp: (name, value) => prop(root, name, value),
+    rootCommand: name => call(314, [values.nodeIds.get(root), name]),
     listen(node, name, value) {
       let events = handlers.get(node);
       if (!events) handlers.set(node, events = new Map());
       if (typeof value === "function") events.set(name, value); else events.delete(name);
       call(309, [node, name, typeof value === "function"]);
     },
-    rt: { element: tag => call(300, [tag]), text: value => call(301, [String(value)]),
+    takesElement: name => FOLLOWED.has(name),
+    bindElement,
+    rt: { element, text: value => call(301, [String(value)]),
       prop, bindProp, insert, append, component, cond, each, merge, spread,
       metaUrl: path => new URL(path, base ?? document.baseURI).href,
       assetUrl: (uri, base) => {
@@ -276,7 +390,7 @@ export function createDom(invoke, values, reactive, live, wake) {
         release?.();
       };
       const input = props !== null && (typeof props === "object" || typeof props === "function") ? props : {};
-      reactive.root(release => { stop = release; dispose = unmount; insert(root, component(App, input)); });
+      reactive.root(release => { stop = release; dispose = unmount; insertInto(root, component(App, input), null, true); });
       hot?.rendered(App, unmount);
       return unmount;
     },
@@ -284,7 +398,7 @@ export function createDom(invoke, values, reactive, live, wake) {
       if (name === "onTouch" && touches) return touches.dispatch(payload);
       const target = values.nodes.get(id)?.deref();
       const handler = target && handlers.get(target)?.get(name);
-      if (handler) reactive.batch(() => reactive.runWithOwner(owners.get(target), () => reactive.untracked(() => reactive.protect(() => handler(payload)))));
+      if (handler) reactive.batch(() => reactive.listen(owners.get(target), () => handler(payload)));
     },
     dispose() { const stop = dispose; dispose = null; stop?.(); },
   };

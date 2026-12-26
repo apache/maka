@@ -12,6 +12,11 @@ A video view plays a video file or stream with the platform's player: AVPlayer o
 Android. Playback is controlled with props (`paused`, `muted`, `rate`, …), so the player follows your state like any
 other view. Rust makes one with `video(url)`, TSX with `<Video>` from `nsh`.
 
+On iOS and Mac Catalyst, `src` also accepts a URL made by `URL.createObjectURL(blob)` in the same JS runtime.
+Set the Blob's video type (for example, `video/mp4` or `video/quicktime`). NSH prepares a temporary file for
+AVPlayer without an app file grant and removes it when the source changes or the player unmounts.
+Revoking the URL after setting `src` leaves that player able to seek, but a new load reports `onError`.
+
 ```tsx tabs
 import { signal, Text, Video, type VideoRef, View } from "nsh";
 
@@ -144,4 +149,6 @@ web; a relative path plays only on the web, as the page's.
 - On iOS, `audioSession="playback"` or `"mixWithOthers"` allows playback to continue in the background when the app's
   `Info.plist` includes `UIBackgroundModes: ["audio"]` (set through `ios.infoPlist` in `nsh.json` for packaged apps).
   Switching back to `"default"` restores the system's automatic background playback policy.
-- Android plays with MediaPlayer on a TextureView, with a MediaController for `controls`.
+- Android plays with MediaPlayer on a TextureView; `controls` shows NSH's own control bar, on a tap or for as long as
+  TalkBack is on. The screen stays on while a video plays. A video that is heard pauses when the headphones are
+  unplugged or a Bluetooth headset disconnects; it plays again when `paused` changes to `false`.

@@ -20,11 +20,9 @@
 //! Explicit source reads and one atomic publication into this Agent's history.
 use super::*;
 use maka_capabilities::call::Scope;
-use maka_event_log::{StoreError, root_store::DataWriter};
+use maka_event_log::{EventLog, StoreError, connection::Query, root_store::DataWriter};
 use maka_plugin_core::operation::{OperationOutcome, OperationResult, RecoveryRef};
-use maka_plugin_core::storage::Data;
-use maka_plugin_core::storage::Mutation;
-use maka_plugin_core::storage::Namespace;
+use maka_plugin_core::storage::{Data, Mutation, Namespace};
 use maka_session_import::{catalog, source};
 
 mod access;
@@ -32,49 +30,202 @@ mod capture;
 mod copy;
 mod history_source;
 mod preview;
+#[cfg(test)]
+mod tests;
 use access::SourceRead;
 
-#[derive(Clone, Copy)]
 enum Failure {
     Changed,
     Unavailable,
+    UnavailableDetail(String),
     Invalid,
+    InvalidDetail(String),
     Unknown,
+}
+fn sanitize_detail(value: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut remaining = 160usize;
+    for word in value.split_whitespace() {
+        if word.chars().any(char::is_control) {
+            continue;
+        }
+        if !output.is_empty() {
+            if remaining <= 1 {
+                break;
+            }
+            output.push(' ');
+            remaining -= 1;
+        }
+        for ch in word.chars().take(remaining) {
+            output.push(ch);
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    (!output.is_empty()).then_some(output)
+}
+pub(super) fn safe_source_detail(error: &maka_session_import::Error) -> Option<String> {
+    use maka_capabilities::filesystem::ReadError;
+    use maka_session_import::Error;
+    match error {
+        Error::Invalid(reason) => sanitize_detail(reason),
+        Error::Unsupported(_) => Some("Unsupported source record or content block".into()),
+        Error::Decode { line, .. } => Some(format!("Invalid JSONL record at line {line}")),
+        Error::Encoding(_) => Some("Source media base64 payload could not be decoded".into()),
+        Error::Json(_) => Some("Source JSON payload could not be decoded".into()),
+        Error::Read(ReadError::Io(io)) => match io.kind() {
+            std::io::ErrorKind::NotFound => Some("Source file was not found".into()),
+            std::io::ErrorKind::PermissionDenied => {
+                Some("Permission denied while reading the source file".into())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 impl From<maka_session_import::Error> for Failure {
     fn from(error: maka_session_import::Error) -> Self {
+        tracing::warn!(
+            stage = "session_import_source",
+            error = ?error,
+            "Source import read failed"
+        );
+        Self::classify_source_error(error)
+    }
+}
+impl Failure {
+    pub(super) fn from_source_error(
+        error: maka_session_import::Error,
+        source_id: Uuid,
+        adapter: &'static str,
+        session_id: Option<&str>,
+        path: Option<&str>,
+    ) -> Self {
+        tracing::warn!(
+            stage = "session_import_source",
+            source_id = %source_id,
+            adapter,
+            session_id = session_id.unwrap_or(""),
+            path = path.unwrap_or(""),
+            error = ?error,
+            "Source import read failed"
+        );
+        Self::classify_source_error(error)
+    }
+    fn classify_source_error(error: maka_session_import::Error) -> Self {
         use maka_session_import::Error;
-        tracing::warn!(stage = "session_import_source", error = ?error, "Source import read failed");
+        let detail = safe_source_detail(&error);
         match error {
+            Error::AttachmentChanged => Self::Changed,
             Error::Invalid(_)
             | Error::Decode { .. }
             | Error::Json(_)
             | Error::Encoding(_)
-            | Error::Unsupported(_) => Self::Invalid,
-            _ => Self::Unavailable,
+            | Error::Unsupported(_) => match detail {
+                Some(detail) => Self::InvalidDetail(detail),
+                None => Self::Invalid,
+            },
+            _ => match detail {
+                Some(detail) => Self::UnavailableDetail(detail),
+                None => Self::Unavailable,
+            },
         }
     }
-}
-impl Failure {
     fn page(self) -> ImportsPage {
         match self {
             Self::Changed => ImportsPage::Changed,
-            Self::Invalid => ImportsPage::Invalid,
-            Self::Unavailable | Self::Unknown => ImportsPage::Unavailable,
+            Self::Invalid => ImportsPage::Invalid { detail: None },
+            Self::InvalidDetail(detail) => ImportsPage::Invalid {
+                detail: Some(detail),
+            },
+            Self::Unavailable | Self::Unknown => ImportsPage::Unavailable { detail: None },
+            Self::UnavailableDetail(detail) => ImportsPage::Unavailable {
+                detail: Some(detail),
+            },
         }
     }
     fn result(self) -> Result<ImportResult, String> {
         Ok(match self {
             Self::Changed => ImportResult::Changed,
-            Self::Invalid => ImportResult::Invalid,
-            Self::Unavailable => ImportResult::Unavailable,
+            Self::Invalid | Self::InvalidDetail(_) => ImportResult::Invalid,
+            Self::Unavailable | Self::UnavailableDetail(_) => ImportResult::Unavailable,
             Self::Unknown => return Err("agent_import_unknown".into()),
         })
     }
 }
 struct Sources {
     revision: u64,
+    harness_revision: Option<u64>,
     sources: Vec<ImportSource>,
+}
+
+struct ReadSources(String);
+
+impl Query for ReadSources {
+    type Output = Sources;
+
+    fn execute(self, connection: &rusqlite::Connection) -> Result<Sources, StoreError> {
+        let namespace = namespace();
+        let read =
+            |key: &str| EventLog::read_plugin_data_in_transaction(connection, &namespace, key);
+        let primary = read(&self.0)?;
+        let harness = read(&format!("{}.deepseek_harness", self.0))?;
+        let mut result = Sources {
+            revision: primary.as_ref().map_or(0, |record| record.revision),
+            harness_revision: harness.as_ref().map(|record| record.revision),
+            sources: Vec::new(),
+        };
+        for record in [primary, harness].into_iter().flatten() {
+            if let Data::Present(value) = record.data {
+                result
+                    .sources
+                    .extend(serde_json::from_value::<Vec<ImportSource>>(value)?);
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl Sources {
+    fn mutations(&mut self, key: String) -> Result<Vec<Mutation>, Failure> {
+        // The .128 Host rejects the entire import_sources array on an unknown location kind.
+        let is_harness = |source: &ImportSource| {
+            matches!(source.location, ImportLocation::DeepseekHarness { .. })
+        };
+        self.sources.sort_by_key(is_harness);
+        let (primary, harness) = self
+            .sources
+            .split_at(self.sources.partition_point(|source| !is_harness(source)));
+        let encode = |sources: &[ImportSource]| {
+            serde_json::to_value(sources)
+                .map(Data::Present)
+                .map_err(|_| Failure::Invalid)
+        };
+        let mut mutations = vec![Mutation {
+            key,
+            expected_revision: (self.revision != 0).then_some(self.revision),
+            data: encode(primary)?,
+        }];
+        if !harness.is_empty() || self.harness_revision.is_some() {
+            mutations.push(Mutation {
+                key: format!("{}.deepseek_harness", mutations[0].key),
+                expected_revision: self.harness_revision,
+                data: encode(harness)?,
+            });
+        }
+        Ok(mutations)
+    }
+}
+pub(super) fn adapter_name(location: &ImportLocation) -> &'static str {
+    match location {
+        ImportLocation::Codex { .. } => "codex",
+        ImportLocation::ClaudeCode { .. } => "claude-code",
+        ImportLocation::OpenCode { .. } => "opencode",
+        ImportLocation::Antigravity { .. } => "antigravity",
+        ImportLocation::DeepseekHarness { .. } => "deepseek-harness",
+    }
 }
 fn namespace() -> Namespace {
     Namespace::new(IMPLEMENTATION, maka_plugin_core::scope::Scope::Profile)
@@ -107,19 +258,11 @@ impl Owner {
     }
 
     async fn import_sources(&self) -> Result<Sources, Failure> {
-        let record = self
-            .store
-            .plugin_data(&namespace(), &format!("{}import_sources", self.prefix))
+        self.store
+            .data_writer()?
+            .query(ReadSources(format!("{}import_sources", self.prefix)))
             .await
-            .map_err(|_| Failure::Unavailable)?;
-        let revision = record.as_ref().map_or(0, |record| record.revision);
-        let sources: Vec<ImportSource> = match record.map(|record| record.data) {
-            None | Some(Data::Deleted) => vec![],
-            Some(Data::Present(value)) => {
-                serde_json::from_value(value).map_err(|_| Failure::Unavailable)?
-            }
-        };
-        Ok(Sources { revision, sources })
+            .map_err(Failure::from)
     }
     async fn import_source(
         &self,
@@ -163,34 +306,62 @@ impl Owner {
             }
             ImportsRead::Catalog { source, query } => {
                 let reader = self.import_source(&source, scope).await?;
+                let adapter = adapter_name(&reader.source.location);
                 let page = reader
                     .adapter
-                    .catalog(
+                    .catalog_with_cache(
                         &reader,
                         catalog::Query {
                             text: query.text,
-                            cwd: None,
+                            cwd: query.cwd,
                             include_archived: query.include_archived,
                             limit: 16,
                             cursor: query.cursor,
                         },
+                        Some(self.import_summaries.clone()),
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        Failure::from_source_error(
+                            error,
+                            source.id,
+                            adapter,
+                            None,
+                            Some(&reader.source.path),
+                        )
+                    })?;
                 reader.validate(self).await?;
+                let external_ids: Vec<String> =
+                    page.entries.iter().map(|entry| entry.id.clone()).collect();
+                let imported = self
+                    .durable
+                    .latest_imported_sessions_by_source(
+                        self.run_owner(),
+                        self.prefix.clone(),
+                        adapter_name(&reader.source.location).to_owned(),
+                        external_ids,
+                    )
+                    .await
+                    .map_err(Failure::from)?;
                 let entries = page
                     .entries
                     .into_iter()
-                    .map(|entry| ImportEntry {
-                        id: entry.id,
-                        path: entry.path,
-                        title: entry.title,
-                        cwd: entry.cwd,
-                        updated_at: entry.updated_at,
-                        archived: entry.archived,
+                    .map(|entry| {
+                        let imported_session_id = imported.get(&entry.id).cloned();
+                        ImportEntry {
+                            id: entry.id,
+                            path: entry.path,
+                            title: entry.title,
+                            cwd: entry.cwd,
+                            updated_at: entry.updated_at,
+                            archived: entry.archived,
+                            imported_session_id,
+                        }
                     })
                     .collect();
                 return Ok(ImportsPage::Catalog {
                     source,
+                    archive_status_unknown: page.archive_status_unknown,
                     entries,
                     next: page.next,
                 });
@@ -211,11 +382,21 @@ impl Owner {
                     session_id: entry.session_id.clone(),
                     path: entry.path.clone(),
                 };
+                let adapter = adapter_name(&reader.source.location);
                 let mut page = preview::Preview::new(after);
                 let transcript = reader
                     .adapter
                     .read_exact(&reader, &selected, &mut page)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        Failure::from_source_error(
+                            error,
+                            source.id,
+                            adapter,
+                            Some(&entry.session_id),
+                            Some(&entry.path),
+                        )
+                    })?;
                 reader.validate(self).await?;
                 let actual = preview::digest(&transcript.fingerprint)?;
                 if digest.is_some_and(|digest| digest != actual) {
@@ -238,6 +419,7 @@ impl Owner {
                         records: page.count,
                         bytes: transcript.fingerprint.bytes,
                         incomplete_tail: transcript.fingerprint.incomplete_tail,
+                        attachments_unavailable: page.attachments_unavailable,
                         items: page.items,
                         next,
                     },
@@ -491,14 +673,7 @@ impl Owner {
                     .store
                     .prepare_plugin_data_batch(
                         &namespace(),
-                        vec![Mutation {
-                            key: format!("{}import_sources", self.prefix),
-                            expected_revision: (current.revision != 0).then_some(current.revision),
-                            data: Data::Present(
-                                serde_json::to_value(&current.sources)
-                                    .map_err(|_| Failure::Invalid)?,
-                            ),
-                        }],
+                        current.mutations(format!("{}import_sources", self.prefix))?,
                         &writer,
                     )
                     .map_err(Failure::from)?;

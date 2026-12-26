@@ -115,6 +115,7 @@ const coveredExtensions = new Map([
   ['.css', ['block']],
   ['.ftl', ['hash']],
   ['.html', ['html']],
+  ['.java', ['block']],
   ['.js', ['block']],
   ['.jsonc', ['slash']],
   ['.md', ['html']],
@@ -128,6 +129,7 @@ const coveredExtensions = new Map([
   ['.rs', ['block']],
   ['.sh', ['hash']],
   ['.sql', ['block', 'dash']],
+  ['.strings', ['block']],
   ['.svg', ['html']],
   ['.swift', ['block']],
   ['.toml', ['hash']],
@@ -225,7 +227,6 @@ export const exclusionRules = [
         'products/maka/cli/DEPENDENCIES.rust.tsv',
         'platform/computer-use/THIRD_PARTY_NOTICES',
         'products/maka/cli/THIRD_PARTY_NOTICES.txt',
-        'products/maka/workbench/tests/fonts/OFL.txt',
         'third-party/nsh/website/src/lib/nsmetry/LICENSE',
       )(path) || path.startsWith('scripts/rust/licenses/'),
   },
@@ -238,9 +239,11 @@ export const exclusionRules = [
         'products/maka/workbench/app/Icon.tsx',
         'products/maka/workbench/app/lucide.ts',
         'products/maka/workbench/app/materialSymbols.ts',
+        'products/maka/workbench/app/pierreIcons.js',
         'products/maka/workbench/scripts/lucide.py',
-        'products/maka/workbench/tests/fonts/IBMPlexSans-Regular.ttf',
-        // Codex Apache-2.0 adaptations; exact origins and modifications in SOURCE.md / LICENSE.
+        // OpenCode MIT adaptation; exact origin and full MIT text in LICENSE / docs/code-origin-audit.md.
+        'plugins/agent/model/src/adapters/error/overflow.rs',
+        // Codex Apache-2.0 adaptations; exact origins and modifications in SOURCE.md / README.md / LICENSE.
         'plugins/workspace/workspace-files/patch/src/lib.rs',
         'plugins/workspace/workspace-files/patch/src/parser.rs',
         'plugins/workspace/workspace-files/patch/src/seek_sequence.rs',
@@ -248,6 +251,9 @@ export const exclusionRules = [
         'plugins/workspace/workspace-files/patch/src/update.rs',
         'platform/sandbox/src/seatbelt/base.sbpl',
         'platform/sandbox/src/seatbelt/network.sbpl',
+        'platform/sandbox/src/windows/mxc.rs',
+        'platform/sandbox/src/windows/mxc/availability.rs',
+        'platform/sandbox/src/windows/mxc/policy.rs',
       )(path) ||
       upstreamFiles.has(path) ||
       isUnder('patches', '.patch')(path),
@@ -256,26 +262,15 @@ export const exclusionRules = [
     id: 'generated-files',
     justification:
       'Mechanically derived from a generator in this repository. A hand-written header would be reverted by the next regeneration; the generators themselves carry the header.',
-    matches: isOneOf('Cargo.lock', 'third-party/termina/Cargo.lock'),
+    matches: (path) =>
+      isOneOf('Cargo.lock', 'third-party/termina/Cargo.lock')(path) ||
+      isUnder('products/maka/workbench/.nsh/types', '.d.ts')(path),
   },
   {
     id: 'verbatim-runtime-payloads',
     justification:
       'Bundled skills and runtime API documentation are embedded verbatim and delivered to the model as instructions or tool output. Skill bytes also participate in catalog and installation digests. A header would become agent prompt text and change those digests. Each payload is listed, so new content is reviewed rather than inheriting this reason from its directory.',
     matches: isOneOf(
-      'platform/computer-use/skills/maka-cua/SKILL.md',
-      'platform/computer-use/locales/docs/api.en.md',
-      'platform/computer-use/locales/docs/api.zh-CN.md',
-      'platform/computer-use/locales/docs/api.zh-TW.md',
-      'platform/computer-use/locales/docs/api.zh-HK.md',
-      'platform/computer-use/locales/docs/api.ja.md',
-      'platform/computer-use/locales/docs/api.ko.md',
-      'platform/computer-use/locales/docs/api.es.md',
-      'platform/computer-use/locales/docs/api.fr.md',
-      'platform/computer-use/locales/docs/api.de.md',
-      'platform/computer-use/locales/docs/api.pt-BR.md',
-      'platform/computer-use/locales/docs/api.ru.md',
-      'platform/computer-use/locales/docs/api.it.md',
       'plugins/agent/native/src/owner/memory/extraction-relations.md',
       'plugins/agent/native/src/owner/memory/resolution-prompt.md',
       'plugins/agent/tools/src/cell/python.md',
@@ -312,8 +307,8 @@ export const exclusionRules = [
   {
     id: 'binary-files',
     justification:
-      'Binary image and database content. There is no text position in these formats where a header could be added without corrupting the file.',
-    matches: hasExtension('.ico', '.png', '.sqlite'),
+      'Binary image, video, and database content. There is no text position in these formats where a header could be added without corrupting the file.',
+    matches: hasExtension('.ico', '.mp4', '.png', '.sqlite', '.webp'),
   },
   {
     id: 'binary-compression-dictionaries',
@@ -371,10 +366,6 @@ const provenanceMarkers = [
  */
 const reviewedProvenance = new Map([
   [
-    'plugins/agent/model/src/adapters/error/overflow.rs',
-    'Maka Rust adaptation of OpenCode MIT provider error recognition; upstream copyright and license are preserved in LICENSE and docs/code-origin-audit.md.',
-  ],
-  [
     'docs/code-origin-audit.md',
     'Maka-authored source record quotes the attributed OpenCode copyright; the upstream MIT license is preserved in LICENSE.',
   ],
@@ -389,6 +380,10 @@ const reviewedProvenance = new Map([
   [
     'platform/sandbox/README.zh-CN.md',
     'Maka-authored sandbox documentation records attributed Codex source provenance.',
+  ],
+  [
+    'products/maka/workbench/scripts/pierre-icons.mjs',
+    'Maka-authored generator script that emits the upstream Pierre MIT attribution header into app/pierreIcons.js.',
   ],
   ['website/src/copy/en.ts', 'Website footer copy includes the ASF copyright statement.'],
   ['website/src/copy/zh-CN.ts', 'Website footer copy includes the ASF copyright statement.'],

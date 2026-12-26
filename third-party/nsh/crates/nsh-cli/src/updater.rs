@@ -74,8 +74,37 @@ pub(crate) struct ExtensionsConfig {
 }
 
 /// The app's version, as packages have it.
-fn version(config: &AppConfig) -> &str {
+pub(crate) fn version(config: &AppConfig) -> &str {
     config.version.as_deref().unwrap_or("1.0.0")
+}
+
+/// Whether `config` configures whole-app self-updates (a feed for app archives
+/// or APKs, rather than OTA packages alone).
+pub(crate) fn has_app_updater(config: &AppConfig) -> bool {
+    config.updater.as_ref().is_some_and(|u| {
+        u.github.is_some() || u.url.is_some() || !u.channels.is_empty() || u.source.is_some()
+    })
+}
+
+/// The updater platform keys for an Android APK holding `abis`
+/// (`android-aarch64`, `android-arm`, `android-x86_64`, `android-x86`),
+/// sorted and deduplicated: a multi-ABI APK is emitted for each ABI it
+/// carries so ARM-only builds are never offered to `x86_64` devices and never
+/// collide with an `"android"` Play Store link.
+pub(crate) fn android_update_platforms(abis: &[String]) -> Vec<&'static str> {
+    let mut platforms: Vec<&'static str> = abis
+        .iter()
+        .filter_map(|abi| match abi.as_str() {
+            "arm64-v8a" => Some("android-aarch64"),
+            "armeabi-v7a" => Some("android-arm"),
+            "x86_64" => Some("android-x86_64"),
+            "x86" => Some("android-x86"),
+            _ => None,
+        })
+        .collect();
+    platforms.sort_unstable();
+    platforms.dedup();
+    platforms
 }
 
 /// The checked configuration of an app with `"updater"` or `"extensions"`.
@@ -245,7 +274,12 @@ fn archive_name(name: &str, version: &str, extension: &str) -> String {
 
 /// [`archive_name`] for `platform` (`macos-x86_64`): a macOS package built
 /// for another processor (`nsh package --arch`).
-fn platform_archive_name(name: &str, version: &str, platform: &str, extension: &str) -> String {
+pub(crate) fn platform_archive_name(
+    name: &str,
+    version: &str,
+    platform: &str,
+    extension: &str,
+) -> String {
     let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -268,6 +302,7 @@ pub(crate) fn copy_archive(
     }
     let extension = match archive.extension().and_then(|e| e.to_str()) {
         Some("zip") => "zip",
+        Some("apk") => "apk",
         _ => "tar.gz",
     };
     let release = out.join(platform_archive_name(
@@ -347,6 +382,7 @@ pub(crate) struct ManifestOptions<'a> {
     pub(crate) notes: &'a [String],
     pub(crate) links: &'a [String],
     pub(crate) previous: &'a [PathBuf],
+    pub(crate) previous_packages: &'a [PathBuf],
     pub(crate) base_url: Option<&'a str>,
     pub(crate) out: &'a Path,
 }
@@ -358,7 +394,8 @@ fn archive_platform(file: &str, version: &str) -> Option<String> {
     let rest = &file[start..];
     let platform = rest
         .strip_suffix(".tar.gz")
-        .or_else(|| rest.strip_suffix(".zip"))?;
+        .or_else(|| rest.strip_suffix(".zip"))
+        .or_else(|| rest.strip_suffix(".apk"))?;
     (!platform.is_empty()).then(|| platform.to_owned())
 }
 
@@ -445,6 +482,113 @@ fn write_delta(
     delta.sha256 = nsh_updater::sha256(&patch);
     delta.size = patch.len() as u64;
     delta.result = result;
+    Ok(Some(delta))
+}
+
+/// Writes the patch from the earlier package `previous` to the package at
+/// `package` beside the manifest, unless it saves little. Both are patched in
+/// their raw encodings, which their identities are the SHA-256s of, so
+/// either encoding of either makes the same patch. No patch when either is
+/// larger than devices patch ([`nsh_updater::delta::PACKAGE_PATCH_LIMIT`]).
+fn write_package_delta(
+    previous: &Path,
+    package: &Path,
+    options: &ManifestOptions<'_>,
+) -> anyhow::Result<Option<nsh_updater::Delta>> {
+    write_package_delta_within(
+        previous,
+        package,
+        options,
+        nsh_updater::delta::PACKAGE_PATCH_LIMIT,
+    )
+}
+
+/// [`write_package_delta`] for devices that patch packages of at most
+/// `limit` bytes uncompressed.
+fn write_package_delta_within(
+    previous: &Path,
+    package: &Path,
+    options: &ManifestOptions<'_>,
+    limit: u64,
+) -> anyhow::Result<Option<nsh_updater::Delta>> {
+    // The package, its app, its size as a file and uncompressed.
+    let read = |path: &Path| -> anyhow::Result<(Vec<u8>, nsh_package::App, u64, u64)> {
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let header = nsh_package::verify_signature(&bytes)
+            .with_context(|| format!("{} is not a signed package", path.display()))?;
+        let raw = nsh_package::raw_size(&bytes)?;
+        let (app, size) = (header.app().clone(), bytes.len() as u64);
+        Ok((bytes, app, size, raw))
+    };
+    let (old_bytes, old, _, old_raw) = read(previous)?;
+    let (new_bytes, new, size, new_raw) = read(package)?;
+    let file = package
+        .file_name()
+        .and_then(|f| f.to_str())
+        .context("the package has no file name")?;
+    if old.id != new.id {
+        bail!(
+            "--previous-package {}: a package of {}, not {}",
+            previous.display(),
+            old.id,
+            new.id
+        );
+    }
+    if old.build >= new.build {
+        bail!(
+            "--previous-package {}: build {} is not older than {file}'s build {}",
+            previous.display(),
+            old.build,
+            new.build
+        );
+    }
+    if old_raw > limit || new_raw > limit {
+        ui::warn(format!(
+            "no patch from build {} for {file}: devices patch packages of at most {limit} bytes \
+             uncompressed, these are {old_raw} and {new_raw}",
+            old.build
+        ));
+        return Ok(None);
+    }
+    let base = nsh_updater::delta::package_base(old_bytes, limit)?;
+    let result = nsh_updater::delta::package_base(new_bytes, limit)?;
+    let mut patch = Vec::new();
+    nsh_updater::delta::make(&base, &result, &mut patch)
+        .with_context(|| format!("a patch from {}", previous.display()))?;
+    if patch.len() as u64 * 10 > size * 9 {
+        ui::plain(format!(
+            "no patch from build {} for {file}: {} bytes, the package {size}",
+            old.build,
+            patch.len()
+        ));
+        return Ok(None);
+    }
+    // The base's identity tells apart earlier packages of one build
+    // (rebuilt, or of another channel).
+    let base_identity = nsh_updater::sha256(&base);
+    let name = format!(
+        "{file}.from-{}-{}.nshpatch",
+        old.build,
+        &base_identity[..12]
+    );
+    fs::create_dir_all(options.out)?;
+    let path = options.out.join(&name);
+    fs::write(&path, &patch)?;
+    ui::done(format!(
+        "wrote {} ({}% of the package)",
+        ui::path(&path),
+        (patch.len() as u64 * 100).div_ceil(size.max(1))
+    ));
+    let mut delta = nsh_updater::Delta::default();
+    delta.from = old.version;
+    delta.base = base_identity;
+    delta.url = match options.base_url {
+        Some(url) => format!("{}/{name}", url.trim_end_matches('/')),
+        None => name,
+    };
+    delta.sha256 = nsh_updater::sha256(&patch);
+    delta.size = patch.len() as u64;
+    delta.result = nsh_updater::sha256(&result);
     Ok(Some(delta))
 }
 
@@ -551,7 +695,7 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
             .with_context(|| format!("{} has no file name", archive.display()))?;
         let Some(platform) = archive_platform(file, version) else {
             bail!(
-                "{file}: expected <name>-{version}-<os>-<arch>.tar.gz or .zip, as `nsh package` names them"
+                "{file}: expected <name>-{version}-<platform>.tar.gz, .zip or .apk, as `nsh package` names them"
             );
         };
         let bytes = fs::read(archive).with_context(|| format!("read {}", archive.display()))?;
@@ -563,13 +707,16 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         asset.url = url;
         asset.sha256 = Some(nsh_updater::sha256(&bytes));
         asset.size = Some(bytes.len() as u64);
-        for previous in options.previous {
-            let Some(from) = previous_version(previous, &name, &platform) else {
-                continue;
-            };
-            fs::create_dir_all(options.out)?;
-            if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
-                asset.deltas.push(delta);
+        let is_apk = archive.extension().is_some_and(|e| e == "apk");
+        if !is_apk {
+            for previous in options.previous {
+                let Some(from) = previous_version(previous, &name, &platform) else {
+                    continue;
+                };
+                fs::create_dir_all(options.out)?;
+                if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
+                    asset.deltas.push(delta);
+                }
             }
         }
         platforms.insert(platform, asset);
@@ -578,13 +725,26 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         let Some((platform @ ("ios" | "android"), url)) = link.split_once('=') else {
             bail!("--link {link}: expected ios=<url> or android=<url>");
         };
+        if platforms.contains_key(platform) {
+            bail!(
+                "--link {platform}={url}: conflicts with an archive already given for {platform}"
+            );
+        }
         let mut asset = Asset::default();
         asset.url = url.to_owned();
         platforms.insert(platform.to_owned(), asset);
     }
     let package = options
         .package
-        .map(|path| package_asset(path, &runtime, options.base_url))
+        .map(|path| -> anyhow::Result<_> {
+            let mut asset = package_asset(path, &runtime, options.base_url)?;
+            for previous in options.previous_packages {
+                if let Some(delta) = write_package_delta(previous, path, &options)? {
+                    asset.deltas.push(delta);
+                }
+            }
+            Ok(asset)
+        })
         .transpose()?;
     if options.archives.is_empty() && package.is_none() && options.links.is_empty() {
         bail!("nothing to describe: pass archives, --package or --link");
@@ -696,6 +856,11 @@ fn package_asset(
     asset.sha256 = nsh_updater::sha256(&bytes);
     asset.size = Some(bytes.len() as u64);
     asset.min_runtime = header.min_runtime().to_owned();
+    // Its other requirements of a host, so a client (and any service that
+    // distributes it) offers it only to hosts that run it.
+    let requirements = header.requirements();
+    asset.requires = requirements.requires;
+    asset.parts = requirements.parts;
     Ok(asset)
 }
 
@@ -744,31 +909,187 @@ mod tests {
             Some("windows-aarch64")
         );
         assert_eq!(
+            archive_platform("App-1.2.0-android-aarch64.apk", "1.2.0").as_deref(),
+            Some("android-aarch64")
+        );
+        assert_eq!(
+            archive_platform("App-1.2.0-android.apk", "1.2.0").as_deref(),
+            Some("android")
+        );
+        assert_eq!(
             archive_platform("App-1.1.0-linux-x86_64.tar.gz", "1.2.0"),
             None
         );
         assert_eq!(archive_platform("App-1.2.0-linux.dmg", "1.2.0"), None);
     }
 
+    #[test]
+    fn android_update_platforms_maps_each_contained_abi_without_wildcarding_omitted_abis() {
+        assert_eq!(
+            android_update_platforms(&["arm64-v8a".to_owned()]),
+            ["android-aarch64"]
+        );
+        assert_eq!(
+            android_update_platforms(&["armeabi-v7a".to_owned()]),
+            ["android-arm"]
+        );
+        assert_eq!(
+            android_update_platforms(&["x86_64".to_owned()]),
+            ["android-x86_64"]
+        );
+        // Default phone APK (`arm64-v8a` + `armeabi-v7a`) emits per-ABI keys,
+        // never `"android"` (so `x86_64` is never offered an ARM-only APK).
+        assert_eq!(
+            android_update_platforms(&["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()]),
+            ["android-aarch64", "android-arm"]
+        );
+        assert_eq!(
+            android_update_platforms(&[
+                "x86_64".to_owned(),
+                "arm64-v8a".to_owned(),
+                "armeabi-v7a".to_owned(),
+                "arm64-v8a".to_owned(),
+            ]),
+            ["android-aarch64", "android-arm", "android-x86_64"]
+        );
+        assert!(android_update_platforms(&[]).is_empty());
+    }
+
+    #[test]
+    fn has_app_updater_distinguishes_app_feeds_from_ota_only_configs() {
+        let none: AppConfig = serde_json::from_str(r#"{ "version": "1.0.0" }"#).unwrap();
+        assert!(!has_app_updater(&none));
+
+        let ota_only: AppConfig = serde_json::from_str(
+            r#"{
+                "version": "1.0.0",
+                "updater": {
+                    "publicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+                    "packages": {
+                        "roots": ["iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="],
+                        "source": "runtime"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!has_app_updater(&ota_only));
+
+        let github: AppConfig = serde_json::from_str(
+            r#"{ "version": "1.0.0", "updater": { "github": "owner/repo" } }"#,
+        )
+        .unwrap();
+        assert!(has_app_updater(&github));
+
+        let runtime: AppConfig = serde_json::from_str(
+            r#"{
+                "version": "1.0.0",
+                "updater": {
+                    "source": "runtime",
+                    "publicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(has_app_updater(&runtime));
+    }
+
+    #[test]
+    fn copy_archive_and_manifest_support_android_apks() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-apk-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("App.tsx"), "export default () => null;").unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{ "id": "com.example.app", "name": "My App", "version": "1.3.0", "updater": { "github": "owner/repo" } }"#,
+        )
+        .unwrap();
+        let config: AppConfig =
+            serde_json::from_str(&fs::read_to_string(dir.join("nsh.json")).unwrap()).unwrap();
+        let built_apk = dir.join("My App.apk");
+        let apk_bytes = b"PK\x03\x04fake-apk-payload";
+        fs::write(&built_apk, apk_bytes).unwrap();
+
+        let mut archives = Vec::new();
+        for platform in
+            android_update_platforms(&["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()])
+        {
+            copy_archive(&config, "My App", platform, &built_apk, &dir).unwrap();
+            let release_apk = dir.join(format!("My-App-1.3.0-{platform}.apk"));
+            assert!(release_apk.is_file());
+            archives.push(release_apk);
+        }
+
+        let out = dir.join("out");
+        manifest(ManifestOptions {
+            archives: &archives,
+            package: None,
+            entry: &dir,
+            key: None,
+            notes: &[],
+            links: &[
+                "android=https://play.google.com/store/apps/details?id=com.example.app".to_owned(),
+            ],
+            previous: &[],
+            previous_packages: &[],
+            base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
+            out: &out,
+        })
+        .unwrap();
+        let written: Manifest =
+            serde_json::from_slice(&fs::read(out.join(MANIFEST)).unwrap()).unwrap();
+        let arm64 = written.platforms.get("android-aarch64").unwrap();
+        assert_eq!(
+            arm64.url,
+            "https://github.com/owner/repo/releases/download/v1.3.0/My-App-1.3.0-android-aarch64.apk"
+        );
+        assert_eq!(
+            arm64.sha256.as_deref(),
+            Some(nsh_updater::sha256(apk_bytes).as_str())
+        );
+        assert_eq!(arm64.size, Some(apk_bytes.len() as u64));
+        assert!(written.platforms.contains_key("android-arm"));
+        assert!(!written.platforms.contains_key("android-x86_64"));
+        assert_eq!(
+            written.platforms.get("android").unwrap().url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A package of `id` signed by a release key `root` certifies, in `dir`.
     fn signed_package(dir: &Path, root: &nsh_package::SecretKey, id: &str) -> PathBuf {
+        needy_package(dir, root, id, nsh_package::Requirements::new("0.1.0"))
+    }
+
+    /// [`signed_package`] needing `needs` of its host.
+    fn needy_package(
+        dir: &Path,
+        root: &nsh_package::SecretKey,
+        id: &str,
+        needs: nsh_package::Requirements,
+    ) -> PathBuf {
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(root, &release.public(), &["*".into()], 0, u64::MAX);
-        let contents = nsh_package::Contents {
-            app: nsh_package::App {
+        let mut contents = nsh_package::Contents::new(
+            nsh_package::App {
                 id: id.into(),
                 name: "App".into(),
                 version: "1.2.1".into(),
                 build: 7,
             },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: Some("0.1.0".into()),
-            extension: None,
-        };
+            "1",
+        );
+        if let Some(min_runtime) = needs.min_runtime {
+            contents = contents.min_runtime(min_runtime);
+        }
+        for (name, requirement) in needs.requires {
+            contents = contents.require(name, requirement);
+        }
+        for part in needs.parts {
+            contents = contents.part(part);
+        }
         let bytes = nsh_package::build(&contents, &release, &cert).unwrap();
         let path = dir.join(format!("{id}-7.nshpkg"));
         fs::write(&path, bytes).unwrap();
@@ -826,6 +1147,7 @@ mod tests {
             notes: &[],
             links: &[],
             previous: &[],
+            previous_packages: &[],
             base_url: Some("https://x.dev/r"),
             out: &out,
         };
@@ -927,6 +1249,188 @@ mod tests {
         );
     }
 
+    /// A release key whose seed is `[1; 32]`, so a test can sign a package
+    /// again as a newer `nsh` would ([`with_newer_kind`]).
+    const RELEASE: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+    /// `package` (format 2, signed with [`RELEASE`]) as an `nsh` newer than
+    /// this one writes it: its last file of a kind this one does not know;
+    /// compressed.
+    fn with_newer_kind(package: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::Signer as _;
+        use sha2::Digest as _;
+        let raw = nsh_package::decompress(package).unwrap();
+        // Magic, format, flags, then the header's length and the header.
+        let len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value = serde_json::from_slice(&raw[12..12 + len]).unwrap();
+        let files = header["files"].as_array_mut().unwrap();
+        files.last_mut().unwrap()["kind"] = "newerKind".into();
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut out = raw[..8].to_vec();
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&raw[12 + len..raw.len() - 64]);
+        // Format 2's signature: over its context and the SHA-256 of the raw
+        // encoding before the signature.
+        let mut message = b"nsh-package-v2\0".to_vec();
+        message.extend_from_slice(&sha2::Sha256::digest(&out));
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        out.extend_from_slice(&key.sign(&message).to_bytes());
+        nsh_package::compress(&out).unwrap()
+    }
+
+    #[test]
+    fn a_patch_from_an_earlier_package_rebuilds_the_new_one() {
+        let dir = std::env::temp_dir().join(format!("nsh-package-delta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = nsh_package::SecretKey::generate().unwrap();
+        let release = nsh_package::SecretKey::from_base64(RELEASE).unwrap();
+        let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+        let bundle = |edit: &str| {
+            (0..20_000)
+                .map(|i| {
+                    format!(
+                        "export const label{i} = \"item {i}: {}\";\n",
+                        i * 7919 % 1013
+                    )
+                })
+                .collect::<String>()
+                + edit
+        };
+        // Format 1 (an older runtime's) or format 2, compressed.
+        let write = |id: &str, build: u64, source: String, format_2: bool| {
+            let contents = nsh_package::Contents::new(
+                nsh_package::App {
+                    id: id.into(),
+                    name: "App".into(),
+                    version: format!("1.2.{build}"),
+                    build,
+                },
+                source,
+            )
+            .min_runtime("0.1.0");
+            let bytes = match format_2 {
+                true => nsh_package::build_format_2(&contents, &release, &cert),
+                false => nsh_package::build(&contents, &release, &cert),
+            };
+            let path = dir.join(format!("{id}-{build}.nshpkg"));
+            fs::write(&path, bytes.unwrap()).unwrap();
+            path
+        };
+        let older = write("com.example.app", 3, bundle(""), false);
+        let old = write("com.example.app", 4, bundle("export const a = 1;\n"), true);
+        let new = write("com.example.app", 5, bundle("export const b = 2;\n"), true);
+        let new_bytes = fs::read(&new).unwrap();
+        let out = dir.join("out");
+        let options = ManifestOptions {
+            archives: &[],
+            package: Some(&new),
+            entry: &dir,
+            key: None,
+            notes: &[],
+            links: &[],
+            previous: &[],
+            previous_packages: &[],
+            base_url: Some("https://x.dev/r"),
+            out: &out,
+        };
+        let mut names = Vec::new();
+        for (previous, build) in [(&older, 3), (&old, 4)] {
+            let delta = write_package_delta(previous, &new, &options)
+                .unwrap()
+                .expect("a patch");
+            assert_eq!(delta.from, format!("1.2.{build}"));
+            let name = format!(
+                "com.example.app-5.nshpkg.from-{build}-{}.nshpatch",
+                &delta.base[..12]
+            );
+            assert_eq!(delta.url, format!("https://x.dev/r/{name}"));
+            let patch = fs::read(out.join(&name)).unwrap();
+            assert_eq!(patch.len() as u64, delta.size);
+            assert_eq!(nsh_updater::sha256(&patch), delta.sha256);
+            assert!(patch.len() * 10 < new_bytes.len(), "patch {}", patch.len());
+            // From the earlier package's raw encoding to the new one's: their
+            // identities.
+            let previous = fs::read(previous).unwrap();
+            assert_eq!(delta.base, nsh_package::identity(&previous).unwrap());
+            assert_eq!(delta.result, nsh_package::identity(&new_bytes).unwrap());
+            let base = nsh_package::decompress(&previous).unwrap();
+            let mut result = Vec::new();
+            nsh_updater::delta::apply(&base, &patch[..], &mut result, &delta.result).unwrap();
+            assert_eq!(result, nsh_package::decompress(&new_bytes).unwrap());
+            names.push(name);
+        }
+        // Another package of build 4 (rebuilt) gets a patch of its own.
+        fs::rename(&old, dir.join("first-4.nshpkg")).unwrap();
+        let rebuilt = write("com.example.app", 4, bundle("export const a = 9;\n"), true);
+        let delta = write_package_delta(&rebuilt, &new, &options)
+            .unwrap()
+            .expect("a patch");
+        assert!(!names.iter().any(|name| delta.url.ends_with(name.as_str())));
+        for name in &names {
+            assert!(out.join(name).exists(), "{name}");
+        }
+        // Packages larger than devices patch get no patch.
+        let raw = |path: &Path| {
+            nsh_package::decompress(&fs::read(path).unwrap())
+                .unwrap()
+                .len()
+        };
+        let (old_raw, new_raw) = (raw(&rebuilt) as u64, raw(&new) as u64);
+        assert!(
+            write_package_delta_within(&rebuilt, &new, &options, old_raw.min(new_raw) - 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            write_package_delta_within(&rebuilt, &new, &options, old_raw.max(new_raw))
+                .unwrap()
+                .is_some()
+        );
+        // A package of a newer `nsh`, with a file kind this one does not
+        // know, is patched from as any other, and skipped over the limit.
+        let newer = dir.join("newer-4.nshpkg");
+        fs::write(&newer, with_newer_kind(&fs::read(&rebuilt).unwrap())).unwrap();
+        let delta = write_package_delta(&newer, &new, &options)
+            .unwrap()
+            .expect("a patch");
+        let newer_bytes = fs::read(&newer).unwrap();
+        assert_eq!(delta.base, nsh_package::identity(&newer_bytes).unwrap());
+        assert_eq!(delta.result, nsh_package::identity(&new_bytes).unwrap());
+        assert!(
+            write_package_delta_within(&newer, &new, &options, raw(&newer) as u64 - 1)
+                .unwrap()
+                .is_none()
+        );
+        // A patch that saves little is not written.
+        let unrelated: String = (0..60_000u64)
+            .map(|i| format!("{:016x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+            .collect();
+        let far = write("com.example.app", 2, unrelated, true);
+        let renewed = write("com.example.app", 6, bundle("export const c = 3;\n"), true);
+        assert!(
+            write_package_delta(&far, &renewed, &options)
+                .unwrap()
+                .is_none()
+        );
+        let written = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            !written
+                .iter()
+                .any(|name| name.starts_with("com.example.app-6.nshpkg.from-2-")),
+            "{written:?}"
+        );
+        // Another app's package, or one not older, is refused.
+        let other = write("com.example.other", 1, bundle(""), true);
+        assert!(write_package_delta(&other, &new, &options).is_err());
+        assert!(write_package_delta(&renewed, &new, &options).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// `nsh update-manifest --package` of an extension, run in the
     /// extension's directory: the manifest offers it by its own id.
     #[test]
@@ -936,24 +1440,20 @@ mod tests {
         let root = nsh_package::SecretKey::generate().unwrap();
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
-        let contents = nsh_package::Contents {
-            app: nsh_package::App {
+        let contents = nsh_package::Contents::new(
+            nsh_package::App {
                 id: "com.example.app.tools".into(),
                 name: "Tools".into(),
                 version: "1.0.0".into(),
                 build: 2,
             },
-            capabilities: None,
-            source: "export default () => {}".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: Some("0.1.0".into()),
-            extension: Some(nsh_package::Extension::new(
-                "com.example.app",
-                nsh_package::ApiVersion::new(1, 2),
-            )),
-        };
+            "export default () => {}",
+        )
+        .min_runtime("0.1.0")
+        .extension(nsh_package::Extension::new(
+            "com.example.app",
+            nsh_package::ApiVersion::new(1, 2),
+        ));
         let path = dir.join("tools-2.nshpkg");
         fs::write(
             &path,
@@ -988,24 +1488,19 @@ mod tests {
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
         let write = |name: &str, host: &str, api: (u32, u32)| {
-            let contents = nsh_package::Contents {
-                app: nsh_package::App {
+            let contents = nsh_package::Contents::new(
+                nsh_package::App {
                     id: "com.example.app.tools".into(),
                     name: "Tools".into(),
                     version: "1.0.0".into(),
                     build: 1,
                 },
-                capabilities: None,
-                source: "export default () => {}".into(),
-                bytecode: None,
-                source_map: None,
-                assets: Vec::new(),
-                min_runtime: None,
-                extension: Some(nsh_package::Extension::new(
-                    host,
-                    nsh_package::ApiVersion::new(api.0, api.1),
-                )),
-            };
+                "export default () => {}",
+            )
+            .extension(nsh_package::Extension::new(
+                host,
+                nsh_package::ApiVersion::new(api.0, api.1),
+            ));
             let path = dir.join(SHIPPED_EXTENSIONS).join(name);
             fs::write(
                 &path,
@@ -1091,6 +1586,9 @@ mod tests {
         manifest.package = Some(asset);
         let json = serde_json::to_value(&manifest).unwrap();
         assert_eq!(json["package"]["minRuntime"], "0.1.0");
+        // A package that needs no nshm and no parts says nothing of them.
+        assert!(json["package"].get("requires").is_none(), "{json}");
+        assert!(json["package"].get("parts").is_none(), "{json}");
         assert_eq!(json["platforms"], serde_json::json!({}));
 
         // Another app's, signed under another root, tampered with.
@@ -1104,6 +1602,46 @@ mod tests {
         bytes[at] ^= 1;
         fs::write(&path, bytes).unwrap();
         assert!(package_asset(&path, &runtime, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest's entry states what the package needs of its host, as
+    /// its header does.
+    #[test]
+    fn manifests_carry_what_a_package_needs() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-needs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = nsh_package::SecretKey::generate().unwrap();
+        let mut runtime = Config::default();
+        runtime.id = "com.example.app".into();
+        runtime.version = "1.2.0".into();
+        runtime.github = Some("owner/repo".into());
+        let mut packages = Packages::default();
+        packages.roots = vec![root.public().to_base64()];
+        runtime.packages = Some(packages);
+        let needs = nsh_package::Requirements::new("0.2.0")
+            .require("acme-ui", nsh_package::NshmRequirement::new("0.3.0"))
+            .require(
+                "acme-charts",
+                nsh_package::NshmRequirement::new("1.1.0").optional(true),
+            )
+            .part("plot");
+        let path = needy_package(&dir, &root, "com.example.app", needs.clone());
+
+        let asset = package_asset(&path, &runtime, None).unwrap();
+        assert_eq!(asset.requirements(), needs);
+        let mut manifest = Manifest::default();
+        manifest.package = Some(asset);
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(
+            json["package"]["requires"],
+            serde_json::json!({
+                "acme-charts": { "version": "1.1.0", "optional": true },
+                "acme-ui": { "version": "0.3.0" },
+            })
+        );
+        assert_eq!(json["package"]["parts"], serde_json::json!(["plot"]));
+        assert_eq!(json["package"]["minRuntime"], "0.2.0");
         let _ = fs::remove_dir_all(&dir);
     }
 

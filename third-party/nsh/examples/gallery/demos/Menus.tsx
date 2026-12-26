@@ -38,7 +38,7 @@ function Item(props: {
       closeOnSelect={!props.keepOpen}
       destructive={props.danger}
       indicatorClass={menuIndicator}
-      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.radio ? "dot" : "check"} size={menuItemSize.icon} tint={colors.accent} />}
+      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.radio ? "dot" : "check"} size={menuItemSize.icon} tint={colors.text} />}
       {...menuItemLook()}
     >
       <If when={props.icon && props.checked === undefined}>
@@ -161,7 +161,7 @@ function Preview(props: { sidebar: boolean; minimap: boolean; sort: SortBy; zoom
       >
         <Each of={sorted(props.sort)} key={(f) => f.name}>
           {(f, i) => (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, height: 22, paddingHorizontal: 8, backgroundColor: i() === 0 ? alpha(colors.accent, 0.12) : "transparent" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, height: 22, paddingHorizontal: 8, backgroundColor: i() === 0 ? alpha(colors.text, 0.08) : "transparent" }}>
               <LucideIcon name="file-text" size={11} tint={i() === 0 ? colors.accent : colors.faint} />
               <Text style={{ numberOfLines: 1, fontSize: 11, fontFamily: mono, color: i() === 0 ? colors.text : colors.muted }}>{f().name}</Text>
             </View>
@@ -320,6 +320,12 @@ export function Menus() {
       { id: 4, name: "Slides.key", starred: false },
     ]);
     const update = (id: number, change: (f: File) => File) => files.set(files().map((f) => (f.id === id ? change(f) : f)));
+    // On a desktop, what a right click on another row does while a row's
+    // menu is open: opens that row's menu in the same click, as a file
+    // manager's list does (`closeOnPressOutside={false}`), or only closes
+    // the open one (the default).
+    const rightClick = signal<"moves" | "closes">("moves");
+    const kept = () => !(platform.desktop && rightClick() === "moves");
     const actions = (file: () => File) => (
       <>
         <Item label="Open" icon="external-link" onSelect={() => log(`open ${file().name}`)} />
@@ -344,11 +350,19 @@ export function Menus() {
     );
     return (
       <Card icon="photos" title="On the rows of a list" subtitle={platform.desktop ? "Right click a row, its star, or its ⋯ button" : "Hold a finger on a row or its star, or press its ⋯"}>
+        <If when={platform.desktop}>
+          <Segmented
+            size="small"
+            options={[{ value: "moves", label: "Moves in one click" }, { value: "closes", label: "Closes first" }]}
+            value={rightClick()}
+            onChange={(v) => rightClick.set(v)}
+          />
+        </If>
         <If when={files().length > 0} else={<Caption label="No files left" />}>
           <View>
             <Each of={files()} key={(f) => f.id}>
               {(file, i) => (
-                <ContextMenu margin={8} {...menuPopup()} onOpenChange={changed(file().name)} trigger={
+                <ContextMenu margin={8} closeOnPressOutside={kept()} {...menuPopup()} onOpenChange={changed(file().name)} trigger={
                   <Row first={i() === 0} focusable>
                     <Icon name={kindIcon(file().name)} size={16} tint={colors.muted} />
                     {/* The star follows the name, so the kind's icon stays in its column. */}
@@ -356,7 +370,7 @@ export function Menus() {
                       <Text style={{ numberOfLines: 1, flexShrink: 1, fontSize: 14, color: colors.text }}>{file().name}</Text>
                       {/* The star has a menu of its own inside the row's: a hold on it opens this one alone. */}
                       <If when={file().starred}>
-                        <ContextMenu margin={8} {...menuPopup()} onOpenChange={changed(`${file().name} ★`)} trigger={
+                        <ContextMenu margin={8} closeOnPressOutside={kept()} {...menuPopup()} onOpenChange={changed(`${file().name} ★`)} trigger={
                           <View accessibilityLabel={`Star on ${file().name}`} hitSlop={6}>
                             <Icon name="star" size={12} tint={colors.accent} />
                           </View>
@@ -509,12 +523,14 @@ export function Menus() {
       if (id.startsWith("move:")) folder.set(id.slice(5) as "Documents" | "Archive");
       log(`context menu · ${id}`);
     };
+    const shown = signal<string[]>(["Folders"]);
     const layout = signal(0);
     const layouts = ["List", "Grid", "Columns"] as const;
     const ios = platform.os === "ios";
-    const menuOff = !ios && !platform.desktop;
+    const android = platform.os === "android";
+    const menuOff = !ios && !android && !platform.desktop;
     return (
-      <Card icon="system" title="The system's menu" subtitle={ios ? "UIKit's menu and context menu" : platform.desktop ? "The platform's menu at the pointer" : "Phones without a system menu use Menu"}>
+      <Card icon="system" title="The system's menu" subtitle={ios ? "UIKit's menu and context menu" : android ? "Android's popup menu and context menu" : platform.desktop ? "The platform's menu at the pointer" : "Phones without a system menu use Menu"}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
           <MenuButton
             testID="system-menu"
@@ -525,9 +541,14 @@ export function Menus() {
               { id: "", label: "Sort by", inline: true, singleSelection: true, items: (["Name", "Date", "Size"] as const).map((by) => ({ id: `sort:${by}`, label: by, checked: sort() === by })) },
               { id: "share", label: "Share", subtitle: "AirDrop, Messages, Mail", icon: "square.and.arrow.up" },
               { id: "duplicate", label: "Duplicate", icon: "plus.square.on.square" },
+              { id: "", label: "Show", inline: true, items: ["Folders", "Hidden files", "Extensions"].map((what) => ({ id: `show:${what}`, label: what, checked: shown().includes(what), closeOnSelect: false })) },
               { id: "", label: "", inline: true, items: [{ id: "delete", label: "Delete", icon: "trash", destructive: true }] },
             ]}
             onSelect={({ id }) => {
+              if (id.startsWith("show:")) {
+                const what = id.slice(5);
+                shown.set(shown().includes(what) ? shown().filter((s) => s !== what) : [...shown(), what]);
+              }
               if (id.startsWith("sort:")) sort.set(id.slice(5) as "Name" | "Date" | "Size");
               log(`system menu · ${id}`);
             }}

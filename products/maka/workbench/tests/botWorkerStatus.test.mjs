@@ -19,13 +19,19 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { activeWorkers } from '../app/botTranscriptCore.ts';
+import { trackWorkerProgress } from '../app/workerProgress.ts';
 import {
+  buildWorkerGridRows,
   DEFAULT_VISIBLE_WORKER_PILLS,
   hasWorkerReferenceInDraft,
   insertWorkerReferenceDraft,
   parseWorkerPillTitle,
   shownWorkers,
+  stripWorkerPillMarkdown,
+  workerGridColumns,
   workerLabel,
+  workerPillStatus,
   workerReferenceToken,
   workerStatus,
 } from '../app/botWorkerStatus.ts';
@@ -180,6 +186,39 @@ test('workerStatus, workerLabel, and shownWorkers format activities and visible 
     ),
     'Editing App.tsx',
   );
+  assert.equal(
+    workerStatus(
+      makeWorker({
+        activity: 'working',
+        progress: { kind: 'summary', detail: '我会从 `e94fc3dc` 取最新 **日志**' },
+      }),
+      mockTr,
+    ),
+    '我会从 e94fc3dc 取最新 日志',
+  );
+  assert.equal(
+    stripWorkerPillMarkdown('### 检查 [PR #12](https://example.com) 的 `ads_sync` 与 *状态*'),
+    '检查 PR #12 的 ads_sync 与 状态',
+  );
+  assert.equal(stripWorkerPillMarkdown('我会从 `e94fc3dc'), '我会从 e94fc3dc');
+  assert.equal(stripWorkerPillMarkdown('正在检查 __init__.py 文件'), '正在检查 __init__.py 文件');
+  assert.equal(stripWorkerPillMarkdown('正在检查 `__init__.py` 文件'), '正在检查 __init__.py 文件');
+  assert.equal(
+    stripWorkerPillMarkdown('定位 my__var__x 与 foo_bar_baz'),
+    '定位 my__var__x 与 foo_bar_baz',
+  );
+  assert.equal(stripWorkerPillMarkdown('计算 a * b * c 的结果'), '计算 a * b * c 的结果');
+  assert.equal(
+    stripWorkerPillMarkdown('保留 `__keep__` 与 `**raw**`，但清理 __强调__ 与 _斜体_'),
+    '保留 __keep__ 与 **raw**，但清理 强调 与 斜体',
+  );
+  assert.equal(
+    workerStatus(
+      makeWorker({ activity: 'working', progress: { kind: 'summary', detail: '``' } }),
+      mockTr,
+    ),
+    'Worker running',
+  );
 
   assert.equal(
     workerLabel(makeWorker({ title: '  Deploy  ', progress: { kind: 'thinking' } }), mockTr),
@@ -243,4 +282,137 @@ test('insertWorkerReferenceDraft preserves untruncated short labels and deduplic
     next: existing,
     inserted: false,
   });
+});
+
+test('worker details follow live runs and ignore late receipts after replacement or dismissal', async (t) => {
+  const session = { id: 'child', title: 'Build', parentSessionId: 'bot', archived: false };
+  const run = { sessionId: session.id, runId: 'a', seq: 1, kind: 'command', detail: 'test' };
+  let live;
+  let receipts;
+  const tracker = trackWorkerProgress(
+    async ({ runId }) => ({
+      kind: 'found',
+      execution: { state: { kind: runId === 'a' ? 'failed' : 'completed' } },
+    }),
+    (rows) => (live = rows),
+    (rows) => (receipts = rows),
+  );
+  t.after(() => tracker.reset());
+  const label = (activity) => {
+    const [row] = activeWorkers([{ ...session, activity }], 'bot', live, receipts);
+    return row && workerStatus(row, mockTr);
+  };
+  const remove = () => tracker.accept({ snapshot: false, upsert: [], remove: [session.id] });
+  tracker.accept({ snapshot: true, upsert: [run], remove: [] });
+  assert.equal(label('working'), 'Running tests');
+  remove();
+  tracker.accept({
+    snapshot: false,
+    upsert: [{ ...run, runId: 'b', seq: 2, kind: 'approval' }],
+    remove: [],
+  });
+  await Promise.resolve();
+  assert.equal(label('waiting'), 'Waiting for approval');
+  assert.equal(label('idle'), undefined);
+  remove();
+  await Promise.resolve();
+  assert.equal(label('idle'), 'Completed');
+  tracker.accept({ snapshot: true, upsert: [run], remove: [] });
+  remove();
+  tracker.reset();
+  await Promise.resolve();
+  assert.equal(label('idle'), undefined);
+});
+
+test('workerPillStatus keeps pills on fixed short statuses while workerStatus retains detailed tooltip text', () => {
+  assert.equal(
+    workerPillStatus(makeWorker({ activity: 'working', progress: { kind: 'thinking' } }), mockTr),
+    'Worker thinking',
+  );
+  for (const progress of [
+    undefined,
+    { kind: 'generating' },
+    { kind: 'command', detail: 'test' },
+    { kind: 'command', detail: 'build' },
+    { kind: 'tool', detail: 'Shell' },
+    { kind: 'edit', detail: 'products/maka/workbench/app/BotWorkerPills.tsx' },
+    { kind: 'read', detail: 'products/maka/workbench/tests/bot_choice_pill.rs' },
+    { kind: 'summary', detail: '我会从 `e94fc3dc` 取最新 **日志** 并核对所有回归测试' },
+  ]) {
+    assert.equal(
+      workerPillStatus(makeWorker({ activity: 'working', progress }), mockTr),
+      'Worker running',
+    );
+  }
+  assert.equal(
+    workerStatus(
+      makeWorker({
+        activity: 'working',
+        progress: { kind: 'edit', detail: 'products/maka/workbench/app/BotWorkerPills.tsx' },
+      }),
+      mockTr,
+    ),
+    'Editing products/maka/workbench/app/BotWorkerPills.tsx',
+  );
+  for (const worker of [
+    makeWorker({ activity: 'waiting', progress: { kind: 'approval' } }),
+    makeWorker({ activity: 'waiting', progress: { kind: 'form' } }),
+    makeWorker({ activity: 'waiting', progress: { kind: 'permission' } }),
+    makeWorker({ activity: 'waiting', progress: { kind: 'question' } }),
+    makeWorker({ activity: 'waiting', progress: undefined }),
+    makeWorker({ activity: 'retrying' }),
+    makeWorker({ activity: 'awaitingAccess' }),
+  ]) {
+    assert.equal(workerPillStatus(worker, mockTr), 'Waiting');
+  }
+  assert.equal(workerPillStatus(makeWorker({ activity: 'completed' }), mockTr), 'Completed');
+  assert.equal(workerPillStatus(makeWorker({ activity: 'failed' }), mockTr), 'Failed');
+  assert.equal(workerPillStatus(makeWorker({ activity: 'cancelled' }), mockTr), 'Run cancelled');
+  assert.equal(workerPillStatus(makeWorker({ activity: 'blocked' }), mockTr), 'Worker blocked');
+});
+
+test('workerGridColumns and buildWorkerGridRows compute fixed column counts and spacer-aligned rows', () => {
+  assert.equal(workerGridColumns(0, 'desktop'), 3);
+  assert.equal(workerGridColumns(720, 'desktop'), 3);
+  assert.equal(workerGridColumns(560, 'desktop'), 3);
+  assert.equal(workerGridColumns(420, 'desktop'), 2);
+  assert.equal(workerGridColumns(320, 'desktop'), 2);
+  assert.equal(workerGridColumns(280, 'desktop'), 1);
+  assert.equal(workerGridColumns(0, 'phone'), 2);
+  assert.equal(workerGridColumns(375, 'phone'), 2);
+  assert.equal(workerGridColumns(280, 'phone'), 1);
+  assert.equal(workerGridColumns(720, 'terminal'), 3);
+
+  const makeList = (n) => Array.from({ length: n }, (_, i) => makeWorker({ id: 'w-' + (i + 1) }));
+  const oneRow = buildWorkerGridRows(makeList(1), 3, false);
+  assert.equal(oneRow.length, 1);
+  assert.deepEqual(
+    oneRow[0].slots.map((s) => s.kind),
+    ['worker', 'spacer', 'spacer'],
+  );
+
+  const fiveRows = buildWorkerGridRows(makeList(5), 3, false);
+  assert.equal(fiveRows.length, 2);
+  assert.deepEqual(
+    fiveRows[0].slots.map((s) => s.kind),
+    ['worker', 'worker', 'worker'],
+  );
+  assert.deepEqual(
+    fiveRows[1].slots.map((s) => s.kind),
+    ['worker', 'worker', 'spacer'],
+  );
+
+  const collapsedSeven = buildWorkerGridRows(makeList(6), 3, true);
+  assert.equal(collapsedSeven.length, 3);
+  assert.deepEqual(
+    collapsedSeven[2].slots.map((s) => s.kind),
+    ['toggle', 'spacer', 'spacer'],
+  );
+
+  const expandedSeven = buildWorkerGridRows(makeList(7), 3, true);
+  assert.equal(expandedSeven.length, 3);
+  assert.deepEqual(
+    expandedSeven[2].slots.map((s) => s.kind),
+    ['worker', 'toggle', 'spacer'],
+  );
 });

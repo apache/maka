@@ -130,6 +130,15 @@ pub(crate) fn type_text(surface: &Rc<Surface>, text: &str) {
         UI::WindowsAndMessaging::{PostMessageW, WM_CHAR},
     };
     let Some(hwnd) = focused_child(surface) else {
+        if crate::system::dialog_shown(surface) {
+            crate::system::char_input(surface, text);
+            return;
+        }
+        if crate::text_input::focused_in(surface, surface.input_root().id()).is_none()
+            && text.chars().any(|c| !c.is_control() && c != ' ')
+        {
+            crate::keyboard::focus_text_target(surface);
+        }
         crate::text_input::char_input(surface, text);
         return;
     };
@@ -179,6 +188,8 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
         return;
     }
     for down in [true, false] {
+        let window = surface.input_root().id();
+        let was_input = crate::text_input::focused_in(surface, window).is_some();
         let handled = crate::input::key(
             surface,
             KeyEvent {
@@ -193,9 +204,18 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
                 time: None,
             },
         );
-        // Unhandled printable keys type their character, as
-        // `TranslateMessage` would.
-        if down && !handled && !modifiers.ctrl && !modifiers.alt {
+        let moved_to_input = !was_input
+            && !matches!(vk, 0x09 | 0x0D | 0x20)
+            && crate::text_input::focused_in(surface, window).is_some();
+        // Unhandled printable keys, and typing keys that `captureKeys="text"`
+        // moved into an input, type their character as `TranslateMessage`
+        // would.
+        if down
+            && (!handled || moved_to_input)
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.meta
+        {
             let ch = match vk {
                 0x20 => Some(' '),
                 0x0D => Some('\r'),
@@ -216,15 +236,12 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
     }
 }
 
-/// Resizes the window the test acts on so that its client area is `w` x `h`
-/// points: the targeted window, else the focused one, else the first open
-/// one, else the host.
 /// The window of the app's own a desktop test step acts in, as the user
 /// would: `target` (a window [`crate::agent`] was told to act in), else
 /// the focused one, else the first open one (a background host focuses no
 /// window: it stands in, as the headless model does). The host is never a
 /// user window: `None` only when the app shows none.
-fn user_window(surface: &Rc<Surface>, target: NodeId) -> Option<NodeId> {
+pub(crate) fn user_window(surface: &Rc<Surface>, target: NodeId) -> Option<NodeId> {
     if target != nsh_core::ROOT_ID {
         return Some(target);
     }
@@ -238,6 +255,34 @@ fn user_window(surface: &Rc<Surface>, target: NodeId) -> Option<NodeId> {
         .or_else(|| ids.first().copied())
 }
 
+/// The client size, in points, of the window the test acts on
+/// ([`user_window`]): the targeted window, else the focused one, else the
+/// first open one, else the host.
+pub(crate) fn viewport(surface: &Rc<Surface>, target: NodeId) -> (f32, f32) {
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetClientRect};
+    if let Some(id) = user_window(surface, target) {
+        if let Some(hwnd) = crate::app_window::hwnd_of(surface, id) {
+            let mut rect = RECT::default();
+            // SAFETY: plain query on a live window with a local out value.
+            if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+                let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+                if w > 0 && h > 0 {
+                    let scale = crate::window::dpi(hwnd) as f32 / 96.0;
+                    return (w as f32 / scale, h as f32 / scale);
+                }
+            }
+        }
+        if let Some(root) = crate::app_window::root_view(surface, id) {
+            let size = root.state().frame.size;
+            return (size.width.0, size.height.0);
+        }
+    }
+    surface.size()
+}
+
+/// Resizes the window the test acts on so that its client area is `w` x `h`
+/// points: the targeted window, else the focused one, else the first open
+/// one, else the host.
 pub(crate) fn resize(surface: &Rc<Surface>, target: NodeId, w: f32, h: f32) {
     use windows::Win32::{
         Foundation::RECT,
@@ -378,7 +423,7 @@ fn capture(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
             DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-        UI::WindowsAndMessaging::GetClientRect,
+        UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible},
     };
     // PW_CLIENTONLY | PW_RENDERFULLCONTENT.
     const FLAGS: u32 = 0x1 | 0x2;
@@ -387,6 +432,9 @@ fn capture(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
     // here, released before returning; the DIB's bits are read while it is
     // alive.
     unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return Err("the window is hidden".into());
+        }
         GetClientRect(hwnd, &mut rect).map_err(|e| e.to_string())?;
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         if w <= 0 || h <= 0 {
@@ -529,5 +577,81 @@ mod tests {
         compose(&mut rgba, 2, 2, &over, 0, -1);
         compose(&mut rgba, 2, 2, &over, 0, 2);
         assert_eq!(rgba, red());
+    }
+
+    #[test]
+    fn press_with_meta_does_not_type_into_focused_input() {
+        use nsh_core::{InputConfig, MountItem, ROOT_ID, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        use crate::input::Modifiers;
+
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            {
+                let mut m = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+                m.end_batch(surface);
+            }
+            let input = surface.view(2).unwrap();
+            crate::text_input::config(surface, &input, &InputConfig::default());
+            crate::text_input::focus(&input);
+
+            const VK_A: u16 = 0x41;
+            super::press(
+                surface,
+                VK_A,
+                Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                },
+            );
+            assert_eq!(crate::text_input::current_text(&input).as_deref(), Some(""));
+
+            // Held Meta modifier must also suppress character insertion.
+            super::hold(
+                Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                },
+                true,
+            );
+            super::press(surface, VK_A, Modifiers::default());
+            super::hold(
+                Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                },
+                false,
+            );
+            assert_eq!(crate::text_input::current_text(&input).as_deref(), Some(""));
+
+            // Plain key still inserts its character.
+            super::press(surface, VK_A, Modifiers::default());
+            assert_eq!(
+                crate::text_input::current_text(&input).as_deref(),
+                Some("a")
+            );
+
+            crate::text_input::stopped(surface);
+            // SAFETY: destroying the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
     }
 }

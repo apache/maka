@@ -1,16 +1,18 @@
 //! Scroll views: the GTK side of [`nsh_core::scroll`], which holds
 //! their offsets, wheel / touchpad / touch / keyboard scrolling with
-//! momentum, snapping, the core's scroll requests and scroll events.
+//! momentum, snapping, zooming, the core's scroll requests and scroll
+//! events.
 //!
-//! [`NshView`]'s `size_allocate` places the children by the offset. Every
-//! change of the offset reaches [`Host::moved`], which re-places the
-//! children, pins the sticky cells and feeds the native scroll value in
-//! the same frame. Reports are coalesced to one per frame by the view's
-//! frame callback on its surface ([`Surface::add_frame_callback`]), which
-//! also runs glides, animated scrolls, the indicator's fade and the
-//! refresh spinner, stops when none of them is left, and tells when the
-//! motion next ends ([`shared::deadline`]), so a scroll ends and reports
-//! it on time while the window draws no frames.
+//! [`NshView`]'s `size_allocate` places the children by the offset and,
+//! in a zoomable view, scales them by the zoom. Every change of the offset
+//! or zoom reaches [`Host::moved`], which re-places the children, pins the
+//! sticky cells and feeds the native scroll value in the same frame.
+//! Reports are coalesced to one per frame by the view's frame callback on
+//! its surface ([`Surface::add_frame_callback`]), which also runs glides,
+//! animated scrolls, the indicator's fade and the refresh spinner, stops
+//! when none of them is left, and tells when the motion next ends
+//! ([`shared::deadline`]), so a scroll ends and reports it on time while
+//! the window draws no frames.
 //!
 //! Here are what GTK does: drawing the indicator and the refresh spinner,
 //! the sticky cells' widgets, the keys the window gets, and finding the
@@ -20,12 +22,15 @@
 
 use std::rc::Rc;
 
-use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
+use gtk4::{self as gtk, gdk, glib, graphene, gsk, prelude::*};
 use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
     ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    scroll::{
+        self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
+        wheel_glide::Notches,
+    },
 };
 use rustc_hash::FxHashSet;
 
@@ -76,6 +81,11 @@ impl ScrollHost for Host<'_> {
         self.surface.control(|c| c.scroll(id, offset, applied));
     }
 
+    fn report_zoom(&self, scale: f32) {
+        let id = self.view.id();
+        self.surface.control(|c| c.zoom(id, scale));
+    }
+
     fn key_scrolled(&self, key_move: KeyMove) {
         let id = self.view.id();
         self.surface.control(|c| c.key_scrolled(id, key_move));
@@ -86,6 +96,7 @@ impl ScrollHost for Host<'_> {
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
         let scrolled =
             self.surface
                 .anim
@@ -111,7 +122,9 @@ impl ScrollHost for Host<'_> {
     fn relayout(&self) {
         self.view.invalidate_culled();
         self.view.queue_allocate();
+        self.view.queue_draw();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -161,7 +174,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn dark(&self) -> bool {
-        self.surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark
+        crate::system::dark(self.surface)
     }
 }
 
@@ -205,18 +218,37 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
+    let bar_shift = {
+        let state = view.state();
+        let Some(s) = &state.scroll else { return };
+        if s.sticky.is_empty() {
+            return;
+        }
+        if s.sticky.iter().any(|c| c.pinned) {
+            let frame_size = state.frame.size;
+            let horizontal = s.horizontal;
+            drop(state);
+            shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal)
+        } else {
+            Point::default()
+        }
+    };
     let state = view.state();
     let Some(s) = &state.scroll else { return };
-    if s.sticky.is_empty() {
-        return;
-    }
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
     let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
-    for (cell, shift) in s.sticky_shifts_with(value) {
+    let origin = s.origin();
+    for c in &s.sticky {
+        let extra = c.offset.map_or(0.0, value);
+        let mut shift = c.shift(origin, s.horizontal, Points(extra));
+        if c.pinned {
+            shift.x += bar_shift.x;
+            shift.y += bar_shift.y;
+        }
         let shift = (shift.x.0, shift.y.0);
-        with_cell(surface, view, cell, |cell| {
+        with_cell(surface, view, c.cell, |cell| {
             let mut cs = cell.state_mut();
             if cs.shift != shift {
                 cs.shift = shift;
@@ -224,6 +256,38 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
                 cell.moved();
             }
         });
+    }
+}
+
+/// Nested built-in bars follow a parent that scrolled or resized: only
+/// branches holding a scroll view (`scroll_count`) are walked.
+fn pin_descendant_bars(surface: &Surface, view: &NshView) {
+    if view.scroll_count() <= u32::from(view.state().scroll.is_some()) {
+        return;
+    }
+    visit_nested_scrolls(view, &mut |child| {
+        pin_sticky(surface, child);
+    });
+}
+
+fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
+    let mut child = view.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        let Ok(view) = widget.downcast::<NshView>() else {
+            continue;
+        };
+        let nested = view.scroll_count();
+        if nested == 0 {
+            continue;
+        }
+        let itself = u32::from(view.state().scroll.is_some());
+        if itself != 0 {
+            f(&view);
+        }
+        if nested > itself {
+            visit_nested_scrolls(&view, f);
+        }
     }
 }
 
@@ -325,6 +389,11 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
 /// The scroll view's frame changed size (nothing for other views).
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     shared::resized(&Host::new(surface, view));
+    // Nested bars sit on the visible part of a taller view: a clipping
+    // ancestor that changed size moves that part.
+    if view.state().clips() {
+        pin_descendant_bars(surface, view);
+    }
 }
 
 /// `ScrollBy`.
@@ -363,7 +432,13 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
 
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
+    let fade = view.state().scroll.as_ref().map(|s| s.behavior.fading_edge);
     shared::behavior(&Host::new(surface, view), behavior);
+    // The fade is drawn from the behavior alone: the shared logic has
+    // nothing to move or lay out for it, so it is redrawn here.
+    if fade.is_some_and(|f| f != behavior.fading_edge) {
+        view.queue_draw();
+    }
 }
 
 /// `Refreshing`.
@@ -371,12 +446,48 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
     shared::refreshing(&Host::new(surface, view), refreshing);
 }
 
-/// `scrollTo` and `scrollToEnd`.
+/// `scrollTo`, `scrollToEnd` and `zoomTo`.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
     shared::command(&Host::new(surface, view), command);
 }
 
 // Input.
+
+/// Whether a pinch over `view` zooms it: a scroll view the app lets zoom.
+pub(crate) fn pinches(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.zooms() && s.behavior.pinch)
+}
+
+/// A pinch (two fingers, a touchpad's or Ctrl + wheel's) over `view`
+/// ([`pinches`]) began: what moves stops.
+pub(crate) fn pinch_begin(surface: &Rc<Surface>, view: &NshView) {
+    shared::pinch_begin(&Host::new(surface, view));
+}
+
+/// The pinch is at `scale` times the zoom it began at, around `(x, y)`
+/// (`view`'s coordinates); past the limits it rubber-bands.
+pub(crate) fn pinch(surface: &Rc<Surface>, view: &NshView, scale: f32, x: f32, y: f32) {
+    shared::pinch(
+        &Host::new(surface, view),
+        scale,
+        point(Points(x), Points(y)),
+    );
+}
+
+/// The pinch around `(x, y)` ended: past the limits it springs back.
+pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
+    shared::pinch_end(&Host::new(surface, view), point(Points(x), Points(y)));
+}
+
+/// The scroll view left the tree: cancels an active drag, thumb, wheel or
+/// pinch without firing release actions, clamping rubber-banded zoom and
+/// offset back to rest limits.
+pub(crate) fn cancel_input(surface: &Rc<Surface>, view: &NshView) {
+    shared::cancel_input(&Host::new(surface, view));
+}
 
 /// A touchscreen drag on `view` began (the mouse never drags content).
 pub(crate) fn drag_begin(surface: &Rc<Surface>, view: &NshView) {
@@ -397,10 +508,13 @@ pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) 
 /// indicator, faded out or not: on the desktop it is a scroll bar.
 pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     let state = view.state();
-    state
-        .scroll
-        .as_ref()
-        .is_some_and(|s| s.grabs_thumb(state.frame.size, point(Points(x), Points(y))))
+    state.scroll.as_ref().is_some_and(|s| {
+        s.grabs_thumb_within(
+            state.frame.size,
+            view.visible_bounds(),
+            point(Points(x), Points(y)),
+        )
+    })
 }
 
 /// Reveal the indicator when the pointer reaches its draggable thumb.
@@ -428,9 +542,97 @@ pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
     shared::thumb_end(&Host::new(surface, view));
 }
 
+/// Gradient stops of an edge fade: `(opacity, position)` pairs ([`fade_stops`]).
+pub(crate) type FadeStops = [(f32, f32); 4];
+
+/// A content fade: whether it runs horizontally, its length and its stops.
+pub(crate) type ContentFade = (bool, f32, FadeStops);
+
+/// The `(opacity, position)` stops of the mask that fades a scroll view's
+/// content at the ends of its axis (`fadingEdgeLength`), as it is
+/// scrolled now, with the axis (`true` along x) and the viewport's length
+/// along it: positions run over the viewport from the view's own edges
+/// (not the content inset). A mirrored view's offset counts from the right:
+/// what lies past its left edge is the content past its far end. `None` when
+/// neither end fades, so nothing is pushed.
+pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
+    let s = state.scroll.as_ref()?;
+    let fade = s.behavior.fading_edge;
+    if fade.is_none() {
+        return None;
+    }
+    let size = state.frame.size;
+    let max = s.max(size);
+    let (viewport, max, offset) = if s.horizontal {
+        let offset = if s.mirrored { max.x - s.x } else { s.x };
+        (size.width, max.x, offset)
+    } else {
+        (size.height, max.y, s.y)
+    };
+    let (start, end) = shared::fading_edges(fade, viewport, viewport + max, offset);
+    Some((
+        s.horizontal,
+        viewport.0,
+        fade_stops(start, end, viewport.0)?,
+    ))
+}
+
+/// The mask's `(opacity, position)` stops over a viewport `viewport` long:
+/// the edge's opacity at each end, full opacity `length` points in. `None`
+/// when neither end shows a fade.
+pub(crate) fn fade_stops(start: EdgeFade, end: EdgeFade, viewport: f32) -> Option<FadeStops> {
+    if !(start.is_visible() || end.is_visible()) || viewport <= 0.0 {
+        return None;
+    }
+    // Each length is at most half the viewport, so the stops stay in order.
+    let at = |length: Points| (length.0 / viewport).clamp(0.0, 0.5);
+    Some([
+        (start.edge_opacity(), 0.0),
+        (1.0, at(start.length)),
+        (1.0, 1.0 - at(end.length)),
+        (end.edge_opacity(), 1.0),
+    ])
+}
+
+/// Whether `child` of scroll view `state` is chrome over its viewport, not
+/// content: the built-in scroll bar the core places last in the view,
+/// which it pins to the viewport on both axes (the only cells pinned so).
+/// The fade leaves it alone, as it does the indicator.
+pub(crate) fn pinned_to_viewport(state: &ViewState, child: NodeId) -> bool {
+    state
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned && c.cell == child))
+}
+
+/// Masks what follows with `fade` ([`content_fade`]) over a view `size`
+/// large, until the matching pop.
+pub(crate) fn push_fade(
+    snapshot: &gtk::Snapshot,
+    (horizontal, length, stops): ContentFade,
+    size: (f32, f32),
+) {
+    let end = if horizontal {
+        graphene::Point::new(length, 0.0)
+    } else {
+        graphene::Point::new(0.0, length)
+    };
+    let stops =
+        stops.map(|(opacity, at)| gsk::ColorStop::new(at, gdk::RGBA::new(0.0, 0.0, 0.0, opacity)));
+    snapshot.push_mask(gsk::MaskMode::Alpha);
+    snapshot.append_linear_gradient(
+        &graphene::Rect::new(0.0, 0.0, size.0, size.1),
+        &graphene::Point::new(0.0, 0.0),
+        &end,
+        &stops,
+    );
+    snapshot.pop();
+}
+
 /// Draws a scroll view's indicator, over its content (inside its clip),
-/// and the refresh spinner.
-pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
+/// and the refresh spinner. The indicator runs along what the views
+/// around `view` leave in sight of it ([`NshView::visible_bounds`]).
+pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState) {
     let Some(s) = &state.scroll else { return };
     let size = state.frame.size;
     if let Some((center, progress)) =
@@ -449,7 +651,7 @@ pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
     if !s.indicator || s.live.alpha <= 0.0 {
         return;
     }
-    let Some((thumb, _)) = s.thumb(size) else {
+    let Some((thumb, _)) = s.thumb_within(size, view.visible_bounds()) else {
         return;
     };
     let rect = graphene::Rect::new(
@@ -496,6 +698,12 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     shared::wheel_begin(&Host::new(surface, view));
 }
 
+/// Fingers came to rest on the touchpad: a glide of `view` stops where it
+/// is. Whether it glided.
+pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
+    shared::catch(&Host::new(surface, view))
+}
+
 /// A wheel or touchpad scroll by `(dx, dy)` points (positive: content
 /// moves up / left, as GTK reports wheel deltas). Without [`wheel_begin`]
 /// it is a mouse wheel, which settles when idle.
@@ -503,10 +711,11 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
-/// `smoothWheel` view or on discrete whole-notch steps unless the system
-/// reduces motion (while fractional high-resolution deltas stay direct).
+/// A mouse wheel's notch of `(dx, dy)` points (`notches` of them, or a part
+/// of one), `line` points a line along each axis: in the view's own lines
+/// (`wheelLineHeight`), gliding on a `smoothWheel` or `wheelMomentum` view
+/// or on discrete whole-notch steps unless the system reduces motion (while
+/// fractional high-resolution deltas stay direct).
 /// `None` once it glides, else the notch for the platform's own wheel to
 /// take.
 pub(crate) fn wheel_notch(
@@ -515,6 +724,7 @@ pub(crate) fn wheel_notch(
     dx: f32,
     dy: f32,
     line: Point<Points>,
+    notches: Notches,
 ) -> Option<(f32, f32)> {
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
@@ -526,7 +736,7 @@ pub(crate) fn wheel_notch(
     if !surface.environment.get().reduce_motion
         && (shared::smooth_wheel(&host) || (discrete && can_glide))
     {
-        shared::wheel_smooth(&host, d);
+        shared::wheel_smooth(&host, d, notches);
         return None;
     }
     Some((d.x.0, d.y.0))
@@ -559,8 +769,8 @@ fn key_move(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<(bool, KeyMov
         Key::Right | Key::KP_Right => (true, KeyMove::Points(KEY_LINE)),
         Key::Page_Up | Key::KP_Page_Up => (false, KeyMove::Pages(-1.0)),
         Key::Page_Down | Key::KP_Page_Down => (false, KeyMove::Pages(1.0)),
-        Key::space if shift => (false, KeyMove::Pages(-1.0)),
-        Key::space => (false, KeyMove::Pages(1.0)),
+        Key::space | Key::KP_Space if shift => (false, KeyMove::Pages(-1.0)),
+        Key::space | Key::KP_Space => (false, KeyMove::Pages(1.0)),
         Key::Home | Key::KP_Home => (false, KeyMove::Start),
         Key::End | Key::KP_End => (false, KeyMove::End),
         _ => return None,
@@ -612,12 +822,27 @@ pub(crate) fn watch_keys(surface: &Rc<Surface>, window: &gtk::Window, root: &Nsh
     let weak = Rc::downgrade(surface);
     let on = root.downgrade();
     window.connect_focus_widget_notify(move |window| {
-        if let (Some(surface), Some(root)) = (weak.upgrade(), on.upgrade())
-            && let Some(focus) = GtkWindowExt::focus(window)
+        if let (Some(surface), Some(root), Some(focus)) =
+            (weak.upgrade(), on.upgrade(), GtkWindowExt::focus(window))
+            && !IN_PLACE.get()
         {
             reveal(&surface, &root, &focus);
         }
     });
+}
+
+thread_local! {
+    /// A focus moving without scrolling its widget into view ([`in_place`]).
+    static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `focus`, which moves the focus, leaving the scroll views where they
+/// are (`Command::FocusInPlace`, the pointer's focus: the view is where the
+/// pointer is). The window tells its new focus widget while `focus` runs.
+pub(crate) fn in_place(focus: impl FnOnce()) {
+    let before = IN_PLACE.replace(true);
+    focus();
+    IN_PLACE.set(before);
 }
 
 /// Scrolls the scroll views around the newly focused `focus` (animated)
@@ -763,6 +988,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fade_stops_run_from_each_edge_opacity_to_full_over_its_length() {
+        let edge = |length: f32, strength: f32| EdgeFade {
+            length: Points(length),
+            strength,
+        };
+        assert_eq!(fade_stops(edge(0.0, 0.0), edge(0.0, 0.0), 100.0), None);
+        // Grown in at the start only: the end stays opaque.
+        assert_eq!(
+            fade_stops(edge(20.0, 0.5), edge(10.0, 0.0), 100.0),
+            Some([(0.5, 0.0), (1.0, 0.2), (1.0, 0.9), (1.0, 1.0)])
+        );
+        assert_eq!(
+            fade_stops(edge(20.0, 1.0), edge(10.0, 1.0), 100.0),
+            Some([(0.0, 0.0), (1.0, 0.2), (1.0, 0.9), (0.0, 1.0)])
+        );
+        assert_eq!(fade_stops(edge(20.0, 1.0), edge(0.0, 0.0), 0.0), None);
+    }
+
+    #[test]
+    fn the_content_fade_follows_the_offset_and_leaves_the_pinned_bar_out() {
+        crate::gtk_test::run(|| {
+            let view = NshView::new(2, ViewKind::Scroll);
+            {
+                let mut state = view.state_mut();
+                state.frame = crate::gtk_test::frame(0.0, 0.0, 200.0, 100.0);
+                let s = state.scroll.as_mut().unwrap();
+                s.content = nsh_core::geometry::size(Points(200.0), Points(300.0));
+            }
+            assert_eq!(content_fade(&view.state()), None, "no fade set");
+            view.state_mut()
+                .scroll
+                .as_mut()
+                .unwrap()
+                .behavior
+                .fading_edge = nsh_core::FadingEdge::both(Points(20.0));
+            // At the top: only the bottom fades, over the view's height.
+            assert_eq!(
+                content_fade(&view.state()),
+                Some((
+                    false,
+                    100.0,
+                    [(1.0, 0.0), (1.0, 0.2), (1.0, 0.8), (0.0, 1.0)]
+                ))
+            );
+            // Half the length down: the top fade is half grown in.
+            view.state_mut().scroll.as_mut().unwrap().y = Points(10.0);
+            assert_eq!(content_fade(&view.state()).unwrap().2[0], (0.5, 0.0));
+
+            let mut bar = StickyCell::default();
+            bar.cell = 6;
+            bar.pinned = true;
+            view.state_mut().scroll.as_mut().unwrap().sticky = vec![sticky_cell(4, 0.0, 50.0), bar];
+            assert!(
+                !pinned_to_viewport(&view.state(), 4),
+                "a sticky header is content"
+            );
+            assert!(pinned_to_viewport(&view.state(), 6), "the built-in bar");
+        });
+    }
+
+    #[test]
+    fn a_right_to_left_list_fades_the_side_its_content_goes_on() {
+        crate::gtk_test::run(|| {
+            let view = NshView::new(2, ViewKind::Scroll);
+            let opacities = |x: f32| {
+                let mut state = view.state_mut();
+                state.frame = crate::gtk_test::frame(0.0, 0.0, 100.0, 40.0);
+                let s = state.scroll.as_mut().unwrap();
+                s.content = nsh_core::geometry::size(Points(300.0), Points(40.0));
+                s.horizontal = true;
+                s.mirrored = true;
+                s.x = Points(x);
+                s.behavior.fading_edge = nsh_core::FadingEdge {
+                    start: Points(20.0),
+                    end: Points(40.0),
+                };
+                drop(state);
+                let [left, a, b, right] = content_fade(&view.state()).unwrap().2;
+                assert_eq!(
+                    (a.1, b.1),
+                    (0.2, 0.6),
+                    "`start` is the left, `end` the right"
+                );
+                (left.0, right.0)
+            };
+            // It starts at its right: more of it lies to the left only.
+            assert_eq!(opacities(0.0), (0.0, 1.0));
+            assert_eq!(opacities(100.0), (0.0, 0.0));
+            assert_eq!(opacities(190.0), (0.5, 0.0), "near its left end");
+            assert_eq!(opacities(200.0), (1.0, 0.0));
+        });
+    }
+
+    #[test]
+    fn keypad_space_scrolls_like_space() {
+        use gdk::{Key, ModifierType as M};
+        for modifiers in [M::empty(), M::SHIFT_MASK, M::CONTROL_MASK] {
+            assert_eq!(
+                key_move(Key::KP_Space, modifiers),
+                key_move(Key::space, modifiers)
+            );
+        }
+    }
+
+    #[test]
     fn scroll_keys() {
         use gdk::{Key, ModifierType as M};
         assert_eq!(
@@ -816,11 +1146,14 @@ mod tests {
             let line = point(Points(40.0), Points(50.0));
 
             // Whole discrete notch glides by default when reduce_motion is off.
-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 50.0, line), None);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
+                None
+            );
 
             // Fractional hi-res wheel step (1/8 notch) stays direct unless smoothWheel is set.
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 6.25, line),
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line, Notches::new(0.125, 0.0)),
                 Some((0.0, 6.25))
             );
 
@@ -830,7 +1163,10 @@ mod tests {
                 ..Default::default()
             };
             behavior(&surface, &scroll, &smooth);
-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 6.25, line), None);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line, Notches::new(0.125, 0.0)),
+                None
+            );
 
             // Paging disables smooth gliding so notches snap directly.
             let paging = ScrollBehavior {
@@ -839,7 +1175,7 @@ mod tests {
             };
             behavior(&surface, &scroll, &paging);
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
                 Some((0.0, 50.0))
             );
 
@@ -849,7 +1185,7 @@ mod tests {
             env.reduce_motion = true;
             surface.environment.set(env);
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
                 Some((0.0, 50.0))
             );
         });

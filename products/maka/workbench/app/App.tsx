@@ -21,18 +21,23 @@ import {
   batch,
   cleanup,
   computed,
+  createAnimatedValue,
+  Easing,
   effect,
-  Image,
+  host as nativeShell,
   keymap,
   platform,
+  reduceMotion,
   signal,
   Storage,
+  type ViewRef,
   Text,
   untracked,
   View,
   type JSX,
   type Signal,
 } from 'nsh';
+import { Tabs } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import type {
   AgentWorkspaceSelection,
@@ -68,10 +73,10 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Application, currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { revealFromLauncher } from './systemPermissionsCore';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
-import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
   createHostQuickToolsDeployment,
@@ -81,40 +86,48 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
-import { registerTrayActions } from './trayMenuPreferences';
-import logo from './assets/maka.png';
+import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
   controlsLeft,
-  controlsRight,
+  headerInsets,
   createTopChromeSidebar,
   inlineTitleBar,
   ownTitleBar,
+  panelTopInset,
   routeRootCreation,
+  sidebarIconSize,
+  sidebarRowHeight,
   TITLE_BAR_HEIGHT,
-  TOP_CHROME_HEIGHT,
   topChromeBar,
-  topChromeEdgePadding,
+  sidebarShortcut,
   windowDrag,
   windowTitle,
 } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
   DEFAULT_SIDEBAR_WIDTH,
   Workbench,
-  canDockBrowser,
+  WorkbenchTitleBar,
+  workbenchLayout,
   canDockPreview,
   isCompactViewport,
-  sideCardWidth,
-  sidePaneRoom,
+  sidePaneVisible,
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
+import { HoldDictationOverlay } from './holdDictation';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
-import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
+import {
+  ConversationSkeleton,
+  LoadingReveal,
+  SettingsSkeleton,
+  SidebarListSkeleton,
+} from './Loading';
 import { Icon } from './Icon';
-import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
+import { currentLocale, isRtlLayout, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
   Button,
@@ -122,33 +135,49 @@ import {
   C,
   controlHoverStyle,
   controlStyle,
+  controlWellRadius,
   ink,
   lineWidth,
+  motion,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   radius,
-  raisedControlStyle,
+  segmentedThumbStyle,
+  sidebarLabelStyle,
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
-  controlDisabledStyle,
   fontWeights,
+  isTouchIdiom,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
-import { InteractionAction } from './InteractionComposer';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { sidebarPreferences } from './sidebarPreferences';
+import { DialogClose, DialogHeader, ModalDialog, hasOpenModalSurface } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
-import { PluginInstances } from './plugins/RuntimeView';
+import { RecallSearch, type RecallAnchor } from './RecallSearch';
+import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
-import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import {
+  ComputerSwitcher,
+  SettingsComputerSwitcher,
+  type WorkspaceBrowserFleet,
+} from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
-import { resolveMultiComputerTargetRoot } from './sidebarMultiComputer';
+import {
+  resolveMultiComputerTargetRoot,
+  resolveSidebarSearch,
+  selectBotOnRoot,
+  type FleetMarkReadTarget,
+} from './sidebarMultiComputer';
 import {
   activateWsl,
   connectRoot,
@@ -176,7 +205,12 @@ import {
   type WslEnvironmentInfo,
 } from './scopedRoots';
 import { ensurePredictionPreferences } from './messagePrediction';
+import { RoomJoin } from './RoomJoin';
+import { openRoomJoin, roomInviteNavigation } from './roomInviteNavigation';
+import { subscribeRoomInviteLinks } from './roomInviteLinks';
+import { watchNotificationPress } from './notifications';
 import { errorText, renderText, UiError } from './text';
+import { collectUnread, runWithConcurrency } from './unread';
 
 type Configuration = {
   navigation: UiTarget;
@@ -191,7 +225,7 @@ type SavedRoot = {
   activeWslDistro?: string | null;
   targetRootId?: string;
   sideSessionIds?: string[];
-  sidebarExpanded: boolean;
+  terminalSidebar?: boolean;
   sidebarWidth?: number;
   settings: { model?: ModelSelection; page?: string; rootId?: string | null } | null;
 };
@@ -199,7 +233,7 @@ type SavedRoot = {
 type Selection = { rootId: string; sessionId: string | null; kind: AgentSessionKind };
 
 type SidePane = {
-  id: Signal<string>;
+  id(): string;
   handle: Signal<ConversationSessionHandle | null>;
   render(): JSX.Element;
 };
@@ -348,19 +382,48 @@ function App(
     const root = target();
     return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
   };
-  const sidebarExpanded = signal(
+  const terminal = platform.idiom === 'terminal';
+  const terminalSidebar = signal(
     isCompactViewport()
       ? selection().kind === 'agent' && selected() === null
-      : (saved?.sidebarExpanded ?? true),
+      : (saved?.terminalSidebar ?? true),
   );
-  const sidebarWidth = signal(saved?.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH);
-  let wasCompact = isCompactViewport();
+  const menuOpen = signal(false);
+  const sidebarWidth = signal(saved?.sidebarWidth ?? (terminal ? 256 : DEFAULT_SIDEBAR_WIDTH));
+  const sidebarExpanded = () =>
+    terminal
+      ? terminalSidebar()
+      : isCompactViewport()
+        ? menuOpen()
+        : sidebarPreferences.layout.expanded();
+  const setSidebarExpanded = (open: boolean) => {
+    if (terminal) terminalSidebar.set(open);
+    else if (isCompactViewport()) menuOpen.set(open);
+    else
+      void sidebarPreferences.layout
+        .set(open)
+        .catch((reason) => console.error('Saving sidebar preference', reason));
+  };
+  let sidebarButton: ViewRef | undefined;
   effect(() => {
-    const compactNow = isCompactViewport();
-    if (compactNow && !wasCompact && untracked(sidebarExpanded)) {
-      sidebarExpanded.set(false);
-    }
-    wasCompact = compactNow;
+    if (!isCompactViewport() && untracked(menuOpen)) menuOpen.set(false);
+  });
+  if (platform.os === 'web') {
+    cleanup(nativeShell.on('sidebarBack', () => menuOpen.set(false)));
+    cleanup(() => {
+      if (untracked(menuOpen)) void nativeShell.call('sidebarMenu', { open: false });
+    });
+    effect(() => {
+      void nativeShell.call('sidebarMenu', { open: menuOpen() });
+    });
+  }
+  let hadMenu = false;
+  effect(() => {
+    const open = menuOpen();
+    if (hadMenu !== open) sidebarButton?.focus();
+    hadMenu = open;
+    if (open && !hasOpenModalSurface())
+      return keymap.bind('escape', () => menuOpen.set(false), { when: 'always' });
   });
   const workspaceMode = computed(() =>
     selection().kind === 'room' ? ('rooms' as const) : ('conversations' as const),
@@ -475,9 +538,16 @@ function App(
       settingsPage.set(undefined);
     });
   };
-  const isLocalOnlySettingsPage = (page?: string) =>
-    platform.os !== 'web' &&
-    (page === 'system-permissions' || page === 'tray-menu' || page === quickToolsSettings);
+  const isLocalOnlySettingsPage = (page?: string) => {
+    if (platform.os === 'web') return false;
+    const pageId = page?.split('#')[0];
+    return (
+      pageId === 'system-permissions' ||
+      pageId === 'tray-menu' ||
+      pageId === 'dictation' ||
+      pageId === quickToolsSettings
+    );
+  };
   const activeSettingsRootId = computed<string | null>(() => {
     if (isLocalOnlySettingsPage(settingsPage())) return localRootId;
     const explicit = settingsRootId();
@@ -561,6 +631,10 @@ function App(
   const restoredSides = platform.idiom === 'terminal' ? [] : (saved?.sideSessionIds ?? []);
   const sides = signal<SidePane[]>(restoredSides.map((id) => createSide(id)));
   const besides = () => sides().map((pane) => pane.id());
+  const besideSessionIds = () => {
+    const card = sideCard()?.pane()?.id();
+    return card ? [...besides(), card] : besides();
+  };
   const sideFor = (id: string) => sides().find((pane) => pane.id() === id);
   function createSide(
     id: string,
@@ -701,10 +775,10 @@ function App(
   };
   let wslActivationGen = 0;
   let wslLeaveCheckGen = 0;
-  const leaveRoomWorkspace = async (): Promise<boolean> => {
+  const leaveRoomWorkspace = async (current: () => boolean): Promise<boolean> => {
     const room = roomWorkspace();
     if (!room) return true;
-    if (room.leave) return await room.leave();
+    if (room.leave) return await room.leave(current);
     await room.flush();
     return true;
   };
@@ -748,6 +822,11 @@ function App(
     const startGen = wslActivationGen;
     const startNavGen = navigationGeneration;
     const leaveGen = ++wslLeaveCheckGen;
+    const current = () =>
+      alive &&
+      wslLeaveCheckGen === leaveGen &&
+      wslActivationGen === startGen &&
+      navigationGeneration === startNavGen;
     const buildSelection = (nextRootId: string): Selection =>
       options?.restoreSelection && options.restoreSelection.rootId === nextRootId
         ? options.restoreSelection
@@ -762,45 +841,22 @@ function App(
     ];
     try {
       if (selection().kind === 'room') {
-        if (!(await leaveRoomWorkspace())) return;
-        if (
-          !alive ||
-          wslLeaveCheckGen !== leaveGen ||
-          wslActivationGen !== startGen ||
-          navigationGeneration !== startNavGen
-        ) {
-          return;
-        }
+        if (!(await leaveRoomWorkspace(current)) || !current()) return;
       }
-      if ((await Promise.all(panes.map((pane) => pane?.leave()))).includes(false)) return;
-      if (
-        !alive ||
-        wslLeaveCheckGen !== leaveGen ||
-        wslActivationGen !== startGen ||
-        navigationGeneration !== startNavGen ||
-        !(await closeLauncher())
-      ) {
-        return;
-      }
-      if (
-        !alive ||
-        wslLeaveCheckGen !== leaveGen ||
-        wslActivationGen !== startGen ||
-        navigationGeneration !== startNavGen
-      ) {
-        return;
-      }
+      if ((await Promise.all(panes.map((pane) => pane?.leave(current)))).includes(false)) return;
+      if (!current() || !(await closeLauncher(undefined, current)) || !current()) return;
     } catch {
       return;
     }
+    const existing = !options?.overrideRoot
+      ? roots().find((root) => root.kind === 'wsl' && root.wslDistro === distro && root.connected)
+      : undefined;
+    if (!existing && session()?.hasUnsavedDraft?.()) return;
     const gen = ++wslActivationGen;
     // Capture navigation intent at selection time so if the user navigates elsewhere while WSL
     // is activating, the connection still finishes in the background without hijacking the view.
     const navGen = ++navigationGeneration;
 
-    const existing = !options?.overrideRoot
-      ? roots().find((root) => root.kind === 'wsl' && root.wslDistro === distro && root.connected)
-      : undefined;
     if (existing) {
       const pending = activatingWsl();
       if (pending && pending.distro !== distro) {
@@ -819,9 +875,14 @@ function App(
             .catch(() => {});
         }
         if (!alive || wslActivationGen !== gen || navigationGeneration !== navGen) return;
+        const message = renderText(errorText(reason, 'Could not connect to WSL.'));
+        if (session()?.hasUnsavedDraft?.()) {
+          toast.show({ tone: 'danger', message });
+          return;
+        }
         batch(() => {
           activatingWsl.set({ distro });
-          wslError.set(renderText(errorText(reason, 'Could not connect to WSL.')));
+          wslError.set(message);
         });
         return;
       }
@@ -1030,14 +1091,18 @@ function App(
         : Storage.setItem(routeKey, JSON.stringify(next));
     void write.catch(reportRoots);
   };
-  const setSelection = (next: Selection) => {
+  const shellSearch = signal<string | null>(null);
+  const pendingRecall = signal<RecallAnchor | undefined>(undefined);
+  const setSelection = (next: Selection, anchor?: RecallAnchor) => {
     const current = untracked(selection);
+    pendingRecall.set(anchor);
     if (
       current.rootId === next.rootId &&
       current.kind === next.kind &&
       current.sessionId === next.sessionId
     )
       return;
+    shellSearch.set(null);
     selection.set(next);
     persistSelection(next);
   };
@@ -1107,6 +1172,10 @@ function App(
     () => hasMultiComputer() && workspaceMode() === 'conversations' && !settingsOpened(),
     roots,
     checkConnections,
+    {
+      excludeCatalogRootId: () => (platform.os === 'web' ? null : localRootId),
+      selectedRef: scopedSelection,
+    },
   );
   checkConnections();
   const mainWindow = desktopAvailable ? currentWindow() : null;
@@ -1133,17 +1202,17 @@ function App(
   // asked, then its conversation. One at a time; it stays with that conversation.
   type SideCard = {
     parent: string | null;
+    /** Optional vertical page coordinate (px) where the side chat was triggered. */
+    anchorTop?: number;
     /** Its conversation, once the question is asked. */
     pane: Signal<SidePane | null>;
     render(): JSX.Element;
   };
   const sideCard = signal<SideCard | null>(null);
-  const sideCardBudget = () =>
-    workspaceMode() === 'conversations' && sideCard() !== null ? sideCardWidth() : 0;
   const previewShown = () => preview()?.shown() ?? false;
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
-    canDockPreview(sideCardBudget()) &&
+    canDockPreview() &&
     (preview()?.shown() ?? false) &&
     (preview()?.fullscreen?.() ?? false);
   const closePreview = () => {
@@ -1155,41 +1224,51 @@ function App(
       settingsOpened() ||
       workspaceMode() !== 'conversations' ||
       (preview()?.modalSuppressed() ?? false),
-    focused: () => preview()?.focused() ?? false,
-    cardWidth: sideCardBudget,
-    close: closePreview,
   });
-  const sideRoom = () =>
-    sidePaneRoom(
-      sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget()),
-      previewShown() && canDockPreview(sideCardBudget()),
-      sideCardBudget(),
-    );
+  const conversationLayout = computed(() =>
+    workbenchLayout(
+      sidebarWidth(),
+      previewFullscreen() ? 0 : sides().length,
+      previewShown() && !previewFullscreen(),
+    ),
+  );
+  const sideRoom = () => conversationLayout().sideLimit;
+  const visibleSides = () => (conversationLayout().sideOverlay ? 1 : conversationLayout().slots);
+  const preferredSide = () => {
+    if (!previewShown() || !canDockPreview()) return -1;
+    const id = preview()?.selectionConversation?.()?.sessionId;
+    return id ? sides().findIndex((pane) => pane.id() === id) : -1;
+  };
+  const sideVisible = (index: number) => sidePaneVisible(index, visibleSides(), preferredSide());
   const launcherClosed = () =>
     batch(() => {
       assistant.set(null);
       launcherOpened.set(false);
     });
-  const closeLauncher = async (expectedSessionId?: string): Promise<boolean> => {
+  const closeLauncher = async (
+    expectedSessionId?: string,
+    current = () => true,
+  ): Promise<boolean> => {
     const pane = assistant();
     if (expectedSessionId !== undefined && pane?.id() !== expectedSessionId) return true;
     if (pane) {
       if (blocked()) return false;
       try {
         const owner = pane.handle();
-        if (owner && !(await owner.leave())) return false;
+        if (owner && !(await owner.leave(current))) return false;
       } catch (reason) {
         console.warn('Could not close the quick launcher conversation:', reason);
         return false;
       }
       if (expectedSessionId !== undefined && assistant()?.id() !== expectedSessionId) return true;
     }
+    if (!current() || assistant() !== pane) return false;
     launcherClosed();
     return true;
   };
   // A conversation is open in one pane at a time, and the popup is one of them.
-  const releaseAssistant = (id: string | null) =>
-    id !== null && assistant()?.id() === id ? closeLauncher() : Promise.resolve(true);
+  const releaseAssistant = (id: string | null, current?: () => boolean) =>
+    id !== null && assistant()?.id() === id ? closeLauncher(id, current) : Promise.resolve(true);
   const openElsewhere = (id: string) =>
     sideFor(id) !== undefined || assistant()?.id() === id || sideCard()?.pane()?.id() === id;
   const clearMainSession = async (expected: string): Promise<boolean> => {
@@ -1238,19 +1317,23 @@ function App(
       : []),
     ...(roomWorkspace()?.agentPane ? [roomWorkspace()!.agentPane!()] : []),
   ]);
-  const closeSideCard = async (expectedSessionId?: string): Promise<boolean> => {
+  const closeSideCard = async (
+    expectedSessionId?: string,
+    current = () => true,
+  ): Promise<boolean> => {
     const card = sideCard();
     if (card === null) return true;
     if (expectedSessionId !== undefined && card.pane()?.id() !== expectedSessionId) return true;
     try {
       const owner = card.pane()?.handle();
-      if (owner && !(await owner.leave())) return false;
+      if (owner && !(await owner.leave(current))) return false;
     } catch (reason) {
       console.warn('Could not close the side question:', reason);
       return false;
     }
     if (expectedSessionId !== undefined && sideCard()?.pane()?.id() !== expectedSessionId)
       return true;
+    if (!current()) return false;
     if (sideCard() === card) sideCard.set(null);
     return true;
   };
@@ -1288,6 +1371,7 @@ function App(
       if (!closed || !alive || blocked()) return;
       const card: SideCard = {
         parent: selected(),
+        anchorTop: request.anchorTop,
         pane: signal<SidePane | null>(null),
         // The card stays as its question becomes a conversation.
         render: () => (
@@ -1357,10 +1441,15 @@ function App(
       }
       if (!current()) return false;
     }
-    if (!(await closeSideCard()) || !current() || !(await releaseAssistant(id)) || !current())
+    if (
+      !(await closeSideCard(undefined, current)) ||
+      !current() ||
+      !(await releaseAssistant(id, current)) ||
+      !current()
+    )
       return false;
     const from = sideFor(id);
-    if (from && (!(await openSide(from, null)) || !current())) return false;
+    if (from && (!(await openSide(from, null, id, current)) || !current())) return false;
     if (
       needsRoute &&
       (!(await openSessionOn(rootId(), parent, { generation, kind: parentKind })) || !current())
@@ -1391,29 +1480,40 @@ function App(
     pane: SidePane,
     id: string | null,
     expectedCurrent?: string,
+    current = () => true,
   ): Promise<boolean> => {
     if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
-    if (!alive || blocked() || !(await releaseAssistant(id))) return false;
+    if (!alive || blocked() || !(await releaseAssistant(id, current)) || !current()) return false;
     const original = pane.id();
     if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
     const owner = pane.handle();
     try {
-      if (id !== original && owner && !(await owner.leave())) return false;
+      if (id !== original && owner && !(await owner.leave(current))) return false;
       if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
       const index = sides().indexOf(pane);
       if (
         !alive ||
+        !current() ||
         blocked() ||
         index < 0 ||
         pane.id() !== original ||
         (id !== null &&
           id !== original &&
-          (index >= sideRoom() || id === selected() || openElsewhere(id)))
+          (!sideVisible(index) || id === selected() || openElsewhere(id)))
       )
         return false;
       batch(() => {
-        if (id === null) sides.set(sides().filter((side) => side !== pane));
-        else pane.id.set(id);
+        if (id === null) {
+          sides.set(sides().filter((side) => side !== pane));
+        } else {
+          const room = sideRoom();
+          const destination = Math.min(index, Math.max(0, room - 1));
+          if (id !== original || index !== destination) {
+            const next = sides().filter((side) => side !== pane);
+            next.splice(destination, 0, id === original ? pane : createSide(id));
+            sides.set(next);
+          }
+        }
       });
       return true;
     } catch (reason) {
@@ -1422,10 +1522,12 @@ function App(
     }
   };
   const pendingAutomations = signal<{ rootId: string; sessionId: string | null } | null>(null);
-  const activatingBotWsl = signal<string | null>(null);
-  const activatingAutomationsWsl = signal<string | null>(null);
-  let botWslGen = 0;
-  let automationsWslGen = 0;
+  type WslDestination = 'bot' | 'automations' | 'rooms';
+  const pendingWsl = signal<{ destination: WslDestination; distro: string } | null>(null);
+  const activatingFor = (destination: WslDestination) => {
+    const pending = pendingWsl();
+    return pending?.destination === destination ? pending.distro : null;
+  };
   const pendingOpenBot = new Map<string, Promise<string | null>>();
 
   const ensureBotSession = (targetRootId: string): Promise<string | null> => {
@@ -1448,7 +1550,7 @@ function App(
               return reply.value;
             })();
       if (value.kind !== 'opened') {
-        throw new UiError('Bot could not be opened: {reason}', {
+        throw new UiError('Baka could not be opened: {reason}', {
           reason: value.reason ?? value.kind,
         });
       }
@@ -1474,42 +1576,48 @@ function App(
 
   const switchSelection = async (
     next: Selection,
-    current: () => boolean,
+    isLatest: () => boolean,
     options?: {
       preserveStageOpen?: boolean;
+      anchor?: RecallAnchor;
       automations?: { rootId: string; sessionId: string | null } | null;
     },
   ) => {
     cancelRoomOpen();
     if (!options?.preserveStageOpen) cancelStageOpen();
     const original = selection();
+    const current = () => isLatest() && selection() === original;
     const changesRoot = original.rootId !== next.rootId;
+    const leavingPanes = changesRoot || next.kind === 'room';
+    const panes = () => [
+      session(),
+      ...sides().map((pane) => pane.handle()),
+      sideCard()?.pane()?.handle(),
+    ];
     try {
+      if (leavingPanes) {
+        if ((await Promise.all(panes().map((pane) => pane?.leave(current)))).includes(false))
+          return false;
+        if (!current() || !(await closeLauncher(undefined, current)) || !current()) return false;
+      }
       if (original.kind === 'room') {
-        if (!(await leaveRoomWorkspace())) return false;
+        if (!(await leaveRoomWorkspace(current))) return false;
         if (!current()) return false;
         // Rooms stays mounted while Conversations shows; its side conversation must not, or the
         // session would be open in two panes.
-        const side = next.kind === 'room' ? undefined : roomWorkspace()?.agentPane?.();
+        const side = leavingPanes ? undefined : roomWorkspace()?.agentPane?.();
         const sideId = side?.sessionId() ?? null;
         if (side && sideId !== null && !(await side.close(sideId))) return false;
         if (!current()) return false;
       }
-      if (changesRoot || next.kind === 'room') {
-        const panes = [
-          session(),
-          ...sides().map((pane) => pane.handle()),
-          sideCard()?.pane()?.handle(),
-        ];
-        if ((await Promise.all(panes.map((pane) => pane?.leave()))).includes(false)) return false;
-        if (!current() || !(await closeLauncher())) return false;
-      } else {
+      if (!leavingPanes) {
         const id = next.sessionId;
-        if (!current() || !(await releaseAssistant(id))) return false;
-        const from = id === null ? undefined : sideFor(id);
-        if (from && !(await openSide(from, null))) return false;
-        if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard()))
-          return false;
+        if (!current() || !(await releaseAssistant(id, current))) return false;
+        if (id !== null) {
+          const from = sideFor(id);
+          if (from && !(await openSide(from, null, id, current))) return false;
+          if (sideCard()?.pane()?.id() === id && !(await closeSideCard(id, current))) return false;
+        }
         if (!current()) return false;
         const leavingAutomations =
           !options?.automations &&
@@ -1517,16 +1625,33 @@ function App(
         if (
           (id !== original.sessionId || leavingAutomations) &&
           session() &&
-          !(await session()!.leave())
+          !(await session()!.leave(current))
         )
           return false;
         if (leavingAutomations && id === original.sessionId) {
           session()?.closeAutomations?.();
         }
       }
-      if (!current() || selection() !== original) return false;
+      if (
+        original.kind === 'agent' &&
+        (leavingPanes || (original.sessionId !== next.sessionId && !session()))
+      ) {
+        const stage = preview();
+        if (stage?.confirmLeaveSession) {
+          const valid = () => current() && preview() === stage;
+          const ids = leavingPanes
+            ? [original.sessionId, ...besides(), sideCard()?.pane()?.id()]
+            : [original.sessionId];
+          for (const id of ids) {
+            if (id && !(await stage.confirmLeaveSession(id, valid))) return false;
+          }
+          if (!valid()) return false;
+        }
+      }
+      if (leavingPanes && panes().some((pane) => pane?.hasUnsavedDraft?.())) return false;
+      if (!current()) return false;
       if (changesRoot) {
-        closePreview();
+        preview()?.hide?.();
         batch(() => {
           sides.set([]);
           sideCard.set(null);
@@ -1543,7 +1668,7 @@ function App(
       ) {
         // selectRoom only accepts a route that is already a room; from Conversations the
         // selection below opens it.
-        if (!(await roomWorkspace()!.open(next.sessionId)) || !current()) return false;
+        if (!(await roomWorkspace()!.open(next.sessionId)) || !isLatest()) return false;
       }
       if (next.kind === 'agent' && next.sessionId !== original.sessionId) lastAgent.set(next);
       else if (changesRoot) lastAgent.set(null);
@@ -1553,9 +1678,10 @@ function App(
         activatingWsl.set(null);
         wslError.set(null);
         pendingAutomations.set(options?.automations ?? null);
-        activatingAutomationsWsl.set(null);
-        activatingBotWsl.set(null);
-        setSelection(next);
+        pendingWsl.set(null);
+        if (next.kind === 'agent' && preferredSide() >= 0)
+          preview()?.selectionConversation?.()?.dismiss();
+        setSelection(next, options?.anchor);
         if (changesRoot) {
           if (nextRoot?.kind === 'wsl') {
             const distro = nextRoot.wslDistro ?? null;
@@ -1603,36 +1729,60 @@ function App(
     }
   };
   const openSession = (id: string | null): Promise<boolean> => openSessionOn(rootId(), id);
-  const openScoped = async (ref: ScopedSessionRef) => {
+  if (ownTitleBar) {
+    const pressed = signal<{ rootId: string; sessionId: string } | null>(null);
+    watchNotificationPress((rootId, sessionId) => {
+      mainWindow?.focus();
+      pressed.set({ rootId, sessionId });
+    });
+    effect(() => {
+      const target = pressed();
+      if (!target || !runtime.ready() || blocked()) return;
+      pressed.set(null);
+      untracked(() => {
+        void openSessionOn(target.rootId, target.sessionId).then((opened) => {
+          if (opened) session()?.revealConversation?.();
+        });
+      });
+    });
+  }
+  const openScoped = async (ref: Selection, anchor?: RecallAnchor) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
-    const opened = await switchSelection(ref, current);
+    const opened = await switchSelection(ref, current, { anchor });
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
   };
+  const computerTarget = () => ({
+    computerFilter: computerFilter(),
+    activeRootId: rootId(),
+    localRootId: platform.os === 'web' ? null : localRootId,
+    roots: roots(),
+  });
   const resolveFeatureTargetRoot = (explicitRootId?: string | null): string | null =>
-    explicitRootId ??
-    resolveMultiComputerTargetRoot({
-      computerFilter: computerFilter(),
-      activeRootId: rootId(),
-      localRootId: platform.os === 'web' ? null : localRootId,
-      roots: roots(),
-    });
+    explicitRootId ?? resolveMultiComputerTargetRoot(computerTarget());
   const openBotOn = (explicitRootId?: string | null) => {
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
     if (!targetRootId) return;
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
-    if (isCompactViewport()) sidebarExpanded.set(false);
+    if (isCompactViewport()) setSidebarExpanded(false);
     void (async () => {
       try {
-        const botSessionId = await ensureBotSession(targetRootId);
-        if (!botSessionId || !current()) return;
-        const opened = await switchSelection(
-          { rootId: targetRootId, sessionId: botSessionId, kind: 'agent' },
+        const opened = await selectBotOnRoot({
+          rootId: targetRootId,
+          activeSessionId: () => {
+            const state = rootCatalog.botStates().get(targetRootId);
+            if (state) return state.activeSessionId;
+            return activeViewOwner()?.rootId === targetRootId
+              ? (session()?.activeBotSessionId?.() ?? null)
+              : null;
+          },
+          ensureBotSession,
+          switchSelection,
           current,
-        );
+        });
         if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
       } catch (reason) {
         if (alive) {
@@ -1644,38 +1794,6 @@ function App(
       }
     })();
   };
-  const activateWslForBot = (distro: string) => {
-    if (!alive || blocked()) return;
-    const gen = ++botWslGen;
-    const navGen = ++navigationGeneration;
-    activatingBotWsl.set(distro);
-    const syncWsl = () =>
-      void listWslEnvironments()
-        .then((latest) => {
-          if (alive) wslEnvs.set(latest);
-        })
-        .catch(() => {});
-    void activateWsl(distro)
-      .then((confirmed) => {
-        if (!alive) return;
-        replaceDistroRoot(distro, confirmed);
-        void refreshRoots().catch(reportRoots);
-        syncWsl();
-        if (botWslGen === gen) activatingBotWsl.set(null);
-        if (botWslGen !== gen || navigationGeneration !== navGen) return;
-        openBotOn(confirmed.rootId);
-      })
-      .catch((reason) => {
-        if (!alive) return;
-        syncWsl();
-        if (botWslGen === gen) activatingBotWsl.set(null);
-        if (botWslGen !== gen || navigationGeneration !== navGen) return;
-        toast.show({
-          tone: 'danger',
-          message: renderText(errorText(reason, 'Could not connect to WSL.')),
-        });
-      });
-  };
   const openAutomationsOn = (
     explicitRootId?: string | null,
     sessionFilter: string | null = null,
@@ -1683,7 +1801,7 @@ function App(
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
     if (!targetRootId) return;
-    if (isCompactViewport()) sidebarExpanded.set(false);
+    if (isCompactViewport()) setSidebarExpanded(false);
     const mountedSession = session();
     if (
       workspaceMode() === 'conversations' &&
@@ -1694,8 +1812,7 @@ function App(
     ) {
       ++navigationGeneration;
       pendingAutomations.set(null);
-      activatingBotWsl.set(null);
-      activatingAutomationsWsl.set(null);
+      pendingWsl.set(null);
       mountedSession.openAutomations?.(sessionFilter);
       return;
     }
@@ -1713,37 +1830,41 @@ function App(
       if (target()?.rootId !== targetRootId) chooseTarget(targetRootId);
     })();
   };
-  const activateWslForAutomations = (distro: string) => {
+  const activateWslFor = async (destination: WslDestination, distro: string) => {
     if (!alive || blocked()) return;
-    const gen = ++automationsWslGen;
-    const navGen = ++navigationGeneration;
-    activatingAutomationsWsl.set(distro);
-    const syncWsl = () =>
-      void listWslEnvironments()
-        .then((latest) => {
-          if (alive) wslEnvs.set(latest);
-        })
-        .catch(() => {});
-    void activateWsl(distro)
-      .then((confirmed) => {
-        if (!alive) return;
-        replaceDistroRoot(distro, confirmed);
-        void refreshRoots().catch(reportRoots);
-        syncWsl();
-        if (automationsWslGen === gen) activatingAutomationsWsl.set(null);
-        if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
-        openAutomationsOn(confirmed.rootId, null);
-      })
-      .catch((reason) => {
-        if (!alive) return;
-        syncWsl();
-        if (automationsWslGen === gen) activatingAutomationsWsl.set(null);
-        if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
+    const generation = ++navigationGeneration;
+    const request = { destination, distro };
+    pendingWsl.set(request);
+    try {
+      const confirmed = await activateWsl(distro);
+      if (!alive) return;
+      replaceDistroRoot(distro, confirmed);
+      void refreshRoots().catch(reportRoots);
+      if (generation !== navigationGeneration) return;
+      switch (destination) {
+        case 'bot':
+          return openBotOn(confirmed.rootId);
+        case 'automations':
+          return openAutomationsOn(confirmed.rootId, null);
+        case 'rooms':
+          return openRoomsOn(confirmed.rootId);
+      }
+    } catch (reason) {
+      if (alive && generation === navigationGeneration)
         toast.show({
           tone: 'danger',
           message: renderText(errorText(reason, 'Could not connect to WSL.')),
         });
-      });
+    } finally {
+      if (alive) {
+        if (pendingWsl() === request) pendingWsl.set(null);
+        void listWslEnvironments()
+          .then((latest) => {
+            if (alive) wslEnvs.set(latest);
+          })
+          .catch(reportRoots);
+      }
+    }
   };
   const showLocal = async (options?: { preserveStageOpen?: boolean }) => {
     const generation = ++navigationGeneration;
@@ -1873,16 +1994,38 @@ function App(
     resumeRootWrites(root, navigation);
   }
   let pickerInstance = 0;
+  const pickingFolder = signal(false);
+  const creationBlocked = () =>
+    creating() || blocked() || picker() !== null || pickingFolder() || connection();
+  const openRootPicker = async (root: RootInfo) => {
+    if (!ownTitleBar || !root.hostFs) {
+      picker.set({ root, instance: ++pickerInstance });
+      return;
+    }
+    pickingFolder.set(true);
+    try {
+      const folderParams = root.wslDistro ? { wslDistro: root.wslDistro } : {};
+      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
+        timeout: 0,
+      });
+      if (!path || !alive) return;
+      const dest = roots().find((r) => r.rootId === root.rootId);
+      if (!dest?.connected || !dest.endpoints.includes('agent') || !canWrite(dest))
+        throw new UiError('Could not open the conversation.');
+      void createScoped(dest, { kind: 'directory', path });
+    } catch (reason) {
+      if (alive) reportRoots(reason);
+    } finally {
+      if (alive) pickingFolder.set(false);
+    }
+  };
   const newScoped = () => {
     const root = target();
     if (
       !root?.connected ||
       !root.endpoints.includes('agent') ||
       !canWrite(root) ||
-      creating() ||
-      blocked() ||
-      picker() ||
-      connection()
+      creationBlocked()
     )
       return;
     if (retryCreation()) {
@@ -1897,21 +2040,12 @@ function App(
         : { kind: 'directory', path };
       void createScoped(root, workspace);
     } else {
-      picker.set({ root, instance: ++pickerInstance });
+      void openRootPicker(root);
     }
   };
   const newConversationOn = (targetId: string, nextCheckout?: ProjectCheckout) => {
     const root = roots().find((r) => r.rootId === targetId);
-    if (
-      !root ||
-      !root.connected ||
-      !root.endpoints.includes('agent') ||
-      creating() ||
-      blocked() ||
-      picker() ||
-      connection()
-    )
-      return;
+    if (!root || !root.connected || !root.endpoints.includes('agent') || creationBlocked()) return;
     chooseTarget(root.rootId, nextCheckout);
     if (nextCheckout) {
       const workspace: AgentWorkspaceSelection = nextCheckout.projectId
@@ -1919,11 +2053,11 @@ function App(
         : { kind: 'directory', path: nextCheckout.path };
       void createScoped(root, workspace);
     } else {
-      picker.set({ root, instance: ++pickerInstance });
+      void openRootPicker(root);
     }
   };
   const newConversationMulti = () => {
-    if (creating() || blocked() || picker() || connection()) return;
+    if (creationBlocked()) return;
     const connected = roots().filter(
       (r) => r.connected && r.endpoints.includes('agent') && canWrite(r),
     );
@@ -2061,15 +2195,14 @@ function App(
   cleanup(() => {
     toast.dismiss(CONNECTION_TOAST_ID);
   });
-  const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
-  const conversationSidebarDocked = () =>
-    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
+  const conversationPaneVisible = () =>
+    shell.visible() && !menuOpen() && !previewFullscreen() && !previewDialog();
+  const conversationSidebarDocked = () => sidebarExpanded() && conversationLayout().canDock;
+  const whatsNewMobileDrawerOpen = () =>
+    !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
-      !sidebarExpanded() &&
-      canDockBrowser(previewShown(), sideCardBudget()) &&
-      conversationPaneVisible() &&
-      !blocked(),
+      !sidebarExpanded() && conversationLayout().canDock && conversationPaneVisible() && !blocked(),
   );
   const roomDirectory: RoomDirectory = {
     rootId,
@@ -2098,8 +2231,14 @@ function App(
       let kind: AgentSessionKind = 'agent';
       if (found.connected && found.endpoints.includes('agent')) {
         try {
-          kind = (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session
-            .kind;
+          const meta = (
+            await rootClient(targetRootId).query('agent', 'sessionMetadata', {
+              sessionIds: [sessionId],
+            })
+          ).sessions[0];
+          kind =
+            meta?.kind ??
+            (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session.kind;
         } catch {
           kind = 'agent';
         }
@@ -2128,6 +2267,7 @@ function App(
     return roots().find((r) => r.connected)?.rootId ?? null;
   };
   const openSettingsFor = (targetId: string | null, model?: ModelSelection, page?: string) => {
+    menuOpen.set(false);
     if (!alive || blocked()) return;
     const resolvedTarget = isLocalOnlySettingsPage(page) ? localRootId : targetId;
     if (
@@ -2145,8 +2285,7 @@ function App(
       settingsWslGen++;
       batch(() => {
         settingsActivatingWsl.set(null);
-        activatingBotWsl.set(null);
-        activatingAutomationsWsl.set(null);
+        pendingWsl.set(null);
         settingsRootId.set(resolvedTarget);
         settingsModel.set(model);
         settingsPage.set(page);
@@ -2165,6 +2304,18 @@ function App(
     }
     apply();
   };
+  if (ownTitleBar)
+    cleanup(
+      subscribeRoomInviteLinks((uri) => {
+        mainWindow?.focus();
+        openRoomJoin(uri);
+      }),
+    );
+  effect(() => {
+    if (roomInviteNavigation()?.kind !== 'relay') return;
+    roomInviteNavigation.set(null);
+    openSettingsFor(localRootId, undefined, 'remote-access#relays');
+  });
   const closeSettings = () => {
     if (!alive || blocked()) return;
     navigationGeneration++;
@@ -2241,7 +2392,7 @@ function App(
     },
     sessionId: selected,
     visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
-    paneVisible: conversationPaneVisible,
+    paneVisible: () => conversationPaneVisible() && !conversationLayout().sideOverlay,
     blocked,
     connectionLost: () =>
       !appUpdater.isInstalling() &&
@@ -2253,18 +2404,17 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
+    sidebarDocked: () => conversationLayout().canDock,
     previewDocked: () =>
-      sideCardBudget() > 0 ||
-      (previewShown() && canDockPreview(sideCardBudget())) ||
-      Math.min(sideRoom(), sides().length) > 0,
+      (previewShown() && canDockPreview()) ||
+      Math.min(conversationLayout().slots, sides().length) > 0,
     showSidebar() {
       if (blocked()) return;
       sidebarHover?.close();
-      sidebarExpanded.set(true);
+      setSidebarExpanded(true);
     },
     hideSidebar() {
-      if (!blocked()) sidebarExpanded.set(false);
+      if (!blocked()) setSidebarExpanded(false);
     },
     dismissRoute() {
       if (!settingsOpened() || blocked()) return false;
@@ -2274,16 +2424,12 @@ function App(
       return true;
     },
     get openBeside() {
-      return platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
+      return sideRoom() > 0 ? openBeside : undefined;
     },
+    besideSessionIds,
     ...(platform.idiom === 'terminal'
       ? {}
       : {
-          // The side question in its card is beside the conversation too.
-          besideSessionIds: () => {
-            const card = sideCard()?.pane()?.id();
-            return card ? [...besides(), card] : besides();
-          },
           askBeside,
           openSideQuestion,
           sideQuestionId: () => sideCard()?.pane()?.id() ?? null,
@@ -2294,10 +2440,36 @@ function App(
   };
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
-      shell.openSettings(undefined, 'system-permissions');
+      void revealFromLauncher({ opened: launcherOpened, close: closeLauncher }, () => {
+        shell.openSettings(undefined, 'system-permissions');
+        mainWindow?.focus();
+      });
     }),
   );
-  let trayLauncherControls: { toggle(): void; launch(key: string): void } | null = null;
+  cleanup(
+    registerPluginErrorRecovery({
+      isRemote: () =>
+        platform.os !== 'web' &&
+        (settingsOpened()
+          ? activeSettingsRootId() !== null && activeSettingsRootId() !== localRootId
+          : rootId() !== localRootId),
+      switchToLocal: () => {
+        if (settingsOpened()) {
+          applySettingsComputer(localRootId);
+        } else {
+          void showLocal();
+        }
+      },
+      canOpenSettings: () => !settingsOpened(),
+      openSettings: () => {
+        openSettingsFor(platform.os !== 'web' ? localRootId : defaultSettingsRootId());
+      },
+    }),
+  );
+  let trayLauncherControls: {
+    toggle(options?: TrayLauncherToggleOptions): void;
+    launch(key: string): void;
+  } | null = null;
   const runTrayActionLeavingSettings = (action: () => void) => {
     if (!alive || blocked()) return;
     if (!settingsOpened()) {
@@ -2322,8 +2494,8 @@ function App(
       newConversation: () => {
         runTrayActionLeavingSettings(() => newConversationOn(localRootId));
       },
-      toggleLauncher: () => {
-        trayLauncherControls?.toggle();
+      toggleLauncher: (options) => {
+        trayLauncherControls?.toggle(options);
       },
       openMakaBot: () => {
         runTrayActionLeavingSettings(() => openBotOn(localRootId));
@@ -2362,18 +2534,28 @@ function App(
     conversations: () => session()?.sidebar ?? null,
 
     fallback: {
-      shown: conversationSidebarDocked,
+      shown: () => conversationSidebarDocked() || menuOpen(),
       toggle: () => {
         sidebarHover?.close();
-        sidebarExpanded.set(!sidebarExpanded());
+        setSidebarExpanded(!sidebarExpanded());
       },
       ...(sidebarHover && { hover: sidebarHover.hover }),
     },
+  });
+  const toggleSidebar = () => {
+    if (blocked() || hasOpenModalSurface()) return;
+    if (isCompactViewport()) menuOpen.set(!menuOpen());
+    else topChromeSidebar.toggle();
+  };
+  effect(() => {
+    if (terminal || settingsOpened() || hasOpenModalSurface()) return;
+    return keymap.bind(sidebarShortcut, toggleSidebar, { when: 'always', overFocused: true });
   });
   const switchWorkspace = (
     mode: 'conversations' | 'rooms',
     options?: { preserveStageOpen?: boolean },
   ) => {
+    menuOpen.set(false);
     if (mode === workspaceMode()) {
       resetSettingsClosedState();
       return Promise.resolve(true);
@@ -2396,54 +2578,170 @@ function App(
       options,
     );
   };
-  const modeSwitch = () => (
-    <View
-      role="tablist"
-      accessibilityLabel={tr('Workspace mode')}
-      style={{
-        flexDirection: 'row',
-        backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-        padding: 2,
-        gap: 2,
-        borderRadius: radius(8),
-      }}
-    >
-      <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
-        {(mode) => (
-          <Button
-            role="tab"
-            accessibilityLabel={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
-            selected={workspaceMode() === mode()}
-            disabled={blocked()}
-            onPress={() => void switchWorkspace(mode())}
-            style={{
-              flex: 1,
-              height: 28,
-              alignItems: 'center',
-              justifyContent: 'center',
-              ...(workspaceMode() === mode()
-                ? raisedControlStyle()
-                : { backgroundColor: 'transparent' }),
-              borderRadius: radius(6),
-            }}
-            surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Text
+  let modeSlideSeq = 0;
+  let lastWorkspaceMode = untracked(workspaceMode);
+  const modeSwitchVisible = () => !settingsOpened() && sidebarExpanded();
+  const modeSlide = signal<{
+    seq: number;
+    from: 'conversations' | 'rooms';
+    to: 'conversations' | 'rooms';
+  } | null>(null);
+  effect(() => {
+    const next = workspaceMode();
+    if (next !== lastWorkspaceMode) {
+      const from = lastWorkspaceMode;
+      lastWorkspaceMode = next;
+      if (untracked(modeSwitchVisible) && !untracked(reduceMotion)) {
+        modeSlide.set({ seq: ++modeSlideSeq, from, to: next });
+      } else {
+        modeSlide.set(null);
+      }
+    }
+  });
+  effect(() => {
+    if (!modeSwitchVisible() && untracked(modeSlide) !== null) {
+      modeSlide.set(null);
+    }
+  });
+  const handledModeSlideSeq: Record<'conversations' | 'rooms', number> = {
+    conversations: 0,
+    rooms: 0,
+  };
+  const makeModeSwitch = (surfaceMode: 'conversations' | 'rooms') => () => {
+    const terminal = platform.idiom === 'terminal';
+    if (terminal) {
+      return (
+        <ViewSegmentGroup accessibilityLabel={tr('Workspace mode')}>
+          <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
+            {(mode) => (
+              <ViewSegment
+                label={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
+                selected={workspaceMode() === mode()}
+                disabled={blocked()}
+                onPress={() => void switchWorkspace(mode())}
+                style={{
+                  flex: 1,
+                  height: isTouchIdiom() ? 32 : 26,
+                  paddingHorizontal: 0,
+                  alignItems: 'center',
+                }}
+                textStyle={{
+                  fontSize: 13,
+                  lineHeight: 16,
+                  fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
+                }}
+              />
+            )}
+          </Each>
+        </ViewSegmentGroup>
+      );
+    }
+    const targetIndex = surfaceMode === 'rooms' ? 1 : 0;
+    const initialEvent = untracked(modeSlide);
+    const startIndex =
+      initialEvent &&
+      initialEvent.to === surfaceMode &&
+      initialEvent.seq !== handledModeSlideSeq[surfaceMode] &&
+      !untracked(reduceMotion)
+        ? initialEvent.from === 'rooms'
+          ? 1
+          : 0
+        : targetIndex;
+    const trackWidth = signal(0);
+    const slide = createAnimatedValue(startIndex);
+    cleanup(() => slide.stop());
+    effect(() => {
+      const active = workspaceMode() === surfaceMode && modeSwitchVisible();
+      const event = modeSlide();
+      const width = trackWidth();
+      if (!active) {
+        slide.stop();
+        return;
+      }
+      if (
+        event &&
+        event.to === surfaceMode &&
+        event.seq !== handledModeSlideSeq[surfaceMode] &&
+        width > 6
+      ) {
+        handledModeSlideSeq[surfaceMode] = event.seq;
+        slide.stop();
+        if (reduceMotion()) {
+          slide.set(targetIndex);
+          return;
+        }
+        slide.set(event.from === 'rooms' ? 1 : 0);
+        void slide.timing(targetIndex, {
+          duration: motion.slide,
+          easing: Easing.bezier(...motion.easeCurve),
+        });
+      } else if (!event || event.to !== surfaceMode) {
+        slide.set(targetIndex);
+      }
+    });
+    const rtl = isRtlLayout();
+    return (
+      <Tabs
+        orientation="horizontal"
+        accessibilityLabel={tr('Workspace mode')}
+        onLayout={({ bounds }) => {
+          if (bounds.size.width > 0) trackWidth.set(bounds.size.width);
+        }}
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 2,
+          padding: 2,
+          borderRadius: controlWellRadius(radius(PILL), 2),
+          backgroundColor: ink(0.055),
+        }}
+      >
+        <If when={trackWidth() > 6}>
+          <View
+            accessibilityElementsHidden
+            style={[
+              {
+                position: 'absolute',
+                top: 2,
+                bottom: 2,
+                ...(rtl ? { right: 2 } : { left: 2 }),
+                width: (trackWidth() - 6) / 2,
+                ...segmentedThumbStyle(),
+                borderRadius: radius(PILL),
+                transform: [{ translateX: slide.mul(((trackWidth() - 2) / 2) * (rtl ? -1 : 1)) }],
+              },
+              { pointerEvents: 'none' },
+            ]}
+          />
+        </If>
+        <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
+          {(mode) => (
+            <ViewSegment
+              label={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
+              selected={workspaceMode() === mode()}
+              disabled={blocked()}
+              onPress={() => void switchWorkspace(mode())}
               style={{
-                ...menuDetailTextStyle,
-                fontWeight: fontWeights.medium,
-                color: workspaceMode() === mode() ? C.text : C.secondary,
+                flex: 1,
+                height: isTouchIdiom() ? 32 : 26,
+                paddingHorizontal: 0,
+                alignItems: 'center',
+                ...(trackWidth() <= 6 && workspaceMode() === mode() ? segmentedThumbStyle() : {}),
               }}
-            >
-              {mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
-            </Text>
-          </Button>
-        )}
-      </Each>
-    </View>
-  );
+              textStyle={{
+                fontSize: 13,
+                lineHeight: 16,
+                fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
+                transform: [{ translateY: -0.5 }],
+              }}
+            />
+          )}
+        </Each>
+      </Tabs>
+    );
+  };
+  const modeSwitch = makeModeSwitch('conversations');
+  const roomsModeSwitchBar = makeModeSwitch('rooms');
 
   function openBeside(id: string) {
     if (!alive || blocked() || id === selected() || sideFor(id)) return;
@@ -2457,14 +2755,14 @@ function App(
     if (room === 0) return;
     const open = sides();
     if (open.length < room) sides.set([...open, createSide(id)]);
-    else void openSide(open[room - 1]!, id);
+    else void openSide(open[Math.max(room - 1, preferredSide())]!, id);
   }
   function sideShell(pane: SidePane): ConversationShell {
     return {
       sessionId: pane.id,
       roomDirectory,
-      visible: () => shell.visible() && sides().indexOf(pane) < sideRoom(),
-      paneVisible: () => conversationPaneVisible() && sides().indexOf(pane) < sideRoom(),
+      visible: () => shell.visible() && sideVisible(sides().indexOf(pane)),
+      paneVisible: () => conversationPaneVisible() && sideVisible(sides().indexOf(pane)),
       blocked,
       connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
       openSession: (id) => openSide(pane, id),
@@ -2474,8 +2772,8 @@ function App(
       previewDocked: () => {
         const index = sides().indexOf(pane);
         return (
-          (previewShown() && canDockPreview(sideCardBudget())) ||
-          (index >= 0 && index + 1 < Math.min(sideRoom(), sides().length))
+          (previewShown() && canDockPreview()) ||
+          (index >= 0 && index + 1 < Math.min(conversationLayout().slots, sides().length))
         );
       },
       showSidebar() {},
@@ -2528,14 +2826,30 @@ function App(
     const id = assistant()?.id();
     if (id !== undefined && (await closeLauncher())) await showSession(id);
   };
-  const openRemoteRooms = (root: RootInfo) => {
-    chooseTarget(root.rootId);
-    const generation = ++navigationGeneration;
-    void switchSelection(
-      { rootId: root.rootId, sessionId: null, kind: 'room' },
-      () => alive && !blocked() && navigationGeneration === generation,
-    );
+  const openRoomsOn = (rootId: string) => {
+    if (!alive || blocked()) return;
+    void openScoped({ rootId, sessionId: lastRoomId(rootId), kind: 'room' });
   };
+  const openRemoteRooms = (root: RootInfo) => openRoomsOn(root.rootId);
+  const roomsModeSwitch = () => (
+    <View style={{ gap: 8 }}>
+      {roomsModeSwitchBar()}
+      <If when={hasMultiComputer()}>
+        <ComputerSwitcher
+          title={tr('Rooms')}
+          testID="rooms-computer-switcher"
+          roots={() =>
+            roots().filter((root) => !root.connected || root.endpoints.includes('agent'))
+          }
+          wslEnvs={wslEnvs}
+          activeRootId={rootId}
+          activatingDistro={() => activatingFor('rooms')}
+          onSelectRoot={openRoomsOn}
+          onActivateWsl={(distro) => void activateWslFor('rooms', distro)}
+        />
+      </If>
+    </View>
+  );
   const targetCreating = () => {
     const root = target();
     return creating() || (root !== undefined && !canWrite(root));
@@ -2549,26 +2863,30 @@ function App(
   const toggleFallbackSidebar = () => {
     if (blocked()) return;
     sidebarHover?.close();
-    sidebarExpanded.set(!sidebarExpanded());
+    setSidebarExpanded(!sidebarExpanded());
   };
   const withFallbackHeader = (content: JSX.Element, title?: string) => (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <If when={!conversationSidebarDocked() && !topChromeBar}>
+      <If when={terminal ? !conversationSidebarDocked() : Boolean(title)}>
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
             height: 44,
-            paddingHorizontal: 8,
+            paddingLeft: 8,
+            paddingRight: 8,
+            ...headerInsets(!conversationSidebarDocked(), !shell.previewDocked(), 8),
             flexShrink: 0,
           }}
         >
-          <SidebarToggle
-            expanded={fallbackSidebarVisible()}
-            toggle={toggleFallbackSidebar}
-            hover={sidebarHover?.hover}
-          />
+          <If when={terminal}>
+            <SidebarToggle
+              expanded={fallbackSidebarVisible()}
+              toggle={toggleFallbackSidebar}
+              hover={sidebarHover?.hover}
+            />
+          </If>
           <If when={Boolean(title)}>
             <Text
               style={[
@@ -2596,6 +2914,26 @@ function App(
       />,
       (target() ?? currentRoot())?.name,
     );
+  const fleetMarkingRead = signal(false);
+  const resolveHost = async (targetRootId: string) => {
+    if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
+    const scoped = await scopeRoot(targetRootId);
+    return createHost(scoped as unknown as typeof uiHost);
+  };
+  const searchConversations = () => {
+    const active = session();
+    const route = resolveSidebarSearch(computerTarget(), Boolean(active?.searchConversations));
+    switch (route.kind) {
+      case 'session':
+        return active!.searchConversations!();
+      case 'shell':
+        return shellSearch.set(route.rootId);
+      case 'mirror':
+        return serverSearch.set(true);
+      case 'unavailable':
+        return reportRoots(new UiError('The computer is unavailable.'));
+    }
+  };
   const fleet: WorkspaceBrowserFleet = {
     localRootId: platform.os === 'web' ? null : localRootId,
     activeRootId: rootId,
@@ -2609,15 +2947,15 @@ function App(
       if (next !== null) chooseTarget(next);
     },
     openSession: (ref) => {
-      if (isCompactViewport()) sidebarExpanded.set(false);
+      if (isCompactViewport()) setSidebarExpanded(false);
       void openScoped(ref);
     },
     newConversationOn: (targetId, nextCheckout) => {
-      if (isCompactViewport()) sidebarExpanded.set(false);
+      if (isCompactViewport()) setSidebarExpanded(false);
       newConversationOn(targetId, nextCheckout);
     },
     newConversationMulti: () => {
-      if (isCompactViewport()) sidebarExpanded.set(false);
+      if (isCompactViewport()) setSidebarExpanded(false);
       newConversationMulti();
     },
     activateWsl: (distro) => {
@@ -2633,17 +2971,17 @@ function App(
         'remote-access',
       );
     },
-    openSettingsOn: (root) => {
-      if (isCompactViewport()) sidebarExpanded.set(false);
-      openSettingsFor(root.rootId);
+    openSettingsOn: (root, page) => {
+      if (isCompactViewport()) setSidebarExpanded(false);
+      openSettingsFor(root.rootId, undefined, page);
     },
     openRoomsOn: openRemoteRooms,
     openBotOn,
-    activateWslForBot,
-    activatingBotWsl,
+    activateWslForBot: (distro) => void activateWslFor('bot', distro),
+    activatingBotWsl: () => activatingFor('bot'),
     openAutomationsOn,
-    activateWslForAutomations,
-    activatingAutomationsWsl,
+    activateWslForAutomations: (distro) => void activateWslFor('automations', distro),
+    activatingAutomationsWsl: () => activatingFor('automations'),
     automationsActive: () =>
       workspaceMode() === 'conversations' &&
       !settingsOpened() &&
@@ -2656,7 +2994,38 @@ function App(
         () => alive && !blocked() && navigationGeneration === generation,
       );
     },
+    recall: {
+      search: searchConversations,
+      resolveHost,
+      open: openScoped,
+      takeAnchor(root, id) {
+        const anchor = pendingRecall();
+        if (!anchor || rootId() !== root || selected() !== id) return;
+        pendingRecall.set(undefined);
+        return anchor;
+      },
+    },
     searchAcrossComputers: () => serverSearch.set(true),
+    async confirmRemoteSessionRemoval(ref, current) {
+      if (ref.rootId !== rootId()) return true;
+      const stage = preview();
+      const generation = navigationGeneration;
+      const valid = () =>
+        alive &&
+        current() &&
+        !blocked() &&
+        navigationGeneration === generation &&
+        rootId() === ref.rootId &&
+        preview() === stage;
+      if (!(await flushSessionDraft(ref.sessionId)))
+        throw new UiError(
+          'The draft is not ready to save. Return to the conversation before deleting it.',
+        );
+      if (!valid()) return false;
+      if (stage?.confirmLeaveSession && !(await stage.confirmLeaveSession(ref.sessionId, valid)))
+        return false;
+      return valid();
+    },
     onRemoteSessionRemoved: (ref) => {
       if (selection().rootId === ref.rootId && selection().sessionId === ref.sessionId) {
         const generation = ++navigationGeneration;
@@ -2664,6 +3033,141 @@ function App(
           { rootId: ref.rootId, sessionId: null, kind: 'agent' },
           () => alive && !blocked() && navigationGeneration === generation,
         );
+      } else if (ref.rootId === rootId()) {
+        void sessionRemoved(ref.sessionId).catch(reportRoots);
+      }
+    },
+    markingRead: () => fleetMarkingRead(),
+    markReadTargets: async (targets, options) => {
+      if (!alive || fleetMarkingRead()) return;
+      const expandRoots = options?.expandUnreadRoots ?? [];
+      if (targets.length === 0 && expandRoots.length === 0) return;
+      fleetMarkingRead.set(true);
+      const expandSet = new Set(expandRoots);
+      const merged: FleetMarkReadTarget[] = targets.filter((t) => !expandSet.has(t.rootId));
+      let expandError: unknown = null;
+      for (const targetRootId of expandRoots) {
+        if (!alive) break;
+        const cachedBot = rootCatalog.botStates().get(targetRootId);
+        let botId = cachedBot?.sessionId ?? null;
+        let botUnread = Boolean(cachedBot?.unread);
+        let botThrough = cachedBot?.unreadThrough ?? null;
+        if (!cachedBot?.ready) {
+          try {
+            const head = await rootClient(targetRootId).query('agent', 'botOutbox', { limit: 0 });
+            if (!alive) break;
+            botId = head.isBot ? (head.sessionId ?? null) : null;
+            botUnread = Boolean(head.isBot && botId && head.through > head.readThrough);
+            botThrough = botUnread ? head.through : null;
+          } catch (reason) {
+            if (expandError === null) expandError = reason;
+            continue;
+          }
+        }
+        try {
+          let after: string | null = null;
+          let revision: string | undefined;
+          const seenCursors = new Set<string>();
+          const seenSessionIds = new Set<string>();
+          const rootTargets: FleetMarkReadTarget[] = [];
+          let botRowUnread = false;
+          for (;;) {
+            const page: import('./host').Output<'agent', 'list'> = await rootClient(
+              targetRootId,
+            ).query('agent', 'list', {
+              kind: 'agent' as const,
+              filter: 'active_or_unread' as const,
+              rootsOnly: false,
+              includeArchived: false,
+              scope: { kind: 'all' as const },
+              position: after
+                ? { kind: 'after' as const, cursor: after, revision }
+                : { kind: 'start' as const },
+            });
+            if (!alive) break;
+            if (revision === undefined) revision = page.revision;
+            const eligible = collectUnread(page.sessions, {
+              isBot: false,
+              sessionId: botId,
+              through: 0,
+              readThrough: 0,
+            }).sessions;
+            for (const session of eligible) {
+              if (!session.tailMessageId || seenSessionIds.has(session.id)) continue;
+              seenSessionIds.add(session.id);
+              rootTargets.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
+            }
+            if (
+              botId &&
+              botUnread &&
+              !botRowUnread &&
+              page.sessions.some(
+                (s) => s.id === botId && !s.archived && s.hasUnread && s.tailMessageId,
+              )
+            ) {
+              botRowUnread = true;
+            }
+            if (!page.after || seenCursors.has(page.after)) break;
+            seenCursors.add(page.after);
+            after = page.after;
+          }
+          if (botId && botUnread && botThrough != null) {
+            rootTargets.push({
+              kind: 'bot',
+              rootId: targetRootId,
+              sessionId: botId,
+              through: botThrough,
+              markSessionRead: botRowUnread,
+            });
+          }
+          merged.push(...rootTargets);
+        } catch (reason) {
+          const text = reason instanceof Error ? reason.message : String(reason);
+          if (text.includes('active_or_unread')) {
+            merged.push(...targets.filter((t) => t.rootId === targetRootId));
+          } else if (expandError === null) {
+            expandError = reason;
+          }
+        }
+      }
+      const markSession = async (targetRootId: string, sessionId: string) => {
+        const reply = await mutateRoot(rootWrite(targetRootId, 'markRead', { sessionId }));
+        if (reply.kind === 'rejected') throw new Error(reply.error);
+        if (reply.value.kind === 'rejected') {
+          throw new UiError('Read confirmation rejected: {reason}', {
+            reason: reply.value.reason,
+          });
+        }
+      };
+      const tasks: Array<() => Promise<void>> = [];
+      for (const target of merged) {
+        if (target.kind === 'session') {
+          tasks.push(() => markSession(target.rootId, target.sessionId));
+        } else {
+          tasks.push(async () => {
+            const reply = await mutateRoot(
+              rootWrite(target.rootId, 'markBotRead', {
+                sessionId: target.sessionId,
+                through: target.through,
+              }),
+            );
+            if (reply.kind === 'rejected') throw new Error(reply.error);
+          });
+          if (target.markSessionRead) {
+            tasks.push(() => markSession(target.rootId, target.sessionId));
+          }
+        }
+      }
+      const runError = await runWithConcurrency(tasks, 4, () => alive);
+      const firstError = expandError ?? runError;
+      if (!alive) return;
+      fleetMarkingRead.set(false);
+      if (firstError !== null) {
+        toast.show({
+          id: 'workbench.mark-read-error',
+          tone: 'danger',
+          message: renderText(errorText(firstError, 'Could not mark conversations as read.')),
+        });
       }
     },
   };
@@ -2674,16 +3178,12 @@ function App(
     connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
     openSession: (id) => openSessionOn(localRootId, id),
     get openBeside() {
-      return isLocal() && platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
+      return isLocal() && sideRoom() > 0 ? openBeside : undefined;
     },
+    besideSessionIds: () => (isLocal() ? besideSessionIds() : []),
     ...(platform.idiom === 'terminal'
       ? {}
       : {
-          besideSessionIds: () => {
-            if (!isLocal()) return [];
-            const card = sideCard()?.pane()?.id();
-            return card ? [...besides(), card] : besides();
-          },
           askBeside,
           openSideQuestion: (sessionId, parent) =>
             isLocal() ? openSideQuestion(sessionId, parent) : openSessionOn(localRootId, sessionId),
@@ -2703,19 +3203,19 @@ function App(
     sessionGroupsError: () => '',
     hasMore: () => false,
     loading: () => rootCatalog.merged().loading,
-    waitingForRevision: () => false,
     error: () => '',
     projectError: () => '',
     setScope: () => {},
     setFilter: (next: 'all' | 'archived' | 'needs_you') => webEmptyFilter.set(next),
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     loadMore: async () => 'complete' as const,
     refresh: async () => rootCatalog.refresh(),
   };
   const renderWebFallbackSidebar = () => (
     <HostProvider value={appHost}>
       <WorkspaceBrowser
-        docked={shell.sidebarDocked}
+        docked={conversationSidebarDocked}
+        visible={shell.visible}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -2729,7 +3229,7 @@ function App(
         create={async () => {}}
         newConversation={() => newConversationMulti()}
         settings={() => fleet.openRemoteSettings()}
-        search={() => serverSearch.set(true)}
+        search={searchConversations}
         changeSession={async () => {}}
         fleet={fleet}
       />
@@ -2744,7 +3244,7 @@ function App(
         activeWslDistro: activeWslDistro(),
         targetRootId: targetRootId(),
         sideSessionIds: besides(),
-        sidebarExpanded: sidebarExpanded(),
+        ...(terminal && { terminalSidebar: terminalSidebar() }),
         sidebarWidth: sidebarWidth(),
         settings: !settingsOpened()
           ? null
@@ -2762,43 +3262,16 @@ function App(
         backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
       }}
     >
-      <If when={topChromeBar}>
-        <View
-          testID="top-chrome-bar"
-          desktop={windowDrag}
-          style={{
-            height: TOP_CHROME_HEIGHT,
-            flexShrink: 0,
-            flexDirection: 'row',
-            alignItems: 'center',
-            paddingLeft: topChromeEdgePadding(controlsLeft(true)),
-            paddingRight: topChromeEdgePadding(controlsRight(true)),
-            gap: 8,
-            backgroundColor: C.chrome,
+      <If when={!terminal && (topChromeBar || !settingsOpened())}>
+        <WorkbenchTitleBar
+          showToggle={!settingsOpened()}
+          buttonRef={(node) => {
+            sidebarButton = node;
           }}
+          expanded={isCompactViewport() ? menuOpen() : topChromeSidebar.shown()}
+          toggle={toggleSidebar}
+          hover={sidebarHover ? topChromeSidebar.hover : undefined}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <Image
-              src={appIcons.preview() ?? logo}
-              style={[{ width: 18, height: 18 }, { objectFit: 'contain' }]}
-            />
-            <Text
-              style={{
-                fontSize: fontSizes.caption,
-                fontWeight: fontWeights.semibold,
-                color: C.text,
-              }}
-            >
-              Maka
-            </Text>
-          </View>
-          <If when={!settingsOpened()}>
-            <SidebarToggle
-              expanded={topChromeSidebar.shown()}
-              toggle={topChromeSidebar.toggle}
-              hover={sidebarHover ? topChromeSidebar.hover : undefined}
-            />
-          </If>
           <If when={settingsOpened() && showSettingsComputerSwitcher()}>
             <SettingsComputerSwitcher
               roots={roots}
@@ -2809,8 +3282,7 @@ function App(
               onActivateWsl={activateWslForSettings}
             />
           </If>
-          <View style={{ flex: 1, minWidth: 0 }} />
-        </View>
+        </WorkbenchTitleBar>
       </If>
       <If when={ownTitleBar}>
         <QuickLauncher
@@ -2850,7 +3322,11 @@ function App(
           expanded={sidebarExpanded}
           sidebarWidth={sidebarWidth}
           setSidebarWidth={sidebarWidth.set}
-          closeDrawer={() => sidebarExpanded.set(false)}
+          visible={shell.visible}
+          closeDrawer={() => setSidebarExpanded(false)}
+          closeSide={(index) => {
+            void openSide(sides()[index]!, null);
+          }}
           previewShown={previewShown}
           previewFullscreen={previewFullscreen}
           togglePreviewFullscreen={() => {
@@ -2861,13 +3337,17 @@ function App(
           previewDialog={previewDialog}
           closePreview={closePreview}
           sides={sides}
+          preferredSide={preferredSide}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
           navigation={(peek) => (
             <View style={{ flex: 1, minHeight: 0 }}>
               <If
                 when={platform.os === 'web'}
                 else={
-                  <If when={runtime.ready()} else={<SidebarListSkeleton />}>
+                  <LoadingReveal
+                    loading={!runtime.ready()}
+                    fallback={<SidebarListSkeleton delay={0} />}
+                  >
                     {runtime.renderView(
                       configuration.navigation,
                       conversationNavigationView,
@@ -2876,11 +3356,13 @@ function App(
                         openRooms: () => void switchWorkspace('rooms'),
                         modeSwitch,
                         fleet,
-                        pinSidebar: peek ? shell.showSidebar : undefined,
+                        get pinSidebar() {
+                          return peek() ? shell.showSidebar : undefined;
+                        },
                       },
                       { loading: () => <SidebarListSkeleton /> },
                     )}
-                  </If>
+                  </LoadingReveal>
                 }
               >
                 <If when={activeViewOwner() !== null} else={renderWebFallbackSidebar()}>
@@ -2897,7 +3379,9 @@ function App(
                           openRooms: () => void switchWorkspace('rooms'),
                           modeSwitch,
                           fleet,
-                          pinSidebar: peek ? shell.showSidebar : undefined,
+                          get pinSidebar() {
+                            return peek() ? shell.showSidebar : undefined;
+                          },
                         },
                         { loading: () => renderWebFallbackSidebar() },
                       )
@@ -2914,7 +3398,9 @@ function App(
                 return owner().runtime.renderView(configuration.preview, conversationPreviewView, {
                   shell: isLocalOwner ? localNavShell : shell,
                   surface: 'pane' as const,
-                  docked,
+                  get docked() {
+                    return docked();
+                  },
                   attach(handle) {
                     if (preview() !== handle) preview.set(handle);
                   },
@@ -3091,12 +3577,12 @@ function App(
                         visible: () => !settingsOpened() && workspaceMode() === 'rooms',
                         blocked,
                         sidebarExpanded,
-                        setSidebarExpanded: sidebarExpanded.set,
+                        setSidebarExpanded,
                         sidebarWidth,
                         setSidebarWidth: sidebarWidth.set,
                         openSession: (id) => void openSession(id),
                         openSettings: (model, page) => shell.openSettings(model, page),
-                        modeSwitch,
+                        modeSwitch: roomsModeSwitch,
                         flushSessionDraft,
                         sessionRemoved,
                         sessionChanged,
@@ -3112,7 +3598,7 @@ function App(
               </If>
             }
           >
-            {modeSwitch()}
+            {roomsModeSwitch()}
             <MirrorBrowser
               root={currentRoot()}
               selection={scopedSelection}
@@ -3165,9 +3651,17 @@ function App(
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
-                      paddingHorizontal: 12,
+                      paddingHorizontal: platform.idiom === 'terminal' ? 8 : 16,
                       paddingTop:
-                        topChromeBar || (!topChromeBar && showSettingsComputerSwitcher()) ? 8 : 12,
+                        platform.idiom === 'terminal'
+                          ? 0
+                          : topChromeBar
+                            ? 0
+                            : showSettingsComputerSwitcher()
+                              ? 8
+                              : inlineTitleBar
+                                ? TITLE_BAR_HEIGHT
+                                : panelTopInset(),
                     }}
                   >
                     <Button
@@ -3176,17 +3670,27 @@ function App(
                       onPress={closeSettings}
                       style={{
                         ...controlStyle(),
+                        ...(platform.idiom === 'terminal'
+                          ? {
+                              minHeight: 16,
+                              paddingHorizontal: 8,
+                              paddingVertical: 0,
+                              borderRadius: 0,
+                            }
+                          : {
+                              minHeight: sidebarRowHeight(),
+                              height: sidebarRowHeight(),
+                              paddingHorizontal: 8,
+                              paddingVertical: 0,
+                              borderRadius: radius(CONTROL_RADIUS),
+                            }),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 8,
-                        paddingHorizontal: 8,
-                        paddingVertical: 6,
-                        borderRadius: radius(8),
                       }}
-                      focusStyle={quietFocusStyle()}
                     >
-                      <Icon name="back" color={C.secondary} />
-                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                      <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+                      <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>
                         {tr('Back to app')}
                       </Text>
                     </Button>
@@ -3273,6 +3777,7 @@ function App(
                       opened: settingsOpened,
                       navigation: settingsNavigation,
                       close: closeSettings,
+                      sidebarWidth,
                       topChrome: () => !topChromeBar && showSettingsComputerSwitcher(),
                       isLocalTarget: () => ownerScope === 'local',
                       attach: (handle) => {
@@ -3280,6 +3785,13 @@ function App(
                         return () => {
                           if (settingsHandle() === handle) settingsHandle.set(null);
                         };
+                      },
+                      openSession: (sessionId: string) => {
+                        if (!sessionId.trim() || !alive || blocked()) return Promise.resolve(false);
+                        const targetRoot = activeSettingsRootId() ?? localRootId;
+                        if (!targetRoot) return Promise.resolve(false);
+                        void rootCatalog.refresh();
+                        return openSessionOn(targetRoot, sessionId, { kind: 'agent' });
                       },
                       ...(ownerScope === 'other'
                         ? {}
@@ -3353,6 +3865,9 @@ function App(
         </View>
       </If>
 
+      <Each of={roomWorkspace() ? [roomWorkspace()!] : []} key={(room) => room}>
+        {(room) => room().overlays?.() as JSX.Element | null}
+      </Each>
       <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
         {(owner) => {
           const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
@@ -3431,30 +3946,49 @@ function App(
         />
       </If>
 
-      <If when={serverSearch()}>
-        <ModalDialog
-          size="form"
-          height={600}
-          dismissOnBackdrop
-          onCancel={() => serverSearch.set(false)}
-        >
-          <DialogHeader title={tr('Search across computers')} />
-          <MirrorBrowser
-            search
-            embedded
-            selection={() => null}
-            name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
-            open={(ref) => {
-              serverSearch.set(false);
-              void openScoped(ref);
-            }}
-          />
-          <DialogFooter>
-            <InteractionAction label={tr('Close')} onPress={() => serverSearch.set(false)} />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+      <ModalDialog
+        open={serverSearch()}
+        size="form"
+        height={600}
+        dismissOnBackdrop
+        onCancel={() => serverSearch.set(false)}
+      >
+        <DialogHeader
+          title={tr('Search across computers')}
+          trailing={<DialogClose onPress={() => serverSearch.set(false)} />}
+        />
+        <MirrorBrowser
+          search
+          embedded
+          selection={() => null}
+          name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
+          open={(ref) => {
+            serverSearch.set(false);
+            void openScoped(ref);
+          }}
+        />
+      </ModalDialog>
       <HostProvider value={appHost}>
+        <If when={shellSearch() !== null}>
+          <RecallSearch
+            fleet={fleet}
+            initialRootId={shellSearch()!}
+            origin={null}
+            open={(_, target) => openScoped(target.ref, target.anchor)}
+            close={() => shellSearch.set(null)}
+          />
+        </If>
+        <RoomJoin
+          roots={roots}
+          activeRootId={rootId}
+          localRootId={localRootId}
+          initialWorkspace={(targetRootId) => {
+            const current = checkout();
+            return current?.rootId === targetRootId ? current.path : undefined;
+          }}
+          resolveHost={resolveHost}
+          open={(targetRootId, id) => openSessionOn(targetRootId, id, { kind: 'room' })}
+        />
         <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
           {(choice) => {
             const { root, targets, instance } = choice();
@@ -3496,8 +4030,9 @@ function App(
         </Each>
       </HostProvider>
       <Toaster />
+      <HoldDictationOverlay />
       <UpdateCountdownBanner />
-      <WhatsNewOverlay />
+      <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
   );
 }

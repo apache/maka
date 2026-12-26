@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use jni::{
     JNIEnv,
-    objects::{JClass, JObjectArray, JString, JValue},
+    objects::{JClass, JObject, JObjectArray, JString, JValue},
     sys::{jboolean, jlong},
 };
 use nsh_engine::Bundle;
@@ -35,7 +35,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustCreate(
             packages: dir.join("packages"),
         })) as jlong,
         Err(err) => {
-            log::error!("cannot open the trust store in {}: {err}", dir.display());
+            crate::logger::early_error!("cannot open the trust store in {}: {err}", dir.display());
             0
         }
     }
@@ -67,7 +67,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustAddRoot(
             1
         }
         Err(err) => {
-            log::error!("invalid root key: {err}");
+            crate::logger::early_error!("invalid root key: {err}");
             0
         }
     }
@@ -90,7 +90,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustUpdateRevocations(
     match result {
         Ok(_) => 1,
         Err(err) => {
-            log::error!("revocation list refused: {err}");
+            crate::logger::early_error!("revocation list refused: {err}");
             0
         }
     }
@@ -106,6 +106,25 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustDestroy(
         // SAFETY: Java passes its handle once, and never uses it again.
         drop(unsafe { Box::from_raw(handle as *mut Trust) });
     }
+}
+
+/// The host profile packages are checked against ([`crate::host_profile`])
+/// as JSON, the form `nsh_engine::package::HostProfile` serializes to
+/// (`NshTrust.getHostProfile`); any thread.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_hostProfile<'local>(
+    env: JNIEnv<'local>,
+    _: JClass<'local>,
+) -> JString<'local> {
+    // On failure Java has an exception pending (out of memory), thrown
+    // when this returns.
+    env.new_string(host_profile_json())
+        .unwrap_or_else(|_| JString::from(JObject::null()))
+}
+
+/// [`crate::host_profile`] as JSON.
+fn host_profile_json() -> String {
+    serde_json::to_string(&crate::host_profile()).expect("a host profile serializes to JSON")
 }
 
 /// A verified package waiting to run (`NshPackage.java`).
@@ -134,7 +153,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustOpenPackage(
             let bytes =
                 std::fs::read(&path).map_err(|err| format!("cannot read package {path}: {err}"))?;
             let mut store = trust.store.lock().expect("trust");
-            nsh_engine::load_package(&mut store, &bytes, &trust.packages)
+            nsh_engine::load_package(&mut store, &bytes, &trust.packages, &crate::host_profile())
                 .map_err(|err| format!("refused package: {err}"))
         });
     // `info`: the error, or the app's id, name, version and build.
@@ -203,6 +222,7 @@ pub(crate) fn downloaded(
         shipped,
         Some(updater.into_bytes()),
         host.support_dir.as_deref(),
+        &crate::host_profile(),
     )?;
     // Before the engine starts: it may read assets (fonts) at once.
     let set = env
@@ -224,6 +244,63 @@ pub(crate) fn downloaded(
     }
 }
 
+/// Sets the extensions a packaged app's `bundle` (the shipped one or a
+/// package's) runs beside its code, as [`nsh_engine::updates::launch`] does
+/// on the other platforms: those installed, after installing the newer ones
+/// of `shipped`, the directory of those the APK ships (null: none). The
+/// view then reads their files.
+pub(crate) fn extensions(
+    env: &mut JNIEnv<'_>,
+    host: &crate::host::Host,
+    bundle: &mut Bundle,
+    shipped: &JString<'_>,
+) {
+    let shipped = (!shipped.is_null())
+        .then(|| env.get_string(shipped).ok().map(String::from))
+        .flatten();
+    nsh_engine::updates::extensions_to_run(
+        bundle,
+        shipped.as_deref().map(std::path::Path::new),
+        host.support_dir.as_deref(),
+        &crate::host_profile(),
+    );
+    let dirs: Vec<_> = bundle
+        .extensions
+        .iter()
+        .filter_map(|extension| extension.assets.as_deref())
+        .collect();
+    if dirs.is_empty() {
+        return;
+    }
+    // Before the engine starts: it may read assets (fonts) at once.
+    if let Err(err) = set_asset_dirs(env, host, "useExtensionAssets", &dirs) {
+        log::error!("cannot set the extensions' assets: {err}");
+    }
+}
+
+/// Hands the view the directories of extensions' assets through its `method`.
+pub(crate) fn set_asset_dirs(
+    env: &mut JNIEnv<'_>,
+    host: &crate::host::Host,
+    method: &str,
+    dirs: &[&std::path::Path],
+) -> jni::errors::Result<()> {
+    env.with_local_frame(4 + dirs.len() as i32, |env| {
+        let array = env.new_object_array(dirs.len() as i32, "java/lang/String", JObject::null())?;
+        for (i, dir) in dirs.iter().enumerate() {
+            let dir = env.new_string(dir.to_string_lossy())?;
+            env.set_object_array_element(&array, i as i32, &dir)?;
+        }
+        env.call_method(
+            host.view.as_obj(),
+            method,
+            "([Ljava/lang/String;)V",
+            &[JValue::Object(&array)],
+        )
+        .map(drop)
+    })
+}
+
 /// Frees a package that will not run.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_packageFree(
@@ -234,5 +311,24 @@ extern "system" fn Java_com_longbridge_nsh_Native_packageFree(
     if package != 0 {
         // SAFETY: Java passes a package it never uses again.
         drop(unsafe { Box::from_raw(package as *mut Package) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_engine::package::HostProfile;
+
+    /// What Java gets is the profile packages are checked against, in the
+    /// form the package tooling reads.
+    #[test]
+    fn the_host_profile_crosses_as_json() {
+        let json = super::host_profile_json();
+        let profile: HostProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(profile, crate::host_profile());
+        assert_eq!(profile.runtime, nsh_engine::package::RUNTIME_VERSION);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for key in ["runtime", "nshm", "parts"] {
+            assert!(value.get(key).is_some(), "{key}: {json}");
+        }
     }
 }

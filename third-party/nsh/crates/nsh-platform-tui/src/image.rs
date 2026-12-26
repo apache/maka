@@ -332,7 +332,7 @@ static SIXEL_QUEUE: LazyLock<crossbeam_channel::Sender<SixelJob>> = LazyLock::ne
 });
 
 fn unpremultiply_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let a = u32::from(px[3]);
         if a > 0 && a < 255 {
             px[0] = ((u32::from(px[0]) * 255 + a / 2) / a).min(255) as u8;
@@ -760,8 +760,8 @@ impl ImageStore {
 
         let prev = self.entries.remove(&id);
         let sink_done = sink.clone();
-        let done_slot: Arc<Mutex<Option<Result<(DecodedPicture, Lease), String>>>> =
-            Arc::new(Mutex::new(None));
+        type ImageLoadSlot = Arc<Mutex<Option<Result<(DecodedPicture, Lease), String>>>>;
+        let done_slot: ImageLoadSlot = Arc::new(Mutex::new(None));
         let done_capture = Arc::clone(&done_slot);
         let ticket = IMAGES.load(
             request.clone(),

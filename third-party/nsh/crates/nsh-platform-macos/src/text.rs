@@ -19,11 +19,13 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        TruncationGrowthCache, background_key, decoration_key, ellipsis_key,
-        ellipsis_reaching_past, ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor,
-        is_near_natural_line_height, line_ends_paragraph, measure_last_line_deficit,
-        placed_line_ascent, reaches_past, run_visual_span, slant_fallbacks, starts_rtl,
-        strikethrough_key, stroke_decoration, styled_face, truncated_line_growth, underline_key,
+        DeviceScale, TruncationGrowthCache, background_key, clamped_last_line,
+        cuts_before_paragraph, decoration_key, ellipsis_key, ellipsis_reaching_past,
+        ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor, is_near_natural_line_height,
+        line_ends_paragraph, line_metrics, line_underlines, measure_last_line_deficit,
+        placed_line_ascent, reaches_past, run_visual_span, segment_content_end, slant_fallbacks,
+        starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, strut_baseline,
+        styled_face, trimmed_line_width, truncated_line_growth, underline_key,
     },
     generations::Generations,
 };
@@ -37,7 +39,7 @@ use objc2_core_foundation::{
     CFArray, CFAttributedString, CFBoolean, CFDictionary, CFIndex, CFMutableAttributedString,
     CFNumber, CFRange, CFRetained, CFString, CFType, CFURL, CGFloat, CGPoint, CGRect, CGSize,
 };
-use objc2_core_graphics::{CGColor, CGContext, CGPath};
+use objc2_core_graphics::{CGColor, CGContext, CGMutablePath, CGPath};
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontManagerRegisterFontsForURL, CTFontManagerScope, CTFrame,
     CTFramesetter, CTLine, CTLineBoundsOptions, CTLineTruncationType, CTParagraphStyle,
@@ -48,17 +50,20 @@ use objc2_core_text::{
     kCTFontOpenTypeFeatureValue, kCTFontTraitsAttribute, kCTFontWeightTrait,
     kCTForegroundColorFromContextAttributeName, kCTKernAttributeName, kCTLanguageAttributeName,
     kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
-    kCTUnderlineStyleAttributeName,
 };
+use objc2_quartz_core::CAShapeLayer;
 
 mod raster;
 
+#[cfg(test)]
+pub(crate) use raster::prerender;
 pub(crate) use raster::{
-    Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, prerender,
-    trim_idle as trim_raster_pool,
+    Painting, Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, compact as compact_rasters,
+    prerender_into, trim_idle as trim_raster_pool,
 };
 
-/// Identifies a font: size bits, weight, family, italic, OpenType features.
+/// Identifies a font: size bits, weight, family, italic, OpenType features,
+/// variable font axes.
 type FontKey = (
     u32,
     u16,
@@ -66,6 +71,7 @@ type FontKey = (
     bool,
     u8,
     nsh_core::FontFeatureSettings,
+    nsh_core::FontVariationSettings,
 );
 
 /// Caches fonts, two generations of 64 ([`Generations`]): an app animating
@@ -90,6 +96,7 @@ impl FontCache {
             style.italic,
             style.font_variant.0,
             style.font_feature_settings,
+            style.font_variation_settings,
         )
     }
 
@@ -323,9 +330,28 @@ fn font_weight(weight: u16) -> NSFontWeight {
     }
 }
 
+/// `color` for CoreGraphics. The last few of each thread are kept: a frame
+/// draws many texts in few colors, and making one asks its color space
+/// about its profile every time.
 pub(crate) fn cg_color(color: Color) -> CFRetained<CGColor> {
-    let (r, g, b, a) = color.to_f64();
-    CGColor::new_srgb(r, g, b, a)
+    const KEPT: usize = 16;
+    thread_local! {
+        /// Oldest first.
+        static COLORS: RefCell<Vec<(Color, CFRetained<CGColor>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    COLORS.with_borrow_mut(|kept| {
+        if let Some((_, made)) = kept.iter().find(|(c, _)| *c == color) {
+            return made.clone();
+        }
+        let (r, g, b, a) = color.to_f64();
+        let made = CGColor::new_srgb(r, g, b, a);
+        if kept.len() == KEPT {
+            kept.remove(0);
+        }
+        kept.push((color, made.clone()));
+        made
+    })
 }
 
 /// The font of the first run of `line`.
@@ -378,9 +404,16 @@ pub struct Prepared {
     /// where CoreText can leave a fallback-font last line shorter than
     /// `line_height`.
     may_undermeasure_last_line: bool,
+    /// It has CJK punctuation, which CoreText can set narrower than it
+    /// breaks a line with ([`Prepared::breaking_width`]).
+    compresses_punctuation: bool,
     /// How far the root strut's baseline is below its line's top with a
-    /// fixed `lineHeight` (`None`: no fixed line height).
+    /// fixed `lineHeight` (`None`: no fixed line height), in the whole points
+    /// CoreText places lines by.
     strut_up: Option<CGFloat>,
+    /// How far below that a browser has it on this screen
+    /// ([`strut_baseline`]): all lines move by it, down or (negative) up.
+    strut_shift: CGFloat,
     /// The root strut font's size.
     strut_size: CGFloat,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
@@ -395,6 +428,9 @@ pub struct Prepared {
     /// Whether the text has at most one non-italic span and no attachments,
     /// making [`TruncationGrowthCache`] valid across widths.
     uniform_style: bool,
+    /// How far its underlines reach below a baseline (0: none), which its
+    /// view's content draws below its frame ([`underline_overflow`]).
+    underline_reach: CGFloat,
 }
 
 #[derive(Default)]
@@ -453,9 +489,9 @@ impl Measured {
 pub(crate) struct LaidLine {
     pub(crate) line: CFRetained<CTLine>,
     pub(crate) origin: CGPoint,
-    /// Effective ascent above the baseline when the line was moved down to
-    /// the root strut or left unexpanded on CoreText's natural-line-height
-    /// fast path (`None`: CoreText's own metrics).
+    /// Effective ascent above the baseline when the line was moved to the
+    /// root strut or its device pixel, or left unexpanded on CoreText's
+    /// natural-line-height fast path (`None`: CoreText's own metrics).
     strut_ascent: Option<CGFloat>,
     /// Its characters in the text (before any ellipsis).
     pub(crate) range: CFRange,
@@ -486,6 +522,8 @@ pub(crate) struct CoreTextLayout {
     /// forcing `lay_out`). Used by off-thread rasterization to pack only the
     /// painted region of wide flex-stretched text views.
     tight: Option<CGSize>,
+    /// [`Prepared::underline_reach`].
+    underline_reach: CGFloat,
 }
 
 impl CoreTextLayout {
@@ -493,6 +531,24 @@ impl CoreTextLayout {
     /// forcing layout, or `None` when the full view box must be painted.
     pub(super) fn tight_size(&self) -> Option<CGSize> {
         self.tight
+    }
+
+    /// How far right of the box's left edge its lines reach with the
+    /// whitespace they end in: the box measures them without it
+    /// ([`Prepared::frame_size`]), so a line that wrapped at a space
+    /// hangs that space past the box.
+    pub(crate) fn hanging_reach(&self) -> CGFloat {
+        self.lines.iter().fold(0.0, |reach: CGFloat, line| {
+            // SAFETY: the line's own typographic bounds, no out pointers.
+            let width = unsafe {
+                line.line.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            reach.max(line.origin.x + width)
+        })
     }
 }
 
@@ -539,6 +595,8 @@ unsafe impl Sync for CoreTextLayout {}
 pub struct CoreTextEngine {
     fonts: FontCache,
     paragraphs: ParagraphStyles,
+    /// The screen the texts are laid out for.
+    scale: DeviceScale,
 }
 
 // SAFETY: both caches are behind `Mutex`es, and what they hold (fonts and
@@ -571,6 +629,14 @@ const WHOLE: CFRange = CFRange {
 };
 
 impl CoreTextEngine {
+    /// An engine laying texts out for the screen `scale` follows.
+    pub(crate) fn on_screen(scale: DeviceScale) -> Self {
+        Self {
+            scale,
+            ..Self::default()
+        }
+    }
+
     /// Where attachment `a` of `text` sits: how far its top is above the
     /// baseline, and its run delegate's ascent and descent
     /// (`TextAttachment::ascent` and `extent` in its placeholder's font).
@@ -620,8 +686,13 @@ impl CoreTextEngine {
                 strut_font.leading(),
             )
         };
+        // CoreText places a fixed-height line's baseline a whole number of
+        // points below its top but reports a run delegate's descent as
+        // given: round the strut as `prepare_options` does, so that a line
+        // the attachment fits measures exactly `line_height`.
         let half = (line_height - (strut_ascent + strut_descent + strut_leading)) / 2.0;
-        let (strut_up, strut_down) = (strut_ascent + half, strut_descent + half);
+        let strut_up = (strut_ascent + half).round();
+        let strut_down = line_height - strut_leading - strut_up;
         if align == nsh_core::VerticalAlign::Middle {
             let grow = (up - strut_up).max(down - strut_down).max(0.0);
             (top, strut_up + grow, strut_down + grow)
@@ -820,13 +891,7 @@ impl CoreTextEngine {
                 || style.decoration_thickness.is_some()
                 || style.underline_offset.is_some();
             if custom && !style.decoration.is_none() {
-                let code = match style.decoration_style {
-                    nsh_core::DecorationStyle::Solid => 0,
-                    nsh_core::DecorationStyle::Double => 1,
-                    nsh_core::DecorationStyle::Dotted => 2,
-                    nsh_core::DecorationStyle::Dashed => 3,
-                    nsh_core::DecorationStyle::Wavy => 4,
-                };
+                let code = decoration_code(style.decoration_style);
                 let numbers = [
                     CFNumber::new_i32(code),
                     CFNumber::new_cgfloat(
@@ -841,17 +906,10 @@ impl CoreTextEngine {
                 let array = CFArray::from_retained_objects(&numbers);
                 set(range, decoration_key(), array.as_ref());
             }
-            if style.decoration.underline && custom {
+            // Every underline is drawn by `draw_decorations`, which breaks
+            // it around the glyphs that cross it, as CoreText's own does.
+            if style.decoration.underline {
                 set(range, underline_key(), yes);
-            } else if style.decoration.underline {
-                // kCTUnderlineStyleSingle, in the decoration color
-                // ([`draw_underlines`]).
-                let single = CFNumber::new_i32(1);
-                set(
-                    range,
-                    unsafe { kCTUnderlineStyleAttributeName },
-                    single.as_ref(),
-                );
             }
             if style.decoration.line_through {
                 set(range, strikethrough_key(), yes);
@@ -1140,8 +1198,85 @@ impl Prepared {
                 NonNull::from(&mut origin),
             );
             let height = (MEASURE_HEIGHT - origin.y + descent).ceil();
+            let widest = self.breaking_width(&lines, widest, width.min(MEASURE_WIDTH));
             Some((frame, CGSize::new(widest, height)))
         }
+    }
+
+    /// [`Self::frame_size`] of a text with a line limit that is so short
+    /// for its box that it likely fits one line (a cell of a table), when
+    /// all of it is within the limit: its frame tells that itself, where
+    /// finding the limit's last line first breaks the same lines twice.
+    /// `None` when the text may be cut, for the caller to find out.
+    fn frame_of_label(&self, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
+        /// About as wide as a character gets in most fonts, in ems. A guess
+        /// too low costs a frame, not a wrong size.
+        const CHARACTER: CGFloat = 0.65;
+        // The limit's last line is found without the indent.
+        if self.max_lines == 0
+            || self.indent != 0.0
+            || self.length as CGFloat * self.strut_size * CHARACTER > width
+        {
+            return None;
+        }
+        // SAFETY: `frame` is a live `CTFrame`.
+        self.frame_size(width)
+            .filter(|(frame, _)| unsafe { frame.lines().count() <= self.max_lines as CFIndex })
+    }
+
+    /// The narrowest box, from `widest` up to `width` (the box `lines` were
+    /// typeset in), that CoreText breaks into the same lines. It can decide
+    /// a break on more than the width the line then takes (a line of Han
+    /// with a `，` after Latin letters by an eighth of an em, #6694):
+    /// typeset as wide as its widest line, such a line wraps its last
+    /// character, and the text takes a line more than it measured. Only a
+    /// text with CJK punctuation is checked ([`Prepared::compresses_punctuation`]):
+    /// breaking every line again costs as much as typesetting it.
+    ///
+    /// # Safety
+    ///
+    /// `lines` is the line array (of `CTLine`s) of a frame of this text.
+    unsafe fn breaking_width(&self, lines: &CFArray, widest: CGFloat, width: CGFloat) -> CGFloat {
+        if !self.compresses_punctuation || width <= widest {
+            return widest;
+        }
+        let typesetter = self.typesetter();
+        // As the frame breaks a paragraph's first line: its indent off the
+        // width, its tab stops from the indent.
+        // SAFETY: a line's start in this text.
+        let breaks_at = |range: CFRange, indent: CGFloat, at: CGFloat| unsafe {
+            typesetter.suggest_line_break_with_offset(range.location, at - indent, indent)
+                >= range.length
+        };
+        let mut starts_paragraph = true;
+        // SAFETY: the frame's own lines.
+        let wrapping: Vec<(CFRange, CGFloat)> = (0..lines.count())
+            .filter_map(|i| {
+                let range = unsafe { (*lines.value_at_index(i).cast::<CTLine>()).string_range() };
+                let indent = if starts_paragraph { self.indent } else { 0.0 };
+                starts_paragraph = line_ends_paragraph(&self.string, range);
+                (!breaks_at(range, indent, widest)).then_some((range, indent))
+            })
+            .collect();
+        if wrapping.is_empty() {
+            return widest;
+        }
+        // The least 64th of a point they break the same at, so that every
+        // box it fits in measures it the same (the core shares one measure
+        // between them, `breaks_lines_greedily`); a 64th is exact in `f32`.
+        let (mut narrower, mut wider) = ((widest * 64.0).floor(), (width * 64.0).ceil());
+        while wider - narrower > 1.0 {
+            let mid = ((narrower + wider) / 2.0).floor();
+            if wrapping
+                .iter()
+                .all(|&(range, indent)| breaks_at(range, indent, mid / 64.0))
+            {
+                wider = mid;
+            } else {
+                narrower = mid;
+            }
+        }
+        (wider / 64.0).min(width)
     }
 
     fn typesetter(&self) -> CFRetained<CTTypesetter> {
@@ -1236,31 +1371,43 @@ impl Prepared {
                 };
                 token
             };
-            let Some(shown) = rest.truncated_line(width, kind, Some(&token)) else {
+            let shown = if self.ellipsize == EllipsizeMode::Tail
+                && segment_content_end(&self.string, line.start) < self.length
+            {
+                // Same `Tail` line as `truncate` on a hard-break segment;
+                // skip CoreText's width-only cut when `rest` already ellipsized.
+                clamped_last_line(
+                    &self.string,
+                    &typesetter,
+                    line.start,
+                    self.ellipsize,
+                    index,
+                    width,
+                )
+            } else {
+                rest.truncated_line(width, kind, Some(&token))
+            };
+            let Some(shown) = shown else {
                 return (0.0, 0.0);
             };
             truncated_line_growth(&self.framesetter, &self.string, &set, &shown, cache)
         }
     }
 
-    /// `line` (starting at `start`) cut to `width` with an ellipsis, as
-    /// `textOverflow` says, standing for the rest of the text.
-    fn truncate(&self, start: CFIndex, width: f64) -> Option<CFRetained<CTLine>> {
-        // SAFETY: the range and token index lie within the string.
-        unsafe {
-            let rest = self.typesetter().line(CFRange {
-                location: start,
-                length: self.length - start,
-            });
-            let Some(kind) = self.truncation_type() else {
-                // Clip the rest of the text where the box ends, not at
-                // the last word that fits.
-                return Some(rest);
-            };
-            let (index, _) = self.ellipsis_attr_index(start);
-            let token = ellipsis_token(&self.string, index);
-            rest.truncated_line(width, kind, Some(&token))
-        }
+    /// The last shown line `range` cut to `width` as `textOverflow` says,
+    /// standing for the text after it ([`clamped_last_line`]): text without a
+    /// hard break after `start` takes the original path; a cut line stops at a
+    /// hard break before the next paragraph instead of joining it.
+    fn truncate(&self, range: CFRange, width: f64) -> Option<CFRetained<CTLine>> {
+        let (index, _) = self.ellipsis_attr_index(range.location);
+        clamped_last_line(
+            &self.string,
+            &self.typesetter(),
+            range.location,
+            self.ellipsize,
+            index,
+            width,
+        )
     }
 
     /// The paragraph holding `at` (UTF-16; [`paragraph_around`]) and
@@ -1393,6 +1540,19 @@ fn cut_line_x(
 }
 
 /// The prepared text with an optional first-line indent.
+/// Whether `c` is CJK punctuation: the CJK Symbols and Punctuation,
+/// vertical and compatibility forms, and full- and half-width punctuation
+/// blocks.
+fn is_cjk_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{303F}'
+            | '\u{FE10}'..='\u{FE1F}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF00}'..='\u{FF65}'
+    )
+}
+
 fn prepare_options(
     engine: &CoreTextEngine,
     text: &AttributedText,
@@ -1404,10 +1564,26 @@ fn prepare_options(
     let max_line_height = lh.max(tallest);
     let string = engine.attributed_string_with_tallest(text, alignments, indent, tallest);
     let attributed: &CFAttributedString = &string;
-    // SAFETY: a valid attributed string.
-    let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    // The framesetter typesets with this typesetter. One made from the
+    // string shapes it for itself and again for the typesetter it hands
+    // out ([`Prepared::typesetter`], which `numberOfLines` and truncation
+    // ask for): a label whose value changes shaped every value twice.
+    // SAFETY: a valid attributed string; a valid typesetter.
+    let framesetter = unsafe {
+        CTFramesetter::with_typesetter(&CTTypesetter::with_attributed_string(attributed))
+    };
     let strut_style = text.paragraph_strut_or_first();
-    let (strut_up, may_undermeasure_last_line) = if lh > 0.0 {
+    let attachments: Vec<_> = text
+        .attachments
+        .iter()
+        .map(|a| {
+            (
+                a.index as CFIndex,
+                engine.attachment_metrics(text, a, alignments).0,
+            )
+        })
+        .collect();
+    let (strut_up, strut_shift, may_undermeasure_last_line) = if lh > 0.0 {
         let strut_font = engine.fonts.get(&strut_style);
         // SAFETY: a valid font.
         let (ascent, descent, leading) = unsafe {
@@ -1417,19 +1593,41 @@ fn prepare_options(
                 strut_font.leading(),
             )
         };
+        // The font's line gap is no part of the fixed height: CoreText adds
+        // it below the line. Only the room an attachment gets
+        // (`attachment_metrics`) counts it.
+        let gap = if text.attachments.is_empty() {
+            0.0
+        } else {
+            leading
+        };
         // CoreText reports fixed-height line ascents in whole
         // points; quantize the strut the same way so a line of only
         // smaller spans lands exactly on a root-font line's baseline.
-        let up = (ascent + (lh - (ascent + descent + leading)) / 2.0).round();
+        let up = (ascent + (lh - (ascent + descent + gap)) / 2.0).round();
+        // An attachment or a raised run that needs the room the lines would
+        // move into keeps them all where CoreText puts them, as does an
+        // attachment beside a line gap.
+        let moved = strut_baseline(ascent, descent, lh, engine.scale.get());
+        let fits = gap == 0.0
+            && max_line_height <= lh + 1e-4
+            && text
+                .attachments
+                .iter()
+                .zip(&attachments)
+                .all(|(a, &(_, top))| {
+                    top <= moved + 0.01 && a.height.0 as CGFloat - top <= lh - moved + 0.01
+                });
+        let shift = if fits { moved - up } else { 0.0 };
         let near = !text.text.is_empty()
             && (is_near_natural_line_height(&strut_font, lh)
                 || text
                     .spans
                     .iter()
                     .any(|span| is_near_natural_line_height(&engine.fonts.get(&span.style), lh)));
-        (Some(up), near)
+        (Some(up), shift, near)
     } else {
-        (None, false)
+        (None, 0.0, false)
     };
     Prepared {
         framesetter,
@@ -1444,18 +1642,11 @@ fn prepare_options(
         line_height: lh,
         max_line_height,
         may_undermeasure_last_line,
+        compresses_punctuation: text.text.chars().any(is_cjk_punctuation),
         strut_size: strut_style.font_size.0 as CGFloat,
         strut_up,
-        attachments: text
-            .attachments
-            .iter()
-            .map(|a| {
-                (
-                    a.index as CFIndex,
-                    engine.attachment_metrics(text, a, alignments).0,
-                )
-            })
-            .collect(),
+        strut_shift,
+        attachments,
         indent: indent.map_or(0.0, |indent| indent.0 as CGFloat),
         flush_left: matches!(text.align, TextAlign::Auto | TextAlign::Left)
             && !text.rtl
@@ -1464,7 +1655,64 @@ fn prepare_options(
         uniform_style: text.spans.len() <= 1
             && !text.spans.iter().any(|s| s.style.italic)
             && text.attachments.is_empty(),
+        underline_reach: underline_reach(engine, text),
     }
+}
+
+/// How far the underlines of `text` reach below a baseline (0 without
+/// any), in each span's font (`core_text::underline_reach`), lower by a
+/// span's downward `verticalAlign`. A run in a fallback font (CJK in a
+/// Latin span) puts its line at most a point or two lower, within the
+/// slack this leaves: a frame's bottom is a line's descent below its last
+/// baseline, not at it.
+fn underline_reach(engine: &CoreTextEngine, text: &AttributedText) -> CGFloat {
+    // Neighbors share one line at the lowest of their positions in the
+    // thickest of their thicknesses (`line_underlines`): the lowest top
+    // and the thickest line, of any of them, bound it.
+    let (mut top, mut thickest) = (CGFloat::MIN, 0.0 as CGFloat);
+    for span in text.spans.iter().filter(|s| s.style.decoration.underline) {
+        let style = &span.style;
+        let font = engine.fonts.get(style);
+        let mut u = nsh_platform_apple::core_text::run_underline(
+            &font,
+            decoration_code(style.decoration_style),
+            style.decoration_thickness.map_or(0.0, |t| t.0 as CGFloat),
+            style
+                .underline_offset
+                .map_or(CGFloat::NAN, |o| o.0 as CGFloat),
+        );
+        u.shift = style.baseline_shift.0 as CGFloat;
+        top = top.max(u.reach() - u.thickness);
+        thickest = thickest.max(u.thickness);
+    }
+    if thickest == 0.0 {
+        return 0.0;
+    }
+    top + thickest
+}
+
+/// A decoration style as the text engine encodes it (`decoration_key`).
+fn decoration_code(style: nsh_core::DecorationStyle) -> i32 {
+    match style {
+        nsh_core::DecorationStyle::Solid => 0,
+        nsh_core::DecorationStyle::Double => 1,
+        nsh_core::DecorationStyle::Dotted => 2,
+        nsh_core::DecorationStyle::Dashed => 3,
+        nsh_core::DecorationStyle::Wavy => 4,
+    }
+}
+
+/// How far below the bottom of its frame the content of a text view may
+/// draw (points; 0 without underlines): an underline can reach under the
+/// line's descent (a thick or offset one, or a font's low position), and
+/// so under the frame of a box sized to its text. Its content
+/// layer is this much taller than the view, as a browser draws decorations
+/// outside the box (`overflow: hidden` still cuts them); layout is
+/// unchanged.
+pub(crate) fn underline_overflow(layout: &nsh_core::TextLayout) -> CGFloat {
+    layout
+        .downcast::<CoreTextLayout>()
+        .map_or(0.0, |l| l.underline_reach.ceil())
 }
 
 impl TextEngine for CoreTextEngine {
@@ -1541,7 +1789,9 @@ impl TextEngine for CoreTextEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
-        let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));
+        let whole = prepared.frame_of_label(width);
+        let last = (prepared.max_lines > 0 && whole.is_none())
+            .then(|| prepared.last_line(prepared.max_lines, width));
         // Lines cut by `numberOfLines` are measured by CoreText alone (a
         // frame of them sets its last line apart from the rest), and laying
         // them out typesets all of the text again.
@@ -1550,8 +1800,9 @@ impl TextEngine for CoreTextEngine {
             location: 0,
             length: last.end,
         });
-        let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
-        let size = match measured {
+        let measured =
+            whole.or_else(|| cut.is_none().then(|| prepared.frame_size(width)).flatten());
+        let mut size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
                     // SAFETY: `frame` is a live `CTFrame` laid out at `MEASURE_HEIGHT`.
@@ -1607,6 +1858,26 @@ impl TextEngine for CoreTextEngine {
                 size
             }
         };
+        // A last line cut before another paragraph draws that line plus `…`:
+        // the box must fit that ellipsized line's width AND the wider lines
+        // above it, not just the un-ellipsized prefix's width. Only this
+        // hard-break branch typesets one more CTLine; ordinary text keeps
+        // the single pass above.
+        if let (Some(last), Some(_)) = (&last, &cut)
+            && cuts_before_paragraph(&prepared.string, last.start, prepared.ellipsize)
+            && let Some(line) = prepared.truncate(
+                CFRange {
+                    location: last.start,
+                    length: last.end - last.start,
+                },
+                width,
+            )
+        {
+            size.width = size
+                .width
+                .max(trimmed_line_width(&line) + 1e-4)
+                .min(width.max(0.0));
+        }
         let size = Size::new(Points(size.width as f32), Points(size.height as f32));
         // The last line as the box this returns lays it out: truncated as
         // wide as the box.
@@ -1650,12 +1921,15 @@ impl TextEngine for CoreTextEngine {
             line_height: prepared.line_height,
             max_line_height: prepared.max_line_height,
             may_undermeasure_last_line: prepared.may_undermeasure_last_line,
+            compresses_punctuation: prepared.compresses_punctuation,
             strut_up: prepared.strut_up,
+            strut_shift: prepared.strut_shift,
             strut_size: prepared.strut_size,
             attachments: prepared.attachments.clone(),
             indent: prepared.indent,
             flush_left: prepared.flush_left,
             uniform_style: prepared.uniform_style,
+            underline_reach: prepared.underline_reach,
         };
         let tight = if prepared.flush_left {
             prepared.typesetting.lock().ok().and_then(|g| {
@@ -1673,6 +1947,7 @@ impl TextEngine for CoreTextEngine {
             source: std::sync::Mutex::new(Some(source)),
             size,
             tight,
+            underline_reach: prepared.underline_reach,
         };
         if !prepared.attachments.is_empty() {
             let _ = layout.lines.len();
@@ -1780,16 +2055,26 @@ impl TextEngine for CoreTextEngine {
 
 /// Writes font data to `<temp>/nsh-fonts/<hash>.font` (once).
 fn font_file(data: &[u8]) -> std::io::Result<std::path::PathBuf> {
-    use std::hash::{Hash, Hasher};
+    use std::{
+        hash::{Hash, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+    };
     let mut hasher = std::hash::DefaultHasher::new();
     data.hash(&mut hasher);
     let dir = std::env::temp_dir().join("nsh-fonts");
     let path = dir.join(format!("{:016x}.font", hasher.finish()));
     if !path.exists() {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(&dir)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, &path)?;
+        // A file of this write's own: another process may store the same font
+        // at this moment, and would move away a name both write.
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, data)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
     }
     Ok(path)
 }
@@ -1947,13 +2232,16 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     if prepared.max_lines > 0 {
         lines.truncate(prepared.max_lines as usize);
     }
+    // The metrics CoreText placed the last line by, and how far its ellipsis
+    // moved it down: the cut line that takes its place has its fonts' own.
+    let mut placed_by = None;
     // Text left over (cut by `numberOfLines` or the box): ellipsize the
     // last line.
     if let Some(last) = lines.last_mut() {
         // SAFETY: a valid line.
         let range = unsafe { last.line.string_range() };
         if range.location + range.length < prepared.length
-            && let Some(truncated) = prepared.truncate(range.location, width)
+            && let Some(truncated) = prepared.truncate(range, width)
         {
             let (paragraph, rtl) = prepared.paragraph(range.location);
             let flush = flush_factor(prepared.align, prepared.rtl, rtl);
@@ -1970,6 +2258,7 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
             };
             let start = paragraph_start_x(&truncated, paragraph, rtl);
             last.origin.x = cut_line_x(flushed, line_width, start, width, rtl);
+            let mut moved = 0.0;
             // As `measure` grew the box for it: below the line above.
             if prepared.ellipsize != EllipsizeMode::Clip {
                 let cache = prepared.uniform_style.then_some(&mut typesetting.growth);
@@ -1984,7 +2273,9 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                     )
                 };
                 last.origin.y -= up;
+                moved = up;
             }
+            placed_by = Some((line_metrics(&last.line), moved));
             last.line = truncated;
             last.hit_end = prepared.length;
             last.break_len = 0;
@@ -1995,55 +2286,65 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     // move such a line down to the strut's baseline; a taller span or
     // attachment already reaches at least that far and is left as laid out.
     if let Some(strut_up) = prepared.strut_up {
-        let align_line = |line: &mut LaidLine, (ascent, descent, leading), line_top| {
+        let count = lines.len();
+        // Line `i`'s metrics as CoreText placed it, its move since, and
+        // the metrics it has now.
+        let placed = |i: usize, line: &LaidLine| {
+            let now = line_metrics(&line.line);
+            match placed_by {
+                Some((by, moved)) if i + 1 == count => (by, moved, now),
+                _ => (now, 0.0, now),
+            }
+        };
+        let align_line = |line: &mut LaidLine, (metrics, moved, now), line_top| {
+            let (ascent, descent, leading) = now;
             let unexpanded = ascent + descent + leading < prepared.line_height - 0.01;
-            let placed_ascent = placed_line_ascent(
-                ascent,
-                descent,
-                leading,
-                line_top,
-                line.origin.y,
-                prepared.line_height,
-            );
-            let truncated = line.hit_end > line.range.location + line.range.length;
-            if placed_ascent < strut_up
-                && !truncated
-                && !reaches_past_strut(&line.line, prepared.strut_size)
-            {
+            let (ascent, descent, leading) = metrics;
+            let placed_ascent = moved
+                + placed_line_ascent(
+                    ascent,
+                    descent,
+                    leading,
+                    line_top,
+                    line.origin.y + moved,
+                    prepared.line_height,
+                );
+            if placed_ascent < strut_up && !reaches_past_strut(&line.line, prepared.strut_size) {
                 line.origin.y -= strut_up - placed_ascent;
                 line.strut_ascent = Some(strut_up);
             } else if unexpanded {
                 // CoreText took its natural-line-height fast path and left
-                // `typographic_bounds` unexpanded; record the placed ascent so
-                // `lines()` and `LineBox::of()` still report a full-height box.
+                // `typographic_bounds` unexpanded (as a cut line's are);
+                // record the placed ascent so that the boxes of `lines()`
+                // still have the full height.
                 line.strut_ascent = Some(placed_ascent);
+            }
+            // Every line then moves from CoreText's whole point to the device
+            // pixel, by as much, so that they stay level with each other. Its
+            // box stays where it is.
+            if prepared.strut_shift != 0.0 {
+                line.origin.y -= prepared.strut_shift;
+                let up = line.strut_ascent.unwrap_or(now.0);
+                line.strut_ascent = Some(up + prepared.strut_shift);
             }
         };
         if prepared.max_line_height <= prepared.line_height + 1e-4 {
             for (i, line) in lines.iter_mut().enumerate() {
-                let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                // SAFETY: a valid line and out pointers.
-                unsafe {
-                    line.line
-                        .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                };
                 let line_top = height - i as CGFloat * prepared.line_height;
-                align_line(line, (ascent, descent, leading), line_top);
+                align_line(line, placed(i, line), line_top);
             }
         } else {
-            let origins_y: Vec<CGFloat> = lines.iter().map(|l| l.origin.y).collect();
-            let bounds: Vec<(CGFloat, CGFloat, CGFloat)> = lines
+            let placed: Vec<_> = lines
                 .iter()
-                .map(|l| {
-                    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                    // SAFETY: a valid line and out pointers.
-                    unsafe {
-                        l.line
-                            .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                    };
-                    (ascent, descent, leading)
-                })
+                .enumerate()
+                .map(|(i, l)| placed(i, l))
                 .collect();
+            let origins_y: Vec<CGFloat> = lines
+                .iter()
+                .zip(&placed)
+                .map(|(l, (_, moved, _))| l.origin.y + moved)
+                .collect();
+            let bounds: Vec<_> = placed.iter().map(|&(metrics, ..)| metrics).collect();
             let line_tops = fixed_line_tops(
                 height,
                 prepared.line_height,
@@ -2051,8 +2352,8 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                 &origins_y,
                 &bounds,
             );
-            for ((line, &b), line_top) in lines.iter_mut().zip(&bounds).zip(line_tops) {
-                align_line(line, b, line_top);
+            for ((line, &by), line_top) in lines.iter_mut().zip(&placed).zip(line_tops) {
+                align_line(line, by, line_top);
             }
         }
     }
@@ -2092,6 +2393,16 @@ pub(crate) fn prewarm() {
 /// iOS's system blue: the selection's tint without `selectionColor`.
 const SYSTEM_BLUE: Color = Color(0x007a_ffff);
 
+/// The selection highlight's color: `selectionColor` or the system blue,
+/// a translucent color as written and an opaque one at about 30%, as iOS
+/// tints selections (`nsh_core::selection::highlight_color`).
+fn selection_tint(text: &AttributedText) -> Color {
+    nsh_core::selection::highlight_color(
+        text.selection_color.unwrap_or(SYSTEM_BLUE),
+        nsh_core::geometry::percentage(0.3),
+    )
+}
+
 /// What a text view draws: the text, its final layout and content box.
 pub(crate) struct DrawnText {
     /// The text (spans, links, selection options).
@@ -2113,10 +2424,52 @@ pub(crate) struct DrawnText {
     /// Its picture painted off the main thread, until it is first drawn
     /// ([`show_raster`]).
     raster: std::cell::Cell<Option<raster::Raster>>,
+    /// Dedicated highlight layer for text selection, kept separate from the
+    /// glyph backing store so dragging a selection never invalidates the
+    /// off-thread IOSurface raster or forces main-thread CoreText redraws.
+    selection_layer: RefCell<Option<Retained<CAShapeLayer>>>,
+}
+
+impl Drop for DrawnText {
+    fn drop(&mut self) {
+        if let Some(layer) = self.selection_layer.get_mut().take() {
+            crate::surface::quiet(|| layer.removeFromSuperlayer());
+        }
+    }
+}
+
+impl DrawnText {
+    /// Active selection range (`start < end`), from this text's own selection
+    /// or its enclosing selectable view.
+    fn selected_range(&self) -> Option<(u32, u32)> {
+        self.selection
+            .as_ref()
+            .and_then(|s| s.range.get())
+            .or(self.area_range.get())
+            .filter(|(a, b)| a < b)
+    }
+
+    /// Some of it is selected: its own selection or a selectable view's.
+    pub(crate) fn shows_selection(&self) -> bool {
+        self.selected_range().is_some()
+    }
+
+    /// Whether this text holds an active dedicated selection `CAShapeLayer`.
+    pub(crate) fn has_selection_layer(&self) -> bool {
+        self.selection_layer.borrow().is_some()
+    }
+
+    /// Whether this text's selection must paint inside its content layer
+    /// rather than a separate `CAShapeLayer`: inline span backgrounds are
+    /// baked into the content bitmap beneath the glyphs, so the selection
+    /// tint must paint between those backgrounds and the glyphs.
+    fn paints_selection_inline(&self) -> bool {
+        self.text.has_backgrounds()
+    }
 }
 
 /// A text view got new text or a new layout, and the picture of it the
-/// engine thread painted, if it did ([`prerender`]).
+/// engine thread painted, if it did ([`prerender_into`]).
 pub(crate) fn set(
     surface: &crate::surface::Surface,
     view: &crate::view::NshView,
@@ -2125,7 +2478,7 @@ pub(crate) fn set(
     content: nsh_core::Bounds<nsh_core::Points>,
     raster: Option<raster::Raster>,
 ) {
-    let old = view.state_mut().text.take();
+    let mut old = view.state_mut().text.take();
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
     let cut = old.as_ref().is_some_and(|o| o.cut.get());
     // The area's selection is set again at the end of the batch; the same
@@ -2134,21 +2487,28 @@ pub(crate) fn set(
         .as_ref()
         .filter(|o| o.text.text == text.text)
         .and_then(|o| o.area_range.get());
-    let selection = match old.map(|b| *b) {
-        Some(DrawnText {
-            text: old,
-            selection: Some(s),
-            ..
-        }) if text.is_selectable() => {
-            // Offsets into other text mean nothing.
-            if old.text != text.text {
-                s.range.set(None);
+    let old_layer = old
+        .as_ref()
+        .and_then(|o| o.selection_layer.borrow_mut().take());
+    let had_layer = old_layer.is_some();
+    let selection = if text.is_selectable() {
+        match old.as_mut().and_then(|o| {
+            let same_text = o.text.text == text.text;
+            o.selection.take().map(|s| (same_text, s))
+        }) {
+            Some((same_text, s)) => {
+                if !same_text {
+                    s.range.set(None);
+                }
+                Some(s)
             }
-            Some(s)
+            None => Some(Selection::default()),
         }
-        _ if text.is_selectable() => Some(Selection::default()),
-        _ => None,
+    } else {
+        None
     };
+    let has_selection =
+        selection.as_ref().and_then(|s| s.range.get()).is_some() || area_range.is_some();
     view.state_mut().text = Some(Box::new(DrawnText {
         text: text.clone(),
         layout: layout.clone(),
@@ -2157,6 +2517,7 @@ pub(crate) fn set(
         selection,
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
+        selection_layer: RefCell::new(old_layer),
     }));
     if was != text.is_selectable() {
         // The I-beam.
@@ -2164,6 +2525,9 @@ pub(crate) fn set(
     }
     // The mounter draws it, when it shows.
     view.restyle();
+    if had_layer || has_selection {
+        crate::surface::quiet(|| sync_selection(view));
+    }
 }
 
 /// Whether `view` already shows what it would draw with these: only its box's
@@ -2183,11 +2547,7 @@ pub(crate) fn draws_the_same(
         && std::sync::Arc::ptr_eq(&drawn.layout.0, &layout.0)
         && drawn.content.origin == content.origin
         && drawn.content.size.height == content.size.height
-        && drawn.area_range.get().is_none()
-        && drawn
-            .selection
-            .as_ref()
-            .is_none_or(|s| s.range.get().is_none())
+        && !drawn.shows_selection()
 }
 
 /// What of `view` draws otherwise with these ([`Damage`], view coordinates,
@@ -2219,11 +2579,7 @@ pub(crate) fn damage(
     let partial = std::sync::Arc::ptr_eq(&drawn.layout.0, &layout.0)
         && drawn.content == content
         && !drawn.cut.get()
-        && drawn.area_range.get().is_none()
-        && drawn
-            .selection
-            .as_ref()
-            .is_none_or(|s| s.range.get().is_none());
+        && !(drawn.paints_selection_inline() && drawn.shows_selection());
     if !partial {
         return Damage::All;
     }
@@ -2375,11 +2731,8 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     let Some(raster) = drawn.raster.take() else {
         return false;
     };
-    let plain = drawn
-        .selection
-        .as_ref()
-        .is_none_or(|s| s.range.get().is_none())
-        && drawn.area_range.get().is_none()
+    let plain = !(drawn.paints_selection_inline() && drawn.shows_selection())
+        && !state.clips_background_to_text()
         && state.anim().color.is_none()
         && state.live.as_ref().and_then(|l| l.text_color()).is_none();
     if !plain || !raster::show(layer, &raster) {
@@ -2422,38 +2775,309 @@ pub(crate) fn drop_raster(view: &crate::view::NshView) {
     }
 }
 
+#[cfg(test)]
+pub(crate) static DRAW_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Draws a text view's text (in its content layer's `drawLayer:inContext:`;
 /// the context is y down). `layer` is that layer's size, which says whether
 /// the picture holds all of the text; the context's clip does not, as a
 /// redraw of a few recolored lines ([`damage`]) clips to them.
 pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize) {
+    #[cfg(test)]
+    DRAW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(drawn) = &state.text else { return };
     let Some(text) = drawn.layout.downcast::<CoreTextLayout>() else {
         return;
     };
     drawn.cut.set(cut(drawn.content, layer));
-    let range = drawn.selection.as_ref().and_then(|s| s.range.get());
     // An animated color, or a transition of the text's color.
     let color = state
         .anim()
         .color
         .or_else(|| state.live.as_ref()?.text_color());
-    paint(
-        cx,
-        &drawn.text,
-        text,
-        drawn.content,
-        range.or(drawn.area_range.get()),
-        color,
-    );
+    let selected = drawn
+        .paints_selection_inline()
+        .then(|| drawn.selected_range())
+        .flatten();
+    if let Some((background, gradients)) = state.text_background() {
+        let size = CGSize::new(
+            state.frame.size.width.0 as CGFloat,
+            state.frame.size.height.0 as CGFloat,
+        );
+        paint_clipped_background(
+            cx,
+            &drawn.text,
+            text,
+            drawn.content,
+            background,
+            gradients,
+            size,
+        );
+    }
+    paint(cx, &drawn.text, text, drawn.content, selected, color);
+}
+
+/// `backgroundClip: "text"`: paints the view's background (a box of
+/// `size`) inside the glyphs of `text`, laid out in `content`, under them.
+fn paint_clipped_background(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &CoreTextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    background: Color,
+    gradients: &[nsh_core::Gradient],
+    size: CGSize,
+) {
+    use nsh_platform_apple::background_clip;
+    let space = background_clip::text_to_view(CGRect::new(
+        CGPoint::new(content.origin.x.0 as CGFloat, content.origin.y.0 as CGFloat),
+        CGSize::new(
+            content.size.width.0 as CGFloat,
+            content.size.height.0 as CGFloat,
+        ),
+    ));
+    let glyphs = CGMutablePath::new();
+    for line in &text.lines {
+        background_clip::add_line_glyphs(&glyphs, attributed, &line.line, line.origin, space);
+    }
+    background_clip::paint(cx, &glyphs, background, gradients, size);
+}
+
+/// Removes `view`'s selection highlight layer without touching its text glyphs.
+pub(crate) fn clear_selection_layer(view: &crate::view::NshView) {
+    let Some(state) = view.try_state() else {
+        return;
+    };
+    if let Some(drawn) = &state.text
+        && let Some(layer) = drawn.selection_layer.borrow_mut().take()
+    {
+        layer.removeFromSuperlayer();
+    }
+}
+
+fn is_below_in_host(
+    host: &objc2_quartz_core::CALayer,
+    layer: &objc2_quartz_core::CALayer,
+    below: &objc2_quartz_core::CALayer,
+) -> bool {
+    if !layer
+        .superlayer()
+        .is_some_and(|parent| std::ptr::eq(&*parent, host))
+    {
+        return false;
+    }
+    // SAFETY: main-thread read of the host's sublayers.
+    let Some(sublayers) = (unsafe { host.sublayers() }) else {
+        return false;
+    };
+    let mut seen_layer = false;
+    for sub in sublayers.iter() {
+        if std::ptr::eq(&*sub, layer) {
+            seen_layer = true;
+        } else if std::ptr::eq(&*sub, below) {
+            return seen_layer;
+        }
+    }
+    false
+}
+
+/// Keeps a leaf text's selection `CAShapeLayer` aligned with its content
+/// layer's position, transform, visibility and opacity without recomputing
+/// selection rects.
+pub(crate) fn sync_selection_geometry(view: &crate::view::NshView) {
+    let Some(placement) = view.selection_placement() else {
+        clear_selection_layer(view);
+        return;
+    };
+    let Some(state) = view.try_state() else {
+        return;
+    };
+    let Some(drawn) = &state.text else {
+        return;
+    };
+    let slot = drawn.selection_layer.borrow();
+    let Some(layer) = slot.as_ref() else {
+        return;
+    };
+    if let Some(below) = &placement.below {
+        if !is_below_in_host(&placement.host, layer, below) {
+            layer.removeFromSuperlayer();
+            placement.host.insertSublayer_below(layer, Some(below));
+        }
+    } else if !layer
+        .superlayer()
+        .is_some_and(|parent| std::ptr::eq(&*parent, &*placement.host))
+    {
+        layer.removeFromSuperlayer();
+        placement.host.addSublayer(layer);
+    }
+    if layer.position() != placement.position {
+        layer.setPosition(placement.position);
+    }
+    if layer.transform() != placement.transform {
+        layer.setTransform(placement.transform);
+    }
+    if layer.zPosition() != placement.z {
+        layer.setZPosition(placement.z);
+    }
+    if layer.opacity() != placement.opacity {
+        layer.setOpacity(placement.opacity);
+    }
+    if layer.isHidden() != placement.hidden {
+        layer.setHidden(placement.hidden);
+    }
+}
+
+/// Synchronizes `view`'s dedicated selection `CAShapeLayer` with its current
+/// selection range without invalidating the off-thread glyph `IOSurface`.
+///
+/// The layer is always placed strictly behind the text's glyphs (below the
+/// content layer in the parent's layer for leaf text, or at `decor::BEHIND *
+/// 0.75` behind the content layer in the view's own layer for non-leaf text).
+/// Texts with inline span backgrounds paint selection inline between those
+/// backgrounds and the glyphs instead.
+pub(crate) fn sync_selection(view: &crate::view::NshView) {
+    let info = {
+        let state = view.state();
+        let Some(drawn) = &state.text else {
+            return;
+        };
+        if drawn.paints_selection_inline() {
+            if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        }
+        let Some(range) = drawn.selected_range() else {
+            if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        };
+        let Some(layout) = drawn.layout.downcast::<CoreTextLayout>() else {
+            if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        };
+        let mut rects = Vec::new();
+        for shown in drawn.text.visible_ranges(range.0..range.1) {
+            rects.extend(selection_rects(
+                layout,
+                drawn.content,
+                (shown.start, shown.end),
+            ));
+        }
+        if rects.is_empty() {
+            if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        }
+        let extra_width = if !state.clips() && !drawn.text.no_wrap {
+            Some(hanging_width(drawn.content, layout.hanging_reach(), 0.0))
+        } else {
+            None
+        };
+        (selection_tint(&drawn.text), rects, extra_width)
+    };
+    let (tint, rects, extra_width) = info;
+    let Some(placement) = view.selection_placement() else {
+        clear_selection_layer(view);
+        return;
+    };
+    let width = extra_width.map_or(placement.size.width, |w| placement.size.width.max(w));
+    let height = placement.size.height;
+    let state = view.state();
+    let Some(drawn) = &state.text else {
+        return;
+    };
+    let mut slot = drawn.selection_layer.borrow_mut();
+    let layer = slot.get_or_insert_with(|| {
+        let l = CAShapeLayer::new();
+        l.setAnchorPoint(CGPoint::ZERO);
+        l.setStrokeColor(None);
+        l
+    });
+    if let Some(below) = &placement.below {
+        if !is_below_in_host(&placement.host, layer, below) {
+            layer.removeFromSuperlayer();
+            placement.host.insertSublayer_below(layer, Some(below));
+        }
+    } else if !layer
+        .superlayer()
+        .is_some_and(|parent| std::ptr::eq(&*parent, &*placement.host))
+    {
+        layer.removeFromSuperlayer();
+        placement.host.addSublayer(layer);
+    }
+    let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width, height));
+    if layer.bounds() != bounds {
+        layer.setBounds(bounds);
+    }
+    if layer.position() != placement.position {
+        layer.setPosition(placement.position);
+    }
+    if layer.transform() != placement.transform {
+        layer.setTransform(placement.transform);
+    }
+    if layer.zPosition() != placement.z {
+        layer.setZPosition(placement.z);
+    }
+    if layer.opacity() != placement.opacity {
+        layer.setOpacity(placement.opacity);
+    }
+    if layer.isHidden() != placement.hidden {
+        layer.setHidden(placement.hidden);
+    }
+    let flipped = layer.contentsAreFlipped();
+    let path = CGMutablePath::new();
+    for r in rects {
+        let rect = if flipped {
+            r
+        } else {
+            CGRect::new(
+                CGPoint::new(r.origin.x, height - (r.origin.y + r.size.height)),
+                r.size,
+            )
+        };
+        // SAFETY: valid mutable path and rect, no transform.
+        unsafe { CGMutablePath::add_rect(Some(&path), std::ptr::null(), rect) };
+    }
+    layer.setFillColor(Some(&cg_color(tint)));
+    layer.setPath(Some(path.as_ref()));
 }
 
 /// The width of the layer a text whose view is `width` wide draws in: a
 /// `whitespace-nowrap` line the core laid out past the view's box
 /// (`content`) shows past it, as `overflow` is visible, unless the view
 /// clips.
+///
+/// A selected wrapping text painted inline (`has_backgrounds`) also takes in
+/// the whitespace its lines hang past the box, so the highlight of a space a
+/// line wrapped at shows (DiffView's soft-wrapped parts, #6110). Plain text
+/// expands its dedicated selection `CAShapeLayer` in [`sync_selection`]
+/// without resizing or redrawing the glyph layer.
 pub(crate) fn drawn_width(drawn: &DrawnText, width: CGFloat, clips: bool) -> CGFloat {
-    overflow_width(&drawn.text, drawn.content, width, clips)
+    let width = overflow_width(&drawn.text, drawn.content, width, clips);
+    if clips || drawn.text.no_wrap || !drawn.paints_selection_inline() || !drawn.shows_selection() {
+        return width;
+    }
+    let Some(layout) = drawn.layout.downcast::<CoreTextLayout>() else {
+        return width;
+    };
+    hanging_width(drawn.content, layout.hanging_reach(), width)
+}
+
+/// The width of a layer `width` wide that takes in lines reaching `reach`
+/// past the left edge of the box `content`.
+fn hanging_width(
+    content: nsh_core::Bounds<nsh_core::Points>,
+    reach: CGFloat,
+    width: CGFloat,
+) -> CGFloat {
+    width.max((content.origin.x.0 as CGFloat + reach).ceil())
 }
 
 /// [`drawn_width`] of `text` in its box `content`.
@@ -2500,11 +3124,7 @@ fn paint(
         draw_backgrounds(cx, attributed, text, content);
     }
     if let Some(range) = selected {
-        // iOS tints the selection with the view's tint at about 30%.
-        let tint = attributed.selection_color.unwrap_or(SYSTEM_BLUE);
-        let alpha = (tint.0 & 0xff) as f32 / 255.0 * 0.3;
-        let tint = Color((tint.0 & !0xff) | (alpha * 255.0).round() as u32);
-        CGContext::set_fill_color_with_color(c, Some(&cg_color(tint)));
+        CGContext::set_fill_color_with_color(c, Some(&cg_color(selection_tint(attributed))));
         // Hidden characters show no highlight, as nothing of them shows.
         for shown in attributed.visible_ranges(range.0..range.1) {
             for rect in selection_rects(text, content, (shown.start, shown.end)) {
@@ -3149,7 +3769,7 @@ impl Selected {
     }
 
     fn set(&self, view: Option<&crate::view::NshView>) {
-        *self.view.borrow_mut() = view.map(|v| objc2::rc::Weak::from(&**v));
+        *self.view.borrow_mut() = view.map(crate::view::NshView::weak);
     }
 
     /// The selected view, if its text has a selection.
@@ -3169,11 +3789,27 @@ fn with_selection<R>(
     Some(f(drawn.selection.as_ref()?, drawn))
 }
 
+fn update_selection_visual(view: &crate::view::NshView) {
+    let inline = view
+        .state()
+        .text
+        .as_ref()
+        .is_some_and(|t| t.paints_selection_inline());
+    if inline {
+        crate::surface::quiet(|| {
+            clear_selection_layer(view);
+            view.redraw();
+        });
+    } else {
+        crate::surface::quiet(|| sync_selection(view));
+    }
+}
+
 /// Sets `view`'s selection (`None` or empty clears it).
 fn select(view: &crate::view::NshView, range: Option<(u32, u32)>) {
     let range = range.filter(|(a, b)| a < b);
     if with_selection(view, |s, _| s.range.replace(range) != range) == Some(true) {
-        crate::surface::quiet(|| view.redraw());
+        update_selection_visual(view);
     }
 }
 
@@ -3187,7 +3823,7 @@ pub(crate) fn set_area_range(view: &crate::view::NshView, range: Option<(u32, u3
         .as_ref()
         .is_some_and(|t| t.area_range.replace(range) != range);
     if changed {
-        crate::surface::quiet(|| view.redraw());
+        update_selection_visual(view);
     }
 }
 
@@ -3198,6 +3834,18 @@ pub(crate) fn clear(surface: &crate::surface::Surface) {
     }
     surface.selection.set(None);
     surface.selection.area.clear(surface);
+}
+
+/// The batch is applied: the selection of a text it took out (`gone`) ends
+/// with it, not when the view is freed.
+pub(crate) fn end_batch(
+    surface: &crate::surface::Surface,
+    gone: impl Fn(&crate::view::NshView) -> bool,
+) {
+    if let Some(view) = surface.selection.get().filter(gone) {
+        select(&view, None);
+        surface.selection.set(None);
+    }
 }
 
 /// The primary button went down: on `view`'s selectable text at `(x, y)`
@@ -3321,6 +3969,10 @@ pub(crate) fn selection_key(
     event: &objc2_app_kit::NSEvent,
 ) -> bool {
     use objc2_app_kit::NSEventModifierFlags;
+    // A dialog over the selection, or another window, has keys of its own.
+    if !selection_in_scope(surface) {
+        return false;
+    }
     let flags = event.modifierFlags();
     let shortcut = !flags.contains(NSEventModifierFlags::Option)
         && (flags.contains(NSEventModifierFlags::Command)
@@ -3343,6 +3995,17 @@ pub(crate) fn selection_key(
         }
         _ => false,
     }
+}
+
+/// Whether what was last pressed to select is in the window the key is in,
+/// with no dialog over it ([`crate::navigation::focus_scope`]).
+fn selection_in_scope(surface: &crate::surface::Surface) -> bool {
+    surface
+        .selection
+        .area
+        .view()
+        .or_else(|| surface.selection.get())
+        .is_some_and(|view| view.is_within(&crate::navigation::focus_scope(surface)))
 }
 
 /// How a key extends a selection, as `NSTextView`'s standard key bindings
@@ -3465,17 +4128,65 @@ pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
 /// selection (`validRequestorForSendType:returnType:`), and the app menu
 /// holds the Services menu ([`crate::chrome`]), so AppKit can add the
 /// selection's services (Search With Google, the Services submenu) as it
-/// shows the menu. The items of the selectable view `area`'s
-/// `selectionMenu` follow, after a separator. Translate is not offered:
-/// `NSTextView`'s comes from a private framework, and the public
-/// translation UI is SwiftUI's only (`translationPresentation`). Returns
-/// once the menu closed.
-pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
+/// shows the menu. When the selectable view sets `contextMenu`, the app's
+/// items replace that menu entirely (none for an empty list); otherwise the
+/// system menu is shown alone.
+///
+/// The menu is about `clicked` only: a selection made elsewhere stays, and
+/// is not what Copy, Look Up, Share…, Speech and the services take; Select
+/// All selects all of `clicked`; and no key binding of the focused view
+/// answers for them, as one does for the Edit menu.
+///
+/// Translate is not offered: `NSTextView`'s comes from a private framework,
+/// and the public translation UI is SwiftUI's only
+/// (`translationPresentation`). Returns once the menu closed.
+pub(crate) fn context_menu(surface: &crate::surface::Surface, clicked: &crate::view::NshView) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
     use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
 
+    use crate::selection_menu::SelectionMenuTarget;
+
+    // The selectable view, or a text outside one: what the menu acts on,
+    // which outlives a text of the view an update replaces meanwhile.
+    let area = crate::selectable_view::area_of(clicked);
+    let context = area
+        .as_ref()
+        .and_then(|area| area.state().props().context_menu.clone());
+    let clicked = area.as_ref().unwrap_or(clicked);
+    let selected = can_copy(surface) && selected_in(surface, clicked);
+    if let Some(items) = context {
+        if items.is_empty() {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(event) = app.currentEvent() else {
+            return;
+        };
+        let root = crate::input::event_root(surface);
+        let mut loads = Vec::new();
+        let (menu, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
+        // Role items have no target and would go to the first responder (a
+        // focused field), not the selection.
+        let roles = SelectionMenuTarget::new(mtm, selected);
+        for item in menu.itemArray().iter() {
+            let action = item.action();
+            if action == Some(sel!(copy:)) || action == Some(sel!(selectAll:)) {
+                // SAFETY: the target answers both actions and outlives the menu.
+                unsafe { item.setTarget(Some(&roles)) };
+            }
+        }
+        menu.setAllowsContextMenuPlugIns(selected);
+        NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
+        drop(loads);
+        crate::chrome::dispatch_popup_choice(surface, &target);
+        run_selection_role(surface, clicked, roles.chosen());
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -3489,8 +4200,10 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     let root = crate::input::event_root(surface);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
+    menu.setAllowsContextMenuPlugIns(selected);
+    let roles = SelectionMenuTarget::new(mtm, selected);
     let add = |menu: &NSMenu, title: &str, action: objc2::runtime::Sel, enabled: bool| {
-        // SAFETY: a new item with a selector the root view implements.
+        // SAFETY: a new item with a selector its target implements.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -3499,12 +4212,20 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
                 &NSString::new(),
             )
         };
-        // SAFETY: the root view answers the action and outlives the menu.
-        unsafe { item.setTarget(Some(root.ns())) };
+        if action == sel!(copy:) || action == sel!(selectAll:) {
+            // SAFETY: the target answers both actions and outlives the menu.
+            unsafe { item.setTarget(Some(&roles)) };
+        } else {
+            // SAFETY: the root view answers the action and outlives the menu.
+            unsafe { item.setTarget(Some(root.ns())) };
+        }
         item.setEnabled(enabled);
         menu.addItem(&item);
     };
-    let text = selection_text(surface).filter(|t| !t.trim().is_empty());
+    let text = selected
+        .then(|| selection_text(surface))
+        .flatten()
+        .filter(|t| !t.trim().is_empty());
     // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
     // Force Click / Ctrl+Cmd+D.
     if let Some(text) = &text {
@@ -3518,7 +4239,7 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     }
     for (role, action, enabled) in [
         (MenuRole::Cut, sel!(cut:), false),
-        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
+        (MenuRole::Copy, sel!(copy:), selected),
         (MenuRole::Paste, sel!(paste:), false),
         (MenuRole::SelectAll, sel!(selectAll:), true),
     ] {
@@ -3560,21 +4281,49 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     };
     holder.setSubmenu(Some(&speech));
     menu.addItem(&holder);
-    // The app's items (`selectionMenu`), built as its menus are: chosen,
-    // each reports its id as the root's `Menu` event.
-    let items = area.map(|a| a.state().props().selection_menu.clone());
-    let mut loads = Vec::new();
-    if let Some(items) = items.filter(|items| !items.is_empty()) {
-        let app = crate::chrome::menu(surface, "", &items, &mut loads);
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        for item in app.itemArray().iter() {
-            app.removeItem(&item);
-            menu.addItem(&item);
-        }
-    }
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
-    drop(loads);
+    run_selection_role(surface, clicked, roles.chosen());
+}
+
+/// Does what was chosen in the menu of a secondary click on `target`, a
+/// selectable view or a text outside one, unless it went while the menu was
+/// open.
+fn run_selection_role(
+    surface: &crate::surface::Surface,
+    target: &crate::view::NshView,
+    role: Option<nsh_core::desktop::MenuRole>,
+) {
+    use nsh_core::desktop::MenuRole;
+    if target.try_state().is_none() || !target.in_window() {
+        return;
+    }
+    match role {
+        Some(MenuRole::Copy) if selected_in(surface, target) => {
+            copy(surface);
+        }
+        Some(MenuRole::SelectAll) if crate::selectable_view::is_area(target) => {
+            surface.selection.area.select_in(surface, target);
+        }
+        Some(MenuRole::SelectAll) => {
+            if surface.selection.get().as_ref() != Some(target) {
+                clear(surface);
+                surface.selection.set(Some(target));
+            }
+            select_all(surface);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the surface's selection is that of `target`, a selectable view
+/// or a text outside one.
+fn selected_in(surface: &crate::surface::Surface, target: &crate::view::NshView) -> bool {
+    if crate::selectable_view::is_area(target) {
+        surface.selection.area.is(target)
+    } else {
+        surface.selection.get().as_ref() == Some(target)
+    }
 }
 
 /// The titles of the selection menu's items `MenuCommands` lacks, in the
@@ -3901,11 +4650,6 @@ struct Stretches<'a> {
     ellipsis: Option<ResolvedTextStyle>,
     /// Each glyph's character (UTF-16 offset), reused from run to run.
     indices: Vec<CFIndex>,
-    /// A line's underlined stretches: color, left and right edge
-    /// ([`draw_underlines`]).
-    pieces: Vec<(Color, CGFloat, CGFloat)>,
-    /// Glyph positions, reused.
-    positions: Vec<CGPoint>,
 }
 
 impl<'a> Stretches<'a> {
@@ -3918,8 +4662,6 @@ impl<'a> Stretches<'a> {
             text,
             ellipsis: text.span_at(last).map(|s| s.style),
             indices: Vec::new(),
-            pieces: Vec::new(),
-            positions: Vec::new(),
         }
     }
 
@@ -3982,13 +4724,9 @@ impl<'a> Stretches<'a> {
 }
 
 /// Draws a line's glyphs (y-up text space), each in its character's color
-/// in the drawn text, and CoreText's underlines in their decoration color.
+/// in the drawn text.
 fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
     let c = Some(cx);
-    let mut pieces = std::mem::take(&mut stretches.pieces);
-    let mut positions = std::mem::take(&mut stretches.positions);
-    let mut advances = Vec::new();
-    pieces.clear();
     let mut fill = None;
     // The identity text matrix the text is drawn in, which each run's
     // replaces while it draws.
@@ -3999,37 +4737,11 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
         let runs = line.line.glyph_runs();
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
-            let underlined = (run.attributes().cast_unchecked() as &CFDictionary<CFString, CFType>)
-                .get(kCTUnderlineStyleAttributeName)
-                .is_some();
             stretches.each(run, |range, style| {
                 // Nothing of a hidden run is drawn: not its color emoji,
                 // which keep their own colors, nor its underline.
                 if style.hidden {
                     return;
-                }
-                if underlined {
-                    let n = range.length as usize;
-                    positions.clear();
-                    positions.resize(n, CGPoint::new(0.0, 0.0));
-                    advances.clear();
-                    advances.resize(n, CGSize::new(0.0, 0.0));
-                    run.positions(
-                        range,
-                        NonNull::new(positions.as_mut_ptr()).expect("a buffer"),
-                    );
-                    run.advances(
-                        range,
-                        NonNull::new(advances.as_mut_ptr()).expect("a buffer"),
-                    );
-                    let (left, right) = positions
-                        .iter()
-                        .zip(&advances)
-                        .fold((CGFloat::MAX, CGFloat::MIN), |(l, r), (p, a)| {
-                            (l.min(p.x), r.max(p.x + a.width))
-                        });
-                    let color = style.decoration_color.unwrap_or(style.color);
-                    pieces.push((color, line.origin.x + left, line.origin.x + right));
                 }
                 if style.color.0 & 0xff == 0 {
                     return;
@@ -4062,69 +4774,51 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
         }
     }
     CGContext::set_text_matrix(c, matrix);
-    if !pieces.is_empty() {
-        draw_underlines(cx, line, &pieces);
-    }
-    stretches.pieces = pieces;
-    stretches.positions = positions;
 }
 
-/// CoreText's underlines of a line, which a run does not draw and a line
-/// draws in the typeset string's color whatever the context's: per color,
-/// the line's underlines alone (its glyphs invisible) in a layer clipped to
-/// the stretches of `pieces` (color, left and right edge) in that color,
-/// painted over in the color where they drew. They keep CoreText's
-/// thickness, position and gaps around descenders.
-fn draw_underlines(cx: &CGContext, line: &LaidLine, pieces: &[(Color, CGFloat, CGFloat)]) {
-    let c = Some(cx);
-    // Far past the line's own height: only the stretches' edges clip.
-    let (bottom, height) = (line.origin.y - 1.0e4, 2.0e4);
-    for (i, &(color, ..)) in pieces.iter().enumerate() {
-        if color.0 & 0xff == 0 || pieces[..i].iter().any(|p| p.0 == color) {
-            continue;
-        }
-        CGContext::save_g_state(c);
-        for &(_, left, right) in pieces[i..].iter().filter(|p| p.0 == color) {
-            CGContext::add_rect(
-                c,
-                CGRect::new(
-                    CGPoint::new(left, bottom),
-                    CGSize::new(right - left, height),
-                ),
-            );
-        }
-        CGContext::clip(c);
-        // SAFETY: no auxiliary info; a valid line and context.
-        unsafe {
-            CGContext::begin_transparency_layer(c, None);
-            CGContext::set_text_drawing_mode(c, objc2_core_graphics::CGTextDrawingMode::Invisible);
-            CGContext::set_text_position(c, line.origin.x, line.origin.y);
-            line.line.draw(cx);
-        }
-        CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
-        CGContext::set_fill_color_with_color(c, Some(&cg_color(color)));
-        CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
-        CGContext::end_transparency_layer(c);
-        CGContext::restore_g_state(c);
-    }
+/// A run's stretch of one span, whose decoration lines [`draw_decorations`]
+/// draws once it has them all.
+struct DecorationPiece {
+    /// The span's style, by address: the stretches of a span drawn in
+    /// several runs (fonts) side by side make one line.
+    span: *const ResolvedTextStyle,
+    x: CGFloat,
+    width: CGFloat,
+    color: CFRetained<CGColor>,
+    style: i32,
+    thickness: CGFloat,
+    /// Where its strikethrough goes (y-up), if drawn.
+    strike: Option<CGFloat>,
+    under: Option<PieceUnderline>,
 }
 
-/// Draws the decoration lines CoreText does not (y-up text space):
-/// strikethroughs, and underlines with a style, thickness or offset, each
-/// stretch of one span in its decoration color.
+/// A [`DecorationPiece`]'s underline, as [`line_underlines`] has it.
+struct PieceUnderline {
+    /// Where it goes (y-up).
+    y: CGFloat,
+    style: i32,
+    thickness: CGFloat,
+    /// How much longer it is drawn than the piece (`RunUnderline::extend`).
+    extend: CGFloat,
+}
+
+/// Draws the decoration lines (y-up text space): strikethroughs and
+/// underlines, each stretch of one span in its decoration color.
 fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
+    let mut pieces = Vec::new();
     // SAFETY: the line's own run array (of CTRuns) and their attribute
     // dictionaries, whose values have the types set by the text engine;
     // glyph ranges within each run and buffers as long.
     unsafe {
+        let underlines = line_underlines(&line.line);
         let runs = line.line.glyph_runs();
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             let attributes = run.attributes();
             let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
             let strike = attributes.get(strikethrough_key()).is_some();
-            let under = attributes.get(underline_key()).is_some();
-            if !strike && !under {
+            let under = underlines.get(i as usize).copied().flatten();
+            if !strike && under.is_none() {
                 continue;
             }
             let Some(font) = attributes
@@ -4133,7 +4827,9 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
             else {
                 continue;
             };
-            let (mut style, mut thickness, mut offset) = (0, 0.0, CGFloat::NAN);
+            // The strikethrough's style and thickness; an underline's
+            // come with it.
+            let (mut style, mut thickness) = (0, 0.0);
             if let Some(d) = attributes
                 .get(decoration_key())
                 .and_then(|d| d.downcast::<CFArray>().ok())
@@ -4145,7 +4841,6 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 };
                 style = n(0) as i32;
                 thickness = n(1);
-                offset = n(2);
             }
             if thickness <= 0.0 {
                 thickness = font.underline_thickness().max(1.0);
@@ -4157,6 +4852,16 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 .and_then(|n| n.as_cgfloat())
                 .unwrap_or(0.0);
             let mut positions = Vec::new();
+            // The run's right edge: the stretch that ends there draws its
+            // underline on to the next run's (`RunUnderline::extend`).
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            let right = under
+                .filter(|u| u.extend > 0.0)
+                .and_then(|_| run_visual_span(run, whole, &mut positions))
+                .map_or(CGFloat::MAX, |(left, width)| left + width);
             stretches.each(run, |range, span| {
                 if span.hidden {
                     return;
@@ -4164,32 +4869,71 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 let Some((left, width)) = run_visual_span(run, range, &mut positions) else {
                     return;
                 };
-                let x = line.origin.x + left;
-                let color = cg_color(span.decoration_color.unwrap_or(span.color));
+                let mut piece = DecorationPiece {
+                    span: std::ptr::from_ref(span),
+                    x: line.origin.x + left,
+                    width,
+                    color: cg_color(span.decoration_color.unwrap_or(span.color)),
+                    style,
+                    thickness,
+                    strike: None,
+                    under: None,
+                };
                 if strike {
-                    let y = line.origin.y + shift + font.x_height() / 2.0;
-                    stroke_decoration(cx, &color, style, x, y, width, thickness);
+                    piece.strike = Some(line.origin.y + shift + font.x_height() / 2.0);
                 }
-                if under {
-                    // Below the baseline: the font's position, or the offset.
-                    let below = if offset.is_nan() {
-                        -font.underline_position()
-                    } else {
-                        offset + thickness / 2.0
-                    };
-                    stroke_decoration(
-                        cx,
-                        &color,
-                        style,
-                        x,
-                        line.origin.y + shift - below,
-                        width,
-                        thickness,
-                    );
+                // Below the baseline: the browser's position, or the offset
+                // (`line_underlines`).
+                if let Some(u) = under {
+                    let ends = left + width >= right - 0.5;
+                    piece.under = Some(PieceUnderline {
+                        y: line.origin.y + u.shift - u.below,
+                        style: u.style,
+                        thickness: u.thickness,
+                        extend: if ends { u.extend } else { 0.0 },
+                    });
                 }
+                pieces.push(piece);
             });
         }
     }
+    let edges = |p: &DecorationPiece| {
+        let extend = p.under.as_ref().map_or(0.0, |u| u.extend);
+        (
+            p.span,
+            Points(p.x as f32),
+            Points((p.x + p.width + extend) as f32),
+        )
+    };
+    nsh_core::decoration_strokes(&pieces, edges, |run, left, right| {
+        let extent = (CGFloat::from(left.0), CGFloat::from((right - left).0));
+        // The strikethrough's line ends with the text: the underline's
+        // `extend` is not its.
+        let strike_right = run
+            .iter()
+            .map(|p| p.x + p.width)
+            .fold(CGFloat::MIN, CGFloat::max);
+        let strike_extent = (extent.0, strike_right - extent.0);
+        for p in run {
+            if let Some(y) = p.strike {
+                stroke_decoration(
+                    cx,
+                    &p.color,
+                    p.style,
+                    p.x,
+                    y,
+                    p.width,
+                    p.thickness,
+                    strike_extent,
+                );
+            }
+            if let Some(u) = &p.under {
+                let width = p.width + u.extend;
+                let at = (p.x, u.y, width, u.thickness);
+                stroke_underline(cx, &p.color, u.style, at, extent, &line.line, line.origin);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -4197,6 +4941,47 @@ mod tests {
     use nsh_core::{AttributedText, Points, ResolvedTextStyle, Size, TextEngine, VerticalAlign};
 
     use super::CoreTextEngine;
+
+    #[test]
+    fn a_translucent_selection_color_is_drawn_as_written() {
+        use nsh_core::Color;
+        let tint = |color| {
+            super::selection_tint(&AttributedText {
+                selection_color: color,
+                ..Default::default()
+            })
+        };
+        assert_eq!(tint(Some(Color(0x2563_eb33))), Color(0x2563_eb33));
+        // An opaque color is a tint, at about 30%.
+        assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
+        assert_eq!(tint(None), Color(0x007a_ff4d));
+    }
+
+    #[test]
+    fn a_font_stored_by_several_at_once_is_stored_for_each() {
+        for round in 0..20u32 {
+            let mut data = vec![7u8; 200_000];
+            data.extend(std::process::id().to_le_bytes());
+            data.extend(round.to_le_bytes());
+            let start = std::sync::Barrier::new(8);
+            let paths: Vec<_> = std::thread::scope(|scope| {
+                let stores: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            super::font_file(&data)
+                        })
+                    })
+                    .collect();
+                stores.into_iter().map(|s| s.join().unwrap()).collect()
+            });
+            for path in &paths {
+                let path = path.as_ref().expect("the font is stored");
+                assert!(std::fs::read(path).unwrap() == data, "a font cut short");
+            }
+            let _ = std::fs::remove_file(paths[0].as_ref().unwrap());
+        }
+    }
 
     #[test]
     fn batch_prepared_texts_measure_as_texts_prepared_alone() {
@@ -4322,15 +5107,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn explicit_features_change_ligature_measurement() {
         let engine = CoreTextEngine::default();
         // Pacifico's GSUB substitutes ff with a narrower ligature.
         // Unlike a system font, this OFL fixture is identical on every host.
-        engine
-            .register_font(include_bytes!(
-                "../../../examples/gallery/fonts/Pacifico-Regular.ttf"
-            ))
-            .unwrap();
+        let font = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
+        )
+        .expect("OFL font fixture");
+        engine.register_font(&font).unwrap();
         let width = |settings| {
             let mut text = AttributedText::default();
             text.push(
@@ -4355,6 +5142,45 @@ mod tests {
         assert_eq!(width("'liga' on"), enabled);
         assert_eq!(width("'liga' 0"), disabled);
         assert_eq!(width("normal"), default);
+    }
+
+    /// Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+    #[test]
+    fn font_variations_change_measured_width_and_cache_key() {
+        let engine = CoreTextEngine::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        engine.register_font(&bytes).unwrap();
+        let width = |axes, font_weight| {
+            let mut text = AttributedText::default();
+            text.push(
+                "HHHHHHHH",
+                ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+                    font_size: Points(40.0),
+                    font_weight,
+                    font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal", 400);
+        // Both ends of the axis: the platform may pick one by the font size.
+        let small = width("'opsz' 14", 400);
+        let display = width("'opsz' 32", 400);
+        assert!((display - small).abs() > 1.0, "{display} {small}");
+        // The weight stays, and a `wght` axis wins over it, as in CSS.
+        let bold = width("normal", 900);
+        assert!((bold - normal).abs() > 1.0, "{bold} {normal}");
+        assert!((width("'opsz' 32", 900) - display).abs() > 1.0);
+        assert_eq!(width("'wght' 900", 400), bold);
+        // Out of range is the nearest end; an axis the font lacks is ignored.
+        assert_eq!(width("'opsz' 1000, 'GRAD' 150", 400), display);
+        assert_eq!(width("normal", 400), normal);
     }
 
     #[test]
@@ -4948,6 +5774,139 @@ mod tests {
         assert!(draw(&mixed).0 > draw(&both).0);
     }
 
+    /// The alpha of `text` painted at 2x into a content layer as its view
+    /// draws it: as wide as the text, as tall as its box and
+    /// `underline_overflow` more, top down, row by row; and the box's
+    /// bottom (pixels).
+    fn painted(text: &AttributedText) -> (Vec<Vec<u8>>, usize) {
+        use objc2_core_foundation::{CGAffineTransform, CGFloat};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let below = super::underline_overflow(&layout);
+        let laid = layout
+            .downcast::<super::CoreTextLayout>()
+            .expect("CoreText");
+        let scale = 2.0;
+        let (w, frame) = (size.width.0.ceil() as CGFloat, size.height.0 as CGFloat);
+        let (pw, ph) = (
+            (w * scale) as usize,
+            ((frame + below) * scale).ceil() as usize,
+        );
+        // SAFETY: a constant of CoreGraphics; CoreGraphics allocates the
+        // pixels (null data) and frees them with the context.
+        let cx = unsafe {
+            let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                pw,
+                ph,
+                8,
+                pw * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            )
+        }
+        .expect("a bitmap context");
+        // Top down in points, as `drawLayer:inContext:` hands it.
+        let c = Some(&*cx);
+        CGContext::translate_ctm(c, 0.0, ph as CGFloat);
+        CGContext::scale_ctm(c, scale, -scale);
+        CGContext::set_text_matrix(
+            c,
+            CGAffineTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            },
+        );
+        let content = nsh_core::Bounds::new(nsh_core::Point::default(), size);
+        super::paint(&cx, text, laid, content, None, None);
+        let stride = CGBitmapContextGetBytesPerRow(c);
+        // SAFETY: the context's `stride * ph` bytes, which it keeps.
+        let pixels = unsafe {
+            std::slice::from_raw_parts(CGBitmapContextGetData(c).cast::<u8>(), stride * ph)
+        };
+        // The bitmap's first row is its top.
+        let rows = (0..ph)
+            .map(|y| (0..pw).map(|x| pixels[y * stride + x * 4 + 3]).collect())
+            .collect();
+        (rows, (frame * scale).ceil() as usize)
+    }
+
+    fn underlined(text: &str, size: f32, underline: bool) -> AttributedText {
+        let mut attributed = AttributedText::default();
+        attributed.push(
+            text,
+            ResolvedTextStyle {
+                font_size: Points(size),
+                color: nsh_core::Color(0x0000_00ff),
+                decoration: nsh_core::TextDecoration {
+                    underline,
+                    line_through: false,
+                },
+                ..ResolvedTextStyle::default()
+            },
+        );
+        attributed
+    }
+
+    /// The rows of `rows` inked across most of the text: an underline's.
+    fn line_rows(rows: &[Vec<u8>]) -> Vec<usize> {
+        (0..rows.len())
+            .filter(|&y| rows[y].iter().filter(|&&a| a > 128).count() > rows[y].len() * 3 / 4)
+            .collect()
+    }
+
+    /// A default underline sits where the browser puts it and breaks where
+    /// the descenders cross it, as browsers draw it: under the `g` of
+    /// `mmmmgmmmm` the line's rows have a gap, under the `m`s none.
+    #[test]
+    fn an_underline_breaks_around_the_descenders() {
+        for size in [13.0, 28.0] {
+            let (rows, _) = painted(&underlined("mmmmgmmmm", size, true));
+            let line = line_rows(&rows);
+            assert!(!line.is_empty(), "{size}: an underline is drawn");
+            let inked = |x: usize| line.iter().any(|&y| rows[y][x] > 128);
+            let first = (0..rows[0].len()).find(|&x| inked(x)).expect("inked");
+            let last = (0..rows[0].len()).rfind(|&x| inked(x)).expect("inked");
+            let gaps = (first..=last).filter(|&x| !inked(x)).count();
+            assert!(gaps > 0, "{size}: the line breaks at the descenders");
+            assert!(
+                gaps < (last - first) / 2,
+                "{size}: {gaps} of {first}..{last}"
+            );
+        }
+    }
+
+    /// `中文 name` in English: CoreText draws `中文 ` in a fallback font
+    /// and leaves room before `name` that no run's bounds hold; the
+    /// underline runs through it, one line at one height.
+    #[test]
+    fn an_underline_runs_on_across_a_fallback_font() {
+        let mut text = underlined("中文 name", 20.0, true);
+        text.locale = nsh_core::platform::Locale::parse("en-US");
+        let (rows, _) = painted(&text);
+        let line = line_rows(&rows);
+        assert!(!line.is_empty(), "an underline is drawn");
+        // Every column under the text is inked on the line's rows, from
+        // the first inked column to the last.
+        let inked = |x: usize| line.iter().any(|&y| rows[y][x] > 128);
+        let first = (0..rows[0].len()).find(|&x| inked(x)).expect("inked");
+        let last = (0..rows[0].len()).rfind(|&x| inked(x)).expect("inked");
+        let gaps: Vec<usize> = (first..=last).filter(|&x| !inked(x)).collect();
+        assert!(gaps.is_empty(), "gaps at {gaps:?}");
+        assert!(last - first > rows[0].len() * 9 / 10, "{first}..{last}");
+    }
+
     /// A layout typeset for one text draws another that differs only in
     /// its colors, spans split elsewhere, in that text's colors: glyphs and
     /// CoreText's underlines (`TextEngine::draws_colors_from_text`).
@@ -5047,6 +6006,130 @@ mod tests {
         assert!(green_right < blue_left, "{green_right} {blue_left}");
     }
 
+    /// A dashed underline starts and ends with a whole dash, its gaps
+    /// evened out over its length, and the runs of a span in two fonts
+    /// (标普 in a CJK font, 500 in the system font) make one line, whose
+    /// dashes run on across them (`nsh_core::DecorationDashes`): its last
+    /// dash was cut short where each run ended.
+    #[test]
+    fn a_dashed_underline_starts_and_ends_with_whole_dashes() {
+        use objc2_core_foundation::{CGAffineTransform, CGFloat};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        let style = ResolvedTextStyle {
+            font_size: Points(18.0),
+            color: nsh_core::Color(0x0000_00ff),
+            decoration: nsh_core::TextDecoration {
+                underline: true,
+                line_through: false,
+            },
+            decoration_style: nsh_core::DecorationStyle::Dashed,
+            decoration_color: Some(nsh_core::Color(0xff00_00ff)),
+            decoration_thickness: Some(Points(2.0)),
+            underline_offset: Some(Points(4.0)),
+            ..ResolvedTextStyle::default()
+        };
+        // Two device pixels a point, as on a Retina display.
+        let (scale, pad): (CGFloat, CGFloat) = (2.0, 4.0);
+        for word in ["标普 500", "欧洲央行"] {
+            let mut text = AttributedText::default();
+            text.push(word, style);
+            let engine = CoreTextEngine::default();
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout
+                .downcast::<super::CoreTextLayout>()
+                .expect("CoreText");
+            let (w, h) = (
+                ((CGFloat::from(size.width.0) + 2.0 * pad) * scale).ceil() as usize,
+                ((CGFloat::from(size.height.0) + 2.0 * pad) * scale).ceil() as usize,
+            );
+            // SAFETY: a constant of CoreGraphics; CoreGraphics allocates the
+            // pixels (null data) and frees them with the context.
+            let cx = unsafe {
+                let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .expect("a bitmap context");
+            // The bitmap is y up, as CoreText draws.
+            CGContext::set_text_matrix(
+                Some(&cx),
+                CGAffineTransform {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    tx: 0.0,
+                    ty: 0.0,
+                },
+            );
+            CGContext::scale_ctm(Some(&cx), scale, scale);
+            CGContext::translate_ctm(Some(&cx), pad, pad);
+            let mut stretches = super::Stretches::new(&text);
+            assert!(layout.strikethrough);
+            for line in &layout.lines {
+                super::draw_glyphs(&cx, line, &mut stretches);
+                super::draw_decorations(&cx, line, &mut stretches);
+            }
+            let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+            // SAFETY: the context's `stride * h` bytes, which it keeps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    stride * h,
+                )
+            };
+            // Runs of columns with red (premultiplied: red over green, an
+            // alpha), as (start, length) in points from the text's left.
+            let mut dashes: Vec<(CGFloat, CGFloat)> = Vec::new();
+            let mut run: Option<(usize, CGFloat)> = None;
+            for x in 0..=w {
+                let red = (0..h)
+                    .filter(|_| x < w)
+                    .map(|y| {
+                        let p = &pixels[y * stride + x * 4..][..2];
+                        CGFloat::from(p[0].saturating_sub(p[1])) / 255.0
+                    })
+                    .fold(0.0, CGFloat::max);
+                if red > 0.04 {
+                    run = Some(run.map_or((x, red), |(start, sum)| (start, sum + red)));
+                } else if let Some((start, sum)) = run.take() {
+                    dashes.push((start as CGFloat / scale - pad, sum / scale));
+                }
+            }
+            let gaps: Vec<CGFloat> = dashes
+                .windows(2)
+                .map(|d| d[1].0 - d[0].0 - d[0].1)
+                .collect();
+            let spread = gaps.iter().copied().fold(CGFloat::MIN, CGFloat::max)
+                - gaps.iter().copied().fold(CGFloat::MAX, CGFloat::min);
+            assert!(
+                dashes.len() >= 2
+                    && dashes.iter().all(|d| (d.1 - 6.0).abs() < 0.25)
+                    && spread <= 1.0 / scale + 0.01,
+                "{word}: dashes (start, length) {dashes:?}"
+            );
+            let last = dashes[dashes.len() - 1];
+            assert!(
+                dashes[0].0.abs() < 0.5
+                    && (last.0 + last.1 - CGFloat::from(size.width.0)).abs() < 0.5,
+                "{word}: {dashes:?} under {} points",
+                size.width.0
+            );
+        }
+    }
+
     /// Text in a leaning font draws leaning: each run draws in its own text
     /// matrix, which holds the font's shear.
     #[test]
@@ -5139,6 +6222,101 @@ mod tests {
         assert!(
             italic - upright > 2.0,
             "upright {upright:.2}, italic {italic:.2}"
+        );
+    }
+
+    /// `backgroundClip: "text"` paints where the glyphs draw and nowhere
+    /// else: leaning glyphs lean once, and a hidden run shows nothing.
+    #[test]
+    fn a_clipped_background_stays_inside_the_glyphs() {
+        use objc2_core_foundation::{CGFloat, CGSize};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        const RED: nsh_core::Color = nsh_core::Color(0xff0000ff);
+        let style = |italic: bool, hidden: bool| ResolvedTextStyle {
+            font_size: Points(32.0),
+            color: RED,
+            italic,
+            hidden,
+            ..ResolvedTextStyle::default()
+        };
+        let mut text = AttributedText::default();
+        text.push("Fjord 斜体 ", style(true, false));
+        text.push("HIDDEN", style(false, true));
+        text.push(" end", style(false, false));
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let layout = layout
+            .downcast::<super::CoreTextLayout>()
+            .expect("CoreText");
+        let content =
+            nsh_core::Bounds::new(nsh_core::geometry::point(Points(10.0), Points(4.0)), size);
+        let (w, h) = (
+            size.width.0.ceil() as usize + 20,
+            size.height.0.ceil() as usize + 8,
+        );
+        // Each pixel's alpha in what `draw` draws, in a y-down context.
+        let alpha = |draw: &dyn Fn(&CGContext)| -> Vec<u8> {
+            // SAFETY: a constant of CoreGraphics; CoreGraphics allocates
+            // the pixels (null data) and frees them with the context.
+            let cx = unsafe {
+                let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .expect("a bitmap context");
+            CGContext::translate_ctm(Some(&cx), 0.0, h as CGFloat);
+            CGContext::scale_ctm(Some(&cx), 1.0, -1.0);
+            draw(&cx);
+            let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+            // SAFETY: the context's `stride * h` bytes, which it keeps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    stride * h,
+                )
+            };
+            (0..h)
+                .flat_map(|y| (0..w).map(move |x| pixels[y * stride + x * 4 + 3]))
+                .collect()
+        };
+        let glyphs = alpha(&|cx| super::paint(cx, &text, layout, content, None, None));
+        let clipped = alpha(&|cx| {
+            let size = CGSize::new(w as CGFloat, h as CGFloat);
+            super::paint_clipped_background(cx, &text, layout, content, RED, &[], size);
+        });
+        // Antialiasing and font smoothing differ by a pixel at the edges.
+        let near = |x: usize, y: usize| {
+            (y.saturating_sub(1)..(y + 2).min(h))
+                .any(|y| (x.saturating_sub(1)..(x + 2).min(w)).any(|x| glyphs[y * w + x] > 0))
+        };
+        let outside: Vec<(usize, usize)> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| clipped[y * w + x] > 64 && !near(x, y))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{} pixels outside the glyphs, the first at {:?}",
+            outside.len(),
+            outside[0]
+        );
+        let solid = |alpha: &[u8]| alpha.iter().filter(|&&a| a > 200).count();
+        assert!(
+            solid(&clipped) * 2 > solid(&glyphs) && solid(&clipped) > 0,
+            "{} of {} pixels filled",
+            solid(&clipped),
+            solid(&glyphs)
         );
     }
 
@@ -5312,6 +6490,47 @@ mod tests {
             assert!(top + chip <= lines[2].y.0 + 0.5, "{chip}");
         }
     }
+    /// An attachment that fits a fixed `lineHeight` keeps its line that
+    /// tall. CoreText puts the line's baseline at the strut rounded to a
+    /// whole point but reports a run delegate's descent as given, so an
+    /// unrounded strut measured the line a point taller than its text.
+    #[test]
+    fn an_attachment_that_fits_keeps_a_fixed_line_height() {
+        let engine = CoreTextEngine::default();
+        for (font_size, line_height) in [(15.0, 24.0), (13.0, 18.0), (14.0, 20.0), (17.0, 26.0)] {
+            let style = ResolvedTextStyle {
+                font_size: Points(font_size),
+                line_height: Points(line_height),
+                ..ResolvedTextStyle::default()
+            };
+            let measure = |chip: Option<(f32, Option<f32>)>| {
+                let mut t = AttributedText::default();
+                t.push("Ask ", style);
+                let mut alignments = nsh_core::AttachmentAlignments::default();
+                if let Some((height, baseline)) = chip {
+                    alignments.set_baseline(t.len_utf16(), baseline.map(Points));
+                    alignments.push(
+                        &mut t,
+                        Size::new(Points(40.0), Points(height)),
+                        VerticalAlign::Baseline,
+                        style,
+                    );
+                }
+                t.push(" more", style);
+                let prepared = engine.prepare_aligned(&t, &alignments);
+                engine.measure(&prepared, None).height.0
+            };
+            assert_eq!(measure(None), line_height);
+            for chip in [(10.0, None), (14.0, Some(11.0))] {
+                assert_eq!(
+                    measure(Some(chip)),
+                    line_height,
+                    "{font_size}/{line_height}: {chip:?}"
+                );
+            }
+        }
+    }
+
     /// Non-`middle` attachments taller than a fixed `lineHeight` grow only
     /// the side of the baseline they reach past, mixed attachments or larger
     /// spans on the same line keep room for both, and fitting attachments do
@@ -5471,6 +6690,7 @@ mod tests {
             selection: None,
             area_range: Cell::new(None),
             raster: Cell::new(None),
+            selection_layer: std::cell::RefCell::new(None),
         }));
 
         // Draws in a layer of `w` by `h`; `dirty` is the height a partial
@@ -6019,6 +7239,230 @@ mod first_baseline {
         );
         let (large, _) = baseline(24.0);
         assert!(large > small * 1.5, "{small} {large}");
+    }
+
+    /// A line cut with an ellipsis sits on the baseline of one that fits:
+    /// texts of one style side by side stay level when one is cut.
+    #[test]
+    fn a_cut_line_keeps_the_baseline_of_one_that_fits() {
+        let engine = CoreTextEngine::default();
+        let mut moved = Vec::new();
+        for size in 10..=20 {
+            for extra in [2.0, 3.0, 4.0, 5.5, 6.0, 8.0, 10.0] {
+                for (fits, long) in [
+                    ("Hxg", "Hxg the subject contains an invoice number"),
+                    ("H中文", "H主题包含发票并且发件人在合作伙伴名单里面"),
+                ] {
+                    let baseline = |content: &str| {
+                        let style = ResolvedTextStyle {
+                            font_size: Points(size as f32),
+                            line_height: Points(size as f32 + extra),
+                            ..Default::default()
+                        };
+                        let mut text = AttributedText {
+                            paragraph_strut: Some(style),
+                            max_lines: 1,
+                            ellipsize: nsh_core::EllipsizeMode::Tail,
+                            ..Default::default()
+                        };
+                        text.push(content, style);
+                        let prepared = engine.prepare(&text);
+                        let measured = engine.measure(&prepared, Some(Points(120.0)));
+                        let layout = engine.layout(&prepared, measured);
+                        let core = layout.downcast::<CoreTextLayout>().expect("layout");
+                        assert_eq!(core.lines.len(), 1);
+                        core.height - core.lines[0].origin.y
+                    };
+                    let (fits_at, cut_at) = (baseline(fits), baseline(long));
+                    if (fits_at - cut_at).abs() > 0.01 {
+                        moved.push(format!("{size}/+{extra} {fits}: {fits_at} -> {cut_at}"));
+                    }
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{moved:#?}");
+    }
+
+    /// A fixed line height puts its text on the device pixel a browser does,
+    /// not on the whole point CoreText does: 12/16 stands 12.5 down on a 2x
+    /// screen, where 13 left small labels low beside an icon. Every line
+    /// does, whatever it holds, and the lines' boxes stay where they were.
+    #[test]
+    fn a_fixed_line_height_stands_on_the_browsers_device_pixel() {
+        // The baselines Chromium 159 gives the system font at 1x, 2x and 3x.
+        let third = 1.0 / 3.0;
+        for (size, line_height, browser) in [
+            (11.0, 15.0, [12.0, 11.5, 11.0 + 2.0 * third]),
+            (12.0, 16.0, [12.0, 12.5, 12.0 + third]),
+            (12.0, 18.0, [13.0, 13.5, 13.0 + third]),
+            (13.0, 20.0, [15.0, 15.0, 15.0]),
+            (13.0, 21.0, [15.0, 15.5, 15.0 + third]),
+            (14.0, 20.0, [15.0, 15.0, 15.0 + third]),
+            (18.0, 28.0, [20.0, 20.5, 20.0 + 2.0 * third]),
+            (20.0, 28.0, [21.0, 21.5, 21.0 + third]),
+            // The font's own line height, rounded, which CoreText places in
+            // another way.
+            (12.0, 15.0, [12.0, 12.0, 12.0]),
+            (14.0, 17.0, [14.0, 13.5, 13.0 + 2.0 * third]),
+        ] {
+            let root = ResolvedTextStyle {
+                font_size: Points(size),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let small = ResolvedTextStyle {
+                font_size: Points(size - 2.0),
+                ..root
+            };
+            for (scale, browser) in [1.0, 2.0, 3.0].into_iter().zip(browser) {
+                let engine = CoreTextEngine::on_screen(DeviceScale::new(scale));
+                for (content, style, max_lines) in [
+                    ("Hxg", root, 0),
+                    ("\u{4e2d}\u{6587}", root, 0),
+                    ("code", small, 0),
+                    ("two lines of text, wrapped", root, 0),
+                    ("cut with an ellipsis at the end", root, 1),
+                    (
+                        "cut on its second line, \u{4e2d}\u{6587}\u{5b57} too long",
+                        root,
+                        2,
+                    ),
+                ] {
+                    let mut text = AttributedText {
+                        paragraph_strut: Some(root),
+                        max_lines,
+                        ..Default::default()
+                    };
+                    text.push(content, style);
+                    let prepared = engine.prepare(&text);
+                    let width = Points(size * 7.0);
+                    let layout = engine.layout(&prepared, engine.measure(&prepared, Some(width)));
+                    let what = format!("{content:?} {size}/{line_height} at {scale}x");
+                    let first = engine.first_baseline(&prepared, width).expect("a line").0;
+                    assert!(
+                        (first - browser).abs() < 0.01,
+                        "{what}: {first}, not {browser}"
+                    );
+                    for (i, line) in engine.lines(&layout).iter().enumerate() {
+                        let top = i as f32 * line_height;
+                        assert!(
+                            (line.y.0 - top).abs() < 0.01
+                                && (line.height.0 - line_height).abs() < 0.01
+                                && (line.ascender.0 - browser).abs() < 0.01,
+                            "{what}: line {i} is {line:?}"
+                        );
+                        // As tall as the line, where it was: the caret and
+                        // the selection behind it.
+                        let caret = engine
+                            .caret_rect(
+                                &layout,
+                                TextPosition::new(line.start, Affinity::Downstream),
+                            )
+                            .expect("a caret");
+                        let mut selected = Vec::new();
+                        engine.range_rects(&layout, line.start..line.start + 1, &mut selected);
+                        for bounds in [caret, selected[0]] {
+                            assert!(
+                                (bounds.origin.y.0 - top).abs() < 0.01
+                                    && (bounds.size.height.0 - line_height).abs() < 0.01,
+                                "{what}: line {i} has {bounds:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A font's line gap has no part in it, as in a browser: CoreText adds the
+    /// gap below the line. Hiragino Sans has half an em of it.
+    #[test]
+    fn a_line_gap_does_not_move_a_fixed_line_height() {
+        // The baselines Chromium 159 gives these fonts at 1x, 2x and 3x.
+        let third = 1.0 / 3.0;
+        for (family, size, line_height, browser) in [
+            (
+                "Hiragino Sans",
+                12.0,
+                16.0,
+                [13.0, 12.5, 12.0 + 2.0 * third],
+            ),
+            ("Hiragino Sans", 14.0, 20.0, [15.0, 15.5, 15.0 + third]),
+            ("Hiragino Sans", 16.0, 24.0, [18.0, 18.0, 18.0]),
+            ("Arial", 10.5, 14.0, [11.0, 10.5, 10.0 + 2.0 * third]),
+            ("Arial", 14.0, 20.0, [15.0, 14.5, 14.0 + 2.0 * third]),
+        ] {
+            let root = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                font_size: Points(size),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let small = ResolvedTextStyle {
+                font_size: Points(size - 2.0),
+                ..root
+            };
+            for (scale, browser) in [1.0, 2.0, 3.0].into_iter().zip(browser) {
+                let engine = CoreTextEngine::on_screen(DeviceScale::new(scale));
+                for (content, style, max_lines) in [
+                    ("Hxg", root, 0),
+                    ("code", small, 0),
+                    ("two lines of text, wrapped", root, 0),
+                    ("cut with an ellipsis at the end", root, 1),
+                ] {
+                    let mut text = AttributedText {
+                        paragraph_strut: Some(root),
+                        max_lines,
+                        ..Default::default()
+                    };
+                    text.push(content, style);
+                    let prepared = engine.prepare(&text);
+                    let width = Points(size * 7.0);
+                    let layout = engine.layout(&prepared, engine.measure(&prepared, Some(width)));
+                    let first = engine.first_baseline(&prepared, width).expect("a line").0;
+                    let line = &engine.lines(&layout)[0];
+                    for baseline in [first, line.y.0 + line.ascender.0] {
+                        assert!(
+                            (baseline - browser).abs() < 0.01,
+                            "{content:?} {family} {size}/{line_height} at {scale}x: {baseline}, \
+                             not {browser}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// An attachment moves with the text it stands on, and one as tall as
+    /// the line above its baseline keeps the text on CoreText's whole point:
+    /// it would stick out of the box half a point.
+    #[test]
+    fn an_attachment_keeps_its_place_on_the_moved_line() {
+        let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
+        let style = ResolvedTextStyle {
+            font_size: Points(12.0),
+            line_height: Points(16.0),
+            ..Default::default()
+        };
+        for (height, baseline) in [(10.0, 12.5), (12.5, 12.5), (13.0, 13.0)] {
+            let mut text = AttributedText::default();
+            text.push("Ask ", style);
+            let mut alignments = nsh_core::AttachmentAlignments::default();
+            alignments.push(
+                &mut text,
+                Size::new(Points(10.0), Points(height)),
+                nsh_core::VerticalAlign::Baseline,
+                style,
+            );
+            let prepared = engine.prepare_aligned(&text, &alignments);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let line = &engine.lines(&layout)[0];
+            assert_eq!((size.height.0, line.y.0, line.height.0), (16.0, 0.0, 16.0));
+            assert_eq!(line.ascender.0, baseline, "{height} pt");
+            let top = engine.attachments(&layout)[0].expect("shown").y.0;
+            assert_eq!(top, baseline - height, "{height} pt");
+        }
     }
 
     /// The paragraph's fixed line height is the root strut's, not whatever
@@ -6955,8 +8399,8 @@ mod cut_lines {
 
     #[test]
     fn a_clipped_line_of_two_paragraphs_keeps_the_first_in_view() {
-        // The clipped line holds every paragraph left; reordering need not
-        // put the first at the line's start edge.
+        // Clipped at a hard break, only the first paragraph draws on the
+        // line and its start stays on the paragraph's start edge.
         let width = 120.0;
         for (s, rtl) in [
             ("אבג\nabc def ghi jkl mno", true),
@@ -6970,7 +8414,17 @@ mod cut_lines {
             let (engine, laid) = lay(text, s, width);
             let lines = engine.lines(&laid);
             assert_eq!(lines.len(), 1, "{s}");
-            assert!(lines[0].width.0 > width, "{s}: wider than its box");
+            assert!(
+                lines[0].width.0 <= width,
+                "{s}: fits its box: {}",
+                lines[0].width.0
+            );
+            let mut later = Vec::new();
+            engine.range_rects(&laid, 4..20, &mut later);
+            assert!(
+                later.is_empty(),
+                "{s}: next paragraph is not on the line: {later:?}"
+            );
             let start = caret(&engine, &laid, 0);
             let edge = if rtl { width } else { 0.0 };
             assert!((start - edge).abs() < 0.5, "{s}: starts at {start}");
@@ -6984,6 +8438,74 @@ mod cut_lines {
                     "{s}: its first word at {left}..{right}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod labels {
+    use super::*;
+
+    /// A text short for its box is measured from its frame alone: its size,
+    /// and whether it is cut, are what breaking the limit's lines first
+    /// gives.
+    #[test]
+    fn a_label_measures_as_its_broken_lines_do() {
+        let engine = CoreTextEngine::default();
+        let mut frames = 0;
+        for s in [
+            "",
+            "123.456",
+            "a\nb",
+            "a\nb\nc",
+            "ab\n",
+            "WWWWWWWW",
+            "中文，标点",
+            "שלום 12",
+            "a\u{2028}b",
+        ] {
+            for max_lines in [1, 2] {
+                // Through the widths each fits its lines at.
+                let widths = (40..600).map(|w| Some(w as f32 / 4.0));
+                for width in widths.chain([None, Some(400.0)]) {
+                    let mut text = AttributedText {
+                        max_lines,
+                        ..Default::default()
+                    };
+                    text.push(s, ResolvedTextStyle::default());
+                    let prepared = engine.prepare(&text);
+                    let at = width.map_or(CGFloat::MAX, |w| w as CGFloat);
+                    let context = format!("{s:?} in {max_lines} lines {width:?} wide");
+                    let end = prepared.last_line(max_lines, at).end;
+                    if let Some((_, size)) = prepared.frame_of_label(at) {
+                        frames += 1;
+                        assert_eq!(end, prepared.length, "{context}: not cut");
+                        let (_, whole) = prepared.frame_size(at).unwrap();
+                        assert_eq!(size, whole, "{context}");
+                    }
+                    // Not taken for a label: the limit's lines are broken.
+                    let mut slow = engine.prepare(&text);
+                    slow.strut_size = 1.0e9;
+                    assert_eq!(
+                        engine.measure(&prepared, width.map(Points)),
+                        engine.measure(&slow, width.map(Points)),
+                        "{context}"
+                    );
+                }
+            }
+        }
+        assert!(frames > 20, "{frames} measured from their frame");
+    }
+
+    #[test]
+    fn colors_are_the_ones_asked_for_past_the_kept() {
+        // More than are kept, twice.
+        for i in (0..40u32).chain(0..40) {
+            let color = Color(i << 24 | 0xff);
+            let made = cg_color(color);
+            // SAFETY: an RGBA color's own components.
+            let red = unsafe { *CGColor::components(Some(&made)) };
+            assert!((red - CGFloat::from(i) / 255.0).abs() < 1e-6, "{i}: {red}");
         }
     }
 }
@@ -7451,6 +8973,37 @@ mod overflow_regressions {
     }
 
     #[test]
+    fn a_line_that_wrapped_at_a_space_hangs_it_past_its_box() {
+        use nsh_core::TextEngine;
+        // DiffView's first part of a soft-wrapped line (#6110): measured
+        // without its trailing space, the line reaches past the box.
+        let engine = super::CoreTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone ",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert_eq!(laid.lines.len(), 1);
+        let reach = laid.hanging_reach();
+        assert!(reach > size.width.0 as CGFloat + 2.0, "{reach} in {size:?}");
+        let content = nsh_core::Bounds::new(nsh_core::Point::new(Points(4.0), Points(0.0)), size);
+        let box_width = (4.0 + size.width.0 as CGFloat).ceil();
+        // Its layer takes the space in; one wider already does.
+        assert_eq!(
+            hanging_width(content, reach, box_width),
+            (4.0 + reach).ceil()
+        );
+        assert_eq!(hanging_width(content, reach, 200.0), 200.0);
+    }
+
+    #[test]
     fn wrapping_text_keeps_its_box() {
         // Lines that wrap (or ellipsize) stay in the box, whatever their
         // box says.
@@ -7578,6 +9131,93 @@ mod frame_measure {
 
     use super::*;
 
+    #[test]
+    fn hard_break_ellipsis_content_width_includes_the_token() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(18.0),
+            line_height: Points(24.0),
+            ..Default::default()
+        };
+        for (hard, full) in [
+            ("First\n\nThird", "First…"),
+            ("Alpha beta\n\nGamma", "Alpha beta…"),
+            ("第一行中文\n第二行中文", "第一行中文…"),
+        ] {
+            let mut th = AttributedText {
+                max_lines: 1,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            th.push(hard, style);
+            let mut tr = AttributedText {
+                max_lines: 1,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            tr.push(full, style);
+            let ph = engine.prepare(&th);
+            let pr = engine.prepare(&tr);
+            let mh = engine.measure(&ph, Some(Points(200.0)));
+            let mr = engine.measure(&pr, Some(Points(200.0)));
+            assert!(
+                (mh.width.0 - mr.width.0).abs() < 0.05,
+                "{hard:?}: measured {} vs full line + ellipsis {}",
+                mh.width.0,
+                mr.width.0
+            );
+            let narrow = engine.measure(&ph, Some(Points(60.0)));
+            assert!(
+                narrow.width.0 <= 60.01,
+                "{hard:?}: narrow constraint exceeded: {}",
+                narrow.width.0
+            );
+        }
+    }
+
+    #[test]
+    fn hard_break_ellipsis_multiline_width_keeps_widest_line() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(18.0),
+            line_height: Points(24.0),
+            ..Default::default()
+        };
+        for (hard, widest) in [
+            (
+                "A much longer first line\nShort\nThird",
+                "A much longer first line",
+            ),
+            (
+                "Short\nA much longer last line\nThird",
+                "A much longer last line…",
+            ),
+        ] {
+            let mut th = AttributedText {
+                max_lines: 2,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            th.push(hard, style);
+            let mut tr = AttributedText {
+                max_lines: 2,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            tr.push(widest, style);
+            let ph = engine.prepare(&th);
+            let pr = engine.prepare(&tr);
+            let mh = engine.measure(&ph, Some(Points(400.0)));
+            let mw = engine.measure(&pr, Some(Points(400.0)));
+            assert!(
+                mh.width.0 >= mw.width.0 - 0.05,
+                "{hard:?}: box {} narrower than widest line {} ({widest:?})",
+                mh.width.0,
+                mw.width.0
+            );
+        }
+    }
+
     /// The measure before it read the size from a frame: CoreText's own
     /// suggestion.
     fn suggested(p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -7588,7 +9228,7 @@ mod frame_measure {
             length: last.end,
         });
         // SAFETY: a range within the string, no frame attributes.
-        let size = unsafe {
+        let mut size = unsafe {
             p.framesetter.suggest_frame_size_with_constraints(
                 range,
                 None,
@@ -7596,6 +9236,19 @@ mod frame_measure {
                 std::ptr::null_mut(),
             )
         };
+        if let Some(last) = last
+            .as_ref()
+            .filter(|last| cuts_before_paragraph(&p.string, last.start, p.ellipsize))
+            && let Some(line) = p.truncate(
+                CFRange {
+                    location: last.start,
+                    length: last.end - last.start,
+                },
+                width,
+            )
+        {
+            size.width = size.width.max(trimmed_line_width(&line));
+        }
         let (up, down) = last.map_or((0.0, 0.0), |last| {
             p.truncation_growth(last, size.width as f32 as CGFloat, None)
         });
@@ -7628,6 +9281,43 @@ mod frame_measure {
             .collect();
         out.push(format!("{} {:?}", laid.height, laid.attachments));
         out
+    }
+
+    /// Laid out as wide as it measured, a text keeps the lines it was
+    /// measured with, though CoreText breaks one of them on more than the
+    /// width it takes (#6694: a `，` after Latin letters in a line of Han).
+    #[test]
+    fn a_text_laid_out_as_wide_as_it_measured_keeps_its_lines() {
+        let engine = CoreTextEngine::default();
+        for (size, line_height) in [(17.0, 22.0), (14.0, 0.0)] {
+            let mut t = AttributedText::default();
+            t.push(
+                "继续，注意沙盒里浏览器没有webgpu，所以可以写好我来验证",
+                ResolvedTextStyle {
+                    font_size: Points(size),
+                    line_height: Points(line_height),
+                    ..Default::default()
+                },
+            );
+            let p = engine.prepare(&t);
+            let lines = |size: Size<Points>| {
+                *p.typesetting.lock().unwrap() = Typesetting::default();
+                lay_out(&p, size)
+                    .lines
+                    .iter()
+                    .map(|l| (l.range.location, l.range.length))
+                    .collect::<Vec<_>>()
+            };
+            for max in (160..=320).step_by(2).map(|w| Points(w as f32)) {
+                let measured = engine.measure(&p, Some(max));
+                assert!(measured.width <= max, "{measured:?} in {max:?}");
+                assert_eq!(
+                    lines(measured),
+                    lines(Size::new(max, Points(1000.0))),
+                    "{size} pt at {max:?}, measured {measured:?}"
+                );
+            }
+        }
     }
 
     /// Measuring from a frame's lines gives CoreText's suggested size,
@@ -7713,10 +9403,11 @@ mod frame_measure {
                                         let width = width.map(Points);
                                         cases += 1;
                                         let measured = engine.measure(&p, width);
-                                        assert_eq!(
-                                            measured,
-                                            suggested(&p, width),
-                                            "{text:?} {t:?} at {width:?}"
+                                        let want = suggested(&p, width);
+                                        assert!(
+                                            (measured.width.0 - want.width.0).abs() < 0.01
+                                                && measured.height == want.height,
+                                            "{text:?} {t:?} at {width:?}: measured {measured:?} vs {want:?}"
                                         );
                                         let full = width.unwrap_or(measured.width);
                                         let boxes = [
@@ -8156,5 +9847,809 @@ mod fit_content {
             assert_eq!(starts, [0, 1, 2, 3], "left {left}");
             assert_eq!(size.width, han.width, "left {left}");
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_layer_tests {
+    use std::{
+        rc::Rc,
+        sync::{Arc, Mutex, MutexGuard},
+    };
+
+    use nsh_core::{
+        AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
+        ResolvedTextStyle, Size, TextBackground, TextEngine, ViewKind, ViewStyle,
+    };
+    use nsh_engine::Environment;
+    use objc2::MainThreadMarker;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+        CGBitmapContextGetHeight, CGBitmapContextGetWidth, CGColorSpace, CGImageAlphaInfo,
+        CGImageByteOrderInfo, CGPath, kCGColorSpaceSRGB,
+    };
+    use objc2_quartz_core::CALayer;
+
+    use super::{CoreTextEngine, UNIT_RECT, is_below_in_host, raster, set_area_range};
+
+    fn lock_detached() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mounted_surface(width: f32, height: f32) -> Rc<crate::surface::Surface> {
+        // SAFETY: detached view hierarchy confined to the test thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        surface.root.set_test_top_shown(true);
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
+        surface.root.ns().setFrame(frame);
+        surface.root.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(width), Points(height)));
+        surface
+    }
+
+    fn submit(
+        surface: &Rc<crate::surface::Surface>,
+        batch: &MountBatch,
+        state: &mut raster::State,
+    ) {
+        let rasters = raster::prerender(batch, 2.0, state);
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.rasters = rasters;
+            mounter.begin_batch(&batch.items);
+            for item in &batch.items {
+                mounter.apply(surface, item);
+            }
+            mounter.end_batch(surface);
+        }
+        surface.revisit();
+    }
+
+    fn frame_item(id: u32, x: f32, y: f32, w: f32, h: f32) -> MountItem {
+        MountItem::Frame {
+            id,
+            frame: Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            ),
+        }
+    }
+
+    fn render_bgra(layer: &CALayer) -> (usize, usize, Vec<u8>) {
+        let size = layer.bounds().size;
+        let (w, h) = (
+            size.width.ceil().max(1.0) as usize,
+            size.height.ceil().max(1.0) as usize,
+        );
+        // SAFETY: CoreGraphics constant and owned bitmap context.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
+        let cx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            )
+        }
+        .expect("bitmap context");
+        layer.renderInContext(&cx);
+        let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+        let width = CGBitmapContextGetWidth(Some(&cx));
+        let height = CGBitmapContextGetHeight(Some(&cx));
+        let ptr = CGBitmapContextGetData(Some(&cx)).cast::<u8>();
+        assert!(!ptr.is_null());
+        // SAFETY: `cx` owns `height * stride` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, height * stride) };
+        let mut out = Vec::with_capacity(width * height * 4);
+        for row in 0..height {
+            let start = row * stride;
+            out.extend_from_slice(&bytes[start..start + width * 4]);
+        }
+        (width, height, out)
+    }
+
+    fn has_pure_red_glyph_and_blue_selection(
+        width: usize,
+        bgra: &[u8],
+        x_range: std::ops::Range<usize>,
+        y_range: std::ops::Range<usize>,
+    ) -> (bool, bool) {
+        let mut pure_red = false;
+        let mut blue_tint = false;
+        for y in y_range {
+            for x in x_range.clone() {
+                let i = (y * width + x) * 4;
+                let (b, g, r, a) = (bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]);
+                if a >= 245 && r >= 235 && g <= 15 && b <= 15 {
+                    pure_red = true;
+                }
+                if a >= 30 && b > r.saturating_add(20) {
+                    blue_tint = true;
+                }
+            }
+        }
+        (pure_red, blue_tint)
+    }
+
+    /// Selection highlight must composite strictly behind text glyphs in every
+    /// rendering path: leaf `Text` (below content layer in parent), non-leaf
+    /// `Text` (at `decor::BEHIND * 0.75`), and inline span-background `Text`
+    /// (inline `paint()` fallback between span backgrounds and glyphs).
+    #[test]
+    fn selection_composites_behind_glyphs_for_leaf_non_leaf_and_span_backgrounds() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface(300.0, 200.0);
+        let mut state = raster::State::default();
+
+        const LEAF_HOST: u32 = 9;
+        const LEAF: u32 = 10;
+        const NON_LEAF: u32 = 11;
+        const SPAN_BG: u32 = 12;
+
+        let make_text = |id: u32, with_span_bg: bool| -> MountItem {
+            let mut text = AttributedText::default();
+            text.push(
+                "MMMMM",
+                ResolvedTextStyle {
+                    font_size: Points(20.0),
+                    line_height: Points(28.0),
+                    color: Color::rgba(255, 0, 0, 255),
+                    background: with_span_bg.then_some(TextBackground {
+                        color: Color::rgba(220, 220, 220, 255),
+                        radius: Points(0.0),
+                        node: 99,
+                        top: Points(0.0),
+                        bottom: Points(0.0),
+                    }),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+            let text = Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, Some(Points(200.0)));
+            let layout = engine.layout(&prepared, size);
+            MountItem::Text {
+                id,
+                text,
+                layout,
+                content: Bounds::new(Point::default(), size),
+            }
+        };
+
+        let mut non_leaf_style = Box::<ViewStyle>::default();
+        non_leaf_style.background_color = Color::rgba(255, 255, 255, 255);
+
+        let batch = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: LEAF_HOST,
+                    kind: ViewKind::View,
+                },
+                frame_item(LEAF_HOST, 0.0, 0.0, 200.0, 32.0),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: LEAF_HOST,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: LEAF,
+                    kind: ViewKind::Text,
+                },
+                frame_item(LEAF, 0.0, 0.0, 200.0, 32.0),
+                MountItem::Insert {
+                    parent: LEAF_HOST,
+                    child: LEAF,
+                    before: None,
+                },
+                make_text(LEAF, false),
+                MountItem::Create {
+                    id: NON_LEAF,
+                    kind: ViewKind::Text,
+                },
+                frame_item(NON_LEAF, 0.0, 40.0, 200.0, 32.0),
+                MountItem::ViewStyle {
+                    id: NON_LEAF,
+                    style: non_leaf_style,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: NON_LEAF,
+                    before: None,
+                },
+                make_text(NON_LEAF, false),
+                MountItem::Create {
+                    id: SPAN_BG,
+                    kind: ViewKind::Text,
+                },
+                frame_item(SPAN_BG, 0.0, 80.0, 200.0, 32.0),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: SPAN_BG,
+                    before: None,
+                },
+                make_text(SPAN_BG, true),
+            ],
+        };
+        submit(&surface, &batch, &mut state);
+
+        let leaf_host = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&LEAF_HOST)
+            .unwrap()
+            .clone();
+        let leaf = surface.mounter.borrow().views.get(&LEAF).unwrap().clone();
+        let non_leaf = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&NON_LEAF)
+            .unwrap()
+            .clone();
+        let span_bg = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&SPAN_BG)
+            .unwrap()
+            .clone();
+        assert!(leaf.is_leaf_layer(), "bare text should be a leaf layer");
+        assert!(
+            !non_leaf.is_leaf_layer(),
+            "styled text should not be a leaf"
+        );
+
+        let leaf_content = leaf.shown_layer().expect("leaf content layer");
+        assert_ne!(
+            leaf_content.contentsRect(),
+            UNIT_RECT,
+            "leaf text starts in shared off-thread IOSurface atlas"
+        );
+
+        // Select all three texts.
+        set_area_range(&leaf, Some((0, 5)));
+        set_area_range(&non_leaf, Some((0, 5)));
+        set_area_range(&span_bg, Some((0, 5)));
+
+        // 1. Leaf text: selection layer lives in parent strictly below content
+        // layer, atlas stays intact, and glyphs remain pure unwashed red.
+        let leaf_sel = leaf
+            .state()
+            .text
+            .as_ref()
+            .unwrap()
+            .selection_layer
+            .borrow()
+            .clone()
+            .expect("leaf selection layer");
+        let leaf_host_layer = leaf_host.ns().layer().expect("leaf host layer");
+        assert!(
+            is_below_in_host(&leaf_host_layer, &leaf_sel, &leaf_content),
+            "leaf selection layer must sit strictly below content layer in parent"
+        );
+        assert_ne!(
+            leaf_content.contentsRect(),
+            UNIT_RECT,
+            "selecting leaf text must not evict its off-thread IOSurface atlas"
+        );
+        assert!(
+            !leaf_content.needsDisplay(),
+            "selecting leaf text must not invalidate its glyph layer"
+        );
+        let (lw, _, leaf_px) = render_bgra(&leaf_host_layer);
+        let (red, blue) = has_pure_red_glyph_and_blue_selection(lw, &leaf_px, 0..140, 0..32);
+        assert!(
+            red,
+            "leaf glyphs must stay pure unwashed red above selection"
+        );
+        assert!(blue, "leaf selection tint must appear behind glyphs");
+
+        // 2. Non-leaf text: selection layer sits at decor::BEHIND * 0.75 behind
+        // content layer, and glyphs remain pure unwashed red.
+        let non_leaf_sel = non_leaf
+            .state()
+            .text
+            .as_ref()
+            .unwrap()
+            .selection_layer
+            .borrow()
+            .clone()
+            .expect("non-leaf selection layer");
+        assert!(
+            non_leaf_sel.zPosition() < crate::decor::BEHIND / 2.0,
+            "non-leaf selection layer must sit strictly behind content layer"
+        );
+        let non_leaf_layer = non_leaf.ns().layer().expect("non-leaf layer");
+        let (nw, _, nl_px) = render_bgra(&non_leaf_layer);
+        let (red, blue) = has_pure_red_glyph_and_blue_selection(nw, &nl_px, 0..140, 0..32);
+        assert!(
+            red,
+            "non-leaf glyphs must stay pure unwashed red above selection"
+        );
+        assert!(blue, "non-leaf selection tint must appear behind glyphs");
+
+        // 3. Inline span-background text: falls back to inline paint() so
+        // paint order remains span background -> selection -> pure red glyphs.
+        assert!(
+            !span_bg.state().text.as_ref().unwrap().has_selection_layer(),
+            "inline span-background text must paint selection inline, not over glyphs"
+        );
+        let span_content = span_bg.shown_layer().expect("span content layer");
+        span_content.displayIfNeeded();
+        let (sw, _, span_px) = render_bgra(&span_content);
+        let (red, blue) = has_pure_red_glyph_and_blue_selection(sw, &span_px, 0..140, 0..28);
+        assert!(red, "span-background glyphs must stay pure unwashed red");
+        assert!(
+            blue,
+            "selection tint must paint over inline span background"
+        );
+    }
+
+    /// Selecting a wrapped line's hanging trailing space (#6110) must extend
+    /// the dedicated selection `CAShapeLayer` past the text box width without
+    /// invalidating the glyph layer.
+    #[test]
+    fn hanging_whitespace_selection_extends_selection_layer_past_box() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface(300.0, 200.0);
+        let mut state = raster::State::default();
+
+        const TEXT_ID: u32 = 20;
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone ",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let box_width = size.width.0.ceil() as f64;
+
+        let batch = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: TEXT_ID,
+                    kind: ViewKind::Text,
+                },
+                frame_item(
+                    TEXT_ID,
+                    0.0,
+                    0.0,
+                    size.width.0.ceil(),
+                    size.height.0.ceil().max(20.0),
+                ),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: TEXT_ID,
+                    before: None,
+                },
+                MountItem::Text {
+                    id: TEXT_ID,
+                    text,
+                    layout,
+                    content: Bounds::new(Point::default(), size),
+                },
+            ],
+        };
+        submit(&surface, &batch, &mut state);
+
+        let view = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&TEXT_ID)
+            .unwrap()
+            .clone();
+        let content_layer = view.shown_layer().expect("content layer");
+        set_area_range(&view, Some((0, 10)));
+
+        assert!(
+            !content_layer.needsDisplay(),
+            "selecting hanging whitespace must not redraw the glyph layer"
+        );
+        let sel_layer = view
+            .state()
+            .text
+            .as_ref()
+            .unwrap()
+            .selection_layer
+            .borrow()
+            .clone()
+            .expect("selection layer");
+        assert!(
+            sel_layer.bounds().size.width > box_width + 2.0,
+            "selection layer bounds ({}) must extend past box width ({box_width}) for hanging trailing space",
+            sel_layer.bounds().size.width
+        );
+        let path = sel_layer.path().expect("selection CGPath");
+        let bbox = CGPath::bounding_box(Some(&path));
+        assert!(
+            bbox.origin.x + bbox.size.width > box_width + 2.0,
+            "selection path max_x ({}) must cover hanging trailing space past {box_width}",
+            bbox.origin.x + bbox.size.width
+        );
+    }
+}
+
+#[cfg(test)]
+mod hard_break_clamp_tests {
+    use objc2_core_text::CTRun;
+
+    use super::*;
+
+    fn non_token_runs(line: &CTLine) -> Vec<CFRange> {
+        let token: *const CFString = ellipsis_key();
+        // SAFETY: valid line.
+        unsafe {
+            let runs = line.glyph_runs();
+            (0..runs.count())
+                .filter_map(|i| {
+                    let r = &*runs.value_at_index(i).cast::<CTRun>();
+                    if r.attributes().contains_ptr_key(token.cast()) || r.glyph_count() <= 0 {
+                        None
+                    } else {
+                        Some(r.string_range())
+                    }
+                })
+                .collect()
+        }
+    }
+
+    fn lay_case(
+        content: &str,
+        mode: EllipsizeMode,
+        max_lines: u32,
+        width: f32,
+        direction: Option<bool>,
+    ) -> (CoreTextEngine, TextLayout, f32) {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            max_lines,
+            ellipsize: mode,
+            writing_direction: direction,
+            ..Default::default()
+        };
+        text.push(
+            content,
+            ResolvedTextStyle {
+                font_size: Points(16.0),
+                line_height: Points(20.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let measured = engine.measure(&prepared, Some(Points(width)));
+        let laid = engine.layout(&prepared, Size::new(Points(width), measured.height));
+        (engine, laid, measured.height.0)
+    }
+
+    fn assert_runs_within(
+        laid: &TextLayout,
+        line_idx: usize,
+        lo: CFIndex,
+        hi: CFIndex,
+        token: bool,
+    ) -> Vec<CFRange> {
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        let l = &core.lines[line_idx];
+        assert_eq!(
+            nsh_platform_apple::core_text::line_has_ellipsis_token(&l.line),
+            token,
+            "token flag line {line_idx}"
+        );
+        let runs = non_token_runs(&l.line);
+        for r in &runs {
+            assert!(
+                r.location >= lo && r.location + r.length <= hi,
+                "non-token run {}..{} outside {lo}..{hi}",
+                r.location,
+                r.location + r.length
+            );
+        }
+        runs
+    }
+
+    #[test]
+    fn narrow_paragraph_tail_ellipsizes_without_second_paragraph() {
+        let (engine, laid, h) = lay_case("First\nSecond", EllipsizeMode::Tail, 1, 200.0, None);
+        assert!((h - 20.0).abs() < 0.1, "measured height {h}");
+        assert_eq!(engine.lines(&laid).len(), 1);
+        assert_runs_within(&laid, 0, 0, 5, true);
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        // Drawn glyphs cover `First` (source 0..5).
+        let runs = non_token_runs(&core.lines[0].line);
+        let min_a = runs.iter().map(|r| r.location).min().unwrap();
+        let max_b = runs.iter().map(|r| r.location + r.length).max().unwrap();
+        assert_eq!((min_a, max_b), (0, 5));
+    }
+
+    #[test]
+    fn tight_box_tail_never_pulls_next_paragraph_chars_before_ellipsis() {
+        for (text, end_of_first, width) in [
+            ("First\nSecond paragraph words", 5, 55.0),
+            ("First\nSecond paragraph words", 5, 65.0),
+            ("First\nSecond paragraph words", 5, 90.0),
+            ("First\r\nSecond", 5, 60.0),
+        ] {
+            let (engine, laid, _) = lay_case(text, EllipsizeMode::Tail, 1, width, None);
+            assert_eq!(engine.lines(&laid).len(), 1, "{text:?} w={width}");
+            assert_runs_within(&laid, 0, 0, end_of_first, true);
+        }
+        // Segment with hard break after it: Tail fills line 1 from within the
+        // segment up to its hard break, never into the next paragraph.
+        let text = "First paragraph is much longer than the box\nSecond line";
+        let seg_end = text.find('\n').unwrap() as CFIndex;
+        let (_, laid, _) = lay_case(text, EllipsizeMode::Tail, 1, 60.0, None);
+        assert_runs_within(&laid, 0, 0, seg_end, true);
+    }
+
+    #[test]
+    fn clip_at_hard_break_draws_only_first_paragraph() {
+        for direction in [None, Some(false), Some(true)] {
+            let (engine, laid, _) =
+                lay_case("First\nSecond", EllipsizeMode::Clip, 1, 200.0, direction);
+            assert_eq!(engine.lines(&laid).len(), 1);
+            assert_runs_within(&laid, 0, 0, 5, false);
+            let mut rects = Vec::new();
+            engine.range_rects(&laid, 6..12, &mut rects);
+            assert!(
+                rects.is_empty(),
+                "hidden paragraph selection rects: {rects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn number_of_lines_two_with_hard_break_after_second_line() {
+        let text = "Line one two three\nSecond para here\nThird para";
+        let first_nl = text.find('\n').unwrap() as CFIndex;
+        let (engine, laid, h) = lay_case(text, EllipsizeMode::Tail, 2, 120.0, None);
+        assert!((h - 40.0).abs() < 0.1, "measured height {h}");
+        assert_eq!(engine.lines(&laid).len(), 2);
+        assert_runs_within(&laid, 0, 0, first_nl, false);
+        // Line 2 is "three\n": only `three` (up to first_nl) may be drawn on it.
+        assert_runs_within(&laid, 1, 13, first_nl, true);
+    }
+
+    #[test]
+    fn trailing_newline_draws_first_line_without_ellipsis() {
+        for mode in [EllipsizeMode::Tail, EllipsizeMode::Clip] {
+            let (engine, laid, h) = lay_case("First\n", mode, 1, 200.0, None);
+            assert!((h - 20.0).abs() < 0.1, "measured height {h} for {mode:?}");
+            assert_eq!(engine.lines(&laid).len(), 1);
+            assert_runs_within(&laid, 0, 0, 6, false);
+            let core = laid.downcast::<CoreTextLayout>().unwrap();
+            let runs = non_token_runs(&core.lines[0].line);
+            let max_b = runs
+                .iter()
+                .map(|r| r.location + r.length)
+                .max()
+                .unwrap_or(0);
+            assert!(max_b >= 5, "First fully drawn: {runs:?}");
+        }
+    }
+
+    #[test]
+    fn rtl_hard_break_clamps_tail_and_clip() {
+        // "שלום" is 4 UTF-16 units, `\n` at 4.
+        for direction in [None, Some(true)] {
+            for (mode, token) in [(EllipsizeMode::Tail, true), (EllipsizeMode::Clip, false)] {
+                for width in [200.0, 26.0] {
+                    let (engine, laid, _) =
+                        lay_case("שלום\nעולם ארוך יותר", mode, 1, width, direction);
+                    assert_eq!(engine.lines(&laid).len(), 1);
+                    assert_runs_within(&laid, 0, 0, 4, token);
+                    let mut rects = Vec::new();
+                    engine.range_rects(&laid, 5..15, &mut rects);
+                    assert!(rects.is_empty(), "second RTL paragraph selected: {rects:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_caret_and_selection_offsets_stay_valid_on_clamped_line() {
+        for (text, mode, width, visible_end) in [
+            ("First\nSecond", EllipsizeMode::Tail, 200.0, 4i64),
+            ("First\nSecond", EllipsizeMode::Tail, 34.0, 2i64),
+            ("First\nSecond", EllipsizeMode::Clip, 200.0, 4i64),
+        ] {
+            let (engine, laid, _) = lay_case(text, mode, 1, width, None);
+            let len = text.encode_utf16().count() as u32;
+            let core = laid.downcast::<CoreTextLayout>().unwrap();
+            let line_y = 20.0 - core.lines[0].origin.y as f32 - 8.0;
+            for x in [
+                0.0,
+                5.0,
+                15.0,
+                25.0,
+                40.0,
+                width - 5.0,
+                width - 0.5,
+                width + 5.0,
+            ] {
+                let pos = engine.hit_test(
+                    &laid,
+                    Point {
+                        x: Points(x),
+                        y: Points(line_y.max(1.0)),
+                    },
+                );
+                assert!(
+                    pos.offset <= len,
+                    "hit_test offset {} > len {len}",
+                    pos.offset
+                );
+            }
+            let mut xs = Vec::new();
+            for off in 0..=len {
+                let r = engine
+                    .caret_rect(&laid, TextPosition::new(off, Affinity::Downstream))
+                    .unwrap_or_else(|| panic!("no caret at {off}"));
+                assert!(r.origin.x.0.is_finite() && r.size.height.0.is_finite());
+                if (off as i64) <= visible_end {
+                    xs.push(r.origin.x.0);
+                }
+            }
+            for w in xs.windows(2) {
+                assert!(
+                    w[0] < w[1] + 0.01,
+                    "carets not ordered along visible prefix: {xs:?}"
+                );
+            }
+            assert!(
+                xs[visible_end as usize] > xs[0],
+                "visible caret span collapsed: {xs:?}"
+            );
+            let mut rects = Vec::new();
+            engine.range_rects(&laid, 0..5, &mut rects);
+            assert!(!rects.is_empty(), "selection of visible line text empty");
+            for r in &rects {
+                assert!(
+                    r.origin.x.0 >= -1.0 && r.origin.x.0 + r.size.width.0 <= width + 2.0,
+                    "selection rect out of box: {r:?}"
+                );
+            }
+            let _ = core;
+        }
+    }
+
+    #[test]
+    fn soft_wrap_without_hard_break_matches_original_fill() {
+        // English and Chinese paragraphs with none after them: 1 and 2 lines.
+        for text in [
+            "The quick brown fox jumps over the lazy dog and runs far",
+            "A break at the end of the text starts no paragraph to hide\n",
+            "中文文本没有硬换行，只是一段普通的软折行内容，用来核对截断宽度",
+        ] {
+            for max_lines in [1, 2] {
+                for width in [60.0f32, 110.0] {
+                    let (engine, laid, _) =
+                        lay_case(text, EllipsizeMode::Tail, max_lines, width, None);
+                    let core = laid.downcast::<CoreTextLayout>().unwrap();
+                    let lines = engine.lines(&laid);
+                    assert!(!lines.is_empty());
+                    // Every drawn non-token run is identical to running the
+                    // original whole-remainder line through CoreText's cut.
+                    let mut t = AttributedText {
+                        max_lines,
+                        ellipsize: EllipsizeMode::Tail,
+                        ..Default::default()
+                    };
+                    t.push(
+                        text,
+                        ResolvedTextStyle {
+                            font_size: Points(16.0),
+                            line_height: Points(20.0),
+                            ..Default::default()
+                        },
+                    );
+                    let p = engine.prepare(&t);
+                    let last = core.lines.last().unwrap();
+                    let ts = p.typesetter();
+                    let lstart = last.range.location;
+                    // SAFETY: valid line and range.
+                    let rest = unsafe {
+                        ts.line(CFRange {
+                            location: lstart,
+                            length: p.length - lstart,
+                        })
+                    };
+                    let token = unsafe { ellipsis_token(&p.string, lstart) };
+                    // SAFETY: valid line.
+                    let expected = unsafe {
+                        rest.truncated_line(width as f64, CTLineTruncationType::End, Some(&token))
+                    };
+                    let got_runs: Vec<(i64, i64)> = non_token_runs(&last.line)
+                        .iter()
+                        .map(|r| (r.location as i64, (r.location + r.length) as i64))
+                        .collect();
+                    let exp_runs: Vec<(i64, i64)> = expected
+                        .as_ref()
+                        .map(|l| {
+                            non_token_runs(l)
+                                .iter()
+                                .map(|r| (r.location as i64, (r.location + r.length) as i64))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    assert_eq!(
+                        got_runs, exp_runs,
+                        "original path changed for {text:?} lines={max_lines} w={width}"
+                    );
+                    let _ = (ts, core);
+                }
+            }
+        }
+        // `The quick brown fox…` must fill the line rather than leaving a gap.
+        let (_, laid, _) = lay_case(
+            "The quick brown fox jumps over",
+            EllipsizeMode::Tail,
+            1,
+            80.0,
+            None,
+        );
+        let lines = engine_lines_width(&laid);
+        assert!(
+            lines[0].1 <= 80.5 && lines[0].1 > 50.0,
+            "line width should fill box: {lines:?}"
+        );
+    }
+
+    fn engine_lines_width(laid: &TextLayout) -> Vec<(f32, f32)> {
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        core.lines
+            .iter()
+            .map(|l| {
+                // SAFETY: valid line.
+                let w = unsafe {
+                    l.line.typographic_bounds(
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                (l.origin.x as f32, w as f32)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn space_before_hard_break_is_not_drawn_before_ellipsis() {
+        let (_, laid, _) = lay_case("First \nSecond", EllipsizeMode::Tail, 1, 200.0, None);
+        assert_runs_within(&laid, 0, 0, 5, true);
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        let runs = non_token_runs(&core.lines[0].line);
+        let max_b = runs
+            .iter()
+            .map(|r| r.location + r.length)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_b, 5, "trailing space before break excluded: {runs:?}");
+    }
+
+    #[test]
+    fn empty_second_line_draws_bare_ellipsis_like_browser() {
+        let (engine, laid, h) = lay_case("First\n\nThird", EllipsizeMode::Tail, 2, 200.0, None);
+        assert!((h - 40.0).abs() < 0.1, "2-line measured height {h}");
+        assert_eq!(engine.lines(&laid).len(), 2);
+        assert_runs_within(&laid, 0, 0, 6, false);
+        // Line 2 is empty (`\n`): draws only `…` with no non-token characters.
+        assert_runs_within(&laid, 1, 6, 6, true);
+        let core = laid.downcast::<CoreTextLayout>().unwrap();
+        assert!(non_token_runs(&core.lines[1].line).is_empty());
     }
 }

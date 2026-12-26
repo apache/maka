@@ -43,8 +43,18 @@
 //!
 //! The device is shared by the views of a surface: a high-performance
 //! adapter, with all of its features and limits (read them from
-//! [`GpuContext::device`]). Where no GPU answers, GPU views draw nothing of
-//! their own.
+//! [`GpuContext::device`]), except for `max_non_sampler_bindings`, which is
+//! 65,536. On Windows (Direct3D 12) that is the room all live bind groups
+//! share, empty slots of a texture array included. A bind group that does not
+//! fit loses the device, and with it every GPU view of the surface, so keep
+//! bind groups and reuse them rather than make new ones for each draw. Where no
+//! GPU answers, GPU views draw nothing of their own.
+//!
+//! A native surface left without GPU views closes its device after a while,
+//! which gives its memory back, and the next view opens another. So what is
+//! made with a device belongs to the renderer [`GpuRenderer::prepare`] made it
+//! for: something shared by several renderers is used only with the device that
+//! made it.
 
 use std::{sync::Arc, time::Duration};
 
@@ -56,8 +66,24 @@ use nsh_core::{
 };
 pub use wgpu;
 
+#[allow(missing_docs)]
+pub mod canvas;
+pub use canvas::{
+    GPU_CANVAS_RENDERER, GpuCanvasError, GpuCanvasRenderer, GpuCommand, GpuCommandBatch,
+    gpu_canvas_source, register_builtin_gpu_canvas,
+};
+mod media;
+pub use media::{MediaFrame, media_renderer};
+
+#[cfg(target_arch = "wasm32")]
+mod web;
+
 /// What a GPU view draws: the app's own wgpu code, run on the surface's
 /// render thread.
+///
+/// On native platforms a panic in one of its methods is logged and drops the
+/// renderer: its view usually keeps the last frame and draws no other until it
+/// is given a new renderer. The surface's other GPU views go on.
 pub trait GpuRenderer: Send + 'static {
     /// Called once the device is open, before the first frame: build the
     /// pipelines, buffers and textures here.
@@ -146,6 +172,7 @@ impl GpuWaker {
 pub struct GpuContext<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
+    origin: Option<(&'a wgpu::Adapter, &'a wgpu::Instance)>,
     waker: GpuWaker,
 }
 
@@ -156,8 +183,16 @@ impl<'a> GpuContext<'a> {
         Self {
             device,
             queue,
+            origin: None,
             waker: GpuWaker::noop(),
         }
+    }
+
+    /// Attaches the adapter and instance that supplied this device (runtime internal).
+    #[doc(hidden)]
+    pub fn with_origin(mut self, adapter: &'a wgpu::Adapter, instance: &'a wgpu::Instance) -> Self {
+        self.origin = Some((adapter, instance));
+        self
     }
 
     /// Attaches a [`GpuWaker`] that wakes this view's frame clock on demand
@@ -178,6 +213,18 @@ impl<'a> GpuContext<'a> {
         self.queue
     }
 
+    /// The adapter that created [`Self::device`], or `None` if the runtime
+    /// did not supply it (as with [`Self::new`] alone).
+    pub fn adapter(&self) -> Option<&wgpu::Adapter> {
+        self.origin.map(|(adapter, _)| adapter)
+    }
+
+    /// The instance that supplied [`Self::adapter`], or `None` if the runtime
+    /// did not supply it (as with [`Self::new`] alone).
+    pub fn instance(&self) -> Option<&wgpu::Instance> {
+        self.origin.map(|(_, instance)| instance)
+    }
+
     /// A cloneable handle that schedules a frame for this view from any thread.
     pub fn waker(&self) -> GpuWaker {
         self.waker.clone()
@@ -193,6 +240,16 @@ pub struct GpuEvent {
     pub name: Arc<str>,
     /// What it carries.
     pub data: JsonValue,
+}
+
+impl GpuEvent {
+    /// Constructs a GPU view event.
+    pub fn new(name: impl Into<Arc<str>>, data: JsonValue) -> Self {
+        Self {
+            name: name.into(),
+            data,
+        }
+    }
 }
 
 /// One frame of a GPU view, as its renderer encodes it.
@@ -318,18 +375,18 @@ impl<'a> GpuFrame<'a> {
     }
 
     /// The device.
-    pub fn device(&self) -> &wgpu::Device {
+    pub fn device(&self) -> &'a wgpu::Device {
         self.device
     }
 
     /// The device's queue: buffer and texture writes made here land before
     /// the frame's commands.
-    pub fn queue(&self) -> &wgpu::Queue {
+    pub fn queue(&self) -> &'a wgpu::Queue {
         self.queue
     }
 
     /// Where the frame is drawn: clear it first.
-    pub fn target(&self) -> &wgpu::TextureView {
+    pub fn target(&self) -> &'a wgpu::TextureView {
         self.target
     }
 
@@ -387,6 +444,10 @@ type Make = Arc<dyn Fn() -> Box<dyn GpuRenderer> + Send + Sync>;
 
 /// The source of renderers `make` makes: a view mounted with it makes one.
 pub fn renderer_source<R: GpuRenderer>(make: impl Fn() -> R + Send + Sync + 'static) -> GpuSource {
+    // The web runs renderers on the page's main thread, through a runtime
+    // only apps that make renderers link.
+    #[cfg(target_arch = "wasm32")]
+    web::install();
     let make: Make = Arc::new(move || Box::new(make()));
     GpuSource::new(make)
 }

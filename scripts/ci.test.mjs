@@ -21,7 +21,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  lstatSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
@@ -133,7 +141,6 @@ test('an embedded product Markdown change selects its actual runtime consumers',
     'skills/maka-generative-ui/SKILL.md',
     'skills/maka-plugin-authoring/SKILL.md',
     'skills/maka-theme/SKILL.md',
-    'platform/computer-use/skills/computer.md',
   ]) {
     assert.equal(documentation(path), false);
     const plan = createPlan({
@@ -225,6 +232,24 @@ test('a shared input plans the maintained platform jobs rather than silently nar
       plan.workers.some((worker) => worker.id === id),
       id,
     );
+  }
+});
+
+test('distribution changes select native builds and the packaging contract suite', () => {
+  for (const path of [
+    '.github/workflows/build-release-artifacts.yml',
+    '.github/actions/build-distribution-target/action.yml',
+    'scripts/rust/build-cli.mjs',
+    'scripts/rust/package-nightly.mjs',
+  ]) {
+    const { suites } = createPlan({
+      root,
+      changes: [path],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    assert.ok(suites.tooling && suites['native-build'] && suites['macos-host'], path);
   }
 });
 
@@ -327,6 +352,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     'platform/host-runtime/src/ipc/windows.rs',
     'platform/process/tests/integration/conpty.rs',
     'products/maka/cli/tests/integration/sandbox/windows/isolated.rs',
+    'plugins/agent/native/src/executor/external/candidates.rs',
     'plugins/agent/native/src/executor/external/claude/interactive.rs',
     'platform/sandbox/src/lib.rs',
   ]) {
@@ -350,6 +376,11 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     assert.match(plan.suites['windows-shell'].filter, /ipc::windows::tests::/);
     assert.ok(
       plan.suites['windows-shell'].filter.includes(
+        '(package(=maka-agent-native) & kind(lib) & test(executor::external::candidates::tests::))',
+      ),
+    );
+    assert.ok(
+      plan.suites['windows-shell'].filter.includes(
         '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
       ),
     );
@@ -364,6 +395,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     for (const pkg of [
       'maka-process',
       'maka-cli',
+      'maka-agent-native',
       'maka-settings-native',
       'maka-host-runtime',
       'maka-sandbox',
@@ -675,16 +707,23 @@ test('NSH native failures do not mask browser compilation or independent checks'
   });
   calls.length = 0;
   await assert.rejects(exec.verify('nsh'), /CI suites failed/);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
   assert(calls.some(({ args }) => args.includes('--doc') && args.includes('--no-fail-fast')));
   assert(calls.some(({ args }) => args.includes('text') && args.includes('--no-fail-fast')));
   assert(calls.some(({ args }) => args.includes('browser_bootstrap')));
-  assert(
-    calls.at(-1).args.includes('third-party/nsh/crates/nsh-platform-web/web/browser/dom.test.mjs'),
-  );
+  const web = 'third-party/nsh/crates/nsh-platform-web/web';
+  assert.deepEqual(calls.at(-2).args, [
+    '--test',
+    `${web}/nsh.test.mjs`,
+    `${web}/browser/dom.test.mjs`,
+    `${web}/mouse.test.mjs`,
+    `${web}/local-time.test.mjs`,
+    `${web}/touch-browser.test.mjs`,
+  ]);
+  assert.deepEqual(calls.at(-1).args, ['--test', `${web}/mouse-browser.test.mjs`]);
 });
 
-test('CI setup installs release tools and stages V8 archives via GitHub API with digest checks and 504 retries', async () => {
+test('CI setup installs release tools and stages V8 archives via GitHub API with digest checks and 504 retries', async (t) => {
   const execAsync = promisify(execFile);
   const sha256 = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
   const cpu = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
@@ -701,15 +740,15 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
       : process.platform === 'linux'
         ? `${cpu}-unknown-linux-musl`
         : `${cpu}-pc-windows-msvc`;
-  const v8Target = `${cpu}-${
+  const hostTarget = `${cpu}-${
     { darwin: 'apple-darwin', linux: 'unknown-linux-gnu', win32: 'pc-windows-msvc' }[
       process.platform
     ]
   }`;
   const v8AssetName =
     process.platform === 'win32'
-      ? `rusty_v8_simdutf_release_${v8Target}.lib.gz`
-      : `librusty_v8_simdutf_release_${v8Target}.a.gz`;
+      ? `rusty_v8_simdutf_release_${hostTarget}.lib.gz`
+      : `librusty_v8_simdutf_release_${hostTarget}.a.gz`;
 
   const workspaceDir = mkdtempSync(join(tmpdir(), 'maka-ci-api-setup-'));
   const makeTarGz = (entries) => {
@@ -733,6 +772,11 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
   const v8Archive = Buffer.from('prebuilt-v8-static-library-payload');
   const v8Bytes = gzipSync(v8Archive);
 
+  const forgeTar = makeTarGz({
+    [`bin/forge${exeSuffix}`]: 'forge-binary-payload',
+    'manifest.json': JSON.stringify({ version: 'v0.2.3', rustc_toolchain: '1.100.1' }),
+  });
+  let corruptForge = true;
   let corruptNextest = false;
   let transient504Remaining = 1;
   let apiHits = 0;
@@ -748,6 +792,25 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     ) {
       transient504Remaining--;
       res.writeHead(504).end('Gateway Time-out');
+      return;
+    }
+    if (req.url === '/repos/0xtlt/forge/releases/latest') {
+      res.end(
+        JSON.stringify({
+          assets: [
+            {
+              name: `forge-v0.2.3-${hostTarget}.tar.gz`,
+              url: `${baseUrl}/repos/0xtlt/forge/releases/assets/4`,
+              digest: sha256(forgeTar),
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/repos/0xtlt/forge/releases/assets/4') {
+      assert.equal(req.headers.accept, 'application/octet-stream');
+      res.end(corruptForge ? Buffer.from('corrupted') : forgeTar);
       return;
     }
     if (req.url === '/repos/EmbarkStudios/cargo-deny/releases/latest') {
@@ -834,8 +897,8 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     'version = 4\n\n[[package]]\nname = "v8"\nversion = "150.4.0"\n',
   );
   const setupScript = fileURLToPath(new URL('./ci/setup.mjs', import.meta.url));
-  const runSetup = (action, extraEnv = {}) =>
-    execAsync(process.execPath, [setupScript, action], {
+  const runSetup = (action, extraEnv = {}, nodeArgs = []) =>
+    execAsync(process.execPath, [...nodeArgs, setupScript, action], {
       cwd: workspaceDir,
       env: {
         ...process.env,
@@ -849,6 +912,67 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     });
 
   try {
+    await t.test(
+      'Forge rejects a corrupt download and exposes the verified binary as Cargo',
+      async () => {
+        const env = {
+          TMPDIR: workspaceDir,
+          TEMP: workspaceDir,
+          TMP: workspaceDir,
+          GITHUB_PATH: join(workspaceDir, 'github-path'),
+          GITHUB_ENV: join(workspaceDir, 'github-env'),
+          RUST_TARGETS: '',
+        };
+        const preload = `
+          import childProcess from 'node:child_process';
+          import { syncBuiltinESMExports } from 'node:module';
+          import assert from 'node:assert/strict';
+          const { spawn } = childProcess;
+          childProcess.spawn = (cmd, args, options) => {
+            if (cmd !== 'rustup') return spawn(cmd, args, options);
+            if (args[0] === 'toolchain') {
+              assert.deepEqual(args.slice(1, 3), ['install', '1.100.1']);
+              assert.ok(!args.includes('--target'));
+              return spawn(process.execPath, ['-e', ''], options);
+            }
+            assert.deepEqual(args, ['which', '--toolchain', '1.100.1', 'cargo']);
+            return spawn(process.execPath, ['-e', 'console.log("real-cargo")'], options);
+          };
+          syncBuiltinESMExports();
+        `;
+        const install = () =>
+          runSetup('forge', env, [
+            '--import',
+            'data:text/javascript,' + encodeURIComponent(preload),
+          ]);
+        await assert.rejects(install(), /Digest mismatch/);
+        assert.ok(!existsSync(env.GITHUB_PATH) && !existsSync(env.GITHUB_ENV));
+
+        corruptForge = false;
+        await install();
+        const bin = readFileSync(env.GITHUB_PATH, 'utf8').trim();
+        const cargo = join(bin, `cargo${exeSuffix}`);
+        const forge = join(bin, `forge${exeSuffix}`);
+        assert.equal(readFileSync(cargo, 'utf8'), 'forge-binary-payload');
+        assert.equal(
+          lstatSync(cargo, { bigint: true }).ino,
+          lstatSync(forge, { bigint: true }).ino,
+        );
+        assert.deepEqual(
+          new Set(readFileSync(env.GITHUB_ENV, 'utf8').trim().split('\n')),
+          new Set([
+            'RUSTUP_TOOLCHAIN=1.100.1',
+            `FORGE_HOME=${dirname(bin)}`,
+            'FORGE_CARGO=real-cargo',
+            'MAKA_CI_FORGE_VERSION=v0.2.3',
+            'FORGE_NO_LLVM_FALLBACK=1',
+            'FORGE_THREADS=1',
+            ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
+          ]),
+        );
+      },
+    );
+
     await runSetup('tools', { MAKA_CI_ROLE: 'tooling', MAKA_CI_WORKSPACE: 'root' });
     assert.equal(
       readFileSync(join(cargoHome, 'bin', `cargo-deny${exeSuffix}`), 'utf8'),
@@ -943,6 +1067,7 @@ test('Linux consolidates root verification workers and reuses the root compiler 
     'native',
     'linux-desktop',
     'bridge',
+    'harness-bench',
   ]);
   assert.equal(worker.dependencies, 'headless');
   assert.equal(worker.javascript, true);
@@ -1038,7 +1163,36 @@ test('frontend workbench edits stay scoped to UI/product consumers and skip unre
   assert.ok(plan.suites.product);
   assert.ok(plan.suites.desktop);
   assert.match(plan.suites.root.filter, /package\(=maka-cli\)/);
+  assert.match(plan.suites.root.filter, /package\(=maka-workbench\)/);
   assert.doesNotMatch(plan.suites.root.filter, /package\(=maka-agent-native\)/);
+
+  const pluginUiPlan = createPlan({
+    root,
+    revision: 'head',
+    baseline: 'base',
+    changes: [
+      'plugins/agent/composer/ui/Composer.tsx',
+      'products/maka/workbench/app/MarkdownBody.tsx',
+    ],
+    metadata: {
+      root: {
+        packages,
+        workspace_members: packages.map((pkg) => pkg.id),
+        resolve: {
+          nodes: [
+            { id: 'maka-workbench', deps: [] },
+            { id: 'maka-cli', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-terminal-shell', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-desktop-shell', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-agent-native', deps: [] },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(pluginUiPlan.full, false);
+  assert.match(pluginUiPlan.suites.root.filter, /package\(=maka-workbench\)/);
+  assert.doesNotMatch(pluginUiPlan.suites.root.filter, /package\(=maka-agent-native\)/);
   assert.equal(plan.suites.bridge, undefined);
   assert.equal(plan.suites['agent-execution'], undefined);
   assert.equal(plan.suites['windows-skills'], undefined);
@@ -1240,7 +1394,34 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
-test('scheduled CI events plan full validation across all maintained workers', async () => {
+test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins without cargo', async () => {
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.check('typecheck-ts');
+  assert.deepEqual(calls, [
+    { exe: process.execPath, args: ['scripts/ui-button-imports.mjs'] },
+    {
+      exe: process.execPath,
+      args: [
+        'node_modules/typescript/bin/tsc',
+        '-p',
+        'packages/plugin-sdk/tsconfig.acceptance.json',
+      ],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json'],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/workbench/tsconfig.json'],
+    },
+  ]);
+});
+
+test('scheduled CI events plan full validation across all maintained workers', {
+  skip: !existsSync(join(root, '.git')) && 'planning reads the Git revision of a checkout',
+}, async () => {
   const planned = await planCi({ event: 'schedule' });
   assert.equal(planned.full, true);
   assert.equal(planned.baseline, null);
@@ -1252,27 +1433,300 @@ test('scheduled CI events plan full validation across all maintained workers', a
   );
 });
 
+function parseYamlScalar(raw, lineNumber) {
+  const trimmed = raw.trim();
+  assert.ok(trimmed.length > 0, `Empty YAML list item at line ${lineNumber}`);
+  if (trimmed.startsWith('"')) {
+    let value = '';
+    let closed = false;
+    let index = 1;
+    for (; index < trimmed.length; index += 1) {
+      const ch = trimmed[index];
+      if (ch === '\\') {
+        assert.ok(
+          index + 1 < trimmed.length,
+          `Unterminated escape in double-quoted YAML item at line ${lineNumber}`,
+        );
+        value += trimmed[++index];
+      } else if (ch === '"') {
+        closed = true;
+        index += 1;
+        break;
+      } else {
+        value += ch;
+      }
+    }
+    assert.ok(closed, `Unterminated double-quoted YAML item at line ${lineNumber}: ${trimmed}`);
+    const trailing = trimmed.slice(index).trim();
+    assert.ok(
+      !trailing || trailing.startsWith('#'),
+      `Unexpected trailing content in YAML item at line ${lineNumber}: ${trailing}`,
+    );
+    return value;
+  }
+  if (trimmed.startsWith("'")) {
+    let value = '';
+    let closed = false;
+    let index = 1;
+    for (; index < trimmed.length; index += 1) {
+      if (trimmed[index] === "'") {
+        if (trimmed[index + 1] === "'") {
+          value += "'";
+          index += 1;
+        } else {
+          closed = true;
+          index += 1;
+          break;
+        }
+      } else {
+        value += trimmed[index];
+      }
+    }
+    assert.ok(closed, `Unterminated single-quoted YAML item at line ${lineNumber}: ${trimmed}`);
+    const trailing = trimmed.slice(index).trim();
+    assert.ok(
+      !trailing || trailing.startsWith('#'),
+      `Unexpected trailing content in YAML item at line ${lineNumber}: ${trailing}`,
+    );
+    return value;
+  }
+  const commentIndex = trimmed.search(/\s+#/);
+  const unquoted = (commentIndex === -1 ? trimmed : trimmed.slice(0, commentIndex)).trim();
+  assert.ok(
+    unquoted.length > 0 &&
+      !unquoted.startsWith('#') &&
+      !/^[\[{]/.test(unquoted) &&
+      !/["']/.test(unquoted),
+    `Unsupported unquoted YAML list item at line ${lineNumber}: ${trimmed}`,
+  );
+  return unquoted;
+}
+
+function parseYamlEventPaths(source, eventName) {
+  const lines = source.split(/\r?\n/);
+  const eventPattern = new RegExp(`^(\\s*)${eventName}:(?:\\s+#.*)?\\s*$`);
+  const eventIndex = lines.findIndex((line) => eventPattern.test(line));
+  assert.notEqual(eventIndex, -1, `Could not find event ${eventName}:`);
+  const eventIndent = eventPattern.exec(lines[eventIndex])[1].length;
+  let pathsIndex = -1;
+  let pathsIndent = -1;
+  for (let i = eventIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const indent = /^(\s*)/.exec(line)[1].length;
+    if (indent <= eventIndent) break;
+    const match = /^(\s*)paths:(?:\s+&\S+)?(?:\s+#.*)?\s*$/.exec(line);
+    if (match) {
+      pathsIndex = i;
+      pathsIndent = match[1].length;
+      break;
+    }
+  }
+  assert.notEqual(pathsIndex, -1, `Could not find paths: under ${eventName}:`);
+  const items = [];
+  for (let i = pathsIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const indent = /^(\s*)/.exec(line)[1].length;
+    if (indent <= pathsIndent) break;
+    const match = /^\s*-\s+(.*)$/.exec(line);
+    assert.ok(
+      match,
+      `Unrecognized YAML list entry in ${eventName}.paths at line ${i + 1}: ${line}`,
+    );
+    items.push(parseYamlScalar(match[1], i + 1));
+  }
+  assert.ok(items.length > 0, `YAML list ${eventName}.paths must not be empty`);
+  return items;
+}
+
 test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
-  const selectsIos = (file) => {
+  const selectsIosPath = (path) => {
     const plan = createPlan({
       root,
-      changes: ['products/maka/workbench/app/' + file],
+      changes: [path],
       metadata: {},
       revision: 'test',
       baseline: 'base',
     });
     return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
   };
+  const selectsIos = (file) => selectsIosPath('products/maka/workbench/app/' + file);
+  assert.ok(selectsIos('agentLoader.ts'));
+  assert.ok(selectsIos('botChoicesCore.ts'));
   assert.ok(selectsIos('history.ts'));
+  assert.ok(selectsIos('queueOrder.ts'));
   assert.ok(selectsIos('roomMessage.ts'));
   assert.ok(selectsIos('skillTokenText.ts'));
+  assert.ok(selectsIos('streamPacing.ts'));
   assert.equal(selectsIos('Conversation.tsx'), false);
+  assert.deepEqual(
+    parseYamlEventPaths(
+      [
+        '  push:',
+        '    paths: # comment',
+        '      - "products/maka/workbench/app/a.ts" # inline',
+        "      - 'products/maka/workbench/app/b.ts' # single",
+        '      - products/maka/workbench/app/c.ts # bare',
+        '  pull_request:',
+      ].join('\n'),
+      'push',
+    ),
+    [
+      'products/maka/workbench/app/a.ts',
+      'products/maka/workbench/app/b.ts',
+      'products/maka/workbench/app/c.ts',
+    ],
+  );
+  assert.throws(() =>
+    parseYamlEventPaths(
+      ['  push:', '    paths:', '      not-a-list-item', '  pull_request:'].join('\n'),
+      'push',
+    ),
+  );
+  const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
+  for (const eventName of ['push', 'pull_request']) {
+    const iosPaths = parseYamlEventPaths(workflow, eventName);
+    const sharedTsPaths = iosPaths.filter(
+      (entry) =>
+        entry.endsWith('.ts') &&
+        (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
+    );
+    assert.ok(sharedTsPaths.length > 0, eventName);
+    for (const sharedPath of sharedTsPaths) {
+      assert.equal(
+        sharedPath.includes('*'),
+        false,
+        `Unexpected wildcard shared TS entry in ${eventName}.paths: ${sharedPath}`,
+      );
+      assert.ok(selectsIosPath(sharedPath), `missing iOS root route for ${sharedPath}`);
+    }
+  }
+});
+
+test('harness-bench changes stay scoped to linux-checks and run all harness-bench tests with maka-mock-ai', async () => {
+  for (const input of [
+    'tools/harness-bench/run.mjs',
+    'tools/harness-bench/bench.test.mjs',
+    'tools/harness-bench/maka-ipc.test.mjs',
+  ]) {
+    const plan = createPlan({
+      root,
+      changes: [input],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    assert.equal(plan.full, false, input);
+    assert.deepEqual(Object.keys(plan.suites).sort(), ['harness-bench', 'tooling'], input);
+    assert.deepEqual(
+      plan.workers.map((worker) => ({ id: worker.id, suites: worker.suites })),
+      [{ id: 'linux-checks', suites: ['harness-bench'] }],
+      input,
+    );
+  }
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.prepare('harness-bench');
+  await exec.verify('harness-bench');
+  assert.deepEqual(calls[0], {
+    exe: 'cargo',
+    args: ['build', '--locked', '-p', 'maka-mock-ai', '--bin', 'maka-mock-ai'],
+  });
+  assert.equal(calls[1].exe, process.execPath);
+  assert.equal(calls[1].args[0], '--test');
+  const suiteTests = calls[1].args.slice(1).map((file) => file.replaceAll('\\', '/'));
+  assert.deepEqual(suiteTests, [
+    'tools/harness-bench/bench.test.mjs',
+    'tools/harness-bench/maka-ipc.test.mjs',
+    'tools/harness-bench/shared-servers.test.mjs',
+  ]);
+  const toolingCalls = [];
+  await executor(root, {}, { run: async (exe, args) => toolingCalls.push({ exe, args }) }).check(
+    'tooling-tests',
+  );
+  const toolingFiles = toolingCalls[0].args.slice(1).map((file) => file.replaceAll('\\', '/'));
+  assert.ok(toolingFiles.includes('tools/harness-bench/maka-ipc.test.mjs'));
+  assert.ok(toolingFiles.includes('tools/harness-bench/shared-servers.test.mjs'));
+  assert.equal(toolingFiles.includes('tools/harness-bench/bench.test.mjs'), false);
+});
+
+test('optional Live Activity packaging changes retain the full unmapped plan', () => {
+  const plan = createPlan({
+    root,
+    changes: ['scripts/rust/package-ios-live-activity.mjs'],
+    metadata: {},
+    revision: 'test',
+    baseline: 'base',
+  });
+  assert.equal(plan.full, true);
+  assert.deepEqual(
+    plan.workers.map((worker) => worker.id),
+    workers.map((worker) => worker.id),
+  );
+  assert.ok(plan.reasons.includes('unmapped input: scripts/rust/package-ios-live-activity.mjs'));
+});
+
+test('iOS PR workflow validates optional packaging without releasing an IPA', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
+  const push = workflow.split('  push:\n')[1].split('\n  pull_request:\n')[0];
+  const pr = workflow.split('  pull_request:\n')[1].split('\npermissions:')[0];
+  assert.match(push, /^    branches: \[main\]\n    paths:\n/);
+  assert.match(pr, /^    branches: \[main\]\n    paths:\n/);
+  const pushInputs = parseYamlEventPaths(workflow, 'push');
+  const prInputs = parseYamlEventPaths(workflow, 'pull_request');
+  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g)) {
+    assert.ok(pushInputs.includes(`${action}/action.yml`), `push: ${action}`);
+    assert.ok(prInputs.includes(`${action}/action.yml`), `pull_request: ${action}`);
+  }
+  for (const input of [
+    'scripts/rust/package-ios-live-activity.mjs',
+    'products/maka/workbench/app/roomMessage.ts',
+    'plugins/shared/userMessagePreview.ts',
+    'products/maka/workbench/app/messageExportSelectionCore.ts',
+    'products/maka/workbench/app/agentLoader.ts',
+    'products/maka/workbench/app/streamPacing.ts',
+    '.github/workflows/ios-ipa.yml',
+  ]) {
+    assert.ok(pushInputs.includes(input), `push: ${input}`);
+    assert.ok(prInputs.includes(input), `pull_request: ${input}`);
+  }
+  for (const iosNsh of [
+    'third-party/nsh/crates/nsh-core/**',
+    'third-party/nsh/crates/nsh-macros/**',
+    'third-party/nsh/crates/nsh-platform-apple/**',
+    'third-party/nsh/crates/nsh-platform-ios/**',
+  ]) {
+    assert.ok(prInputs.includes(iosNsh), `pull_request should keep ${iosNsh}`);
+  }
+  for (const mainOnly of [
+    'Cargo.toml',
+    'Cargo.lock',
+    'package.json',
+    'package-lock.json',
+    'scripts/ci.mjs',
+    'scripts/ci/**',
+    'packages/plugin-sdk/**',
+    'third-party/nsh/**',
+  ]) {
+    assert.ok(pushInputs.includes(mainOnly), `push should keep ${mainOnly}`);
+    assert.equal(prInputs.includes(mainOnly), false, `pull_request should omit ${mainOnly}`);
+  }
+  assert.match(
+    workflow,
+    /- name: Validate iOS shell and packaging\n\s+run: node scripts\/ci\.mjs check ios/,
+  );
+  assert.match(
+    workflow,
+    /- name: Build and verify IPA\n\s+if: github\.event_name != 'pull_request'/,
+  );
+  assert.match(workflow, /id: upload\n\s+if: github\.event_name != 'pull_request'/);
 });
 
 test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const app = 'products/maka/ios-shell/tests/chat.test.ts';
+  const app = 'products/maka/mobile-core/tests/chat.test.ts';
   for (const file of [app, iosValidation.scriptTest]) {
     mkdirSync(dirname(join(dir, file)), { recursive: true });
     writeFileSync(join(dir, file), '');
@@ -1300,8 +1754,8 @@ test('an iOS app-only change runs the TypeScript contracts suite', () => {
     manifest_path: join(root, 'products/maka/ios-shell/Cargo.toml'),
   };
   for (const input of [
-    'products/maka/ios-shell/app/Entry.tsx',
-    'products/maka/ios-shell/locales/en.json',
+    'products/maka/mobile-core/app/Entry.tsx',
+    'products/maka/mobile-core/locales/en.json',
   ]) {
     const plan = createPlan({
       root,

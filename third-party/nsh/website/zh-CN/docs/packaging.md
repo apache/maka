@@ -1,14 +1,14 @@
 ---
 title: 打包
 description: 用 nsh package 为 iOS 真机、iOS 模拟器、Android、macOS、Windows、Linux 和 Web 构建可安装的 TSX 和 Rust 应用，包括应用元数据、图标和签名。
-order: 19
+order: 10
 group: publishing
 ---
 
 # 打包
 
 `nsh package` 把应用变成可以安装的产物：用于 iOS 模拟器的 `.app`、用于 iOS 真机的已签名 `.ipa`、用于 Android 的已签名
-`.apk` 或 `.aab`（Android App Bundle，用于 Google Play）、用于 macOS 的已签名 `.app`（不带 `--sign` 时为 ad hoc 签名）、用于 Linux 的目录和 `.tar.gz`、用于 Windows 的目录、`.zip` 和安装程序（`<Name>-setup.exe`，需 Inno Setup），或用于 Web 的静态站点。它不需要 Xcode 项目，也不需要 Gradle。
+`.apk` 或 `.aab`（Android App Bundle，用于 Google Play）、用于 macOS 的 `.app`（传 `--sign` 时签名，不传时不签名）、用于 Linux 的目录和 `.tar.gz`、用于 Windows 的目录、`.zip` 和安装程序（`<Name>-setup.exe`，需 Inno Setup），或用于 Web 的静态站点。它不需要 Xcode 项目，也不需要 Gradle。
 
 Android、Linux、Windows 和 Web 的文件和目录名在任何机器上打包都相同：应用名去掉 Windows 文件名禁止字符后的形式（末尾的点和空格也会去掉，`NUL` 这类设备名会加上 `_` 前缀）；原始名称仍是应用的显示名。
 
@@ -57,7 +57,7 @@ nsh package App.tsx --target ios-simulator --run
 | `id` | string | 必填 | Bundle identifier / Android 包名，使用你拥有的域名的反向 DNS 形式。它也决定应用[存储](../modules/nsh.md#storage)的位置，因此每个应用各有一份。`nsh package` 和 `nsh publish` 遇到 `com.example.` 占位 id 时会给出警告。 |
 | `version` | string | `"1.0.0"` | 用户可见的版本号（`CFBundleShortVersionString`、`versionName`）。 |
 | `build` | number | `1` | 构建号（`CFBundleVersion`、`versionCode`）。每次上传新版本都要递增。 |
-| `icon` | string \| object | 无 | 一张正方形 PNG，最好是 1024×1024，路径相对于 `nsh.json`；也可按平台分别提供（[图标](#图标)）。 |
+| `icon` | string \| object | 无 | SVG、正方形 PNG（最好是 1024×1024）或 Apple `.icon`，路径相对于 `nsh.json`；也可按平台分别提供（[图标](#图标)）。 |
 
 `nsh.json` 还包含 `rust` 和 `root`（应用的 crate 和根组件，见[用 Rust 开发](./rust.md)）、`theme` 和 `appearance`、`tailwind`（见 [Tailwind](./tailwind.md)）、`capabilities`（见[沙箱与能力](./sandbox-and-capabilities.md)）、`android`（`targetSdk`、`minSdk`、`screenOrientation`、`usesCleartextTraffic`、`allowBackup`、`extractNativeLibs`、`permissions`、`libraries`、`manifestPlaceholders`、`queries` 和 `application`，见下文“目标 API 级别”“最低 API 级别”“屏幕方向”“明文 HTTP”“备份”“原生库解压”“权限”“Java 代码”和“组件与 queries”）、`ios` 和 `macos`（对应包的 `Info.plist` 键和 entitlements，见[下文](#infoplist-键与-entitlements)；`ios.extensions` 和 `macos.extensions` 分别是 [iOS 应用扩展](#应用扩展)和 [macOS 应用扩展](#macos-应用扩展)；`macos.activationPolicy` 用于[菜单栏应用](./macos.md#菜单栏应用)）以及让桌面包自我更新、让所有原生包接收 [OTA 更新](./ota-updates.md)的 `updater`（见[应用更新](./app-updates.md)）；[项目结构](./project-structure.md#nshjson)列出了所有键。NSH 读不懂的键或值会给出警告并被略过：为更新的 NSH 写的应用在较旧的 NSH 上照样能构建，拼写错误也会在警告里看到。
 
@@ -113,7 +113,7 @@ nsh package --target android --app-version 1.4.0 --build 42
 | `--id <id>` | Bundle identifier，如 `com.example.app`。 |
 | `--app-version <version>` | 版本号，如 `1.2.0`。 |
 | `--build <n>` | 构建号。 |
-| `--icon <png>` | 应用图标：一张正方形 PNG，最好是 1024×1024。 |
+| `--icon <icon>` | 应用图标：SVG、正方形 PNG（最好是 1024×1024）或 Apple `.icon`。 |
 | `--sign <identity>` | iOS 和 macOS：代码签名身份（用于 iOS 真机，或启用 Hardened Runtime 和安全时间戳的 macOS 包）。 |
 | `--profile <file>` | iOS：用于真机的描述文件（`.mobileprovision`）。可以重复传入，给每个[应用扩展](#应用扩展)各传一个。macOS：应用的描述文件（`.provisionprofile`），会被嵌入，并授予只有描述文件才能授予的 entitlements；`--format pkg` 需要 Mac App Store 描述文件。 |
 | `--installer-sign <identity>` | macOS `--format pkg`：为安装包签名的身份（`3rd Party Mac Developer Installer: …`），见 [Mac App Store](#the-mac-app-store)。 |
@@ -221,11 +221,11 @@ nsh package --target android --run
 写出 `.nsh/out/<Name>.apk`。APK 直接用 SDK 的构建工具（`aapt2`、`zipalign`、`apksigner`）组装，不经过 Gradle。要求：
 
 - Android SDK，通过 `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`，或 `~/Library/Android/sdk`）查找，需要安装 build tools 和
-  `platforms;android-35` 包。缺少时 NSH 会告诉你对应的 `sdkmanager` 命令。
+  `platforms;android-36` 包（应用目标级别对应的那个）。缺少时 NSH 会告诉你对应的 `sdkmanager` 命令。
 - 一个 JDK，用于首次创建 debug keystore，以及构建应用列出的 [Java 库](#java-代码)。
 - Rust 应用还需要 Android NDK（`sdkmanager "ndk;<version>"`，或 `ANDROID_NDK_HOME`），用它构建应用的 `libnsh.so`。
 
-应用的目标 API 为 35（`targetSdkVersion`，Google Play 的要求），除非 `nsh.json` 指定了其他级别；应用要求 API 26（Android 8）或更高版本，或应用指定的更高级别（见[最低 API 级别](#最低-api-级别)）。它包含适用于手机 ABI `arm64-v8a` 和 `armeabi-v7a` 的原生代码；
+应用的目标 API 为 36（`targetSdkVersion`，Google Play 对新应用和更新的要求），除非 `nsh.json` 指定了其他级别；应用要求 API 26（Android 8）或更高版本，或应用指定的更高级别（见[最低 API 级别](#最低-api-级别)）。它包含适用于手机 ABI `arm64-v8a` 和 `armeabi-v7a` 的原生代码；
 加上 `--run` 时还包含设备的 ABI，例如模拟器的 `x86_64`。用 `--abi` 可以自己选择，例如 `--abi arm64-v8a` 只面向 64 位手机，APK 最小：
 
 ```sh
@@ -252,14 +252,20 @@ NSH_KEYSTORE_PASSWORD=… nsh package --target android \
 
 ### 目标 API 级别
 
-`nsh.json` 中的 `android.targetSdk` 设置应用的目标 API 级别（默认 35，最低 28）。应用也会针对这个级别编译，所以 SDK 中需要有对应的
-platform（`sdkmanager "platforms;android-36"`）：
+`nsh.json` 中的 `android.targetSdk` 设置应用的目标 API 级别（默认 36，最低 28）。应用也会针对这个级别编译，所以 SDK 中需要有对应的
+platform（`sdkmanager "platforms;android-36"`）。不通过 Google Play 分发、还没适配 Android 16 变化的应用可以保留之前的级别（Google Play
+不接受目标低于 API 36 的新应用和更新）：
 
 ```json
 {
-  "android": { "targetSdk": 36 }
+  "android": { "targetSdk": 35 }
 }
 ```
+
+目标 API 36 对 NSH 应用的影响：在宽度至少 600 dp 的屏幕上（平板、展开的折叠屏），Android 会忽略 `screenOrientation`，让应用以任意方向
+铺满窗口（见[屏幕方向](#屏幕方向)）。返回手势和返回键本来就以 Android 13 的返回回调交给应用，应用也已经按 API 35 的要求 edge-to-edge 绘制。
+
+目标低于 API 33 的应用以返回键的形式收到返回手势，没有预测性返回动画。
 
 ### 最低 API 级别
 
@@ -287,6 +293,8 @@ Android 默认由系统决定屏幕方向。需要固定或限制整个应用的
 ```
 
 取值必须是 Android `<activity android:screenOrientation>` 的合法值之一，例如 `landscape`、`portrait`、`sensorLandscape`、`sensorPortrait`、`reverseLandscape`、`reversePortrait`、`userLandscape`、`userPortrait`、`sensor`、`fullSensor`、`nosensor`、`user`、`fullUser` 或 `locked`（也接受 `unspecified` 和 `behind`，不过省略该键本身就是 Android 的默认行为）。传入其他字符串会报错并列出允许的取值。
+
+在宽度至少 600 dp 的屏幕上，Android 16 会对目标 API 36（默认值）的应用忽略它，平板或展开的折叠屏会以任意方向显示应用：页面要按两种方向布局。
 
 不写该键时不会生成此属性，保持 Android 默认行为。`nsh run --target android` 也会对开发宿主应用相同的设置。页面级的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性) 在页面显示期间仍会临时覆盖它，页面退出后恢复为应用声明的方向。
 
@@ -344,12 +352,38 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 
 ```json
 {
-  "android": { "permissions": ["ACCESS_WIFI_STATE", "com.example.permission.READ_ORDERS"] }
+  "android": {
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "com.example.permission.READ_ORDERS",
+      { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+      { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+    ]
+  }
 }
 ```
 
-`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
-申请。TSX 开发宿主（TSX 应用的 `nsh run --target android`）不声明这些权限；Rust 应用的 `nsh run` 会构建它的包，因此会声明。
+每一项可以是权限名称字符串，也可以是带 `name` 和可选 `<uses-permission>` 属性的对象：`maxSdkVersion`（`android:maxSdkVersion`，正整数 API 级别）与 `usesPermissionFlags`（`android:usesPermissionFlags`，例如 `"neverForLocation"`；NSH 校验标志位语法，打包时由 `aapt2` 对照目标 Android SDK 校验具体标志名）。`nsh.json` 里显式声明的权限优先于 crate 和 AAR 库（并可裁决它们之间的 `usesPermissionFlags` 冲突）；NSH 自身内置功能所需的权限（`INTERNET`、`ACCESS_NETWORK_STATE`，以及启用时的 `POST_NOTIFICATIONS`、`RECORD_AUDIO` 和 `CAMERA`）始终保持无条件声明。`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
+申请。`nsh run --target android` 也会声明这些额外权限。
+
+### 硬件特性
+
+Google Play 会把一些权限视为对相应硬件的要求：声明了 `CAMERA` 的应用只提供给有相机且支持自动对焦的设备，除非 manifest 说明这两项都是可选的。`android.features` 用完整名称声明应用用到的特性（`<uses-feature>`）：
+
+```json
+{
+  "android": {
+    "permissions": ["CAMERA"],
+    "features": [
+      { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
+      "android.hardware.nfc"
+    ]
+  }
+}
+```
+
+字符串，或没有写 `required` 的对象，表示应用必需的特性：Google Play 只把应用提供给具备它的设备。写了 `"required": false` 时，没有该特性的设备也能获得应用，由应用的代码判断特性是否存在。各权限对应哪些特性见 Android 文档的[列表](https://developer.android.com/guide/topics/manifest/uses-feature-element#permissions)。应用的 crate 和 Java 库也会声明自己的特性：其中任何一个要求某个特性，它就是必需的；应用在 `nsh.json` 里写的条目则有最终决定权，必需或可选都由它定。
 
 ### Java 代码
 
@@ -418,9 +452,7 @@ libraries = ["android/libs/push-sdk.jar", "android/libs/push-glue.jar"]
 application = ['<provider android:name="com.example.push.Init" android:authorities="${applicationId}.push-init" android:exported="false"/>']
 ```
 
-`nsh run --target android` 同样带上这些库：TSX 应用放在开发宿主里，Rust 应用放在它构建的包里。开发宿主对所有应用使用同一个包名，
-所以按包名校验应用的 SDK（推送服务的 SDK、地图 SDK）只能在应用自己的包里使用：用 `nsh package --target android --run` 试。
-TSX 开发宿主（TSX 应用的 `nsh run --target android`）不包含这些文件；Rust 应用的 `nsh run` 会构建它的包，因此会包含。
+`nsh run --target android` 同样带上这些库：TSX 应用放在开发宿主里，Rust 应用放在它构建的包里。TSX 开发宿主的 Android 包名由应用的 `id` 生成。
 
 ### 组件与 queries
 
@@ -447,8 +479,8 @@ authority）的条目，会被略过并给出警告：
 
 应用链接的 crate 也用同样的方式添加它们的条目（见[打包的应用需要什么](./nshm.md#打包的应用需要什么)），排在应用的之后。
 应用有 Android 库（`.aar`）时，这些条目会与库声明的内容合并：与库中某个元素同名的条目（例如给库声明的 provider 添加的
-`<meta-data>`）会并入该元素。`<application>` 元素自身的属性仍由 NSH 设置。开发宿主（TSX 应用的 `nsh run`，以及 `nsh test --target android`）声明 crate 的条目，
-但不声明应用自己的；Rust 应用的 `nsh run` 会构建它的包，因此会声明。
+`<meta-data>`）会并入该元素。`<application>` 元素自身的属性仍由 NSH 设置。`nsh run --target android` 会同时声明应用和 crate 的条目。
+`nsh test --target android` 的共用宿主只声明 crate 的条目。
 
 ### Google Play：App Bundle
 
@@ -471,7 +503,7 @@ nsh package --target macos --run
 ```
 
 写出 `.nsh/out/<Name>.app`：可执行文件位于 `Contents/MacOS/`，`nsh/assets/…`、`nsh/app.json`（窗口标题、应用的外观、激活策略和 nsh.json 中的窗口设置）以及
-TSX 应用的 `nsh/bundle.nshc` 位于 `Contents/Resources/`。不传 `--sign` 时应用使用 ad hoc 签名，要求 macOS 14 及以上，或应用指定的更高版本（见[最低系统版本](#最低系统版本)）。见
+TSX 应用的 `nsh/bundle.nshc` 位于 `Contents/Resources/`。不传 `--sign` 时应用不签名，与 iOS 包一致，留给在别处签名的流程（见[未签名的包](#未签名的包)）；`--sign -` 用 ad hoc 签名，足够在本机运行。应用要求 macOS 14 及以上，或应用指定的更高版本（见[最低系统版本](#最低系统版本)）。见
 [macOS](./macos.md#打包)。
 
 要为分发签名，传入 `--sign <identity>`（例如 `"Developer ID Application: …"` 或 `"Apple Development: …"`）：
@@ -481,6 +513,22 @@ nsh package --target macos --sign "Developer ID Application: Example Inc (ABCDE1
 ```
 
 使用证书签名时，NSH 会按公证要求启用 Hardened Runtime（`--options runtime`）和安全时间戳（`--timestamp`），先由内向外签名所有嵌套扩展及其内嵌框架/动态库，再签名 `.app`，并用 `codesign --verify --deep --strict` 校验结果。
+
+### 未签名的包
+
+不传 `--sign` 时，`nsh package --target macos` 只组装 `.app`：不运行 `codesign`、不校验签名，也不生成更新压缩包。适合没有签名密钥的构建机，之后由签名机给 `.app` 签名：
+
+- 应用的 `macos.entitlements` 写在它旁边，即 `.nsh/out/<executable>.entitlements`（去掉空格和标点的名字），每个扩展的写成 `<扩展 id>.entitlements`，供签名使用。
+- 可执行文件保留链接器的 ad hoc 签名，所以未签名的 `.app` 仍能在构建它的 Mac 上打开。
+- [应用更新](./app-updates.md)需要签名后的应用压缩包，否则已安装的应用会把自己更新成 macOS 不信任的包。签名后按 `nsh package` 打印的名字打包（`tar -czf <Name>-<version>-<platform>.tar.gz <Name>.app`）。
+
+```sh
+nsh package --target macos -o build          # 构建机：build/Notes.app，未签名
+codesign --force --options runtime --timestamp --sign "Developer ID Application: …" \
+  --entitlements build/Notes.entitlements build/Notes.app
+```
+
+先带各自的 entitlements 签名 `Contents/PlugIns/` 里的扩展，再签名应用。`--sign -` 用 ad hoc 签名并生成更新压缩包。
 
 应用运行在本机的处理器上。`--arch` 可以换成别的：`x86_64` 面向 Intel Mac，`arm64` 面向 Apple 芯片，`universal` 把两者合在一个可执行文件里。为另一种处理器编 runner
 需要它的 Rust target：
@@ -515,7 +563,7 @@ nsh package --target macos --arch universal
 | `path` | macOS `.appex` bundle 目录，包含 `Contents/Info.plist` 和 `Contents/MacOS/<executable>`。 |
 | `entitlements` | 扩展的 entitlements，和应用的 `macos.entitlements` 一样（见[下文](#infoplist-键与-entitlements)）。 |
 
-打包时会把扩展复制进 `Contents/PlugIns/`，并将它们的 `CFBundleShortVersionString` 和 `CFBundleVersion` 同步为应用的 `version` 和 `build`。每个扩展的 bundle identifier 必须以应用的开头（`<app_id>.`），且若存在 `CFBundleSupportedPlatforms` 必须包含 `MacOSX`。在签名 `.app` 之前，NSH 会用本次打包的签名身份（ad hoc 或 `--sign`）由内向外签名每个扩展：先无 entitlements 签名 `Contents/Frameworks/` 下的 `.framework` 和 `.dylib`，再带扩展自身的 entitlements 签名 `.appex`。
+打包时会把扩展复制进 `Contents/PlugIns/`，并将它们的 `CFBundleShortVersionString` 和 `CFBundleVersion` 同步为应用的 `version` 和 `build`。每个扩展的 bundle identifier 必须以应用的开头（`<app_id>.`），且若存在 `CFBundleSupportedPlatforms` 必须包含 `MacOSX`。在签名 `.app` 之前，NSH 会用本次打包的签名身份（`--sign`；未签名的包不签扩展）由内向外签名每个扩展：先无 entitlements 签名 `Contents/Frameworks/` 下的 `.framework` 和 `.dylib`，再带扩展自身的 entitlements 签名 `.appex`。
 
 ### 签名、公证与分发
 
@@ -546,7 +594,7 @@ nsh package --target macos --arch universal
 | `id` | `CFBundleIdentifier` | 也决定应用[存储](../modules/nsh.md#storage)的位置；保持不变。 |
 | `name` | `.app` 名称和 `CFBundleName` | |
 | `version`、`build` | `CFBundleShortVersionString`、`CFBundleVersion` | `version` 必须是 semver，并且要递增才能[自我更新](./app-updates.md)。 |
-| `icon`（或 `icon.macos`） | `AppIcon.icns` | macOS 图标的图案内缩在透明画布上（[图标](./packaging.md#icons)）。 |
+| `icon`（或 `icon.macos`） | `AppIcon.icns`，使用 Icon Composer 时为 `Assets.car` 和 `.icns` | macOS 图标的图案内缩在透明画布上（[图标](./packaging.md#icons)）。 |
 | `macos.infoPlist` | `Info.plist` 键 | 用途说明和其他键（[Info.plist 键](./packaging.md#infoplist-keys-and-entitlements)）。 |
 | `macos.entitlements` | 应用的 entitlements | 与 Hardened Runtime 一起签入应用；添加应用需要的例外项，如访问摄像头。 |
 | `macos.infoPlist` 中的 `LSMinimumSystemVersion` | 能打开应用的最低 macOS 版本 | 默认 macOS 14（[最低系统版本](./packaging.md#minimum-system-version)）。 |
@@ -559,7 +607,7 @@ nsh package --target macos --arch universal \
   --sign "Developer ID Application: Example Inc (ABCDE12345)"
 ```
 
-这会写出 `.nsh/out/<Name>.app`。有证书时，NSH 先签名内嵌的 framework 和扩展，再签名应用，并按公证的要求启用 Hardened Runtime（`--options runtime`）和安全时间戳（`--timestamp`），最后用 `codesign --verify --deep --strict` 验证结果。`--arch universal` 能同时在 Apple 芯片和 Intel Mac 上运行（Rust 应用需要 `rustup target add x86_64-apple-darwin`）；省略它则只面向本机的处理器。不带 `--sign` 时应用使用 ad hoc 签名，能在构建它的 Mac 上运行，但在其他 Mac 上会被 Gatekeeper 拦下。
+这会写出 `.nsh/out/<Name>.app`。有证书时，NSH 先签名内嵌的 framework 和扩展，再签名应用，并按公证的要求启用 Hardened Runtime（`--options runtime`）和安全时间戳（`--timestamp`），最后用 `codesign --verify --deep --strict` 验证结果。`--arch universal` 能同时在 Apple 芯片和 Intel Mac 上运行（Rust 应用需要 `rustup target add x86_64-apple-darwin`）；省略它则只面向本机的处理器。不带 `--sign` 时应用不签名，`--sign -` 时用 ad hoc 签名，两者都能在构建它的 Mac 上运行，但在其他 Mac 上会被 Gatekeeper 拦下。
 
 #### 公证并装订
 
@@ -598,7 +646,7 @@ nsh update-manifest *.tar.gz --notes CHANGES.md --key keys/update.secret
 |---|---|
 | `codesign` 找不到签名身份 | 证书不在构建使用的钥匙串中，或缺少私钥：导入连同私钥一起导出的 `.p12`。 |
 | 在 CI 上签名时出现 `errSecInternalComponent` | 钥匙串已锁定：解锁它（`security unlock-keychain`），并允许 `codesign` 使用该密钥（`security set-key-partition-list`）。 |
-| 公证 `Invalid`：未使用有效的 Developer ID 证书签名 | 应用使用了 ad hoc 签名或 Apple Development 证书：用 `--sign "Developer ID Application: …"` 打包。 |
+| 公证 `Invalid`：未使用有效的 Developer ID 证书签名 | 应用未签名、使用了 ad hoc 签名或 Apple Development 证书：用 `--sign "Developer ID Application: …"` 打包。 |
 | 公证 `Invalid`：签名不包含安全时间戳 | 通过会自动添加时间戳的 `nsh package --sign` 签名；不要在不带 `--timestamp` 的情况下手动重新签名。 |
 | 下载后提示“Notes 已损坏，无法打开” | 归档丢失了签名（用会丢弃属性的工具压缩，或签名后被修改）：装订之后用 `ditto` 或 `tar` 归档。 |
 | 公证成功了 Gatekeeper 仍然警告 | 票据没有装订而 Mac 处于离线状态，或下载的应用不是经过公证的那个：先装订，再重新归档。 |
@@ -724,7 +772,11 @@ nsh package --target linux --format rpm
 在目录和归档之外写出 `.nsh/out/<name>_<version>_<arch>.deb`（Debian、Ubuntu）或 `.nsh/out/<name>-<version>-1.<arch>.rpm`
 （Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
 `1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
-`/usr/share` 下。包依赖 GTK 4 和 WebKitGTK 6.0（`libgtk-4-1`、`libwebkitgtk-6.0-4`；`gtk4`、`webkitgtk6.0`），包管理器会一并安装：
+`/usr/share` 下。包依赖 GTK 4.14 或更高版本（`libgtk-4-1`；`gtk4`）和运行器所需的 glibc（`libc6`；`glibc`）；应用可能创建 Web 视图，或它的 `nsh.json` 授予了
+[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0：`.deb` 依赖 `libwebkitgtk-6.0-4`，
+`.rpm` 依赖库文件 `libwebkitgtk-6.0.so.4`，因为它的包在 Fedora 和 openSUSE 上名称不同。包管理器会一并安装它们。
+如果 TSX 应用没有声明 capabilities，而第一个 Web 视图可能随 [OTA 更新](./ota-updates.md)到来，请在
+[`nsh.json` 的 `features`](./project-structure.md#nshjson) 中写上 `"webview"`：
 
 ```sh
 sudo apt install ./counter_1.0.0_amd64.deb
@@ -771,12 +823,13 @@ nsh package --target linux
 
 #### 分发
 
-把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4、Pango 和 WebKitGTK 6.0：
+把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4 和 Pango，显示 Web 视图还需要 WebKitGTK 6.0：
 
 | 发行版 | 安装 |
 |---|---|
 | Debian、Ubuntu | `sudo apt install libgtk-4-1 libwebkitgtk-6.0-4` |
 | Fedora | `sudo dnf install gtk4 webkitgtk6.0` |
+| openSUSE | `sudo zypper install gtk4 libwebkitgtk-6_0-4` |
 | Arch | `sudo pacman -S gtk4 webkitgtk-6.0` |
 
 为单个用户安装分四步，可以由安装脚本完成：把目录解压到一个固定的位置，把可执行文件链接到 `PATH` 上，再把桌面条目和图标复制到桌面环境查找它们的位置。
@@ -802,7 +855,7 @@ nsh update-manifest *.tar.gz *.zip --notes CHANGES.md --key keys/update.secret
 | 问题 | 处理方法 |
 |---|---|
 | `error while loading shared libraries: libgtk-4.so.1`（或 `libwebkitgtk-6.0.so.4`） | 安装上文列出的运行时库。 |
-| `version 'GLIBC_2.39' not found` | 应用在比用户更新的发行版上打包：换一个较旧的发行版打包。 |
+| `version 'GLIBC_2.41' not found` | 应用在比用户更新的发行版上打包：换一个较旧的发行版打包。 |
 | 应用没有出现在启动器中 | 桌面条目不在 `~/.local/share/applications` 中，或它的 `Exec` 找不到可执行文件：把可执行文件链接到 `PATH` 上。 |
 | 启动器显示通用图标，或应用运行时出现第二个图标 | 图标不在图标主题目录中，或桌面条目被改了名：保持文件名为 `<id>.desktop`，`StartupWMClass` 与它对应。 |
 | `exec format error` | 归档是为另一种处理器构建的：在 `x86_64` 和 `aarch64` 上分别打包。 |
@@ -866,7 +919,7 @@ nsh package --target windows
 .nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
 ```
 
-安装程序不需要管理员权限：它为当前用户安装到 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式和可用于卸载的“已安装的应用”条目，并在原位升级已安装的副本（会先关闭应用）。无论升级还是卸载，都不会动应用的数据。详情见[打包：Windows](./packaging.md#windows)。
+安装程序不需要管理员权限：它为当前用户安装到 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式和可用于卸载的“已安装的应用”条目，并在原位升级已安装的副本（会先关闭应用）。无论升级还是卸载，应用的数据都会保留，只有 `nsh.json` `windows.removeOnUninstall` 列出的路径会被卸载程序删掉。详情见[打包：Windows](./packaging.md#windows)。
 
 #### 签名
 
@@ -1047,7 +1100,7 @@ NSH 根据 `nsh.json` 其他键设置的键、以及打包后的应用所依赖�
 | `CFBundleShortVersionString`、`CFBundleVersion` | `version`、`build` |
 | `CFBundleURLTypes` | `schemes` |
 | `CFBundleDocumentTypes` | `fileTypes`（见[打开文件](../modules/nsh-desktop.md#打开文件)） |
-| iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon` |
+| iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon`；iOS 上还有 `ios/Assets.xcassets`（[备用图标](#ios-资源与备用图标)） |
 | iOS：`UIUserInterfaceStyle` | `appearance` |
 | iOS：`UIStatusBarStyle`、`UIStatusBarHidden` | `statusBar` |
 | iOS：`UILaunchScreen`（设置了 `ios.launchScreen` 时） | `ios.launchScreen`（[启动画面](#启动画面)） |
@@ -1061,7 +1114,7 @@ entitlements：
   且值在其范围内（描述文件把 Associated Domains 授予为 `*`，把钥匙串分组授予为 `TEAMID.*`）；否则 `nsh package` 停下并指出是哪一项，
   这时为应用的标识符启用对应的 capability，再重新下载描述文件。
 - **iOS 模拟器**包直接用应用写的 entitlements 签名。
-- **macOS** 包用应用的 entitlements 签名（默认 ad hoc，传入 `--sign <identity>` 时启用 Hardened Runtime）。带
+- **macOS** 包在传入 `--sign <identity>` 时用应用的 entitlements 签名（启用 Hardened Runtime；`-` 为 ad hoc）；不传 `--sign` 时不签名，entitlements 写在应用旁边。带
   `com.apple.developer.*` entitlements 或钥匙串分组的应用，macOS 只在授予它们的描述文件下启动：用 `--profile <file.provisionprofile>` 传入该描述文件，`nsh package` 会把它嵌入为 `Contents/embedded.provisionprofile`，将这些 entitlements 与它核对，并以其中的身份为应用签名（不传时只对这些项给出警告）。Mac App Store 安装包总是需要描述文件（见 [Mac App Store](#the-mac-app-store)）。
 
 ### 其他语言的 Info.plist 文字
@@ -1162,7 +1215,8 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
 
 ## 图标
 
-在 `nsh.json` 中（`"icon": "icon.png"`）或通过 `--icon` 提供一张正方形 PNG，最好是 1024×1024：
+在 `nsh.json` 中（`"icon": "icon.png"`）或通过 `--icon` 提供一张正方形 PNG（最好是 1024×1024）或 SVG。
+打包时，NSH 保持 SVG 的宽高比，将它居中绘制到 1024×1024 的 PNG 上，再生成各平台的图标资源：
 
 - **iOS：** 由 Xcode 的 `actool` 编译进应用的资源目录（`Assets.car`），iOS 所需的各种尺寸都由它生成。
 - **Android：** 缩放到 192×192，用作启动器图标（`mipmap-xxxhdpi`）；也可以用自适应图标，见下文。
@@ -1171,7 +1225,7 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
 - **Windows：** 缩放为 16 到 64 像素以及 256 像素，作为图标嵌入可执行文件，窗口、资源管理器和任务栏都会显示它；同时写到 bundle 旁的 `nsh\icon.ico`，通知会显示它。在 macOS 或 Linux 上打包时，可执行文件在资源管理器里保持默认图标，窗口和任务栏显示 `icon.ico`。`nsh run --target windows` 和 `nsh test --target windows` 也会显示它。
 - **Web：** 缩放为 32 像素（favicon）、180 像素（`apple-touch-icon`）以及 192 和 512 像素（Web 应用清单）。
 
-各平台绘制图标的方式不同：macOS 的图案在透明画布上内缩（1024 像素中占 824），Windows、Linux 和 Android 则铺满画布。给 `icon` 一个对象，即可为每个平台使用各自的 PNG；键为 `macos`、`windows`、`linux`、`ios`、`android` 和 `web`，未列出的平台显示系统默认图标：
+各平台绘制图标的方式不同：macOS 的图案在透明画布上内缩（1024 像素中占 824），Windows、Linux 和 Android 则铺满画布。给 `icon` 一个对象，即可为每个平台使用不同的图像；键为 `macos`、`windows`、`linux`、`ios`、`android` 和 `web`，未列出的平台显示系统默认图标：
 
 ```json
 {
@@ -1182,6 +1236,48 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
   }
 }
 ```
+
+打包 iOS 和 macOS 应用时，可以直接指定 Icon Composer 的 `.icon` 目录，保留图层和不同外观。
+`nsh package` 使用 Xcode 26 或更高版本把图标编译进 `Assets.car`，同时生成旧系统使用的图标。
+iOS 的启动屏资源会编译进同一份 `Assets.car`。
+
+`nsh run` 和 `nsh test` 也会使用这份图标。macOS 开发宿主加载 Xcode 生成的 `.icns`。
+后台运行时没有程序坞图标，测试时可用 `nsh test --target macos --foreground` 在前台查看。
+iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的图标。如果编译失败，CLI 会发出警告，开发宿主保留默认图标。
+
+```json
+{ "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }
+```
+
+### iOS 资源与备用图标
+
+应用自己的 iOS 资源目录放在 `nsh.json` 旁的 `ios/Assets.xcassets` 文件夹里。打包和 iOS 开发宿主会把它和应用的图标、启动画面一起编译进 `Assets.car`。
+
+其中每个图标集（`.appiconset`）都是一个备用图标，名字就是图标集的名字，供允许用户更换图标的应用使用：
+
+```text
+nsh.json
+icon.png
+ios/Assets.xcassets/
+  Sunset.appiconset/
+    Contents.json
+    sunset.png
+```
+
+`Contents.json` 指定一张 1024×1024 的 PNG，Xcode 由它生成各种尺寸：
+
+```json
+{
+  "images": [
+    { "filename": "sunset.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+```
+
+Rust 代码（[nshm](./nshm.md) 或应用自己的代码）调用 `UIApplication` 的 `setAlternateIconName` 更换图标，这里传 `"Sunset"`；传 `nil` 恢复应用自己的图标。应用自己的图标仍由 `icon` 指定，有备用图标时必须设置它。`AppIcon`（或 `.icon` 文档的名字）、`LaunchBackground` 和 `LaunchImage` 这几个名字留给 NSH 根据 `icon` 和 `ios.launchScreen` 写入的资源。
+
+### Android 自适应图标
 
 `icon.android` 也可以是自适应图标，启动器会把它的各层裁成自己的形状（圆形、圆角方形等）。每层 108×108dp，中间 72×72dp 显示在遮罩内，四周各 18dp 留给启动器做视觉效果。图案放在中心直径 66dp 的圆内：约为宽度的 61%，432 像素的图层上是 264 像素。
 
@@ -1207,6 +1303,43 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
 
 没有图标时，系统显示默认图标。
 
+## 附带程序和其他文件
+
+桌面应用如果带有附带程序（例如语言服务器或本地服务），在 `nsh.json` 的 `assets` 中列出：即应用在导入的文件之外还要发布的
+文件和目录，路径相对于 `nsh.json`。只有某个平台的包需要的文件，写在 `macos`、`windows` 或 `linux` 中：
+
+```json
+{
+  "assets": ["worker/locales"],
+  "macos": { "assets": ["worker/macos"] },
+  "windows": { "assets": ["worker/windows"] },
+  "linux": { "assets": ["worker/linux"] }
+}
+```
+
+启动程序由应用的代码完成，用 `asset:/` URL 指定它：
+
+```tsx
+import process from "process";
+
+const program = process.platform === "windows" ? "worker.exe" : "worker";
+const worker = process.spawn(`asset:/worker/${process.platform}/${program}`);
+```
+
+应用可以直接运行自己发布的程序，不需要声明[能力](./sandbox-and-capabilities.md)。
+
+请在 `nsh package` 之前构建好这些文件。它会把它们和应用的其他资源一起复制，并保持目录结构，因此程序可以按相对位置找到
+自己的动态库和数据；压缩包、安装包和[更新](./app-updates.md)包里都有这些文件。路径指向应用目录之外或不存在时，打包会停止；空目录不会放进包里。
+[OTA 更新](./ota-updates.md)沿用已安装应用中的这些文件，修改它们需要新的应用构建。
+
+`asset:/` URL 指定文件时不必关心它在包里的位置，参数中也可以使用（[进程](../modules/standard-modules.md#进程)）。Rust crate 用
+[`registry.assets(assets!())`](./images-and-assets.md) 发布自己 `assets/` 目录中的文件，地址以 `asset:/@<package>/` 开头。
+
+在 macOS 上，这些文件位于 `Contents/Resources/nsh/assets/`。使用 `--sign` 时，`nsh package` 会在签名应用之前，先为其中的
+每个程序、动态库、framework 和附带应用签名（包括 crate 发布的），并按公证的要求启用 Hardened Runtime。每个文件保留它原有
+签名中的 entitlements，因此需要 entitlements 的程序（例如 JavaScript 运行时）请先带着它们签名。对于[未签名的包](#未签名的包)，
+请自行在签名应用之前为它们签名。
+
 ## 启动画面
 
 从点下图标到应用画出第一帧，iOS 显示应用的启动画面：`nsh.json` 没给时，是系统在应用外观下的背景色。`ios.launchScreen` 设置它的颜色和屏幕中央的一张图，浅色、深色外观可以共用一个，也可以各给一个：
@@ -1224,6 +1357,8 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
 
 - `background` 是 `#rrggbb` 或 `#rrggbbaa`，或带 `light` 和 `dark` 的对象。
 - `image` 是相对 `nsh.json` 的 PNG，或带 `light` 和 `dark` 的对象。它按 3 倍屏绘制：系统按像素尺寸的三分之一显示，所以 288×288 的 PNG 是 96×96 点，居中。
+
+iOS 和 Android 都要求对象同时提供 `light` 和 `dark`。如果有多余的键，NSH 会发出警告，只忽略多余的键。若任一值缺失或无效，NSH 会在警告中指出具体字段，并跳过这一对值。
 
 两者和图标一起编译进应用的资源目录，并写进 `UILaunchScreen`，应用就不再在 `ios.infoPlist` 里设置它。启动画面与应用第一帧一致（同样的背景、同一张图在同一位置）时，启动看起来没有跳变。系统显示哪一套由 `appearance` 决定。
 
@@ -1281,6 +1416,9 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 打包后的应用把它的警告、错误以及 `console.log` 和 `console.info` 日志写入平台日志：macOS 和 iOS 上是统一日志，以应用的 id 为子系统（“控制台”
 应用，或 `log stream --predicate 'subsystem == "com.example.notes"'`），Android 上是 logcat，Windows 上是调试器输出，Linux
 上是标准错误，Web 上是浏览器控制台。参见[打包应用的日志](./dev-server-and-debugging.md#a-packaged-apps-logs)。
+
+除 Web 外，TSX 应用代码的报错以 bundle 中的位置写入日志。`nsh package` 会在包旁边写出 `<Name>-<target>.map`，用它可以换成源码位置；
+请随每个发布版本保存一份（[打包应用的报错](./dev-server-and-debugging.md#errors-from-a-packaged-app)）。
 
 ## 查找运行时
 

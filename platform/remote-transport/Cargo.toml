@@ -25,34 +25,43 @@ publish.workspace = true
 [features]
 default = []
 host = ["dep:maka-host-runtime", "dep:tokio-util", "dep:tracing"]
+server-api-client = ["dep:hyper", "dep:hyper-util", "dep:reqwest", "dep:tracing"]
 relay-server = [
-    "iroh-relay/server", "dep:axum", "dep:flate2", "dep:futures-util", "dep:hyper", "dep:hyper-util",
-    "dep:maka-event-log", "dep:netdev", "dep:rcgen", "dep:reqwest", "dep:rusqlite", "dep:socket2",
-    "dep:serde", "dep:serde_json", "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
+    "server-api-client", "hyper/server", "hyper-util/service",
+    "reqwest/json", "reqwest/rustls", "reqwest/http2", "reqwest/gzip", "reqwest/brotli", "reqwest/deflate", "reqwest/socks",
+    "iroh-relay/server", "dep:axum", "dep:flate2",
+    "dep:maka-event-log", "dep:netdev", "dep:rcgen", "dep:rusqlite", "dep:socket2",
+    "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
 ]
 
 [dependencies]
+log = "0.4.35"
 flate2 = { version = "1.1.11", optional = true }
-futures-util = { workspace = true, optional = true }
+futures-util.workspace = true
 axum = { version = "=0.8.9", default-features = false, features = ["json"], optional = true }
-hyper = { version = "1.13.0", features = ["server", "http1"], optional = true }
-hyper-util = { version = "0.1.21", features = ["service", "tokio"], optional = true }
+hyper = { version = "1.13.1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1.22", features = ["tokio"], optional = true }
 maka-event-log = { workspace = true, optional = true }
 netdev = { version = "0.48.1", optional = true }
-socket2 = { version = "0.6.5", optional = true }
-reqwest = { workspace = true, features = ["json"], optional = true }
+socket2 = { version = "0.6.7", optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"], optional = true }
 rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
 uuid = { workspace = true, optional = true }
 hex.workspace = true
 httparse = "1.10.1"
-iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "portmapper", "unstable-net-report"] }
-iroh-relay = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "portmapper", "unstable-net-report"] }
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier"] }
 maka-host-runtime = { workspace = true, optional = true }
 maka-remote-pairing.workspace = true
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"], optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+maka-room-media.workspace = true
+maka-room-runtime.workspace = true
+bytes = "1.12.2"
+async-channel = "2.5.0"
+n0-error = "1.0.3"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"], optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2.workspace = true
 subtle = { version = "2.6.1", optional = true }
 tempfile = { workspace = true, optional = true }
@@ -68,15 +77,12 @@ x509-parser = { version = "0.18.1", default-features = false }
 
 # The optional sendmsg_x/recvmsg_x path is desktop-only, not an iOS app API.
 [target.'cfg(target_os = "macos")'.dependencies]
-iroh = { version = "=1.6.0", default-features = false, features = ["fast-apple-datapath"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["fast-apple-datapath"] }
 
 [dev-dependencies]
-futures-util.workspace = true
-log = "0.4.35"
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 maka-event-log.workspace = true
 maka-packages.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
 

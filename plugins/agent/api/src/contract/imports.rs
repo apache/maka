@@ -40,12 +40,24 @@ pub enum ImportLocation {
         #[schemars(length(min = 1))]
         database: String,
     },
+    Antigravity {
+        #[schemars(length(min = 1))]
+        path: String,
+    },
+    DeepseekHarness {
+        #[schemars(length(min = 1))]
+        path: String,
+    },
 }
 impl ImportLocation {
     /// The directory the source is read from, as the caller named it.
     pub fn path(&self) -> &str {
         match self {
-            Self::Codex { path } | Self::ClaudeCode { path } | Self::OpenCode { path, .. } => path,
+            Self::Codex { path }
+            | Self::ClaudeCode { path }
+            | Self::OpenCode { path, .. }
+            | Self::Antigravity { path }
+            | Self::DeepseekHarness { path } => path,
         }
     }
 }
@@ -91,6 +103,8 @@ pub struct ImportSelection {
 #[schemars(rename = "AgentImportQuery")]
 pub struct ImportQuery {
     pub text: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub include_archived: bool,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub cursor: Option<String>,
@@ -107,6 +121,8 @@ pub struct ImportEntry {
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
     pub updated_at: Option<u64>,
     pub archived: bool,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub imported_session_id: Option<String>,
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -139,6 +155,8 @@ pub struct ImportPreview {
     pub records: u64,
     pub bytes: u64,
     pub incomplete_tail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attachments_unavailable: bool,
     #[schemars(length(max = 8))]
     pub items: Vec<ImportPreviewItem>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
@@ -186,6 +204,8 @@ pub enum ImportsPage {
     },
     Catalog {
         source: ImportSourceRef,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        archive_status_unknown: bool,
         #[schemars(length(max = 16))]
         entries: Vec<ImportEntry>,
         #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
@@ -201,8 +221,14 @@ pub enum ImportsPage {
         next: Option<String>,
     },
     Changed,
-    Unavailable,
-    Invalid,
+    Unavailable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    Invalid {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(

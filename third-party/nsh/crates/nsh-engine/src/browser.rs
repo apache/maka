@@ -84,7 +84,7 @@ pub trait Host {
     /// Attach the core before the browser imports the entry module.
     fn initialize(&self, services: Services) -> Result<(), String>;
     /// Take operations queued by completed JavaScript calls.
-    fn take_ops(&self, out: &mut Vec<Op>);
+    fn take_ops(&self) -> nsh_core::TakenOps;
     /// Deliver a native input event.
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload);
     /// Deliver typed Rust results, component events and render requests.
@@ -104,12 +104,21 @@ pub trait Host {
     fn run_posted(&self);
     /// Whether callbacks remain queued.
     fn has_posted(&self) -> bool;
+    /// Whether JS committed ops nothing has taken yet ([`Host::take_ops`]):
+    /// what a callback queued while the platform applied a batch.
+    fn has_pending_ops(&self) -> bool {
+        false
+    }
     /// Update the device environment.
     fn set_environment(&self, environment: &Environment);
     /// Update what the user last gave the surface input with
     /// (`inputModality()`). A host without that accessor ignores it.
     fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
         let _ = modality;
+    }
+    /// Update the appearance the app asked for (`set_color_scheme` in Rust).
+    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        let _ = appearance;
     }
     /// Update design tokens.
     fn set_tokens(&self, tokens: Arc<Tokens>);
@@ -158,7 +167,7 @@ pub trait Host {
     fn stop(&self, reason: String);
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static NEXT: RefCell<Option<Rc<dyn Host>>> = RefCell::new(None);
 }
 
@@ -224,8 +233,14 @@ impl Script {
         system: SystemConfig,
     ) -> Option<(Self, u128)> {
         let result: Result<(Self, u128), String> = (|| {
-            if matches!(bundle.code, BundleCode::Bytecode(_)) {
-                return Err("the browser JavaScript host cannot execute QuickJS bytecode".into());
+            if matches!(
+                bundle.code,
+                BundleCode::Bytecode(_) | BundleCode::PluginSource { .. }
+            ) {
+                return Err(
+                    "the browser JavaScript host cannot execute QuickJS bytecode or plugin source"
+                        .into(),
+                );
             }
             let host = NEXT
                 .with(|slot| slot.borrow_mut().take())
@@ -241,6 +256,7 @@ impl Script {
             .with_refuse_connections(system.refuse_connections)
             .with_filesystem(system.filesystem)
             .with_app_url(system.app_url)
+            .with_media_session(system.media_session)
             .with_base_url(bundle.base_url.clone())
             .with_os(environment.os)
             .with_clipboard_images(environment.clipboard_images);
@@ -307,20 +323,29 @@ impl Script {
     pub(crate) fn host_event(&self, name: &str, data: nsh_core::JsonValue) {
         self.0.host_event(name, data);
     }
+
+    pub(crate) fn deliver_space_message(&self, _: &nsh_core::JsonValue) {}
+
+    pub(crate) fn deliver_space_binary(&self, _: &[u8]) {}
+
+    pub(crate) fn notify_ready(&self) {}
     pub(crate) fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
         self.0.host_reply(id, result);
     }
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.0.animations_finished(finished);
     }
-    pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
-        self.0.take_ops(out);
+    pub(crate) fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+        crate::append_taken(out, runs, self.0.take_ops());
     }
     pub(crate) fn run_posted(&self) {
         self.0.run_posted();
     }
     pub(crate) fn has_posted(&self) -> bool {
         self.0.has_posted()
+    }
+    pub(crate) fn has_pending_ops(&self) -> bool {
+        self.0.has_pending_ops()
     }
     // Browser timers and promise jobs run in the browser event loop, except
     // those of a realm on a manual clock, which the host keeps.
@@ -351,6 +376,9 @@ impl Script {
     pub(crate) fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
         self.0.set_input_modality(modality);
     }
+    pub(crate) fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        self.0.set_appearance(appearance);
+    }
     pub(crate) fn set_tokens(&self, value: Arc<Tokens>) {
         self.0.set_tokens(value);
     }
@@ -378,6 +406,9 @@ impl Script {
     }
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)
+    }
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        0
     }
     pub(crate) fn fatal(&self) -> Option<String> {
         self.0.fatal()

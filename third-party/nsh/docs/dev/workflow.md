@@ -32,6 +32,10 @@ Details and examples: "Commits and pull requests" in `CONTRIBUTING.md`.
   for documentation"). A review by someone with access checks it: a core change without its record is not approved.
 - A PR review presents, in order: the PR's purpose (the problem and the scope of the changes), whether the requirement
   and approach are reasonable, then concrete findings, the validation performed and its limits.
+- A PR that adds public API is reviewed against `api-naming.md` "The shape comes first" item by item before its
+  implementation: whether it is needed, its new names, the sibling's vocabulary, its one-sentence description and its
+  references. A maintainer confirms the shape before the PR is approved, also for external contributors; matching the
+  shape proposed in the issue, passing tests and a green CI are not reasons to approve it.
 - **Scope comes first.** NSH stays a lightweight GUI framework, not an all-in-one platform. Fixes, performance,
   refinements of existing behavior and options of an existing component that are common in its domain are welcome;
   a new feature an app can build in Rust (its own crate, native components, platform APIs) or with existing APIs,
@@ -46,7 +50,10 @@ After publishing a patch release from `release/x.y`, check the workspace
 versions on `main`. If either is older than the release, raise it to at least
 the released version through a PR to `main` in the same release run. Update the
 workspace versions and local NSH dependency requirements in `Cargo.toml` and
-`crates/gpui/Cargo.toml`, keeping any newer version on `main`. Refresh the
+`crates/gpui/Cargo.toml`, keeping any newer version on `main`. The NSH crates
+require each other at the exact version (`=x.y.z`), so an app on one release
+never mixes in crates from a newer patch; bump these requirements with the
+workspace version. Refresh the
 lockfiles at the root, in `crates/gpui`, and in `examples/embed-gpui` with
 `cargo update --workspace` in each directory.
 
@@ -78,15 +85,25 @@ has queued or running. The jobs that build (all but `CI paths`) are debounced: t
 followed by another within that time cancels the first run before it starts. Each workflow's concurrency group is
 the pull request's number, or the ref for pushes and queue runs (`github.event.pull_request.number || github.ref`):
 a merged pull request's `closed` event carries the base branch as its ref, so a group of the ref alone would cancel
-`main`'s run of the merge commit. Groups cancel in progress (Website's pushes to `main` queue instead: each one
-deploys).
+`main`'s run of the merge commit. Pull requests' and queue runs cancel the ones in progress; `main`'s do not: with
+hours of queue each scheduled run cancelled the last before it saved its cache.
+One job per system does all its workflow has to do there (Linux's and Windows' `check`): lints, unit tests and the tests
+in windows run one after another with the command line `cargo test` linked. Jobs side by side each set up the machine
+and built NSH's crates again, 3 to 7 minutes a job, while the runners they took were what everyone waited for. The steps
+that were jobs of their own run `if: !cancelled()`, so a failing lint does not hide a failing window test. The job takes
+about as long as the longest one (Rust application's `web`). Core, Compat and Windows' gnullvm tests build with
+`CARGO_PROFILE_DEV_OPT_LEVEL=1`, since their tests run longer than they compile; debug assertions and overflow checks
+stay on.
 CI builds with huacnlee/cargo, as developers do: `.github/actions/cargo` installs a pinned release after the toolchain
 and caches the dependencies' builds (`~/.cargo/targets/shared-deps`) with the registry, one cache per job, saved by
-`main` and restored by pull requests. It builds without incremental state or debug info and ignores the toolchain
-file's mobile targets (`RUSTUP_TOOLCHAIN=stable`) except in the release. Files a crate reads from outside its
-directory (`include_bytes!`, test fixtures) go into its workflows' `files` in `paths.py`. Some checks run on
-self-hosted runners (a job's `runs-on` says where); so do the release and the crates' publication, with GitHub's
-runners as their fallback (`docs/dev/tooling.md` "Runners").
+`main` and restored by pull requests. GitHub keeps 10 GB of caches for the repository and drops the least recently used
+past that, within hours when they exceed it: only the jobs most pull requests run have one (not GPUI's, Package's or
+Examples'), and `main` starts a new one when a file in its key (`lockfiles`) changes instead of adding to the last. A job
+whose workflow sets a profile lists that workflow there too. It builds without incremental state or debug info and
+ignores the toolchain file's mobile targets (`RUSTUP_TOOLCHAIN=stable`) except in the release. Files a crate reads from
+outside its directory (`include_bytes!`, test fixtures) go into its workflows' `files` in `paths.py`. Some checks run on
+self-hosted runners (a job's `runs-on` says where); so do the release and the crates' publication, with GitHub's runners
+as their fallback (`docs/dev/tooling.md` "Runners").
 
 ## Parallel agents
 

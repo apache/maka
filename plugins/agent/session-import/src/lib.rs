@@ -20,9 +20,11 @@
 //! External conversation formats. Source discovery and conversion belong to this
 //! plugin, not the Host's execution or canonical event authority.
 pub mod access;
+pub mod antigravity;
 pub mod catalog;
 pub mod claude;
 pub mod codex;
+mod deepseek_harness;
 pub mod exact;
 mod jsonl;
 pub mod opencode;

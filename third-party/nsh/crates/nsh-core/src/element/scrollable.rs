@@ -8,7 +8,8 @@ use super::{
     host,
 };
 use crate::{
-    EdgeInsets, EventKind, KeyboardDismissMode, KeyboardTaps, Prop, ScrollProp, SnapAlignment,
+    EdgeInsets, EventKind, FadingEdge, KeyboardDismissMode, KeyboardTaps, Prop, ScrollProp,
+    SnapAlignment,
     geometry::{Point, Points},
 };
 
@@ -119,6 +120,16 @@ pub trait Scrollable: Element {
         self
     }
 
+    /// A mouse wheel scrolls with momentum: a notch moves at once, a fast
+    /// run goes farther and coasts on (default no; the desktops; TS:
+    /// `wheelMomentum`).
+    fn wheel_momentum(mut self, on: impl IntoReactive<bool>) -> Self {
+        host::bind_prop(self.node(), on, |on| {
+            Prop::Scroll(ScrollProp::WheelMomentum(on))
+        });
+        self
+    }
+
     /// How far a mouse wheel's line scrolls (0, the default: the platform's
     /// own; the desktops; TS: `wheelLineHeight`).
     fn wheel_line_height(mut self, height: impl IntoReactive<Points>) -> Self {
@@ -145,6 +156,16 @@ pub trait Scrollable: Element {
         self
     }
 
+    /// How far the content fades out at the ends of the axis where more of
+    /// it lies beyond, the scroll indicator left whole (TS:
+    /// `fadingEdgeLength`). [`FadingEdge::both`] for both ends.
+    fn fading_edge_length(mut self, fade: impl IntoReactive<FadingEdge>) -> Self {
+        host::bind_prop(self.node(), fade, |fade| {
+            Prop::Scroll(ScrollProp::FadingEdge(fade))
+        });
+        self
+    }
+
     /// Where it starts (set once).
     fn content_offset(self, offset: Point<Points>) -> Self {
         self.set_scroll_prop(Prop::Scroll(ScrollProp::ContentOffset(offset)))
@@ -165,8 +186,8 @@ pub trait Scrollable: Element {
         self
     }
 
-    /// At most one `on_scroll` per `ms` milliseconds (default: every frame;
-    /// TS: `scrollEventThrottle`).
+    /// Throttles `on_scroll` within a scroll phase (milliseconds, TS:
+    /// `scrollEventThrottle`). Subscribed phase boundaries flush pending motion.
     fn event_throttle(mut self, ms: impl IntoReactive<f32>) -> Self {
         host::bind_prop(self.node(), ms, |ms| {
             Prop::Scroll(ScrollProp::EventThrottle(ms))
@@ -223,7 +244,7 @@ pub trait Scrollable: Element {
         self.listen_scroll(EventKind::Refresh, listener.into_listener(), events::unit)
     }
 
-    /// It moved (at most once per frame, [`Self::event_throttle`]).
+    /// It moved (coalesced within a scroll phase, [`Self::event_throttle`]).
     fn on_scroll<M>(self, listener: impl IntoListener<ScrollEvent, M>) -> Self {
         self.listen_scroll(EventKind::Scroll, listener.into_listener(), events::scroll)
     }

@@ -15,7 +15,8 @@
 //! - A primary click is `Activate`: the app's `onClick`, or, without one,
 //!   `ItemIsMenu` asks the panel to open the menu instead. The menu's items
 //!   are chosen through `Event(id, "clicked")` and reported as the menu bar's
-//!   are ([`crate::chrome::choose`]).
+//!   are ([`crate::chrome::choose`]). A panel asking `AboutToShow` for
+//!   the root gets its reply after the app's menu-open handler has run.
 //! - Before a click, a panel on Wayland hands over an XDG activation token
 //!   (`ProvideXdgActivationToken`): it is kept for the app's next window
 //!   activation ([`crate::window::give_activation_token`]), so a window the
@@ -41,6 +42,9 @@ use nsh_core::{
     desktop::{MenuItem, MenuRole, Tray},
 };
 
+mod handoff;
+
+use self::handoff::{AttemptId, BindingId, Handoff, Reconcile, Transition, service_name};
 use crate::surface::Surface;
 
 const ITEM_PATH: &str = "/StatusNotifierItem";
@@ -49,6 +53,7 @@ const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
+const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 /// The sizes the icon is sent at, in pixels: panels pick the nearest.
 const SIDES: [u32; 3] = [16, 24, 32];
 
@@ -138,23 +143,54 @@ struct Entry {
     action: Option<(u32, Option<MenuRole>)>,
 }
 
-/// The tray, while the app has one.
-struct Shown {
-    surface: Weak<Surface>,
+/// Requests for the same opening share one trip to the engine. Keep
+/// the invocations on the GTK thread, sending only the generation back.
+struct Opening {
+    generation: u64,
+    revision: u32,
+    requests: Vec<gio::DBusMethodInvocation>,
+}
+
+impl Opening {
+    fn reply(self, revision: u32) {
+        for request in self.requests {
+            let reply = show_reply(&request.method_name(), self.revision != revision);
+            request.return_value(Some(&reply));
+        }
+    }
+}
+
+/// One published D-Bus identity for the tray item. Rebinding on `ItemIsMenu`
+/// switches gives hosts such as Waybar 0.11.0 a fresh service name so they
+/// create a new proxy and re-read `ItemIsMenu` instead of ignoring a duplicate
+/// registration for the same name.
+struct Binding {
     bus: gio::DBusConnection,
+    /// Object registrations owned by this binding (non-empty when it owns a
+    /// private bus connection in a Flatpak sandbox).
     registrations: Vec<gio::RegistrationId>,
     /// The well-known name owned for the item; `None` when it goes by `bus`'s
     /// unique name ([`sandboxed`]), and `bus` is its own, closed with it.
     owner: Option<gio::OwnerId>,
-    /// Stops watching for the tray's watcher.
+    /// Stops watching for the tray's watcher for this binding.
     unwatch: Box<dyn FnOnce()>,
-    name: String,
+}
+
+/// The tray, while the app has one.
+struct Shown {
+    surface: Weak<Surface>,
+    /// Object registrations on the shared session bus when not sandboxed.
+    shared_registrations: Vec<gio::RegistrationId>,
+    /// Accepted and/or pending D-Bus bindings for this tray.
+    handoff: Handoff<Binding>,
     title: String,
     tooltip: String,
     /// The tray's title as text (`XAyatanaLabel`): the panel draws it right
     /// of the icon, in its own color.
     label: String,
     click: u32,
+    menu_open: u32,
+    opening: Option<Opening>,
     /// `IconPixmap`'s value: empty until the icon has loaded.
     pixmaps: Vec<(i32, i32, Vec<u8>)>,
     /// The loaded icon before painting, per side, if it is a template: it
@@ -166,22 +202,13 @@ struct Shown {
     /// Bumped by each `SetTray`: a late icon load of an earlier tray is
     /// dropped.
     generation: u64,
-    registration: Registration,
-}
-
-/// Where the item stands with the watcher. A pending attempt is forgotten when
-/// its watcher goes, so that watcher's late reply can't count.
-#[derive(Clone, Copy, PartialEq)]
-enum Registration {
-    Absent,
-    Pending(u64),
-    Accepted,
 }
 
 thread_local! {
     static TRAY: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ATTEMPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ATTEMPT: std::cell::Cell<AttemptId> = const { std::cell::Cell::new(0) };
+    static BINDING_ID: std::cell::Cell<BindingId> = const { std::cell::Cell::new(0) };
     static ON_LOST: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
@@ -190,7 +217,7 @@ pub fn tray_registered() -> bool {
     TRAY.with(|t| {
         t.borrow()
             .as_ref()
-            .is_some_and(|shown| shown.registration == Registration::Accepted)
+            .is_some_and(|shown| shown.handoff.is_registered())
     })
 }
 
@@ -200,53 +227,80 @@ pub fn on_tray_lost(callback: impl Fn() + 'static) {
     ON_LOST.with(|slot| *slot.borrow_mut() = Some(Box::new(callback)));
 }
 
-/// Starts a registration with a watcher that just appeared.
-fn begin_registration() -> Option<u64> {
-    let attempt = ATTEMPT.with(|a| {
+fn next_attempt() -> AttemptId {
+    ATTEMPT.with(|a| {
         a.set(a.get() + 1);
         a.get()
-    });
-    TRAY.with(|t| {
-        t.borrow_mut().as_mut().map(|shown| {
-            shown.registration = Registration::Pending(attempt);
-            attempt
-        })
     })
 }
 
-/// Records a watcher's answer, if `attempt` is still the one awaited.
-fn finish_registration(attempt: u64, accepted: bool) {
-    let refused = TRAY.with(|t| {
-        let mut tray = t.borrow_mut();
-        let Some(shown) = tray
-            .as_mut()
-            .filter(|shown| shown.registration == Registration::Pending(attempt))
-        else {
-            return false;
-        };
-        shown.registration = if accepted {
-            Registration::Accepted
-        } else {
-            Registration::Absent
-        };
-        !accepted
-    });
-    if refused {
+fn next_binding_id() -> BindingId {
+    BINDING_ID.with(|id| {
+        id.set(id.get() + 1);
+        id.get()
+    })
+}
+
+fn apply_transition(transition: Transition<Binding>) {
+    for binding in transition.retired {
+        retire_binding(binding);
+    }
+    if transition.lost {
         notify_lost();
     }
 }
 
-/// The watcher left the bus.
-fn withdraw_registration() {
-    let lost = TRAY.with(|t| {
-        t.borrow_mut().as_mut().is_some_and(|shown| {
-            shown.registration = Registration::Absent;
-            true
-        })
+/// Starts a registration for `binding` with the watcher at `watcher_owner`.
+fn begin_registration(binding: BindingId, watcher_owner: &str) -> Option<AttemptId> {
+    let attempt = next_attempt();
+    let (to_register, transition) = TRAY.with(|t| {
+        let mut tray = t.borrow_mut();
+        let Some(shown) = tray.as_mut() else {
+            return (
+                None,
+                Transition {
+                    retired: Vec::new(),
+                    lost: false,
+                },
+            );
+        };
+        let live_item_is_menu = shown.click == 0;
+        shown
+            .handoff
+            .watcher_appeared(binding, watcher_owner, attempt, live_item_is_menu)
     });
-    if lost {
-        notify_lost();
-    }
+    apply_transition(transition);
+    to_register
+}
+
+/// Records a watcher's answer, if `binding` and `attempt` are still awaited.
+fn finish_registration(binding: BindingId, attempt: AttemptId, accepted: bool) {
+    let transition = TRAY.with(|t| {
+        let mut tray = t.borrow_mut();
+        let Some(shown) = tray.as_mut() else {
+            return Transition {
+                retired: Vec::new(),
+                lost: false,
+            };
+        };
+        shown.handoff.finish_attempt(binding, attempt, accepted)
+    });
+    apply_transition(transition);
+}
+
+/// The watcher left the bus for `binding`.
+fn withdraw_registration(binding: BindingId) {
+    let transition = TRAY.with(|t| {
+        let mut tray = t.borrow_mut();
+        let Some(shown) = tray.as_mut() else {
+            return Transition {
+                retired: Vec::new(),
+                lost: false,
+            };
+        };
+        shown.handoff.watcher_vanished(binding)
+    });
+    apply_transition(transition);
 }
 
 fn notify_lost() {
@@ -267,38 +321,107 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         remove();
         return;
     };
+    struct Update {
+        item_is_menu: Option<bool>,
+        label: String,
+        revision: Option<u32>,
+        rebind: Option<(gio::DBusConnection, bool, bool)>,
+        retired: Option<Binding>,
+    }
+
     let (app_id, app_name) = crate::notifications::app();
     let mut entries = Some(number(&tray.menu));
-    let changed = TRAY.with(|t| {
+    let desired_item_is_menu = tray.click == 0;
+    let update = TRAY.with(|t| {
         let mut t = t.borrow_mut();
-        let Some(shown) = t.as_mut() else {
-            return false;
-        };
+        let shown = t.as_mut()?;
+        if !std::ptr::eq(shown.surface.as_ptr(), surface.as_ref())
+            && let Some(opening) = shown.opening.take()
+        {
+            opening.reply(shown.revision);
+        }
+        let previous_click = std::mem::replace(&mut shown.click, tray.click);
+        let click_kind_changed = (previous_click == 0) != desired_item_is_menu;
         shown.surface = std::rc::Rc::downgrade(surface);
+        shown.menu_open = tray.menu_open;
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
-        shown.click = tray.click;
-        shown.entries = entries.take().unwrap_or_default();
-        shown.revision += 1;
+        let previous = std::mem::replace(&mut shown.entries, entries.take().unwrap_or_default());
+        let revision = (!same_layout(&previous, &shown.entries)).then(|| {
+            shown.revision += 1;
+            shown.revision
+        });
         shown.generation = generation;
-        true
+        let (rebind, retired) = match shown.handoff.reconcile_item_is_menu(desired_item_is_menu) {
+            Reconcile::UpToDate { retired } => (None, retired),
+            Reconcile::NeedsRebind => {
+                let target = shown
+                    .handoff
+                    .any_binding()
+                    .map(|b| (b.bus.clone(), b.owner.is_none(), desired_item_is_menu));
+                (target, None)
+            }
+        };
+        let item_is_menu = (click_kind_changed || rebind.is_some()).then_some(desired_item_is_menu);
+        Some(Update {
+            item_is_menu,
+            label: shown.label.clone(),
+            revision,
+            rebind,
+            retired,
+        })
     });
-    if changed {
+    if let Some(update) = update {
+        if let Some(retired) = update.retired {
+            retire_binding(retired);
+        }
         emit(ITEM_PATH, ITEM_INTERFACE, "NewToolTip", None);
-        let label = TRAY.with(|t| t.borrow().as_ref().map(|s| s.label.clone()));
         emit(
             ITEM_PATH,
             ITEM_INTERFACE,
             "XAyatanaNewLabel",
-            Some((label.unwrap_or_default(), "").to_variant()),
+            Some((update.label, "").to_variant()),
         );
-        let revision = TRAY.with(|t| t.borrow().as_ref().map_or(0, |s| s.revision));
-        emit(
-            MENU_PATH,
-            MENU_INTERFACE,
-            "LayoutUpdated",
-            Some((revision, 0i32).to_variant()),
-        );
+        if let Some(item_is_menu) = update.item_is_menu {
+            emit(
+                ITEM_PATH,
+                PROPERTIES_INTERFACE,
+                "PropertiesChanged",
+                Some(item_is_menu_changed_args(item_is_menu)),
+            );
+        }
+        if let Some(revision) = update.revision {
+            emit(
+                MENU_PATH,
+                MENU_INTERFACE,
+                "LayoutUpdated",
+                Some((revision, 0i32).to_variant()),
+            );
+        }
+        if let Some((shared_bus, is_sandboxed, target_item_is_menu)) = update.rebind {
+            let fresh = if is_sandboxed {
+                create_sandbox_binding(generation)
+            } else {
+                bind_identity(&shared_bus, Vec::new(), generation, false)
+            };
+            if let Some((new_id, new_binding)) = fresh {
+                let retired = TRAY.with(|t| {
+                    let mut t = t.borrow_mut();
+                    let Some(shown) = t.as_mut() else {
+                        return Some(new_binding);
+                    };
+                    if shown.generation != generation {
+                        return Some(new_binding);
+                    }
+                    shown
+                        .handoff
+                        .install_refresh(new_id, new_binding, target_item_is_menu)
+                });
+                if let Some(retired) = retired {
+                    retire_binding(retired);
+                }
+            }
+        }
     } else {
         let bus = if sandboxed() {
             own_bus()
@@ -349,17 +472,7 @@ fn own_bus() -> Result<gio::DBusConnection, glib::Error> {
     )
 }
 
-/// Registers the item and its menu on `bus` and owns its name (or, in a
-/// sandbox, goes by `bus`'s unique name).
-fn publish(
-    bus: &gio::DBusConnection,
-    surface: &std::rc::Rc<Surface>,
-    tray: &Tray,
-    entries: Vec<Entry>,
-    generation: u64,
-    app_id: &str,
-    app_name: &str,
-) -> Option<Shown> {
+fn register_objects(bus: &gio::DBusConnection) -> Option<Vec<gio::RegistrationId>> {
     let info = gio::DBusNodeInfo::for_xml(XML).ok()?;
     let mut registrations = Vec::new();
     for (path, interface) in [(ITEM_PATH, ITEM_INTERFACE), (MENU_PATH, MENU_INTERFACE)] {
@@ -368,7 +481,12 @@ fn publish(
             .register_object(path, &interface)
             .method_call(|_, _, _, interface, method, params, invocation| {
                 let reply = match interface {
-                    Some(MENU_INTERFACE) => menu_call(method, &params),
+                    Some(MENU_INTERFACE) => {
+                        if opens_root(method, &params) && prepare_menu(&invocation) {
+                            return;
+                        }
+                        menu_call(method, &params)
+                    }
                     _ => item_call(method, &params),
                 };
                 invocation.return_value(reply.as_ref());
@@ -389,38 +507,121 @@ fn publish(
             }
         }
     }
+    Some(registrations)
+}
+
+fn bind_identity(
+    bus: &gio::DBusConnection,
+    registrations: Vec<gio::RegistrationId>,
+    generation: u64,
+    use_unique_name: bool,
+) -> Option<(BindingId, Binding)> {
+    let id = next_binding_id();
     // The name hosts know the item by; it disappears with the process (in a
     // sandbox, with the connection).
-    let (name, owner) = match sandboxed().then(|| bus.unique_name()).flatten() {
-        Some(unique) => (unique.to_string(), None),
-        None => {
-            let name = format!(
-                "org.kde.StatusNotifierItem-{}-{generation}",
-                std::process::id()
-            );
-            let owner = gio::bus_own_name_on_connection(
-                bus,
-                &name,
-                gio::BusNameOwnerFlags::NONE,
-                |_, _| {},
-                |_, name| log::warn!("nsh: lost the tray icon's bus name {name}"),
-            );
-            (name, Some(owner))
-        }
+    let (watched, owner) = if use_unique_name {
+        let Some(unique) = bus.unique_name() else {
+            registrations
+                .into_iter()
+                .for_each(|reg| drop(bus.unregister_object(reg)));
+            return None;
+        };
+        (unique.to_string(), None)
+    } else {
+        let name = service_name(std::process::id(), generation);
+        let owner = gio::bus_own_name_on_connection(
+            bus,
+            &name,
+            gio::BusNameOwnerFlags::NONE,
+            |_, _| {},
+            |_, name| log::warn!("nsh: lost the tray icon's bus name {name}"),
+        );
+        (name, Some(owner))
     };
     // Registers with every watcher that appears, the one there now first.
-    let watched = name.clone();
     let watcher = gio::bus_watch_name_on_connection(
         bus,
         WATCHER,
         gio::BusNameWatcherFlags::NONE,
-        move |bus, _, _| {
-            if let Some(attempt) = begin_registration() {
-                register(&bus, &watched, attempt);
+        move |bus, _, name_owner| {
+            if let Some(attempt) = begin_registration(id, name_owner) {
+                register(&bus, &watched, id, attempt);
             }
         },
-        |_, _| withdraw_registration(),
+        move |_, _| withdraw_registration(id),
     );
+    Some((
+        id,
+        Binding {
+            bus: bus.clone(),
+            registrations,
+            owner,
+            unwatch: Box::new(move || gio::bus_unwatch_name(watcher)),
+        },
+    ))
+}
+
+fn create_sandbox_binding(generation: u64) -> Option<(BindingId, Binding)> {
+    let bus = match own_bus() {
+        Ok(bus) => bus,
+        Err(e) => {
+            log::warn!("nsh: no session bus for the tray icon refresh: {e}");
+            return None;
+        }
+    };
+    let Some(registrations) = register_objects(&bus) else {
+        bus.close(gio::Cancellable::NONE, |_| {});
+        return None;
+    };
+    let Some(bound) = bind_identity(&bus, registrations, generation, true) else {
+        bus.close(gio::Cancellable::NONE, |_| {});
+        return None;
+    };
+    Some(bound)
+}
+
+fn retire_binding(binding: Binding) {
+    for id in binding.registrations {
+        let _ = binding.bus.unregister_object(id);
+    }
+    (binding.unwatch)();
+    // Hosts drop an item whose name leaves the bus.
+    match binding.owner {
+        Some(owner) => gio::bus_unown_name(owner),
+        None => binding.bus.close(gio::Cancellable::NONE, |result| {
+            if let Err(e) = result {
+                log::warn!("nsh: cannot close the tray icon's bus connection: {e}");
+            }
+        }),
+    }
+}
+
+/// Registers the item and its menu on `bus` and owns its name (or, in a
+/// sandbox, goes by `bus`'s unique name).
+fn publish(
+    bus: &gio::DBusConnection,
+    surface: &std::rc::Rc<Surface>,
+    tray: &Tray,
+    entries: Vec<Entry>,
+    generation: u64,
+    app_id: &str,
+    app_name: &str,
+) -> Option<Shown> {
+    let registrations = register_objects(bus)?;
+    let use_unique_name = sandboxed() && bus.unique_name().is_some();
+    let (shared_registrations, binding_registrations) = if use_unique_name {
+        (Vec::new(), registrations)
+    } else {
+        (registrations, Vec::new())
+    };
+    let Some((id, binding)) =
+        bind_identity(bus, binding_registrations, generation, use_unique_name)
+    else {
+        shared_registrations
+            .into_iter()
+            .for_each(|id| drop(bus.unregister_object(id)));
+        return None;
+    };
     let title = if app_name.is_empty() {
         app_id.to_owned()
     } else {
@@ -428,21 +629,19 @@ fn publish(
     };
     Some(Shown {
         surface: std::rc::Rc::downgrade(surface),
-        bus: bus.clone(),
-        registrations,
-        owner,
-        unwatch: Box::new(move || gio::bus_unwatch_name(watcher)),
-        name,
+        shared_registrations,
+        handoff: Handoff::new(id, binding, tray.click == 0),
         title,
         tooltip: tray.tooltip.clone(),
         label: label(tray),
         click: tray.click,
+        menu_open: tray.menu_open,
+        opening: None,
         pixmaps: Vec::new(),
         templates: Vec::new(),
         entries,
         revision: 1,
         generation,
-        registration: Registration::Absent,
     })
 }
 
@@ -452,7 +651,7 @@ fn label(tray: &Tray) -> String {
 }
 
 /// Tells the watcher about the item called `name`.
-fn register(bus: &gio::DBusConnection, name: &str, attempt: u64) {
+fn register(bus: &gio::DBusConnection, name: &str, binding: BindingId, attempt: AttemptId) {
     bus.call(
         Some(WATCHER),
         WATCHER_PATH,
@@ -467,7 +666,7 @@ fn register(bus: &gio::DBusConnection, name: &str, attempt: u64) {
             if let Err(e) = &result {
                 log::warn!("nsh: the tray's watcher refused the icon: {e}");
             }
-            finish_registration(attempt, result.is_ok());
+            finish_registration(binding, attempt, result.is_ok());
         },
     );
 }
@@ -490,20 +689,18 @@ fn remove() {
     let Some(shown) = TRAY.with(|t| t.borrow_mut().take()) else {
         return;
     };
-    for id in shown.registrations {
-        let _ = shown.bus.unregister_object(id);
+    if let Some(opening) = shown.opening {
+        opening.reply(shown.revision);
     }
-    (shown.unwatch)();
-    // Hosts drop an item whose name leaves the bus.
-    match shown.owner {
-        Some(owner) => gio::bus_unown_name(owner),
-        None => shown.bus.close(gio::Cancellable::NONE, |result| {
-            if let Err(e) = result {
-                log::warn!("nsh: cannot close the tray icon's bus connection: {e}");
-            }
-        }),
+    let bindings = shown.handoff.into_bindings();
+    if let Some(first) = bindings.first() {
+        for id in shown.shared_registrations {
+            let _ = first.bus.unregister_object(id);
+        }
     }
-    let _ = shown.name;
+    for binding in bindings {
+        retire_binding(binding);
+    }
 }
 
 /// Loads the icon at [`SIDES`], then shows it.
@@ -620,13 +817,43 @@ fn pixmap(square: &[u8], dark: bool, template: bool, side: u32) -> (i32, i32, Ve
 }
 
 fn emit(path: &str, interface: &str, signal: &str, args: Option<glib::Variant>) {
-    let bus = TRAY.with(|t| t.borrow().as_ref().map(|s| s.bus.clone()));
-    if let Some(bus) = bus {
+    let buses = TRAY.with(|t| {
+        let t = t.borrow();
+        let Some(shown) = t.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        shown.handoff.for_each_binding(|binding| {
+            if out.is_empty() || binding.owner.is_none() {
+                out.push(binding.bus.clone());
+            }
+        });
+        out
+    });
+    for bus in buses {
         let _ = bus.emit_signal(None, path, interface, signal, args.as_ref());
     }
 }
 
+/// `org.freedesktop.DBus.Properties.PropertiesChanged` arguments for
+/// `ItemIsMenu` (`(sa{sv}as)`).
+fn item_is_menu_changed_args(item_is_menu: bool) -> glib::Variant {
+    let changed = glib::VariantDict::new(None);
+    changed.insert("ItemIsMenu", item_is_menu);
+    glib::Variant::tuple_from_iter([
+        ITEM_INTERFACE.to_variant(),
+        changed.end(),
+        Vec::<String>::new().to_variant(),
+    ])
+}
+
 // --- StatusNotifierItem -------------------------------------------------------------------
+
+#[cfg(test)]
+fn item_is_menu_changed(previous: u32, click: u32) -> Option<glib::Variant> {
+    let is_menu = click == 0;
+    ((previous == 0) != is_menu).then(|| item_is_menu_changed_args(is_menu))
+}
 
 fn item_property(name: &str) -> glib::Variant {
     TRAY.with(|t| {
@@ -688,6 +915,15 @@ fn item_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
 }
 
 // --- dbusmenu -----------------------------------------------------------------------------
+
+/// Rebinding actions does not change what the panel caches.
+fn same_layout(before: &[Entry], after: &[Entry]) -> bool {
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|(a, b)| a.parent == b.parent && a.props == b.props)
+}
 
 /// Numbers `items` for dbusmenu, depth first.
 fn number(items: &Arc<[MenuItem]>) -> Vec<Entry> {
@@ -797,6 +1033,73 @@ fn menu_property(name: &str) -> glib::Variant {
     }
 }
 
+fn opens_root(method: &str, params: &glib::Variant) -> bool {
+    match method {
+        "AboutToShow" => params.get::<(i32,)>() == Some((0,)),
+        "AboutToShowGroup" => params
+            .get::<(Vec<i32>,)>()
+            .is_some_and(|(ids,)| ids.contains(&0)),
+        _ => false,
+    }
+}
+
+fn show_reply(method: &str, changed: bool) -> glib::Variant {
+    if method == "AboutToShow" {
+        (changed,).to_variant()
+    } else {
+        let updated = if changed { vec![0i32] } else { Vec::new() };
+        (updated, Vec::<i32>::new()).to_variant()
+    }
+}
+
+/// Returns true if the reply is deferred until the handler's SetTray has
+/// been applied. The main loop must keep servicing the engine meanwhile.
+fn prepare_menu(request: &gio::DBusMethodInvocation) -> bool {
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(shown) = t.as_mut() else {
+            return false;
+        };
+        if let Some(opening) = &mut shown.opening {
+            opening.requests.push(request.clone());
+            return true;
+        }
+        let id = shown.menu_open;
+        if id == 0 || shown.entries.is_empty() {
+            return false;
+        }
+        let Some(surface) = shown.surface.upgrade() else {
+            return false;
+        };
+        let generation = shown.generation;
+        let mut sent = false;
+        surface.control(|control| {
+            sent = control.prepare_tray_menu(id, move || finish_menu(generation));
+        });
+        if sent {
+            shown.opening = Some(Opening {
+                generation,
+                revision: shown.revision,
+                requests: vec![request.clone()],
+            });
+        }
+        sent
+    })
+}
+
+fn finish_menu(generation: u64) {
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        // SetTray advances the tray generation even in the handler itself.
+        // Match the opening so a late reply cannot finish a new tray's request.
+        if let Some(shown) = t.as_mut()
+            && let Some(opening) = shown.opening.take_if(|o| o.generation == generation)
+        {
+            opening.reply(shown.revision);
+        }
+    });
+}
+
 fn menu_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
     match method {
         "GetLayout" => {
@@ -862,8 +1165,7 @@ fn menu_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
             }
             Some((Vec::<i32>::new(),).to_variant())
         }
-        "AboutToShow" => Some((false,).to_variant()),
-        "AboutToShowGroup" => Some((Vec::<i32>::new(), Vec::<i32>::new()).to_variant()),
+        "AboutToShow" | "AboutToShowGroup" => Some(show_reply(method, false)),
         _ => None,
     }
 }
@@ -910,6 +1212,35 @@ mod tests {
     }
 
     #[test]
+    fn only_the_root_opens_the_tray_menu() {
+        assert!(opens_root("AboutToShow", &(0i32,).to_variant()));
+        assert!(!opens_root("AboutToShow", &(1i32,).to_variant()));
+        assert!(opens_root(
+            "AboutToShowGroup",
+            &(vec![2i32, 0],).to_variant()
+        ));
+        assert!(!opens_root("AboutToShowGroup", &(vec![2i32],).to_variant()));
+        assert_eq!(show_reply("AboutToShow", true), (true,).to_variant());
+        assert_eq!(
+            show_reply("AboutToShowGroup", true),
+            (vec![0i32], Vec::<i32>::new()).to_variant()
+        );
+        assert_eq!(
+            menu_call("AboutToShowGroup", &(vec![2i32],).to_variant()),
+            Some((Vec::<i32>::new(), Vec::<i32>::new()).to_variant())
+        );
+    }
+
+    #[test]
+    fn layout_changes_ignore_rebound_actions() {
+        let menu = |id, label| number(&vec![action(id, label)].into());
+        let original = menu(1, "Open");
+        assert!(same_layout(&original, &menu(2, "Open")));
+        assert!(!same_layout(&original, &menu(1, "Close")));
+        assert!(!same_layout(&original, &[]));
+    }
+
+    #[test]
     fn group_properties_obeys_dbusmenu_signature() {
         let args = (Vec::<i32>::new(), Vec::<String>::new()).to_variant();
         let response = menu_call("GetGroupProperties", &args).unwrap();
@@ -930,6 +1261,23 @@ mod tests {
                 .as_str(),
             "s"
         );
+    }
+
+    #[test]
+    fn item_is_menu_only_changes_when_the_click_handler_appears_or_disappears() {
+        assert!(item_is_menu_changed(0, 0).is_none());
+        assert!(item_is_menu_changed(43, 44).is_none());
+        for (previous, click, expected) in [(0, 43, false), (43, 0, true)] {
+            let args = item_is_menu_changed(previous, click).unwrap();
+            assert_eq!(args.type_().as_str(), "(sa{sv}as)");
+            assert_eq!(args.child_value(0).str(), Some(ITEM_INTERFACE));
+            let changed = glib::VariantDict::new(Some(&args.child_value(1)));
+            assert_eq!(
+                changed.lookup::<bool>("ItemIsMenu").unwrap(),
+                Some(expected)
+            );
+            assert_eq!(args.child_value(2).n_children(), 0);
+        }
     }
 
     #[test]
@@ -985,6 +1333,23 @@ mod tests {
         let shallow = layout(&entries, 0, 1);
         let sub = shallow.child_value(2).child_value(2).as_variant().unwrap();
         assert_eq!(sub.child_value(2).n_children(), 0);
+    }
+
+    #[test]
+    fn item_is_menu_properties_changed_obeys_dbus_signature() {
+        for expected in [true, false] {
+            let args = item_is_menu_changed_args(expected);
+            assert_eq!(args.type_().as_str(), "(sa{sv}as)");
+            assert_eq!(
+                args.child_value(0).get::<String>().as_deref(),
+                Some(ITEM_INTERFACE)
+            );
+            let value = glib::VariantDict::new(Some(&args.child_value(1)))
+                .lookup_value("ItemIsMenu", None)
+                .expect("ItemIsMenu entry");
+            assert_eq!(value.get::<bool>(), Some(expected));
+            assert_eq!(args.child_value(2).n_children(), 0);
+        }
     }
 }
 

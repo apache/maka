@@ -17,8 +17,20 @@
  * under the License.
  */
 
-import { Canvas, Image, Path2D, signal, type InputRef, Text, View, type JSX } from 'nsh';
-import { Input } from 'nsh/base';
+import {
+  Canvas,
+  Image,
+  LayoutAnimation,
+  Path2D,
+  platform,
+  reduceMotion,
+  signal,
+  type InputRef,
+  Text,
+  View,
+  type JSX,
+} from 'nsh';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { QuickIcon } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
 import {
@@ -26,6 +38,7 @@ import {
   bodyTextStyle,
   C,
   lineWidth,
+  motion,
   PILL,
   quietFocusStyle,
   radius,
@@ -242,6 +255,7 @@ export function QuickFooter(props: {
   const hint = () => ({ fontSize: fontSizes.small, lineHeight: 16, color: C.muted });
   return (
     <View
+      desktop={{ windowDrag: true }}
       style={{
         flexDirection: 'row',
         justifyContent: 'flex-end',
@@ -388,7 +402,7 @@ export function CompactInputBar(props: {
 }) {
   const height = signal<number>(quickInputStyle().lineHeight);
   return (
-    <View style={quickBarStyle}>
+    <View desktop={{ windowDrag: true }} style={quickBarStyle}>
       <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
         <MakaMark />
       </View>
@@ -404,7 +418,17 @@ export function CompactInputBar(props: {
           readonly={props.readonly ?? false}
           onChange={({ value }) => props.change(value)}
           onSubmit={props.submit}
-          onContentSizeChange={({ size }) => height.set(Math.min(size.height, 96))}
+          onContentSizeChange={({ size }) => {
+            const next = Math.min(size.height, 96);
+            if (next === height()) return;
+            if (platform.idiom !== 'terminal' && !reduceMotion()) {
+              LayoutAnimation.configureNext({
+                duration: motion.collapse,
+                update: { type: 'bezier', bezier: [...motion.easeCurve] },
+              });
+            }
+            height.set(next);
+          }}
           style={{ ...quickInputStyle(), height: height() }}
         />
         {props.extra}

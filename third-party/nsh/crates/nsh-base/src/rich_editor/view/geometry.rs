@@ -9,10 +9,14 @@
 //! Document positions and visual places stay apart: a position at a line
 //! wrap is two places, which the selection's affinity tells apart.
 
-use std::collections::HashMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use nsh_core::{TextGeometry, TextLine, TextLineBreak, TextPosition, prelude::*};
 
+use super::controller::BlockItem;
 use crate::rich_editor::state::Affinity;
 
 /// The block id of the document itself (its children's parent).
@@ -24,8 +28,9 @@ pub(crate) fn slot_id(id: u64) -> u64 {
     id | (1 << 62)
 }
 
-/// The side of the run an input method's composition is drawn as: after
-/// every widget at the caret's position.
+/// The side of the run an input method's composition is drawn as. It is drawn
+/// where its text will be: after the views that stick before the caret's
+/// position, before the others.
 pub(crate) const COMPOSITION_SIDE: i32 = i32::MAX;
 
 /// A stretch of a textblock's content and of its rendered text.
@@ -138,6 +143,16 @@ pub(crate) struct Geometry {
     /// content slot: its block, measured in the block's box); `None` for a
     /// frame in the content box.
     pub(crate) frames: rustc_hash::FxHashMap<u64, (Option<u64>, Bounds<Points>)>,
+    /// The room each top-level block takes, as the window of a long document
+    /// counts it ([`Geometry::measure_blocks`]); kept while it is unmounted.
+    pub(crate) block_rooms: RefCell<rustc_hash::FxHashMap<u64, BlockRoom>>,
+    /// The spacer above the blocks mounted of a long document.
+    pub(crate) upper_spacer: Cell<UpperSpacer>,
+    /// The frames are the last layout's, and what they say about the space
+    /// above the first block mounted was not taken yet.
+    pub(crate) lead_laid_out: Cell<bool>,
+    /// The space above a long document's first block.
+    pub(crate) top_lead: Cell<f32>,
     /// Where a block's children start in its box, when they sit in a
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
@@ -198,6 +213,29 @@ impl Shifts {
     }
 }
 
+/// How far apart two carets may be and still show at one place.
+const SAME_PLACE: f32 = 0.1;
+
+/// Where [`Geometry::visual_step`] starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisualStart {
+    /// The caret at this position.
+    Caret(usize, Affinity),
+    /// The selected chip at this position.
+    Chip(usize),
+}
+
+/// Where [`Geometry::visual_step`] leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisualStep {
+    /// To this position of the textblock.
+    To(usize),
+    /// Onto the chip at this position.
+    Chip(usize),
+    /// Out of the textblock, to what comes after it or before it.
+    Out { forward: bool },
+}
+
 fn to_text_affinity(affinity: Affinity) -> nsh_core::Affinity {
     match affinity {
         Affinity::Upstream => nsh_core::Affinity::Upstream,
@@ -237,7 +275,210 @@ pub(crate) enum Hit {
     Node(usize),
 }
 
+/// The room a top-level block takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlockRoom {
+    pub(crate) height: f32,
+    /// From its top to the next block's.
+    pub(crate) pitch: f32,
+    /// The space above it when it is the first one mounted, below the upper
+    /// spacer: its own margin and the gap, without the margin below the
+    /// block before it. `None` until it was the first.
+    pub(crate) lead: Option<f32>,
+    /// The next block had no frame: `pitch` is worked out from the others.
+    guessed: bool,
+}
+
+/// The spacer above the blocks mounted.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UpperSpacer {
+    /// The block it ends at.
+    pub(crate) first: u64,
+    /// The height it was given for that.
+    pub(crate) asked: f32,
+    /// The height it was last laid out with.
+    pub(crate) laid_out: f32,
+}
+
+/// The spaces two blocks can have between them. A larger one is no margin:
+/// the frames are from layouts with other spacers. Far down a document, the
+/// frames of blocks that touch overlap by what an `f32` cannot tell.
+const GAPS: std::ops::Range<f32> = -0.5..200.0;
+
+impl BlockRoom {
+    /// A room whose pitch is not from two frames.
+    pub(super) fn guess(height: f32, pitch: f32) -> Self {
+        Self {
+            height,
+            pitch,
+            lead: None,
+            guessed: true,
+        }
+    }
+
+    /// The space below it, where two frames told it.
+    pub(super) fn space_below(&self) -> Option<f32> {
+        (!self.guessed).then(|| (self.pitch - self.height).max(0.0))
+    }
+}
+
 impl Geometry {
+    /// Notes the room the top-level blocks `mounted` take, by their frames.
+    ///
+    /// Frames are rounded to device pixels where they are, so a block's
+    /// height and pitch vary by a pixel with its position, and that is up to
+    /// the spacer before it, worked out from the pitches. Following them
+    /// would move the blocks to round once more, without end, so a change by
+    /// rounding is not taken. The blocks that enter and leave the window
+    /// together, `step` of them, are noted together: pitches from one layout
+    /// add up to the way it had between them, whatever each was rounded to,
+    /// so the spacer that takes their place is as high within a pixel.
+    ///
+    /// `at_start`: the document's first block is mounted, with no spacer
+    /// above it.
+    pub(super) fn measure_blocks(
+        &self,
+        mounted: &[BlockItem],
+        at_start: bool,
+        step: usize,
+        pixel_ratio: f32,
+    ) {
+        let mut known_rooms = self.block_rooms.borrow_mut();
+        let frames: Vec<Option<(f32, f32)>> = mounted
+            .iter()
+            .map(|item| match self.frames.get(&item.id) {
+                Some((Some(DOC), b)) => Some((b.origin.y.0, b.size.height.0)),
+                _ => None,
+            })
+            .collect();
+        // Each block's height and pitch now, the pitch where the next block
+        // has a frame too.
+        let rooms: Vec<Option<(f32, Option<f32>)>> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, frame)| {
+                let (top, height) = (*frame)?;
+                let pitch = frames
+                    .get(i + 1)
+                    .copied()
+                    .flatten()
+                    .map(|(next, _)| next - top)
+                    .filter(|pitch| GAPS.contains(&(pitch - height)));
+                Some((height, pitch))
+            })
+            .collect();
+        let (gaps, count) = rooms
+            .iter()
+            .flatten()
+            .filter_map(|&(height, pitch)| Some(pitch? - height))
+            .fold((0.0f32, 0usize), |(sum, n), gap| (sum + gap, n + 1));
+        let gap = if count > 0 { gaps / count as f32 } else { 0.0 };
+
+        // Two roundings of one length are at most a pixel apart.
+        let differs = |by: f32| (by * pixel_ratio).abs() > 1.5;
+
+        // The space between the blocks changed (a style, not an edit of one
+        // block): the blocks not mounted have the new one too. By rounding,
+        // pitches change to both sides and nothing in all. Where the heights
+        // changed as well (a text zoom), only the spaces tell, and rounding
+        // can change every one of them by the same pixel, but by no more.
+        let (mut by_pitch, mut by_space) = (Vec::new(), Vec::new());
+        for (item, room) in mounted.iter().zip(&rooms) {
+            if let &Some((height, Some(pitch))) = room
+                && let Some(known) = known_rooms.get(&item.id).filter(|known| !known.guessed)
+            {
+                let (taller, by) = (height - known.height, pitch - known.pitch);
+                match differs(taller) {
+                    true => by_space.push(by - taller),
+                    false => by_pitch.push(by),
+                }
+            }
+        }
+        let (mut shifts, rounding) = match by_pitch.len() >= step / 2 {
+            true => (by_pitch, 0.25),
+            false => (by_space, 1.05),
+        };
+        let count = shifts.len();
+        shifts.sort_by(f32::total_cmp);
+        let median = shifts.get(count / 2).copied().unwrap_or_default();
+        // One block with another neighbour than before does not count.
+        shifts.retain(|by| !differs(by - median));
+        let shift = shifts.iter().sum::<f32>() / shifts.len().max(1) as f32;
+        let along = shifts
+            .iter()
+            .filter(|by| **by * shift.signum() * pixel_ratio > 0.25)
+            .count();
+        if count >= step / 2 && along * 4 > count * 3 && (shift * pixel_ratio).abs() > rounding {
+            for room in known_rooms.values_mut() {
+                room.pitch += shift;
+                room.lead = room.lead.map(|lead| lead + shift);
+            }
+        }
+
+        for (items, rooms) in mounted.chunks(step).zip(rooms.chunks(step)) {
+            let mut drift = 0.0f32;
+            let changed = items.iter().zip(rooms).any(|(item, room)| {
+                let &Some((height, pitch)) = room else {
+                    return false;
+                };
+                let Some(known) = known_rooms.get(&item.id) else {
+                    return true;
+                };
+                let by = pitch.map_or(0.0, |pitch| pitch - known.pitch);
+                drift += by;
+                differs(height - known.height) || differs(by) || known.guessed && pitch.is_some()
+            });
+            if !changed && !differs(drift) {
+                continue;
+            }
+            for (item, room) in items.iter().zip(rooms) {
+                let &Some((height, pitch)) = room else {
+                    continue;
+                };
+                let known = known_rooms.get(&item.id);
+                let room = match (pitch, known) {
+                    (Some(pitch), _) => BlockRoom {
+                        height,
+                        pitch,
+                        lead: known.and_then(|known| known.lead),
+                        guessed: false,
+                    },
+                    (None, Some(known)) if !differs(height - known.height) => continue,
+                    (None, _) => BlockRoom {
+                        lead: known.and_then(|known| known.lead),
+                        ..BlockRoom::guess(height, height + gap)
+                    },
+                };
+                known_rooms.insert(item.id, room);
+            }
+        }
+
+        // An edit or a scroll works the window out before it is laid out: its
+        // first block then has a frame below another spacer or other blocks.
+        if !self.lead_laid_out.take() {
+            return;
+        }
+        let (Some(first), Some(&Some((top, _)))) = (mounted.first(), frames.first()) else {
+            return;
+        };
+        if at_start {
+            if GAPS.contains(&top) && differs(top - self.top_lead.get()) {
+                self.top_lead.set(top);
+            }
+            return;
+        }
+        let spacer = self.upper_spacer.get();
+        let lead = top - spacer.laid_out;
+        if spacer.first == first.id
+            && !differs(spacer.asked - spacer.laid_out)
+            && GAPS.contains(&lead)
+            && let Some(room) = known_rooms.get_mut(&first.id)
+            && room.lead.is_none_or(|known| differs(lead - known))
+        {
+            room.lead = Some(lead);
+        }
+    }
+
     /// Textblock `g`'s first content position, with the shifts since.
     pub(crate) fn start(&self, g: &TextGeo) -> usize {
         self.shifts.at(g.start, g.epoch)
@@ -413,7 +654,8 @@ impl Geometry {
     /// and descender less their own gap, as gpui-kit's input draws 0.85 of
     /// a normal line), centred in the line, rather than the whole line box
     /// [`Self::caret_rect`] gives. While an input method composes at
-    /// `pos`, after the composed text, as a native text view draws it.
+    /// `pos`, after the composed text and on its line, as a native text
+    /// view draws it: where the next character wraps, not at that one.
     pub(crate) fn caret_glyph_rect(
         &self,
         pos: usize,
@@ -421,10 +663,10 @@ impl Geometry {
     ) -> Option<Bounds<Points>> {
         let id = self.text_at(pos)?;
         let (origin, geo) = self.text_box(id)?;
-        let t = geo
-            .map
-            .past_composition(pos - self.start(geo))
-            .unwrap_or_else(|| self.text_offset(geo, pos));
+        let (t, affinity) = match geo.map.past_composition(pos - self.start(geo)) {
+            Some(t) => (t, Affinity::Upstream),
+            None => (self.text_offset(geo, pos), affinity),
+        };
         let b = text_caret_rect(origin, geo, t, affinity);
         let Some(line) = line_of(&geo.lines, t, affinity).map(|i| &geo.lines[i]) else {
             return Some(b);
@@ -455,6 +697,15 @@ impl Geometry {
             );
         }
         out
+    }
+
+    /// Whether `at` lies inside the drawn boxes of `from..to`.
+    pub(crate) fn range_contains_point(&self, from: usize, to: usize, at: Point<Points>) -> bool {
+        from < to
+            && self
+                .range_rects(from, to)
+                .iter()
+                .any(|bounds| bounds.contains(&at))
     }
 
     /// What [`Self::text_range_rects`] of `from..to` in textblock `id`
@@ -635,6 +886,210 @@ impl Geometry {
         Some((line_of(&geo.lines, t, affinity)?, geo.lines.len()))
     }
 
+    /// Whether Left and Right at `pos` have to look at the screen
+    /// ([`Self::visual_step`]): the textblock has right-to-left letters, or
+    /// none at all and is among text that reads from the right.
+    pub(crate) fn moves_on_screen(&self, pos: usize) -> bool {
+        let Some(id) = self.text_at(pos) else {
+            return false;
+        };
+        let Some(geo) = self.texts.get(&id) else {
+            return false;
+        };
+        let mut letters = geo
+            .lines
+            .iter()
+            .flat_map(|l| l.text.chars())
+            .filter(|c| c.is_alphabetic())
+            .peekable();
+        if letters.peek().is_none() {
+            self.reads_rtl(id, geo, 0)
+        } else {
+            letters.any(is_rtl)
+        }
+    }
+
+    /// Where the caret goes from `start` when it moves to the right on
+    /// screen, or to the left: the nearest of `stops` (the textblock's caret
+    /// positions, in order) that way on its line, or the first of `chips`
+    /// (inline leaves a move selects) that is on the way there; then on to
+    /// the line after or before, the way the paragraph reads, as
+    /// `GtkTextView` does. `None` without the textblock's layout.
+    ///
+    /// Two positions can show at one place: the ends of a run whose
+    /// direction differs from the text's around it, and the inside of a
+    /// ligature. Of the first the one past the letter the caret crosses is
+    /// taken, or the nearer in the text; the second is a stop of its own, so
+    /// that the caret can get there.
+    pub(crate) fn visual_step(
+        &self,
+        start: VisualStart,
+        right: bool,
+        stops: &[usize],
+        chips: &[usize],
+    ) -> Option<VisualStep> {
+        let (pos, affinity) = match start {
+            VisualStart::Caret(pos, affinity) => (pos, affinity),
+            VisualStart::Chip(pos) => (pos, Affinity::Downstream),
+        };
+        let caret = matches!(start, VisualStart::Caret(..));
+        let id = self.text_at(pos)?;
+        let geo = self.texts.get(&id)?;
+        let line = line_of(&geo.lines, self.text_offset(geo, pos), affinity)?;
+        let index = stops.binary_search(&pos).ok()?;
+        // How far a caret, or the middle of a chip, is the way the key
+        // points.
+        let sign = if right { 1.0 } else { -1.0 };
+        let place = |stop: usize, affinity| {
+            let t = self.text_offset(geo, stop);
+            sign * text_caret_rect(Point::default(), geo, t, affinity)
+                .origin
+                .x
+                .0
+        };
+        let middle = |chip: usize| {
+            let boxes = self.text_range_rects(id, chip, chip + 1);
+            let b = boxes.first()?;
+            Some(sign * (b.origin.x + b.size.width * 0.5).0)
+        };
+        let on_line = |line: usize| {
+            // The line's part of the stops: mapping each one to the text
+            // would make a long textblock slow.
+            let (first, last) = geo.lines.get(line).map_or((0, 0), |l| {
+                let at = |t| self.start(geo) + geo.map.to_doc(t);
+                let last = at(l.end);
+                let first = stops.partition_point(|&s| s < at(l.start));
+                (first, stops.partition_point(|&s| s <= last))
+            });
+            stops
+                .get(first..last)
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .filter(move |&stop| {
+                    let t = self.text_offset(geo, stop);
+                    !(caret && stop == pos)
+                        && line_of(&geo.lines, t, Affinity::Downstream) == Some(line)
+                })
+                .map(|stop| (stop, place(stop, Affinity::Downstream)))
+        };
+        // The direction of the letter that starts at stop `i`.
+        let rtl = |i: usize| {
+            let c = char_at(&geo.lines, self.text_offset(geo, *stops.get(i)?))?;
+            c.is_alphabetic().then(|| is_rtl(c))
+        };
+        let from = if caret {
+            place(pos, affinity)
+        } else {
+            middle(pos)?
+        };
+        // The stop past the letter that runs away from the caret the way
+        // the key points.
+        let crossed = [index.checked_sub(1), Some(index)]
+            .into_iter()
+            .flatten()
+            .filter(|_| caret)
+            .find(|&letter| rtl(letter) == Some(right == (letter < index)))
+            .and_then(|letter| {
+                let past = if letter < index { letter } else { letter + 1 };
+                Some((letter, *stops.get(past)?))
+            });
+        let mut on_the_line: Vec<(usize, f32)> = on_line(line).collect();
+        if let Some((letter, past)) = crossed
+            && on_the_line
+                .iter()
+                .any(|&(stop, at)| stop == past && (at - from).abs() <= SAME_PLACE)
+        {
+            // At one place on both sides of a letter: it is a part of a
+            // ligature if a letter that runs the same way is beside it.
+            let own = rtl(letter);
+            if letter.checked_sub(1).and_then(rtl) == own || rtl(letter + 1) == own {
+                return Some(VisualStep::To(past));
+            }
+        }
+        on_the_line.retain(|&(_, at)| at > from + SAME_PLACE);
+        let nearest = |places: &mut dyn Iterator<Item = (usize, f32)>| {
+            let mut best: Option<(usize, f32)> = None;
+            let far = |stop: usize| {
+                let past = crossed.is_some_and(|(_, past)| past == stop);
+                (!past, stop.abs_diff(pos))
+            };
+            for (stop, at) in places {
+                let nearer = best.is_none_or(|(other, best)| {
+                    at < best - SAME_PLACE || (at <= best + SAME_PLACE && far(stop) < far(other))
+                });
+                if nearer {
+                    best = Some((stop, at));
+                }
+            }
+            best.map(|(stop, _)| VisualStep::To(stop))
+        };
+        let step = nearest(&mut on_the_line.into_iter());
+        let until = match step {
+            Some(VisualStep::To(stop)) => place(stop, Affinity::Downstream),
+            _ => f32::INFINITY,
+        };
+        let on_the_way = chips
+            .iter()
+            .copied()
+            .filter(|&chip| {
+                let t = self.text_offset(geo, chip);
+                line_of(&geo.lines, t, Affinity::Downstream) == Some(line)
+            })
+            .filter_map(|chip| Some((chip, middle(chip)?)))
+            .filter(|&(_, at)| at > from + SAME_PLACE && at < until)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((chip, _)) = on_the_way {
+            return Some(VisualStep::Chip(chip));
+        }
+        if step.is_some() {
+            return step;
+        }
+        let forward = right != self.reads_rtl(id, geo, line);
+        let next = if forward {
+            Some(line + 1).filter(|&n| n < geo.lines.len())
+        } else {
+            line.checked_sub(1)
+        };
+        let Some(next) = next else {
+            return Some(VisualStep::Out { forward });
+        };
+        let step = if hard_break(&geo.lines, line.min(next)) {
+            // A paragraph of its own, which can read the other way: to its
+            // start, or back to its end.
+            on_line(next)
+                .map(|(stop, _)| stop)
+                .reduce(|a, b| if forward { a.min(b) } else { a.max(b) })
+                .map(VisualStep::To)
+        } else {
+            nearest(&mut on_line(next))
+        };
+        Some(step.unwrap_or(VisualStep::Out { forward }))
+    }
+
+    /// Whether the paragraph that line `line` of the textblock `id` is in
+    /// reads from right to left: as its first letter does, or without one
+    /// as the text before it, then the text after it.
+    fn reads_rtl(&self, id: u64, geo: &TextGeo, line: usize) -> bool {
+        if let Some(rtl) = direction_before(geo, line) {
+            return rtl;
+        }
+        let index = self
+            .text_order
+            .partition_point(|&(s, _)| s < self.start(geo));
+        let (before, after) = self.text_order.split_at(index);
+        let texts = |&(_, other): &(usize, u64)| {
+            let geo = self.texts.get(&other).filter(|_| other != id)?;
+            direction_before(geo, geo.lines.len().checked_sub(1)?)
+        };
+        before
+            .iter()
+            .rev()
+            .chain(after)
+            .find_map(texts)
+            .unwrap_or(false)
+    }
+
     /// The start or end of the line `pos` shows on.
     pub(crate) fn line_edge(
         &self,
@@ -757,6 +1212,60 @@ fn fallback_hit(lines: &[TextLine], local: Point<Points>) -> Option<(u32, Affini
             Affinity::Downstream
         };
     Some((offset.min(boundary.end.offset), affinity))
+}
+
+/// Whether `c` is a letter of a script written from right to left.
+fn is_rtl(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
+    ) && c.is_alphabetic()
+}
+
+/// The character that starts at text offset `t`.
+fn char_at(lines: &[TextLine], t: u32) -> Option<char> {
+    let line = lines.iter().find(|l| l.start <= t && t < l.end)?;
+    let mut at = line.start;
+    line.text.chars().find(|c| {
+        let found = at == t;
+        at += c.len_utf16() as u32;
+        found
+    })
+}
+
+/// Whether line `line` ends with a hard break rather than by wrapping.
+fn hard_break(lines: &[TextLine], line: usize) -> bool {
+    TextGeometry::line_boundary(lines, line).is_none_or(|b| b.kind != TextLineBreak::Soft)
+}
+
+/// Whether the text of `geo` up to line `line` reads from right to left:
+/// the direction of the first letter after the last hard break, `None`
+/// without a letter. A letter of a right-to-left script counts as one if it
+/// is drawn so; a terminal can draw it to the right of the one before.
+fn direction_before(geo: &TextGeo, line: usize) -> Option<bool> {
+    let lines = &geo.lines;
+    let mut last = (line..lines.len())
+        .find(|&i| hard_break(lines, i))
+        .unwrap_or(line);
+    loop {
+        let first = (0..last)
+            .rev()
+            .find(|&i| hard_break(lines, i))
+            .map_or(0, |i| i + 1);
+        for line in lines.get(first..=last)? {
+            let mut t = line.start;
+            for c in line.text.chars() {
+                let next = t + c.len_utf16() as u32;
+                if c.is_alphabetic() {
+                    let x = |t, side| text_caret_rect(Point::default(), geo, t, side).origin.x;
+                    let drawn = || x(next, Affinity::Upstream) < x(t, Affinity::Downstream);
+                    return Some(is_rtl(c) && drawn());
+                }
+                t = next;
+            }
+        }
+        last = first.checked_sub(1)?;
+    }
 }
 
 /// The line text offset `t` shows on.

@@ -1,0 +1,6 @@
+{
+  "name": "Sheet index",
+  "id": "com.example.sheet-index",
+  "web": { "host": "host.js" },
+  "capabilities": { "host": ["fingersDown", "fingersUp"] }
+}

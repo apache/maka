@@ -202,17 +202,19 @@ impl Directory {
             if self.excluded(candidate) || has_git_segment(candidate) {
                 return Ok(None);
             }
-            candidate
-                .strip_prefix(self.root_path())
-                .ok()
-                .and_then(|rel| {
-                    if rel.as_os_str().is_empty() {
-                        None
-                    } else {
-                        Some(WorkspacePath::from_path(rel).map(FileReadPath::Workspace))
-                    }
-                })
-                .transpose()
+            crate::scoped::relative_to_captured(
+                candidate,
+                self.root_path(),
+                &self.anchors[0].directory,
+            )
+            .and_then(|rel| {
+                if rel.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(WorkspacePath::from_path(rel).map(FileReadPath::Workspace))
+                }
+            })
+            .transpose()
         };
         if let Some(relative) = workspace(path)? {
             return Ok(relative);
@@ -371,21 +373,8 @@ impl Directory {
         }
 
         let digest = content_digest(&bytes);
-        let std_time = |value: Option<std::time::SystemTime>| {
-            value
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| (d.as_secs(), d.subsec_nanos()))
-        };
-        let version = content_digest(
-            &serde_json::to_vec(&(
-                target_path.to_string_lossy(),
-                before.len(),
-                std_time(before.created().ok()),
-                std_time(before.modified().ok()),
-                &digest,
-            ))
-            .map_err(io::Error::other)?,
-        );
+        let range_version = capture::external_file_version(&target_path, &before)?;
+        let version = preview::captured_version(&range_version, &digest);
         if expected_version.is_some_and(|expected| expected != version) {
             return Ok(FileCapture::Changed);
         }
@@ -454,9 +443,12 @@ impl Directory {
             let rest =
                 gix::path::from_bstr(rest.as_bstr()).map_err(|_| error("files_invalid_path"))?;
             let full = dunce::canonicalize(home)?.join(rest);
-            let relative = full
-                .strip_prefix(&self.anchors[0].path)
-                .map_err(|_| error("files_invalid_path"))?;
+            let relative = crate::scoped::relative_to_captured(
+                &full,
+                &self.anchors[0].path,
+                &self.anchors[0].directory,
+            )
+            .ok_or_else(|| error("files_invalid_path"))?;
             if relative.as_os_str().is_empty() {
                 return Ok(None);
             }
@@ -520,8 +512,12 @@ impl Directory {
             }
             let directory = parent.directory.open_dir_nofollow(component.as_os_str())?;
             let identity = crate::directory::identity(&directory)?;
+            let canonical = canonicalize_anchor(&path).map_err(|_| error("files_changed"))?;
+            if !crate::scoped::same_path_spelling(&canonical, &path) || self.excluded(&canonical) {
+                return Err(error("files_changed"));
+            }
             self.anchors.push(Anchor {
-                path,
+                path: canonical,
                 directory,
                 identity,
             });
@@ -558,9 +554,10 @@ impl Directory {
         Ok(())
     }
     fn excluded(&self, path: &Path) -> bool {
-        path.starts_with(&self.control)
-            || (path.starts_with(&self.private_root)
-                && !(self.managed && path.starts_with(&self.anchors[0].path)))
+        crate::scoped::within_canonical_root(path, &self.control)
+            || (crate::scoped::within_canonical_root(path, &self.private_root)
+                && !(self.managed
+                    && crate::scoped::within_canonical_root(path, &self.anchors[0].path)))
     }
     fn excluded_child(&self, directory: &Path, name: &std::ffi::OsStr) -> bool {
         name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
@@ -736,5 +733,112 @@ fn interrupted(cancel: &AtomicBool) -> io::Result<()> {
         Err(error("files_cancelled"))
     } else {
         Ok(())
+    }
+}
+
+pub(super) fn policy_access(
+    policy: &maka_sandbox::filesystem::Compiled,
+    resolved: &Path,
+) -> maka_sandbox::filesystem::Access {
+    maka_sandbox::policy_path_from_resolved(resolved)
+        .map(|path| policy.access(&path))
+        .unwrap_or(maka_sandbox::filesystem::Access::Deny)
+}
+
+pub(super) fn canonicalize_anchor(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        dunce::canonicalize(path).or_else(|err| {
+            if let Some(verbatim) = to_verbatim_path(path) {
+                dunce::canonicalize(&verbatim)
+            } else {
+                Err(err)
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        dunce::canonicalize(path)
+    }
+}
+
+#[cfg(windows)]
+fn to_verbatim_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) => {
+            let mut out = OsString::from(r"\\?\");
+            out.push(path.as_os_str());
+            Some(out.into())
+        }
+        Prefix::UNC(..) => {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            let rest = bytes.strip_prefix(br"\\")?;
+            let mut out = OsString::from(r"\\?\UNC\");
+            // SAFETY: `bytes` is valid WTF-8 from `OsStr::as_encoded_bytes`,
+            // and stripping the ASCII prefix `\\` preserves UTF-8/WTF-8 boundaries.
+            out.push(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rest) });
+            Some(out.into())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_path_resolves_workspace_subpath_and_rejects_outside_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("Home");
+        let workspace = home.join("Desktop").join("Project");
+        let private_root = temp.path().join("private");
+        let control = temp.path().join("control");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(&private_root).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+
+        let (canonical, observation) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &canonical,
+            &observation,
+            &private_root,
+            &control,
+            None,
+            None,
+            &cancel,
+        )
+        .unwrap();
+
+        let exact = WorkspacePath::from_bytes(b"~/Desktop/Project/src").unwrap();
+        assert_eq!(
+            dir.home_path(&exact, &home)
+                .unwrap()
+                .map(|p| String::from_utf8(p.bytes().unwrap()).unwrap()),
+            Some("src".to_owned())
+        );
+
+        let root_ref = WorkspacePath::from_bytes(b"~/Desktop/Project").unwrap();
+        assert_eq!(dir.home_path(&root_ref, &home).unwrap(), None);
+
+        let outside = WorkspacePath::from_bytes(b"~/Desktop").unwrap();
+        assert!(dir.home_path(&outside, &home).is_err());
+
+        #[cfg(windows)]
+        {
+            let mixed_case = WorkspacePath::from_bytes(b"~/desktop/project/src").unwrap();
+            assert_eq!(
+                dir.home_path(&mixed_case, &home)
+                    .unwrap()
+                    .map(|p| String::from_utf8(p.bytes().unwrap()).unwrap()),
+                Some("src".to_owned())
+            );
+        }
     }
 }

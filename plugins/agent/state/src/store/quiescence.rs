@@ -358,19 +358,47 @@ pub(crate) fn observe(
             return Ok(SessionQuiescence::Busy(obligation));
         }
     }
+    #[derive(Clone, Copy)]
+    struct RunRetirement {
+        closed_native_external: bool,
+        settled_interrupted_host_calls: bool,
+    }
+    let mut retirement_by_run: HashMap<RunId, RunRetirement> = HashMap::new();
+    let mut run_retirement = |run: RunId| -> Result<RunRetirement, StoreError> {
+        if let Some(&cached) = retirement_by_run.get(&run) {
+            return Ok(cached);
+        }
+        let view = crate::sql::load(c, run, &[], false)?;
+        let summary = RunRetirement {
+            closed_native_external: view.is_sealed_closed_native_external(),
+            settled_interrupted_host_calls: view.settled_interrupted_host_calls(),
+        };
+        retirement_by_run.insert(run, summary);
+        Ok(summary)
+    };
     let mut effects = c.prepare_cached(
-        "SELECT e.body FROM agent_runs r JOIN agent_external_effects e ON e.run=r.run WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND e.pending=1",
+        "SELECT r.run, e.body FROM agent_runs r JOIN agent_external_effects e ON e.run=r.run WHERE +r.owner=?1 AND r.session=?2 AND r.local=1 AND e.pending=1",
     )?;
     let mut effect_rows = effects.query(params![&owner, session])?;
     while let Some(row) = effect_rows.next()? {
         let effect: crate::external_effects::ExternalEffect =
-            serde_json::from_str(&row.get::<_, String>(0)?)?;
+            serde_json::from_str(&row.get::<_, String>(1)?)?;
         if effect.unsettled() {
-            return Ok(SessionQuiescence::Busy(SessionObligation::ExternalEffect));
+            if !(effect.missing_return.is_some() || effect.is_host_interaction()) {
+                return Ok(SessionQuiescence::Busy(SessionObligation::ExternalEffect));
+            }
+            let run: RunId = serde_json::from_value(serde_json::Value::String(row.get(0)?))?;
+            let summary = run_retirement(run)?;
+            let retired = summary.closed_native_external
+                && (effect.is_host_interaction()
+                    || (effect.missing_return.is_some() && summary.settled_interrupted_host_calls));
+            if !retired {
+                return Ok(SessionQuiescence::Busy(SessionObligation::ExternalEffect));
+            }
         }
     }
     let mut publications=c.prepare_cached("SELECT r.run FROM agent_runs r JOIN agent_external_publications p ON p.run=r.run WHERE r.owner=?1 AND r.session=?2 AND r.local=1")?;
-    let mut publication_rows = publications.query(params![owner, session])?;
+    let mut publication_rows = publications.query(params![&owner, session])?;
     while let Some(row) = publication_rows.next()? {
         let run: RunId = serde_json::from_value(serde_json::Value::String(row.get(0)?))?;
         let view = crate::sql::load(c, run, &[], false)?;
@@ -380,17 +408,27 @@ pub(crate) fn observe(
             ));
         }
     }
-    let mut cells=c.prepare_cached("SELECT maka_content_text(c.body,c.body_encoding),r.terminal FROM agent_cells c LEFT JOIN agent_runs r ON r.run=c.run WHERE c.session=?2 AND c.pending=1 AND (c.run IS NULL OR (r.owner=?1 AND r.local=1))")?;
-    let mut rows = cells.query(params![owner, session])?;
+    let mut cells=c.prepare_cached("SELECT c.run,maka_content_text(c.body,c.body_encoding),r.terminal FROM agent_cells c LEFT JOIN agent_runs r ON r.run=c.run WHERE c.session=?2 AND c.pending=1 AND (c.run IS NULL OR (r.owner=?1 AND r.local=1))")?;
+    let mut rows = cells.query(params![&owner, session])?;
     while let Some(row) = rows.next()? {
         let cell: maka_agent_facts::cells::CellView =
-            serde_json::from_str(&row.get::<_, String>(0)?)?;
+            serde_json::from_str(&row.get::<_, String>(1)?)?;
         let terminal: Option<Terminal> = row
-            .get::<_, Option<String>>(1)?
+            .get::<_, Option<String>>(2)?
             .map(|body| serde_json::from_str(&body))
             .transpose()?;
         if cell.blocks_session_retirement(terminal.as_ref()) {
-            return Ok(SessionQuiescence::Busy(SessionObligation::Cell));
+            let run = row
+                .get::<_, Option<String>>(0)?
+                .map(|id| serde_json::from_value::<RunId>(serde_json::Value::String(id)))
+                .transpose()?;
+            let retired = match run {
+                Some(run) => run_retirement(run)?.settled_interrupted_host_calls,
+                None => false,
+            };
+            if !retired {
+                return Ok(SessionQuiescence::Busy(SessionObligation::Cell));
+            }
         }
     }
     // Checked last so that HeldInput means nothing else is pending.

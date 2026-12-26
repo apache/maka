@@ -18,9 +18,12 @@
 //! app's other windows waits for the answer.
 //!
 //! The environment follows:
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else the
-//!   root view's effective appearance (the window's, the system's), live;
+//! - the color scheme: the system's, live, whatever appearance the app
+//!   forces (`nsh.json` `"appearance"`, `setColorScheme`; the core resolves
+//!   it, and [`dark`] does for what this backend draws), so an app that
+//!   follows the system again shows it in the same turn: the application's
+//!   effective appearance, the host window's for an embedded `AppView`
+//!   ([`system_scheme`]);
 //! - the locale (`Intl`'s default): `NSLocale.currentLocale` (the region
 //!   format of System Settings), live;
 //! - the locale settings (`localeSettings()`), read together with the other
@@ -102,7 +105,7 @@ use nsh_engine::{
     LocaleSettings, MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
 };
 use objc2::{
-    AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject},
 };
@@ -128,8 +131,9 @@ use objc2_foundation::{
     NSDefaultRunLoopMode, NSDictionary, NSKeyValueObservingOptions, NSLocale,
     NSLocaleLanguageDirection, NSLocaleMeasurementSystem, NSNotification, NSNotificationCenter,
     NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSOperationQueue, NSPoint,
-    NSProcessInfo, NSPropertyListReadOptions, NSPropertyListSerialization, NSRange, NSRunLoop,
-    NSString, NSSystemTimeZoneDidChangeNotification, NSTimeZone, NSURL, NSUserDefaults, ns_string,
+    NSProcessInfo, NSPropertyListReadOptions, NSPropertyListSerialization, NSRange, NSRect,
+    NSRunLoop, NSString, NSSystemTimeZoneDidChangeNotification, NSTimeZone, NSURL, NSUserDefaults,
+    ns_string,
 };
 
 use crate::surface::Surface;
@@ -212,8 +216,9 @@ struct System {
     surfaces: Vec<Weak<Surface>>,
     /// Notification observers, kept for as long as the thread runs.
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
-    /// Observes `NSWorkspace.voiceOverEnabled`.
-    voice_over: Option<Retained<Observer>>,
+    /// Observes `NSWorkspace.voiceOverEnabled` and
+    /// `NSApplication.effectiveAppearance`.
+    observer: Option<Retained<Observer>>,
     /// Monitors OS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
     memory_pressure: Option<MemoryPressureWatcher>,
     /// The dialogs shown or waiting to show, oldest first.
@@ -257,6 +262,43 @@ define_class!(
     }
 );
 
+/// What the view around the root ([`Container`]) tells the surface.
+pub(crate) struct ContainerIvars {
+    surface: Weak<Surface>,
+}
+
+define_class!(
+    /// The view an `AppView` holds the root view in. The root takes the
+    /// appearance the app forces, so it hears nothing of its host window's
+    /// then; this view keeps the window's.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NshContainerView"]
+    #[ivars = ContainerIvars]
+    pub(crate) struct Container;
+
+    impl Container {
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            // SAFETY: NSView's method of that name, on the main thread.
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            if let Some(surface) = self.ivars().surface.upgrade() {
+                appearance_changed(&surface);
+            }
+        }
+    }
+);
+
+impl Container {
+    pub(crate) fn new(surface: &Rc<Surface>, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(surface.mtm).set_ivars(ContainerIvars {
+            surface: Rc::downgrade(surface),
+        });
+        // SAFETY: NSView's designated initializer.
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
 /// The window or its screen changed (scale, ...).
 pub(crate) fn window_changed(surface: &Rc<Surface>) {
     crate::chrome::window_changed(surface);
@@ -264,10 +306,10 @@ pub(crate) fn window_changed(surface: &Rc<Surface>) {
     update(surface);
 }
 
-/// The root view's effective appearance changed (the system's, the
-/// window's).
-pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
-    // Skip callbacks fired while attaching the root view before
+/// The effective appearance around the root view changed (the host
+/// window's, the system's).
+fn appearance_changed(surface: &Rc<Surface>) {
+    // Skip callbacks fired while attaching the container before
     // `watch_environment` registers the surface and reads its initial state.
     let watched = SYSTEM.with(|s| {
         s.borrow()
@@ -276,28 +318,84 @@ pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
             .any(|w| w.as_ptr() == Rc::as_ptr(surface))
     });
     if watched {
-        if surface.appearance.get() == nsh_core::platform::Appearance::System {
+        if appearance(surface) == nsh_core::platform::Appearance::System {
             crate::popup::set_appearance(surface, None);
         }
         update(surface);
     }
 }
 
-/// The color scheme: the app's appearance, else the root view's.
-pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
-    let system = if surface
-        .root
-        .ns()
-        .effectiveAppearance()
-        .name()
-        .to_string()
-        .contains("Dark")
-    {
+/// The appearance AppKit is given for the surface: the app's own
+/// (`nsh.json`, `setColorScheme`), else the embedding app's
+/// ([`crate::AppView::set_appearance`]), else `System`: the host window's.
+pub(crate) fn appearance(surface: &Surface) -> nsh_core::platform::Appearance {
+    use nsh_core::platform::Appearance;
+    match (surface.appearance.get(), surface.host_dark.get()) {
+        (Appearance::System, Some(true)) => Appearance::Dark,
+        (Appearance::System, Some(false)) => Appearance::Light,
+        (appearance, _) => appearance,
+    }
+}
+
+/// The system's color scheme as the surface follows it, under any
+/// appearance the app forces: the embedding app's, else the host window's
+/// for an embedded view, else the application's.
+///
+/// The runner never reads its host window's: that window stays off screen,
+/// deferred, and AppKit passes a new application appearance to such a
+/// window only on a timer about 250 ms later. The application's own is new
+/// at once, but it is the app's while the app forces one
+/// ([`apply_appearance`]); the setting behind it is read then.
+fn system_scheme(surface: &Surface) -> ColorScheme {
+    let is_dark = |a: &NSAppearance| a.name().to_string().contains("Dark");
+    let dark = if let Some(dark) = surface.host_dark.get().or_else(simulated_dark) {
+        dark
+    } else if !surface.standalone.get() {
+        let root = surface.root.ns();
+        let around = crate::view::superview(root);
+        is_dark(&around.as_deref().unwrap_or(root).effectiveAppearance())
+    } else if surface.appearance.get() == nsh_core::platform::Appearance::System {
+        is_dark(&NSApplication::sharedApplication(surface.mtm).effectiveAppearance())
+    } else {
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(ns_string!("AppleInterfaceStyle"))
+            .is_some_and(|style| style.to_string().contains("Dark"))
+    };
+    if dark {
         ColorScheme::Dark
     } else {
         ColorScheme::Light
-    };
-    surface.appearance.get().resolve(system)
+    }
+}
+
+/// Whether the surface shows in dark: the app's appearance, else the
+/// system's as the engine was last told.
+pub(crate) fn dark(surface: &Surface) -> bool {
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
+}
+
+thread_local! {
+    /// The color scheme `nsh test` gave the system ([`simulate_system_scheme`]).
+    #[cfg(feature = "dev")]
+    static SIMULATED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// The system's scheme while a test sets it.
+fn simulated_dark() -> Option<bool> {
+    #[cfg(feature = "dev")]
+    return SIMULATED.with(Cell::get);
+    #[cfg(not(feature = "dev"))]
+    None
+}
+
+/// Makes the system look dark (or light) from now on (`nsh test
+/// --target`'s color scheme): `surface` follows, unless its app forces an
+/// appearance, and does once the app follows the system again.
+#[cfg(feature = "dev")]
+pub(crate) fn simulate_system_scheme(surface: &Surface, dark: bool) {
+    SIMULATED.with(|s| s.set(Some(dark)));
+    host_appearance_changed(surface);
 }
 
 /// Starts following the system's settings.
@@ -419,7 +517,8 @@ fn install(mtm: MainThreadMarker) {
     let screens = RcBlock::new(|_: NonNull<NSNotification>| screens_changed());
     // Another app came in front (or this one hid): the keys held are no
     // longer held, and their releases may never come. No release is made
-    // up for them.
+    // up for them. Retained pointer ownership and hover also end so later
+    // commits do not repick stale coordinates while another app is in front.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
         let far = nsh_core::geometry::point(
             nsh_core::geometry::Points(-1.0e6),
@@ -428,6 +527,7 @@ fn install(mtm: MainThreadMarker) {
         for surface in surfaces() {
             surface.control(|c| c.press_beyond_root(far));
             crate::keyboard::deactivated(&surface);
+            crate::input::app_deactivated(&surface);
         }
     });
     // SAFETY: as above.
@@ -451,16 +551,24 @@ fn install(mtm: MainThreadMarker) {
             },
         ])
         .collect();
-    // VoiceOver posts no notification: its setting is observed.
+    // VoiceOver posts no notification: its setting is observed. Nor does
+    // the appearance: the application's own tells of the system's at once,
+    // and does while the app forces another over it.
     // SAFETY: NSObject's initializer.
     let observer: Retained<Observer> = unsafe { msg_send![Observer::alloc(mtm), init] };
     // SAFETY: the observer is kept (and never removed) while the thread
-    // runs; `voiceOverEnabled` is a KVO-compliant property of the
-    // workspace.
+    // runs; `voiceOverEnabled` and `effectiveAppearance` are KVO-compliant
+    // properties of the workspace and the application.
     unsafe {
         workspace.addObserver_forKeyPath_options_context(
             &observer,
             ns_string!("voiceOverEnabled"),
+            NSKeyValueObservingOptions::New,
+            std::ptr::null_mut(),
+        );
+        NSApplication::sharedApplication(mtm).addObserver_forKeyPath_options_context(
+            &observer,
+            ns_string!("effectiveAppearance"),
             NSKeyValueObservingOptions::New,
             std::ptr::null_mut(),
         );
@@ -469,7 +577,7 @@ fn install(mtm: MainThreadMarker) {
     SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
         s.observers = observers;
-        s.voice_over = Some(observer);
+        s.observer = Some(observer);
         s.memory_pressure = Some(memory_pressure);
     });
 }
@@ -540,11 +648,14 @@ fn trim_background(background: bool) {
 }
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
-/// occluded: unleased decoded images (L4), idle text-raster surfaces and
-/// cached canvas shadows.
+/// occluded: unleased decoded images (L4), idle text-raster surfaces,
+/// cached canvas shadows and the bitmaps shader pictures are drawn into.
 fn trim_background_caches() {
     crate::text::trim_raster_pool();
     nsh_platform_apple::canvas_shadow::trim();
+    for surface in surfaces() {
+        crate::shader::trim(&surface.shaders);
+    }
     // Last, so the memory it hands back (`Budget::clear`) includes what the
     // trims above freed (as on iOS, #5117).
     nsh_core::image::budget().clear();
@@ -594,6 +705,14 @@ fn screens_changed() {
 /// with the host's over them.
 pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface);
+}
+
+/// The embedding app set its appearance ([`crate::AppView::set_appearance`]):
+/// AppKit's views and the environment follow, unless the app set its own.
+pub(crate) fn host_appearance_changed(surface: &Surface) {
+    apply_appearance(surface);
+    update(surface);
+    environment_applied(surface);
 }
 
 /// `nsh test --target macos` started driving the surface: its lifecycle
@@ -655,7 +774,10 @@ fn update(surface: &Surface) -> Lifecycle {
     let workspace = NSWorkspace::sharedWorkspace();
     let mut env: Environment = surface.environment.get();
     let (locale, settings, rtl) = cached_locale();
-    env.color_scheme = color_scheme(surface);
+    env.color_scheme = system_scheme(surface);
+    if !surface.appearance_set.get() {
+        env.color_scheme = surface.appearance.get().resolve(env.color_scheme);
+    }
     env.accent_color = accent_color();
     env.locale = locale;
     env.locale_settings = settings;
@@ -676,6 +798,8 @@ fn update(surface: &Surface) -> Lifecycle {
         env.window_state = crate::window_state::read(surface);
     }
     env.network = nsh_platform_apple::network::network(surface.mtm);
+    // Chinese and Japanese words for double clicks (once per process).
+    nsh_platform_apple::words::install();
     surface.set_environment(env);
     if env.lifecycle != Lifecycle::Background {
         TRIMMED.with(|t| t.set(false));
@@ -778,7 +902,7 @@ fn follow_background(surface: &Surface) {
         });
     let color = app.unwrap_or(if !surface.standalone.get() {
         nsh_core::Color::rgba(0, 0, 0, 0)
-    } else if surface.environment.get().color_scheme == ColorScheme::Dark {
+    } else if dark(surface) {
         nsh_core::Color::rgba(10, 10, 10, 255)
     } else {
         nsh_core::Color::rgba(255, 255, 255, 255)
@@ -793,7 +917,7 @@ fn follow_background(surface: &Surface) {
         surface.background.set(None);
         return;
     };
-    if surface.main_window.transparent() {
+    if surface.main_window.shows_through() {
         return;
     }
     crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
@@ -836,8 +960,8 @@ fn preferred_languages(locale: Locale) -> Languages {
 
 /// The user's locale settings (`localeSettings()`): the preferred languages
 /// (`locale` alone when the list names none), the time zone, and System
-/// Settings' time format, first day of the week, measurement system and
-/// temperature unit, over the region's.
+/// Settings' time format, short date format, first day of the week,
+/// measurement system and temperature unit, over the region's.
 fn locale_settings(user_locale: Locale) -> LocaleSettings {
     let locale = NSLocale::currentLocale();
     let mut preferences = LocaleSettings::parse(&locale.localeIdentifier().to_string());
@@ -855,6 +979,9 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
         && !preferences.hour_cycle.twelve_hour()
     {
         preferences.hour_cycle = HourCycle::H12;
+    }
+    if let Some(pattern) = nsh_platform_apple::locale::short_date_pattern(&locale) {
+        preferences.short_date_pattern = pattern;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
@@ -994,7 +1121,15 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             crate::audio::command(&surface.audio, c, command, base.as_ref())
         }),
         Command::Notification(command) => {
-            surface.control(|c| crate::notifications::command(c, command))
+            use crate::notifications::{self, ICON_PIXELS};
+            surface.control(|c| {
+                notifications::command(c, command, |source, done| {
+                    crate::image::load_notification_icon(surface, source, ICON_PIXELS, done);
+                })
+            })
+        }
+        Command::MediaSession(command) => {
+            surface.control(|c| crate::media_session::command(&surface.media_session, c, command))
         }
         Command::FileRequest { id, request } => {
             crate::file_requests::request(surface, *id, request)
@@ -1011,7 +1146,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             );
         }
         Command::Haptic(haptic) => perform_haptic(*haptic),
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::ExitApp if surface.terminal.get() => surface.terminal_quit.set(true),
         Command::ExitApp => {
             // Closing calls the window delegate synchronously, which stops
@@ -1124,11 +1259,17 @@ fn end_dialogs(surface: &Surface, only: Option<u32>) {
 /// The app's appearance (`setColorScheme`, `nsh.json`): the environment,
 /// the hosted AppKit views and the dialogs follow.
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platform::Appearance) {
+    let first = !surface.appearance_set.replace(true);
     if surface.appearance.replace(appearance) == appearance {
+        if first {
+            update(surface);
+        }
         return;
     }
     apply_appearance(surface);
     update(surface);
+    // What the backend draws follows it, though the system's stayed.
+    environment_applied(surface);
 }
 
 /// Gives AppKit the surface's appearance: its root view (the AppKit views
@@ -1139,7 +1280,13 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 /// app's alone. `System` clears them all: they follow the host window's or
 /// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
-    let appearance = ns_appearance(surface.appearance.get());
+    use nsh_core::platform::Appearance;
+    let appearance = match (appearance(surface), simulated_dark()) {
+        (Appearance::System, Some(true)) => Appearance::Dark,
+        (Appearance::System, Some(false)) => Appearance::Light,
+        (appearance, _) => appearance,
+    };
+    let appearance = ns_appearance(appearance);
     surface.root.ns().setAppearance(appearance.as_deref());
     crate::window::set_appearance(surface, appearance.as_deref());
     crate::popup::set_appearance(surface, appearance.as_deref());
@@ -2136,7 +2283,7 @@ mod tests {
             if expect_image {
                 assert!(event.uris.is_empty());
                 assert_eq!(event.files.len(), 1);
-                assert_eq!(event.files[0].data, bytes);
+                assert_eq!(event.files[0].data.bytes(), bytes);
             } else {
                 assert_eq!(event.uris, [uri.unwrap()]);
                 assert!(event.files.is_empty());
@@ -2239,7 +2386,7 @@ mod tests {
         ]));
         assert!(fallback.uris.is_empty());
         assert_eq!(fallback.files.len(), 1);
-        assert_eq!(fallback.files[0].data, b"inline");
+        assert_eq!(fallback.files[0].data.bytes(), b"inline");
 
         let icon_only = pasted(&board_of(&[
             ("public.file-url", missing_uri.as_bytes()),

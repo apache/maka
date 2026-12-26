@@ -56,6 +56,8 @@ pub(crate) struct DevSession {
     /// Whether the last build failed; when true, fall back to directory-level
     /// source matching so creating a missing imported file recovers.
     build_failed: Cell<bool>,
+    /// The running build's step ([`Self::rebuild_with`]).
+    building: std::cell::RefCell<Option<ui::Step>>,
     /// A Rust app (`nsh.json` `"root"`): nothing to bundle, the hosts run
     /// its root; the session serves its assets, its web page and its logs.
     rust_root: bool,
@@ -178,6 +180,7 @@ impl DevSession {
             watch_files: Default::default(),
             builds: Cell::new(0),
             build_failed: Cell::new(false),
+            building: Default::default(),
             rust_root,
             _attach: attach,
             extensions,
@@ -193,9 +196,20 @@ impl DevSession {
         Ok(session)
     }
 
+    /// Shows the step `label` until a host connects (its `• … connected`
+    /// line) or the session ends.
+    pub(crate) fn until_connected(&self, label: String) {
+        *self.devices.starting() = Some(ui::Step::start(label));
+    }
+
     /// The port the dev server listens on.
     pub(crate) fn port(&self) -> u16 {
         self.server.local_addr().port()
+    }
+
+    /// The session's dev server.
+    pub(crate) fn server(&self) -> &DevServer {
+        &self.server
     }
 
     /// WebSocket URL for hosts on this machine.
@@ -263,6 +277,7 @@ impl DevSession {
     /// Rebuilds on source changes until `stop` returns true.
     pub(crate) fn watch(&self, stop: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
         let result = self.watch_until(stop);
+        self.devices.starting().take();
         // The session is over: its hosts going away (stopped by the
         // command, or with the server) is no news.
         self.devices.closing.store(true, Ordering::Relaxed);
@@ -415,6 +430,17 @@ impl DevSession {
         if self.rust_root {
             return;
         }
+        // Its spinner ends with the build's line ([`Self::published`],
+        // [`Self::failed`]), or here.
+        self.building.replace(Some(ui::Step::start(format!(
+            "building {}",
+            ui::path(&self.entry)
+        ))));
+        self.build(changed_paths);
+        self.building.take();
+    }
+
+    fn build(&self, changed_paths: Option<&[PathBuf]>) {
         self.server.building();
         let Some((extensions, extension_files)) = self.build_extensions() else {
             return;
@@ -615,8 +641,9 @@ impl DevSession {
         }
     }
 
-    /// `✓ built App.tsx (...)`, then `✓ rebuilt App.tsx (18ms), 2 devices`.
+    /// `✓ Built App.tsx (...)`, then `✓ Rebuilt App.tsx (18ms), 2 devices`.
     fn published(&self, summary: String) {
+        self.building.take();
         self.build_failed.set(false);
         let entry = ui::path(&self.entry);
         let builds = self.builds.get();
@@ -633,6 +660,7 @@ impl DevSession {
     }
 
     fn failed(&self, err: build::BuildError) {
+        self.building.take();
         self.build_failed.set(true);
         let plain = err.plain.clone();
         ui::report(&err.into_error(&self.entry));
@@ -668,6 +696,8 @@ struct Devices {
     /// A host asked to start the session again with the app's Rust code
     /// built anew ([`ClientEvent::Reload`]).
     reload: AtomicBool,
+    /// The step that waits for the first host ([`DevSession::until_connected`]).
+    starting: Mutex<Option<ui::Step>>,
 }
 
 impl Devices {
@@ -675,9 +705,14 @@ impl Devices {
         self.connected.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn starting(&self) -> std::sync::MutexGuard<'_, Option<ui::Step>> {
+        self.starting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn on_event(&self, event: ClientEvent) {
         match event {
             ClientEvent::Connected { device, build } => {
+                self.starting().take();
                 let build = build.map_or(String::new(), |b| format!(", build {b}"));
                 ui::event(format!("{device} connected{build}"));
                 self.connected().push(device);
@@ -902,10 +937,31 @@ fn is_excluded_path(path: &Path, src_dir: &Path, app_dir: &Path, ignored: &[Path
         || ignored.iter().any(|dir| path.starts_with(dir))
 }
 
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            extensions
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+}
+
 fn is_source_extension(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json")
+    has_extension(
+        path,
+        &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json"],
+    )
+}
+
+fn is_asset_extension(path: &Path) -> bool {
+    // Images, audio, video, and fonts imported by `nsh-bundler`.
+    has_extension(
+        path,
+        &[
+            "png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "wav", "m4a", "aac", "mp3", "mp4",
+            "mov", "m4v", "webm", "ttf", "otf", "woff", "woff2",
+        ],
     )
 }
 
@@ -928,8 +984,9 @@ fn is_app_config(path: &Path, src_dir: &Path, app_dir: &Path) -> bool {
 /// After a successful build (`!build_failed && !watch_files.is_empty()`), only
 /// exact recorded bundler inputs, app configuration files, and `locales/` files
 /// rebuild so unimported scripts or test fixtures in the same directory do not
-/// reload the app. After a build error, matching widens to any non-ignored
-/// source extension so creating a missing import recovers automatically.
+/// reload the app. After a build error, matching keeps the previously recorded
+/// bundler inputs and widens to any non-ignored source or asset extension so
+/// fixing a watched file or creating a missing import recovers automatically.
 fn should_rebuild(
     event: &notify::Event,
     src_dir: &Path,
@@ -956,7 +1013,10 @@ fn should_rebuild(
         if filter_by_inputs {
             watch_files.contains(&path) || watch_files.contains(raw)
         } else {
-            is_source_extension(&path)
+            watch_files.contains(&path)
+                || watch_files.contains(raw)
+                || is_source_extension(&path)
+                || is_asset_extension(&path)
         }
     })
 }
@@ -1003,7 +1063,7 @@ pub(crate) fn in_nested_checkout(root: &Path, path: &Path) -> bool {
 /// also `eth*` and Wi-Fi's `wl*`), where devices on the same Wi-Fi or
 /// Ethernet can reach this machine. VPN and proxy tunnels are skipped.
 #[cfg(unix)]
-fn lan_ips() -> Vec<Ipv4Addr> {
+pub(crate) fn lan_ips() -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a linked list that we walk read-only and free
@@ -1037,7 +1097,7 @@ fn lan_ips() -> Vec<Ipv4Addr> {
 /// (by Windows' interface types: VPN, Hyper-V and WSL adapters are of
 /// other types).
 #[cfg(windows)]
-fn lan_ips() -> Vec<Ipv4Addr> {
+pub(crate) fn lan_ips() -> Vec<Ipv4Addr> {
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
         NetworkManagement::{
@@ -1589,6 +1649,105 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&raw_root);
+    }
+
+    #[test]
+    fn watcher_recovers_on_watched_files_and_assets_after_failed_builds() {
+        use std::collections::HashSet;
+
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind},
+        };
+
+        let raw_root = TempDir(
+            std::env::temp_dir().join(format!("nsh-watch-asset-recovery-{}", std::process::id())),
+        );
+        let raw_app = raw_root.0.join("app");
+        std::fs::create_dir_all(raw_app.join("assets")).unwrap();
+        std::fs::write(raw_app.join("App.tsx"), "export {};\n").unwrap();
+        std::fs::write(raw_app.join("assets/data.bin"), b"raw").unwrap();
+
+        let app_dir = dunce::canonicalize(&raw_app).unwrap();
+        let src_dir = app_dir.clone();
+        let watch_files: HashSet<std::path::PathBuf> = [
+            dunce::canonicalize(raw_app.join("App.tsx")).unwrap(),
+            dunce::canonicalize(raw_app.join("assets/data.bin")).unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+
+        let modified = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let created = |path: std::path::PathBuf| {
+            Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+        };
+
+        // After a failed build, modifying a previously watched non-source file
+        // (such as a `?url` binary import) still triggers recovery.
+        assert!(super::should_rebuild(
+            &modified(raw_app.join("assets/data.bin")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            true,
+        ));
+
+        // After a failed build, creating missing asset files (images, audio,
+        // video, fonts, case-insensitively) triggers recovery too.
+        for asset in [
+            "assets/missing.svg",
+            "assets/hero.PNG",
+            "assets/tap.wav",
+            "assets/clip.mp4",
+            "assets/inter.woff2",
+        ] {
+            assert!(
+                super::should_rebuild(
+                    &created(raw_app.join(asset)),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    true,
+                ),
+                "expected rebuild after failure for {asset}"
+            );
+            // While the build is healthy, unimported assets stay filtered out.
+            assert!(
+                !super::should_rebuild(
+                    &created(raw_app.join(asset)),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    false,
+                ),
+                "unexpected rebuild while healthy for {asset}"
+            );
+        }
+
+        // Unrelated docs and excluded directories remain skipped after failure.
+        for skipped in [
+            "README.md",
+            ".nsh/assets/icon.svg",
+            "node_modules/pkg/a.png",
+        ] {
+            assert!(
+                !super::should_rebuild(
+                    &created(raw_app.join(skipped)),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    true,
+                ),
+                "unexpected rebuild after failure for {skipped}"
+            );
+        }
     }
 
     #[test]

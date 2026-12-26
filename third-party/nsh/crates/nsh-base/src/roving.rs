@@ -24,8 +24,9 @@
 //! components render in the order the core makes them (an item inside a
 //! toolbar's group, or a popover's trigger, renders after the toolbar's
 //! later children), so the group asks the core to put them in order as they
-//! come and as the app moves them (`watch_order`), in the batch they come
-//! or move in.
+//! come and as the app moves them (`watch_placement`), in the batch they come
+//! or move in. An item that left the tree while others stayed (JS keeps the
+//! `ref` of one it removed) is no stop until it is back.
 //!
 //! Each item's view reads a flag of its own, which the group sets when the
 //! stop changes: moving the focus runs the bindings of the item it left and
@@ -37,12 +38,12 @@ use std::{
 };
 
 use nsh_core::{
-    element::{OrderWatch, watch_order},
+    element::{OrderWatch, watch_placement},
     geometry::Axis,
     prelude::*,
 };
 
-use crate::keys::bind_while_directed;
+use crate::keys::{bind_while, bind_while_directed, bind_while_directed_in};
 
 /// What the arrow keys of a group do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,20 @@ pub(crate) enum Pattern {
     /// last; the other pair is left to the items (a menu's trigger opens
     /// it with Down). Tab comes back to the item the focus last left.
     Toolbar(Axis),
+}
+
+impl Pattern {
+    /// Whether this pattern binds Left and Right and therefore follows
+    /// the layout direction.
+    fn follows_direction(self) -> bool {
+        !matches!(
+            self,
+            Self::Tabs(Some(Axis::Vertical))
+                | Self::Radios(Some(Axis::Vertical))
+                | Self::Toggles(Some(Axis::Vertical))
+                | Self::Toolbar(Axis::Vertical)
+        )
+    }
 }
 
 /// A group's keys: each keystroke, whether a held key repeats it, and where
@@ -125,6 +140,8 @@ struct Item {
     /// Selected or checked.
     current: Option<Memo<bool>>,
     disabled: Memo<bool>,
+    /// Whether its node is out of the tree: not a stop, nor current.
+    away: bool,
     /// Whether it is the stop: what its view reads.
     is_stop: Signal<bool>,
     /// What moving the focus to it does besides.
@@ -132,15 +149,15 @@ struct Item {
 }
 
 impl Item {
-    /// Whether the item is disabled, or its owner (or enclosing group) was
-    /// already disposed while siblings are unmounting.
+    /// Whether the item is disabled or out of the tree, or its owner (or
+    /// enclosing group) was already disposed while siblings are unmounting.
     fn is_disabled(&self) -> bool {
-        self.disabled.try_get().unwrap_or(true)
+        self.away || self.disabled.try_get().unwrap_or(true)
     }
 
     /// Whether the item is current (selected or checked), false once disposed.
     fn is_current(&self) -> bool {
-        self.current.is_some_and(|c| c.try_get().unwrap_or(false))
+        !self.away && self.current.is_some_and(|c| c.try_get().unwrap_or(false))
     }
 }
 
@@ -164,7 +181,7 @@ struct Inner {
 
 impl Roving {
     /// A group, with its keys bound while one of its items has the focus.
-    pub(crate) fn new(pattern: Pattern) -> Self {
+    pub(crate) fn new(pattern: Pattern, container: Option<ElementRef>) -> Self {
         let items = Rc::new(RefCell::new(Vec::<Item>::new()));
         let changed = signal(0u64);
         let focus = signal(None::<u64>);
@@ -213,9 +230,14 @@ impl Roving {
                         (key == prev || key == next).then_some((i.is_stop, key == next))
                     })
                     .collect();
-                for (flag, on) in flags {
-                    flag.try_set(on);
-                }
+                // A deliberate step after the stop moved, not a value that
+                // follows it: each item's view reads only its own flag, so
+                // a move changes two items, however many there are.
+                untracked(|| {
+                    for (flag, on) in flags {
+                        flag.try_set(on);
+                    }
+                });
             });
         }
         // A toolbar's item the focus is on that becomes disabled (Redo once
@@ -243,24 +265,48 @@ impl Roving {
                 };
                 let Some((key, node)) = next else { return };
                 // The stop first, so `focus()` finds the item focusable.
-                batch(|| {
-                    focus.set(Some(key));
-                    last.set(Some(key));
+                // A deliberate step (the platforms move the focus off a
+                // disabled item), not a value that follows another.
+                untracked(|| {
+                    batch(|| {
+                        focus.set(Some(key));
+                        last.set(Some(key));
+                    })
                 });
                 node.focus();
             });
         }
         let order = {
             let (listed, sorted) = (items.clone(), items.clone());
-            watch_order(
+            watch_placement(
                 move || listed.borrow().iter().map(|i| i.node).collect(),
-                move |order| {
-                    {
+                move |order, away| {
+                    let left = {
                         let mut items = sorted.borrow_mut();
+                        let same = order.iter().enumerate().all(|(at, &i)| at == i)
+                            && items
+                                .iter()
+                                .zip(away)
+                                .all(|(item, &away)| item.away == away);
+                        if same {
+                            return false;
+                        }
+                        for (item, &away) in items.iter_mut().zip(away) {
+                            item.away = away;
+                        }
                         let mut taken: Vec<Option<Item>> = items.drain(..).map(Some).collect();
                         items.extend(order.iter().filter_map(|&i| taken[i].take()));
-                    }
-                    changed.update(|n| *n += 1);
+                        let focused = focus.get_untracked();
+                        items.iter().any(|i| i.away && Some(i.key) == focused)
+                    };
+                    batch(|| {
+                        // A view taken away hears no blur.
+                        if left {
+                            focus.set(None);
+                        }
+                        changed.update(|n| *n += 1);
+                    });
+                    true
                 },
             )
         };
@@ -286,7 +332,18 @@ impl Roving {
             Pattern::Radios(Some(Axis::Vertical)) => RADIO_COLUMN_KEYS,
         };
         let moved = group.clone();
-        bind_while_directed(move || focused.get(), keys, move |step| moved.step(step));
+        match container {
+            Some(node) if pattern.follows_direction() => bind_while_directed_in(
+                move || focused.get(),
+                node.layout_rtl(),
+                keys,
+                move |step| moved.step(step),
+            ),
+            None if pattern.follows_direction() => {
+                bind_while_directed(move || focused.get(), keys, move |step| moved.step(step))
+            }
+            _ => bind_while(move || focused.get(), keys, move |step| moved.step(step)),
+        }
         group
     }
 
@@ -322,10 +379,15 @@ impl Roving {
             node,
             current,
             disabled,
+            away: false,
             is_stop,
             activate: Rc::new(activate),
         });
-        self.0.changed.update(|n| *n += 1);
+        // The group hears of the item once its body has run: a write from
+        // the body to the group's signal would run the graph again from
+        // inside the run.
+        let changed = self.0.changed;
+        effect(move || untracked(|| changed.update(|n| *n += 1)));
         self.0.order.invalidate();
         let inner = self.0.clone();
         cleanup(move || {
@@ -473,6 +535,10 @@ impl Bar {
             axis,
             open_menu: Default::default(),
         }
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        untracked(|| self.disabled.try_get()).unwrap_or(true)
     }
 }
 

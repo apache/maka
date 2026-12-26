@@ -7,16 +7,18 @@
 //! iOS backend answers without JS, its children the menu elsewhere.
 //!
 //! One structure for every device, presented as it suits (`popup.rs`): on
-//! the desktops, and on a tablet (an iPad, an Android tablet, a touch
-//! tablet's browser) whose window is regular in width, a popup
+//! the desktops, on a tablet (an iPad, an Android tablet, a touch tablet's
+//! browser) whose window is regular in width, and on an iPhone whose window
+//! is regular in both width and height (a foldable's inner screen), a popup
 //! at the trigger (or the pointer) whose submenus cascade beside the item
 //! that opens them, on hover or press; on phones, and on a tablet in a
 //! compact width, a sheet at the bottom of the screen,
 //! over a backdrop, whose submenus replace its items (a submenu's `back`
 //! row, and Escape or the back button, return to the items above). The
 //! iPad follows UIKit's horizontal size class, as UIKit's own menus and
-//! popovers adapt to it, the other tablets their window's width: a window
-//! resized across it presents the menu the other way ([`as_sheet`]). The
+//! popovers adapt to it, and the iPhone both of its classes, the other
+//! tablets their window's width: a window resized, or a phone turned or
+//! folded, across it presents the menu the other way ([`as_sheet`]). The
 //! items reach their menu through context, so the app arranges them freely (groups, labels,
 //! conditions). An item with `checked` is checkable (a setting, or one
 //! choice of a group by its `role`): the value is the app's, its indicator
@@ -25,6 +27,10 @@
 //! the app makes again (its row among items made from changing data)
 //! opens as the app has it, and takes the keyboard focus back to where it
 //! was in the one it replaces.
+//!
+//! The app's `header` is the menu's popup's or sheet's first child after
+//! the grabber, above the items and outside their scroll view: a sheet
+//! covers its trigger, so the header says what the items are about.
 //!
 //! Each level's items are in a scroll view inside its popup, which is held
 //! to the room its overlay is told on its side (`onPosition`'s
@@ -43,7 +49,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityState, Checked, ContextMenuEvent, JsonValue, PointerType, TouchEvent, TouchPhase,
-    element::{OrderWatch, Style, watch_order},
+    element::{OrderWatch, Style, watch_placement},
     geometry::Axis,
     keymap::When,
     overlay::OverlayAnchor,
@@ -56,7 +62,7 @@ use crate::{
     listbox::{self, Typeahead},
     menu_button::{MenuButtonItem, menu_json},
     popup::{
-        OpenChangeReason, OpenState, PopupPresence, SheetMotion, StateLooks,
+        OpenChangeReason, OpenState, PopupPlatform, PopupPresence, SheetMotion, StateLooks,
         bottom_panel_max_height, keyboard_lift, lifecycle,
     },
     roving::{bar_trigger, leave_bar, popup_bar},
@@ -67,6 +73,13 @@ use crate::{
 /// (less than the platforms' long press, so it opens while the finger is
 /// still down), and how far it may move meanwhile.
 const HOLD: Duration = Duration::from_millis(400);
+/// How wide a popup with a `header` is at least. Its items give it its
+/// width, and a menu of narrow items (a column of icons, two-letter
+/// labels) would wrap a short title over them: a dropdown's list has its
+/// trigger's width as this floor, a menu has none. What menus commonly take
+/// as their least width (shadcn/ui's `min-w-[8rem]`); the app's `min-w-*`
+/// on `popupClass` asks for more.
+const HEADER_FLOOR: Points = px(128.0);
 /// How long the pointer rests on a submenu's trigger before the submenu
 /// opens: sweeping down a column of triggers opens none of them on the
 /// way, as the desktops' menus wait (GTK's popover menus, Windows' menu
@@ -77,7 +90,7 @@ const SUBMENU_OPEN_DELAY: Duration = Duration::from_millis(120);
 /// between, as AppKit's menus let it, and reaching the submenu keeps it.
 const SUBMENU_CLOSE_DELAY: Duration = Duration::from_millis(300);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The finger (its id) whose hold a context menu's trigger took, and
     /// that trigger. A touch reaches every trigger around the finger,
     /// innermost first: the triggers outside the one that took it start no
@@ -85,6 +98,19 @@ thread_local! {
     /// click does.
     static HELD: std::cell::Cell<Option<(u32, nsh_core::NodeId)>> = const { std::cell::Cell::new(None) };
 }
+
+/// The surface's open `ContextMenu` that a press outside leaves open
+/// (`closeOnPressOutside` false): who it is, and how to close it. The user
+/// opening another context menu closes it, so one is up at a time.
+///
+/// One slot, the last menu to open: a controlled menu whose app refuses to
+/// close it, or two such menus the app opens itself, leave one open that
+/// the slot no longer holds, which the next opening does not close.
+#[derive(Clone, Default)]
+struct LeftOpen(Option<LeftClose>);
+
+/// A context menu left open: who it is, and how to close it.
+type LeftClose = (Rc<()>, Rc<dyn Fn()>);
 
 /// Whether the hold of the finger starting `e` belongs to a context menu
 /// inside the trigger `me` (one before it on the finger's path).
@@ -159,6 +185,15 @@ struct MenuContext {
     /// one for the whole menu ([`Intent`]).
     intent: Intent,
 }
+
+/// What a submenu's trigger sees, the menu's context being the one of the
+/// level the trigger is in: a `MenuItem` that sees the context of level
+/// `0` here is the trigger, which its submenu makes an item of that level,
+/// not an item of its own (a second stop for the keys, a press that
+/// chooses it and closes the menu). The submenu's items see the
+/// submenu's context, provided where they are placed.
+#[derive(Clone, Copy)]
+struct SubmenuTrigger(u32);
 
 impl MenuContext {
     /// Its level, as its items and submenus close the others.
@@ -471,6 +506,9 @@ struct Entry {
     label: Prop<Option<SharedString>>,
     /// A list's rows: the entry stands for all of them, made or not.
     rows: Option<Rc<Rows>>,
+    /// Whether its node is out of the tree (JS keeps the `ref` of one it
+    /// removed): no item of the menu until it is back.
+    away: bool,
 }
 
 /// The rows of a [`MenuList`], which the menu's keys walk by index: the
@@ -781,7 +819,7 @@ impl Walk {
     }
 }
 
-/// A menu's items, kept in tree order (`watch_order`): items render in
+/// A menu's items, kept in tree order (`watch_placement`): items render in
 /// the order the core makes them, which conditions and groups change.
 #[derive(Clone)]
 struct Items {
@@ -875,18 +913,27 @@ impl Items {
         // the watch.
         let made = Rc::new(RefCell::new(None::<Items>));
         let me = made.clone();
-        let order = watch_order(
+        let order = watch_placement(
             move || listed.borrow().iter().map(|e| e.node).collect(),
-            move |order| {
+            move |order, away| {
                 let Some(items) = me.borrow().clone() else {
-                    return;
+                    return false;
                 };
                 {
                     let mut list = items.list.borrow_mut();
+                    let same = order.iter().enumerate().all(|(at, &i)| at == i)
+                        && list.iter().zip(away).all(|(e, &away)| e.away == away);
+                    if same {
+                        return false;
+                    }
+                    for (entry, &away) in list.iter_mut().zip(away) {
+                        entry.away = away;
+                    }
                     let mut taken: Vec<Option<Entry>> = list.drain(..).map(Some).collect();
                     list.extend(order.iter().filter_map(|&i| taken[i].take()));
                 }
                 items.focus_pending();
+                true
             },
         );
         let items = Self {
@@ -973,7 +1020,7 @@ impl Items {
             .list
             .borrow()
             .iter()
-            .filter(|e| e.level == level)
+            .filter(|e| e.level == level && !e.away)
             .cloned()
             .collect();
         let len = parts
@@ -1209,6 +1256,7 @@ impl Items {
             disabled,
             label,
             rows: None,
+            away: false,
         });
         key
     }
@@ -1233,6 +1281,7 @@ impl Items {
             disabled: Prop::from(false),
             label: Prop::new(None),
             rows: Some(rows),
+            away: false,
         });
     }
 
@@ -1338,14 +1387,17 @@ impl Items {
     /// focus, as the desktops' menus highlight one item for the pointer
     /// and the keys alike, so the keys go on from it. A move, not the
     /// pointer coming over it: a list scrolled under a still pointer
-    /// leaves the focus where the keys put it.
+    /// leaves the focus where the keys put it. The item stays where it is
+    /// (`focus_in_place`): one the viewport cuts off, scrolled into view
+    /// under the still pointer, would put the next item under it, and so
+    /// on to the end of the list.
     fn point(&self, key: u64, node: ElementRef) {
         self.pending.replace(None);
         self.cursor.set(None);
         self.keyed.replace(None);
         self.pointed.set(Some(key));
         if self.focused.get_untracked() != Some(key) {
-            node.focus();
+            node.focus_in_place();
         }
     }
 
@@ -1500,7 +1552,7 @@ impl Items {
                         Err(answer) => answer.await,
                     };
                     order.push((place as u32, i as u32));
-                    folded.push(text.trim_start().to_lowercase().into_boxed_str());
+                    folded.push(crate::fold::fold(text.trim_start()).into_boxed_str());
                 }
                 let at = at.map(|at| at as u32);
                 if let Some(i) = listbox::find_typed_among(&order, at, &folded, &typed) {
@@ -1559,11 +1611,11 @@ impl Items {
             if focused.get() {
                 // The focus the keys moved here has come.
                 if cursor.get() == Some(key) {
-                    cursor.set(None);
+                    untracked(|| cursor.set(None));
                 }
-                current.set(Some(key));
+                untracked(|| current.set(Some(key)));
             } else if current.get_untracked() == Some(key) {
-                current.set(None);
+                untracked(|| current.set(None));
             }
         });
         // The menu's own state may go before the item.
@@ -1634,12 +1686,16 @@ fn items_scroll(items: &Items, level: u32, children: Prop<Children>) -> AnyEleme
         .into_element()
 }
 
-/// How a [`Menu`] or [`ContextMenu`] presents itself (TS: `"auto" | "popover" | "sheet"`).
+/// How a [`Menu`] or [`ContextMenu`], or the list or calendar of a
+/// `Select`, `Combobox` or `DatePicker`, presents itself (TS: `"auto" |
+/// "popover" | "sheet"`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum MenuPresentation {
-    /// Follows the device and size class: a popup on desktops and tablets in
-    /// a regular width, a bottom sheet on phones and tablets in a compact
-    /// width (the default).
+    /// Follows the device (the default): a popup on the desktops, a bottom
+    /// sheet on phones and tablets. A menu also follows a tablet's size
+    /// class: a popup in a regular width, a sheet in a compact one; and an
+    /// iPhone's, a popup only while it is regular in both width and height
+    /// (a foldable's inner screen).
     #[default]
     Auto,
     /// Always a popup anchored at the trigger or pointer.
@@ -1669,9 +1725,12 @@ struct Surface {
     grabber_style: Prop<Style>,
     grabber_content: Prop<Option<Slot>>,
     grabber_accessibility_label: Prop<Option<SharedString>>,
-    /// As a popup: a press outside closes it (`Menu`'s
-    /// `closeOnPressOutside`; a context menu's always does).
+    /// The app's content above the items of the popup or sheet (`header`).
+    header: Prop<Option<Slot>>,
+    /// As a popup: a press outside closes it (`closeOnPressOutside`).
     close_on_press_outside: Prop<bool>,
+    /// The popup's, the submenus' popups' and the sheet's platform props.
+    platform: PopupPlatform,
 }
 
 impl Surface {
@@ -1684,6 +1743,7 @@ impl Surface {
             starting_style: self.popup_starting_style,
             ending_class: self.popup_ending_class,
             ending_style: self.popup_ending_style,
+            platform: Some(self.platform),
         }
     }
 
@@ -1721,22 +1781,30 @@ struct Asked {
 /// while its window is compact in width. An iPad goes by UIKit's horizontal
 /// size class (Slide Over, a narrow Split View or Stage Manager window), as
 /// UIKit's own menus and popovers are anchored in a regular width and adapt
-/// to a sheet in a compact one; an Android tablet (split screen, a freeform
+/// to a sheet in a compact one; an iPhone by both of its classes, so that a
+/// foldable's inner screen, regular in both as an iPad's window is, gets the
+/// popup while a large iPhone in landscape (regular in width, compact in
+/// height) keeps the sheet. An Android tablet (split screen, a freeform
 /// window) and a touch tablet's browser follow it by the window's width.
 /// Mac Catalyst keeps the sheet. Read in a binding, it follows the size
-/// class as the window is resized.
+/// classes as the window is resized or the phone turned or folded.
 fn as_sheet() -> bool {
     if is_desktop() {
         return false;
     }
-    // An Android tablet follows the iPad by its window's width (Material's
-    // menus stay at their anchor), and so does a touch tablet's browser:
-    // the page cannot reliably tell an iPad from another tablet. Android's
-    // idiom follows the window's smallest width and may change after its
-    // size: both are read reactively, so either one rebuilds the menu.
-    let pad = idiom() == Idiom::Pad
-        && ((os() == Os::Ios && !is_catalyst()) || os() == Os::Android || os() == Os::Web);
-    !(pad && horizontal_size_class() == SizeClass::Regular)
+    // A foldable iPhone's inner screen keeps the phone idiom, but UIKit
+    // reports it regular in both classes, as an iPad's window: a menu there
+    // has an iPad's room. An Android tablet follows the iPad by its window's
+    // width (Material's menus stay at their anchor), and so does a touch
+    // tablet's browser: the page cannot reliably tell an iPad from another
+    // tablet. Android's idiom follows the window's smallest width and may
+    // change after its size: both are read reactively, so either one
+    // rebuilds the menu.
+    let ios = os() == Os::Ios
+        && !is_catalyst()
+        && (idiom() == Idiom::Pad || vertical_size_class() == SizeClass::Regular);
+    let tablet = idiom() == Idiom::Pad && (os() == Os::Android || os() == Os::Web);
+    !((ios || tablet) && horizontal_size_class() == SizeClass::Regular)
 }
 
 /// Whether a menu is presented as a bottom sheet for `presentation`.
@@ -1750,7 +1818,7 @@ fn presents_as_sheet(presentation: MenuPresentation) -> bool {
 
 /// The menu's popup or sheet, as [`presents_as_sheet`] has it: made again
 /// the other way when that changes (a tablet's window resized across its
-/// size class, or `presentation` updated), an open menu staying open in its
+/// size class, an iPhone folded or opened out, or `presentation` updated), an open menu staying open in its
 /// new presentation.
 fn presented(
     open: OpenState,
@@ -1761,6 +1829,7 @@ fn presented(
     asked: Asked,
     children: Prop<Children>,
 ) -> AnyElement {
+    let (At::Trigger(trigger) | At::Pointer(_, trigger)) = at;
     let make = move |at: Option<At>| {
         let (change, emit) = (change.clone(), emit.clone());
         move || {
@@ -1769,6 +1838,7 @@ fn presented(
                 change.clone(),
                 emit.clone(),
                 at.clone(),
+                trigger,
                 parts,
                 asked,
                 children,
@@ -1791,12 +1861,15 @@ fn sheet_swiped_away(cancelled: bool, distance: f32, velocity: f32, height: f32)
 }
 
 /// The menu while it is open: its popup at `at`, or its sheet without one,
-/// with the context its items read. `change` asks to open or close it.
+/// with the context its items read. `change` asks to open or close it;
+/// closing gives the keyboard focus back to `trigger`.
+#[allow(clippy::too_many_arguments)]
 fn surface(
     open: OpenState,
     change: Rc<dyn Fn(bool, OpenChangeReason)>,
     emit: Rc<dyn Fn(MenuEvent)>,
     at: Option<At>,
+    trigger: ElementRef,
     parts: Surface,
     asked: Asked,
     children: Prop<Children>,
@@ -1816,18 +1889,20 @@ fn surface(
     let motion = SheetMotion::new(move || sheet && open.get(), || Placement::Bottom);
     // The sheet's panel, as `presence.popup()` is the popup.
     let panel_ref = element_ref();
+    // Whether the keyboard focus is in the popup or sheet: a field of the
+    // menu's own (a filter) keeps its arrows and letters; one outside it
+    // (the field the pointer left editing) does not.
+    let inside = signal(false);
+    let surface_ref = if sheet { panel_ref } else { presence.popup() };
+    {
+        surface_ref.on_focus_in(move || inside.set(true));
+        surface_ref.on_focus_out(move || inside.set(false));
+    }
     // A menu opened with no item focused (by the pointer, a tap) takes the
     // arrows, Home and End as well: a popup's, and a sheet's with a
     // hardware keyboard (an iPhone's, an Android tablet's), whose keys
     // act on the level it shows, as a select's sheet takes them.
     {
-        // Whether the keyboard focus is in the popup or sheet: a field of
-        // the menu's own (a filter) keeps its arrows; one outside it (the
-        // field the pointer left editing) does not.
-        let surface_ref = if sheet { panel_ref } else { presence.popup() };
-        let inside = signal(false);
-        surface_ref.on_focus_in(move || inside.set(true));
-        surface_ref.on_focus_out(move || inside.set(false));
         items.bind_entry_keys(
             move || {
                 open.get()
@@ -1843,8 +1918,9 @@ fn surface(
     }
     if !sheet {
         // Letters and digits move the focus by typeahead in the level the
-        // keys are in, as the desktops' menus do; a text field in the menu
-        // keeps them. Each opening starts again.
+        // keys are in, as the desktops' menus do, even while a field
+        // outside the menu keeps editing (as the arrows enter it); a text
+        // field in the menu keeps them. Each opening starts again.
         let typeahead = items.typeahead.clone();
         effect(move || {
             if open.get() {
@@ -1852,12 +1928,19 @@ fn surface(
             }
         });
         let typing = items.clone();
-        listbox::bind_typeahead(
+        listbox::bind_typeahead_when(
             move || presence.mounted() && open.get(),
+            move || {
+                if inside.get() {
+                    When::NotEditing
+                } else {
+                    When::Always
+                }
+            },
             Rc::new(move |c| typing.type_ahead(c)),
         );
     }
-    let (asks, regain) = (Asks::new(), signal(None::<(u32, usize)>));
+    let (asks, regain, intent) = (Asks::new(), signal(None::<(u32, usize)>), Intent::new());
     // A place to regain is only for the submenu made in place of the one it
     // was in: the focus anywhere else drops it.
     {
@@ -1884,8 +1967,32 @@ fn surface(
         asks,
         regain,
         focus_place: stored(None),
-        intent: Intent::new(),
+        intent,
     });
+    // Moved to the pointer while it is there (a secondary click on its
+    // trigger), it starts over where it now is, as at an opening: its
+    // submenus close the way the pointer on another item closes them (a
+    // controlled one is asked to, a pending opening is dropped).
+    if let Some(At::Pointer(point, _)) = &at {
+        let point = *point;
+        let ran = stored(false);
+        let level = Level {
+            level: 0,
+            open_sub,
+            why,
+            asks,
+            intent,
+        };
+        effect(move || {
+            point.with(|_| ());
+            if ran.replace(true) && presence.mounted_untracked() {
+                untracked(|| {
+                    close_other_submenu(level, None, OpenChangeReason::ContextMenu);
+                    path.set(Vec::new());
+                });
+            }
+        });
+    }
     // An attempt to close it: reported, then it closes (none while it
     // goes).
     let dismiss = {
@@ -1915,24 +2022,22 @@ fn surface(
             None => dismiss(OpenChangeReason::Cancel),
         }
     };
-    // The keyboard focus in a trigger's popup as it closes (Escape, an
+    // The keyboard focus in the popup or sheet as it closes (Escape, an
     // item chosen) goes back to the trigger as the popup starts to go, as
     // a select's does: a key pressed during its exit is the trigger's, not
     // the item's it was on. Not after a press outside, which put the focus
     // where it pressed, nor over a focus the choice moved elsewhere in the
-    // same turn (an item that starts editing a field).
-    let trigger = match &at {
-        Some(At::Trigger(anchor) | At::Pointer(_, anchor)) => Some(*anchor),
-        None => None,
-    };
+    // same turn (an item that starts editing a field), nor from a sheet
+    // after a finger's press (`gives_focus_back`).
     // The way a Tab that closed the menu went: forward, or back on
     // Shift+Tab.
     let tabbed = Rc::new(Cell::new(None::<bool>));
-    if let Some(anchor) = trigger {
+    {
         // Opened by a pointer, the focus goes back where it was instead.
-        crate::popup::note_focus_origin(move || open.get(), anchor);
+        crate::popup::note_focus_origin(move || open.get(), trigger);
         let tabbed = tabbed.clone();
-        presence.focus_back_on_close(
+        crate::popup::focus_back_on_close(
+            surface_ref,
             move || open.get(),
             move |inside| {
                 // A Tab moves the focus on from the trigger wherever the
@@ -1942,12 +2047,15 @@ fn surface(
                 if tab.is_none() && !inside {
                     return;
                 }
+                if sheet && !crate::popup::gives_focus_back() {
+                    return;
+                }
                 if open.take_closed_by() == Some(OpenChangeReason::PressOutside) {
                     return;
                 }
                 match tab {
-                    Some(forward) => anchor.focus_past(presence.popup(), forward),
-                    None => anchor.focus_back(presence.popup()),
+                    Some(forward) => trigger.focus_past(surface_ref, forward),
+                    None => trigger.focus_back(surface_ref),
                 }
             },
         );
@@ -1960,7 +2068,7 @@ fn surface(
     // of its own, whose Tab the platform would take before the focus came
     // back, from the popup's own items; the core moves the focus from the
     // trigger instead (`ElementRef::focus_past`).
-    if trigger.is_some() {
+    if !sheet {
         let change = change.clone();
         let tabbed = tabbed.clone();
         effect(move || {
@@ -2064,7 +2172,9 @@ fn surface(
                         .on_press(move || dismiss(OpenChangeReason::BackdropPress))
                 };
                 let swiped = dismiss.clone();
-                let panel = overlay()
+                let panel = parts
+                    .platform
+                    .apply(overlay())
                     .left_0()
                     .right_0()
                     // Above the keyboard, below the status bar, whatever
@@ -2105,10 +2215,14 @@ fn surface(
                         }
                     })
                     .on_cancel(cancel.clone())
+                    // On its way out, Escape and back go to what is under
+                    // it, as with a popup's (`PopupPresence::part`).
+                    .closing(move || !open.get())
                     .child(when(
                         move || parts.grabber.get(),
                         move || parts.grabber_view(),
                     ))
+                    .child(parts.header.place(|header| header))
                     .child(items_scroll(&items, 0, children));
                 return vec![backdrop.into_element(), panel.into_element()];
             };
@@ -2147,6 +2261,35 @@ fn surface(
             let placed = placed.clone();
             let kept = emit.clone();
             let room = signal(None::<Points>);
+            // A popup fits its items, not its header: a title longer than
+            // every item would widen it to the window. The header is as
+            // wide as the popup's inside, which a margin as wide takes back
+            // from what it asks of the popup (as the dropdown's list holds
+            // its `empty` and footer, `listbox.rs`). A view of no height
+            // across the popup tells that width, and keeps it from going
+            // under `HEADER_FLOOR`.
+            let fitted = !is_terminal();
+            let inside = signal(None::<Points>);
+            let given = move || inside.get().unwrap_or_default();
+            let header = parts.header.place(move |header| match fitted {
+                true => header
+                    .w(move || Length::from(given()))
+                    .me(move || Length::from(-given())),
+                false => header,
+            });
+            let sizer = when(
+                move || fitted && parts.header.with(Option::is_some),
+                move || {
+                    view()
+                        .h(px(0.0))
+                        .self_stretch()
+                        .pointer_events(PointerEvents::None)
+                        .accessible(false)
+                        .accessibility_elements_hidden(true)
+                        .on_layout(move |frame: &Bounds<Points>| inside.set(Some(frame.size.width)))
+                        .child(view().w(HEADER_FLOOR))
+                },
+            );
             let popup = presence
                 .part(popup)
                 .placement(parts.placement)
@@ -2179,6 +2322,8 @@ fn surface(
                     }
                 })
                 .on_cancel(cancel.clone())
+                .child(header)
+                .child(sizer)
                 .child(items_scroll(&items, 0, children));
             backdrop
                 .into_iter()
@@ -2199,9 +2344,10 @@ pub struct MenuProps {
     #[prop(default)]
     pub default_open: Prop<bool>,
     /// How the menu presents itself: `"auto"` (default, a popup on desktops
-    /// and tablets in a regular width, a bottom sheet on phones and tablets
-    /// in a compact width), `"popover"` (always anchored), or `"sheet"`
-    /// (always a bottom sheet over a backdrop).
+    /// and tablets in a regular width and on a foldable iPhone's inner
+    /// screen, a bottom sheet on phones and tablets in a compact width),
+    /// `"popover"` (always anchored), or `"sheet"` (always a bottom sheet
+    /// over a backdrop).
     #[prop(default)]
     pub presentation: Prop<MenuPresentation>,
     /// As a popup: the side of the trigger it goes on (default
@@ -2234,6 +2380,21 @@ pub struct MenuProps {
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// As a popup: classes the popup (and its submenus' popups) has in
     /// its first frame, which its `transition` classes animate from
     /// (Tailwind's `starting:`, CSS's `@starting-style`): its entrance. A
@@ -2275,6 +2436,12 @@ pub struct MenuProps {
     pub grabber_content: Prop<Option<Slot>>,
     /// As a sheet: what screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
+    /// What the popup or sheet shows above the items: a title. It stays in
+    /// place while the items scroll and while a submenu's items take their
+    /// place in a sheet; a submenu's popup has none. Its element is the
+    /// app's, styled by its own classes. The keys stay with the items, so
+    /// it holds no controls.
+    pub header: Prop<Option<Slot>>,
     /// What opens it when pressed.
     pub trigger: Prop<Option<Slot>>,
     /// The items (`MenuItem`, `MenuSeparator`, `Submenu`, anything else),
@@ -2337,6 +2504,10 @@ pub enum ContextMenuEvents {
     /// iOS only: the user pressed the system's preview (`preview`); the
     /// menu has closed. Not sent on the other platforms.
     PreviewPress,
+    /// iOS: the system requested the custom preview for this opening.
+    PreviewShow,
+    /// iOS: the custom preview is no longer shown.
+    PreviewHide,
 }
 
 impl From<MenuEvent> for ContextMenuEvents {
@@ -2353,10 +2524,11 @@ impl From<MenuEvent> for ContextMenuEvents {
     }
 }
 
-/// A menu its trigger opens: a popup at the trigger on the desktops and on
-/// a tablet whose window is regular in width (an iPad's by UIKit's
-/// horizontal size class), a sheet at the bottom of the screen (over a
-/// backdrop) on phones and on a tablet in a compact width, whose items
+/// A menu its trigger opens: a popup at the trigger on the desktops, on a
+/// tablet whose window is regular in width (an iPad's by UIKit's
+/// horizontal size class) and on a foldable iPhone's inner screen, a sheet
+/// at the bottom of the screen (over a backdrop) on phones and on a tablet
+/// in a compact width, whose items
 /// are `MenuItem`s, `MenuSeparator`s and `Submenu`s (cascading popups
 /// beside a popup's items, the sheet's next items in a sheet). Choosing an
 /// item, a press outside, Escape and the Android back button close it.
@@ -2416,7 +2588,12 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
         grabber_style: props.grabber_style,
         grabber_content: props.grabber_content,
         grabber_accessibility_label: props.grabber_accessibility_label,
+        header: props.header,
         close_on_press_outside: props.close_on_press_outside,
+        platform: PopupPlatform {
+            macos: props.popup_macos,
+            windows: props.popup_windows,
+        },
     };
     let toggle = change.clone();
     // In a toolbar, the trigger is one of its items.
@@ -2464,6 +2641,8 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
     // menu's trigger moves it there.
     if let Some(menus) = around.as_ref().map(|b| b.open_menu.clone()) {
         let me = change.clone();
+        let gone = me.clone();
+        let clear_menus = menus.clone();
         effect(move || {
             let on = open.get();
             let mut menu = menus.borrow_mut();
@@ -2473,10 +2652,17 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
                 *menu = None;
             }
         });
+        cleanup(move || {
+            let mut menu = clear_menus.borrow_mut();
+            if menu.as_ref().is_some_and(|m| Rc::ptr_eq(m, &gone)) {
+                *menu = None;
+            }
+        });
     }
     view()
         .child(props.trigger.place(move |trigger| {
             let toggle = toggle.clone();
+            let bar = around.clone();
             let menus = around.as_ref().map(|b| b.open_menu.clone());
             let me = toggle.clone();
             let trigger = trigger
@@ -2493,6 +2679,9 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
                     toggle(!open.get_untracked(), OpenChangeReason::TriggerPress)
                 })
                 .on_mouse_enter(move |_: &MouseEvent| {
+                    if bar.as_ref().is_some_and(crate::roving::Bar::is_disabled) {
+                        return;
+                    }
                     let shown = menus.as_ref().and_then(|m| m.borrow().clone());
                     if let Some(shown) = shown
                         && !Rc::ptr_eq(&shown, &me)
@@ -2517,6 +2706,11 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
 /// The props of [`ContextMenu`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct ContextMenuProps {
+    /// iOS: target only inline text links under the finger. Shows the web
+    /// origin (otherwise the menu title), never loading the destination.
+    /// Supply one Open item; both it and the preview press the original link.
+    #[prop(default)]
+    pub open_text_link: Prop<bool>,
     /// Open (controlled): the app owns the value and changes it in
     /// `onOpenChange`. Without it the menu keeps its own state. Set true
     /// by the app itself (a key of its own, a list with the focus asking
@@ -2527,8 +2721,9 @@ pub struct ContextMenuProps {
     #[prop(default)]
     pub disabled: Prop<bool>,
     /// How the drawn menu presents itself: `"auto"` (default, a popup on
-    /// desktops and tablets in a regular width, a bottom sheet on phones
-    /// and tablets in a compact width), `"popover"` (always anchored), or
+    /// desktops and tablets in a regular width and on a foldable iPhone's
+    /// inner screen, a bottom sheet on phones and tablets in a compact
+    /// width), `"popover"` (always anchored), or
     /// `"sheet"` (always a bottom sheet over a backdrop). Ignored when iOS
     /// or Android shows the system menu (`items`).
     #[prop(default)]
@@ -2539,11 +2734,43 @@ pub struct ContextMenuProps {
     /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
+    /// As a popup: a press outside it closes it (default true), as
+    /// `Menu`'s. Set false, it stays open: on the desktops `onCancel` still
+    /// hears the press, which goes on to what is under the pointer as
+    /// always, and a secondary click there also opens the menu it asks for
+    /// rather than only closing this one. When that is another
+    /// `ContextMenu`'s, this one closes as it opens (`onOpenChange` with
+    /// `"pressOutside"`), so one context menu is up at a time, in one
+    /// click; on this menu's own trigger it opens again where the pointer
+    /// is. Another view's `onContextMenu` or the platform's menu leaves it
+    /// open, for the app to close in `onCancel`. On touch screens the press
+    /// is then no press of the menu's: it goes to what is under the finger
+    /// (a finger held on another `ContextMenu`'s trigger closes this one as
+    /// that one opens), and `onCancel` does not hear it. A sheet's backdrop
+    /// closes it whatever this says; iOS's and Android's system menus
+    /// (`items`) do not use it.
+    #[prop(default = true)]
+    pub close_on_press_outside: Prop<bool>,
     /// The classes of the popup or of the sheet.
     pub popup_class: Prop<Option<SharedString>>,
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from: its entrance (as `Menu`'s).
     pub popup_starting_class: Prop<Option<SharedString>>,
@@ -2575,9 +2802,12 @@ pub struct ContextMenuProps {
     pub grabber_content: Prop<Option<Slot>>,
     /// As a sheet: what screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
+    /// What the popup or sheet shows above the items, as `Menu`'s `header`.
+    /// Not used by the system's menu (`items`), which has `title`.
+    pub header: Prop<Option<Slot>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
-    /// the focus (the web, Linux) or a screen reader's "show menu" action (macOS,
+    /// the focus (the web, Linux, Windows, Android) or a screen reader's "show menu" action (macOS,
     /// Windows) opens the menu.
     pub trigger: Prop<Option<Slot>>,
     /// iOS and Android: the menu as data, for the system's own context
@@ -2588,9 +2818,10 @@ pub struct ContextMenuProps {
     /// place of the children; a chosen item comes back as
     /// `onSelect({ id })`. `MenuButton`'s items: ids, labels, SF Symbols
     /// (SVG icons on Android), checks, single choices, disabled and
-    /// destructive items, submenus and sections. On every other platform
-    /// `items`, `title` and `onSelect` are not used: the children are the
-    /// menu, drawn as without `items`.
+    /// destructive items, submenus and sections, and items that keep the
+    /// menu open (`closeOnSelect`); new items change an open menu at once.
+    /// On every other platform `items`, `title` and `onSelect` are not used:
+    /// the children are the menu, drawn as without `items`.
     #[prop(default)]
     pub items: Prop<Vec<MenuButtonItem>>,
     /// iOS and Android: the system's menu's title, above its items
@@ -2601,11 +2832,16 @@ pub struct ContextMenuProps {
     /// conversation's last lines). Made when a finger goes down on the
     /// trigger and laid out at its own size out of sight, then shown as a
     /// picture of how it looked when the menu opened; gone once the menu
-    /// closed. A press on it closes the menu and reports `onPreviewPress`.
+    /// closed. Change `previewRevision` after changing its content to refresh
+    /// the picture while it is shown. A press reports `onPreviewPress`.
     /// Without it, or when it is not laid out yet, the trigger lifts. Not
     /// used on the other platforms, nor for the secondary click's compact
     /// menu, which has no preview.
     pub preview: Prop<Option<Slot>>,
+    /// iOS: change after the preview's content changes to refresh its picture.
+    /// `onPreviewShow` is sent when the system requests the preview;
+    /// `onPreviewHide` is sent when that opening ends.
+    pub preview_revision: Prop<Option<u32>>,
     /// The items, made on each opening.
     #[prop(lazy)]
     pub children: Prop<Children>,
@@ -2614,11 +2850,13 @@ pub struct ContextMenuProps {
 /// A menu about its trigger: the secondary button (a right click, a
 /// two-finger click) opens it where the pointer is on the desktops; a
 /// finger held on the trigger opens it on touch screens, as a popup where
-/// the finger is on a tablet in a regular width, as a sheet at the bottom
-/// of the screen on phones and on a tablet in a compact width (`Menu`'s
-/// presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no
-/// other menu, the app's or the platform's. Shift+F10 or the Menu key on the focused
-/// trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's
+/// the finger is on a tablet in a regular width or a foldable iPhone's inner
+/// screen, as a sheet at the bottom of the screen on phones and on a tablet
+/// in a compact width (`Menu`'s presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no
+/// other menu, the app's or the platform's (with `closeOnPressOutside`
+/// false it opens that menu, and another `ContextMenu`'s or this one's
+/// again at the pointer in place of this one). Shift+F10 or the Menu key on the focused
+/// trigger (the web, Linux, Windows, Android) and a screen reader's "show menu" action (VoiceOver's
 /// VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open
 /// it below the trigger with the keyboard focus on its first enabled item,
 /// as WAI-ARIA has it, and closing it gives the focus back to the trigger.
@@ -2664,18 +2902,34 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // first enabled item once they are there.
     let keyed = stored(None::<Keyed>);
     let why = Why::new();
-    let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
-        if !next {
-            keyed.replace(None);
+    // Who it is among the surface's context menus a press outside leaves
+    // open (`LeftOpen`).
+    let me = Rc::new(());
+    let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new({
+        let me = me.clone();
+        move |next, reason| {
+            if !next {
+                keyed.replace(None);
+            }
+            if next && props.disabled.get_untracked() {
+                return;
+            }
+            // The user opens this one: another left open by the press
+            // outside it that asked for this one closes.
+            if next
+                && matches!(
+                    reason,
+                    OpenChangeReason::ContextMenu | OpenChangeReason::LongPress
+                )
+            {
+                close_left_open(&me);
+            }
+            why.stamp(reason);
+            // The reason a close keeps says where the keyboard goes (`surface`).
+            open.request_for(next, reason, || {
+                cx.emit(ContextMenuEvents::OpenChange(next, reason))
+            });
         }
-        if next && props.disabled.get_untracked() {
-            return;
-        }
-        why.stamp(reason);
-        // The reason a close keeps says where the keyboard goes (`surface`).
-        open.request_for(next, reason, || {
-            cx.emit(ContextMenuEvents::OpenChange(next, reason))
-        });
     });
     // Where the pointer asked for it; none when the app opened it.
     let point = signal(None::<Point<Points>>);
@@ -2703,7 +2957,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         let now = open.get();
         let before = shown.replace(now);
         if now && !before && untracked(|| open.opened_by_app()) {
-            point.set(None);
+            untracked(|| point.set(None));
             keyed.replace(Some(Keyed::First));
         }
     });
@@ -2726,8 +2980,29 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         grabber_style: props.grabber_style,
         grabber_content: props.grabber_content,
         grabber_accessibility_label: props.grabber_accessibility_label,
-        close_on_press_outside: Prop::from(true),
+        header: props.header,
+        close_on_press_outside: props.close_on_press_outside,
+        platform: PopupPlatform {
+            macos: props.popup_macos,
+            windows: props.popup_windows,
+        },
     };
+    // Open and left open by a press outside, it is the surface's
+    // `LeftOpen` (the drawn menu only: the system's has its own way).
+    {
+        let closer: Rc<dyn Fn()> = {
+            let change = change.clone();
+            Rc::new(move || change(false, OpenChangeReason::PressOutside))
+        };
+        let (me, gone) = (me.clone(), me.clone());
+        effect(move || {
+            let left = open.get()
+                && !props.close_on_press_outside.get()
+                && !system.is_some_and(|s| s.get());
+            set_left_open(&me, left.then(|| closer.clone()));
+        });
+        cleanup(move || set_left_open(&gone, None));
+    }
     // The armed hold: its timer, where the finger went down, and the
     // Start's timestamp (ms on the touch's own clock).
     let hold = stored(None::<(Spawned<()>, Point<Points>, f64)>);
@@ -2871,10 +3146,12 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                     let (title, disabled) = (props.title, props.disabled);
                     when(system, move || {
                         system_menu(
+                            props.open_text_link,
                             items,
                             title,
                             disabled,
                             preview,
+                            props.preview_revision,
                             open,
                             point,
                             change.clone(),
@@ -2886,6 +3163,35 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                 }
             }
         })
+}
+
+/// Closes the surface's context menu a press outside left open
+/// (`LeftOpen`) unless it is `me`.
+fn close_left_open(me: &Rc<()>) {
+    let Some(left) = try_global::<LeftOpen>() else {
+        return;
+    };
+    let other = left.with_untracked(|l| match &l.0 {
+        Some((who, close)) if !Rc::ptr_eq(who, me) => Some(close.clone()),
+        _ => None,
+    });
+    if let Some(close) = other {
+        close();
+    }
+}
+
+/// Makes `me` the surface's `LeftOpen`, closed by `close`; with `None`, it
+/// stops being it (another one that took its place stays).
+fn set_left_open(me: &Rc<()>, close: Option<Rc<dyn Fn()>>) {
+    let Some(left) = try_global::<LeftOpen>() else {
+        return;
+    };
+    let mine = left.with_untracked(|l| l.0.as_ref().is_some_and(|(who, _)| Rc::ptr_eq(who, me)));
+    match close {
+        Some(close) => left.update(|l| l.0 = Some((me.clone(), close))),
+        None if mine => left.update(|l| l.0 = None),
+        None => {}
+    }
 }
 
 /// A `ContextMenu`'s preview in the system's menu (`preview`): made while
@@ -2977,10 +3283,12 @@ const PREVIEW_ASIDE: f32 = 100_000.0;
 /// by, and `open` (with `at`, where a finger asked for it) shows it.
 #[allow(clippy::too_many_arguments)]
 fn system_menu(
+    open_text_link: Prop<bool>,
     items: Prop<Vec<MenuButtonItem>>,
     title: Prop<Option<SharedString>>,
     disabled: Prop<bool>,
     preview: Previewing,
+    props_preview_revision: Prop<Option<u32>>,
     open: OpenState,
     point: Signal<Option<Point<Points>>>,
     change: Rc<dyn Fn(bool, OpenChangeReason)>,
@@ -2996,8 +3304,16 @@ fn system_menu(
         .when(android, |v| v.inset_0())
         .when(!android, |v| v.size_0())
         .pointer_events(PointerEvents::None)
+        .prop("openTextLink", move || {
+            JsonValue::Bool(open_text_link.get())
+        })
         .prop("preview", move || {
             JsonValue::Bool(preview.slot.with(Option::is_some))
+        })
+        .prop("previewRevision", move || {
+            props_preview_revision
+                .get()
+                .map_or(JsonValue::Null, JsonValue::from)
         })
         .prop("items", move || items.with(|items| menu_json(items)))
         .prop("title", move || {
@@ -3027,6 +3343,15 @@ fn system_menu(
                     };
                     change(true, reason);
                     cx.emit(ContextMenuEvents::Open);
+                }
+                "previewShow" => cx.emit(ContextMenuEvents::PreviewShow),
+                "previewHide" => cx.emit(ContextMenuEvents::PreviewHide),
+                // An item that keeps the menu open: the choice alone, as a
+                // drawn menu's item with `closeOnSelect` false.
+                "selectOpen" => {
+                    if let Some(id) = event.data.as_str() {
+                        cx.emit(ContextMenuEvents::Select(SharedString::from(id.to_owned())));
+                    }
                 }
                 "select" => {
                     if let Some(id) = event.data.as_str() {
@@ -3173,6 +3498,9 @@ pub enum MenuItemEvent {
 #[component]
 pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElement {
     let menu = use_context::<MenuContext>();
+    let trigger_in = use_context::<SubmenuTrigger>().map(|SubmenuTrigger(level)| level);
+    let is_trigger = menu.as_ref().is_some_and(|m| trigger_in == Some(m.level));
+    let menu = menu.filter(|_| !is_trigger);
     let hover = menu.clone();
     let chosen = menu.clone();
     let laid_out = menu.clone();
@@ -3338,6 +3666,10 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
             v.on_mouse_leave(move |_: &MouseEvent| items.unpoint(key, node))
         })
         .on_press(move |e: &PressEvent| {
+            // A submenu's trigger opens it (the submenu's own press).
+            if is_trigger {
+                return;
+            }
             // A Return or Space typed ahead of a key move selects the item
             // the keys move to.
             if let (Some(m), Some(key)) = (&chosen, key)
@@ -3484,7 +3816,9 @@ pub struct SubmenuProps {
     /// As a popup: the gap between the menu around it and its popup.
     #[prop(default)]
     pub offset: Prop<Points>,
-    /// The item that opens it, among its menu's items.
+    /// The item that opens it, among its menu's items: content, or a
+    /// `MenuItem` styled as the other items, which opens it and is not
+    /// chosen.
     pub trigger: Prop<Option<Slot>>,
     /// As a sheet: the row above its items that returns to the items it
     /// is among (Escape and back do too).
@@ -3657,7 +3991,9 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         leave: (!sheet).then(|| leave.clone()),
         ..menu.clone()
     };
-    provide_context(inner.clone());
+    // Its trigger sees the menu's context still; its items see `inner`
+    // where they are placed.
+    provide_context(SubmenuTrigger(level));
     if sheet {
         // The app's value is the path's: a submenu it opens shows its
         // items in place of the ones around it.
@@ -3718,7 +4054,10 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                             },
                         )
                         .into_element(),
-                        props.children.into_element(),
+                        {
+                            provide_context(inner.clone());
+                            props.children.into_element()
+                        },
                     ]
                 },
             ))
@@ -3999,7 +4338,10 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                     .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
                     .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
                     .on_cancel(cancel.clone())
-                    .child(items_scroll(&items, id, props.children))
+                    .child({
+                        provide_context(inner.clone());
+                        items_scroll(&items, id, props.children)
+                    })
             },
         ))
         .into_element()

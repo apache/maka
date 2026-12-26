@@ -12,7 +12,6 @@ import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.style.AbsoluteSizeSpan;
-import android.text.style.ForegroundColorSpan;
 import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
@@ -69,6 +68,20 @@ final class TextLayouts {
 
     private static final HashMap<String, List<Face>> FAMILIES = new HashMap<>();
 
+    /**
+     * The word that holds the character at UTF-16 offset {@code at} of {@code text}, as the
+     * system's text views find it ({@code BreakIterator}, with its Chinese and Japanese
+     * dictionaries): its start in the high 32 bits and its end in the low ones.
+     */
+    static long wordAt(String text, int at) {
+        java.text.BreakIterator words = java.text.BreakIterator.getWordInstance();
+        words.setText(text);
+        int end = words.following(at);
+        int start = end == java.text.BreakIterator.DONE ? end : words.previous();
+        if (start == java.text.BreakIterator.DONE) return -1;
+        return ((long) start << 32) | end;
+    }
+
     /** Registers a font file; returns an error message, or null. */
     static String registerFont(String family, byte[] data, int minWeight, int maxWeight, boolean italic) {
         try {
@@ -91,6 +104,8 @@ final class TextLayouts {
             // Resolutions made before this font existed are stale.
             synchronized (RESOLVED) {
                 RESOLVED.clear();
+                VARIED.evictAll();
+                fontGeneration++;
             }
             return null;
         } catch (Exception e) {
@@ -100,15 +115,75 @@ final class TextLayouts {
 
     /** Resolved typefaces by family, weight and italic. */
     private static final HashMap<String, Typeface> RESOLVED = new HashMap<>();
+    /** Counts the fonts registered, under {@link #RESOLVED}'s lock. */
+    private static int fontGeneration;
 
-    /** The typeface of a family (registered, system or default) at a weight. */
+    /** As {@link #RESOLVED}, with variable font axes. Bounded: an app may set a new value on every update. */
+    private static final android.util.LruCache<String, Typeface> VARIED = new android.util.LruCache<>(64);
+
+    /**
+     * How much heavier the user wants text ("Bold text",
+     * {@link #weightAdjustment}), 0 for as it is: added to every weight
+     * NSH's own text is laid out and drawn in. The system's, so one for the
+     * process.
+     */
+    static volatile int weightAdjustment;
+
+    /** What Android 12 and later adds to a {@code TextView}'s weights as {@code config} has it, 0 for nothing. */
+    static int weightAdjustment(android.content.res.Configuration config) {
+        if (android.os.Build.VERSION.SDK_INT < 31) return 0;
+        int adjustment = config.fontWeightAdjustment;
+        return adjustment == android.content.res.Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED ? 0 : adjustment;
+    }
+
+    /** {@code weight} as it is drawn: with {@link #weightAdjustment}. */
+    private static int adjusted(int weight) {
+        int adjustment = weightAdjustment;
+        return adjustment == 0 ? weight : clamp(weight + adjustment);
+    }
+
+    /** The typeface NSH's own text of a style is drawn with: {@link #plainTypeface}, as heavy as the user wants text. */
+    static Typeface typeface(String family, int weight, boolean italic, String axes) {
+        return plainTypeface(family, adjusted(weight), italic, axes);
+    }
+
+    /** {@link #typeface(String, int, boolean, String)} without variable font axes. */
     static Typeface typeface(String family, int weight, boolean italic) {
+        return plainTypeface(family, adjusted(weight), italic);
+    }
+
+    /**
+     * {@link #plainTypeface(String, int, boolean)} with variable font axes set, in
+     * Android's syntax ({@code 'GRAD' 150, 'wdth' 75}); null for none.
+     */
+    static Typeface plainTypeface(String family, int weight, boolean italic, String axes) {
+        if (axes == null) return plainTypeface(family, weight, italic);
+        String key = family + '/' + weight + (italic ? "i" : "") + '/' + axes;
+        int generation;
+        synchronized (RESOLVED) {
+            Typeface cached = VARIED.get(key);
+            if (cached != null) return cached;
+            generation = fontGeneration;
+        }
+        Typeface resolved = resolve(family, weight, italic, axes);
+        synchronized (RESOLVED) {
+            if (generation == fontGeneration) VARIED.put(key, resolved);
+        }
+        return resolved;
+    }
+
+    /**
+     * The typeface of a family (registered, system or default) at a weight,
+     * whatever the user's bold text: what a {@code TextView}, which makes its
+     * typeface heavier itself, is given.
+     */
+    static Typeface plainTypeface(String family, int weight, boolean italic) {
         String key = family + '/' + weight + (italic ? "i" : "");
         synchronized (RESOLVED) {
             Typeface cached = RESOLVED.get(key);
             if (cached != null) return cached;
         }
-        Typeface resolved = resolve(family, weight, italic);
+        Typeface resolved = resolve(family, weight, italic, null);
         synchronized (RESOLVED) {
             RESOLVED.put(key, resolved);
         }
@@ -122,23 +197,33 @@ final class TextLayouts {
      * its fallbacks for the characters it lacks (Android 10+), before the
      * system's.
      */
-    private static Typeface resolve(String family, int weight, boolean italic) {
+    private static Typeface resolve(String family, int weight, boolean italic, String axes) {
         List<Family> names = families(family);
         for (int i = 0; i < names.size(); i++) {
             Face face = registered(names.get(i).name, weight, italic);
             if (face != null) {
-                Typeface chained = chained(face, names.subList(i + 1, names.size()), weight, italic);
+                Typeface chained = chained(face, names.subList(i + 1, names.size()), weight, italic, axes);
                 if (chained != null) return chained;
                 int nearest = face.nearest(weight);
-                Typeface typeface = face.variable() ? instance(face, nearest) : face.typeface;
+                Typeface typeface = face.variable() || (axes != null && face.file != null)
+                        ? instance(face, nearest, axes) : face.typeface;
                 // Exact faces are used as is; others are synthesized.
                 if (nearest == weight && face.italic == italic) return typeface;
                 return weighted(typeface, nearest, face.italic, weight, italic);
             }
             Typeface base = installed(names.get(i));
-            if (base != null) return weighted(base, 400, false, weight, italic);
+            if (base != null) return varied(weighted(base, 400, false, weight, italic), weight, axes);
         }
-        return weighted(Typeface.DEFAULT, 400, false, weight, italic);
+        return varied(weighted(Typeface.DEFAULT, 400, false, weight, italic), weight, axes);
+    }
+
+    /** A system typeface with variable font axes set, as `Paint` sets them; as it is when it has none of them. */
+    private static Typeface varied(Typeface typeface, int weight, String axes) {
+        if (axes == null) return typeface;
+        Paint paint = new Paint();
+        paint.setTypeface(typeface);
+        paint.setFontVariationSettings(settings(weight, axes));
+        return paint.getTypeface();
     }
 
     /**
@@ -287,7 +372,7 @@ final class TextLayouts {
      * (no such families and a sans-serif system fallback), or when a font
      * file does not load.
      */
-    private static Typeface chained(Face primary, List<Family> rest, int weight, boolean italic) {
+    private static Typeface chained(Face primary, List<Family> rest, int weight, boolean italic, String axes) {
         if (android.os.Build.VERSION.SDK_INT < 29 || primary.file == null) return null;
         List<Face> others = new ArrayList<>();
         String system = "sans-serif";
@@ -308,8 +393,8 @@ final class TextLayouts {
         // A trailing generic family still sets the system fallback.
         if (others.isEmpty() && system.equals("sans-serif")) return null;
         try {
-            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary, weight));
-            for (Face face : others) builder.addCustomFallback(fontFamily(face, weight));
+            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary, weight, axes));
+            for (Face face : others) builder.addCustomFallback(fontFamily(face, weight, axes));
             builder.setSystemFallback(system);
             builder.setStyle(new android.graphics.fonts.FontStyle(clamp(weight),
                     italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
@@ -322,10 +407,11 @@ final class TextLayouts {
 
     /** A registered face at `weight` as a font family of one font (Android 10+). */
     @TargetApi(29)
-    private static android.graphics.fonts.FontFamily fontFamily(Face face, int weight) throws java.io.IOException {
+    private static android.graphics.fonts.FontFamily fontFamily(Face face, int weight, String axes)
+            throws java.io.IOException {
         int nearest = face.nearest(weight);
         android.graphics.fonts.Font.Builder builder = new android.graphics.fonts.Font.Builder(face.file);
-        if (face.variable()) builder.setFontVariationSettings(wght(nearest));
+        if (face.variable() || axes != null) builder.setFontVariationSettings(settings(nearest, axes));
         android.graphics.fonts.Font font = builder
                 .setWeight(clamp(nearest))
                 .setSlant(face.italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
@@ -335,17 +421,39 @@ final class TextLayouts {
     }
 
     /** A variable face at `weight`: Android alone leaves the `wght` axis at its default. */
-    private static Typeface instance(Face face, int weight) {
+    private static Typeface instance(Face face, int weight, String axes) {
         Typeface typeface = new Typeface.Builder(face.file)
-                .setFontVariationSettings(wght(weight))
+                .setFontVariationSettings(settings(weight, axes))
                 .setWeight(clamp(weight))
                 .setItalic(face.italic)
                 .build();
         return typeface != null ? typeface : face.typeface;
     }
 
-    private static String wght(int weight) {
-        return "'wght' " + weight;
+    /**
+     * Whether a paint keeps the axes set on it, apart from its typeface (Android 16+, in apps that target it),
+     * instead of making a typeface with them.
+     */
+    private static final class PaintAxes {
+        static final boolean HELD;
+
+        static {
+            Paint paint = new Paint();
+            paint.setFontVariationSettings("'wght' 900");
+            HELD = android.os.Build.VERSION.SDK_INT >= 36 && paint.getTypeface() == null
+                    && paint.getFontVariationSettings() != null;
+        }
+    }
+
+    /** The axes a paint itself has to be given for `axes` ({@link PaintAxes}); null when the typeface has them. */
+    static String paintAxes(int weight, String axes) {
+        return axes != null && PaintAxes.HELD ? settings(adjusted(weight), axes) : null;
+    }
+
+    /** The axes of a font at `weight`: `axes` (may be null), whose own `wght` wins, as in CSS. */
+    private static String settings(int weight, String axes) {
+        if (axes != null && axes.contains("'wght'")) return axes;
+        return "'wght' " + weight + (axes == null ? "" : ", " + axes);
     }
 
     private static int clamp(int weight) {
@@ -354,9 +462,9 @@ final class TextLayouts {
 
     // Span ints: start, end, weight, flags, color, decoration color, family,
     // feature settings index, decoration style, background color, background
-    // node. Floats: size, line height, letter spacing, decoration thickness,
+    // node, variable font axes index. Floats: size, line height, letter spacing, decoration thickness,
     // underline offset, background radius.
-    private static final int SPAN_INTS = 11;
+    private static final int SPAN_INTS = 12;
     private static final int SPAN_FLOATS = 9;
     private static final int ITALIC = 1;
     private static final int UNDERLINE = 2;
@@ -369,6 +477,8 @@ final class TextLayouts {
         final TextPaint paint;
         final Layout.Alignment alignment;
         final boolean justify;
+        /** Drawn with {@link SameLines} (see {@link TextLayouts#drawLayout}). */
+        final boolean drawnBySameLines;
         /** A paragraph is aligned to its end (`textAlign: "right"` on left to
          * right text): an {@code AlignmentSpan}, which {@link #alignment}
          * does not show. */
@@ -407,6 +517,11 @@ final class TextLayouts {
             this.paint = paint;
             this.alignment = alignment;
             this.justify = justify;
+            boolean spaced = false;
+            if (android.os.Build.VERSION.SDK_INT >= 35 && !justify && text instanceof PrecomputedText) {
+                for (FontSpan f : ((Spanned) text).getSpans(0, text.length(), FontSpan.class)) spaced |= f.spacingPx != 0;
+            }
+            this.drawnBySameLines = spaced;
             this.endAligned = endAligned;
             this.maxLines = maxLines;
             this.ellipsize = ellipsize;
@@ -654,6 +769,14 @@ final class TextLayouts {
         return Math.min(count, owner[0].prepared.maxLines);
     }
 
+    /** Whether a final layout {@code l} is of justified text: its lines spread past their runs' advances. */
+    static boolean justified(Layout l) {
+        CharSequence text = l.getText();
+        if (!(text instanceof Spanned)) return false;
+        Owner[] owner = ((Spanned) text).getSpans(0, text.length(), Owner.class);
+        return owner.length > 0 && owner[0].prepared != null && owner[0].prepared.justify;
+    }
+
     /**
      * The layout to ask where characters are in a final layout {@code l}: the
      * same text, spans and width laid out without the {@code PrecomputedText},
@@ -669,12 +792,29 @@ final class TextLayouts {
      * end, the highlight and the handles landed elsewhere, and a tap could
      * miss its link. Positions at span boundaries (backgrounds, underlines)
      * are right, so drawing keeps the measured layout.
+     *
+     * <p>Android 8 has no {@code PrecomputedText} ({@link #prepare} does not
+     * make one there): naming the class throws {@code NoClassDefFoundError},
+     * so the level is checked first.
      */
     static Layout geometry(Layout l) {
-        if (l == null || !(l.getText() instanceof PrecomputedText)) return l;
+        if (l == null || android.os.Build.VERSION.SDK_INT < 28 || !(l.getText() instanceof PrecomputedText)) return l;
         Spanned text = (Spanned) l.getText();
         Owner[] owner = text.getSpans(0, text.length(), Owner.class);
         return owner.length == 0 || owner[0].prepared == null ? l : owner[0].prepared.geometry(l);
+    }
+
+    /**
+     * The layout to draw a final layout {@code l} with, and to ask where what is drawn with its glyphs goes
+     * (backgrounds, underlines, attachments). From Android 15 on, a layout over plain spans puts a line's first glyph
+     * at the line's start; one over a {@code PrecomputedText} still puts half the letter spacing before it. Text with
+     * letter spacing is drawn from {@link SameLines} there. Justified text is not: that would lay it out again.
+     */
+    static Layout drawLayout(Layout l) {
+        if (l == null || android.os.Build.VERSION.SDK_INT < 35 || !(l.getText() instanceof PrecomputedText)) return l;
+        Spanned text = (Spanned) l.getText();
+        Owner[] owner = text.getSpans(0, text.length(), Owner.class);
+        return owner.length > 0 && owner[0].prepared != null && owner[0].prepared.drawnBySameLines ? geometry(l) : l;
     }
 
     static Object prepare(String text, int[] ints, float[] floats, String[] strings, int align,
@@ -705,6 +845,7 @@ final class TextLayouts {
             int weight = ints[o + 2], flags = ints[o + 3], color = ints[o + 4];
             String family = ints[o + 6] >= 0 ? strings[ints[o + 6]] : null;
             String features = ints[o + 7] >= 0 ? strings[ints[o + 7]] : null;
+            String axes = ints[o + 11] >= 0 ? strings[ints[o + 11]] : null;
             float size = floats[i * SPAN_FLOATS] * density;
             float lineHeight = floats[i * SPAN_FLOATS + 1] * density;
             float spacing = floats[i * SPAN_FLOATS + 2] * density;
@@ -712,17 +853,18 @@ final class TextLayouts {
             float offset = floats[i * SPAN_FLOATS + 4] * density;
             // `verticalAlign` on the spans it is in: its baseline raised by it (negative: lowered).
             int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
-            Typeface typeface = typeface(family, weight, (flags & ITALIC) != 0);
+            Typeface typeface = typeface(family, weight, (flags & ITALIC) != 0, axes);
             if (i == 0) {
                 // Base metrics (empty lines, ellipsis) follow the first run.
                 paint.setTextSize(size);
                 paint.setTypeface(typeface);
                 paint.setFontFeatureSettings(features);
+                paint.setFontVariationSettings(paintAxes(weight, axes));
             }
             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
             s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
-            s.setSpan(new ForegroundColorSpan(color), start, end, f);
-            s.setSpan(new FontSpan(typeface, spacing, features), start, end, f);
+            s.setSpan(new RunColor(color), start, end, f);
+            s.setSpan(new FontSpan(typeface, spacing, features, paintAxes(weight, axes)), start, end, f);
             if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
             runStarts[runs] = start;
             runEnds[runs] = end;
@@ -766,7 +908,7 @@ final class TextLayouts {
             int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
             if (start >= end || shift == 0) continue;
             measure.setTypeface(typeface(ints[o + 6] >= 0 ? strings[ints[o + 6]] : null, ints[o + 2],
-                    (ints[o + 3] & ITALIC) != 0));
+                    (ints[o + 3] & ITALIC) != 0, ints[o + 11] >= 0 ? strings[ints[o + 11]] : null));
             measure.setTextSize(Math.round(floats[i * SPAN_FLOATS] * density));
             Paint.FontMetricsInt font = measure.getFontMetricsInt();
             shifts.add(new Object[] {new Shift(shift, font.ascent, font.descent), start, end});
@@ -895,6 +1037,13 @@ final class TextLayouts {
             // Text that fits lays out as at its natural width: same layout.
             width = Math.min(width, toPixels(maxWidthDp, p.density, false));
         }
+        // An ellipsis after a hard-broken line has no room at the natural
+        // width: only then lay out again, in all the width there is.
+        if (width == p.desired() && ellipsizesNatural(p, p.layout(width))) {
+            width = Float.isNaN(maxWidthDp)
+                    ? width + (int) Math.ceil(p.paint.measureText("\u2026")) + 1
+                    : toPixels(maxWidthDp, p.density, false);
+        }
         for (int i = 0; i < p.measuredWidths.length; i++) {
             if (p.measuredWidths[i] == width) return p.measuredSizes[i];
         }
@@ -930,15 +1079,24 @@ final class TextLayouts {
     static Object layout(Object prepared, float widthDp, float heightDp) {
         Prepared p = (Prepared) prepared;
         int width = toPixels(widthDp, p.density, true);
-        // Left-aligned LTR text that fits draws the same in a wider box:
-        // keep the measured layout. Not text a paragraph span aligns to the
-        // right: laid out at its natural width, it would stay on the left.
+        // Left-aligned LTR text that fits draws the same in a wider box: keep
+        // its natural layout, unless it ellipsizes there (an ellipsis on a
+        // hard-broken line then needs the wider box's room, not its own width).
         if (p.alignment == Layout.Alignment.ALIGN_NORMAL && !p.justify && !p.endAligned
                 && width >= p.desired()) {
             StaticLayout natural = p.layout(p.desired());
-            if (natural.getParagraphDirection(0) == Layout.DIR_LEFT_TO_RIGHT) return natural;
+            if (natural.getParagraphDirection(0) == Layout.DIR_LEFT_TO_RIGHT && !ellipsizesNatural(p, natural)) {
+                return natural;
+            }
         }
         return p.layout(width);
+    }
+
+    /** Whether {@code l}, laid out at its natural width, has an ellipsis: there is no room for one beside its line. */
+    private static boolean ellipsizesNatural(Prepared p, StaticLayout l) {
+        if (p.maxLines <= 0 || p.ellipsize == null) return false;
+        for (int i = 0; i < l.getLineCount(); i++) if (l.getEllipsisCount(i) > 0) return true;
+        return false;
     }
 
     /** Floats per line of {@link #lines}. */
@@ -983,7 +1141,7 @@ final class TextLayouts {
      */
     static float[] attachments(Object layout, float density) {
         if (!(layout instanceof Layout)) return new float[0];
-        Layout l = (Layout) layout;
+        Layout l = drawLayout((Layout) layout);
         CharSequence text = l.getText();
         if (!(text instanceof Spanned)) return new float[0];
         Spanned spanned = (Spanned) text;
@@ -1279,6 +1437,40 @@ final class TextLayouts {
         }
     }
 
+    /** Every run draws opaque, without its shadow ({@link #drawCoverage}). Drawing is on the main thread only. */
+    private static boolean coverage;
+
+    /**
+     * Draws the glyphs of {@code layout} opaque whatever their color (a transparent one too), without shadows or
+     * hidden runs: the shape `backgroundClip: "text"` fills. Not a color filter on the layout's paint: TextLine draws
+     * with a recycled copy of it, and {@code Paint.set} does not copy which filter the native paint has, so
+     * only the first text would get it.
+     */
+    static void drawCoverage(Layout layout, android.graphics.Canvas canvas) {
+        coverage = true;
+        try {
+            layout.draw(canvas);
+        } finally {
+            coverage = false;
+        }
+    }
+
+    /** A run's color, but as {@link #drawCoverage} draws. */
+    private static final class RunColor extends android.text.style.CharacterStyle
+            implements android.text.style.UpdateAppearance {
+        private final int color;
+
+        RunColor(int color) {
+            this.color = color;
+        }
+
+        @Override
+        public void updateDrawState(TextPaint paint) {
+            paint.setColor(coverage ? 0xff000000 : color);
+            if (coverage) paint.clearShadowLayer();
+        }
+    }
+
     /** No attachment copies as anything ({@link #copied}). */
     static final int[] NO_COPIES = new int[0];
     static final String[] NO_COPY_TEXTS = new String[0];
@@ -1440,6 +1632,59 @@ final class TextLayouts {
             this.offsetPx = offsetPx;
             this.shiftPx = shiftPx;
         }
+
+        /**
+         * The pieces, in pairs of x, of a solid underline from {@code x1} to {@code x2} that skips ink
+         * ({@code text-decoration-skip-ink: auto}): the first {@code count} values of {@code crossings} are pairs of
+         * x where glyph ink crosses the line, in any order; each is widened by {@code pad} on both sides, and pieces
+         * shorter than {@code min} left between them are dropped.
+         */
+        static float[] skipInk(float x1, float x2, float[] crossings, int count, float pad, float min) {
+            if (count == 0) return x2 - x1 >= min ? new float[] {x1, x2} : new float[0];
+            long[] order = new long[count / 2];
+            for (int i = 0; i < order.length; i++) {
+                // Sorted by left edge: the edge's sortable float bits above, the index below.
+                int bits = Float.floatToIntBits(crossings[i * 2]);
+                order[i] = ((long) (bits ^ ((bits >> 31) & 0x7fffffff)) << 32) | i;
+            }
+            java.util.Arrays.sort(order);
+            float[] out = new float[order.length * 2 + 2];
+            int n = 0;
+            float at = x1;
+            for (long o : order) {
+                int i = (int) o;
+                float left = crossings[i * 2] - pad, right = crossings[i * 2 + 1] + pad;
+                if (left - at >= min) {
+                    out[n++] = at;
+                    out[n++] = Math.min(left, x2);
+                }
+                at = Math.max(at, right);
+                if (at >= x2) break;
+            }
+            if (x2 - at >= min) {
+                out[n++] = at;
+                out[n++] = x2;
+            }
+            return java.util.Arrays.copyOf(out, n);
+        }
+
+        /**
+         * {@code nsh_core::DecorationDashes}: the room between the dashes of a
+         * dashed line {@code length} long and {@code thickness} thick, whose
+         * dashes are three thicknesses long, with gaps near two widened or
+         * narrowed so that the line starts and ends with a whole dash; 0 for a
+         * line too short for two dashes, drawn whole.
+         */
+        static float dashGap(float length, float thickness) {
+            float dash = thickness * 3, gap = thickness * 2;
+            if (!(dash > 0 && length > 2 * dash)) return 0;
+            // As many dashes as fit with gaps of at least `gap`, or one more
+            // with narrower gaps: whichever gaps are nearer `gap`.
+            float fewer = (float) Math.floor((length + gap) / (dash + gap));
+            float wider = fewer > 1 ? (length - fewer * dash) / (fewer - 1) : Float.POSITIVE_INFINITY;
+            float narrower = (length - (fewer + 1) * dash) / fewer;
+            return narrower <= 0 || Math.abs(wider - gap) < Math.abs(narrower - gap) ? wider : narrower;
+        }
     }
 
     /**
@@ -1552,17 +1797,22 @@ final class TextLayouts {
         private final Typeface typeface;
         private final float spacingPx;
         private final String features;
+        /** {@link #paintAxes}. */
+        private final String axes;
 
-        FontSpan(Typeface typeface, float spacingPx, String features) {
+        FontSpan(Typeface typeface, float spacingPx, String features, String axes) {
             this.typeface = typeface;
             this.spacingPx = spacingPx;
             this.features = features;
+            this.axes = axes;
         }
 
         private void apply(TextPaint paint) {
             paint.setTypeface(typeface);
             paint.setLetterSpacing(letterSpacing(spacingPx, paint.getTextSize()));
             paint.setFontFeatureSettings(features);
+            // No work while it does not change: null on every paint before Android 16.
+            paint.setFontVariationSettings(axes);
         }
 
         @Override

@@ -75,7 +75,7 @@ const LOCALES = ['en', 'zh-CN', 'zh-TW'] as const;
 
 function Fixture() {
   const scope = signal<BrowserScope>({ kind: 'all' });
-  const filter = signal<AgentSessionFilter>('all');
+  const filter = signal<'all' | 'archived' | 'needs_you'>('all');
   const sessions = signal<AgentSession[]>([]);
   const bubbled = signal<AgentSession[]>([]);
   const projects = signal<AgentProject[]>([]);
@@ -103,13 +103,12 @@ function Fixture() {
     needsYouCount: () => 0,
     hasMore: () => false,
     loading: () => false,
-    waitingForRevision: () => false,
     error: () => '',
     groupedSessions: () => [],
     sessionGroups: () => [],
     sessionGroupsLoaded: () => true,
     sessionGroupsError: () => '',
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     projectError: () => '',
     setScope: (next) => scope.set(next),
     setFilter: (next) => filter.set(next),

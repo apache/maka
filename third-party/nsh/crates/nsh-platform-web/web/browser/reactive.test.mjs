@@ -75,6 +75,26 @@ test("a spread of a function sets what it gives on each run and unsets what it n
   ]);
 });
 
+test("a spread never reads `children`, which the element's own render", () => {
+  const values = new Values();
+  const calls = [];
+  const runs = [];
+  const reactive = { getOwner: () => null, renderEffect: fn => { runs.push(fn); fn(); } };
+  const dom = createDom((op, args) => calls.push([op, args]), values, reactive, () => true, () => {});
+  let built = 0;
+  dom.rt.spread(values.makeNode(2), {
+    class: "p-2",
+    get children() { built++; return "content"; },
+    cursor: "pointer",
+  });
+  runs[0]();
+  assert.equal(built, 0);
+  assert.deepEqual(calls.filter(([op]) => op === 303).map(([, [, name]]) => name), [
+    "class", "cursor",
+    "class", "cursor",
+  ]);
+});
+
 test("platform backdrops set, update and clear with the matching decoder key", () => {
   const mac = { blending: "behindWindow" };
   const macUpdated = { material: "sidebar" };
@@ -154,6 +174,8 @@ async function fixture() {
     assert.doesNotMatch(entry.name, /rquickjs/);
   }
   imports.nsh_browser = { value: (...args) => { valueCalls++; return bridge.value(...args); } };
+  let pumps = 0;
+  imports.nsh.request_pump = () => { pumps++; };
   const raw = (await WebAssembly.instantiate(module, imports)).exports;
   // As `nsh.js` does: link every part, standard module and feature the runtime kept.
   for (const name of Object.keys(raw)) if (/^nsh_(part|std|feature)_/.test(name)) raw[name]();
@@ -163,12 +185,12 @@ async function fixture() {
     const wasm = values.bind(raw);
     wasm.nsh_browser_initialize();
     let live = true;
-    const invoke = (op, args) => values.boundary(() => values.with([args], ([id]) => values.result(wasm.nsh_browser_call(op, id))), () => raw.nsh_browser_trace());
+    const invoke = (op, args) => values.boundary(() => values.with(args, ids => values.result(wasm.nsh_browser_call(op, ...ids))), () => raw.nsh_browser_trace());
     const api = createReactive(invoke, () => live, values);
     const dom = createDom(invoke, values, api, () => live, () => {});
-    const components = createComponents(invoke, values, api, dom);
+    const components = createComponents(invoke, values, api, dom, () => {});
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -193,6 +215,18 @@ test("browser closures run on the shared Wasm reactive scheduler", { skip: !path
   assert.deepEqual(seen, [6, "disposed"]);
   close();
   assert.throws(() => count(), /disposed/);
+});
+
+test("what a posted call throws goes to its reply only", { skip: !path }, async () => {
+  const f = await fixture();
+  const Box = f.modules().exports.get("test/browser").CallbackBox;
+  const count = f.api.signal(1);
+  let asked = 0;
+  Box.ask(() => { asked++; throw new Error("no answer"); });
+  f.runPosted();
+  assert.equal(asked, 1);
+  assert.equal(count(), 1, "the next read does not throw it");
+  f.close();
 });
 
 test("contexts and untracked reads keep their owner across callbacks", { skip: !path }, async () => {
@@ -602,7 +636,7 @@ test("a canvas redrawn for long reuses its value slots once their generations ar
   // A slot rests at most once between two accountings, so the generations
   // each moved, modulo 4,096, count the slot's uses.
   let used = 0, t = 0;
-  for (let round = 0; round < 40; round++) {
+  for (let round = 0; round < 90; round++) {
     const before = generations();
     for (let frame = 0; frame < 60; frame++) tick.set(++t);
     used += generations().reduce((sum,generation,i)=>sum+((generation-(before[i]??0))&4095),0);
@@ -657,7 +691,7 @@ test("an OffscreenCanvas cleared whole starts its recording anew", { skip: !path
 });
 
 test("navigation keeps duplicate route entries and keymaps validate atomically", { skip: !path }, async () => {
-  const f=await fixture();const env=createEnvironment(f.api,f.invoke,f.dom);
+  const f=await fixture();const env=createEnvironment(f.api,f.invoke,f.dom,()=>{});
   const {createNavStack}=createNavigation(f.api,f.dom,env);
   let dispose,nav;
   f.api.root(stop=>{dispose=stop;nav=createNavStack(["a","a","b"]);});
@@ -673,6 +707,49 @@ test("navigation keeps duplicate route entries and keymaps validate atomically",
 });
 
 
+test("a pop reads the outgoing page's animation before the route disappears", { skip: !path }, async () => {
+  const f = await fixture();
+  const changes = [];
+  const dom = createDom((op, args) => {
+    if (op === 303 && args[1] === "animation") changes.push([args[0], args[2]]);
+    return f.invoke(op, args);
+  }, f.values, f.api, f.live, () => {});
+  const env = createEnvironment(f.api, f.invoke, dom, () => {});
+  const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
+  for (const method of ["pop", "popToRoot"]) {
+    const pages = [];
+    let nav, animation, dispose, observed;
+    f.api.root(stop => {
+      dispose = stop;
+      nav = createNavStack(["home", "list", "detail"]);
+      animation = f.api.signal("slide");
+      f.api.effect(() => { observed = animation(); });
+      // Both mounts of the same stack state need the new animation.
+      const mount = () => NavStack({ state: nav, children: route => {
+        if (route !== "detail") return NavPage({});
+        const props = { get animation() { return nav.routes().includes(route) ? animation() : "none"; } };
+        const page = NavPage(pages.length ? dom.rt.merge({}, props) : props);
+        pages.push(page);
+        return page;
+      } });
+      mount();
+      mount();
+    });
+    assert.equal(pages.length, 2);
+    assert.deepEqual(changes.splice(0), pages.map(page => [page, "slide"]));
+    f.api.batch(() => {
+      animation.set("fade");
+      nav[method]();
+      assert.equal(observed, "slide");
+      assert.deepEqual(changes.splice(0), pages.map(page => [page, "fade"]));
+    });
+    assert.equal(observed, "fade");
+    assert.deepEqual(changes, []);
+    dispose();
+  }
+  f.close();
+});
+
 test("a route's page made by nested hot components is the stack's own screen", { skip: !path }, async () => {
   const f = await fixture();
   // The nodes each parent shows: what the last insert (op 308) returned.
@@ -683,8 +760,8 @@ test("a route's page made by nested hot components is the stack's own screen", {
     if (op === 308) shown.set(args[0], result);
     return result;
   };
-  const dom = createDom(invoke, f.values, f.api, () => true, () => {});
-  const env = createEnvironment(f.api, f.invoke, dom);
+  const dom = createDom(invoke, f.values, f.api, f.live, () => {});
+  const env = createEnvironment(f.api, f.invoke, dom, () => {});
   const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
   // A development bundle's components: each a proxy returning an accessor, here one around the next.
   const { hot } = createHot(f.api, error => { throw error; });
@@ -735,8 +812,8 @@ test("touch dispatch captures, grants, tracks the Rust pan, and releases", { ski
 
 test("virtualized lists recycle owners and preserve the last item while data shrinks", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const data = api.signal([{ id: "a" }, { id: "b" }, { id: "c" }]);
   const rows = [], reports = [];
   let node, dispose, cleaned = 0;
@@ -782,6 +859,7 @@ test("virtualized lists make no new cell for a row past the end after data shrin
       prop() {}, append() {}, insert() {},
     },
     listen() {},
+    takesElement: () => false,
   };
   const reactive = {
     getOwner: () => null,
@@ -828,10 +906,101 @@ test("virtualized lists make no new cell for a row past the end after data shrin
   assert.deepEqual(rows.map(row => row.id), ["r0", "r1", "r4"]);
 });
 
+test("a keyed row a filter leaves at another index lives in one cell", () => {
+  const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+  const removed = [], cells = [];
+  const invoke = (op, args) => { if (op === 306) removed.push(args[1]); };
+  let nextId = 2;
+  const dom = {
+    rt: {
+      element(kind) {
+        const node = { kind };
+        values.nodeIds.set(node, nextId);
+        nextId += 2;
+        if (kind === "cell") cells.push(node);
+        return node;
+      },
+      prop() {}, append() {}, insert() {},
+    },
+    listen() {},
+    takesElement: () => false,
+  };
+  const reactive = {
+    getOwner: () => null,
+    cleanup() {},
+    untracked: f => f(),
+    batch: f => f(),
+    runWithOwner: (owner, f) => f(),
+    root: f => f(() => {}),
+    signal(value) {
+      const get = () => value;
+      get.set = next => { value = next; };
+      return get;
+    },
+    computed(fn) {
+      let last;
+      return () => { last = fn(last); return last; };
+    },
+    renderEffect(fn) { fn(); },
+  };
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  const all = Array.from({ length: 7 }, (_, i) => ({ id: `r${i}` }));
+  const data = reactive.signal(all), items = [];
+  const node = lists.render({
+    get each() { return data(); },
+    keyExtractor: item => item.id,
+    children(item) { items.push(item); return null; },
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, all.map((_, i) => [i, i]));
+  assert.deepEqual(items.map(item => item().id), all.map(row => row.id));
+
+  data.set([all[3]]);
+  // The cell at index 0 shows the row; the one it left lets its content go.
+  assert.equal(items[0]().id, "r3");
+  assert.deepEqual(removed, [cells[3]]);
+  const live = items.filter((_, slot) => !removed.includes(cells[slot]));
+  assert.equal(live.filter(item => item().id === "r3").length, 1);
+});
+
+test("an Each in a cell the shrinking list lets go while the Each runs ends with it", { skip: !path }, async () => {
+  const { createLists } = await import("./list.js");
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
+  const all = Array.from({ length: 8 }, (_, id) => ({ id, tags: [`${id}a`, `${id}b`] }));
+  const even = api.signal(false), made = [], gone = [];
+  let node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    const rows = api.computed(() => even() ? all.filter(row => row.id % 2 === 0) : all);
+    // Read before the row, so the change runs the `<Each>` first; the row it reads next brings the list
+    // up to date, which lets the cell of row 6 go: the row is at index 3 now.
+    const shown = api.computed(() => rows().length > 4 ? 2 : 1);
+    node = lists.render({ get each() { return rows(); }, keyExtractor: row => row.id,
+      children: row => dom.rt.each(() => { const count = shown(); return row().tags.slice(0, count); }, tag => {
+        const text = tag();
+        made.push(text);
+        api.cleanup(() => gone.push(text));
+        return dom.rt.text(text);
+      }) });
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 6], [1, 7]]);
+  assert.deepEqual(made, ["6a", "6b", "7a", "7b"]);
+  even.set(true);
+  assert.deepEqual(gone.toSorted(), ["6a", "6b", "7b"]);
+  // The list goes on: the rows left take cells.
+  lists.bind(id, [[2, 2], [3, 3]]);
+  assert.deepEqual(made.slice(4), ["4a", "6a"]);
+  dispose();
+  assert.deepEqual(gone.toSorted(), made.toSorted());
+  close();
+});
+
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const data = api.signal([{ id: "a" }, { id: "b" }]);
   const shown = [], indices = [];
   let node, dispose;
@@ -854,8 +1023,8 @@ test("list cells keep their items when items are inserted before them", { skip: 
 
 test("list header, footer and empty that are one If or Each follow their conditions", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const on = api.signal(false), shown = [];
   const reader = name => () => () => { shown.push(name); return name; };
   let dispose;
@@ -875,8 +1044,8 @@ test("list header, footer and empty that are one If or Each follow their conditi
 
 test("a list separator that is one If follows its condition after rows move", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const on = api.signal(false), data = api.signal(["a", "b", "c"]);
   let reads = 0, node, dispose;
   api.root(stop => {
@@ -900,8 +1069,8 @@ test("a list separator that is one If follows its condition after rows move", { 
 
 test("list reads props.each once per reactive change across empty, separator and viewability", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const data = api.signal([{ id: "a" }, { id: "b" }, { id: "c" }]);
   const reports = [];
   let reads = 0, node, dispose;
@@ -973,6 +1142,7 @@ test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as ch
         insert() {},
       },
       listen() {},
+      takesElement: () => false,
     };
     const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
     const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
@@ -992,8 +1162,8 @@ test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as ch
 
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
   const { createResource } = await import("./resource.js");
-  const { api, invoke, close } = await fixture();
-  const resource = createResource(invoke, api, () => true, () => {});
+  const { api, invoke, close, live } = await fixture();
+  const resource = createResource(invoke, api, live, () => {});
   const source = api.signal(1), requests = [];
   let result, dispose;
   api.root(stop => {
@@ -1018,8 +1188,8 @@ test("resources cancel superseded loads, retain values, and ignore settlement af
 
 test("list binding continues after a row failure and teardown finishes after cleanup throws", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   let node, dispose, made = [], cleaned = [];
   api.root(stop => {
     dispose = stop;
@@ -1041,8 +1211,8 @@ test("list binding continues after a row failure and teardown finishes after cle
 
 test("readonly list sources bind lazily, replace without scanning keys, and support spliceFrom and viewability", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const reads = [];
   const makeSource = (prefix, len, spliceFrom) => ({
     length: len,
@@ -1258,7 +1428,7 @@ test("readonly list sources bind lazily, replace without scanning keys, and supp
       },
     },
   };
-  const recLists = createLists(invoke, values, api, recDom, () => true, () => {});
+  const recLists = createLists(invoke, values, api, recDom, live, () => {});
   let closed = false;
   const closedPrev = {
     get length() { if (closed) throw new Error("source closed"); return 2; },
@@ -1317,8 +1487,8 @@ test("readonly list sources bind lazily, replace without scanning keys, and supp
 
 test("standard utilities retain Buffer, hash, compression, and virtual path behavior", { skip: !path }, async () => {
   const { createStandard } = await import("./standard.js");
-  const { invoke, close } = await fixture();
-  const modules = createStandard(invoke, () => true), { Buffer } = modules.get("buffer"), crypto = modules.get("crypto"), zlib = modules.get("zlib"), paths = modules.get("path"), url = modules.get("url");
+  const { invoke, close, live } = await fixture();
+  const modules = createStandard(invoke, live), { Buffer } = modules.get("buffer"), crypto = modules.get("crypto"), zlib = modules.get("zlib"), paths = modules.get("path"), url = modules.get("url");
   const native = await import("node:crypto");
   const bytes = Buffer.from("Native Shell");
   assert.equal(bytes.toString("base64"), "TmF0aXZlIFNoZWxs");
@@ -1333,7 +1503,10 @@ test("standard utilities retain Buffer, hash, compression, and virtual path beha
   assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), { name: "RangeError", message: /output exceeds/ });
   assert.equal(paths.resolve("docs", "..", "images"), "/images");
   assert.equal(url.pathToFileURL("docs/a b#c%20.txt").href, "file:///docs/a%20b%23c%2520.txt");
-  assert.equal(url.fileURLToPath("file:///a%20b"), "/a%20b");
+  assert.equal(url.fileURLToPath("file:///a%20b"), "/a b");
+  assert.equal(url.fileURLToPath("file:///%E4%BD%A0%E5%A5%BD.txt"), "/你好.txt");
+  assert.throws(() => url.fileURLToPath("file:///a%2Fb"), TypeError);
+  assert.throws(() => url.fileURLToPath("https://example.com/a"), TypeError);
   assert.equal(url.domainToUnicode("xn--bcher-kva.de"), "bücher.de");
   close();
 });
@@ -1354,8 +1527,8 @@ test("symbol and bigint keyed rows reuse identity and release symbol intern entr
 
 test("hash updates consume ArrayBuffers immediately and HMAC refuses CRC", { skip: !path }, async () => {
   const { createStandard } = await import("./standard.js");
-  const { invoke, close } = await fixture();
-  const crypto = createStandard(invoke, () => true).get("crypto");
+  const { invoke, close, live } = await fixture();
+  const crypto = createStandard(invoke, live).get("crypto");
   const input = new Uint8Array([1, 2]), key = new Uint8Array([3, 4]);
   const hash = crypto.createHash("sha256").update(input.buffer), hmac = crypto.createHmac("sha256", key.buffer).update(input.buffer);
   input.fill(0); key.fill(0);
@@ -1454,6 +1627,235 @@ test("a listener whose owner went runs unowned, as QuickJS runs it", { skip: !pa
   close();
 });
 
+test("a listener runs unowned while its view's owner lives, as QuickJS runs it", { skip: !path }, async () => {
+  const { api, values, dom, close } = await fixture();
+  const count = api.signal(1);
+  let node, dispose, doubled, owner = "not called";
+  api.root(stop => {
+    dispose = stop;
+    node = dom.rt.element("view");
+    // A press that closes the view it belongs to (a page switch), then
+    // makes state that outlives it.
+    dom.rt.prop(node, "onPress", () => {
+      owner = api.getOwner();
+      dispose();
+      doubled = api.computed(() => count() * 2);
+      api.cleanup(() => assert.fail("a listener's cleanup has no owner to run with"));
+    });
+  });
+  dom.event(values.nodeIds.get(node), "onPress", 1);
+  assert.equal(owner, null);
+  assert.equal(doubled(), 2);
+  count.set(5);
+  assert.equal(doubled(), 10);
+  close();
+});
+
+/** An app whose events reach their handlers, and the `value`s its inputs are given since the last call. */
+async function inputs() {
+  const f = await fixture();
+  f.invoke(400, [(name, args) => {
+    if (name === "event") f.dom.event(...args);
+    if (name === "typed") f.components.typed(...args);
+  }]);
+  return { ...f, given: () => f.takeOps().filter(([op]) => op === "value").map(([, , text]) => text) };
+}
+
+test("an input the user typed into goes back to its value for a write that changes nothing", { skip: !path }, async () => {
+  const { api, values, dom, edit, given, hasPendingOps, takePumps, close } = await inputs();
+  try {
+    const code = api.signal("12"), limit = api.signal(3);
+    let reads = 0;
+    const input = dom.rt.element("input");
+    dom.rt.bindProp(input, "value", () => { reads++; return code().slice(0, limit()); });
+    dom.rt.prop(input, "onChange", ({ value }) => { if (value !== "later") code.set(value.replace(/\D/g, "")); });
+    const id = values.nodeIds.get(input);
+    assert.deepEqual(given(), ["12"]);
+    code.set("12");
+    assert.deepEqual([given(), takePumps()], [[], 0], "no one typed");
+    edit(id, "12a");
+    assert.deepEqual(given(), ["12"]);
+    code.set("12");
+    assert.deepEqual(given(), [], "it shows its value already");
+    assert.equal(reads, 1);
+    // Its handler leaves this edit for later: whatever writes then asks the
+    // engine to look, no op being queued.
+    edit(id, "later");
+    takePumps();
+    assert.deepEqual(given(), []);
+    assert.ok(!hasPendingOps());
+    code.set("12");
+    assert.ok(takePumps() > 0);
+    assert.ok(hasPendingOps());
+    assert.deepEqual(given(), ["12"]);
+    assert.ok(!hasPendingOps());
+    // The write for an edit does not answer the one after it.
+    edit(id, "12b");
+    edit(id, "later");
+    assert.deepEqual(given(), []);
+    // Nor does a write its value does not read, and one that gives another
+    // text is told as any is.
+    api.signal(0).set(0);
+    assert.deepEqual(given(), []);
+    code.set("1234");
+    assert.deepEqual(given(), ["123"]);
+    // The value runs again and gives the text it gave.
+    edit(id, "12345");
+    assert.deepEqual(given(), ["123"]);
+  } finally { close(); }
+});
+
+test("an input's value in a spread goes back as its own does, and no other prop puts it back", { skip: !path }, async () => {
+  const { api, values, dom, edit, given, hasPendingOps, close } = await inputs();
+  const { merge, spread } = dom.rt;
+  const sources = [
+    getters => getters(),
+    getters => getters,
+    getters => merge(getters, { maxLength: 9 }),
+    getters => api.split(merge(getters, { maxLength: 9 }), ["maxLength"])[1],
+    (_, code, hint) => merge(() => ({ get value() { return code(); } }), { get placeholder() { return hint(); } }),
+  ];
+  try {
+    for (const source of sources) {
+      const code = api.signal("12"), hint = api.signal("Code");
+      const getters = () => ({ get value() { return code(); }, get placeholder() { return hint(); } });
+      const input = dom.rt.element("input");
+      const dispose = api.root(dispose => { spread(input, source(getters, code, hint)); return dispose; });
+      const id = values.nodeIds.get(input);
+      assert.deepEqual(given(), ["12"]);
+      const writes = [
+        [() => hint.set("a"), []],
+        [() => hint.set("a"), []],
+        [() => code.set("12"), ["12"]],
+        [() => { hint.set("b"); code.set("12"); }, ["12"]],
+        [() => api.batch(() => { hint.set("c"); code.set("12"); }), ["12"]],
+        [() => api.batch(() => { code.set("12"); hint.set("d"); }), ["12"]],
+        // Another text goes to it by itself, once.
+        [() => api.batch(() => { code.set("34"); hint.set("e"); }), ["34"]],
+        [() => code.set("12"), ["12"]],
+      ];
+      for (const [write, texts] of writes) {
+        edit(id, "12a");
+        assert.deepEqual(given(), [], "nothing was written");
+        write();
+        assert.deepEqual(given(), texts, `${source}, ${write}`);
+        assert.ok(!hasPendingOps());
+      }
+      dispose();
+    }
+  } finally { close(); }
+});
+
+// Which of its props a write is for cannot be told.
+test("a function that reads all its props at once leaves an input what the user typed", { skip: !path }, async () => {
+  const { api, values, dom, modules, edit, typed, given, takeOps, close } = await inputs();
+  const { bindProp, merge, spread } = dom.rt;
+  const give = [
+    (input, read) => spread(input, read),
+    (input, read) => spread(input, merge(read, { maxLength: 9 })),
+    (input, read) => spread(input, api.split(merge(read, { maxLength: 9 }), ["maxLength"])[1]),
+    // A component's, which gives its input the one.
+    (input, read) => { const props = merge(read, { maxLength: 9 }); bindProp(input, "value", () => props.value); },
+    (input, read) => { const props = merge(read, { maxLength: 9 }), text = api.computed(() => props.value); bindProp(input, "value", () => text()); },
+  ];
+  try {
+    for (const props of give) {
+      const code = api.signal("12"), hint = api.signal("Code");
+      const input = dom.rt.element("input");
+      const dispose = api.root(dispose => { props(input, () => ({ value: code(), placeholder: hint() })); return dispose; });
+      const id = values.nodeIds.get(input);
+      assert.deepEqual(given(), ["12"]);
+      const writes = [
+        [() => hint.set("a"), []],
+        [() => hint.set("a"), []],
+        [() => code.set("12"), []],
+        [() => api.batch(() => { code.set("12"); hint.set("b"); }), []],
+        [() => code.set("34"), ["34"]],
+      ];
+      for (const [write, texts] of writes) {
+        edit(id, "12a");
+        write();
+        assert.deepEqual(given(), texts, `${props}, ${write}`);
+      }
+      dispose();
+    }
+    // So does one that gives a component written in Rust its props.
+    const { Field } = modules().exports.get("test/browser");
+    const code = api.signal("12"), length = api.signal(4);
+    const field = props => values.nodeIds.get(api.root(() => Field(merge(props, { onChange() {} }))));
+    const read = field(() => ({ value: code(), length: length() }));
+    const getters = field(() => ({ get value() { return code(); }, get length() { return length(); } }));
+    const again = () => takeOps().filter(([op]) => op === "prop").map(([, id, name]) => [id === read ? "read" : "getters", name]);
+    again();
+    typed(read);
+    typed(getters);
+    length.set(4);
+    assert.deepEqual(again(), [["getters", "length"]]);
+    length.set(5);
+    assert.deepEqual(again(), [["read", "length"], ["getters", "length"]]);
+    code.set("12");
+    assert.deepEqual(again(), [["getters", "value"]]);
+  } finally { close(); }
+});
+
+test("of two inputs of one signal, the one its handler takes out is told nothing", { skip: !path }, async () => {
+  const { api, values, dom, edit, takeOps, close } = await inputs();
+  try {
+    const code = api.signal("12");
+    const field = change => {
+      let id;
+      api.root(dispose => {
+        const input = dom.rt.element("input");
+        dom.rt.bindProp(input, "value", () => code());
+        dom.rt.prop(input, "onChange", () => change(dispose));
+        id = values.nodeIds.get(input);
+      });
+      return id;
+    };
+    const kept = field(() => {}), gone = field(dispose => { code.set("12"); dispose(); });
+    takeOps();
+    edit(kept, "12k");
+    edit(gone, "12a");
+    assert.deepEqual(takeOps().filter(([op]) => op === "value"), [["value", kept, "12"]]);
+  } finally { close(); }
+});
+
+// The input a component written in Rust shows its text in is the component's:
+// the app gives it the text as a prop.
+test("a component typed into is given a text again for a write that changes nothing", { skip: !path }, async () => {
+  const { api, values, modules, typed, takeOps, takePumps, close } = await inputs();
+  try {
+    const { Field } = modules().exports.get("test/browser");
+    const code = api.signal("12"), length = api.signal(4), locked = api.signal(false);
+    const field = api.root(() => Field({
+      get value() { return code(); }, get length() { return length(); }, get locked() { return locked(); }, onChange() {},
+    }));
+    const id = values.nodeIds.get(field);
+    const given = () => takeOps().filter(([op, to]) => op === "prop" && to === id).map(([, , name]) => name);
+    assert.deepEqual(given(), ["value", "length", "locked"]);
+    code.set("12");
+    assert.deepEqual(given(), [], "no one typed");
+    typed(id);
+    takePumps();
+    assert.deepEqual(given(), [], "nothing was written since");
+    code.set("12");
+    assert.ok(takePumps() > 0);
+    assert.deepEqual(given(), ["value"]);
+    code.set("12");
+    assert.deepEqual(given(), [], "it was given again already");
+    typed(id);
+    locked.set(false);
+    assert.deepEqual(given(), [], "no input shows a boolean");
+    length.set(4);
+    assert.deepEqual(given(), ["length"]);
+    // A write that changes it gives it once, as before anyone typed.
+    code.set("3");
+    assert.deepEqual(given(), ["value"]);
+    code.set("3");
+    assert.deepEqual(given(), []);
+  } finally { close(); }
+});
+
 test("an on* prop NSH does not know is skipped, as QuickJS skips it", { skip: !path }, async () => {
   const { api, dom, close } = await fixture();
   api.root(() => {
@@ -1470,9 +1872,9 @@ test("an on* prop NSH does not know is skipped, as QuickJS skips it", { skip: !p
 
 test("host events preserve order, owner cleanup and platform calls", { skip: !path }, async () => {
   const { createHost } = await import("./host.js");
-  const { api, invoke, dom, close } = await fixture();
+  const { api, invoke, dom, close, live } = await fixture();
   const calls = [], heard = [], posts = [];
-  const channel = createHost(invoke, api, dom, { host: () => true }, () => true, { call: async (...args) => { calls.push(args); return 42; }, post: (...args) => posts.push(args) });
+  const channel = createHost(invoke, api, dom, { host: () => true }, live, { call: async (...args) => { calls.push(args); return 42; }, post: (...args) => posts.push(args) });
   assert.equal(channel.host.available(), true);
   channel.event("ready", 1);
   let dispose;
@@ -1484,7 +1886,7 @@ test("host events preserve order, owner cleanup and platform calls", { skip: !pa
   channel.host.post("note", { b: 2 });
   assert.deepEqual(posts, [["note", { b: 2 }]]);
   // Without the page's host, posts go nowhere.
-  createHost(invoke, api, dom, { host: () => false }, () => true, { post: () => assert.fail("posted without a host") }).host.post("note");
+  createHost(invoke, api, dom, { host: () => false }, live, { post: () => assert.fail("posted without a host") }).host.post("note");
   dispose(); channel.event("ready", 3); assert.deepEqual(heard, [1, 2]);
   const top = [];
   channel.host.on("top", value => top.push(value));
@@ -1509,6 +1911,92 @@ test("Rust component event callbacks retain their error boundary owner", { skip:
   const read = value => typeof value === "function" ? read(value()) : value;
   assert.equal(read(output), "component event");
   dispose(); close();
+});
+
+// A lone child's getter holds the app's expression as written
+// (`{items().map(..)}`), with no effect of its own: the children are read
+// again when what it reads changes, while the component shows them.
+test("a lazy component's children follow what their expression reads while shown", { skip: !path }, async () => {
+  const { api, values, components, close } = await fixture();
+  const Component = components.make({ name: "Fixture", id: 0, props: [{ name: "children", kind: "children" }], events: [], methods: [], hostProps: [], lazy: true }, () => {});
+  const seen = [];
+  const cleaned = [];
+  let dispose, node, count;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(1);
+    node = Component({ get children() {
+      const value = count();
+      seen.push(value);
+      api.cleanup(() => cleaned.push(value));
+      return `Item ${value}`;
+    } });
+  });
+  const id = values.nodeIds.get(node);
+  assert.deepEqual(seen, []);
+  components.children(id, true);
+  assert.deepEqual(seen, [1]);
+  count.set(2);
+  assert.deepEqual([seen, cleaned], [[1, 2], [1]]);
+  components.children(id, false);
+  count.set(3);
+  assert.deepEqual([seen, cleaned], [[1, 2], [1, 2]]);
+  components.children(id, true);
+  assert.deepEqual(seen, [1, 2, 3]);
+  dispose();
+  close();
+});
+
+// `user.set(null)` closes `<Sheet open={user() !== null}>{card(user()!)}</Sheet>`:
+// its child is not read again on its way out, only when it opens again.
+test("a lazy component's children stay as they are while it closes", { skip: !path }, async () => {
+  const { api, values, components, close } = await fixture();
+  const spec = { name: "Fixture", id: 0, props: [{ name: "children", kind: "children" }], events: ["openChange"], methods: [], hostProps: [], lazy: true };
+  const Component = components.make(spec, () => {});
+  const mount = make => {
+    const result = { made: [], cleaned: [], user: undefined };
+    api.root(dispose => {
+      result.dispose = dispose;
+      result.user = api.signal({ name: "Ann" });
+      const children = () => {
+        const { name } = result.user();
+        result.made.push(name);
+        api.cleanup(() => result.cleaned.push(name));
+        return name;
+      };
+      result.id = values.nodeIds.get(Component(make(result, children)));
+    });
+    components.children(result.id, true);
+    return result;
+  };
+
+  const controlled = mount(({ user }, children) => ({ get open() { return user() !== null; }, get children() { return children(); } }));
+  controlled.user.set(null);
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann"], []]);
+  controlled.user.set({ name: "Bob" });
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann", "Bob"], ["Ann"]]);
+  controlled.user.set(null);
+  components.children(controlled.id, false);
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann", "Bob"], ["Ann", "Bob"]]);
+  controlled.dispose();
+
+  // Closed by its trigger: the app clears the user as it hears of it.
+  const own = mount(({ user }, children) => ({ onOpenChange({ open }) { user.set(open ? { name: "Cid" } : null); }, get children() { return children(); } }));
+  components.component(own.id, "openChange", { open: false });
+  assert.deepEqual([own.made, own.cleaned], [["Ann"], []]);
+  components.component(own.id, "openChange", { open: true });
+  assert.deepEqual([own.made, own.cleaned], [["Ann", "Cid"], ["Ann"]]);
+  own.dispose();
+  assert.deepEqual(own.cleaned, ["Ann", "Cid"]);
+
+  // Nothing its children read changed: they are kept as it opens again.
+  let shown;
+  const kept = mount((_, children) => { shown = api.signal(true); return { get open() { return shown(); }, get children() { return children(); } }; });
+  shown.set(false);
+  shown.set(true);
+  assert.deepEqual([kept.made, kept.cleaned], [["Ann"], []]);
+  kept.dispose();
+  close();
 });
 
 test("Rust renderer getters retain their error boundary owner", { skip: !path }, async () => {
@@ -1637,6 +2125,39 @@ test("merged props answer `in` from their sources, getters included", { skip: !p
   assert.ok("style" in props);
   assert.ok(!("missing" in props));
   assert.equal(props.children, "label");
+  close();
+});
+
+test("an element prop is built again only for what it reads, and goes with its view", { skip: !path }, async () => {
+  const { api, dom, components, values, invoke, live, close } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
+  const makers = {
+    component: components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: ["testID", "tooltip"] }, () => {}),
+    spread: props => dom.rt.spread(dom.rt.element("view"), props),
+    list: props => lists.render(Object.defineProperties({ each: [], children: () => null }, Object.getOwnPropertyDescriptors(props))),
+  };
+  // `tooltip={<Tooltip />}` is a getter that builds the element; a function
+  // (`tooltip={() => <Tooltip />}`) is a plain value, which gives it.
+  for (const name of Object.keys(makers)) for (const kind of ["get", "value"]) {
+    const label = api.signal("a"), tip = api.signal("Save");
+    let built = 0, gone = 0, dispose;
+    const build = () => {
+      if (!tip()) return undefined;
+      built++;
+      api.cleanup(() => { gone++; });
+      return dom.rt.element("view");
+    };
+    const props = Object.defineProperty({ get testID() { return label(); } }, "tooltip", { enumerable: true, [kind]: build });
+    api.root(stop => { dispose = stop; makers[name](props); });
+    const seen = [[built, gone]];
+    for (const change of [
+      () => label.set("b"), () => label.set("c"),
+      // Followed as before the other prop changed: replaced, gone, back.
+      () => tip.set("Save all"), () => tip.set(""), () => tip.set("Save"),
+      dispose, () => { tip.set("Save all"); label.set("d"); },
+    ]) { change(); seen.push([built, gone]); }
+    assert.deepEqual(seen, [[1, 0], [1, 0], [1, 0], [2, 1], [2, 2], [3, 2], [3, 3], [3, 3]], `${name}, ${kind}`);
+  }
   close();
 });
 
@@ -2112,4 +2633,463 @@ test("keyed rows skip unchanged index writes and structure-preserving churn whil
     assert.equal(seenLabels.get("a"), "A3");
     dispose();
   } finally { close(); }
+});
+
+test("direct signal reads and writes avoid per-field handle unpacking across the value bridge", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    const flag = f.api.signal(false);
+    const count = f.api.signal(1);
+
+    f.resetValueCalls();
+    assert.equal(flag(), false);
+    assert.equal(f.valueCalls, 0);
+
+    f.resetValueCalls();
+    assert.equal(flag.set(true), true);
+    assert.equal(f.valueCalls, 0);
+    assert.equal(flag(), true);
+
+    f.resetValueCalls();
+    assert.equal(count(), 1);
+    assert.ok(f.valueCalls <= 1, `expected <= 1 value bridge call for read, got ${f.valueCalls}`);
+
+    f.resetValueCalls();
+    assert.equal(count.set(2), 2);
+    assert.ok(f.valueCalls <= 2, `expected <= 2 value bridge calls for write, got ${f.valueCalls}`);
+    assert.equal(count(), 2);
+  } finally { f.close(); }
+});
+
+// #7423: every argument crossed as an item of an array, to be read, retained
+// and released on its own, so a static view took some 200 calls.
+test("making an element takes a few value bridge calls per prop", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    let node;
+    const count = body => { f.resetValueCalls(); body(); return f.valueCalls; };
+    f.api.root(() => {
+      const created = count(() => { node = f.dom.rt.element("view"); });
+      assert.ok(created <= 6, `element: ${created}`);
+      const prop = count(() => f.dom.rt.prop(node, "testID", "a"));
+      assert.ok(prop <= 6, `string prop: ${prop}`);
+      const style = count(() => f.dom.rt.prop(node, "style", { width: 20 }));
+      assert.ok(style <= 15, `style of one property: ${style}`);
+      const effect = count(() => f.api.renderEffect(() => {}));
+      assert.ok(effect <= 5, `effect: ${effect}`);
+      const untracked = count(() => f.api.untracked(() => {}));
+      assert.ok(untracked <= 1, `untracked: ${untracked}`);
+      const computed = count(() => f.api.computed(() => 1));
+      assert.ok(computed <= 5, `computed: ${computed}`);
+    });
+  } finally { f.close(); }
+});
+
+test("call arguments keep their values, missing ones are undefined and text of any length crosses whole", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    // A context's fallback comes back as it was given.
+    const symbol = Symbol("s"), object = {}, fn = () => {};
+    for (const value of [undefined, null, false, true, 0, NaN, 4294967295, -1, "", "é", "😀".repeat(40), "a".repeat(64), "a".repeat(65), symbol, object, fn, 5n]) {
+      assert.ok(Object.is(f.invoke(112, [{}, value]), value), String(value));
+    }
+    assert.equal(f.invoke(112, [{}]), undefined);
+    // Text around the sizes of the buffers it is read into.
+    const { echo } = f.modules().exports.get("test/browser").CallbackBox;
+    for (const text of ["", "a", "é", "a".repeat(32), "a".repeat(33), "a".repeat(31) + "é", "é".repeat(32), "é".repeat(33), "a".repeat(63) + "é", "a".repeat(64), "a".repeat(65), "中".repeat(200), "😀".repeat(200)]) {
+      assert.equal(echo(text), text);
+    }
+    assert.equal(echo("\ud800"), "\ufffd");
+    assert.throws(() => f.invoke(301, [1]), /expected text/);
+    assert.throws(() => f.invoke(301, []), /expected text/);
+  } finally { f.close(); }
+});
+
+test("linked signals follow their source until set, as in nsh-js", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const seen = [];
+  let dispose, options, selected;
+  api.root(stop => {
+    dispose = stop;
+    options = api.signal(["a", "b"]);
+    selected = api.linkedSignal(() => options()[0]);
+    api.effect(() => seen.push(selected()));
+  });
+  assert.deepEqual(seen, ["a"]);
+  selected.set("b"); assert.equal(selected(), "b");
+  selected.update(v => v + "!"); assert.equal(selected(), "b!");
+  // The source changes: the derived value again, even when equal to before.
+  options.set(["a", "c"]); assert.equal(selected(), "a");
+  selected.set("c"); options.set(["c"]); assert.equal(selected(), "c");
+  assert.deepEqual(seen, ["a", "b", "b!", "a", "c"]);
+  dispose(); close();
+});
+
+test("loading boundaries show their fallback until first loads end and async computeds track their reads", { skip: !path }, async () => {
+  const { api, invoke, close, live } = await fixture();
+  const { createResource } = await import("./resource.js");
+  const resource = createResource(invoke, api, live, () => {});
+  const read = v => typeof v === "function" ? read(v()) : v;
+  const loads = [], aborted = [];
+  let output, dispose, id, user;
+  api.root(stop => {
+    dispose = stop;
+    id = api.signal(1);
+    output = api.Loading({
+      fallback: () => "loading",
+      get children() {
+        user = resource.tracked(async info => {
+          const n = id();
+          info.signal.addEventListener("abort", () => aborted.push(n));
+          return await new Promise(resolve => loads.push(resolve));
+        });
+        // A resource with an initial value does not hold the boundary.
+        resource(() => new Promise(() => {}), { initialValue: 0 });
+        return () => `${user.state()} ${user() ?? "-"}`;
+      },
+    });
+  });
+  assert.equal(read(output), "loading");
+  assert.equal(loads.length, 1);
+  // A new read value supersedes the running load.
+  id.set(2);
+  assert.deepEqual(aborted, [1]);
+  assert.equal(loads.length, 2);
+  loads[0]("one"); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(read(output), "loading");
+  loads[1]("two"); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(read(output), "ready two");
+  // Loading again keeps the content, not the fallback.
+  user.refetch();
+  assert.equal(read(output), "refreshing two");
+  dispose(); close();
+});
+
+// A lone child's getter holds the app's expression as written
+// (`{items().map(..)}`), with no effect of its own: the boundary and the
+// provider read it again when what it reads changes.
+test("a lone child of ErrorBoundary, Loading and a provider follows what its expression reads", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const Name = api.context("none");
+  const read = value => typeof value === "function" ? read(value()) : Array.isArray(value) ? value.flatMap(read) : [value];
+  const cleaned = [];
+  let dispose, count, outputs;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(1);
+    const props = () => ({ value: "x", get children() {
+      const value = count();
+      api.cleanup(() => cleaned.push(value));
+      // The function runs later: it still finds the provider.
+      return [value].map(n => () => `${n} ${Name()}`);
+    } });
+    outputs = [api.ErrorBoundary(props()), api.Loading(props()), Name.Provider(props())];
+  });
+  assert.deepEqual(outputs.flatMap(read), ["1 none", "1 none", "1 x"]);
+  count.set(2);
+  assert.deepEqual(outputs.flatMap(read), ["2 none", "2 none", "2 x"]);
+  assert.deepEqual(cleaned, [1, 1, 1]);
+  dispose();
+  assert.deepEqual(cleaned, [1, 1, 1, 2, 2, 2]);
+  close();
+});
+
+test("a lone child that throws when read again reaches its own boundary, and reset reads it again", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const read = value => typeof value === "function" ? read(value()) : value;
+  let dispose, count, output, reset, runs = 0;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(1);
+    output = api.ErrorBoundary({
+      fallback: () => "outer",
+      get children() {
+        return api.ErrorBoundary({
+          fallback: (error, again) => { reset = again; return `caught ${error.message}`; },
+          get children() { runs++; if (count() === 2) throw new Error("two"); return `Item ${count()}`; },
+        });
+      },
+    });
+  });
+  assert.equal(read(output), "Item 1");
+  count.set(2);
+  assert.equal(read(output), "caught two");
+  assert.equal(runs, 2);
+  // The children are gone: only the reset reads them again.
+  count.set(3);
+  assert.equal(read(output), "caught two");
+  reset();
+  assert.equal(read(output), "Item 3");
+  count.set(4);
+  assert.deepEqual([read(output), runs], ["Item 4", 4]);
+  dispose();
+  close();
+});
+
+test("a provider's lone child that throws is rendered once, whatever is around it", { skip: !path }, async () => {
+  for (const boundary of [true, false]) {
+    const { api, close } = await fixture();
+    const Name = api.context("none");
+    const read = value => typeof value === "function" ? read(value()) : value;
+    let runs = 0;
+    const provide = depth => (depth % 2 ? Name.Provider : api.Loading)({ value: "x", get children() {
+      if (depth) return provide(depth - 1);
+      runs++;
+      throw new Error("child");
+    } });
+    // Read after the root is made: a boundary gets the error as that ends.
+    const render = () => read(api.root(() => boundary
+      ? api.ErrorBoundary({ fallback: error => `caught ${error.message}`, get children() { return provide(5); } })
+      : provide(5)));
+    if (boundary) assert.equal(render(), "caught child");
+    else assert.throws(render, /child/);
+    assert.equal(runs, 1, `boundary: ${boundary}`);
+    close();
+  }
+});
+
+// Setting the context again on each run would stack a frame per run, which
+// every lookup walks and whose drop recurses.
+test("a lone child read many times keeps the one context set for it", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const Name = api.context("none");
+  const seen = [];
+  let dispose, count;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(0);
+    const props = () => ({ value: "x", get children() {
+      const value = count();
+      return () => { if (value % 20000 === 0) seen.push(`${value} ${Name()}`); };
+    } });
+    const outputs = [api.ErrorBoundary(props()), api.Loading(props()), Name.Provider(props())];
+    api.renderEffect(() => outputs.forEach(read => read()));
+  });
+  for (let i = 1; i <= 20000; i++) count.set(i);
+  assert.deepEqual(seen, ["0 none", "0 none", "0 x", "20000 none", "20000 none", "20000 x"]);
+  assert.doesNotThrow(dispose);
+  close();
+});
+
+test("Loading waits for a lone child read again, and keeps showing its children once it has", { skip: !path }, async () => {
+  const { api, invoke, close, live } = await fixture();
+  const { createResource } = await import("./resource.js");
+  const resource = createResource(invoke, api, live, () => {});
+  const read = value => typeof value === "function" ? read(value()) : value;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const loads = [];
+  let dispose, id, output, fallbacks = 0;
+  api.root(stop => {
+    dispose = stop;
+    id = api.signal(1);
+    output = api.Loading({
+      fallback: () => { fallbacks++; return "loading"; },
+      get children() {
+        const n = id();
+        const data = resource(() => new Promise(resolve => loads.push(resolve)));
+        return () => `${n} ${data() ?? "pending"}`;
+      },
+    });
+  });
+  assert.equal(read(output), "loading");
+  id.set(2);
+  assert.equal(read(output), "loading");
+  loads[0]("old"); await settle();
+  assert.equal(read(output), "loading");
+  loads[1]("new"); await settle();
+  assert.equal(read(output), "2 new");
+  id.set(3);
+  assert.equal(read(output), "3 pending");
+  assert.equal(fallbacks, 1);
+  dispose();
+  close();
+});
+
+test("unmounted If, Each, scroll content, component renders, and root mounts emit Op::Release synchronously", { skip: !path }, async () => {
+  const f = await fixture();
+  const { api, dom, values, components, invoke } = f;
+  const releasedIds = ops => ops.filter(([kind]) => kind === "release").map(([, id]) => id);
+  try {
+    const show = api.signal(true);
+    const items = api.signal(["a", "b"]);
+    const HostComponent = components.make({ name: "Fixture", id: 0, props: [], events: ["change"], methods: [], hostProps: [] }, () => {});
+    let dispose, container, branchRoot, hostNode, renderChild, scrollView, scrollChild, externalNode, rowNodes = new Map();
+
+    api.root(stop => {
+      dispose = stop;
+      container = dom.rt.element("view");
+      externalNode = dom.rt.element("view");
+      dom.rt.insert(container, [
+        dom.rt.cond(show, () => {
+          branchRoot = dom.rt.element("view");
+          hostNode = HostComponent({
+            onChange() {},
+            cell() { renderChild = dom.rt.element("text"); return renderChild; },
+          });
+          scrollView = dom.rt.element("scroll");
+          dom.rt.prop(scrollView, "contentClass", "p-2");
+          scrollChild = dom.rt.element("view");
+          dom.rt.append(scrollView, scrollChild);
+          dom.rt.append(branchRoot, hostNode);
+          dom.rt.append(branchRoot, scrollView);
+          dom.rt.append(branchRoot, externalNode);
+          return branchRoot;
+        }),
+        dom.rt.each(items, item => {
+          const key = item();
+          const row = dom.rt.element("view");
+          const label = dom.rt.text(key);
+          dom.rt.append(row, label);
+          rowNodes.set(key, [row, label]);
+          return row;
+        }, item => item),
+      ]);
+    });
+
+    const hostId = values.nodeIds.get(hostNode);
+    components.render(hostId, "cell", "k1", 1);
+    f.takeOps();
+
+    const branchId = values.nodeIds.get(branchRoot);
+    const renderChildId = values.nodeIds.get(renderChild);
+    const scrollId = values.nodeIds.get(scrollView);
+    const scrollChildId = values.nodeIds.get(scrollChild);
+    const externalId = values.nodeIds.get(externalNode);
+
+    // 1. Toggling <If> off releases the entire disposed subtree synchronously
+    //    (after SetListened(false) and Remove), without releasing `externalNode`.
+    show.set(false);
+    const ifOps = f.takeOps();
+    const ifReleased = releasedIds(ifOps);
+    for (const id of [branchId, hostId, renderChildId, scrollId, scrollChildId]) {
+      assert.ok(ifReleased.includes(id), `expected node ${id} to be released synchronously`);
+      assert.equal(values.nodes.has(id), false, `expected node ${id} to be dropped from values.nodes`);
+    }
+    const unlistenedAt = ifOps.findIndex(([k, id, on]) => k === "listened" && id === hostId && on === false);
+    const removedAt = ifOps.findIndex(([k, , child]) => k === "remove" && child === branchId);
+    const hostReleasedAt = ifOps.findIndex(([k, id]) => k === "release" && id === hostId);
+    assert.ok(unlistenedAt >= 0 && unlistenedAt < hostReleasedAt, "SetListened(false) must precede Op::Release");
+    assert.ok(removedAt >= 0 && removedAt < hostReleasedAt, "Op::Remove must precede Op::Release");
+    assert.ok(!ifReleased.includes(externalId), "externally owned node must not be released");
+    assert.equal(values.nodes.has(externalId), true);
+    // Externally owned node can be re-inserted cleanly into a live parent.
+    assert.doesNotThrow(() => invoke(302, [container, externalNode, null]));
+
+    // 2. Removing a row from <Each> releases only the removed row's subtree.
+    const [rowA, labelA] = rowNodes.get("a");
+    const [rowB, labelB] = rowNodes.get("b");
+    const rowAId = values.nodeIds.get(rowA), labelAId = values.nodeIds.get(labelA);
+    const rowBId = values.nodeIds.get(rowB), labelBId = values.nodeIds.get(labelB);
+    f.takeOps();
+    items.set(["b"]);
+    const eachReleased = releasedIds(f.takeOps());
+    assert.ok(eachReleased.includes(rowAId) && eachReleased.includes(labelAId));
+    assert.ok(!eachReleased.includes(rowBId) && !eachReleased.includes(labelBId));
+
+    // 3. Removing and re-inserting a live node inside the same batch does not release it.
+    const target = dom.rt.element("view");
+    let moved;
+    api.root(stopMoved => {
+      moved = dom.rt.element("view");
+      dom.rt.append(container, moved);
+      api.batch(() => {
+        invoke(306, [container, moved]);
+        stopMoved();
+        invoke(302, [target, moved, null]);
+      });
+    });
+    const movedId = values.nodeIds.get(moved);
+    assert.ok(!releasedIds(f.takeOps()).includes(movedId));
+    assert.equal(invoke(313, [values.nodeIds.get(target), movedId]), true);
+
+    // 3b. Re-inserting a cached node from a disposed computation in a *later*
+    //     batch is rejected because it was released when the earlier batch unwound.
+    let cachedFromDisposed;
+    api.root(stopCached => {
+      cachedFromDisposed = dom.rt.element("view");
+      dom.rt.append(container, cachedFromDisposed);
+      invoke(306, [container, cachedFromDisposed]);
+      stopCached();
+    });
+    assert.ok(releasedIds(f.takeOps()).includes(values.nodeIds.get(cachedFromDisposed)));
+    assert.throws(() => invoke(302, [target, cachedFromDisposed, null]), /released child node/);
+
+    // 4. Unmounting a root mount releases its mounted tree synchronously.
+    let appNode;
+    const unmount = dom.mount(() => {
+      appNode = dom.rt.element("view");
+      dom.rt.append(appNode, dom.rt.text("hello"));
+      return appNode;
+    }, {});
+    const appId = values.nodeIds.get(appNode);
+    f.takeOps();
+    unmount();
+    assert.ok(releasedIds(f.takeOps()).includes(appId));
+
+    dispose();
+  } finally { f.close(); }
+});
+
+test("weak values and detached cycles still collect under continuous boundary traffic", { skip: !path || !global.gc }, async () => {
+  const f = await fixture();
+  const modules = f.modules();
+  const Box = modules.exports.get("test/browser").CallbackBox;
+  const liveTick = f.api.signal(0);
+  const liveView = f.dom.rt.element("view");
+  let ticks = 0;
+  // Continuous timer crossing the Wasm boundary every 4 ms: previously
+  // `Values.promote()` re-strengthened all weak slots on every entry.
+  const timer = setInterval(() => {
+    ticks++;
+    liveTick.set(ticks);
+    liveTick();
+    f.dom.rt.prop(liveView, "testID", `t-${ticks}`);
+  }, 4);
+  try {
+    let domParentRef, domChildRef, signalRef, boxRef, escapedRef;
+    f.api.root(dispose => {
+      const parent = f.dom.rt.element("view"), child = f.dom.rt.element("view");
+      f.dom.rt.append(parent, child);
+      f.dom.rt.prop(child, "onPress", () => parent.focus());
+      domParentRef = new WeakRef(parent);
+      domChildRef = new WeakRef(child);
+      dispose();
+    });
+    (() => {
+      const box = {};
+      const sig = f.api.signal(box);
+      box.read = sig;
+      signalRef = new WeakRef(sig);
+    })();
+    (() => {
+      const obj = new Box(() => (obj ? 11 : 0));
+      boxRef = new WeakRef(obj);
+    })();
+    (() => {
+      const obj = new Box(() => (obj ? 99 : 0));
+      obj.escape();
+      escapedRef = new WeakRef(obj);
+    })();
+
+    // Let accounting weaken the cycles, then exercise multiple Wasm boundary
+    // entries on the timer before and during GC.
+    f.values.collect(f.values.trace);
+    for (let i = 0; i < 40; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      global.gc();
+      if (ticks >= 10 && !domParentRef.deref() && !domChildRef.deref() && !signalRef.deref() && !boxRef.deref()) break;
+    }
+    assert.ok(ticks >= 10, `expected active timer traffic during GC, saw ${ticks} ticks`);
+    assert.equal(domParentRef.deref(), undefined, "detached DOM parent cycle should collect under active timers");
+    assert.equal(domChildRef.deref(), undefined, "detached DOM child cycle should collect under active timers");
+    assert.equal(signalRef.deref(), undefined, "discarded signal cycle should collect under active timers");
+    assert.equal(boxRef.deref(), undefined, "discarded class cycle should collect under active timers");
+    assert.ok(escapedRef.deref(), "escaped class callback must remain live");
+    assert.equal(Box.callKept(), 99);
+    Box.clearKept();
+  } finally {
+    clearInterval(timer);
+    modules.dispose();
+    f.close();
+  }
 });

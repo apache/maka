@@ -100,11 +100,7 @@ impl PlannedCatalog {
             ));
         }
         let command = control.command();
-        let ControlEdit::EstablishLineage { lineage, source } = &command.edit else {
-            return Err(invalid(
-                "planned creation requires an actual lineage command",
-            ));
-        };
+        let ControlEdit::EstablishLineage { lineage, source } = &command.edit;
         if command.expected_revision != 0 || command.at.0 < 0 || self.control.is_some() {
             return Err(invalid(
                 "planned lineage must be the original first catalog control",
@@ -148,11 +144,11 @@ impl PlannedCatalog {
                 ..
             }) => (1, Some(lineage.clone())),
             None => (0, None),
-            Some(_) => unreachable!("with_control only accepts the original lineage command"),
         };
         let mut record = Record {
             metadata,
             is_room: false,
+            room_revision: None,
             has_active_children: false,
             ancestor_ids: Vec::new(),
             parent_title: None,

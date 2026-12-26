@@ -80,7 +80,7 @@ impl Owner {
         else {
             return Ok(rejected(Rejection::SessionUnavailable));
         };
-        if record.is_room || record.metadata.archived {
+        if record.is_room || record.metadata.archived || self.bot.is(&id) {
             return Ok(rejected(Rejection::SessionUnavailable));
         }
         if record.metadata.revision != input.expected_revision {
@@ -95,29 +95,40 @@ impl Owner {
             .durable
             .quiescence_guard(self.run_owner(), id.clone())
             .map_err(|error| error.to_string())?;
-        if !guard
-            .observe()
-            .await
-            .map_err(|error| error.to_string())?
+        if !self
+            .observe_quiescence_with_repair(&guard)
+            .await?
             .is_quiescent()
         {
             return Ok(rejected(Rejection::Busy));
         }
         let writer = guard.data_writer().clone();
-        let Some((projects::PreparedProjectWorkspace { workspace, project }, target)) =
-            self.prepare_project_workspace(&input.path, &writer).await?
-        else {
-            return Ok(rejected(Rejection::WorkspaceUnavailable));
+        let configuration: StoredSessionConfiguration =
+            serde_json::from_value(record.metadata.configuration)
+                .map_err(|error| format!("agent_session_configuration_invalid: {error}"))?;
+        let (workspace, project, target) = if configuration.parent_session_id.is_some() {
+            let Some((workspace, target)) = self.child_directory_workspace(&input.path).await?
+            else {
+                return Ok(rejected(Rejection::WorkspaceUnavailable));
+            };
+            (workspace, None, target)
+        } else {
+            let Some((prepared, target)) =
+                self.prepare_project_workspace(&input.path, &writer).await?
+            else {
+                return Ok(rejected(Rejection::WorkspaceUnavailable));
+            };
+            (prepared.workspace, Some(prepared.project), target)
         };
         let (_, workspace) = match self
             .store
             .prepare_creation_workspace(
                 &self.prefix,
                 move |project_id| Workspace {
-                    project_id,
+                    project_id: project_id.or(workspace.project_id),
                     ..workspace
                 },
-                Some(project),
+                project,
                 &writer,
             )
             .await

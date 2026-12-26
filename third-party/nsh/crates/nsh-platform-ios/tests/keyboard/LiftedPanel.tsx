@@ -16,7 +16,7 @@ function App() {
       </View>
       <Scroll testID="panel" style={{ flexGrow: 0, maxHeight: 320 }} onScroll={(e) => offset.set(Math.round(e.offset.y))}>
         {["One", "Two", "Three"].map((row) => (
-          <View key={row} style={{ height: 64, justifyContent: "center", paddingHorizontal: 16 }}>
+          <View style={{ height: 64, justifyContent: "center", paddingHorizontal: 16 }}>
             <Text>{`row:${row}`}</Text>
           </View>
         ))}

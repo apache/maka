@@ -131,9 +131,14 @@ fn slice_classes(
         let run = generation.get() + 1;
         generation.replace(run);
         match class {
-            None => out.set(None),
-            Some(SliceClass::All(class)) => out.set(Some(vec![class; rows.len()].into())),
-            Some(SliceClass::Rust(f)) => out.set(Some((0..rows.len()).map(|i| f(i)).collect())),
+            None => untracked(|| out.set(None)),
+            Some(SliceClass::All(class)) => {
+                untracked(|| out.set(Some(vec![class; rows.len()].into())));
+            }
+            Some(SliceClass::Rust(f)) => {
+                let classes = (0..rows.len()).map(|i| f(i)).collect();
+                untracked(|| out.set(Some(classes)));
+            }
             Some(SliceClass::Js(f)) => {
                 let answers: Vec<_> = (0..rows.len())
                     .filter_map(|i| rows.row(i).map(|row| f.call_async((row, i as u32))))
@@ -173,14 +178,23 @@ fn arcs(values: &[f64], start: f32, end: f32) -> Vec<Slice> {
             .enumerate()
             .filter(|(_, v)| **v > 0.0 && v.is_finite())
     };
-    let sum: f64 = kept().map(|(_, v)| v).sum();
+    let mut sum: f64 = kept().map(|(_, v)| v).sum();
+    let mut unit = 1.0;
+    if sum.is_infinite() {
+        unit = kept().map(|(_, &v)| v).fold(0.0, f64::max);
+        sum = kept().map(|(_, v)| v / unit).sum();
+    }
     let mut k = start;
+    let mut cumulative = 0.0;
     kept()
         .map(|(index, &v)| {
             let from = k;
-            k += match sum > 0.0 {
-                true => (v / sum) as f32 * (end - start),
-                false => 0.0,
+            // Rounding each slice to f32 before adding it lets the seam drift.
+            cumulative += v / unit;
+            k = if cumulative == sum {
+                end
+            } else {
+                start + (cumulative / sum) as f32 * (end - start)
             };
             Slice {
                 index: index as u32,
@@ -867,7 +881,7 @@ impl<P: Pose> Update<P> {
             let to = pose();
             let Some(before) = last.replace(Some(to.clone())) else {
                 if shown.with_untracked(|(at, from)| *at != to || from.is_some()) {
-                    shown.set((to, None));
+                    untracked(|| shown.set((to, None)));
                 }
                 return;
             };
@@ -881,7 +895,8 @@ impl<P: Pose> Update<P> {
             let timing = untracked(|| plot.motion.get().and_then(|m| m.update))
                 .filter(|t| t.duration_ms > 0.0 && !reduce_motion());
             let Some(timing) = timing else {
-                return shown.set((to, None));
+                untracked(|| shown.set((to, None)));
+                return;
             };
             let (at, moving) = shown.with_untracked(|(at, from)| (at.clone(), from.is_some()));
             if !moving {
@@ -907,7 +922,7 @@ impl<P: Pose> Update<P> {
 
     /// Moves from `from` to `to` over `timing`.
     fn run(shown: Signal<(P, Option<P>)>, progress: AnimatedValue, from: P, to: P, timing: Timing) {
-        shown.set((to, Some(from)));
+        untracked(|| shown.set((to, Some(from))));
         progress.set(0.0);
         let end = progress.timing_with(1.0, timing);
         spawn(async move {
@@ -1790,6 +1805,17 @@ pub(in crate::plot) mod tests {
         assert_eq!((o.outer.radius, o.inner.radius), (8.0, 0.0));
         // Narrower than its pad: nothing.
         assert!(Outline::new(shape(0.0, 100.0, 0.05), pad, 8.0).is_none());
+    }
+
+    #[test]
+    fn many_slices_meet_at_the_seam() {
+        let huge = arcs(&[f64::MAX, f64::MAX], 0.0, TAU);
+        assert_eq!(huge[0].end, PI);
+        for (start, end) in [(0.0, TAU), (2.0, -1.0)] {
+            let slices = arcs(&[1.0; 1000], start, end);
+            assert_eq!(slices.last().unwrap().end, end);
+            assert!(slices.windows(2).all(|pair| pair[0].end == pair[1].start));
+        }
     }
 
     /// `gpui-base`'s `test_pie` and `test_pie_zero_values`

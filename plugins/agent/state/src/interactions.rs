@@ -139,6 +139,16 @@ impl InteractionsStore {
             .query(ReadPending(session.to_owned(), after, limit))
             .await
     }
+    pub async fn pending_all(&self, owner: RunOwner) -> Result<Vec<InteractionRecord>, StoreError> {
+        if owner.deployment.is_nil() {
+            return Err(crate::store::invalid("missing interaction owner"));
+        }
+        owner
+            .namespace
+            .validate()
+            .map_err(|error| crate::store::invalid(error.to_string()))?;
+        self.data.query(ReadPendingAll(owner)).await
+    }
     pub async fn establish(
         &self,
         claim: &DriverClaim,
@@ -336,7 +346,9 @@ fn prepared<T>(value: T, changed: bool, session: String) -> Prepared<T> {
         value,
         changed,
         notification: if changed {
-            Notification::METADATA.with_sessions([session])
+            Notification::METADATA
+                .with_sessions([session])
+                .with_topic(maka_event_log::CommitTopic::Interactions)
         } else {
             Notification::NONE
         },
@@ -363,6 +375,13 @@ impl Query for ReadPending {
     type Output = Pending;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::pending(c, &self.0, self.1.as_ref(), self.2)
+    }
+}
+struct ReadPendingAll(RunOwner);
+impl Query for ReadPendingAll {
+    type Output = Vec<InteractionRecord>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::pending_all(c, &self.0)
     }
 }
 struct Grants(

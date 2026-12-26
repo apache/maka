@@ -8,7 +8,10 @@
 //! It holds at most [`MAX_BYTES`] of pixels, dropping the least recently
 //! used bitmaps first.
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+};
 
 use rustc_hash::FxHashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -38,7 +41,11 @@ struct Entry {
     bytes: usize,
 }
 
+#[derive(Default)]
 struct Cache {
+    // A fill and its ring can share low hash bits. Remember full keys
+    // on bitmap misses so the two never displace each other.
+    recent: VecDeque<u64>,
     generation: u64,
     clock: u64,
     bytes: usize,
@@ -51,12 +58,7 @@ pub(crate) const MAX_BYTES: usize = 96 << 20;
 const LOW_BYTES: usize = 64 << 20;
 
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(Cache {
-        generation: 0,
-        clock: 0,
-        bytes: 0,
-        map: FxHashMap::default(),
-    });
+    static CACHE: RefCell<Cache> = RefCell::default();
     /// The drawing pass whose bitmaps eviction leaves alone.
     static FRAME: Cell<u64> = const { Cell::new(0) };
     /// How many linked passes are open (nested offscreen drawing).
@@ -94,7 +96,7 @@ impl Drop for FrameGuard {
 }
 
 /// The pass being drawn, 0 outside one.
-fn frame() -> u64 {
+pub(super) fn frame() -> u64 {
     FRAME.with(Cell::get)
 }
 
@@ -102,8 +104,26 @@ fn limits() -> (usize, usize) {
     LIMITS.with(Cell::get)
 }
 
+/// Avoid baking a one-off fill during a resize or color transition.
+pub(super) fn repeated(key: u64, make: impl FnOnce() -> Option<Baked>) -> Option<Baked> {
+    get_or_make(key, || {
+        let seen = CACHE.with_borrow_mut(|cache| {
+            let keys = &mut cache.recent;
+            if keys.contains(&key) {
+                return true;
+            }
+            if keys.len() == 64 {
+                keys.pop_front();
+            }
+            keys.push_back(key);
+            false
+        });
+        if seen { make() } else { None }
+    })
+}
+
 /// The bitmap kept under `key`, or the one `make` draws (then kept).
-/// `make` must not use the cache itself.
+/// The cache borrow ends before `make`, which must not recursively bake a bitmap.
 pub(crate) fn get_or_make(key: u64, make: impl FnOnce() -> Option<Baked>) -> Option<Baked> {
     let generation = crate::gfx::generation();
     let current = frame();
@@ -111,6 +131,7 @@ pub(crate) fn get_or_make(key: u64, make: impl FnOnce() -> Option<Baked>) -> Opt
         let mut c = cell.borrow_mut();
         if c.generation != generation {
             c.map.clear();
+            c.recent.clear();
             c.bytes = 0;
             c.generation = generation;
         }
@@ -165,14 +186,7 @@ pub(crate) fn reset_limits() {
 /// Drops every cached decoration bitmap (e.g. when trimming resources while
 /// all windows are hidden or minimized).
 pub(crate) fn clear() {
-    let _ = CACHE.try_with(|cell| {
-        *cell.borrow_mut() = Cache {
-            generation: 0,
-            clock: 0,
-            bytes: 0,
-            map: FxHashMap::default(),
-        }
-    });
+    let _ = CACHE.try_with(|cell| *cell.borrow_mut() = Cache::default());
 }
 
 #[cfg(test)]
@@ -271,6 +285,14 @@ mod tests {
     /// Fails when the cache does not have the bitmap.
     fn hit() -> impl FnOnce() -> Option<Baked> {
         || panic!("the cache has the bitmap")
+    }
+
+    #[test]
+    fn a_new_device_forgets_pending_fills() {
+        clear();
+        assert!(repeated(1, hit()).is_none());
+        set_generation(crate::gfx::generation().wrapping_add(1));
+        assert!(repeated(1, hit()).is_none());
     }
 
     #[test]

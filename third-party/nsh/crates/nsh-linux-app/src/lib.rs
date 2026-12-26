@@ -14,7 +14,7 @@
 pub fn main() -> std::process::ExitCode {
     use nsh_platform_linux::{AppSource, AssetBase, Bundle};
 
-    let Some((dir, mut options)) = setup() else {
+    let Some((dir, mut options)) = setup(None) else {
         return std::process::ExitCode::FAILURE;
     };
     // SAFETY: the bytecode is a resource of this app's own package.
@@ -26,7 +26,12 @@ pub fn main() -> std::process::ExitCode {
         }
     };
     let support_dir = nsh_engine::support_dir();
-    let launch = nsh_engine::updates::launch(bundle, &dir, support_dir.as_deref());
+    let launch = nsh_engine::updates::launch(
+        bundle,
+        &dir,
+        support_dir.as_deref(),
+        &nsh_platform_linux::host_profile(),
+    );
     // The app's assets, then its extensions' (`asset:/ext/<id>/…`).
     let mut dirs = launch.asset_dirs();
     options.asset_base = Some(match dirs.len() {
@@ -40,21 +45,36 @@ pub fn main() -> std::process::ExitCode {
 /// the package's assets, name, id and appearance as [`main`] has them.
 #[cfg(target_os = "linux")]
 pub fn run_rust(root: nsh_platform_linux::Root) -> std::process::ExitCode {
-    let Some((_, options)) = setup() else {
+    let Some((_, options)) = setup(development_dir()) else {
         return std::process::ExitCode::FAILURE;
     };
     run(nsh_platform_linux::AppSource::Rust(root), options)
 }
 
-/// Reads the package and installs the logger (unless the app has its
-/// own): its `nsh` directory (next to the executable, or `NSH_APP_DIR`:
-/// `nsh run` of a Rust app) and the window's options.
+/// The `nsh` directory `nsh run` of a Rust app names (`NSH_APP_DIR`), as it
+/// runs the runner in place, in a debug build. A packaged app ignores the
+/// variable: its resources are its own package's. [`main`] never reads it:
+/// it trusts the bytecode it finds, and `nsh run` runs a JS app in the
+/// development host.
 #[cfg(target_os = "linux")]
-fn setup() -> Option<(std::path::PathBuf, nsh_platform_linux::AppOptions)> {
+fn development_dir() -> Option<std::ffi::OsString> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("NSH_APP_DIR")
+    } else {
+        None
+    }
+}
+
+/// Reads the package and installs the logger (unless the app has its
+/// own): its `nsh` directory (next to the executable, or `development`:
+/// [`development_dir`]) and the window's options.
+#[cfg(target_os = "linux")]
+fn setup(
+    development: Option<std::ffi::OsString>,
+) -> Option<(std::path::PathBuf, nsh_platform_linux::AppOptions)> {
     use nsh_platform_linux::{AppOptions, Appearance, AssetBase, Limits};
 
     // Run by `nsh run`: the app's own logs go to its terminal too.
-    let development = std::env::var_os("NSH_APP_DIR");
     let developing = development.is_some();
     // The package directory holds the executable (a symlink to it, say in
     // ~/.local/bin, still finds it).

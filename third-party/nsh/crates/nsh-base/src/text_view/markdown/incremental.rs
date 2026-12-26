@@ -64,8 +64,8 @@
 //!   declared `:::` containers (cut out of the whole source before
 //!   parsing) and MDX;
 //! - front matter still open (`---` first, its closing line not arrived);
-//! - a line held back by the repair at the start of the tail (the repair
-//!   then reaches the block before the boundary);
+//! - a line held back by the repair at the start of the tail (nothing of
+//!   the tail is left to read);
 //! - a text that does not start with the last one, or another parser.
 //!
 //! A heading's anchor depends on the headings before it, so the state keeps
@@ -111,11 +111,14 @@ use super::{
     streaming::{blank_lines, repair_tail},
     tree, unclosed_element,
 };
-use crate::text_view::{
-    Parser,
-    common::Slugger,
-    document::{Block, ColumnAlign, Document, Footnote, ListItem, Table, TableCell},
-    extension::ConversionId,
+use crate::{
+    mdast_tree::shift,
+    text_view::{
+        Parser,
+        common::Slugger,
+        document::{Block, ColumnAlign, Document, Footnote, ListItem, Table, TableCell},
+        extension::ConversionId,
+    },
 };
 
 /// A block of a document, shared by the documents it is in. Two of the same
@@ -1598,21 +1601,27 @@ impl Prefix {
         };
         // The repair changes the last block alone: the text before its
         // first change is as written.
-        let unchanged = tail
-            .bytes()
-            .zip(repaired.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let unchanged = if &*repaired == tail {
+            tail.len()
+        } else {
+            tail.bytes()
+                .zip(repaired.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
         // Nothing rewritten anywhere: what a strict-shape failure means
         // here cannot be undone by a later repair, so it may be latched.
         let repair_clean = unchanged == tail.len() && repaired.len() == tail.len();
         // The same for the rewrite's scan, with where each is in what it
         // wrote.
-        let mut written = Vec::new();
-        let source = if parser.options.math {
-            latex::rewrite_blanks(repaired, &mut |at, to| written.push((at, to)))
+        let (source, written) = if parser.options.math {
+            let mut offsets = Vec::new();
+            match latex::rewrite_blanks(&repaired, &mut |at, to| offsets.push((at, to))) {
+                Some(source) => (source, Some(offsets)),
+                None => (repaired, None),
+            }
         } else {
-            repaired
+            (repaired, None)
         };
 
         // The repair can make one (`[docs][: /guide`, its open `[` removed).
@@ -1771,7 +1780,7 @@ impl Prefix {
         let boundary = if frontmatter {
             None
         } else {
-            boundary(parser, tail, unchanged, &blanks, &written, &tree)
+            boundary(parser, tail, unchanged, &blanks, written.as_deref(), &tree)
         };
         let (at, to, count) = boundary.unwrap_or((0, 0, 0));
         let lines = tree.source[..to].bytes().filter(|&b| b == b'\n').count();
@@ -2194,7 +2203,7 @@ impl Edit {
             self.headings.clone()
         };
         let next = Edit {
-            source: (&*new).to_owned(),
+            source: (*new).to_owned(),
             spans: next_spans,
             blocks: next_blocks,
             footnotes: self.footnotes.clone(),
@@ -2309,7 +2318,7 @@ fn boundary(
     tail: &str,
     unchanged: usize,
     blanks: &[usize],
-    written: &[(usize, usize)],
+    written: Option<&[(usize, usize)]>,
     tree: &Tree,
 ) -> Option<(usize, usize, usize)> {
     let nodes = tree.root.children()?;
@@ -2333,11 +2342,12 @@ fn boundary(
             return None;
         }
         // Where the line is in the text as parsed.
-        let to = if parser.options.math {
-            let i = written.binary_search_by_key(&at, |&(at, _)| at).ok()?;
-            written[i].1
-        } else {
-            at
+        let to = match written {
+            Some(written) => {
+                let i = written.binary_search_by_key(&at, |&(at, _)| at).ok()?;
+                written[i].1
+            }
+            None => at,
         };
         // A block starts on the line, the blocks before it ended.
         let count = nodes.partition_point(|n| n.position().is_some_and(|p| p.start.offset < to));
@@ -2608,25 +2618,6 @@ fn labelled(text: &str) -> bool {
         behind.as_bytes().first(),
         None | Some(b'\n' | b'"' | b'\'' | b'(')
     )
-}
-
-/// The positions in `node` moved `offset` bytes and `lines` lines on.
-fn shift(node: &mut Node, offset: usize, lines: usize) {
-    if offset == 0 && lines == 0 {
-        return;
-    }
-    let mut stack = vec![node];
-    while let Some(node) = stack.pop() {
-        if let Some(position) = node.position_mut() {
-            for point in [&mut position.start, &mut position.end] {
-                point.offset += offset;
-                point.line += lines;
-            }
-        }
-        if let Some(children) = node.children_mut() {
-            stack.extend(children.iter_mut());
-        }
-    }
 }
 
 /// Whether a definition of a link or a footnote is in `node`.
@@ -3622,7 +3613,7 @@ mod tests {
         at
     }
 
-    const HEADINGS: &str = "# Intro\n\nSome text with **bold** and `code`.\n\n## Usage\n\nFirst.\n\n## Usage\n\nSecond, same name.\n\n### Usage\n\nThird.\n\nSetext\n======\n\nMore\n----\n\n## Intro\n\n#hashtag is text, # alone is a heading\n\npara\n#\n\npara\n#tag\n\n## Usage\n\nThe end.\n";
+    const HEADINGS: &str = "# Intro\n\nSome text with **bold** and `code`.\n\n## Usage\n\nFirst.\n\n## Usage\n\nSecond, same name.\n\n### Usage\n\nThird.\n\nSetext\n======\n\nMore\n----\n\n## Intro\n\n#hashtag is text, # alone is a heading\n\npara\n#\n\npara\n#tag\n\n```\ncode\n```\n### After a fence\n\n## Usage\n\nThe end.\n";
 
     const LISTS: &str = "Tight:\n\n- one\n- two with *emphasis*\n- three\n\nLoose once a blank line comes:\n\n- one\n- two\n\n- three\n\nNested:\n\n1. first\n   - inner a\n   - inner b\n\n     a paragraph of inner b\n2. second\n\n   ```rust\n   let x = 1;\n\n   let y = 2;\n   ```\n3. third\n\nTasks:\n\n- [ ] open\n- [x] done\n\n* another list\n+ and another\n\n10. ten\n11. eleven\n\nAfter the lists.\n";
 
@@ -4857,7 +4848,6 @@ mod tests {
     /// steps, as long texts are, and whole: the documents are the same.
     #[test]
     fn random_documents_read_in_steps() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         let parsers = [
             parser(true),
@@ -4873,25 +4863,31 @@ mod tests {
                 .map(|_| FRAGMENTS[rng.below(FRAGMENTS.len())])
                 .collect();
             let step = 1 + rng.below(24);
-            // `markdown-rs` panics on a few inputs (see `random`).
-            let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parse_whole(parser, &source))) else {
+            let Some(whole) = readable(|| parse_whole(parser, &source)) else {
                 continue;
             };
             let mut incremental = Incremental::default();
-            let read = catch_unwind(AssertUnwindSafe(|| {
-                incremental
-                    .parse_in_steps(parser, &shared(&source), step)
-                    .document()
-            }));
+            let read = incremental
+                .parse_in_steps(parser, &shared(&source), step)
+                .document();
             assert_eq!(
-                read.ok().as_ref(),
-                Some(&whole),
+                read, whole,
                 "in steps of {step}, {:?}: {source:?}",
                 parser.options
             );
             moved += usize::from(incremental.boundary() > 0);
         }
         assert!(moved > 100, "the boundary moved in {moved} documents");
+    }
+
+    /// The document `parse` reads, unless `markdown-rs` fails on its text
+    /// (it panics on a few): shown as its source, a text says nothing about
+    /// reading it in parts.
+    fn readable(parse: impl FnOnce() -> Document) -> Option<Document> {
+        use super::super::SOURCES_SHOWN;
+        let before = SOURCES_SHOWN.get();
+        let document = parse();
+        (SOURCES_SHOWN.get() == before).then_some(document)
     }
 
     struct Rng(u64);
@@ -5041,7 +5037,6 @@ mod tests {
     /// many documents moved the boundary and how many the parser cannot
     /// read.
     fn random(seed: u64, documents: usize) -> (usize, usize, usize) {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut rng = Rng(seed);
         let parsers = [
             parser(true),
@@ -5057,7 +5052,7 @@ mod tests {
             }),
             parser(true).extension(MarkdownExtension::pattern("mention", r"@(\w+)")),
         ];
-        let (mut reads, mut moved, mut panicked) = (0, 0, 0);
+        let (mut reads, mut moved, mut failed) = (0, 0, 0);
         for _ in 0..documents {
             let parser = &parsers[rng.below(parsers.len())];
             let count = 4 + rng.below(60);
@@ -5074,20 +5069,14 @@ mod tests {
                     end += 1;
                 }
                 let text = &source[..end];
-                // `markdown-rs` panics on a few inputs (an unwrap in its
-                // tree builder): a text it cannot read whole says nothing
-                // about reading it in parts, and the text after it is
-                // another document.
-                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(text))) else {
-                    panicked += 1;
-                    break;
+                let whole = readable(|| parser.markdown(text));
+                let read = incremental.parse(parser, &shared(text)).document();
+                let Some(whole) = whole else {
+                    failed += 1;
+                    continue;
                 };
-                let read = catch_unwind(AssertUnwindSafe(|| {
-                    incremental.parse(parser, &shared(text)).document()
-                }));
                 assert_eq!(
-                    read.ok().as_ref(),
-                    Some(&whole),
+                    read, whole,
                     "seed {seed}, {:?}: {text:?} of {source:?}",
                     parser.options
                 );
@@ -5097,7 +5086,7 @@ mod tests {
             }
             moved += usize::from(advanced);
         }
-        (reads, moved, panicked)
+        (reads, moved, failed)
     }
 
     /// `before`, then `after` that replaces part of it, read by one
@@ -5155,7 +5144,6 @@ mod tests {
     /// replaced by random fragments, read both ways.
     #[test]
     fn random_edits() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         for _ in 0..3000 {
             let parser = parser(rng.below(2) == 0);
@@ -5184,8 +5172,7 @@ mod tests {
                     piece(&mut rng, count),
                     &source[end..]
                 );
-                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(&replaced)))
-                else {
+                let Some(whole) = readable(|| parser.markdown(&replaced)) else {
                     break;
                 };
                 let read = incremental.parse(&parser, &shared(&source)).document();
@@ -5310,9 +5297,9 @@ mod tests {
                 random(seed.wrapping_mul(0x2545_F491_4F6C_DD1D), 20_000)
             });
             match run {
-                Ok((reads, moved, panicked)) => println!(
+                Ok((reads, moved, failed)) => println!(
                     "seed {seed}: {reads} reads, the boundary moved in {moved} documents, the \
-                     parser panicked on {panicked}"
+                     parser failed on {failed} texts"
                 ),
                 Err(failure) => {
                     // The hook that prints it is off.
@@ -5830,7 +5817,6 @@ mod tests {
     #[test]
     #[ignore]
     fn random_non_definition_documents_at_length() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut hook = Some(std::panic::take_hook());
         std::panic::set_hook(Box::new(|_| {}));
         let non_def: Vec<&str> = FRAGMENTS
@@ -5840,7 +5826,7 @@ mod tests {
             .collect();
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         let parsers = [parser(true), parser(false)];
-        let (mut reads, mut moved, mut panicked) = (0usize, 0usize, 0usize);
+        let (mut reads, mut moved, mut failed) = (0usize, 0usize, 0usize);
         for _ in 0..50_000 {
             let count = 4 + rng.below(36);
             let mut source = String::new();
@@ -5858,11 +5844,12 @@ mod tests {
                     end += 1;
                 }
                 let text = &source[..end];
-                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(text))) else {
-                    panicked += 1;
-                    break;
-                };
+                let whole = readable(|| parser.markdown(text));
                 let read = incremental.parse(parser, &shared(text)).document();
+                let Some(whole) = whole else {
+                    failed += 1;
+                    continue;
+                };
                 if read != whole {
                     if let Some(h) = hook.take() {
                         std::panic::set_hook(h);
@@ -5878,7 +5865,26 @@ mod tests {
             std::panic::set_hook(h);
         }
         println!(
-            "50,000 non-def random docs: {reads} reads, boundary moved in {moved} docs, parser panicked on {panicked}"
+            "50,000 non-def random docs: {reads} reads, boundary moved in {moved} docs, parser failed on {failed} texts"
         );
+    }
+
+    #[test]
+    fn math_streaming_without_tex_delimiters_matches_whole_parse() {
+        let prose = "Intro paragraph.\n\nSecond paragraph with **bold** and `code`.\n\n```rust\nlet x = 1;\n```\n\nFinal paragraph.\n";
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            let read = grow_whole(&p, prose, 5);
+            assert_eq!(read.boundary(), prose.rfind("Final paragraph.").unwrap());
+        }
+
+        // A fence inside `$$` is seen as open by `latex::rewrite_lines`, so
+        // even before `\(` arrives the boundary must not move past `$$`.
+        let fenced_math = "Intro.\n\n$$\n```\n$$\n\nAfter.\n\n\\(x\\)\n";
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            let read = grow_whole(&p, fenced_math, 3);
+            assert_eq!(read.boundary(), fenced_math.find("$$\n```\n$$").unwrap());
+        }
     }
 }

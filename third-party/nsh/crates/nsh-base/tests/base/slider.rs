@@ -130,8 +130,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Ends {}", ends.get().join(", "))))
 }
 
-/// The harness of `props` on a headless macOS surface (Tab stops at the
-/// thumbs there).
+/// The harness of `props` on a headless Linux surface (Tab stops at the
+/// thumbs there, and a key's release reaches the focused thumb).
 fn start(props: HarnessProps) -> Headless {
     start_in(props, false)
 }
@@ -144,7 +144,7 @@ fn start_in(props: HarnessProps, rtl: bool) -> Headless {
             props.clone()
         }))
     };
-    config.environment.os = Os::MacOs;
+    config.environment.os = Os::Linux;
     config.environment.rtl = rtl;
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("text:Ends").unwrap();
@@ -318,6 +318,25 @@ fn keys_move_the_focused_thumb_and_each_is_a_whole_change() {
     app.press_key("home").unwrap();
     app.wait_for("text:Value 0-0").unwrap();
     assert!(app.shows("Ends 25-60, 30-60, 25-60, 20-60, 30-60, 20-60, 60-60, 0-60, 0-100, 0-0"));
+}
+
+#[test]
+fn a_held_key_is_one_change_that_ends_on_its_release() {
+    let mut app = start(controlled(20.0));
+    app.press_key("tab").unwrap();
+    // Each auto-repeat steps the thumb; the release ends the change once.
+    app.hold_key("right", 9).unwrap();
+    app.wait_for("text:Value 70").unwrap();
+    assert!(app.shows("Changes 25, 30, 35, 40, 45, 50, 55, 60, 65, 70"));
+    assert!(app.shows("Ends 70"));
+    // Held past the maximum: the end is the last value it set.
+    app.hold_key("pageup", 5).unwrap();
+    app.wait_for("text:Value 100").unwrap();
+    assert!(app.shows("Ends 70, 100"));
+    // A key that does not repeat (Home) fires once however long it is held.
+    app.hold_key("home", 4).unwrap();
+    app.wait_for("text:Value 0").unwrap();
+    assert!(app.shows("Ends 70, 100, 0"));
 }
 
 #[test]
@@ -935,6 +954,14 @@ fn DynamicDisabledHarness(props: DynamicDisabledProps) -> impl IntoElement {
     let range = props.value.is_range();
     let control = component_ref::<Slider>();
     on_key("f8", move |_| disabled.update(|d| *d = !*d));
+    on_key("f9", move |_| {
+        value.update(|v| {
+            *v = match *v {
+                SliderValue::Range(_, end) => SliderValue::Single(end),
+                SliderValue::Single(end) => SliderValue::Range(20.0, end),
+            };
+        });
+    });
     for (key, thumb) in [
         ("f5", None),
         ("f6", Some(SliderThumb::Start)),
@@ -1307,4 +1334,209 @@ fn disabling_drops_focus_unbinds_keys_and_rejects_focus_while_disabled() {
     app.wait_for("text:OuterKeys [right, left, pageup, home, end, right, right, left]")
         .unwrap();
     assert!(app.shows("Value 25-65"));
+}
+
+/// A slider styled by its track alone, as most apps do (the rail's
+/// height and color on `trackClass`, no `indicatorClass`): the indicator
+/// takes the track's box, so a thumb taller than the rail is still
+/// centered on it, not hung from its top edge (Nex, POBT).
+#[test]
+fn a_thumb_is_centered_on_a_track_styled_without_an_indicator() {
+    #[derive(Clone, PartialEq, Props)]
+    struct RailProps {
+        indicator: bool,
+    }
+    #[component]
+    fn Rail(props: RailProps) -> impl IntoElement {
+        let s = slider()
+            .accessibility_label("Volume")
+            .default_value(SliderValue::Single(50.0))
+            .test_id("rail")
+            .thumb_style(|style| style.w(px(10.0)).h(px(18.0)));
+        let s = if props.indicator {
+            s.track_style(|style| style.w(px(200.0)).h(px(20.0)).justify_center())
+                .indicator_style(|style| style.h(px(4.0)))
+        } else {
+            s.track_style(|style| style.w(px(200.0)).h(px(4.0)))
+        };
+        view().p(px(20.0)).child(s)
+    }
+    for indicator in [false, true] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<Rail>(move || {
+            RailProps { indicator }
+        }));
+        config.environment.os = Os::MacOs;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        let thumb = bounds("label:Volume");
+        let root = bounds("id:rail");
+        // The thumb's frame is placed at its anchor, the indicator's middle,
+        // and moved up by half its height with a transform layout ignores.
+        let thumb_mid = thumb.top().0;
+        let root_mid = root.top().0 + root.size.height.0 / 2.0;
+        assert!(
+            (thumb_mid - root_mid).abs() < 0.5,
+            "indicator {indicator}: thumb middle {thumb_mid}, track middle {root_mid}"
+        );
+    }
+}
+
+#[test]
+fn off_grid_value_in_a_short_last_step_decrements_to_the_last_grid_value() {
+    #[derive(Clone, PartialEq, Props)]
+    struct ShortLastStepProps {
+        initial: f64,
+    }
+    #[component]
+    fn ShortLastStep(props: ShortLastStepProps) -> impl IntoElement {
+        let value = signal(SliderValue::Single(props.initial));
+        let changes = signal(Vec::<String>::new());
+        let ends = signal(Vec::<String>::new());
+        view()
+            .child(
+                view().p(px(20.0)).child(
+                    slider()
+                        .min(0.0)
+                        .max(10.0)
+                        .step(3.0)
+                        .accessibility_label("Volume")
+                        .track_style(|s| s.w(px(200.0)).h(px(20.0)).justify_center())
+                        .indicator_style(|s| s.h(px(4.0)))
+                        .thumb_style(|s| s.size(px(10.0)))
+                        .value(move || value.get())
+                        .on_change(move |v: &SliderValue| {
+                            changes.update(|c| c.push(show(*v)));
+                            value.set(*v);
+                        })
+                        .on_change_end(move |v: &SliderValue| ends.update(|e| e.push(show(*v)))),
+                ),
+            )
+            .child(text(move || format!("Value {}", show(value.get()))))
+            .child(text(move || {
+                format!("Changes {}", changes.get().join(", "))
+            }))
+            .child(text(move || format!("Ends {}", ends.get().join(", "))))
+    }
+    let start_short = |initial: f64| {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<ShortLastStep>(
+                move || ShortLastStepProps { initial },
+            ))
+        };
+        config.environment.os = Os::Linux;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.wait_for("text:Ends").unwrap();
+        app
+    };
+
+    // Keyboard down from 9.8 lands on 9, not 6, then steps to 6.
+    let mut app = start_short(9.8);
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    app.press_key("down").unwrap();
+    app.wait_for("text:Value 6").unwrap();
+    assert!(app.shows("Changes 9, 6"));
+    assert!(app.shows("Ends 9, 6"));
+
+    // Screen reader decrement from 9.8 also lands on 9, then 6.
+    let mut app = start_short(9.8);
+    accessibility_action(&mut app, "label:Volume", "decrement");
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    accessibility_action(&mut app, "label:Volume", "decrement");
+    app.wait_for("text:Value 6").unwrap();
+    assert!(app.shows("Changes 9, 6"));
+    assert!(app.shows("Ends 9, 6"));
+
+    // Stepping up from 7.0 lands on 9, not 10, then reaches 10.
+    let mut app = start_short(7.0);
+    app.press_key("tab").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 10").unwrap();
+    assert!(app.shows("Changes 9, 10"));
+    assert!(app.shows("Ends 9, 10"));
+
+    // Screen reader increment from 7.0 also lands on 9, then 10.
+    let mut app = start_short(7.0);
+    accessibility_action(&mut app, "label:Volume", "increment");
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    accessibility_action(&mut app, "label:Volume", "increment");
+    app.wait_for("text:Value 10").unwrap();
+    assert!(app.shows("Changes 9, 10"));
+    assert!(app.shows("Ends 9, 10"));
+}
+
+#[test]
+fn switching_from_range_to_single_drops_start_thumb_focus_and_drag() {
+    let mut app = start_dynamic(DynamicDisabledProps {
+        value: SliderValue::Range(20.0, 60.0),
+        refusing: false,
+        disabled: false,
+    });
+
+    // 1. Focus the start thumb, then switch the controlled value to Single.
+    app.press_key("tab").unwrap();
+    assert_eq!(marked(&mut app), ["start-focus"]);
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 25-60").unwrap();
+    assert!(app.shows("OuterKeys []"));
+
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 60").unwrap();
+    assert!(marked(&mut app).is_empty());
+
+    // Slider keys must be unbound so outer handlers receive them and the
+    // single slider value is not mutated by the unmounted start thumb.
+    for key in ["right", "left", "home", "end"] {
+        app.press_key(key).unwrap();
+    }
+    app.wait_for("text:OuterKeys [right, left, home, end]")
+        .unwrap();
+    assert!(app.shows("Value 60"));
+    assert!(app.shows("Changes [25-60]"));
+    assert!(app.shows("Ends [25-60]"));
+
+    // Switching back to Range must not resurrect stale start-thumb focus.
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 20-60").unwrap();
+    assert!(marked(&mut app).is_empty());
+    app.press_key("right").unwrap();
+    app.wait_for("text:OuterKeys [right, left, home, end, right]")
+        .unwrap();
+    assert!(app.shows("Value 20-60"));
+
+    // 2. Pressing the start thumb (setting `drag`/`dragging` before any move)
+    //    and switching to Single must cancel that drag so no stale dragging
+    //    state survives when switching back to Range.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![TouchAction::Down {
+            target: "label:Low".into(),
+            position: Some(point(px(5.0), px(5.0))),
+        }],
+    )])
+    .unwrap();
+    app.idle(Duration::from_millis(20)).unwrap();
+    assert!(marked(&mut app).contains(&"start-dragging".to_owned()));
+
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 60").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 20-60").unwrap();
+    assert!(
+        !marked(&mut app).iter().any(|m| m.ends_with("-dragging")),
+        "unmounting the start thumb must clear its drag state"
+    );
 }

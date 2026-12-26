@@ -233,11 +233,16 @@ fn message_bar() -> impl IntoElement {
 根据该键构造的按键序列，而不是报告出来的 `key` 字符串或物理 `code`。没有对应快捷键序列的键（修饰键、无法识别的键、其他布局
 的字母）只能被 `captureKeys="all"` 捕获。
 
-TSX 的 `captureKeys`（`{"none"}`、`{"all"}`，或 `{["mod+k", "escape"]}` 这样的数组），以及 Rust 的
+TSX 的 `captureKeys`（`{"none"}`、`{"all"}`、`{"text"}`，或 `{["mod+k", "escape"]}` 这样的数组），以及 Rust 的
 `capture_keys(KeyCapture::All)` / `capture_keys(KeyCapture::keys(...))`，会在输入到达前挂载消费规则。规则只解析一次，成为规范的快捷键
 按键序列（即 `nsh/keymap` 的语法；`mod` 在 Apple 平台上是 Command，其他平台是 Control），`defaultPrevented` 报告本次转换的决定。
 规则支持响应式值；保留视图再次渲染时省略规则，会恢复 `"none"`。可用的应用快捷键保持优先级，获得焦点的原生输入框保留用于编辑的按键，
 捕获也无法越过操作系统根本不投递的快捷键。被捕获的 Tab 留在当前视图；仅被观察的 Tab 按正常规则切换焦点。
+`captureKeys="text"`（Rust `KeyCapture::Text`）会把输入转移到该视图内第一个启用的 `Input`：当非输入框视图在该规则视图内拥有键盘焦点，
+按下会产生文本的按键（字符、死键或输入法组合键）且未按住 Control、Alt 或平台修饰键时，会先聚焦该输入框并在任何原生默认行为之前把按键交给它，
+使死键或输入法如同输入框原本就有焦点那样完成组合。macOS 上 Option 会输入字符（如 `å` 以及美式布局的 Option+E 死键），Windows / Linux 上 AltGr
+同理，因此同样会转移；空格键（用于激活获得焦点的按钮）和其他按键不会被捕获，转移的按键上 `defaultPrevented` 为 `true`。聊天界面把它挂在同时包含
+`selectable` 消息记录与消息 `Input` 的视图上，而不是在 `onKeyDown` 里手动聚焦输入框（那时平台已经处理完该按键）。Linux、macOS 和 Windows 目前已支持该模式。
 在最上层、按 Escape 关闭的浮层（`Popover`、`Sheet`）里，如果获得焦点的视图，或它在该浮层内某个启用的祖先，规则捕获了 `escape`，
 Escape 先交给它，而不是关闭浮层：例如弹层里的编辑器先清除选区，规则不再包含该键后，Escape 再次关闭浮层。返回键和读屏的退出手势仍会关闭浮层。
 
@@ -259,13 +264,24 @@ function Pad() {
 }
 ```
 
+### 自定义视图的输入法
+
+可聚焦视图监听 `onTextInput`（`{ text }`，Rust `.on_text_input(..)`）后，在持有键盘焦点期间即可接收输入法文本。
+后端会激活该视图的输入上下文，在支持候选窗定位的平台上将候选窗置于视图左上角，把提交的文本（输入法结果字符串或按键直接输入的字符）作为 `onTextInput` 送出，并将组合的开始、变化与结束（包括失焦、视图移除或移除监听器时的取消）以 `onCompositionChange` 报告，与聚焦的 `Input` 一致。组合期间的原始按键归输入法，不进入 `onKeyDown`，应用快捷键也不抢键。未监听 `onTextInput` 的可聚焦视图不会开启组合，误按保持惰性。
+
+```tsx
+<View focusable onTextInput={(e) => jumpTo(e.text)} onKeyDown={(e) => move(e.key)}>
+  <Text>输入姓名</Text>
+</View>
+```
+
 Linux 桌面模式的无界面驱动也会执行这一 Rust API；Rust UI 集可以向 TSX 暴露应用专用组件及事件。
 不同输入源的能力不同：只报告击键的旧式终端不会产生释放、重复或物理键码；支持 kitty 键盘协议的终端会为以转义序列
 发送的按键报告释放与自动重复，同样没有物理键码（`code` 为 `""`），GPUI 的逻辑事件也没有。
 Android 根据硬件键盘实际输入的字符（没有字符时用键码的 DOM 名称）报告 `key`，只有拿到真实扫描码时才报告 `code`，所以
 合成事件（`adb shell input keyevent`）的 `code` 为 `""`。系统键（Back、Home、音量、媒体、相机、通话）即使设置
 `captureKeys="all"` 也不会被捕获，但仍会到达监听函数。`focusable` 视图可获得硬件键盘焦点；Tab 和 Shift+Tab 在停靠点之间
-移动，在第一个和最后一个停靠点交给嵌入它的 Android 宿主；没有视图获得焦点时，第一次按方向键会把焦点移到屏幕上的第一个停靠点。绑定了该方向键的 `keymap` 快捷键会把按键留给应用，听到该按键的视图上的 `captureKeys` 规则也一样。
+移动，在第一个和最后一个停靠点交给嵌入它的 Android 宿主；没有视图获得焦点时，第一次按方向键会把焦点移到屏幕上的第一个停靠点。绑定了该方向键的 `keymap` 快捷键会把按键留给应用，听到该按键的视图上的 `captureKeys` 规则也一样。页面上没有可获得焦点的内容时，方向键会滚动页面，空格、Page Up、Page Down、Home 和 End 也一样。
 各平台输入源报告的字段见 `docs/dev/tooling.md` 及各平台的开发文档。
 
 iOS 上，硬件键盘以 `UIKey.characters` 作为 `key`（保留大小写与布局），并把 `UIKey.keyCode` 的 USB HID 用途码映射为 DOM 的 `code`。

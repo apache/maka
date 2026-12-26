@@ -31,11 +31,47 @@ use super::{
 };
 use crate::rich_editor::{
     model::Node,
-    view::{EditorSession, NodeView, NodeViewCx},
+    view::{DecorationViewCx, EditorSession, NodeView, NodeViewCx},
 };
 
 /// The prop name the editor's host renders node views under.
 const PROP: &str = "nodeView";
+
+/// The prop name it renders view decorations under.
+const DECORATION_PROP: &str = "decorationView";
+
+/// The app's component of a view decoration (`setDecorations`' `view`).
+#[derive(Clone)]
+pub(crate) struct DecorationViewFn(pub(crate) Rc<dyn CallbackHandle>);
+
+impl std::fmt::Debug for DecorationViewFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DecorationViewFn")
+    }
+}
+
+impl PartialEq for DecorationViewFn {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl JsValue for DecorationViewFn {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!(
+            "(props: {}) => JSX.Element",
+            types.class(RichDecorationViewProps::DEF)
+        )
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        NodeViewFn::from_js(value).map(|f| Self(f.0))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        NodeViewFn(self.0.clone()).to_js(host)
+    }
+}
 
 /// The app's node view component (`addNodeView`'s result).
 #[derive(Clone)]
@@ -93,10 +129,38 @@ impl Entry {
     }
 }
 
-thread_local! {
-    /// The node views of the editors made on this thread, by number
-    /// (`None` once their editor went).
-    static ENTRIES: RefCell<Vec<Option<Rc<Entry>>>> = const { RefCell::new(Vec::new()) };
+/// The node views of the editors made on this thread, by number.
+struct Entries {
+    /// `None` once their editor went.
+    slots: Vec<Option<Rc<Entry>>>,
+    /// The numbers of the `None` slots, to give out again.
+    free: Vec<usize>,
+}
+
+impl Entries {
+    fn insert(&mut self, entry: Rc<Entry>) -> usize {
+        if let Some(index) = self.free.pop() {
+            self.slots[index] = Some(entry);
+            return index;
+        }
+        self.slots.push(Some(entry));
+        self.slots.len() - 1
+    }
+
+    fn remove(&mut self, index: usize) -> Option<Rc<Entry>> {
+        let entry = self.slots.get_mut(index)?.take()?;
+        self.free.push(index);
+        Some(entry)
+    }
+}
+
+nsh_core::pooled_thread_local! {
+    static ENTRIES: RefCell<Entries> = const {
+        RefCell::new(Entries {
+            slots: Vec::new(),
+            free: Vec::new(),
+        })
+    };
 }
 
 /// An app's node view, for the nodes of one type of one editor.
@@ -114,27 +178,48 @@ impl JsNodeView {
             editor,
             shared: RefCell::default(),
         });
-        let index = ENTRIES.with(|entries| {
-            let mut entries = entries.borrow_mut();
-            match entries.iter().position(Option::is_none) {
-                Some(free) => {
-                    entries[free] = Some(entry);
-                    free
-                }
-                None => {
-                    entries.push(Some(entry));
-                    entries.len() - 1
-                }
-            }
-        });
+        let index = ENTRIES.with(|entries| entries.borrow_mut().insert(entry));
         Self { index }
     }
 
     fn entry(&self) -> Option<Rc<Entry>> {
         ENTRIES
-            .try_with(|entries| entries.borrow().get(self.index).cloned().flatten())
+            .try_with(|entries| entries.borrow().slots.get(self.index).cloned().flatten())
             .ok()
             .flatten()
+    }
+}
+
+impl JsNodeView {
+    /// What `cx`'s view decoration shows, rendered with the function as a
+    /// node view is: its props never change, and `getPos` follows it.
+    pub(crate) fn decoration(&self, cx: &DecorationViewCx) -> AnyElement {
+        let Some(entry) = self.entry() else {
+            return view().into_element();
+        };
+        let (host, key) = cx.at.clone();
+        let shared = Rc::new(Shared {
+            editor: Instance::new(RichEditorSession::of_parts(
+                &entry.editor,
+                cx.session.clone(),
+            )),
+            extension: JsonValue::Null,
+            pos: Cell::new(None),
+            generation: Cell::new(0),
+            session: cx.session.clone(),
+        });
+        {
+            let (kept, get_pos, follow) = (shared.clone(), cx.get_pos(), cx.follow.clone());
+            effect(move || {
+                follow();
+                kept.pos.set(get_pos());
+            });
+            let kept = shared.clone();
+            cleanup(move || kept.pos.set(None));
+        }
+        Renderer::__js_fn(DECORATION_PROP, host, entry.func.clone())
+            .render(key, DecorationViewValue(shared))
+            .into_element()
     }
 }
 
@@ -142,13 +227,10 @@ impl Drop for JsNodeView {
     fn drop(&mut self) {
         // Elsewhere (a session dropped on another thread) the entry stays:
         // the function cannot be released there anyway.
-        let _ = ENTRIES.try_with(|entries| {
-            if let Ok(mut entries) = entries.try_borrow_mut()
-                && let Some(slot) = entries.get_mut(self.index)
-            {
-                *slot = None;
-            }
-        });
+        let gone = ENTRIES.try_with(|entries| entries.try_borrow_mut().ok()?.remove(self.index));
+        // Released after the table: it may hold the last of a transaction
+        // whose decorations have views of their own.
+        drop(gone);
     }
 }
 
@@ -261,6 +343,53 @@ impl JsValue for NodeViewValue {
             shared: self.shared.clone(),
         })
         .into_js(host)
+    }
+}
+
+/// The value a view decoration's element renders: its props, in Rust.
+#[derive(Clone)]
+struct DecorationViewValue(Rc<Shared>);
+
+impl PartialEq for DecorationViewValue {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl JsValue for DecorationViewValue {
+    fn ts_type(types: &mut TsTypes) -> String {
+        types.class(RichDecorationViewProps::DEF)
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        Err(value.expected("a view decoration's props (made by the editor)"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        Instance::new(RichDecorationViewProps {
+            shared: self.0.clone(),
+        })
+        .into_js(host)
+    }
+}
+
+/// What the component of a view decoration (`setDecorations`' `view`) gets.
+#[class]
+pub(crate) struct RichDecorationViewProps {
+    shared: Rc<Shared>,
+}
+
+#[class]
+impl RichDecorationViewProps {
+    /// The editor it is in.
+    #[getter]
+    pub(crate) fn editor(&self) -> Instance<RichEditorSession> {
+        self.shared.editor.clone()
+    }
+
+    /// Where it is in the current document; `null` once it is gone.
+    pub(crate) fn get_pos(&self) -> Option<f64> {
+        self.shared.pos.get().map(|p| p as f64)
     }
 }
 

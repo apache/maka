@@ -26,7 +26,7 @@ export default localizePackage({
   displayName: 'Quick Chat',
   icon: 'maka',
   description:
-    'Chat with Maka Bot, resume recent sessions, or start a new conversation with a role from the quick launcher.',
+    'Chat with Baka, resume recent sessions, or start a new conversation with a role from the quick launcher.',
   application: {
     ui: {
       module: 'ui/index.js',

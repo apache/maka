@@ -9,7 +9,7 @@ use std::{
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, geometry::px};
 use nsh_engine::{
     Bundle, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead,
-    HttpRequest, MountSink, Network,
+    HttpRequest, LocalEngine, MountSink, Network,
 };
 
 struct Sink(mpsc::Sender<MountBatch>);
@@ -171,6 +171,115 @@ fn fetch_round_trips_through_the_platform_network() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*cancelled.lock().unwrap(), ["https://example.com/slow"]);
+}
+
+#[test]
+fn dropping_a_local_engine_cancels_in_flight_fetches() {
+    let network = Arc::new(EchoNetwork::default());
+    let app = r#"fetch("https://a.example/slow"); fetch("https://b.example/slow");"#;
+    let config = EngineConfig {
+        network: Some(network.clone()),
+        ..EngineConfig::new(Bundle::source(app.into()))
+    };
+    let (tx, _rx) = mpsc::channel();
+    let engine = LocalEngine::start(config, ApproxTextEngine, Sink(tx)).unwrap();
+    assert_eq!(network.follows.lock().unwrap().len(), 2);
+    assert!(network.cancelled.lock().unwrap().is_empty());
+    drop(engine);
+    let mut cancelled = network.cancelled.lock().unwrap();
+    cancelled.sort();
+    assert_eq!(
+        *cancelled,
+        ["https://a.example/slow", "https://b.example/slow"]
+    );
+}
+
+/// Redirects `/<status>/<url>` to `<url>`; answers everything else. Keeps
+/// what was sent.
+#[derive(Default)]
+struct StatusNetwork(Mutex<Vec<String>>);
+
+impl Network for StatusNetwork {
+    fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
+        let body = match &request.body {
+            HttpBody::Bytes(b) => b.as_slice(),
+            _ => &[],
+        };
+        let credentials = (request.headers.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map_or("none", |(_, value)| value);
+        self.0.lock().unwrap().push(format!(
+            "{} {} {credentials} {}",
+            request.method,
+            request.url,
+            String::from_utf8_lossy(body)
+        ));
+        assert!(!request.follow_redirects, "followed by the platform");
+        let mut head = HttpHead {
+            status: 200,
+            url: request.url.clone(),
+            ..HttpHead::default()
+        };
+        if let Some((start, to)) = request.url.split_once("/to/") {
+            head.status = start.rsplit('/').next().unwrap().parse().unwrap();
+            head.headers = vec![("location".into(), to.into())];
+        }
+        answer(events, head, b"ok".to_vec());
+        Box::new(Task(None))
+    }
+}
+
+/// An app without capabilities follows redirects by the same rules as one
+/// with them, whatever the platform's stack would do.
+#[test]
+fn an_app_without_capabilities_follows_redirects_as_fetch_says() {
+    let network = Arc::new(StatusNetwork::default());
+    let app = r#"
+        const end = "https://a.example/end";
+        const send = (method, status, to) => fetch(`https://a.example/${status}/to/${to}`, {
+          method, body: method === "DELETE" ? undefined : "hi", headers: { Authorization: "T" },
+        });
+        (async () => {
+          for (const [method, status, to] of [
+            ["POST", 302, end], ["POST", 307, end], ["PUT", 302, end], ["DELETE", 308, end],
+            ["POST", 307, "https://b.example/end"],
+          ]) {
+            const r = await send(method, status, to);
+            if (!r.redirected || r.url !== to) throw Error(`${method} ${status}: ${r.url}`);
+          }
+          await fetch("https://a.example/done");
+        })();
+    "#;
+    let config = EngineConfig {
+        network: Some(network.clone()),
+        ..EngineConfig::new(Bundle::source(app.into()))
+    };
+    let (tx, _rx) = mpsc::channel();
+    let _engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let sent = loop {
+        let sent = network.0.lock().unwrap().clone();
+        if sent.last().is_some_and(|s| s.contains("/done")) || std::time::Instant::now() > deadline
+        {
+            break sent;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let ends: Vec<_> = sent
+        .iter()
+        .filter(|s| s.contains("/end ") && !s.contains("/to/"))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            "GET https://a.example/end T ",
+            "POST https://a.example/end T hi",
+            "PUT https://a.example/end T hi",
+            "DELETE https://a.example/end T ",
+            "POST https://b.example/end none hi",
+        ],
+        "{sent:?}"
+    );
 }
 
 /// Redirects `/hop/<url>` to `<url>`; answers everything else.
@@ -485,7 +594,7 @@ fn rust_components_fetch_through_the_platform_network() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*cancelled.lock().unwrap(), ["https://example.com/slow"]);
-    // A Rust app reaches what the platform allows: its requests go out as
-    // they are, and the platform follows their redirects.
-    assert_eq!(*follows.lock().unwrap(), [true, true]);
+    // A Rust app reaches what the platform allows, and the engine follows
+    // its redirects, as a TSX app's.
+    assert_eq!(*follows.lock().unwrap(), [false, false]);
 }

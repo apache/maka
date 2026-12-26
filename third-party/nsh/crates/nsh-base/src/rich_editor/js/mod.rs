@@ -31,7 +31,9 @@ use nsh_core::{
 pub(crate) use self::{
     commands::{RichCommand, RichCommandName, RichFormat},
     json::SliceJson,
-    plugins::{RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks},
+    plugins::{
+        RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks, take_key_answer,
+    },
 };
 use self::{
     commands::{doc_of, fragment_of, resolve_with},
@@ -40,13 +42,13 @@ use self::{
     },
     plugins::{
         CallGuard, HookRef, KeyBindings, PluginEntry, RichDecoration, RichInputRule,
-        RichInputRuleKind, RichPluginKind, decorations_json, in_js_call, resolve_plugins,
+        RichInputRuleKind, RichPluginKind, in_js_call, resolve_plugins, set_decorations_meta,
         transaction_from_json, transaction_json,
     },
 };
 use super::{
     commands::CommandRegistry,
-    extensions::{ExtensionManager, history, starter},
+    extensions::{ExtensionManager, clear_document::replace_document, history, starter},
     formats::{DocFormat, MarkdownFormat, MarkdownNames, PlainTextFormat, doc_to_html},
     model::{Node, Schema, SchemaSpec},
     state::{EditorState, EditorStateConfig, PluginKey, Selection, Transaction, TransactionOrigin},
@@ -75,7 +77,7 @@ fn rect_json(b: &nsh_core::prelude::Bounds<nsh_core::prelude::Points>) -> JsonVa
 // `Send + Sync`: they hold a key into this thread's table; only the
 // thread that made one reaches its function, and dropping the last handle
 // there releases it.
-thread_local! {
+nsh_core::pooled_thread_local! {
     static EVENT_HOOKS: std::cell::RefCell<std::collections::HashMap<u64, Callback<JsonValue>>> =
         std::cell::RefCell::default();
 }
@@ -129,6 +131,7 @@ pub(crate) fn register(registry: &mut Registry) {
         .class::<RichEditorSession>()
         .class::<RichEditorPlugin>()
         .class::<node_views::RichNodeViewProps>()
+        .class::<node_views::RichDecorationViewProps>()
         .module::<RichEditorApi>()
         .module::<tables::RichTableApi>();
     extension_api::register(registry);
@@ -212,14 +215,20 @@ impl RichSchema {
         doc: NodeJson,
         format: Option<RichFormat>,
     ) -> Result<String, String> {
-        let doc = Node::from_json(&self.schema, &doc.0).map_err(|e| e.to_string())?;
+        let doc = self
+            .schema
+            .node_from_json(&doc.0)
+            .map_err(|e| e.to_string())?;
         serialize(&doc, format.unwrap_or(RichFormat::Markdown))
     }
 
     /// Checks `doc` against the schema: the document, normalized (attribute
     /// defaults filled in); throws with what does not fit.
     pub(crate) fn check(&self, doc: NodeJson) -> Result<NodeJson, String> {
-        let doc = Node::from_json(&self.schema, &doc.0).map_err(|e| e.to_string())?;
+        let doc = self
+            .schema
+            .node_from_json(&doc.0)
+            .map_err(|e| e.to_string())?;
         doc.check().map_err(|e| e.to_string())?;
         Ok(NodeJson(doc.to_json()))
     }
@@ -417,7 +426,9 @@ pub(crate) struct SessionParts {
     schema: Schema,
     commands: Arc<CommandRegistry>,
     hooks: Arc<HookRef>,
-    pending: Arc<std::sync::Mutex<Vec<(u64, Transaction)>>>,
+    /// Not kept: a transaction waiting there may hold view decorations,
+    /// which hold these parts.
+    pending: std::sync::Weak<std::sync::Mutex<Vec<(u64, Transaction)>>>,
 }
 
 impl RichEditorSession {
@@ -427,7 +438,7 @@ impl RichEditorSession {
             schema: self.schema.clone(),
             commands: self.commands.clone(),
             hooks: self.hooks.clone(),
-            pending: self.pending.clone(),
+            pending: Arc::downgrade(&self.pending),
         }
     }
 
@@ -439,7 +450,7 @@ impl RichEditorSession {
             schema: parts.schema.clone(),
             commands: parts.commands.clone(),
             hooks: parts.hooks.clone(),
-            pending: parts.pending.clone(),
+            pending: parts.pending.upgrade().unwrap_or_default(),
             subscriptions: std::rc::Rc::new(Subscriptions {
                 session,
                 ids: std::cell::RefCell::default(),
@@ -559,8 +570,9 @@ impl RichEditorSession {
     }
 
     /// Runs `command` (`toggleMark("bold")`, `chain([...])`): whether it
-    /// applied. Its transaction goes through `dispatchTransaction` when one
-    /// is set.
+    /// applied. It did not when a plugin refuses its transaction (the
+    /// character limit). Its transaction goes through `dispatchTransaction`
+    /// when one is set, and the answer is then the command's own.
     /// Throws a `TypeError` for a command the editor does not know.
     pub(crate) fn run(this: Instance<Self>, command: RichCommand) -> Result<bool, JsError> {
         let command = this.with(|e| e.command(&command))?;
@@ -693,11 +705,19 @@ impl RichEditorSession {
 
     /// The caret's box `{ x, y, width, height }` at `pos`, in points of
     /// the content box of the view showing the editor (its scrolling
-    /// included), or `null` when none does. Throws a `RangeError` for a
+    /// included), or `null` when none does. Where `pos` falls on a soft
+    /// line break, a `side` below zero gives the end of the line before
+    /// and zero or more (the default) the start of the line after, as
+    /// ProseMirror's `coordsAtPos(pos, side)`. Throws a `RangeError` for a
     /// position outside the document.
-    pub(crate) fn coords_at_pos(&self, pos: usize) -> Result<Option<JsonValue>, JsError> {
+    pub(crate) fn coords_at_pos(
+        &self,
+        pos: usize,
+        side: Option<f64>,
+    ) -> Result<Option<JsonValue>, JsError> {
         self.check_pos("coordsAtPos", pos)?;
-        Ok(self.session.coords_at_pos(pos).map(|b| rect_json(&b)))
+        let side = if side.unwrap_or(1.0) < 0.0 { -1 } else { 1 };
+        Ok(self.session.coords_at_pos(pos, side).map(|b| rect_json(&b)))
     }
 
     /// The document position at `{ x, y }` (points of the content box of
@@ -841,6 +861,8 @@ impl RichEditorSession {
     ) -> Result<(), String> {
         let tr = this.with(|e| e.take_transaction(&tr))?;
         let (session, _) = Self::handles(&this);
+        // From a hook of a transaction `dispatch` is applying.
+        session.check_not_applying().map_err(|e| e.to_string())?;
         let _guard = CallGuard::enter();
         let (state, applied) = session
             .state()
@@ -907,8 +929,7 @@ impl RichEditorSession {
         let doc = doc_of(&schema, &content, format)?;
         let state = session.state();
         let mut tr = state.tr();
-        tr.replace_with(0, state.doc().content().size(), doc.content().clone())
-            .map_err(|e| e.to_string())?;
+        replace_document(&mut tr, &doc).map_err(|e| e.to_string())?;
         tr.set_selection(Selection::at_start(tr.doc()));
         tr.set_origin(TransactionOrigin::Api);
         let _guard = CallGuard::enter();
@@ -945,7 +966,8 @@ impl RichEditorSession {
     /// paste steps (links, character limits). What a `handlePaste` calls
     /// with HTML it cleaned up; the plugins' `transformPasted` and
     /// `handlePaste` are not asked again. Whether it pasted: HTML that
-    /// parses to nothing, or HTML into a code block, pastes nothing.
+    /// parses to nothing, or HTML into a code block, pastes nothing, nor
+    /// does a call from inside a plugin's transaction hook.
     #[allow(non_snake_case)]
     pub(crate) fn pasteHTML(&self, html: String) -> bool {
         let _guard = CallGuard::enter();
@@ -955,7 +977,8 @@ impl RichEditorSession {
     /// Pastes `text` at the selection as a paste of plain text would go in
     /// (ProseMirror's `pasteText`): a paragraph per line, through the
     /// editor's own paste steps; the plugins' `transformPasted` and
-    /// `handlePaste` are not asked again. Whether it pasted.
+    /// `handlePaste` are not asked again. Whether it pasted: a call from
+    /// inside a plugin's transaction hook does not.
     pub(crate) fn paste_text(&self, text: String) -> bool {
         let _guard = CallGuard::enter();
         self.session.paste_text(&text)
@@ -1007,23 +1030,24 @@ impl RichEditorSession {
     }
 
     /// Gives a `RichEditorPlugin`'s decorations (keyed by its `key`):
-    /// highlights, placeholders, widgets. They map through every change
-    /// natively until set again.
+    /// highlights, placeholders, components in the text. They map through
+    /// every change natively until set again.
     pub(crate) fn set_decorations(
         this: Instance<Self>,
         key: String,
         decorations: Vec<RichDecoration>,
     ) -> Result<(), JsError> {
         let (session, _) = Self::handles(&this);
-        let meta = decorations_json(&decorations).map_err(JsError::Type)?;
         let state = session.state();
-        if PluginKey::new(&key).get(&state).is_none() {
+        let plugin = PluginKey::new(&key);
+        if plugin.get(&state).is_none() {
             return Err(JsError::Type(format!(
                 "setDecorations: the editor has no plugin with the key `{key}`"
             )));
         }
         let mut tr = state.tr();
-        tr.set_plugin_meta(&PluginKey::new(&key), meta);
+        set_decorations_meta(&mut tr, &plugin, &decorations, || this.with(|e| e.parts()))
+            .map_err(JsError::Type)?;
         tr.set_meta(super::state::ADD_TO_HISTORY, JsonValue::Bool(false));
         tr.set_origin(TransactionOrigin::Plugin(key));
         let _guard = CallGuard::enter();

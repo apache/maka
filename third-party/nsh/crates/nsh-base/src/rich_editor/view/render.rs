@@ -27,8 +27,8 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
-    node_view::{MarkView, NodeView, NodeViewCx},
+    geometry::{BlockRoom, COMPOSITION_SIDE, DOC, Geometry, InlineMap, Run, UpperSpacer, slot_id},
+    node_view::{DecorationViewCx, MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
 };
@@ -37,7 +37,7 @@ use crate::{
     link_hint::{HintAt, link_hint},
     rich_editor::{
         model::{DomOutputSpec, Mark, Node, utf16_len},
-        state::{Affinity, Decoration, DecorationKind},
+        state::{Affinity, Decoration, DecorationKind, DecorationView},
         tables::{TableRole, table_role},
     },
     syntax::Token,
@@ -62,6 +62,51 @@ pub(crate) fn part<E: Element>(el: E, rv: &Rv, part: Part) -> E {
                 .styles
                 .with(|s| s.part(part).cloned().unwrap_or_default())
         })
+}
+
+/// `el`, the box the document's blocks stand in, with the gap the app gave
+/// the content part: that part's box holds this one, not the blocks.
+fn block_gap<E: Element>(el: E, rv: &Rv) -> E {
+    let props = rv.props;
+    el.app_class(move || {
+        props.classes.with(|c| {
+            let gaps: Vec<&str> = c
+                .part(Part::Content)?
+                .split_whitespace()
+                .filter(|class| is_gap_class(class))
+                .collect();
+            (!gaps.is_empty()).then(|| SharedString::from(gaps.join(" ")))
+        })
+    })
+    .inline_style(move || {
+        props.styles.with(|s| {
+            Style::from_decls(
+                s.part(Part::Content)
+                    .into_iter()
+                    .flat_map(|style| style.decls())
+                    .filter(|decl| {
+                        matches!(decl, StyleDecl::Set(StyleKey::Gap | StyleKey::RowGap, _))
+                    })
+                    .cloned(),
+            )
+        })
+    })
+}
+
+/// Whether `class` sets the gap between rows, under any variants (`md:gap-4`).
+fn is_gap_class(class: &str) -> bool {
+    let utility = class.rsplit(':').next().unwrap_or(class);
+    let utility = utility.trim_start_matches('!');
+    utility
+        .strip_prefix("gap-")
+        .is_some_and(|value| !value.starts_with("x-"))
+}
+
+/// Whether `class` sets a width (`w-full`, `size-10`), under any variants.
+fn is_width_class(class: &str) -> bool {
+    let utility = class.rsplit(':').next().unwrap_or(class);
+    let utility = utility.trim_start_matches('!');
+    (utility.starts_with("w-") && utility != "w-auto") || utility.starts_with("size-")
 }
 
 /// `el` with the classes and styles of each part of `list`, in order.
@@ -94,9 +139,27 @@ fn rect(b: Bounds<Points>) -> View {
         .pointer_events(PointerEvents::None)
 }
 
+/// `b` as the absolute placement of a box in the content.
+fn bounds_style(b: Bounds<Points>) -> Style {
+    let at = |key: StyleKey, value: Points| {
+        let value = key.number_value(value.0);
+        (key, value.unwrap_or(PropertyValue::Default))
+    };
+    Style::from_decls(
+        [
+            at(StyleKey::Left, b.origin.x),
+            at(StyleKey::Top, b.origin.y),
+            at(StyleKey::Width, b.size.width),
+            at(StyleKey::Height, b.size.height),
+        ]
+        .map(|(key, value)| StyleDecl::Set(key, value)),
+    )
+}
+
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let (drag_rv, rest_rv) = (rv.clone(), rv.clone());
     let scroll_ref = rv.scroll;
     watch_scroll(
         move || scroll_ref.node(),
@@ -133,6 +196,8 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                 // The editor's own taps keep its keyboard (Android's scroll
                 // views dismiss it on a tap otherwise).
                 .keyboard_taps(KeyboardTaps::Always)
+                .on_scroll_drag_start(move |_: &Point<Points>| drag_rv.position_scroll_taken())
+                .on_scroll_end(move |offset: &Point<Points>| rest_rv.scroll_rested(offset.y))
                 .on_layout(move |b: &Bounds<Points>| {
                     layout_rv.viewport.set(b.size);
                     // The viewport moving moves the content on the page
@@ -225,7 +290,15 @@ fn content(rv: Rv) -> impl IntoElement {
             // The presses below are the pointer's: a press focuses the
             // sink, which takes the keys and is the editor's one stop of
             // Tab, not this box.
-            .focusable(false),
+            .focusable(false)
+            // Nor is the box an element for screen readers, which have the
+            // sink as the editor's text box: the platforms make a view that
+            // takes presses a button, named by the text drawn in it, which
+            // the text box reads too. What else it holds is reached on its
+            // own: the controls the editor draws (a task's checkbox, a
+            // `details` marker, a block image's description), the app's
+            // block node views and its `content_layer`.
+            .accessible(false),
         &rv,
         Part::Content,
     )
@@ -360,6 +433,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .on_responder_terminate(
         move |_: &ResponderEvent| match desktop || end_mouse.replace(false) {
             true => {
+                end.held_press.forget();
                 end.cancel_table_press();
                 end.release()
             }
@@ -371,7 +445,7 @@ fn content(rv: Rv) -> impl IntoElement {
     // to shrink an overestimated height and discover offscreen blocks
     // without progressively enlarging the editor.
     .child(
-        view()
+        block_gap(view(), &rv)
             .flex_shrink_0()
             .on_layout({
                 let extent = rv.clone();
@@ -390,6 +464,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(table::drop_line(rv.clone()))
     .child(gap_cursor(rv.clone()))
     .child(drop_cursor(rv.clone()))
+    .child(reveal_target(rv.clone()))
     .child(caret(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
@@ -425,20 +500,7 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 rv.sel_rev.get();
                 rv.layout_rev.get();
                 rv.doc_rev.get();
-                let b = rv.selection_box().unwrap_or_default();
-                let at = |key: StyleKey, value: Points| {
-                    let value = key.number_value(value.0);
-                    (key, value.unwrap_or(PropertyValue::Default))
-                };
-                Style::from_decls(
-                    [
-                        at(StyleKey::Left, b.origin.x),
-                        at(StyleKey::Top, b.origin.y),
-                        at(StyleKey::Width, b.size.width),
-                        at(StyleKey::Height, b.size.height),
-                    ]
-                    .map(|(key, value)| StyleDecl::Set(key, value)),
-                )
+                bounds_style(rv.selection_box().unwrap_or_default())
             };
             let box_ = view()
                 .element_ref(&anchor)
@@ -625,53 +687,68 @@ struct Window {
     below: f32,
 }
 
-/// Top-level block heights plus the estimated gap between blocks. Blocks
-/// without frames use the average height of measured blocks.
-fn block_pitches(
-    geo: &super::geometry::Geometry,
-    items: &[BlockItem],
-    mounted: (usize, usize),
-) -> (Vec<f32>, f32) {
-    // Each block's frame, looked up once.
-    let frames: Vec<Option<&Bounds<Points>>> = items
+/// The room each top-level block takes, by the last layout's frames: the
+/// average of the others for a block never laid out.
+fn block_rooms(rv: &Rv, geo: &Geometry, items: &[BlockItem]) -> Vec<BlockRoom> {
+    let (start, end) = rv.mounted_window.get();
+    let mounted = items.get(start..end.min(items.len())).unwrap_or_default();
+    geo.measure_blocks(
+        mounted,
+        start == 0,
+        WINDOW_STEP,
+        nsh_core::element::pixel_ratio(),
+    );
+    // Each block's room, looked up once.
+    let rooms = geo.block_rooms.borrow();
+    let known: Vec<Option<BlockRoom>> = items
         .iter()
-        .map(|item| {
-            geo.frames
-                .get(&item.id)
-                .filter(|(parent, _)| *parent == Some(DOC))
-                .map(|(_, b)| b)
-        })
+        .map(|item| rooms.get(&item.id).copied())
         .collect();
-    // Sample gaps only between mounted neighbours. Cached frames still give
-    // heights, but their origins come from different spacer heights.
-    let pairs = mounted.0..mounted.1.saturating_sub(1);
-    let (mut sum, mut count, mut gaps, mut gap_count) = (0.0f32, 0usize, 0.0f32, 0usize);
-    for (i, frame) in frames.iter().enumerate() {
-        if let Some(b) = frame {
-            sum += b.size.height.0;
-            count += 1;
-            if pairs.contains(&i)
-                && let Some(next) = frames.get(i + 1).copied().flatten()
-            {
-                let gap = next.origin.y.0 - (b.origin.y.0 + b.size.height.0);
-                if (0.0..200.0).contains(&gap) {
-                    gaps += gap;
-                    gap_count += 1;
-                }
-            }
-        }
+    let (mut height, mut pitch, mut count) = (0.0f32, 0.0f32, 0usize);
+    for room in known.iter().flatten() {
+        height += room.height;
+        pitch += room.pitch;
+        count += 1;
     }
-    let average = if count > 0 { sum / count as f32 } else { 24.0 };
-    let gap = if gap_count > 0 {
-        gaps / gap_count as f32
-    } else {
-        0.0
+    let average = match count {
+        0 => BlockRoom::guess(24.0, 24.0),
+        n => BlockRoom::guess(height / n as f32, pitch / n as f32),
     };
-    let pitches = frames
-        .iter()
-        .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
-        .collect();
-    (pitches, gap)
+    known
+        .into_iter()
+        .map(|room| room.unwrap_or(average))
+        .collect()
+}
+
+/// The height of the spacer above block `start`, which puts it where it is
+/// in the whole document: `top` below the document's top. The space above
+/// the block is not the spacer's to hold, it stands there already.
+fn upper_spacer(items: &[BlockItem], rooms: &[BlockRoom], start: usize, top: f32) -> f32 {
+    if start == 0 {
+        return 0.0;
+    }
+    let lead = rooms[start].lead.unwrap_or_else(|| {
+        // Never the first one mounted: as another block of its kind, whose
+        // styles are the same, and at most the space there is. The next
+        // layout tells.
+        let node = &items[start].node;
+        let alike = |same_attrs: bool| {
+            items.iter().zip(rooms).find_map(|(item, room)| {
+                room.lead.filter(|_| {
+                    item.node.ty().name() == node.ty().name()
+                        && (!same_attrs || item.node.attrs() == node.attrs())
+                })
+            })
+        };
+        let alike = alike(true).or_else(|| alike(false));
+        let before = rooms[start - 1];
+        match (alike, before.space_below()) {
+            (Some(lead), Some(space)) => lead.min(space),
+            (Some(lead), None) => lead,
+            (None, space) => space.unwrap_or(before.pitch - before.height),
+        }
+    });
+    (top - lead).max(0.0)
 }
 
 fn block_index_at(
@@ -705,11 +782,12 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
             below: 0.0,
         };
     }
-    let (pitches, inset) = {
+    let (rooms, pitches, inset, top_lead) = {
         let geo = rv.geo.borrow();
-        let (pitches, _) = block_pitches(&geo, items, rv.mounted_window.get());
+        let rooms = block_rooms(rv, &geo, items);
+        let pitches: Vec<f32> = rooms.iter().map(|room| room.pitch).collect();
         let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
-        (pitches, inset)
+        (rooms, pitches, inset, geo.top_lead.get())
     };
     let size = rv.viewport.get();
     let resizing = rv.window_resizing(size);
@@ -721,7 +799,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let scroll_y = (rv.scroll_y.get() - inset.y).0;
     let top = scroll_y - viewport * OVERSCAN;
     let bottom = scroll_y + viewport * (1.0 + OVERSCAN);
-    let (mut y, mut start, mut end) = (0.0f32, n, n);
+    let (mut y, mut start, mut end) = (top_lead, n, n);
     for (i, &h) in pitches.iter().enumerate() {
         if start == n && y + h >= top {
             start = i;
@@ -743,7 +821,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         let (was_start, was_end) = rv.mounted_window.get();
         let (kept_start, kept_end) = (start.max(was_start), end.min(was_end));
         if kept_start < kept_end {
-            let kept_top: f32 = pitches[..kept_start].iter().sum();
+            let kept_top = top_lead + pitches[..kept_start].iter().sum::<f32>();
             let kept_bottom: f32 = kept_top + pitches[kept_start..kept_end].iter().sum::<f32>();
             if (kept_start == 0 || kept_top <= scroll_y)
                 && (kept_end == n || kept_bottom >= scroll_y + viewport)
@@ -769,7 +847,14 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     }
     let end = end.min(n);
     rv.mounted_window.set((start, end));
-    let above = pitches[..start].iter().sum();
+    let top = top_lead + pitches[..start].iter().sum::<f32>();
+    let above = upper_spacer(items, &rooms, start, top);
+    let geo = rv.geo.borrow();
+    geo.upper_spacer.set(UpperSpacer {
+        first: items[start].id,
+        asked: above,
+        ..geo.upper_spacer.get()
+    });
     let below = pitches[end..].iter().sum();
     Window {
         start,
@@ -777,6 +862,12 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         above,
         below,
     }
+}
+
+/// Index of the top-level block containing `pos`.
+pub(super) fn block_index(rv: &Rv, pos: usize, affinity: Affinity) -> Option<usize> {
+    let tree = rv.tree.borrow();
+    block_index_at(&tree, tree.children.get(&DOC)?, pos, affinity)
 }
 
 /// Index of the top-level block containing `pos` when it is outside the window.
@@ -798,14 +889,14 @@ pub(super) fn estimate_block_rect(rv: &Rv, index: usize) -> Bounds<Points> {
     let tree = rv.tree.borrow();
     let items = &tree.children[&DOC];
     let geo = rv.geo.borrow();
-    let (pitches, gap) = block_pitches(&geo, items, rv.mounted_window.get());
+    let rooms = block_rooms(rv, &geo, items);
     let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
-    let y: f32 = pitches[..index].iter().sum();
+    let y = geo.top_lead.get() + rooms[..index].iter().map(|room| room.pitch).sum::<f32>();
     Bounds::new(
         Point::new(inset.x, inset.y + px(y)),
         Size::new(
             rv.document_size.get_untracked().width,
-            px(pitches[index] - gap),
+            px(rooms[index].height),
         ),
     )
 }
@@ -841,15 +932,27 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
     });
     // A spacer is there only while it stands for blocks, so a short
     // document's box has its blocks alone, as before.
+    let spacer_rv = rv.clone();
     let spacer = move |above: bool| {
         let height = move || {
             let w = window.get();
             if above { w.above } else { w.below }
         };
         let shown = computed(move || height() > 0.0);
+        let rv = spacer_rv.clone();
         dynamic(move || {
+            let rv = rv.clone();
             shown.get().then(|| {
                 view()
+                    .on_layout(move |b: &Bounds<Points>| {
+                        if above {
+                            let geo = rv.geo.borrow();
+                            geo.upper_spacer.set(UpperSpacer {
+                                laid_out: b.size.height.0,
+                                ..geo.upper_spacer.get()
+                            });
+                        }
+                    })
                     // Keep the spacer in layout without treating it as a reading anchor.
                     .invisible()
                     .flex_shrink_0()
@@ -907,7 +1010,9 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             .child(crate::terminal::rule_line())
             .into_element();
     }
-    let (class_rv, layout_rv) = (rv.clone(), rv.clone());
+    let (class_rv, style_rv, layout_rv) = (rv.clone(), rv.clone(), rv.clone());
+    let look = Rc::new(RefCell::new(NodeLook::default()));
+    let class_look = look.clone();
     let active = rv.watch_block(id);
     // A node view's slot is framed in its block (`slot`): the block's ref
     // measures it there, and its size, which changes when the view's own
@@ -974,16 +1079,11 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let wrapper = wrapper.app_class(move || {
         let it = item.get();
         let (selected, focused) = active.get();
-        class_rv.deco_rev.get();
-        let decorations = if class_rv.decorations.borrow().is_empty() {
-            Vec::new()
-        } else {
-            class_rv.doc_rev.get();
-            node_decoration_classes(&class_rv, &it)
-        };
+        let mut look = class_look.borrow_mut();
+        look.read(&class_rv, &it);
         props.classes.with(|c| {
             let mut list = parts::node_classes(c, &it.node);
-            list.extend(decorations);
+            list.extend(look.classes.iter().cloned());
             if selected && let Some(s) = c.part(Part::SelectedNode) {
                 list.push(s.to_string());
             }
@@ -997,8 +1097,11 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let wrapper = state_part_style(wrapper, typed, move || {
         let it = item.get();
         let (selected, focused) = active.get();
+        let mut look = look.borrow_mut();
+        look.read(&style_rv, &it);
         props.styles.with(|s| {
             let mut list = parts::node_styles(s, &it.node);
+            list.extend(look.styles.iter().cloned());
             if selected && let Some(style) = s.part(Part::SelectedNode) {
                 list.push(style.clone());
             }
@@ -1015,7 +1118,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             Some(node_view_block(rv.clone(), item, view, slot_in, active).into_element())
         }
         Kind::Text => Some(text_block(rv.clone(), item, id).into_element()),
-        Kind::Image => Some(dynamic(move || image_of(&item.get().node)).into_element()),
+        Kind::Image => Some(dynamic(move || image_of(&item.get().node).0).into_element()),
         Kind::Atom => None,
         // A terminal's quote has a bar of `│` down its left side, as a
         // Markdown source's `>`: the app's one-sided border has no Cell.
@@ -1114,15 +1217,16 @@ fn dom_tag(node: &Node) -> Option<&str> {
 /// How the view renders a node without a node view: its spec's
 /// `extra.render` (`"image"`: an `Image` of its `src`; `"task"`: a task
 /// item with a checkbox of its `checked`).
-fn render_kind(node: &Node) -> Option<&str> {
+pub(super) fn render_kind(node: &Node) -> Option<&str> {
     node.ty().spec().extra.get("render")?.as_str()
 }
 
 /// An image node's `Image`: its `src` (a URL, a file path or `file:` URL,
 /// a `data:` URI, as `Image` takes them), `alt` (what screen readers say)
 /// and its `width` and `height` in points. A side it leaves out follows
-/// the image's natural size once known ([`image_box`]).
-fn image_of(node: &Node) -> AnyElement {
+/// the image's natural size once known ([`image_box`]). With it, the aspect
+/// ratio it shows at, once its size is known.
+fn image_of(node: &Node) -> (View, impl Fn() -> Option<f32> + Copy + 'static) {
     let attrs = node.attrs();
     let src = attrs
         .get("src")
@@ -1153,9 +1257,39 @@ fn image_of(node: &Node) -> AnyElement {
         el = el.label(alt.to_owned());
     }
     let size = move || image_box(width, height, natural.get());
-    el.w(move || px(size().0))
-        .h(move || px(size().1))
-        .into_element()
+    let known = move || match size() {
+        (w, h) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => None,
+    };
+    // Until then the image takes no height, as `size` says.
+    let aspect = move || known().unwrap_or(1e6);
+    // The app's classes are on the node's box, which may be smaller than the
+    // image. A box between them takes the image's size, within the node's
+    // width, and shrinks to its height. The image is placed over that box
+    // once it is laid out: a share of its height in the flow means nothing
+    // while the height comes from the content.
+    let fitted = view()
+        .relative()
+        .w(move || px(size().0))
+        .max_w_full()
+        .min_h(px(0.0))
+        .flex_shrink_1()
+        .child(
+            view()
+                .w_full()
+                .aspect_ratio(aspect)
+                .min_h(px(0.0))
+                .flex_shrink_1(),
+        )
+        .child(
+            el.absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w_full()
+                .aspect_ratio(aspect)
+                .max_h_full(),
+        );
+    (fitted, known)
 }
 
 /// The size an image node shows at, in points: the `width` and `height`
@@ -1417,6 +1551,8 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
         Some(
             marker
                 .pointer_events(PointerEvents::None)
+                // Drawn for the eye, as the items' text is (`text_block`).
+                .accessibility_elements_hidden(true)
                 .inline_style(move || {
                     props
                         .styles
@@ -1451,42 +1587,68 @@ fn first_line_class(class: &str) -> bool {
         || matches!(utility, "italic" | "not-italic")
 }
 
-/// The classes node decorations give the block (`class` of their
-/// attributes).
-fn node_decoration_classes(rv: &Rv, it: &BlockItem) -> Vec<String> {
-    let Some(pos) = rv.block_pos(it.id) else {
-        return Vec::new();
-    };
-    let end = pos + it.node.node_size();
-    rv.decorations
-        .borrow()
-        .iter()
-        .flat_map(|set| set.find(Some(pos), Some(pos)))
-        .filter(|d| d.from == pos && d.to == end)
-        .filter_map(|d| match &d.kind {
-            DecorationKind::Node { attrs } => class_of(attrs),
-            _ => None,
-        })
-        .collect()
+/// What the node decorations over a block give it. Its classes and its style
+/// both ask, so it is kept for the revisions it was read at.
+#[derive(Default)]
+struct NodeLook {
+    /// The decorations' revision, the document's and the node's size.
+    at: Option<(u64, u64, usize)>,
+    classes: Vec<String>,
+    /// The decorations' `style` attributes, and what they declare: read
+    /// again (and what is wrong in them logged) only when they change.
+    css: Vec<String>,
+    styles: Vec<Style>,
 }
 
-fn class_of(attrs: &std::collections::BTreeMap<String, Value>) -> Option<String> {
-    attrs
-        .get("class")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+impl NodeLook {
+    /// Reads it for `it`, following the decorations and, with any, the
+    /// document.
+    fn read(&mut self, rv: &Rv, it: &BlockItem) {
+        let deco_rev = rv.deco_rev.get();
+        let none = rv.decorations.borrow().is_empty();
+        let doc_rev = if none { 0 } else { rv.doc_rev.get() };
+        let size = it.node.node_size();
+        let at = Some((deco_rev, doc_rev, size));
+        if self.at == at {
+            return;
+        }
+        self.at = at;
+        self.classes.clear();
+        let mut css = Vec::new();
+        if !none && let Some(pos) = rv.block_pos(it.id) {
+            for set in rv.decorations.borrow().iter() {
+                for d in set.find(Some(pos), Some(pos)) {
+                    if let DecorationKind::Node { attrs } = &d.kind
+                        && (d.from, d.to) == (pos, pos + size)
+                    {
+                        self.classes.extend(attr_of(attrs, "class"));
+                        css.extend(attr_of(attrs, "style"));
+                    }
+                }
+            }
+        }
+        if self.css != css {
+            self.styles = css.iter().map(|css| parts::css_style(css)).collect();
+            self.css = css;
+        }
+    }
+}
+
+fn attr_of(attrs: &std::collections::BTreeMap<String, Value>, name: &str) -> Option<String> {
+    attrs.get(name).and_then(Value::as_str).map(str::to_owned)
 }
 
 /// A piece of a textblock's text.
 #[derive(Debug, Clone, PartialEq)]
 enum Piece {
-    /// Text with its marks, its inline decorations' classes and, in a
-    /// highlighted code block, its token.
+    /// Text with its marks, its inline decorations' classes and `style`
+    /// attributes and, in a highlighted code block, its token.
     Text {
         text: String,
         source_bytes: std::ops::Range<usize>,
         marks: Vec<Mark>,
         classes: Vec<String>,
+        styles: Vec<String>,
         token: Option<Token>,
     },
     /// An inline leaf node at `offset` of the content, drawn as `text`
@@ -1496,13 +1658,53 @@ enum Piece {
         offset: usize,
         text: Option<String>,
     },
-    /// A widget decoration (its `class`).
-    Widget { class: Option<String> },
+    /// A view decoration at `offset` of the content, with its `key` and
+    /// its box's `class`.
+    View {
+        view: DecorationView,
+        key: Option<Value>,
+        class: Option<String>,
+        offset: usize,
+    },
     /// What an input method is composing at the caret, before the
     /// document holds it: drawn in the line, in its block's typography.
     Composition { text: String },
     /// What keeps an empty textblock a line high.
     Filler,
+}
+
+impl Piece {
+    /// Whether they draw the same: a view decoration that only moved does.
+    fn draws_as(&self, other: &Piece) -> bool {
+        match (self, other) {
+            (
+                Piece::View {
+                    view, key, class, ..
+                },
+                Piece::View {
+                    view: other_view,
+                    key: other_key,
+                    class: other_class,
+                    ..
+                },
+            ) => match (key, other_key) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => view == other_view && class == other_class,
+                _ => false,
+            },
+            _ => self == other,
+        }
+    }
+}
+
+/// What an inline decoration gives the text in `from..to` of a textblock's
+/// content: its `class` and `style`, and its place among the decorations.
+struct InlineLook {
+    from: usize,
+    to: usize,
+    orig: usize,
+    class: Option<String>,
+    style: Option<String>,
 }
 
 /// A textblock's content as pieces, and the map of its positions.
@@ -1526,16 +1728,16 @@ fn inline_of(
 ) -> Inline {
     let size = node.content().size();
     let end = start + size;
-    // Where inline decorations and tokens start and end, and widgets sit.
+    // Where inline decorations and tokens start and end, and views sit.
     let mut cuts: Vec<usize> = Vec::with_capacity(tokens.len() * 2 + decorations.len() * 2);
     for (a, b, _) in tokens {
         cuts.extend([*a, *b]);
     }
-    let mut inline: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut inline: Vec<InlineLook> = Vec::new();
     let mut raw_conceals: Vec<(usize, usize)> = Vec::new();
     let mut raw_glyphs: Vec<(usize, char)> = Vec::new();
-    // A widget's class, or the composition's text.
-    let mut widgets: Vec<(usize, i32, Result<Option<String>, String>)> = Vec::new();
+    // The view decorations and what an input method composes.
+    let mut widgets: Vec<(usize, i32, Piece)> = Vec::new();
     for d in decorations {
         match &d.kind {
             DecorationKind::Inline { attrs, .. }
@@ -1543,9 +1745,16 @@ fn inline_of(
             {
                 let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
                 cuts.extend([a, b]);
-                if let Some(class) = class_of(attrs) {
+                let (class, style) = (attr_of(attrs, "class"), attr_of(attrs, "style"));
+                if class.is_some() || style.is_some() {
                     let orig = inline.len();
-                    inline.push((a, b, orig, class));
+                    inline.push(InlineLook {
+                        from: a,
+                        to: b,
+                        orig,
+                        class,
+                        style,
+                    });
                 }
             }
             DecorationKind::Replacement(None) if d.from < end && d.to > start && d.from < d.to => {
@@ -1557,16 +1766,18 @@ fn inline_of(
             {
                 raw_glyphs.push((d.from - start, *glyph));
             }
-            DecorationKind::Widget { side, .. } if d.from >= start && d.from <= end => {
+            DecorationKind::View { view, side } if d.from >= start && d.from <= end => {
                 let at = d.from - start;
                 cuts.push(at);
                 widgets.push((
                     at,
                     *side,
-                    Ok(d.spec
-                        .get("class")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)),
+                    Piece::View {
+                        view: view.clone(),
+                        key: d.key().cloned(),
+                        class: attr_of(&d.spec, "class"),
+                        offset: at,
+                    },
                 ));
             }
             _ => {}
@@ -1581,9 +1792,17 @@ fn inline_of(
         && !text.is_empty()
     {
         cuts.push(pos - start);
-        widgets.push((pos - start, COMPOSITION_SIDE, Err(text.to_owned())));
+        let text = text.to_owned();
+        widgets.push((pos - start, COMPOSITION_SIDE, Piece::Composition { text }));
     }
-    crate::sort::sort_by_key(&mut widgets, |w| (w.0, w.1));
+    crate::sort::sort_by_key(&mut widgets, |(at, side, piece)| {
+        let rank = match piece {
+            Piece::Composition { .. } => 0,
+            _ if *side < 0 => i64::from(*side),
+            _ => i64::from(*side) + 1,
+        };
+        (*at, rank)
+    });
     let mut out = Inline::default();
     let mut text_at = 0u32;
     let mut emitted = 0usize;
@@ -1591,15 +1810,12 @@ fn inline_of(
         while emitted < widgets.len()
             && (widgets[emitted].0 < upto || (inclusive && widgets[emitted].0 == upto))
         {
-            let (at, side, kind) = widgets[emitted].clone();
-            let len = match &kind {
-                Ok(_) => 1,
-                Err(text) => utf16_len(text) as u32,
+            let (at, side, piece) = widgets[emitted].clone();
+            let len = match &piece {
+                Piece::Composition { text } => utf16_len(text) as u32,
+                _ => 1,
             };
-            out.pieces.push(match kind {
-                Ok(class) => Piece::Widget { class },
-                Err(text) => Piece::Composition { text },
-            });
+            out.pieces.push(piece);
             out.map.runs.push(Run {
                 doc: at,
                 doc_len: 0,
@@ -1664,8 +1880,8 @@ fn inline_of(
     }
     cuts.sort_unstable();
     cuts.dedup();
-    if inline.len() > 1 && !inline.windows(2).all(|w| w[0].0 <= w[1].0) {
-        inline.sort_unstable_by_key(|d| (d.0, d.2));
+    if inline.len() > 1 && !inline.windows(2).all(|w| w[0].from <= w[1].from) {
+        inline.sort_unstable_by_key(|d| (d.from, d.orig));
     }
     let tokens_disjoint_sorted = tokens
         .windows(2)
@@ -1755,22 +1971,23 @@ fn inline_of(
                         let b1 = advance_to(to - offset);
                         (Some(text[b0..b1].to_owned()), (to - from) as u32, b0..b1)
                     };
-                    let classes = if inline.is_empty() {
-                        Vec::new()
+                    let (classes, styles) = if inline.is_empty() {
+                        (Vec::new(), Vec::new())
                     } else {
                         active_inline.retain(|&(b, _, _)| b > from);
-                        while inline_idx < inline.len() && inline[inline_idx].0 <= from {
-                            let (_, b, orig, _) = inline[inline_idx];
+                        while inline_idx < inline.len() && inline[inline_idx].from <= from {
+                            let InlineLook { to: b, orig, .. } = inline[inline_idx];
                             if b > from {
                                 let pos = active_inline.partition_point(|&(_, o, _)| o < orig);
                                 active_inline.insert(pos, (b, orig, inline_idx));
                             }
                             inline_idx += 1;
                         }
-                        active_inline
-                            .iter()
-                            .map(|&(_, _, idx)| inline[idx].3.clone())
-                            .collect()
+                        let looks = active_inline.iter().map(|&(_, _, idx)| &inline[idx]);
+                        (
+                            looks.clone().filter_map(|l| l.class.clone()).collect(),
+                            looks.filter_map(|l| l.style.clone()).collect(),
+                        )
                     };
                     let token = if tokens.is_empty() {
                         None
@@ -1811,6 +2028,7 @@ fn inline_of(
                             source_bytes,
                             marks: child.marks().to_vec(),
                             classes,
+                            styles,
                             token,
                         });
                     }
@@ -1844,13 +2062,13 @@ fn inline_of(
     // after a trailing newline no line box with a glyph, so the caret there
     // would be drawn on the line before or too short. A zero-width space
     // gives it one; it maps to the content's end, before which the caret
-    // stands. Widgets at the end (a collaborator's cursor) draw no line
+    // stands. Views at the end (a collaborator's cursor) draw no line
     // break of their own and are looked past.
     let last = out
         .pieces
         .iter()
         .rev()
-        .find(|p| !matches!(p, Piece::Widget { .. }));
+        .find(|p| !matches!(p, Piece::View { .. }));
     let ends_in_break = match last {
         Some(Piece::Text { text, .. }) => text.ends_with(TextLineBreak::is_mandatory),
         Some(Piece::Leaf { node, text, .. }) => text
@@ -1928,6 +2146,12 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
     let (frame_rv, lines_rv, spans_rv, sel_rv) = (rv.clone(), rv.clone(), rv.clone(), rv);
     // The text's box: its selection boxes, then the text over them.
     let text = text("")
+        // The document's text as drawn: the sink's value is that text for
+        // screen readers (`DocText`), so it is not read a second time here.
+        // The inline images, node views and mark views drawn in it go with
+        // it; the value reads them (`read_leaf`: a node's text, an image's
+        // `alt`).
+        .accessibility_elements_hidden(true)
         // The engine's layout: its lines without the placeholders of
         // spans' padding, so their offsets are the text's, and its own hit
         // testing, caret edges and range boxes.
@@ -2206,7 +2430,8 @@ struct SpanRow {
 
 /// Assigns stable keys to a textblock's spans across edits by keeping keys
 /// on the unchanged prefix and suffix and allocating fresh keys only for the
-/// changed middle. Inline leaves always key by their ordinal and node pointer
+/// changed middle, where a view decoration keeps the key of the one with its
+/// `spec.key`. Inline leaves always key by their ordinal and node pointer
 /// so their node views survive edits before them.
 #[derive(Default)]
 struct SpanKeys {
@@ -2235,7 +2460,10 @@ impl SpanKeys {
             new_leaf,
         ) {
             (SpanKey::Leaf(a, b), Some(SpanKey::Leaf(c, d))) => a == c && b == d,
-            (SpanKey::Piece(_), None) => old_row.piece == *new_piece,
+            (SpanKey::Piece(_), None) => match (&old_row.piece, new_piece) {
+                (SpanPiece::Piece(old), SpanPiece::Piece(new)) => old.draws_as(new),
+                (old, new) => old == new,
+            },
             _ => false,
         };
 
@@ -2260,6 +2488,24 @@ impl SpanKeys {
 
         let suffix_new_start = new_len - suffix;
         let suffix_old_start = old_len - suffix;
+        // The old middle's rows not taken yet, by where the last one was
+        // found: views mostly keep their order.
+        let mut middle: Vec<Option<&SpanRow>> =
+            old[prefix..suffix_old_start].iter().map(Some).collect();
+        let mut from = 0usize;
+        let mut keyed = |piece: &SpanPiece| {
+            let SpanPiece::Piece(piece @ Piece::View { key: Some(_), .. }) = piece else {
+                return None;
+            };
+            let n = middle.len();
+            let at = (0..n).map(|i| (from + i) % n).find(|&i| {
+                middle[i].is_some_and(
+                    |row| matches!(&row.piece, SpanPiece::Piece(old) if old.draws_as(piece)),
+                )
+            })?;
+            from = at + 1;
+            middle[at].take().map(|row| row.key)
+        };
         let mut rows = Vec::with_capacity(new_len);
         for (i, piece) in pieces.into_iter().enumerate() {
             let key = if let Some(leaf) = leaf_keys[i] {
@@ -2268,6 +2514,8 @@ impl SpanKeys {
                 old[i].key
             } else if i >= suffix_new_start {
                 old[suffix_old_start + (i - suffix_new_start)].key
+            } else if let Some(key) = keyed(&piece) {
+                key
             } else {
                 self.next_id += 1;
                 SpanKey::Piece(self.next_id)
@@ -2300,6 +2548,7 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
             source_bytes,
             marks,
             classes,
+            styles,
             token,
         } => {
             if let Some((mark, view)) = marks
@@ -2316,6 +2565,10 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                 if let Some(class) = parts::join(classes) {
                     span = span.app_class(class);
                 }
+                if !styles.is_empty() {
+                    let list: Vec<Style> = styles.iter().map(|css| parts::css_style(css)).collect();
+                    span = span.inline_style(merge_styles(&list));
+                }
                 span.into_element()
             } else {
                 // The built-in link mark's destination, shown while the
@@ -2325,7 +2578,10 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                 // caret, select and open the link (`handleClickLink`). An
                 // app's `MarkView` of a mark here renders the piece itself,
                 // above, and owns its hint.
-                let hint = (!crate::terminal::is_terminal())
+                // `link({ hint: false })` leaves the hint to the app.
+                let hinted = crate::rich_editor::extensions::link::link_options(&rv.st.borrow())
+                    .is_none_or(|o| o.hint);
+                let hint = (hinted && !crate::terminal::is_terminal())
                     .then(|| link_destination(&marks))
                     .flatten()
                     .map(|(href, title)| {
@@ -2351,6 +2607,7 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                         let list: Vec<Style> = style_marks
                             .iter()
                             .flat_map(|m| parts::mark_styles(s, m))
+                            .chain(styles.iter().map(|css| parts::css_style(css)))
                             .collect();
                         merge_styles(&list)
                     })
@@ -2371,9 +2628,44 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
             });
             leaf(rv, node, (id, offset), text, key)
         }
-        Piece::Widget { class } => view()
-            .app_class(class.map(SharedString::from))
-            .into_element(),
+        Piece::View { view, class, .. } => {
+            let SpanKey::Piece(piece) = first.key else {
+                unreachable!("a view decoration is keyed as a piece")
+            };
+            let key = SharedString::from(format!("d{id}.{piece}"));
+            // Read when asked: a line may hold hundreds, and an edit before
+            // them moves them all.
+            let live = Rc::new(Cell::new(true));
+            let get_pos: Rc<dyn Fn() -> Option<usize>> = {
+                let (live, rv) = (live.clone(), rv.clone());
+                Rc::new(move || {
+                    let offset = live.get().then(|| {
+                        row.with_untracked(|row| match row.piece {
+                            SpanPiece::Piece(Piece::View { offset, .. }) => Some(offset),
+                            _ => None,
+                        })
+                    })??;
+                    Some(rv.block_pos(id)? + 1 + offset)
+                })
+            };
+            cleanup(move || live.set(false));
+            // The document (its block moving) and its offset in the block,
+            // which settles after the document's revision.
+            let follow = {
+                let doc_rev = rv.doc_rev;
+                Rc::new(move || {
+                    doc_rev.get();
+                    row.with(|_| ());
+                })
+            };
+            let at = (rv.cx.__host(), key);
+            let cx = DecorationViewCx::new(rv.session.clone(), get_pos, at, follow);
+            // A box of its own, one unit of the text whatever it renders.
+            view_box()
+                .app_class(class.map(SharedString::from))
+                .child(view.render(&cx))
+                .into_element()
+        }
         Piece::Composition { text: t } => {
             part(text(t).underline(), rv, Part::Composition).into_element()
         }
@@ -2445,7 +2737,7 @@ fn leaf(
                     }
                     None => false,
                 };
-                selected.set(is_sel);
+                untracked(|| selected.set(is_sel));
             });
         }
         // What its position follows: the document (its block moving) and
@@ -2457,7 +2749,7 @@ fn leaf(
             effect(move || {
                 rv.doc_rev.get();
                 offset.get();
-                moved.update(|m| *m += 1);
+                untracked(|| moved.update(|m| *m += 1));
             });
         }
         cleanup(move || live.set(false));
@@ -2475,7 +2767,51 @@ fn leaf(
         return styled(view_box()).child(el).into_element();
     }
     if render_kind(&node) == Some("image") {
-        return styled(view_box()).child(image_of(&node)).into_element();
+        // In a line the node's box is as wide as the image, not as the text:
+        // both boxes keep the image's aspect ratio, so capped on one side
+        // they narrow on the other. A box the app gives a width keeps that,
+        // is as high as the image and places the image in it.
+        let class_node = node.clone();
+        let sized = computed(move || {
+            props.classes.with(|c| {
+                parts::node_classes(c, &class_node)
+                    .iter()
+                    .flat_map(|classes| classes.split_whitespace())
+                    .any(is_width_class)
+            }) || props.styles.with(|s| {
+                parts::node_styles(s, &class_node)
+                    .iter()
+                    .flat_map(|style| style.decls())
+                    .any(|decl| matches!(decl, StyleDecl::Set(StyleKey::Width, _)))
+            })
+        });
+        return dynamic(move || {
+            let (image, aspect) = image_of(&node);
+            if sized.get() {
+                return styled(view_box()).child(image);
+            }
+            // The node's box has no ratio before the image's size is known:
+            // one made up would make it wide under a height of the app's.
+            let class_node = node.clone();
+            styled(view_box())
+                .app_class(move || {
+                    let ratio = aspect().map(|ratio| format!("aspect-[{ratio}]"));
+                    let classes = props
+                        .classes
+                        .with(|c| parts::join(parts::node_classes(c, &class_node)));
+                    match (ratio, classes) {
+                        (Some(ratio), Some(classes)) => Some(format!("{ratio} {classes}").into()),
+                        (Some(ratio), None) => Some(ratio.into()),
+                        (None, classes) => classes,
+                    }
+                })
+                .child(
+                    image
+                        .aspect_ratio(move || aspect().unwrap_or(1e6))
+                        .self_start(),
+                )
+        })
+        .into_element();
     }
     if let Some(drawn) = drawn {
         let (class_node, style_node) = (node.clone(), node);
@@ -2547,14 +2883,15 @@ fn node_view_block(
                 if !untracked(|| view.update(&it.node, &list)) {
                     generation.update(|g| *g += 1);
                 }
-                node.set(it.node.clone());
+                untracked(|| node.set(it.node.clone()));
             }
-            decorations.set(list);
+            untracked(|| decorations.set(list));
         });
     }
     {
         effect(move || {
-            selected.set(active.get().0);
+            let on = active.get().0;
+            untracked(|| selected.set(on));
         });
     }
     {
@@ -2750,6 +3087,19 @@ fn drop_cursor(rv: Rv) -> impl IntoElement {
     })
 }
 
+/// The selection reveal's box in the content, invisible: the core reveals it
+/// in the editor's scroll view and the scroll views around the editor, so
+/// the caret stays in view inside a scroll view around an auto-height editor
+/// (`Rv::scroll_into_view`, which places it).
+fn reveal_target(rv: Rv) -> impl IntoElement {
+    let (anchor, rect) = (rv.reveal_target, rv.reveal_rect);
+    view()
+        .element_ref(&anchor)
+        .absolute()
+        .pointer_events(PointerEvents::None)
+        .inline_style(move || bounds_style(rect.get()))
+}
+
 /// The caret, blinking while the editor has the focus.
 fn caret(rv: Rv) -> impl IntoElement {
     let (blink, focused) = (rv.blink, rv.focused);
@@ -2838,28 +3188,28 @@ fn sink(rv: Rv) -> impl IntoElement {
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
             let size = rv.viewport.get();
-            let y = anchor.y - rv.scroll_y.get();
-            Point::new(
-                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
-                y.min(size.height - px(1.0)).max(px(0.0)),
-            )
+            let position = Point::new(anchor.x, anchor.y - rv.scroll_y.get());
+            let at = Point::new(
+                position.x.min(size.width - px(1.0)).max(px(0.0)),
+                position.y.min(size.height - px(1.0)).max(px(0.0)),
+            );
+            (at, anchor + (at - position))
         })
     };
-    // Relative to the sink, which moves with the caret and the scroll: a
-    // scroll moves both alike, so it changes neither the rects nor the
-    // value (the platform places them by the sink's frame).
+    // The sink's origin in the content box changes on scroll only when
+    // clamped. While it follows the caret, reuse the selection rects.
+    let sink_origin = computed(move || at.get().1);
     let text_selection_rects = {
         let rv = rv.clone();
         computed(move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
-            let origin = sink_anchor(&rv);
+            let origin = sink_origin.get();
             let rects: Vec<Bounds<Points>> = rv
                 .accessible_selection_rects()
                 .into_iter()
                 .map(|mut b| {
-                    b.origin.x -= origin.x;
-                    b.origin.y -= origin.y;
+                    b.origin -= origin;
                     b
                 })
                 .collect();
@@ -2927,8 +3277,8 @@ fn sink(rv: Rv) -> impl IntoElement {
         .element_ref(&rv.input)
         .focusable(true)
         .absolute()
-        .left(move || Length::from(at.get().x))
-        .top(move || Length::from(at.get().y))
+        .left(move || Length::from(at.get().0.x))
+        .top(move || Length::from(at.get().0.y))
         .w(px(1.0))
         .h(px(SINK_HEIGHT))
         .pointer_events(PointerEvents::None)
@@ -2969,7 +3319,17 @@ fn sink(rv: Rv) -> impl IntoElement {
                 ..Default::default()
             })
         })
-        .label(move || props.accessibility_label.get().unwrap_or_default())
+        // Without a label of the app's, the placeholder names the editor, as
+        // a text box's names it on the web: it is drawn in a textblock, and
+        // the blocks are hidden from screen readers (`text_block`).
+        .label(move || {
+            props
+                .accessibility_label
+                .get()
+                .filter(|label| !label.is_empty())
+                .or_else(|| props.placeholder.get())
+                .unwrap_or_default()
+        })
         // The keyboard is the sink's, so the editor's accessory is too;
         // unset, the empty id (as the label's).
         .input_accessory(move || {
@@ -3031,6 +3391,9 @@ impl Rv {
             return;
         }
         let was = geo.frames.insert(id, (parent, frame));
+        if parent != Some(DOC) {
+            geo.block_rooms.get_mut().remove(&id);
+        }
         drop(geo);
         if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
             self.document_frames_changed();
@@ -3209,21 +3572,94 @@ mod tests {
         }
     }
 
+    /// The starter schema with Tiptap's `mention` (drawn as `@label`).
+    fn mention_schema() -> crate::rich_editor::model::Schema {
+        use crate::rich_editor::{extensions::suggestion::mention_node, model::Schema};
+        let mut spec = starter::schema_spec();
+        spec.nodes.push(mention_node("mention", "@"));
+        Schema::new(spec).unwrap()
+    }
+
+    /// The whole document read at once, what [`DocText`]'s cache keeps up
+    /// with.
+    fn whole_reading(doc: &Node) -> String {
+        doc_reading(doc, 0, doc.content().size()).0
+    }
+
     #[test]
     fn the_documents_text_is_made_again_from_the_changed_blocks() {
         use crate::rich_editor::tables::test_util::{doc, p};
         let mut cache = DocText::default();
         let blocks: Vec<Node> = (0..50).map(|i| p(&format!("block {i} "))).collect();
         let first = doc(blocks.clone());
-        assert_eq!(&*cache.of(&first), first.text_content());
+        let lines: Vec<String> = (0..50).map(|i| format!("block {i} ")).collect();
+        assert_eq!(&*cache.of(&first), lines.join("\n"));
         let mut edited = blocks.clone();
         edited[10] = p("typed");
         edited.splice(20..22, [p("one"), p("two"), p("three")]);
         edited.remove(0);
         edited.push(p("last"));
         for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
-            assert_eq!(&*cache.of(&d), d.text_content());
+            assert_eq!(&*cache.of(&d), whole_reading(&d));
         }
+    }
+
+    #[test]
+    fn a_screen_reader_reads_a_mention_as_drawn_and_each_textblock_on_its_line() {
+        let schema = mention_schema();
+        let rule = json!({"type": "horizontalRule"});
+        let para =
+            |text: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": text}]});
+        let item = |text: &str| json!({"type": "listItem", "content": [para(text)]});
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                rule,
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "hi "},
+                    {"type": "mention", "attrs": {"id": "a", "label": "Alice"}},
+                    {"type": "text", "text": " see"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "this"},
+                ]},
+                {"type": "paragraph"},
+                {"type": "bulletList", "content": [item("one"), item("two")]},
+                rule,
+                para("end"),
+            ]}))
+            .unwrap();
+        // The mention as its `@label`; a line each for the textblocks,
+        // the empty one too, the list's included; the rules have no text
+        // and take no line, as `text_between` gives them none.
+        let text = "hi @Alice see\nthis\n\none\ntwo\nend";
+        assert_eq!(whole_reading(&d), text);
+        assert_eq!(&*DocText::default().of(&d), text);
+    }
+
+    #[test]
+    fn a_kept_block_takes_a_break_only_after_a_block_that_takes_a_line() {
+        use crate::rich_editor::{
+            model::Fragment,
+            tables::test_util::{doc, p, schema},
+        };
+        let rule = schema()
+            .node("horizontalRule", None, Fragment::empty(), vec![])
+            .unwrap();
+        let (start, end) = (p("start"), p("end"));
+        let mut cache = DocText::default();
+        assert_eq!(
+            &*cache.of(&doc(vec![start.clone(), rule.clone(), end.clone()])),
+            "start\nend"
+        );
+        // The rule and `end` are kept (the same nodes): nothing before
+        // `end` takes a line any more.
+        assert_eq!(
+            &*cache.of(&doc(vec![rule.clone(), rule.clone(), end.clone()])),
+            "end"
+        );
+        assert_eq!(
+            &*cache.of(&doc(vec![rule.clone(), start, end])),
+            "start\nend"
+        );
     }
 
     #[test]
@@ -3233,12 +3669,92 @@ mod tests {
         // "ab" at 1..3, "cdé😀" at 5..10 (the emoji two units, one
         // position each per UTF-16 unit).
         let d = doc(vec![p("ab"), p("cdé😀")]);
-        assert_eq!(&*cache.of(&d), "abcdé😀");
+        assert_eq!(&*cache.of(&d), "ab\ncdé😀");
         let offsets: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 99]
             .into_iter()
             .map(|pos| cache.offset(pos))
             .collect();
-        assert_eq!(offsets, [0, 0, 1, 2, 2, 2, 3, 5, 7, 7, 7]);
+        // Between the blocks (4) before the break, inside the second (5)
+        // past it.
+        assert_eq!(offsets, [0, 0, 1, 2, 2, 3, 4, 6, 8, 8, 8]);
+    }
+
+    #[test]
+    fn a_position_past_a_mention_counts_the_text_it_reads_as() {
+        let schema = mention_schema();
+        // "hi " at 1..4, the mention 4..5, "!" 5..6; "b" at 8..9.
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "hi "},
+                    {"type": "mention", "attrs": {"id": "a", "label": "Alice"}},
+                    {"type": "text", "text": "!"},
+                ]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "b"}]},
+            ]}))
+            .unwrap();
+        let mut cache = DocText::default();
+        assert_eq!(&*cache.of(&d), "hi @Alice!\nb");
+        let offsets: Vec<u32> = [1, 4, 5, 6, 7, 8, 9, 10]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [0, 3, 9, 10, 10, 11, 12, 12]);
+    }
+
+    #[test]
+    fn an_inline_image_reads_as_its_alt() {
+        let schema = starter::inline_image_schema();
+        // "Look at " at 1..9, the image 9..10, " here" 10..15; the second
+        // paragraph's image, which has no `alt`, at 17..18, "!" 18..19.
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Look at "},
+                    {"type": "image", "attrs": {"src": "c.png", "alt": "Q3 revenue chart"}},
+                    {"type": "text", "text": " here"},
+                ]},
+                {"type": "paragraph", "content": [
+                    {"type": "image", "attrs": {"src": "d.png"}},
+                    {"type": "text", "text": "!"},
+                ]},
+            ]}))
+            .unwrap();
+        let mut cache = DocText::default();
+        // Its description where it stands; one without reads as nothing.
+        assert_eq!(&*cache.of(&d), "Look at Q3 revenue chart here\n!");
+        // Past it, a position counts the description.
+        let offsets: Vec<u32> = [9, 10, 15, 17, 18, 19]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [8, 24, 29, 30, 30, 31]);
+    }
+
+    #[test]
+    fn a_block_image_is_not_read_in_the_text() {
+        use crate::rich_editor::model::Schema;
+        // An app's image that is a block: an element of its own, which its
+        // `alt` names (`image_of`), not drawn in a textblock's text.
+        let mut spec = starter::schema_spec();
+        let (_, image) = spec
+            .nodes
+            .iter_mut()
+            .find(|(name, _)| name == "image")
+            .expect("the starter's image");
+        image.inline = false;
+        image.group = Some("block".into());
+        let schema = Schema::new(spec).unwrap();
+        let para =
+            |text: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": text}]});
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                para("before"),
+                {"type": "image", "attrs": {"src": "c.png", "alt": "Q3 revenue chart"}},
+                para("after"),
+            ]}))
+            .unwrap();
+        assert_eq!(&*DocText::default().of(&d), "before\nafter");
     }
 
     #[test]
@@ -3267,7 +3783,7 @@ mod tests {
         attrs.insert("class".into(), json!("hl"));
         let decorations = vec![
             Decoration::inline(2, 4, attrs),
-            Decoration::widget(4, "w", -1),
+            Decoration::view(4, -1, |_| view()),
         ];
         let inline = inline_of(&p, 1, &decorations, None, &[], |_| None);
         let texts: Vec<_> = inline
@@ -3275,7 +3791,7 @@ mod tests {
             .iter()
             .map(|p| match p {
                 Piece::Text { text, classes, .. } => format!("{text}{classes:?}"),
-                Piece::Widget { .. } => "W".into(),
+                Piece::View { .. } => "W".into(),
                 other => format!("{other:?}"),
             })
             .collect();
@@ -3612,7 +4128,7 @@ mod tests {
                 ]}
             ]}))
             .unwrap();
-        let widget = Decoration::widget(4, "cursor", 1);
+        let widget = Decoration::view(4, 1, |_| view());
         let inline = inline_of(&doc.child(0).clone(), 1, &[widget], None, &[], |_| None);
         assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
         assert_eq!(inline.map.len, 5);
@@ -3768,6 +4284,7 @@ mod tests {
                     source_bytes: 0..0,
                     marks: Vec::new(),
                     classes: Vec::new(),
+                    styles: Vec::new(),
                     token: Some(Token::Keyword),
                 }));
                 let name = if i == 250 {
@@ -3780,6 +4297,7 @@ mod tests {
                     source_bytes: 0..0,
                     marks: Vec::new(),
                     classes: Vec::new(),
+                    styles: Vec::new(),
                     token: Some(Token::Title),
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
@@ -3787,6 +4305,7 @@ mod tests {
                     source_bytes: 0..0,
                     marks: Vec::new(),
                     classes: Vec::new(),
+                    styles: Vec::new(),
                     token: None,
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
@@ -3794,6 +4313,7 @@ mod tests {
                     source_bytes: 0..0,
                     marks: Vec::new(),
                     classes: Vec::new(),
+                    styles: Vec::new(),
                     token: Some(Token::Built),
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
@@ -3801,6 +4321,7 @@ mod tests {
                     source_bytes: 0..0,
                     marks: Vec::new(),
                     classes: Vec::new(),
+                    styles: Vec::new(),
                     token: None,
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
@@ -3808,6 +4329,7 @@ mod tests {
                     source_bytes: 0..0,
                     marks: Vec::new(),
                     classes: Vec::new(),
+                    styles: Vec::new(),
                     token: Some(Token::Built),
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
@@ -3815,6 +4337,7 @@ mod tests {
                     source_bytes: 0..0,
                     marks: Vec::new(),
                     classes: Vec::new(),
+                    styles: Vec::new(),
                     token: Some(Token::Keyword),
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
@@ -3822,6 +4345,7 @@ mod tests {
                     source_bytes: 0..0,
                     marks: Vec::new(),
                     classes: Vec::new(),
+                    styles: Vec::new(),
                     token: Some(Token::Number),
                 }));
             }
@@ -4023,6 +4547,96 @@ mod tests {
         );
     }
 
+    /// A view decoration keeps its key by its `spec.key` when the text on
+    /// both sides of it changes, or it moves among them; one without is new.
+    #[test]
+    fn span_keys_follow_a_view_decorations_key() {
+        let txt = |s: &str| {
+            SpanPiece::Piece(Piece::Text {
+                text: s.to_owned(),
+                source_bytes: 0..s.len(),
+                marks: Vec::new(),
+                classes: Vec::new(),
+                styles: Vec::new(),
+                token: None,
+            })
+        };
+        let chip = |key: Option<Value>| {
+            let d = Decoration::view(1, 1, |_| view());
+            let DecorationKind::View { view, .. } = d.kind else {
+                unreachable!()
+            };
+            SpanPiece::Piece(Piece::View {
+                view,
+                key,
+                class: None,
+                offset: 0,
+            })
+        };
+        let (a, b) = (Some(json!("a")), Some(json!(2)));
+        let mut keys = SpanKeys::default();
+        let first = keys.sync(vec![
+            txt("ab"),
+            chip(a.clone()),
+            txt("cd"),
+            chip(b.clone()),
+            chip(None),
+        ]);
+        let second = keys.sync(vec![
+            txt("x"),
+            chip(b),
+            txt("y"),
+            chip(a.clone()),
+            chip(a),
+            chip(None),
+        ]);
+        assert_eq!(second[1].key, first[3].key);
+        assert_eq!(second[3].key, first[1].key);
+        let mut seen: Vec<_> = first.iter().map(|r| r.key).collect();
+        for i in [0, 2, 4, 5] {
+            assert!(!seen.contains(&second[i].key), "row {i} is new");
+            seen.push(second[i].key);
+        }
+    }
+
+    /// What an input method composes is drawn where its text will be:
+    /// before a view that comes after content inserted there.
+    #[test]
+    fn a_composition_is_drawn_before_a_view_that_follows_it() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "Plan"}]}
+            ]}))
+            .unwrap();
+        let decorations = [
+            Decoration::view(5, 1, |_| view()),
+            Decoration::view(5, 0, |_| view()),
+            Decoration::view(5, -1, |_| view()),
+        ];
+        let inline = inline_of(
+            &doc.child(0).clone(),
+            1,
+            &decorations,
+            Some((5, "ni")),
+            &[],
+            |_| None,
+        );
+        let drawn: Vec<_> = inline
+            .pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Text { text, .. } | Piece::Composition { text } => text.as_str(),
+                Piece::View { .. } => "V",
+                other => panic!("unexpected piece: {other:?}"),
+            })
+            .collect();
+        assert_eq!(drawn, ["Plan", "V", "ni", "V", "V"]);
+        // The caret's offset is the composition's start, and its end past it.
+        assert_eq!(inline.map.to_text(4), 5);
+        assert_eq!(inline.map.past_composition(4), Some(7));
+    }
+
     #[test]
     fn span_keys_reuse_unchanged_prefix_and_suffix_and_preserve_leaves() {
         let schema = starter::schema();
@@ -4035,6 +4649,7 @@ mod tests {
                 source_bytes: 0..0,
                 marks: Vec::new(),
                 classes: Vec::new(),
+                styles: Vec::new(),
                 token: tok,
             })
         };
@@ -4089,16 +4704,66 @@ mod marker_tests {
     }
 }
 
-/// The document's text (its `text_content`), the editor's accessibility
-/// value: kept for the last document, and made again from the text of
-/// its top-level blocks, of which only the changed ones are read again.
-/// The value is read on every edit, and the whole document's text of a
-/// long one takes milliseconds (#3950).
+/// What a screen reader reads of the document, the editor's accessibility
+/// value: each textblock a line (`text_between` with [`BLOCK_BREAK`]
+/// between blocks), and each leaf as it reads ([`read_leaf`]: a mention
+/// as its `@name`). Kept for the last document, and made again from the
+/// text of its top-level blocks, of which only the changed ones are read
+/// again. The value is read on every edit, and the whole document's text
+/// of a long one takes milliseconds (#3950).
 #[derive(Default)]
 struct DocText {
     doc: Option<Node>,
     text: Option<Arc<str>>,
-    blocks: Vec<(Node, String)>,
+    /// Each top-level block, its text and whether it takes a line (a
+    /// textblock, or a leaf with text, is in it): a [`BLOCK_BREAK`] goes
+    /// before each one that does but the first.
+    blocks: Vec<(Node, String, bool)>,
+}
+
+/// What separates two blocks' text in [`DocText`]: a line break, as in a
+/// native text view's value.
+const BLOCK_BREAK: &str = "\n";
+
+/// The text of `doc` from `from` to `to` (positions in its content) as
+/// [`DocText`] reads it, and whether a block that takes a line starts
+/// there.
+fn doc_reading(doc: &Node, from: usize, to: usize) -> (String, bool) {
+    doc.content()
+        .text_between_with(from, to, Some(BLOCK_BREAK), &mut read_leaf)
+}
+
+/// Writes what leaf `node` reads as: the text it is drawn as (a
+/// one-character `leaf_text`, as a line break draws it, else its type's
+/// `render_text`, a mention's `@name`), else its type's `leaf_text`, else
+/// an inline image's `alt` ([`inline_image_alt`]). A leaf that a node view
+/// or an image draws reads as its text too ([`Rv::leaf_text`] draws none
+/// for it).
+fn read_leaf(node: &Node, text: &mut String) {
+    let spec = node.ty().spec();
+    let leaf_text = spec.leaf_text.as_deref();
+    if let Some(t) = leaf_text.filter(|t| utf16_len(t) == 1) {
+        text.push_str(t);
+        return;
+    }
+    let drawn = spec.render_text.as_ref().map(|render| render.text(node));
+    match drawn {
+        Some(drawn) if !drawn.is_empty() => text.push_str(&drawn),
+        _ => text.push_str(leaf_text.or_else(|| inline_image_alt(node)).unwrap_or("")),
+    }
+}
+
+/// What an inline image reads as: its `alt`, the description [`image_of`]
+/// gives the image. Drawn in a textblock's text, which screen readers do
+/// not reach (`text_block`), it is read where it stands in the text, as a
+/// browser's editable text reads an `img`'s `alt`. A block image is drawn
+/// as an element of its own, which its `alt` names, so it reads as nothing
+/// here.
+fn inline_image_alt(node: &Node) -> Option<&str> {
+    if !node.is_inline() || render_kind(node) != Some("image") {
+        return None;
+    }
+    node.attrs().get("alt").and_then(Value::as_str)
 }
 
 impl DocText {
@@ -4124,14 +4789,32 @@ impl DocText {
             tail += 1;
         }
         let mut old = old.into_iter();
-        let mut blocks: Vec<(Node, String)> = old.by_ref().take(head).collect();
+        let mut blocks: Vec<(Node, String, bool)> = old.by_ref().take(head).collect();
+        // Read in the document, not in the block, so that the block's own
+        // start (a textblock takes a line) counts as its descendants' do.
+        let mut start: usize = blocks.iter().map(|(b, ..)| b.node_size()).sum();
         for i in head..new_len - tail {
             let child = content.child(i);
-            blocks.push((child.clone(), child.text_content()));
+            let end = start + child.node_size();
+            let (text, line) = doc_reading(doc, start, end);
+            blocks.push((child.clone(), text, line));
+            start = end;
         }
         blocks.extend(old.skip(old_len - tail - head));
-        let mut text = String::with_capacity(blocks.iter().map(|(_, t)| t.len()).sum());
-        for (_, t) in &blocks {
+        let mut text = String::with_capacity(
+            blocks
+                .iter()
+                .map(|(_, t, _)| t.len() + BLOCK_BREAK.len())
+                .sum(),
+        );
+        let mut lines = false;
+        for (_, t, line) in &blocks {
+            if *line {
+                if lines {
+                    text.push_str(BLOCK_BREAK);
+                }
+                lines = true;
+            }
             text.push_str(t);
         }
         let text: Arc<str> = text.into();
@@ -4142,19 +4825,34 @@ impl DocText {
     }
 
     /// The UTF-16 offset in the text ([`DocText::of`]) of document
-    /// position `pos`: the top-level blocks before it whole, and the text
-    /// of the one it is in up to it. Read after [`DocText::of`] for the
+    /// position `pos`: the top-level blocks before it whole, with the
+    /// breaks between them, and the text of the one it is in up to it: a
+    /// position inside a textblock is past the break before it, one
+    /// between two blocks before it. Read after [`DocText::of`] for the
     /// same document.
     fn offset(&self, pos: usize) -> u32 {
+        let Some(doc) = &self.doc else {
+            return 0;
+        };
         let mut offset = 0;
         let mut start = 0;
-        for (block, text) in &self.blocks {
+        let mut lines = false;
+        for (block, text, line) in &self.blocks {
             let end = start + block.node_size();
             if pos < end {
-                // Inside the block: past its opening token.
-                let inner = pos.saturating_sub(start + 1).min(block.content().size());
-                let before = block.text_between(0, inner, Some(""), None);
-                return (offset + utf16_len(&before)) as u32;
+                let (before, started) = doc_reading(doc, start, pos);
+                let gap = if started && lines {
+                    utf16_len(BLOCK_BREAK)
+                } else {
+                    0
+                };
+                return (offset + gap + utf16_len(&before)) as u32;
+            }
+            if *line {
+                if lines {
+                    offset += utf16_len(BLOCK_BREAK);
+                }
+                lines = true;
             }
             offset += utf16_len(text);
             start = end;

@@ -60,7 +60,8 @@
 //! user's home directory. An app without `"capabilities"` (a standalone
 //! app, its developer's own) retains unrestricted HTTP, web views, the
 //! status bar, the clipboard, the picker, the share sheet, speech
-//! recognition, opening URLs, the application and the home directory; raw sockets, processes, the
+//! recognition, opening URLs, the application and the home directory; raw sockets, processes (but
+//! for the programs the installed app ships, [`TrustedPaths::installed_assets`]), the
 //! filesystem and the host's functions always require an explicit
 //! declaration.
 
@@ -312,6 +313,11 @@ pub struct TrustedPaths {
     /// This app's cache directory ([`crate::cache_dir`]), when it keeps
     /// one. `None` (the web, disk caching off) grants nothing.
     pub cache_dir: Option<PathBuf>,
+    /// The assets directory of the installed app, whose programs it runs
+    /// without a `process.execute` grant: they are its own code. Set by a
+    /// packaged app's launcher; `None` (development, a host that narrowed
+    /// the app before) leaves every program to the grants.
+    pub installed_assets: Option<PathBuf>,
 }
 impl TrustedPaths {
     /// Expand one manifest root against host anchors. Relative roots are
@@ -748,6 +754,9 @@ pub struct Capabilities {
     pub notifications: bool,
     /// The app may play sound (`Sound` and `AudioPlayer` of `nsh`).
     pub audio: bool,
+    /// The app may claim the system's media controls (`MediaSession` of
+    /// `nsh`).
+    pub media_session: bool,
     /// Media sources may name Android MediaStore items
     /// (`content://media/…`), which the system gates by the app's media
     /// permission (`mediaLibrary`).
@@ -846,9 +855,26 @@ pub fn parse_url(url: &str) -> Option<UrlParts<'_>> {
 
 /// What a refusal of `url` advises: the host to add to
 /// `capabilities.{capability}`, or, for a URL without parts, how to write
-/// it, since adding the URL itself would never grant it.
+/// it, since adding the URL itself would never grant it. A host of another
+/// scheme (`app-assets://app/`) would not either: the hosts are of http(s)
+/// URLs (and of ws(s) ones for the network).
 pub(crate) fn grant_advice(url: &str, capability: &str) -> String {
+    let sockets = capability == "network";
+    let grantable = |scheme: &str| match scheme {
+        "http" | "https" => true,
+        "ws" | "wss" => sockets,
+        _ => false,
+    };
     match parse_url(url) {
+        Some(parts) if !grantable(&parts.scheme) => format!(
+            "capabilities.{capability} grants {} URLs only, not `{}:` ones",
+            if sockets {
+                "http(s) and ws(s)"
+            } else {
+                "http(s)"
+            },
+            parts.scheme
+        ),
         Some(parts) => format!(
             "add `{}` to capabilities.{capability} in nsh.json",
             parts.host
@@ -1346,7 +1372,7 @@ fn default_port(scheme: &str) -> u16 {
 /// `URL.createObjectURL` writes it), when `url` is one. A blob's origin is
 /// its creator's: a browser only makes a blob URL in the origin of the
 /// document that made it, so checking the embedded origin checks the page.
-fn blob_origin(url: &str) -> Option<&str> {
+pub(crate) fn blob_origin(url: &str) -> Option<&str> {
     url.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("blob:"))
         .then(|| &url[5..])
@@ -1373,6 +1399,7 @@ impl Capabilities {
             speech: true,
             notifications: true,
             audio: true,
+            media_session: true,
             media_library: true,
             application: true,
             home_dir: true,
@@ -1433,6 +1460,7 @@ impl Capabilities {
             speech,
             notifications,
             audio,
+            media_session,
             media_library,
             application,
             home_dir,
@@ -1477,6 +1505,7 @@ impl Capabilities {
         flag("speech", *speech, outer.speech)?;
         flag("notifications", *notifications, outer.notifications)?;
         flag("audio", *audio, outer.audio)?;
+        flag("mediaSession", *media_session, outer.media_session)?;
         flag("mediaLibrary", *media_library, outer.media_library)?;
         flag("application", *application, outer.application)?;
         flag("homeDir", *home_dir, outer.home_dir)?;
@@ -1548,7 +1577,7 @@ impl Capabilities {
     /// `dropped`: lenient, recording what unknown keys dropped; `None`:
     /// strict.
     fn parse(value: &Value, mut dropped: Option<&mut Vec<String>>) -> Result<Self, String> {
-        const KNOWN: [&str; 17] = [
+        const KNOWN: [&str; 18] = [
             "windows",
             "network",
             "webview",
@@ -1559,6 +1588,7 @@ impl Capabilities {
             "speech",
             "notifications",
             "audio",
+            "mediaSession",
             "mediaLibrary",
             "application",
             "homeDir",
@@ -1722,6 +1752,11 @@ impl Capabilities {
             caps.audio = audio
                 .as_bool()
                 .ok_or("capabilities.audio must be a boolean")?;
+        }
+        if let Some(media_session) = obj.get("mediaSession") {
+            caps.media_session = media_session
+                .as_bool()
+                .ok_or("capabilities.mediaSession must be a boolean")?;
         }
         if let Some(media_library) = obj.get("mediaLibrary") {
             caps.media_library = media_library
@@ -1995,6 +2030,9 @@ impl Capabilities {
         }
         if self.audio {
             obj.insert("audio".into(), true.into());
+        }
+        if self.media_session {
+            obj.insert("mediaSession".into(), true.into());
         }
         if self.media_library {
             obj.insert("mediaLibrary".into(), true.into());
@@ -2458,8 +2496,7 @@ impl Access {
         f(&self.declared) && self.granted.as_ref().is_none_or(f)
     }
 
-    /// True when nothing is restricted (no check needed, redirects may be
-    /// followed by the platform).
+    /// True when nothing is restricted (no check needed).
     pub fn is_unrestricted(&self) -> bool {
         let all = Capabilities::all();
         self.declared == all && self.granted.as_ref().is_none_or(|g| *g == all)
@@ -2783,6 +2820,7 @@ impl Access {
     /// web view's own `allowOrigin`.
     pub fn allows_webview_with(&self, url: &str, origin: Option<&WebOrigin>) -> bool {
         self.allows_webview(url)
+            || (self.allows_webviews() && crate::web_resource::is_global_url_scheme_url(url))
             || origin.is_some_and(|o| self.allows_runtime_origin() && o.contains(url))
     }
 
@@ -2936,6 +2974,12 @@ impl Access {
     /// Whether the app may play sound (`Sound` and `AudioPlayer` of `nsh`).
     pub fn allows_audio(&self) -> bool {
         self.each(|c| c.audio)
+    }
+
+    /// Whether the app may claim the system's media controls (`MediaSession`
+    /// of `nsh`).
+    pub fn allows_media_session(&self) -> bool {
+        self.each(|c| c.media_session)
     }
 
     /// Whether the app may act on the application as a whole: the main
@@ -3174,8 +3218,7 @@ mod tests {
         let app = PathBuf::from(if cfg!(windows) { r"C:\app" } else { "/app" });
         let paths = super::TrustedPaths {
             plugin_dir: Some(app.clone()),
-            home_dir: None,
-            cache_dir: None,
+            ..Default::default()
         };
         let root = paths.resolve_root("${pluginDir}/a//b/", &app).unwrap();
         assert_eq!(root, app.join("a").join("b"));
@@ -3407,6 +3450,7 @@ mod tests {
             plugin_dir: Some(root.clone()),
             home_dir: Some(root.join("native-home")),
             cache_dir: Some(root.join("native-cache")),
+            ..Default::default()
         };
         let access = Access {
             declared: caps(
@@ -4742,6 +4786,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The same on Windows, where the path outside the roots can be a share
+    /// on another machine: the check by text refuses it before the disk or
+    /// the network is asked, and a path inside is resolved once.
+    #[cfg(windows)]
+    #[test]
+    fn paths_outside_the_roots_are_refused_without_disk_work_on_windows() {
+        let root = std::env::temp_dir().join(format!("media-text-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("allowed")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("allowed/a.png"), b"png").unwrap();
+        let allowed = root.join("allowed");
+        let access = Access {
+            declared: Capabilities::from_json(
+                &serde_json::json!({ "fs": { "read": [allowed.to_str().unwrap()] } }),
+            )
+            .unwrap(),
+            granted: None,
+        };
+        let files = MediaFiles::new(&access, None, &TrustedPaths::default(), true);
+        let before = resolves();
+        for outside in [
+            root.join("elsewhere/x.png"),
+            PathBuf::from(r"\\nsh-unreachable.invalid\share\x.png"),
+        ] {
+            assert_eq!(files.readable(&outside), None, "{}", outside.display());
+        }
+        assert_eq!(
+            resolves(),
+            before,
+            "outside the roots, nothing was resolved"
+        );
+        assert!(files.readable(&allowed.join("a.png")).is_some());
+        assert_eq!(resolves(), before + 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Every check of a local file resolves it again: a file granted once
     /// and then replaced by a symlink out of the root is refused (#1417's
     /// review), never answered from an earlier check.
@@ -5351,5 +5432,41 @@ mod tests {
             let c = caps(serde_json::json!({ "openUrl": json }));
             assert_eq!(c.to_json()["openUrl"], json);
         }
+    }
+
+    #[test]
+    fn media_session_capability_round_trips_and_intersects() {
+        let caps = |json: serde_json::Value| Capabilities::from_json(&json).unwrap();
+        let access =
+            |declared: Capabilities, granted: Option<Capabilities>| Access { declared, granted };
+
+        assert!(Access::default().allows_media_session());
+        assert!(!access(caps(serde_json::json!({})), None).allows_media_session());
+        assert!(
+            !access(caps(serde_json::json!({ "mediaSession": false })), None)
+                .allows_media_session()
+        );
+        assert!(
+            access(caps(serde_json::json!({ "mediaSession": true })), None).allows_media_session()
+        );
+
+        // Host ceiling narrows `mediaSession: true` down to false when the host omits it.
+        let narrowed = access(
+            caps(serde_json::json!({ "mediaSession": true })),
+            Some(caps(serde_json::json!({}))),
+        );
+        assert!(!narrowed.allows_media_session());
+
+        let allowed = access(
+            caps(serde_json::json!({ "mediaSession": true })),
+            Some(caps(serde_json::json!({ "mediaSession": true }))),
+        );
+        assert!(allowed.allows_media_session());
+
+        assert!(Capabilities::from_json(&serde_json::json!({ "mediaSession": "yes" })).is_err());
+        let granted = caps(serde_json::json!({ "mediaSession": true }));
+        assert_eq!(granted.to_json()["mediaSession"], serde_json::json!(true));
+        let denied = caps(serde_json::json!({ "mediaSession": false }));
+        assert_eq!(denied.to_json().get("mediaSession"), None);
     }
 }

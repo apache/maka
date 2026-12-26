@@ -15,7 +15,6 @@ use ratatui_core::{
 };
 use ratatui_widgets::paragraph::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::{geometry::CellBounds, key_scheme::EditAction};
 
@@ -63,6 +62,19 @@ struct Glyph {
     end: usize,
     text: String,
     width: usize,
+}
+
+impl Row {
+    fn skip_columns(&self, columns: usize) -> (usize, &[Glyph]) {
+        let mut x = self.indent.min(columns);
+        let mut glyphs = self.glyphs.iter();
+        while x < columns
+            && let Some(glyph) = glyphs.next()
+        {
+            x += glyph.width;
+        }
+        (x, glyphs.as_slice())
+    }
 }
 
 impl Field {
@@ -269,7 +281,11 @@ impl Field {
                     changed = self.model.delete(Unit::Char, false);
                 }
             }
-            Yank => changed = self.model.insert(kill, config.max_length).is_some(),
+            Yank => {
+                if !kill.is_empty() {
+                    changed = self.model.insert(kill, config.max_length).is_some();
+                }
+            }
             Transpose => {
                 let caret = self.model.caret();
                 if !self.model.has_selection() && caret > 0 {
@@ -375,7 +391,7 @@ impl Field {
             } else {
                 grapheme
             };
-            let width = text.width();
+            let width = crate::grapheme_width(text);
             if config.multiline && row.width + width > self.columns.max(1) && !row.glyphs.is_empty()
             {
                 row.end = start;
@@ -437,7 +453,8 @@ impl Field {
     }
 
     fn at_cell(&self, column: usize, row: usize) -> usize {
-        let row = &self.rows[row.min(self.rows.len() - 1)];
+        let index = row.min(self.rows.len() - 1);
+        let row = &self.rows[index];
         let mut x = row.indent;
         for glyph in &row.glyphs {
             if column < x + glyph.width.div_ceil(2) {
@@ -445,7 +462,11 @@ impl Field {
             }
             x += glyph.width;
         }
-        row.end
+        // At a soft wrap, caret_cell assigns the shared offset to the next row.
+        match (row.glyphs.last(), self.rows.get(index + 1)) {
+            (Some(last), Some(next)) if row.end == next.start => last.start,
+            _ => row.end,
+        }
     }
 
     /// The text offset at a Cell of the field, as the last frame drew it.
@@ -538,13 +559,18 @@ impl Field {
         self.room = bounds.right < i32::from(clip.right());
         self.layout(config);
         let (column, row) = self.caret_cell();
+        let last_column = self.columns - usize::from(!self.room);
         let height = (bounds.bottom - bounds.top).max(1) as usize;
         if self.focused {
-            self.scroll.0 = self
-                .scroll
-                .0
-                .min(column)
-                .max((column + 1).saturating_sub(self.columns + usize::from(self.room)));
+            self.scroll.0 = if config.multiline {
+                0
+            } else {
+                let line = &self.rows[row];
+                let overflow = line.width.saturating_sub(self.columns);
+                let minimum = column.saturating_sub(last_column);
+                let left = self.scroll.0.min(overflow).clamp(minimum, column);
+                line.skip_columns(left).0
+            };
             // No blank rows below the text while rows above it are hidden:
             // a field that grew (its height follows its text a frame late)
             // shows its first rows again.
@@ -557,7 +583,7 @@ impl Field {
         } else {
             self.scroll = (0, 0);
         }
-        let x = bounds.left + column as i32 - self.scroll.0 as i32;
+        let x = bounds.left + (column - self.scroll.0).min(last_column) as i32;
         let y = bounds.top + row as i32 - self.scroll.1 as i32;
         self.cursor = u16::try_from(x)
             .ok()
@@ -594,6 +620,7 @@ impl Field {
         if config.style.italic {
             style = style.add_modifier(Modifier::ITALIC);
         }
+        let left = self.scroll.0 + (i32::from(self.visible.x) - bounds.left).max(0) as usize;
         let selection = self.model.selection();
         let lines: Vec<Line<'_>> = if placeholder {
             config
@@ -605,8 +632,14 @@ impl Field {
             self.rows
                 .iter()
                 .map(|row| {
-                    let mut spans = vec![Span::styled(" ".repeat(row.indent), style)];
-                    for glyph in &row.glyphs {
+                    let (skipped, glyphs) = row.skip_columns(left);
+                    let mut x = row.indent.max(skipped).saturating_sub(left);
+                    let mut spans = vec![Span::styled(" ".repeat(x), style)];
+                    for glyph in glyphs {
+                        x += glyph.width;
+                        if x > usize::from(self.visible.width) {
+                            break;
+                        }
                         let selected =
                             self.focused && glyph.start < selection.1 && glyph.end > selection.0;
                         spans.push(Span::styled(
@@ -625,8 +658,11 @@ impl Field {
         let scroll = (
             (self.scroll.1 + (i32::from(self.visible.y) - bounds.top).max(0) as usize)
                 .min(u16::MAX as usize) as u16,
-            (self.scroll.0 + (i32::from(self.visible.x) - bounds.left).max(0) as usize)
-                .min(u16::MAX as usize) as u16,
+            if placeholder {
+                left.min(u16::MAX as usize) as u16
+            } else {
+                0
+            },
         );
         Paragraph::new(lines)
             .scroll(scroll)

@@ -17,12 +17,17 @@
  * under the License.
  */
 
+import { host } from 'maka/host';
+import { HostUpdates, type HostUpdateStatus } from './HostUpdates';
 import { Text, View, platform, signal } from 'nsh';
 import { wslStateCaption } from './ComputerModals';
 import { Popover } from './Workbench';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import type { Host } from './host';
+import type { RecallAnchor } from './RecallSearch';
 import type { RootCatalog } from './rootCatalog';
+import type { FleetMarkReadTarget } from './sidebarMultiComputer';
 import type {
   ProjectCheckout,
   RootInfo,
@@ -40,9 +45,11 @@ import {
   isTouchIdiom,
   lineWidth,
   menuDetailTextStyle,
+  menuLabelStyle,
+  menuSeparatorStyle,
+  captionTextStyle,
   quietFocusStyle,
   radius,
-  sectionHeaderTextStyle,
   selectedRowStyle,
   stateLayer,
   textTooltip,
@@ -63,7 +70,7 @@ export type WorkspaceBrowserFleet = {
   activateWsl(distro: string): void;
   connectComputer?(): void;
   openRemoteSettings(): void;
-  openSettingsOn?(root: RootInfo): void;
+  openSettingsOn?(root: RootInfo, page?: string): void;
   openRoomsOn?(root: RootInfo): void;
   openBotOn?(rootId?: string | null): void;
   activateWslForBot?(distro: string): void;
@@ -73,8 +80,20 @@ export type WorkspaceBrowserFleet = {
   activatingAutomationsWsl?(): string | null;
   automationsActive?(): boolean;
   openOfflineMirror(root: RootInfo): void;
+  recall?: {
+    search(): void;
+    resolveHost(rootId: string): Promise<Host>;
+    open(ref: ScopedSessionRef, anchor?: RecallAnchor): Promise<boolean>;
+    takeAnchor(rootId: string, sessionId: string): RecallAnchor | undefined;
+  };
   searchAcrossComputers?(): void;
+  confirmRemoteSessionRemoval?(ref: ScopedSessionRef, current: () => boolean): Promise<boolean>;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;
+  markReadTargets?(
+    targets: readonly FleetMarkReadTarget[],
+    options?: { readonly expandUnreadRoots?: readonly string[] },
+  ): Promise<void>;
+  markingRead?(): boolean;
 };
 
 type ComputerRow =
@@ -144,6 +163,35 @@ function WslComputerRow(props: {
 }
 
 export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
+  const update = signal<RootInfo | null>(null);
+  return (
+    <>
+      <ComputerMenu fleet={props.fleet} onUpdate={(root) => update.set(root)} />
+      <If when={update()}>
+        {(target) => {
+          let admission = target().admission!;
+          return (
+            <HostUpdates
+              name={target().name}
+              rootId={target().rootId}
+              send={async (request, deploymentId) => {
+                const reply = (await host.peerHostUpdate(target().rootId, admission, {
+                  request,
+                  deploymentId,
+                })) as { admission: string; status: HostUpdateStatus };
+                admission = reply.admission;
+                return reply.status;
+              }}
+              close={() => update.set(null)}
+            />
+          );
+        }}
+      </If>
+    </>
+  );
+}
+
+function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: RootInfo): void }) {
   const open = signal(false);
 
   const items = (): ComputerRow[] => {
@@ -264,15 +312,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
         </Button>
       }
     >
-      <Text
-        style={{
-          ...sectionHeaderTextStyle(),
-          paddingHorizontal: 8,
-          paddingVertical: 6,
-        }}
-      >
-        {tr('Computers')}
-      </Text>
+      <Text style={menuLabelStyle()}>{tr('Computers')}</Text>
       <Button
         accessibilityLabel={tr('All')}
         selected={props.fleet.computerFilter() === null}
@@ -281,7 +321,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
           open.set(false);
         }}
         style={{
-          height: 30,
+          height: 32,
           paddingHorizontal: 8,
           borderRadius: radius(8),
           flexDirection: 'row',
@@ -290,7 +330,6 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
           ...(props.fleet.computerFilter() === null ? selectedRowStyle() : {}),
         }}
         surface="subtle"
-        focusStyle={quietFocusStyle()}
       >
         <Icon
           name="globe"
@@ -300,7 +339,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
         <Text
           style={{
             flex: 1,
-            fontSize: fontSizes.body,
+            ...captionTextStyle,
             fontWeight:
               props.fleet.computerFilter() === null ? fontWeights.medium : fontWeights.regular,
             color: C.text,
@@ -313,14 +352,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
         </If>
       </Button>
 
-      <View
-        style={{
-          height: lineWidth(),
-          backgroundColor: C.lineSoft,
-          marginVertical: 4,
-          marginHorizontal: 4,
-        }}
-      />
+      <View style={menuSeparatorStyle()} />
 
       <Each of={items()} key={(item) => item.key}>
         {(item) => {
@@ -347,6 +379,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
             root().connected &&
             root().endpoints.includes('agent') &&
             Boolean(props.fleet.openRoomsOn);
+          const canUpdate = () => root().updateSupported && Boolean(root().admission);
           const canSettings = () => root().connected && Boolean(props.fleet.openSettingsOn);
           const statusLabel = () => {
             const r = root();
@@ -459,7 +492,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
               </Button>
               <If
                 when={
-                  (canRooms() || canSettings()) &&
+                  (canRooms() || canSettings() || canUpdate()) &&
                   (hovered() || isTouchIdiom() || platform.idiom === 'terminal')
                 }
               >
@@ -483,6 +516,17 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
                       onPress={() => {
                         open.set(false);
                         props.fleet.openRoomsOn?.(root());
+                      }}
+                    />
+                  </If>
+                  <If when={canUpdate()}>
+                    <IconButton
+                      compact
+                      icon="download"
+                      label={tr('Update {name}', { name: displayName() })}
+                      onPress={() => {
+                        open.set(false);
+                        props.onUpdate(root());
                       }}
                     />
                   </If>
@@ -720,16 +764,7 @@ export function ComputerSwitcher(props: {
         </Button>
       }
     >
-      <Text
-        style={{
-          ...sectionHeaderTextStyle(),
-          paddingHorizontal: 8,
-          paddingTop: 4,
-          paddingBottom: 4,
-        }}
-      >
-        {tr('Computers')}
-      </Text>
+      <Text style={menuLabelStyle()}>{tr('Computers')}</Text>
       <Each of={items()} key={(item) => item.key}>
         {(item) => {
           if (item().kind === 'wsl-standby') {

@@ -33,6 +33,7 @@ mod agy;
 mod agy_acp;
 pub mod agy_front;
 mod attachments;
+mod candidates;
 pub(super) mod catalog;
 mod claude;
 mod codex;
@@ -50,8 +51,16 @@ const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
 const SESSION_TITLE_VERSION: u32 = 7;
-pub(crate) use history::Inputs;
-pub(crate) use tools::{HostEffects, HostTools};
+const LIVE_TURN_USAGE_VERSION: u32 = 8;
+pub(crate) use attachments::{
+    MaterializedFile, Materials, append_file_summary, prepare as prepare_attachments,
+    remove_materialized_dir,
+};
+pub(crate) use candidates::{
+    AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
+};
+pub(crate) use history::{HistoryDelivery, Inputs};
+pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 
 /// Observation addresses from the original runtime acknowledgement. None is a
 /// permission to submit another prompt or reconstruct a lost process owner.
@@ -110,7 +119,11 @@ impl NativeBinding {
     pub(super) fn supported(&self) -> bool {
         matches!(
             self.adapter_version,
-            2 | PRESENTATION_VERSION | AGY_ACP_VERSION | CONTEXT_VERSION | SESSION_TITLE_VERSION
+            2 | PRESENTATION_VERSION
+                | AGY_ACP_VERSION
+                | CONTEXT_VERSION
+                | SESSION_TITLE_VERSION
+                | LIVE_TURN_USAGE_VERSION
         )
     }
 }
@@ -178,13 +191,6 @@ async fn await_closed_task(
         .ok_or(Error::Unknown)
 }
 
-#[cfg(windows)]
-#[derive(Default)]
-struct AgyUpdateState {
-    in_flight: bool,
-    last_attempt: Option<Instant>,
-}
-
 #[cfg(test)]
 type TestProbe = Arc<
     dyn Fn(String, DiscoverWork, CancellationToken) -> BoxFuture<'static, Result<Value, Error>>
@@ -204,10 +210,10 @@ pub(crate) struct External {
     probe_tasks: tokio_util::task::TaskTracker,
     #[cfg(test)]
     test_probe: Option<TestProbe>,
-    #[cfg(windows)]
-    agy_update: std::sync::Mutex<AgyUpdateState>,
+    agy_update: std::sync::Mutex<agy::UpdateState>,
     stop: CancellationToken,
     endpoints: tokio::sync::Mutex<BTreeMap<(String, ExternalRuntime), Arc<mcp::Endpoint>>>,
+    codex_maka_section: Arc<tokio::sync::Mutex<Option<String>>>,
     root: Arc<RootStore>,
     sessions: maka_host_runtime::storage::Storage,
     package: String,
@@ -296,10 +302,10 @@ impl External {
             probe_tasks: tokio_util::task::TaskTracker::new(),
             #[cfg(test)]
             test_probe: None,
-            #[cfg(windows)]
-            agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
+            agy_update: Default::default(),
             stop: CancellationToken::new(),
             endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
+            codex_maka_section: Arc::new(tokio::sync::Mutex::new(None)),
             root: persistence.store().clone(),
             package: context.package().id.clone(),
             activation: context.activation().epoch().to_string(),
@@ -1023,6 +1029,150 @@ impl External {
             .map_err(|e| Error::Provider(e.to_string()))?;
         endpoint.bind(tools, directory)
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "remote turn binds scratch cwd, remote MCP proxy, output sink, steering queue, and isolated TaskOwner"
+    )]
+    pub(crate) async fn execute_remote(
+        self: &Arc<Self>,
+        source_root: &str,
+        session_id: &str,
+        runtime_name: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        launch_cwd: &str,
+        message: String,
+        instructions: Option<String>,
+        images: Vec<Value>,
+        files: Vec<Value>,
+        proxy: tools::RemoteToolProxy,
+        output: Arc<dyn OutputSink>,
+        steering_notify: Arc<tokio::sync::Notify>,
+        steering_queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        isolated: maka_process::isolated::TaskOwner,
+        cancellation: CancellationToken,
+    ) -> Result<Outcome, Error> {
+        let runtime = self.require_runtime(Some(runtime_name))?;
+        let config = &self.commands[&runtime];
+        let conversation_key = format!("remote:{source_root}:{session_id}");
+        let endpoint = mcp::Endpoint::open(conversation_key.clone()).await?;
+        endpoint.local_addr().await?;
+        let mcp_dir = isolated.inputs().join("mcp");
+        tokio::fs::create_dir_all(&mcp_dir)
+            .await
+            .map_err(|e| Error::Provider(e.to_string()))?;
+        let bridge = endpoint.bind_remote(proxy, mcp_dir)?;
+        let command_basis = runtime::command_basis(config, launch_cwd)?;
+        let synthetic_request = Request {
+            task_id: maka_agent_facts::durable::ExternalTaskId::new(),
+            language: maka_agent_facts::language::Language::default(),
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: conversation_key.clone(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+                turn_id: Uuid::new_v4().to_string(),
+            },
+            conversation_key: conversation_key.clone(),
+            content: maka_agent_facts::input::MessageInput {
+                preparation: Vec::new(),
+                text: message.clone(),
+                display_text: None,
+                attachments: None,
+                quotes: None,
+                directory_references: None,
+                inline_references: None,
+                stage_context: None,
+                turn_recommendations: None,
+            },
+            cwd: launch_cwd.to_owned(),
+            instructions: instructions.clone(),
+            settings: maka_agent_facts::executor::Settings {
+                model: model.clone(),
+                thinking_level: effort
+                    .as_deref()
+                    .and_then(|e| maka_agent_facts::executor::Effort::try_from(e.to_owned()).ok()),
+                runtime: Some(runtime_name.to_owned()),
+            },
+        };
+        struct EphemeralBinding(CancellationToken);
+        impl TaskBinding for EphemeralBinding {
+            fn observation_retired(&self) -> CancellationToken {
+                self.0.clone()
+            }
+            fn owner_stop(&self) -> CancellationToken {
+                self.0.clone()
+            }
+            fn admitted_steering_batches(&self) -> BoxFuture<'_, Result<u64, Error>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn stop_requested(&self) -> BoxFuture<'_, Result<bool, Error>> {
+                let cancelled = self.0.is_cancelled();
+                Box::pin(async move { Ok(cancelled) })
+            }
+            fn closed(&self, _outcome: Outcome) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn cleanup(&self, _cleanup: OperationCleanup) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn bound(&self, _binding: NativeBinding) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let binding: Arc<dyn TaskBinding> = Arc::new(EphemeralBinding(cancellation.clone()));
+        let mut journal = journal::ProtocolSession::load(
+            self.sessions.clone(),
+            &synthetic_request,
+            binding,
+            command_basis,
+            &isolated,
+            cancellation.clone(),
+        )
+        .await?;
+        let mut steering =
+            steering::Steering::remote(cancellation.clone(), steering_notify, steering_queue);
+        let mut native_request = serde_json::json!({
+            "kind": "execute",
+            "runtime": runtime_name,
+            "cwd": launch_cwd,
+            "remote": true,
+            "message": message,
+            "images": images,
+            "files": files,
+            "tools": bridge.definitions(),
+        })
+        .as_object()
+        .expect("remote worker request")
+        .clone();
+        if let Some(model) = model.as_deref() {
+            native_request.insert("model".into(), model.into());
+        }
+        if let Some(effort) = effort.as_deref() {
+            native_request.insert("effort".into(), effort.into());
+        }
+        if let Some(instructions) = instructions.as_deref() {
+            native_request.insert("instructions".into(), instructions.into());
+        }
+        if let Some(resume) = journal.native_session() {
+            native_request.insert("resume".into(), resume.into());
+        }
+        let result = runtime::execute(
+            runtime,
+            self,
+            launch_cwd,
+            native_request.into(),
+            &mut journal,
+            output,
+            bridge.clone(),
+            &mut steering,
+            None,
+            isolated,
+        )
+        .await;
+        let _ = bridge.close().await;
+        let _ = endpoint.finish().await;
+        result
+    }
     pub async fn remove_sessions(&self, sessions: &[String]) -> Result<(), String> {
         let selected = self
             .endpoints
@@ -1055,7 +1205,6 @@ impl External {
         }
         failure.map_or(Ok(()), Err)
     }
-    #[cfg(windows)]
     fn maybe_update_antigravity(self: &Arc<Self>, cwd: &str) {
         if self.stop.is_cancelled() {
             return;
@@ -1066,57 +1215,36 @@ impl External {
         else {
             return;
         };
-        {
-            let state = self
-                .agy_update
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.in_flight
-                || state
-                    .last_attempt
-                    .is_some_and(|at| at.elapsed() < agy::UPDATE_INTERVAL)
-            {
-                return;
-            }
-        }
         if agy::auto_update_disabled(config) {
             return;
         }
         let Ok(mut ticket) = self.queries.reserve() else {
             return;
         };
+        if !self
+            .agy_update
+            .lock()
+            .expect("agy update lock poisoned")
+            .try_start(Instant::now())
         {
-            let mut state = self
-                .agy_update
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.in_flight
-                || state
-                    .last_attempt
-                    .is_some_and(|at| at.elapsed() < agy::UPDATE_INTERVAL)
-            {
-                return;
-            }
-            state.in_flight = true;
+            return;
         }
         let config = config.clone();
         let owner = self.clone();
         let cwd = cwd.to_owned();
         tokio::spawn(async move {
             ticket.start();
-            struct ClearInFlight(Arc<External>);
-            impl Drop for ClearInFlight {
+            struct ClearInFlight<'a>(&'a External);
+            impl Drop for ClearInFlight<'_> {
                 fn drop(&mut self) {
-                    let mut state = self
-                        .0
+                    self.0
                         .agy_update
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.in_flight = false;
-                    state.last_attempt = Some(Instant::now());
+                        .expect("agy update lock poisoned")
+                        .finish(Instant::now());
                 }
             }
-            let _clear = ClearInFlight(owner.clone());
+            let _clear = ClearInFlight(&owner);
             let result = agy::background_update(&config, &cwd, owner.stop.child_token()).await;
             ticket.complete(if matches!(result, Err(Error::CleanupUnconfirmed)) {
                 Err("agy background update cleanup is unconfirmed".into())
@@ -1512,6 +1640,13 @@ impl Call {
                 }
             };
         *root_bridge = Some(bridge.clone());
+        let title_source = request
+            .content
+            .display_text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(&request.content.text);
+        let thread_title = maka_session_title::normalize(&unwrap_maka_mentions(title_source));
         let native_request = serde_json::json!({
             "kind":"execute", "runtime":request.settings.runtime, "cwd":cwd,
             "message":materials.message,
@@ -1521,6 +1656,7 @@ impl Call {
         });
         let mut native_request = native_request.as_object().expect("worker request").clone();
         for (key, value) in [
+            ("title", thread_title.as_deref()),
             ("model", request.settings.model.as_deref()),
             (
                 "effort",
@@ -1537,9 +1673,7 @@ impl Call {
         if let Some(dir) = materials.handoff() {
             root_resources.record_materialized_dir(dir);
         }
-        #[cfg(windows)]
-        let is_antigravity = runtime == ExternalRuntime::Native(NativeRuntime::Antigravity);
-        let result = runtime::execute(
+        runtime::execute(
             runtime,
             &owner,
             cwd,
@@ -1551,17 +1685,33 @@ impl Call {
             deferred_history,
             isolated,
         )
-        .await;
-        #[cfg(windows)]
-        if is_antigravity
-            && matches!(result, Ok(Outcome::Completed { .. }))
-            && !cancellation.is_cancelled()
-            && !binding.observation_retired().is_cancelled()
-        {
-            owner.maybe_update_antigravity(cwd);
-        }
-        result
+        .await
     }
+}
+
+fn unwrap_maka_mentions(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("[@") {
+        result.push_str(&rest[..start]);
+        let after_bracket = &rest[start + 1..];
+        if let Some(close_bracket) = after_bracket.find("](maka://") {
+            let label = &after_bracket[..close_bracket];
+            let after_scheme = &after_bracket[close_bracket + 2..];
+            if !label.contains(['[', ']', '\n', '\r'])
+                && let Some(close_paren) = after_scheme.find(')')
+                && !after_scheme[..close_paren].chars().any(char::is_whitespace)
+            {
+                result.push_str(label);
+                rest = &after_scheme[close_paren + 1..];
+                continue;
+            }
+        }
+        result.push_str("[@");
+        rest = &rest[start + 2..];
+    }
+    result.push_str(rest);
+    result
 }
 
 enum DiscoverWork {
@@ -1926,10 +2076,10 @@ mod probe_swr_tests {
                 )),
                 probe_tasks: tokio_util::task::TaskTracker::new(),
                 test_probe: Some(probe),
-                #[cfg(windows)]
-                agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
+                agy_update: Default::default(),
                 stop: CancellationToken::new(),
                 endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
+                codex_maka_section: Arc::new(tokio::sync::Mutex::new(None)),
                 root: self.store.clone(),
                 sessions,
                 package: "test".into(),
@@ -2254,7 +2404,18 @@ mod probe_swr_tests {
             .await
             .unwrap();
         assert!(refreshing);
-        assert!(vals.is_empty());
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "model-5");
+        let (updated, refreshing, _) = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!refreshing);
+        assert_eq!(updated[0]["models"]["models"][0]["id"], "new-model");
         let usage = ext2
             .usage_limits(
                 env.cwd.clone(),

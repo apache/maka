@@ -23,7 +23,10 @@
 use crate::host_support as host;
 use host::{Host, Sandbox};
 use maka_capabilities::call::Attachments;
-use maka_host_runtime::application::{host::Client, transport::Reply};
+use maka_host_runtime::application::{
+    host::{Client, LocalCall},
+    transport::Reply,
+};
 use maka_mock_ai::{
     ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry, NormalizedRequest,
     NormalizedRole, Protocol, TurnContext, TurnPlan, Usage,
@@ -67,7 +70,7 @@ impl maka_capabilities::call::ReadResource for FixtureKey {
     }
 }
 
-async fn call(
+pub(super) async fn call(
     client: &Client,
     endpoint: &str,
     method: &str,
@@ -245,7 +248,7 @@ async fn wait_worker(client: &Client, bot: &str, state: &MockState) -> String {
     panic!("the Bot never created a worker: {session}");
 }
 
-async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
+pub(super) async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
     let target = json!({"kind":"message","messageId":message_id});
     for _ in 0..1500 {
         let work = call(
@@ -268,7 +271,7 @@ async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
     panic!("Run for {session} never completed");
 }
 
-async fn save_connection(client: &Client, base: &str) -> Value {
+pub(super) async fn save_connection(client: &Client, base: &str) -> Value {
     let catalog = call(
         client,
         "settings",
@@ -329,6 +332,78 @@ async fn save_connection(client: &Client, base: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_head_tracks_only_the_live_registered_session() {
+    async fn next_head(watch: &mut LocalCall) -> Value {
+        let reply = tokio::time::timeout(Duration::from_secs(10), watch.pull())
+            .await
+            .expect("Bot lifecycle change did not reach watchBotOutbox")
+            .unwrap();
+        let Reply::Item { value } = reply else {
+            panic!("unexpected Bot subscription reply: {reply:?}");
+        };
+        value
+    }
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let mut watch = client
+        .call(
+            "agent",
+            "watchBotOutbox".into(),
+            json!({"limit": 0}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    watch.start().await.unwrap();
+    assert!(matches!(watch.receive().await.unwrap(), Reply::Subscribed));
+    assert_eq!(next_head(&mut watch).await["activeSessionId"], Value::Null);
+
+    let agent = |method, input| call(&client, "agent", method, input, Attachments::new());
+    let mut previous = Value::Null;
+    for action in ["archive", "remove"] {
+        let opened = agent("openBot", json!({})).await;
+        assert_eq!(opened["created"], true, "{opened}");
+        let id = &opened["sessionId"];
+        assert_ne!(id, &previous);
+        let head = next_head(&mut watch).await;
+        assert_eq!(head["sessionId"], *id);
+        assert_eq!(head["activeSessionId"], *id);
+        let existing = agent("openBot", json!({})).await;
+        assert_eq!(existing["sessionId"], *id);
+        assert_eq!(existing["created"], false);
+
+        let observed = agent("sessionRead", json!({"sessionId": id})).await;
+        let changed = agent("changeSession", json!({
+            "sessionId": id, "action": action, "expectedRevision": observed["session"]["revision"]
+        })).await;
+        assert_eq!(
+            changed["kind"],
+            if action == "archive" {
+                "changed"
+            } else {
+                "removed"
+            },
+            "{changed}"
+        );
+        let head = next_head(&mut watch).await;
+        assert_eq!(head["sessionId"], *id);
+        assert_eq!(head["activeSessionId"], Value::Null);
+        previous = id.clone();
+    }
+    let replacement = agent("openBot", json!({})).await;
+    assert_eq!(replacement["created"], true, "{replacement}");
+    assert_ne!(replacement["sessionId"], previous);
+    assert_eq!(
+        next_head(&mut watch).await["activeSessionId"],
+        replacement["sessionId"]
+    );
+    watch.close().await.unwrap();
+    host.cleanup().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_reports_a_worker_on_its_current_route() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let state = Arc::new(MockState {
@@ -379,7 +454,7 @@ async fn bot_reports_a_worker_on_its_current_route() {
     let worker = wait_worker(&client, &bot, &state).await;
     wait_completed(&client, &bot, &sent["messageId"]).await;
 
-    // Move the Bot away from the route cached when the worker was created.
+    // Bot sessions are pinned to $HOME and reject changeSessionWorkspace.
     let session = call(
         &client,
         "agent",
@@ -388,6 +463,10 @@ async fn bot_reports_a_worker_on_its_current_route() {
         Attachments::new(),
     )
     .await;
+    let original_workspace = session["session"]["workspacePath"]
+        .as_str()
+        .expect("bot workspace path")
+        .to_owned();
     let changed = call(
         &client,
         "agent",
@@ -400,9 +479,24 @@ async fn bot_reports_a_worker_on_its_current_route() {
         Attachments::new(),
     )
     .await;
-    assert_eq!(changed["kind"], "changed", "{changed}");
+    assert_eq!(changed["kind"], "rejected", "{changed}");
+    assert_eq!(changed["reason"], "session_unavailable", "{changed}");
+    let after_reject = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({"sessionId": bot}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        after_reject["session"]["workspacePath"].as_str(),
+        Some(original_workspace.as_str()),
+        "rejected workspace change must leave the Bot workspace unchanged"
+    );
 
-    // The model picker updates the saved preference without starting a Run.
+    // Move the Bot away from the route cached when the worker was created:
+    // the model picker updates the saved preference without starting a Run.
     let selected = call(
         &client,
         "agent",
@@ -2058,7 +2152,7 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
                 .unwrap();
         }
     }
-    drop(store);
+    store.close().await.unwrap();
 
     let catalog_rev_before: i64;
     {
@@ -2161,7 +2255,7 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
     let upgraded = maka_event_log::RootStore::open(root.clone(), &all_migrations)
         .await
         .unwrap();
-    drop(upgraded);
+    upgraded.close().await.unwrap();
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let state_of = |id: &str| -> (i64, i64) {
@@ -2791,7 +2885,12 @@ fn tiny_wav_bytes() -> Vec<u8> {
     out
 }
 
-async fn upload_bytes(client: &Client, session: &str, name: &str, bytes: Vec<u8>) -> String {
+pub(super) async fn upload_bytes(
+    client: &Client,
+    session: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> String {
     let digest = maka_agent_facts::artifact::content_digest(&bytes);
     let len = bytes.len();
     let payload: Arc<dyn maka_capabilities::call::ReadResource> =
@@ -3466,6 +3565,1214 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
     );
     assert_eq!(img_chunk["mimeType"], "image/png");
     assert_eq!(img_chunk["totalBytes"], PNG_1X1_BYTES.len());
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
+    let room_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let room_for_mock = room_slot.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let last_user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == NormalizedRole::User)
+                .map(|m| m.text.as_str())
+                .unwrap_or("");
+            let has_tool = |id: &str| {
+                request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some(id)
+                })
+            };
+            if last_user.contains("Room ping to ordinary session") {
+                return TurnPlan::new()
+                    .with_response_id("ord-room-done")
+                    .push_text("Done replying in room.")
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::Stop);
+            }
+            if last_user.contains("Room ping causing failure") {
+                return TurnPlan::http_error(maka_mock_ai::HttpErrorSpec::new(
+                    400,
+                    "invalid_request_error",
+                    "room model failed",
+                ));
+            }
+            if last_user.contains("Direct question 1") {
+                if !has_tool("direct1-send") {
+                    return TurnPlan::new()
+                        .with_response_id("direct1-send")
+                        .push_tool_call(
+                            "direct1-send",
+                            "SendUser",
+                            json!({
+                                "messageId": "direct-reply-1",
+                                "messages": [{ "text": "Answer 1" }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                if !has_tool("direct1-sleep") {
+                    return TurnPlan::new()
+                        .with_response_id("direct1-sleep")
+                        .push_tool_call("direct1-sleep", "sleep", json!({}))
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("direct1-done")
+                    .push_text("done")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop);
+            }
+            if last_user.contains("Direct quiet note") {
+                if !has_tool("direct2-sleep") {
+                    return TurnPlan::new()
+                        .with_response_id("direct2-sleep")
+                        .push_tool_call("direct2-sleep", "sleep", json!({}))
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("direct2-done")
+                    .push_text("done")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop);
+            }
+            if last_user.contains("Room alert requiring SendUser") {
+                if !has_tool("esc-send") {
+                    return TurnPlan::new()
+                        .with_response_id("esc-send")
+                        .push_tool_call(
+                            "esc-send",
+                            "SendUser",
+                            json!({
+                                "messageId": "room-escalation",
+                                "messages": [{ "text": "Escalated from room" }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("esc-done")
+                    .push_text("done")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop);
+            }
+            if last_user.contains("Direct member question") {
+                return TurnPlan::new()
+                    .with_response_id("ord-direct")
+                    .push_text("Direct member answer")
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::Stop);
+            }
+            if let Some(index) = [1, 2, 3]
+                .into_iter()
+                .find(|i| last_user.contains(&format!("Room ping {i}")))
+            {
+                let room_id = room_for_mock.lock().unwrap().clone().unwrap();
+                let call_id = format!("call-room-reply-{index}");
+                if !has_tool(&call_id) {
+                    return TurnPlan::new()
+                        .with_response_id(format!("room-send-{index}"))
+                        .push_tool_call(
+                            call_id,
+                            "SessionSend",
+                            json!({"sessionId": room_id, "message": format!("Room reply {index}")}),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id(format!("room-sleep-{index}"))
+                    .push_tool_call(format!("room-sleep-{index}"), "sleep", json!({}))
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            panic!("unexpected request in bot_chat_history test: {last_user}");
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let workspace = sandbox.home.join("workspace");
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1"
+    });
+
+    let bot = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({"title": "Bot chat skip room regression"}),
+        Attachments::new(),
+    )
+    .await;
+    let bot_id = bot["sessionId"]
+        .as_str()
+        .expect("Bot sessionId")
+        .to_string();
+    let selected = call(
+        &client,
+        "agent",
+        "selectBackend",
+        json!({"sessionId": bot_id, "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(selected["kind"], "committed", "{selected}");
+
+    // Direct turn 1: user message -> SendUser -> sleep.
+    let direct1 = call(
+        &client,
+        "agent",
+        "send",
+        json!({"sessionId": bot_id, "message": "Direct question 1", "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    wait_completed(&client, &bot_id, &direct1["messageId"]).await;
+
+    // Direct turn 2: user message -> sleep only (quiet turn).
+    let direct2 = call(
+        &client,
+        "agent",
+        "send",
+        json!({"sessionId": bot_id, "message": "Direct quiet note", "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    wait_completed(&client, &bot_id, &direct2["messageId"]).await;
+
+    // Create a Room with Bot as a member and run 3 Room turns at the tail of Bot's log.
+    let room = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "kind": "room",
+            "title": "Team room",
+            "labels": [],
+            "workspace": {"kind": "directory", "path": workspace}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let room_id = room["session"]["id"].as_str().expect("Room id").to_string();
+    *room_slot.lock().unwrap() = Some(room_id.clone());
+    let added = call(
+        &client,
+        "agent",
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [bot_id]}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(added["kind"], "members_added", "{added}");
+
+    for index in 1..=3 {
+        let posted = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": room_id,
+                "message": format!("Room ping {index}"),
+                "mentions": [bot_id]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(posted["deliveries"][0]["kind"], "accepted", "{posted}");
+        wait_completed(&client, &bot_id, &posted["deliveries"][0]["messageId"]).await;
+    }
+
+    // Opening Bot Chat from tail must skip all 3 Room turns in one page and fold direct turns.
+    let page = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "chat",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let chunks = page["chunks"].as_array().expect("chunks");
+    assert_eq!(
+        chunks.len(),
+        4,
+        "expected 2 direct Bot turns (user + folded WorkGroup each), got: {page}"
+    );
+    assert_eq!(chunks[0]["role"], "user");
+    assert_eq!(chunks[0]["text"], "Direct question 1");
+    assert_eq!(chunks[1]["work"]["tools"], 2, "{page}");
+    assert_eq!(chunks[1]["work"]["slept"], true, "{page}");
+    assert_eq!(chunks[2]["role"], "user");
+    assert_eq!(chunks[2]["text"], "Direct quiet note");
+    assert_eq!(chunks[3]["work"]["tools"], 1, "{page}");
+    assert_eq!(chunks[3]["work"]["slept"], true, "{page}");
+    assert!(page["before"].is_null(), "before should be null: {page}");
+    assert!(
+        page["after"].is_null(),
+        "after should skip trailing room turns: {page}"
+    );
+
+    // Expanding a folded direct turn on demand still returns its work via view=turn.
+    let turn_page = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "through": page["through"],
+            "position": {"kind": "row", "position": chunks[0]["position"], "field": "body"},
+            "view": "turn",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let turn_chunks = turn_page["chunks"].as_array().expect("turn chunks");
+    assert!(
+        turn_chunks.iter().any(|chunk| chunk["work"].is_object()),
+        "expanded Bot turn should expose folded work group: {turn_page}"
+    );
+
+    // Trajectory (view=conversation) still exposes Room rows and raw tool rows.
+    let raw = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "conversation",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        raw["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chunk| chunk["role"] == "tool_call" || chunk["origin"]["kind"] == "room"),
+        "conversation view should keep full raw history: {raw}"
+    );
+
+    // A Room turn that explicitly invokes SendUser retains its opening user row anchor.
+    let escalated = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": room_id,
+            "message": "Room alert requiring SendUser",
+            "mentions": [bot_id]
+        }),
+        Attachments::new(),
+    )
+    .await;
+    wait_completed(&client, &bot_id, &escalated["deliveries"][0]["messageId"]).await;
+
+    let after_escalation = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "chat",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let chunks = after_escalation["chunks"].as_array().expect("chunks");
+    assert_eq!(
+        chunks.len(),
+        5,
+        "expected 2 direct turns (4 chunks) + 1 SendUser room WorkGroup: {after_escalation}"
+    );
+    assert!(
+        chunks[4]["origin"].is_null(),
+        "completed SendUser room turn should fold away raw room user envelope: {after_escalation}"
+    );
+    assert!(
+        chunks[4]["work"].is_object() || chunks[4]["foldedWork"].is_object(),
+        "completed SendUser room turn should retain its folded turn anchor: {after_escalation}"
+    );
+
+    // A failed Room-only turn without SendUser must not leak an orphaned failure row into Bot Chat.
+    let failed_room = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": room_id,
+            "message": "Room ping causing failure",
+            "mentions": [bot_id]
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        failed_room["deliveries"][0]["kind"], "accepted",
+        "{failed_room}"
+    );
+    let failed_target = json!({
+        "kind": "message",
+        "messageId": failed_room["deliveries"][0]["messageId"]
+    });
+    let mut saw_failed = false;
+    for _ in 0..600 {
+        let work = call(
+            &client,
+            "agent",
+            "work",
+            json!({"sessionId": bot_id, "target": failed_target}),
+            Attachments::new(),
+        )
+        .await;
+        if work["kind"] == "delivered" && work["execution"]["state"]["kind"] == "failed" {
+            saw_failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_failed,
+        "expected failed Room turn to reach failed terminal state"
+    );
+    let after_failed_room = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "chat",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let after_failed_chunks = after_failed_room["chunks"].as_array().expect("chunks");
+    assert_eq!(
+        after_failed_chunks.len(),
+        5,
+        "failed Room-only turn must not leak failure rows into Bot Chat: {after_failed_room}"
+    );
+    assert!(
+        !after_failed_chunks
+            .iter()
+            .any(|chunk| chunk["role"] == "failure"),
+        "no orphaned failure chunk should appear in Bot Chat: {after_failed_room}"
+    );
+    assert!(
+        after_failed_room["after"].is_null(),
+        "after should skip trailing failed room turn: {after_failed_room}"
+    );
+    let raw_after_failed = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "conversation",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        raw_after_failed["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chunk| chunk["role"] == "failure"),
+        "conversation/Trajectory view should retain failed Room turn: {raw_after_failed}"
+    );
+
+    // Every Bot Chat landmark returned by historyLandmarks (excluding Room-only reply landmarks)
+    // must resolve cleanly via Position::Row under view="chat".
+    let marks = call(
+        &client,
+        "agent",
+        "historyLandmarks",
+        json!({
+            "sessionId": bot_id,
+            "through": after_failed_room["through"]
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let landmark_items = marks["landmarks"].as_array().expect("landmarks");
+    let visible_bot_landmarks: Vec<&Value> = landmark_items
+        .iter()
+        .filter(|mark| mark["roomReply"].is_null())
+        .collect();
+    assert_eq!(
+        visible_bot_landmarks.len(),
+        3,
+        "expected 2 direct turns + 1 SendUser room turn in visible Bot landmarks: {marks}"
+    );
+    for mark in visible_bot_landmarks {
+        let jumped = call(
+            &client,
+            "agent",
+            "history",
+            json!({
+                "sessionId": bot_id,
+                "through": marks["through"],
+                "position": {
+                    "kind": "row",
+                    "position": mark["position"],
+                    "field": "body"
+                },
+                "view": "chat",
+                "includeThinking": true
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(
+            jumped["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|chunk| chunk["turnId"] == mark["turnId"]),
+            "landmark {mark} must resolve cleanly in Bot view=chat: {jumped}"
+        );
+    }
+
+    // Ordinary member sessions @mentioned in a Room also skip Room-only turns in Chat view
+    // while keeping them inspectable in Conversation/Trajectory view.
+    let ordinary = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "title": "Ordinary room member",
+            "automaticTitle": false,
+            "labels": [],
+            "workspace": {"kind": "directory", "path": workspace},
+            "backend": backend
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let member_id = ordinary["session"]["id"]
+        .as_str()
+        .expect("ordinary member id")
+        .to_string();
+    let member_selected = call(
+        &client,
+        "agent",
+        "selectBackend",
+        json!({"sessionId": member_id, "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(member_selected["kind"], "committed", "{member_selected}");
+    let direct_member = call(
+        &client,
+        "agent",
+        "send",
+        json!({"sessionId": member_id, "message": "Direct member question", "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    wait_completed(&client, &member_id, &direct_member["messageId"]).await;
+
+    let added_member = call(
+        &client,
+        "agent",
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [member_id]}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(added_member["kind"], "members_added", "{added_member}");
+    let member_room_post = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": room_id,
+            "message": "Room ping to ordinary session",
+            "mentions": [member_id]
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        member_room_post["deliveries"][0]["kind"], "accepted",
+        "{member_room_post}"
+    );
+    wait_completed(
+        &client,
+        &member_id,
+        &member_room_post["deliveries"][0]["messageId"],
+    )
+    .await;
+
+    let member_chat = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": member_id,
+            "position": {"kind": "tail"},
+            "view": "chat",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let member_chunks = member_chat["chunks"]
+        .as_array()
+        .expect("member chat chunks");
+    assert_eq!(
+        member_chunks.len(),
+        2,
+        "ordinary Chat should skip trailing Room-only turn: {member_chat}"
+    );
+    assert_eq!(member_chunks[0]["role"], "user");
+    assert_eq!(member_chunks[0]["text"], "Direct member question");
+    assert_eq!(member_chunks[1]["role"], "assistant");
+    assert_eq!(member_chunks[1]["text"], "Direct member answer");
+    assert!(
+        member_chat["before"].is_null(),
+        "before should be null: {member_chat}"
+    );
+    assert!(
+        member_chat["after"].is_null(),
+        "after should skip trailing room turn: {member_chat}"
+    );
+
+    let member_raw = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": member_id,
+            "position": {"kind": "tail"},
+            "view": "conversation",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        member_raw["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chunk| chunk["origin"]["kind"] == "room"),
+        "ordinary Trajectory view should retain Room turns: {member_raw}"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let model_calls_mock = model_calls.clone();
+    let nonce_mock = nonce.clone();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let text = message_text(request);
+            if text.contains(&format!("sleep-reply-{nonce_mock}"))
+                && request.tools.iter().any(|tool| tool.name == "sleep")
+            {
+                model_calls_mock.fetch_add(1, Ordering::SeqCst);
+                let sleep = request
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == "sleep")
+                    .expect("Bot request must expose sleep");
+                assert!(
+                    sleep
+                        .parameters
+                        .as_ref()
+                        .is_some_and(|parameters| parameters
+                            .pointer("/properties/reply")
+                            .is_some()),
+                    "sleep schema must expose reply: {:?}",
+                    sleep.parameters
+                );
+                let system = request
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == NormalizedRole::System)
+                    .map(|message| message.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    system.contains("sleep") && system.contains("reply"),
+                    "Bot instructions must describe the sleep reply option: {system}"
+                );
+                return TurnPlan::new()
+                    .with_response_id("bot-sleep-reply")
+                    .push_tool_call(
+                        format!("sleep-reply-{nonce_mock}"),
+                        "sleep",
+                        json!({
+                            "reply": {
+                                "messageId": format!("final-{nonce_mock}"),
+                                "messages": [{ "text": format!("Final reply {nonce_mock}") }]
+                            }
+                        }),
+                    )
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            TurnPlan::new()
+                .with_response_id("auxiliary")
+                .push_text("auxiliary complete")
+                .with_usage(Usage::new(10, 5))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot sleep reply" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("sleep-reply-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    assert_eq!(
+        model_calls.load(Ordering::SeqCst),
+        1,
+        "sleep with reply must finish the turn without another model request"
+    );
+    let outbox = call(
+        &client,
+        "agent",
+        "botOutbox",
+        json!({ "sessionId": bot, "tail": true }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(outbox["through"], 1, "{outbox}");
+    assert_eq!(
+        outbox["messages"][0]["text"],
+        format!("Final reply {nonce}"),
+        "{outbox}"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_different_content() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let mismatch_reported = Arc::new(AtomicUsize::new(0));
+    let mismatch_reported_mock = mismatch_reported.clone();
+    let nonce_mock = nonce.clone();
+    let reply_text = format!("Final {nonce}");
+    let reply_text_mock = reply_text.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let text = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == NormalizedRole::User)
+                .map(|message| message.text.clone())
+                .unwrap_or_default();
+            let tool_results: Vec<(&str, &str)> = request
+                .messages
+                .iter()
+                .filter(|message| message.role == NormalizedRole::Tool)
+                .map(|message| {
+                    (
+                        message.tool_call_id.as_deref().unwrap_or(""),
+                        message.text.as_str(),
+                    )
+                })
+                .collect();
+            let has_result = |id: &str| tool_results.iter().any(|(tool_id, _)| *tool_id == id);
+            if text.contains(&format!("dup-first-{nonce_mock}"))
+                || text.contains(&format!("dup-second-{nonce_mock}"))
+            {
+                let call_id = if text.contains(&format!("dup-first-{nonce_mock}")) {
+                    format!("sleep-dup-first-{nonce_mock}")
+                } else {
+                    format!("sleep-dup-second-{nonce_mock}")
+                };
+                return TurnPlan::new()
+                    .with_response_id("bot-sleep-reply-dup")
+                    .push_tool_call(
+                        call_id,
+                        "sleep",
+                        json!({
+                            "reply": {
+                                "messageId": format!("reply-{nonce_mock}"),
+                                "messages": [{ "text": reply_text_mock }]
+                            }
+                        }),
+                    )
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if text.contains(&format!("dup-mismatch-{nonce_mock}")) {
+                if !has_result("sleep-mismatch") {
+                    return TurnPlan::new()
+                        .with_response_id("bot-sleep-reply-mismatch")
+                        .push_tool_call(
+                            "sleep-mismatch",
+                            "sleep",
+                            json!({
+                                "reply": {
+                                    "messageId": format!("reply-{nonce_mock}"),
+                                    "messages": [{ "text": format!("Different {nonce_mock}") }]
+                                }
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                if tool_results
+                    .iter()
+                    .any(|(id, body)| *id == "sleep-mismatch" && body.contains("different content"))
+                {
+                    mismatch_reported_mock.fetch_add(1, Ordering::SeqCst);
+                }
+                return TurnPlan::new()
+                    .with_response_id("bot-sleep-reply-mismatch-finish")
+                    .push_tool_call("sleep-finish", "sleep", json!({}))
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            TurnPlan::new()
+                .with_response_id("auxiliary")
+                .push_text("auxiliary complete")
+                .with_usage(Usage::new(10, 5))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot sleep reply dedupe" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+
+    for tag in ["dup-first", "dup-second", "dup-mismatch"] {
+        let sent = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": format!("{tag}-{nonce}"),
+                "delivery": "queue",
+                "backend": backend,
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(sent["kind"], "queued", "{sent}");
+        wait_completed(&client, &bot, &sent["messageId"]).await;
+    }
+
+    assert_eq!(
+        mismatch_reported.load(Ordering::SeqCst),
+        1,
+        "reusing a messageId with different content must fail the sleep reply and return to the model"
+    );
+    let outbox = call(
+        &client,
+        "agent",
+        "botOutbox",
+        json!({ "sessionId": bot, "tail": true }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(outbox["through"], 1, "{outbox}");
+    assert_eq!(outbox["messages"][0]["text"], reply_text, "{outbox}");
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_wakes_for_a_pending_worker_question_and_answers_it() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let mock_nonce = nonce.clone();
+    let worker_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let worker_id_mock = worker_id.clone();
+    let worker_answers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let worker_answers_mock = worker_answers.clone();
+    let attention_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let attention_seen_mock = attention_seen.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![
+                ModelEntry::simple("gpt-4.1"),
+                ModelEntry::simple("gpt-4.1-mini"),
+            ],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let last_user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == NormalizedRole::User)
+                .map_or("", |message| message.text.as_str());
+
+            if last_user.contains(&format!("delegate-{mock_nonce}")) {
+                let created = request.messages.last().and_then(|message| {
+                    (message.role == NormalizedRole::Tool
+                        && message.tool_call_id.as_deref()
+                            == Some(&format!("create-wake-{mock_nonce}")))
+                    .then(|| serde_json::from_str::<Value>(&message.text).ok())
+                    .flatten()
+                    .and_then(|value| session_id(&value))
+                });
+                if let Some(created) = created {
+                    *worker_id_mock.lock().unwrap() = Some(created);
+                    return TurnPlan::new()
+                        .with_response_id("delegate-done")
+                        .push_text("Delegated.")
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::Stop);
+                }
+                if !request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "SessionCreate")
+                {
+                    return TurnPlan::new()
+                        .with_response_id("search-create")
+                        .push_tool_call(
+                            format!("search-create-{mock_nonce}"),
+                            "tool_search",
+                            json!({"query": "SessionCreate", "limit": 5}),
+                        )
+                        .with_usage(Usage::new(5, 2))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("create-worker")
+                    .push_tool_call(
+                        format!("create-wake-{mock_nonce}"),
+                        "SessionCreate",
+                        json!({"title": format!("Worker {mock_nonce}")}),
+                    )
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+
+            if last_user.contains(&format!("ask-{mock_nonce}")) {
+                let ask_id = format!("ask-{mock_nonce}");
+                let asked = request.messages.iter().any(|message| {
+                    message.role == NormalizedRole::Tool
+                        && message.tool_call_id.as_deref() == Some(ask_id.as_str())
+                });
+                if !asked {
+                    if !request
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == "AskUserQuestion")
+                    {
+                        return TurnPlan::new()
+                            .with_response_id("search-ask")
+                            .push_tool_call(
+                                format!("search-ask-{mock_nonce}"),
+                                "tool_search",
+                                json!({"query": "AskUserQuestion", "limit": 5}),
+                            )
+                            .with_usage(Usage::new(5, 2))
+                            .finish(FinishReason::ToolCalls);
+                    }
+                    return TurnPlan::new()
+                        .with_response_id("ask-worker")
+                        .push_tool_call(
+                            ask_id,
+                            "AskUserQuestion",
+                            json!({
+                                "questions": [{
+                                    "question": "Approve worker action?",
+                                    "options": [{"label": "Yes"}, {"label": "No"}],
+                                }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                let answer = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| {
+                        message.role == NormalizedRole::Tool
+                            && message.tool_call_id.as_deref() == Some(ask_id.as_str())
+                    })
+                    .map(|message| message.text.clone())
+                    .unwrap_or_default();
+                worker_answers_mock.lock().unwrap().push(answer);
+                return TurnPlan::new()
+                    .with_response_id("worker-done")
+                    .push_text("worker finished")
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::Stop);
+            }
+
+            if last_user.contains(r#""kind":"bot_worker""#) {
+                if !last_user.contains(r#""view":"status_only""#) {
+                    return TurnPlan::new()
+                        .with_response_id("worker-wake")
+                        .push_text("Acknowledged.")
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::Stop);
+                }
+                let mut seen = attention_seen_mock.lock().unwrap();
+                if seen.is_none() {
+                    *seen = Some(last_user.to_owned());
+                }
+                drop(seen);
+                let respond_id = format!("respond-wake-{mock_nonce}");
+                let responded = request.messages.iter().any(|message| {
+                    message.role == NormalizedRole::Tool
+                        && message.tool_call_id.as_deref() == Some(respond_id.as_str())
+                });
+                if responded {
+                    return TurnPlan::new()
+                        .with_response_id("attention-handled")
+                        .push_text("Handled.")
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::Stop);
+                }
+                if !request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "SessionRespond")
+                {
+                    return TurnPlan::new()
+                        .with_response_id("search-respond")
+                        .push_tool_call(
+                            format!("search-respond-{mock_nonce}"),
+                            "tool_search",
+                            json!({"query": "SessionRespond", "limit": 5}),
+                        )
+                        .with_usage(Usage::new(5, 2))
+                        .finish(FinishReason::ToolCalls);
+                }
+                let request_id = last_user
+                    .split(r#""requestId":""#)
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .expect("pending interaction requestId in attention notice")
+                    .to_owned();
+                let worker = worker_id_mock
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("worker was created");
+                return TurnPlan::new()
+                    .with_response_id("respond-attention")
+                    .push_tool_call(
+                        respond_id,
+                        "SessionRespond",
+                        json!({
+                            "sessionId": worker,
+                            "requestId": request_id,
+                            "answer": { "kind": "question", "answers": ["Yes"] },
+                        }),
+                    )
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+
+            TurnPlan::new()
+                .with_response_id("fallback")
+                .push_text("ok")
+                .with_usage(Usage::new(5, 2))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let base = server.base_url();
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({"title": "Attention Bot"}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let connection = save_connection(&client, &base).await;
+
+    let delegated = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("delegate-{nonce}"),
+            "delivery": "queue",
+            "backend": {
+                "kind": "model",
+                "connectionId": connection,
+                "modelId": "gpt-4.1",
+                "thinkingLevel": null,
+            },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(delegated["kind"], "queued", "{delegated}");
+    wait_completed(&client, &bot, &delegated["messageId"]).await;
+
+    let worker = loop {
+        if let Some(worker) = worker_id.lock().unwrap().clone() {
+            break worker;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let asked = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": worker,
+            "message": format!("ask-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(asked["kind"], "queued", "{asked}");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_completed(&client, &worker, &asked["messageId"]),
+    )
+    .await
+    .expect("Bot must answer the pending worker question");
+
+    let seen = attention_seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Bot must receive a pending-interaction wake");
+    assert!(
+        seen.contains(&format!("\"sessionId\":\"{worker}\"")),
+        "{seen}"
+    );
+    assert!(seen.contains("SessionRespond"), "{seen}");
+    let answers = worker_answers.lock().unwrap().clone();
+    assert!(
+        answers.iter().any(|answer| answer.contains("Yes")),
+        "worker must receive the Bot's answer, got: {answers:?}"
+    );
 
     server.assert_no_panics();
     host.cleanup().await.unwrap();

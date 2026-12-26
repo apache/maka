@@ -8,6 +8,10 @@ function App() {
   const value = signal("");
   const composing = signal("");
   const submitted = signal("none");
+  const limited = signal("");
+  const limitedComposing = signal("");
+  const limitedArea = signal("");
+  const limitedAreaComposing = signal("");
   const pressed = signal("none");
   return (
     <View style={{ padding: 16, gap: 8 }}>
@@ -23,6 +27,28 @@ function App() {
       <Text>{`Value [${value()}]`}</Text>
       <Text>{`Composing [${composing()}]`}</Text>
       <Text>{`Submitted [${submitted()}]`}</Text>
+      <Input
+        testID="limited"
+        value={limited()}
+        maxLength={3}
+        submitBehavior="submit"
+        onChange={({ value: v }) => limited.set(v)}
+        onCompositionChange={(e) => limitedComposing.set(e.text)}
+        style={{ width: 300 }}
+      />
+      <Text>{`Limited Value [${limited()}]`}</Text>
+      <Text>{`Limited Composing [${limitedComposing()}]`}</Text>
+      <Input
+        testID="limited-area"
+        value={limitedArea()}
+        maxLength={3}
+        multiline
+        onChange={({ value: v }) => limitedArea.set(v)}
+        onCompositionChange={(e) => limitedAreaComposing.set(e.text)}
+        style={{ width: 300, height: 60 }}
+      />
+      <Text>{`Limited Area Value [${limitedArea()}]`}</Text>
+      <Text>{`Limited Area Composing [${limitedAreaComposing()}]`}</Text>
       <View
         testID="row"
         onPress={(e) => {

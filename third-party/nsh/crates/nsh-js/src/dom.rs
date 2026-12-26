@@ -23,12 +23,13 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ffi::{CStr, c_int, c_void},
     ptr,
     rc::Rc,
 };
 
-use nsh_core::{EventKind, NodeId, Op, Tag, decl, platform::Os};
+use nsh_core::{EventKind, NodeId, Op, Tag, decl, platform::Os, reactive::TextBinding};
 use rquickjs::{Ctx, Value, qjs};
 use rustc_hash::FxHashMap;
 
@@ -90,9 +91,13 @@ pub(crate) struct Dom {
     /// removes a dialog in `onOpenChange` or `onCancel`, and the platform reports
     /// `onDismiss` once it has gone (after its animation).
     dismissed: RefCell<Vec<(NodeId, JsValue)>>,
+    /// Transition callbacks of a JS-popped page, not the page or its children.
+    departing: RefCell<Vec<DepartingPage>>,
     /// How many dialog nodes are alive: a removal looks for their
     /// `onDismiss` handlers only when some are.
     dialogs: Cell<usize>,
+    /// Pages with a reactive transition, in the stacks of this surface.
+    page_animations: RefCell<BTreeMap<NodeId, PageAnimation>>,
     /// Whether the user's language is written right to left.
     env_rtl: Cell<bool>,
     /// The tags (bits by `Tag as u32`; 63: the root) text was put in
@@ -101,6 +106,9 @@ pub(crate) struct Dom {
     /// `<Each>` leaves new rows past its first as placeholders, which the
     /// core asks it to render as they come near (`Host::set_lazy_rows`).
     pub(crate) lazy_rows: Cell<bool>,
+    /// The effects that give inputs their `value`, by input, in the order
+    /// they were made: what an edit watches ([`edited`]).
+    texts: RefCell<FxHashMap<NodeId, Vec<TextBinding>>>,
     /// The placeholders of rows not rendered yet and the each objects
     /// whose they are (not owned: a row taken out of its `each`, or the
     /// object's finalizer, takes its entry out).
@@ -115,6 +123,8 @@ pub(crate) struct Dom {
     /// `(...sources) => props` for a [`merge`] with function sources, made
     /// the first time one is merged (owned).
     merge_live: Cell<Option<JsValue>>,
+    /// The atoms of [`ELEMENT_PROPS`] (owned).
+    element_atoms: [qjs::JSAtom; ELEMENT_PROPS.len()],
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +135,22 @@ struct Classes {
     shown: qjs::JSClassID,
     context: qjs::JSClassID,
     template: qjs::JSClassID,
+}
+
+struct DepartingPage {
+    id: NodeId,
+    start: JsValue,
+    end: JsValue,
+}
+
+impl DepartingPage {
+    fn free(self, cx: *mut JsContext) {
+        // SAFETY: owned duplicates, released outside the renderer borrow.
+        unsafe {
+            qjs::JS_FreeValue(cx, self.start);
+            qjs::JS_FreeValue(cx, self.end);
+        }
+    }
 }
 
 struct NodeData {
@@ -154,8 +180,8 @@ struct NodeData {
     /// Has a `panActivation`: becomes the responder when the platform
     /// activates its pan, and is not asked before.
     pan_gated: bool,
-    /// It was given a `selectionMenu`, whose functions go with it.
-    selection_menu: bool,
+    /// It was given a `contextMenu`, whose functions go with it.
+    context_menu: bool,
     /// The keys its platform props (`ios={{…}}`, …) last set, each with
     /// whether a base prop has set the same name since: an unchanged
     /// platform key is skipped only while nothing else wrote over it.
@@ -323,7 +349,7 @@ fn with_atom_str<R>(cx: *mut JsContext, atom: qjs::JSAtom, f: impl FnOnce(&str) 
 }
 
 impl Dom {
-    pub(crate) fn new(raw: *mut JsContext, shared: Rc<Shared>) -> Dom {
+    pub(crate) fn new(raw: *mut JsContext, shared: Rc<Shared>) -> rquickjs::Result<Dom> {
         // SAFETY: registering classes on the context's runtime.
         let classes = unsafe {
             let rt = qjs::JS_GetRuntime(raw);
@@ -340,43 +366,52 @@ impl Dom {
                     call,
                     exotic: ptr::null_mut(),
                 };
-                qjs::JS_NewClass(rt, id, &def);
-                id
+                if qjs::JS_NewClass(rt, id, &def) < 0 {
+                    return Err(rquickjs::Error::Allocation);
+                }
+                Ok(id)
             };
             let classes = Classes {
-                node: class(c"Node", Some(node_finalize), Some(node_mark), None),
-                each: class(c"EachRows", Some(each_finalize), Some(each_mark), None),
+                node: class(c"Node", Some(node_finalize), Some(node_mark), None)?,
+                each: class(c"EachRows", Some(each_finalize), Some(each_mark), None)?,
                 each_handle: class(
                     c"Each",
                     Some(each_handle_finalize),
                     Some(each_handle_mark),
                     Some(each_call),
-                ),
-                shown: class(c"Shown", Some(shown_finalize), Some(shown_mark), None),
+                )?,
+                shown: class(c"Shown", Some(shown_finalize), Some(shown_mark), None)?,
                 template: class(
                     c"Template",
                     Some(template_finalize),
                     Some(template_mark),
                     None,
-                ),
+                )?,
                 context: class(
                     c"Context",
                     Some(context_finalize),
                     Some(context_mark),
                     Some(context_call),
-                ),
+                )?,
             };
             // Calls of a context or `<Each>` handle are function calls.
             qjs::JS_SetClassProto(raw, classes.context, qjs::JS_GetFunctionProto(raw));
             qjs::JS_SetClassProto(raw, classes.each_handle, qjs::JS_GetFunctionProto(raw));
             // A node's methods send commands to its view.
             let proto = qjs::JS_NewObject(raw);
+            if qjs::JS_IsException(proto) {
+                return Err(rquickjs::Error::Exception);
+            }
             for (name, length, ..) in NODE_METHODS {
                 let mut data = [qjs::JS_NewStringLen(
                     raw,
                     name.as_ptr().cast(),
                     name.len() as _,
                 )];
+                if qjs::JS_IsException(data[0]) {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
                 let f = qjs::JS_NewCFunctionData(
                     raw,
                     Some(node_method),
@@ -386,13 +421,20 @@ impl Dom {
                     data.as_mut_ptr(),
                 );
                 qjs::JS_FreeValue(raw, data[0]);
+                if qjs::JS_IsException(f) {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
                 let cname = std::ffi::CString::new(*name).unwrap_or_default();
-                qjs::JS_SetPropertyStr(raw, proto, cname.as_ptr(), f);
+                if qjs::JS_SetPropertyStr(raw, proto, cname.as_ptr(), f) < 0 {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
             }
             qjs::JS_SetClassProto(raw, classes.node, proto);
             classes
         };
-        Dom {
+        Ok(Dom {
             shared,
             classes,
             next_id: Cell::new(2),
@@ -405,13 +447,20 @@ impl Dom {
             env_rtl: Cell::new(false),
             unshown_text: Cell::new(0),
             dismissed: RefCell::new(Vec::new()),
+            departing: RefCell::new(Vec::new()),
             dialogs: Cell::new(0),
+            page_animations: RefCell::new(BTreeMap::new()),
             lazy_rows: Cell::new(false),
+            texts: RefCell::new(FxHashMap::default()),
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
             template_nodes: Cell::new(Vec::new()),
             merge_live: Cell::new(None),
-        }
+            // SAFETY: interns static ASCII names; freed in `free_all`.
+            element_atoms: ELEMENT_PROPS.map(|name| unsafe {
+                qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
+            }),
+        })
     }
 
     /// Frees the values the renderer holds (the state is unregistered).
@@ -421,6 +470,13 @@ impl Dom {
         if let Some(f) = self.merge_live.take() {
             // SAFETY: as above.
             unsafe { qjs::JS_FreeValue(raw, f) };
+        }
+        for atom in std::mem::take(&mut self.element_atoms) {
+            // SAFETY: made in `new`; the null atom it leaves needs no free.
+            unsafe { qjs::JS_FreeAtom(raw, atom) };
+        }
+        for page in self.departing.take() {
+            page.free(raw);
         }
         for (_, v) in self.dismissed.take() {
             // SAFETY: values the renderer owned.
@@ -461,6 +517,20 @@ impl Dom {
             id: ROOT,
             prop: nsh_core::Prop::LayoutDirection(rtl),
         });
+    }
+
+    /// An element update starts: the ops it queues until [`Dom::end_prop_run`]
+    /// are the props it wrote, which [`nsh_core::Core::apply_run`] applies as
+    /// one.
+    pub(crate) fn begin_prop_run(&self) {
+        let queued = self.shared.ops.borrow().len();
+        self.shared.prop_runs.borrow_mut().begin(queued);
+    }
+
+    /// The innermost element update ends.
+    pub(crate) fn end_prop_run(&self) {
+        let queued = self.shared.ops.borrow().len();
+        self.shared.prop_runs.borrow_mut().end(queued);
     }
 
     /// Queues `op`; `Err` (with a thrown error) over the VM's limit.
@@ -737,6 +807,28 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
             "`Video`: captures a PNG frame (at `time` seconds on macOS/iOS/Web, or the currently decoded frame on Windows/Linux/Android) and reports it to `onFrameCapture`."
         ),
     ),
+    (
+        "postBinary",
+        1,
+        decl!("(bytes: Uint8Array): void"),
+        decl!(
+            "`PluginSurface`: sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding."
+        ),
+    ),
+    (
+        "requestPointerLock",
+        0,
+        decl!("(): void"),
+        decl!(
+            "Requests pointer lock on this view so relative mouse deltas are delivered to `onPointerDelta`. Escape always releases lock immediately."
+        ),
+    ),
+    (
+        "exitPointerLock",
+        0,
+        decl!("(): void"),
+        decl!("Releases pointer lock on this view."),
+    ),
 ];
 
 /// A node method: `this` is the node, data the method's name.
@@ -764,6 +856,76 @@ unsafe extern "C" fn node_method(
     let Some(id) = node_id(cx, this) else {
         return throw_type(cx, "nsh: not a node");
     };
+    if name == "requestPointerLock" || name == "exitPointerLock" {
+        let locked = name == "requestPointerLock";
+        return dom(cx)
+            .push(
+                cx,
+                Op::Command {
+                    id,
+                    command: nsh_core::Command::SetPointerLock(locked),
+                },
+            )
+            .err()
+            .unwrap_or(UNDEFINED);
+    }
+    if name == "postMessage" && node_tag(cx, this) == Some(Tag::PluginSurface) {
+        let a0 = arg(argc, argv, 0);
+        let json = unsafe {
+            let js_cx = Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx));
+            let val = Value::from_raw(js_cx, qjs::JS_DupValue(cx, a0));
+            crate::protocol::to_json(&val)
+        };
+        return match json {
+            Ok(data) => dom(cx)
+                .push(
+                    cx,
+                    Op::Command {
+                        id,
+                        command: nsh_core::Command::PluginMessage(data),
+                    },
+                )
+                .err()
+                .unwrap_or(UNDEFINED),
+            Err(rquickjs::Error::Exception) => qjs::JS_EXCEPTION,
+            Err(e) => throw_type(cx, &format!("nsh: postMessage: {e}")),
+        };
+    }
+    if name == "postBinary" {
+        let a0 = arg(argc, argv, 0);
+        let bytes = match crate::web::js::buffer_source_bounded(
+            cx,
+            a0,
+            nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES,
+        ) {
+            None => {
+                return throw_type(
+                    cx,
+                    "nsh: postBinary: expected a Uint8Array, ArrayBufferView, or ArrayBuffer",
+                );
+            }
+            Some(Err(len)) => {
+                return throw_type(
+                    cx,
+                    &format!(
+                        "nsh: postBinary: frame of {len} bytes exceeds limit of {} bytes",
+                        nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES
+                    ),
+                );
+            }
+            Some(Ok(bytes)) => bytes,
+        };
+        return dom(cx)
+            .push(
+                cx,
+                Op::Command {
+                    id,
+                    command: nsh_core::Command::PluginBinary(bytes),
+                },
+            )
+            .err()
+            .unwrap_or(UNDEFINED);
+    }
     if name == "measure" {
         return crate::components::measure(cx, id);
     }
@@ -855,9 +1017,14 @@ unsafe extern "C" fn node_method(
 }
 
 /// Makes the root view's object (after the state is installed).
-pub(crate) fn init(raw: *mut JsContext) {
+pub(crate) fn init(raw: *mut JsContext) -> rquickjs::Result<()> {
     let root = new_node(raw, ROOT, false, None);
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsException(root) } {
+        return Err(rquickjs::Error::Exception);
+    }
     dom(raw).root.set(root);
+    Ok(())
 }
 
 /// A new node object for id `id` (owned).
@@ -873,7 +1040,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         popped: UNDEFINED,
         touch: Vec::new(),
         pan_gated: false,
-        selection_menu: false,
+        context_menu: false,
         platform_keys: Vec::new(),
         retained: Vec::new(),
         parent_ptr: ptr::null_mut(),
@@ -907,7 +1074,45 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
     };
     let index = (id >> 1) as usize;
     d.nodes.borrow_mut().insert(index, data);
+    if tag == Some(Tag::Screen) && reactive::has_owner(cx) {
+        // A page can stay reachable from JS after its route is disposed.
+        let mut id = qjs::JS_NewFloat64(id as f64);
+        // SAFETY: one numeric data value, copied into the cleanup.
+        let cleanup = unsafe { qjs::JS_NewCFunctionData(cx, Some(screen_gone), 0, 0, 1, &mut id) };
+        reactive::add_cleanup(cx, cleanup);
+    }
     obj
+}
+
+unsafe extern "C" fn screen_gone(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    let mut id = 0f64;
+    // SAFETY: new_node supplied the screen id as the sole data value.
+    unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    dom(cx).page_animations.borrow_mut().remove(&(id as NodeId));
+    crate::desktop::clear_screen(cx, id as NodeId);
+    UNDEFINED
+}
+
+unsafe extern "C" fn context_menu_gone(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    let mut id = 0f64;
+    // SAFETY: set_prop supplied the view id as the sole data value.
+    unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::ContextMenu);
+    UNDEFINED
 }
 
 /// Logs `message` with the VM's warnings (once), as a host prop's.
@@ -1053,6 +1258,16 @@ pub(crate) fn push_op(cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
     dom(cx).push(cx, op)
 }
 
+/// An element update starts ([`end_prop_run`] ends it).
+pub(crate) fn begin_prop_run(cx: *mut JsContext) {
+    dom(cx).begin_prop_run();
+}
+
+/// The innermost element update ends: its ops are one run of props.
+pub(crate) fn end_prop_run(cx: *mut JsContext) {
+    dom(cx).end_prop_run();
+}
+
 /// A new host element (owned).
 pub(crate) fn create_element(cx: *mut JsContext, tag: Tag) -> Result<JsValue, JsValue> {
     let id = next_id(cx)?;
@@ -1071,27 +1286,81 @@ pub(crate) fn node_tag(cx: *mut JsContext, v: JsValue) -> Option<Tag> {
     }
 }
 
+struct PageAnimation {
+    /// Identity only. The page's native pop callback keeps the entry alive.
+    entry: usize,
+    /// Weak handle to the memo owned by this page.
+    memo: (u32, u32),
+}
+
+pub(crate) fn bind_page_animation(cx: *mut JsContext, node: JsValue, read: JsValue) {
+    use nsh_core::reactive::{Equals, memo};
+    let id = node_id(cx, node).expect("a screen");
+    let slot = memo(
+        reactive::Js::new(cx),
+        read,
+        UNDEFINED,
+        Equals::Default,
+        false,
+    );
+    // SAFETY: a short borrow of the graph.
+    let generation = unsafe { reactive::graph(cx) }.generation(slot);
+    dom(cx).page_animations.borrow_mut().insert(
+        id,
+        PageAnimation {
+            entry: 0,
+            memo: (slot, generation),
+        },
+    );
+}
+
+/// Bring only this entry's animation up to date. A stack state can be
+/// shown more than once. A getter can run JS, so hold no borrow over it.
+pub(crate) fn update_pop_animation(cx: *mut JsContext, entry: JsValue) {
+    let (first, others) = {
+        let bindings = dom(cx).page_animations.borrow();
+        let mut memos = bindings
+            .values()
+            .filter(|a| a.entry == ptr_of(entry))
+            .map(|a| a.memo);
+        (memos.next(), memos.collect::<Vec<_>>())
+    };
+    for memo in first.into_iter().chain(others) {
+        let slot = reactive::live_owner(cx, memo);
+        if slot != reactive::NONE_OWNER {
+            let value = reactive::untracked_with(cx, || {
+                nsh_core::reactive::read(reactive::Js::new(cx), slot)
+            });
+            // SAFETY: the memo returned a dup.
+            unsafe { qjs::JS_FreeValue(cx, value) };
+        }
+    }
+}
+
 /// Sets screen `v`'s callback for a native pop to `f` (borrowed).
-pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue) {
+pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue, entry: JsValue) {
     let p = node_ptr(cx, v);
     if p.is_null() {
         return;
     }
     // SAFETY: live node data; the node owns a dup; the old one is freed.
     unsafe {
+        if let Some(a) = dom(cx).page_animations.borrow_mut().get_mut(&(*p).id) {
+            a.entry = ptr_of(entry);
+        }
         let old = std::mem::replace(&mut (*p).popped, qjs::JS_DupValue(cx, f));
         qjs::JS_FreeValue(cx, old);
     }
 }
 
-/// Screen `v`'s callback for a native pop (owned), if set.
+/// Take the native pop callback so its route removal won't retain callbacks again.
 pub(crate) fn popped(cx: *mut JsContext, v: JsValue) -> JsValue {
     let p = node_ptr(cx, v);
     if p.is_null() {
         return UNDEFINED;
     }
-    // SAFETY: a dup of what the node owns.
-    unsafe { qjs::JS_DupValue(cx, (*p).popped) }
+    // SAFETY: transfer the live node's owned callback to the caller.
+    unsafe { std::mem::replace(&mut (*p).popped, UNDEFINED) }
 }
 
 /// [`spread`] of `props` onto `node` without the keys `skip`.
@@ -1281,12 +1550,15 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
             d.shared.releases.borrow_mut().push(data.id);
         }
         // Header bar handlers live as long as the page, a
-        // selection menu's as long as its view.
-        if data.tag == Some(Tag::Screen) || data.selection_menu {
+        // context menu's as long as its view.
+        if data.tag == Some(Tag::Screen) || data.context_menu {
             crate::desktop::clear_header_rt(rt, data.id);
         }
         if data.tag == Some(Tag::Modal) {
             d.dialogs.set(d.dialogs.get().saturating_sub(1));
+        }
+        if data.tag == Some(Tag::Input) {
+            d.texts.borrow_mut().remove(&data.id);
         }
     }
     for v in data
@@ -1315,6 +1587,9 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
             qjs::JS_MarkValue(rt, (*cur).object, mark);
             cur = (*cur).next_sibling;
         }
+    }
+    if data.tag == Some(Tag::Screen) || data.context_menu {
+        crate::desktop::mark_header_rt(rt, data.id, mark);
     }
     for &(_, v) in &data.handlers {
         unsafe { qjs::JS_MarkValue(rt, v, mark) };
@@ -1528,6 +1803,10 @@ fn insert_before(
     }
     unsafe { link_before(p, c, before_ptr) };
     if !was_attached {
+        // SAFETY: the parent now owns the attached node.
+        if unsafe { (*c).tag } == Some(Tag::Screen) {
+            forget_transition(cx, child_id);
+        }
         forget_dismissals(cx, child);
     }
     dom(cx).push(
@@ -1613,23 +1892,6 @@ fn part_style(
     }
 }
 
-/// Whether node `target` is `subtree` or a descendant of it.
-pub(crate) fn is_in_subtree(cx: *mut JsContext, subtree: JsValue, target: NodeId) -> bool {
-    let root = node_ptr(cx, subtree);
-    if root.is_null() {
-        return false;
-    }
-    let mut cur = dom(cx).by_id(target);
-    while !cur.is_null() {
-        if ptr::eq(cur, root) {
-            return true;
-        }
-        // SAFETY: live intrusive parent links on the JS thread.
-        cur = unsafe { (*cur).parent_ptr };
-    }
-    false
-}
-
 /// Removes node `child` from `parent` (nothing when it is not a child).
 fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(), JsValue> {
     let parent = content_of(cx, parent, child);
@@ -1642,6 +1904,13 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
         return Ok(());
     }
     let (parent_id, child_id, owned) = unsafe { ((*p).id, (*c).id, (*c).object) };
+    // SAFETY: the parent still owns the child. Only the visible page can
+    // close, and a native dismissal has already taken its pop callback.
+    if unsafe {
+        (*c).tag == Some(Tag::Screen) && (*p).last_child == c && qjs::JS_IsFunction(cx, (*c).popped)
+    } {
+        keep_transition(cx, child_id);
+    }
     unsafe { unlink_node(c) };
     if dom(cx).dialogs.get() > 0 {
         keep_dismissals(cx, child);
@@ -1653,10 +1922,46 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
             child: child_id,
         },
     );
-    let terminated = crate::touch::on_removed(cx, child, pushed.is_ok());
+    let terminated = crate::touch::on_removed(cx, child_id, pushed.is_ok());
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
     pushed.and(terminated)
+}
+
+// A native animation can outlive both the JS route and a QuickJS collection.
+// Keep only its callbacks. As with dialogs, an offscreen removal may never
+// start a transition, so bound the number of outstanding pages.
+fn keep_transition(cx: *mut JsContext, id: NodeId) {
+    let start = handler(cx, id, EventKind::TransitionStart);
+    let end = handler(cx, id, EventKind::TransitionEnd);
+    if start.is_none() && end.is_none() {
+        return;
+    }
+    let evicted = {
+        let mut pages = dom(cx).departing.borrow_mut();
+        pages.push(DepartingPage {
+            id,
+            start: start.unwrap_or(UNDEFINED),
+            end: end.unwrap_or(UNDEFINED),
+        });
+        (pages.len() > MAX_DISMISSED).then(|| pages.remove(0))
+    };
+    if let Some(page) = evicted {
+        page.free(cx);
+    }
+}
+
+pub(crate) fn forget_transition(cx: *mut JsContext, id: NodeId) {
+    let page = {
+        let mut pages = dom(cx).departing.borrow_mut();
+        pages
+            .iter()
+            .position(|p| p.id == id)
+            .map(|i| pages.remove(i))
+    };
+    if let Some(page) = page {
+        page.free(cx);
+    }
 }
 
 /// Hands the `onDismiss` handlers of the dialogs in detached subtree
@@ -2024,7 +2329,9 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "contentStyle"
             | "contentClass"
             | "tooltip"
-            | "selectionMenu"
+            | "dragPreview"
+            | "canDrop"
+            | "contextMenu"
             | "headerLeftItems"
             | "headerRightItems"
             | "panActivation"
@@ -2289,13 +2596,28 @@ fn set_prop(
             };
             return set_prop(cx, content, name, value, prev);
         }
-        "tooltip" if followed(cx, name, value) => return bind_prop_with(cx, node, name, value),
+        "tooltip" | "dragPreview" if followed(cx, name, value) => {
+            return bind_prop_with(cx, node, name, value);
+        }
         _ => {}
     }
-    if name == "selectionMenu" {
+    if name == "contextMenu" {
+        // A bound prop's effect can run again without replacing the menu.
+        // Register once with the owner that made the view instead.
         // SAFETY: live node data.
-        unsafe { (*p).selection_menu = true };
-        return crate::desktop::set_selection_menu(cx, id, value);
+        let had_menu = unsafe { std::mem::replace(&mut (*p).context_menu, true) };
+        if !had_menu {
+            let owner = owner_of_node(cx, id);
+            if owner != reactive::NONE_OWNER {
+                let mut id = qjs::JS_NewFloat64(id as f64);
+                // SAFETY: only the numeric id, never the view, goes into the cleanup.
+                let cleanup = unsafe {
+                    qjs::JS_NewCFunctionData(cx, Some(context_menu_gone), 0, 0, 1, &mut id)
+                };
+                reactive::with_owner(cx, owner, || reactive::add_cleanup(cx, cleanup));
+            }
+        }
+        return crate::desktop::set_context_menu(cx, id, value);
     }
     if name == "headerLeftItems" || name == "headerRightItems" {
         return crate::desktop::set_header_items(cx, id, name == "headerLeftItems", value);
@@ -2354,7 +2676,8 @@ fn set_prop(
         };
     }
     // Native animation nodes these props use (a shader's `uniforms`
-    // hold them inside), and a `tooltip`'s element, stay alive with the view.
+    // hold them inside), and a `tooltip`'s or `dragPreview`'s element, stay
+    // alive with the view.
     if let Some(&key) = [
         "pan",
         "pinch",
@@ -2364,6 +2687,7 @@ fn set_prop(
         "stickyHeaderOffset",
         "uniforms",
         "tooltip",
+        "dragPreview",
     ]
     .iter()
     .find(|k| **k == name)
@@ -2392,6 +2716,9 @@ fn set_prop(
     if let Ok(Some(Op::SetProp { prop, .. })) = &mut decoded {
         // A `blob:` URL's bytes are in this VM: they go with the source.
         crate::web::blob::resolve_image_source(cx, prop);
+        if tag == Some(nsh_core::Tag::Video) {
+            crate::web::blob::resolve_video_source(cx, prop);
+        }
     }
     // A native component's prop that was an animated value and is not any
     // more is unbound first (its new value is sent, not kept for later).
@@ -2417,14 +2744,81 @@ fn set_prop(
     }
 }
 
+/// The props whose value is an element, shown aside from the children.
+/// Reading one builds it (`tooltip={<Tooltip>…</Tooltip>}` is a getter in a
+/// props object), so what reads a whole props object in one effect (a
+/// component's props, a list's, a spread) leaves these to a binding of
+/// their own, as an attribute of a host element has ([`bind_element`]):
+/// read with the others, the element would be built again each time any of
+/// them changed, and a `Tooltip` on screen would go with the one replaced.
+const ELEMENT_PROPS: [&str; 2] = ["tooltip", "dragPreview"];
+
+/// Whether prop `name` is one of [`ELEMENT_PROPS`].
+pub(crate) fn takes_element(name: &str) -> bool {
+    ELEMENT_PROPS.contains(&name)
+}
+
 /// Whether `set_prop` follows `value` (borrowed) of prop `name` with a
-/// bound prop of its own: a `tooltip` given by a function (in a development
-/// bundle a component's element is its hot proxy's memo). That binding goes
-/// when the computation that set the prop runs again, so such a value is
-/// set again on every run, even unchanged.
+/// bound prop of its own: an element prop given by a function (in a
+/// development bundle a component's element is its hot proxy's memo). That
+/// binding goes when the computation that set the prop runs again, so such
+/// a value is set again on every run, even unchanged.
 fn followed(cx: *mut JsContext, name: &str, value: JsValue) -> bool {
     // SAFETY: an inline check of a borrowed value.
-    name == "tooltip" && unsafe { qjs::JS_IsFunction(cx, value) } && node_ptr(cx, value).is_null()
+    takes_element(name) && unsafe { qjs::JS_IsFunction(cx, value) } && node_ptr(cx, value).is_null()
+}
+
+/// Has element prop `name` of `node` follow `props[name]` (all borrowed;
+/// `props` may be a function giving them, a spread's) in a render effect of
+/// its own, which owns the element read. The effect is the view's owner's,
+/// not the running one's: that one runs again for the other props, which
+/// must leave the element as it is.
+fn bind_element(
+    cx: *mut JsContext,
+    node: JsValue,
+    name: &str,
+    props: JsValue,
+) -> Result<(), JsValue> {
+    let owner = node_id(cx, node).map_or(reactive::NONE_OWNER, |id| owner_of_node(cx, id));
+    let get = prop_reader(cx, props, name);
+    let r = reactive::with_owner(cx, owner, || bind_prop_with(cx, node, name, get));
+    // SAFETY: ours; the effect keeps a dup.
+    unsafe { qjs::JS_FreeValue(cx, get) };
+    r
+}
+
+/// [`bind_element`] once for an effect that keeps the values it set in an
+/// array (`prev`): the first time `props` have the prop (they may gain it
+/// later: `{...props()}`), `prev[at]` telling the later runs. Nothing is
+/// made for props without one.
+pub(crate) fn bind_element_once(
+    cx: *mut JsContext,
+    node: JsValue,
+    props: JsValue,
+    (name, atom): (&str, qjs::JSAtom),
+    prev: JsValue,
+    at: u32,
+) -> Result<(), JsValue> {
+    // SAFETY: an array of ours, which has `undefined` or `true` here (neither
+    // is freed); a check of live props.
+    unsafe {
+        if qjs::JS_IsBool(qjs::JS_GetPropertyUint32(cx, prev, at)) {
+            return Ok(());
+        }
+        let has = qjs::JS_HasProperty(cx, props, atom);
+        if has < 0 {
+            return Err(qjs::JS_EXCEPTION);
+        }
+        // Set without one too: with a hole here the array would no longer be
+        // a fast one for QuickJS, and every other prop's value slower to
+        // reach.
+        let bound = if has > 0 { qjs::JS_TRUE } else { UNDEFINED };
+        qjs::JS_SetPropertyUint32(cx, prev, at, bound);
+        if has == 0 {
+            return Ok(());
+        }
+    }
+    bind_element(cx, node, name, props)
 }
 
 /// Sets the handler of `event` on node `p` to `value` (borrowed; not a
@@ -2541,6 +2935,25 @@ pub(crate) fn pan_gated(cx: *mut JsContext, id: NodeId) -> bool {
     let p = dom(cx).by_id(id);
     // SAFETY: live node data.
     !p.is_null() && unsafe { (*p).pan_gated }
+}
+
+/// The closest of node `id` and its ancestors that `is` accepts.
+pub(crate) fn closest(
+    cx: *mut JsContext,
+    id: NodeId,
+    is: impl Fn(NodeId) -> bool,
+) -> Option<NodeId> {
+    let mut at = dom(cx).by_id(id);
+    while !at.is_null() {
+        // SAFETY: live node data; `parent_ptr` points to a live parent or null.
+        unsafe {
+            if is((*at).id) {
+                return Some((*at).id);
+            }
+            at = (*at).parent_ptr;
+        }
+    }
+    None
 }
 
 /// Whether `node` is `of` or an ancestor of it.
@@ -2757,9 +3170,96 @@ unsafe extern "C" fn bind_prop(
     // SAFETY: the function keeps dups of `data`.
     let func =
         unsafe { qjs::JS_NewCFunctionData(cx, Some(bind_prop_run), 1, 0, 3, data.as_mut_ptr()) };
-    let r = reactive::render_effect(cx, func);
-    unsafe { qjs::JS_FreeValue(cx, r) };
+    let effect = reactive::render_effect_node(cx, func);
+    if let Some(input) = input_id(cx, data[0])
+        && with_str(cx, data[1], |name| name == "value") == Some(true)
+    {
+        keep_text(cx, input, text_binding(cx, effect), false);
+    }
     reactive::finish_value(cx, UNDEFINED)
+}
+
+/// The id of `node` (borrowed) when it is an `<Input>`.
+#[inline]
+fn input_id(cx: *mut JsContext, node: JsValue) -> Option<NodeId> {
+    let p = node_ptr(cx, node);
+    // SAFETY: a live node's data, read briefly.
+    (!p.is_null() && unsafe { (*p).tag } == Some(Tag::Input)).then(|| unsafe { (*p).id })
+}
+
+/// Effect `effect` as what gives a text: its runs return the text.
+pub(crate) fn text_binding(cx: *mut JsContext, effect: u32) -> TextBinding {
+    // SAFETY: a short borrow of the graph.
+    let generation = unsafe { reactive::graph(cx) }.generation(effect);
+    TextBinding {
+        id: effect,
+        generation,
+    }
+}
+
+/// `binding` gives input `input` its `value`, in place of the one that went
+/// with a run of a spread, if any ([`spread_text`]); `same` when it gave the
+/// text that one gave.
+fn keep_text(cx: *mut JsContext, input: NodeId, binding: TextBinding, same: bool) {
+    // SAFETY: a short borrow of the graph.
+    let graph = unsafe { reactive::graph(cx) };
+    let mut texts = dom(cx).texts.borrow_mut();
+    let bindings = texts.entry(input).or_default();
+    bindings.retain(|binding| graph.is_bound(*binding));
+    bindings.push(binding);
+    graph.rebound(input, binding, same);
+}
+
+/// The user typed into input `id`: from here on, its own handler first, a
+/// write of what its `value` reads, if it is bound, puts it back to that
+/// `value`, one that changes nothing too.
+pub(crate) fn edited(cx: *mut JsContext, id: NodeId) {
+    if let Some(bindings) = dom(cx).texts.borrow().get(&id) {
+        watch_texts(cx, id, bindings);
+    }
+}
+
+/// From here on, a write of what one of `bindings` reads gives node `id` its
+/// text again ([`rewrite_texts`]), whether it changes the text or not
+/// ([`nsh_core::reactive::Graph::edited`]).
+pub(crate) fn watch_texts(cx: *mut JsContext, id: NodeId, bindings: &[TextBinding]) {
+    // SAFETY: a short borrow of the graph.
+    unsafe { reactive::graph(cx) }.edited(id, bindings);
+    dom(cx).shared.watches_texts.set(true);
+}
+
+/// Sends the texts [`watch_texts`] watches again, where what they read was
+/// written since and left them as they were: their effects had nothing to
+/// send. The core compares an input's with what was typed. Whether some are
+/// still watched.
+pub(crate) fn rewrite_texts(cx: *mut JsContext) -> Result<bool, JsValue> {
+    // SAFETY: a short borrow of the graph.
+    let rewritten = unsafe { reactive::graph(cx) }.take_rewritten();
+    let mut result = Ok(());
+    for (id, binding) in rewritten {
+        let p = dom(cx).by_id(id);
+        if p.is_null() {
+            continue;
+        }
+        // SAFETY: a live node's object and the value its live effect holds,
+        // each kept by a dup for the call; what is made is freed.
+        let set = unsafe {
+            let node = qjs::JS_DupValue(cx, (*p).object);
+            let value = qjs::JS_DupValue(cx, *reactive::graph(cx).value(binding.id));
+            let set = if (*p).tag != Some(Tag::Input) {
+                // The host of a Rust component, which has it as a prop.
+                crate::components::rewrite_prop(cx, id, node, binding.id, value)
+            } else {
+                set_prop(cx, node, "value", value, UNDEFINED)
+            };
+            qjs::JS_FreeValue(cx, value);
+            qjs::JS_FreeValue(cx, node);
+            set
+        };
+        result = result.and(set);
+    }
+    // SAFETY: as above.
+    result.map(|()| unsafe { reactive::graph(cx) }.has_edits())
 }
 
 /// A run of a bound prop: `prev` in, the new value out (kept by the graph).
@@ -2801,18 +3301,28 @@ unsafe extern "C" fn bind_prop_run(
     }
 }
 
-/// `spread(node, props)`: every prop of `props` (an object, possibly with
-/// getters), followed.
+/// `spread(node, props, skip?)`: every prop of `props` (an object, possibly
+/// with getters), followed; but `children`, which the element's own children
+/// render, and those `skip` (an object) has as keys, which attributes written
+/// after the spread set (the compiler passes them). One effect follows them
+/// all, but an element ([`ELEMENT_PROPS`]), which gets its own.
 unsafe extern "C" fn spread(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1)];
-    // SAFETY: the function keeps dups of `data`.
-    let func =
-        unsafe { qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr()) };
+    let skip = arg(argc, argv, 2);
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), skip];
+    // SAFETY: the function keeps dups of `data`; [`spread_run`] reads the
+    // third value only with magic 1.
+    let func = unsafe {
+        if qjs::JS_IsObject(skip) {
+            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr())
+        } else {
+            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr())
+        }
+    };
     let r = reactive::render_effect(cx, func);
     unsafe { qjs::JS_FreeValue(cx, r) };
     reactive::finish_value(cx, UNDEFINED)
@@ -2846,7 +3356,7 @@ unsafe extern "C" fn spread_run(
         };
         // A third value: the keys to leave out ([`skip_set`]).
         let skip = if magic == 1 { Some(*data.add(2)) } else { None };
-        let next = spread_props(cx, node, props, called, skip, arg(argc, argv, 0));
+        let next = spread_props(cx, node, source, props, called, skip, arg(argc, argv, 0));
         if called {
             qjs::JS_FreeValue(cx, props);
         }
@@ -2854,9 +3364,11 @@ unsafe extern "C" fn spread_run(
     }
 }
 
-/// Sets `props`' (borrowed; what a function gave when `called`) values on
-/// `node` that differ from `prev`'s, and unsets those `prev` had that the
-/// props no longer have; returns the new values (an object).
+/// Sets `props`' (borrowed; what the function `source` gave when `called`,
+/// else `source`) values on `node` that differ from `prev`'s, and unsets
+/// those `prev` had that the props no longer have; returns the new values
+/// (an object). An element prop bound on its own has `node` itself there,
+/// which no source gives as its own.
 ///
 /// # Safety
 ///
@@ -2864,6 +3376,7 @@ unsafe extern "C" fn spread_run(
 unsafe fn spread_props(
     cx: *mut JsContext,
     node: JsValue,
+    source: JsValue,
     props: JsValue,
     called: bool,
     skip: Option<JsValue>,
@@ -2898,18 +3411,68 @@ unsafe fn spread_props(
             qjs::JS_FreeValue(cx, next);
             return qjs::JS_EXCEPTION;
         }
+        // `children` is never read: a getter that builds the content, which
+        // the element's own children or the component render (a read here
+        // would build it once more on every run, and make this effect track
+        // it).
+        let children = qjs::JS_NewAtom(cx, c"children".as_ptr());
+        let input = input_id(cx, node).map(|id| (id, qjs::JS_NewAtom(cx, c"value".as_ptr())));
+        let elements = dom(cx).element_atoms;
+        // The element props first left to a binding in this run. Bound at its
+        // end, once nothing can fail any more (a failed run's values are
+        // dropped, and the next one would bind them again) and what the
+        // previous run set there itself is unset (a binding takes it that
+        // nothing is).
+        let mut unbound = [false; ELEMENT_PROPS.len()];
         let mut failed = None;
         for i in 0..len as usize {
             let atom = (*tab.add(i)).atom;
-            // Left-out keys are never read: `children` is a getter that
-            // builds the content, which the component renders itself (and a
-            // read here would also make this effect track the content).
-            // Looked up by atom in an object of ours with plain values: the
-            // lookup cannot throw.
+            if atom == children {
+                continue;
+            }
+            // Nor are left-out keys. Looked up by atom in an object of ours
+            // with plain values: the lookup cannot throw.
             if let Some(skip) = skip
                 && qjs::JS_GetOwnProperty(cx, ptr::null_mut(), skip, atom) > 0
             {
                 continue;
+            }
+            if let Some((input, value)) = input
+                && atom == value
+            {
+                if let Err(e) = spread_text(cx, node, input, props, prev, next) {
+                    failed = Some(e);
+                    break;
+                }
+                continue;
+            }
+            // An element is left to a binding of its own. Not one a function
+            // gives as a plain value: that is of this call of it, as the
+            // handlers beside it are, and the binding would call it again.
+            if let Some(element) = elements.iter().position(|&a| a == atom) {
+                if is_marked(cx, prev, atom, node) {
+                    if qjs::JS_SetProperty(cx, next, atom, qjs::JS_DupValue(cx, node)) < 0 {
+                        failed = Some(qjs::JS_EXCEPTION);
+                        break;
+                    }
+                    continue;
+                }
+                let own = if called {
+                    is_getter(cx, props, atom)
+                } else {
+                    Ok(true)
+                };
+                match own {
+                    Ok(true) => {
+                        unbound[element] = true;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
             }
             let v = qjs::JS_GetProperty(cx, props, atom);
             if qjs::JS_IsException(v) {
@@ -2954,6 +3517,10 @@ unsafe fn spread_props(
                 break;
             }
         }
+        qjs::JS_FreeAtom(cx, children);
+        if let Some((_, value)) = input {
+            qjs::JS_FreeAtom(cx, value);
+        }
         qjs::JS_FreePropertyEnum(cx, tab, len);
         // What a function or a Proxy gives can lose keys between runs (an
         // object's keys stay): those it no longer has are unset.
@@ -2962,6 +3529,16 @@ unsafe fn spread_props(
             && let Err(e) = unset_gone(cx, node, prev, next)
         {
             failed = Some(e);
+        }
+        for (i, name) in ELEMENT_PROPS.iter().enumerate() {
+            if !unbound[i] || failed.is_some() {
+                continue;
+            }
+            if qjs::JS_SetProperty(cx, next, elements[i], qjs::JS_DupValue(cx, node)) < 0 {
+                failed = Some(qjs::JS_EXCEPTION);
+            } else if let Err(e) = bind_element(cx, node, name, source) {
+                failed = Some(e);
+            }
         }
         match failed {
             Some(e) => {
@@ -2973,8 +3550,148 @@ unsafe fn spread_props(
     }
 }
 
+/// The `value` of `props` (borrowed), the text of input `input` (`node`), for
+/// a run of a spread that had `prev`'s values (an object of ours, or nothing)
+/// and gives `next`'s (ours). An effect of its own follows it, as it follows
+/// one written as an attribute: what the other props read has no part in the
+/// text, which goes over what the user types when what it reads is written
+/// ([`edited`]). The effect goes with the run, so the text it gave last is
+/// kept in `next`, for the next run to compare.
+///
+/// # Safety
+///
+/// Live values.
+unsafe fn spread_text(
+    cx: *mut JsContext,
+    node: JsValue,
+    input: NodeId,
+    props: JsValue,
+    prev: JsValue,
+    next: JsValue,
+) -> Result<(), JsValue> {
+    // SAFETY: per the contract; `prev` and `next` hold plain values, so
+    // reading them cannot throw; what is read is freed or taken, and the
+    // function keeps dups of `data`.
+    unsafe {
+        let last = if qjs::JS_IsObject(prev) {
+            qjs::JS_GetPropertyStr(cx, prev, c"value".as_ptr())
+        } else {
+            UNDEFINED
+        };
+        if qjs::JS_SetPropertyStr(cx, next, c"value".as_ptr(), qjs::JS_DupValue(cx, last)) < 0 {
+            qjs::JS_FreeValue(cx, last);
+            return Err(qjs::JS_EXCEPTION);
+        }
+        let mut data = [node, props, next];
+        let func = qjs::JS_NewCFunctionData(cx, Some(spread_text_run), 1, 0, 3, data.as_mut_ptr());
+        let effect = reactive::render_effect_node(cx, func);
+        let text = qjs::JS_GetPropertyStr(cx, next, c"value".as_ptr());
+        let same = qjs::JS_IsStrictEqual(cx, last, text);
+        qjs::JS_FreeValue(cx, text);
+        qjs::JS_FreeValue(cx, last);
+        keep_text(cx, input, text_binding(cx, effect), same);
+        Ok(())
+    }
+}
+
+/// A run of [`spread_text`]'s effect: the text out (kept by the graph).
+unsafe extern "C" fn spread_text_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: three data values (`spread_text`); every value got is freed or
+    // taken.
+    unsafe {
+        let (node, props, next) = (*data, *data.add(1), *data.add(2));
+        let text = qjs::JS_GetPropertyStr(cx, props, c"value".as_ptr());
+        if qjs::JS_IsException(text) {
+            return text;
+        }
+        let last = qjs::JS_GetPropertyStr(cx, next, c"value".as_ptr());
+        let set = if qjs::JS_IsStrictEqual(cx, last, text) {
+            Ok(())
+        } else {
+            set_prop(cx, node, "value", text, last)
+        };
+        qjs::JS_FreeValue(cx, last);
+        let kept = set.and_then(|()| {
+            let kept =
+                qjs::JS_SetPropertyStr(cx, next, c"value".as_ptr(), qjs::JS_DupValue(cx, text));
+            if kept < 0 {
+                Err(qjs::JS_EXCEPTION)
+            } else {
+                Ok(())
+            }
+        });
+        match kept {
+            Ok(()) => text,
+            Err(e) => {
+                qjs::JS_FreeValue(cx, text);
+                e
+            }
+        }
+    }
+}
+
+/// Whether `kept` (a spread's values, ours, or nothing) has `node` itself
+/// for prop `atom`: the mark of an element prop bound on its own.
+///
+/// # Safety
+///
+/// Live values and atom.
+unsafe fn is_marked(cx: *mut JsContext, kept: JsValue, atom: qjs::JSAtom, node: JsValue) -> bool {
+    // SAFETY: per the contract; what is read is freed.
+    unsafe {
+        if !qjs::JS_IsObject(kept) {
+            return false;
+        }
+        let v = qjs::JS_GetProperty(cx, kept, atom);
+        let marked = qjs::JS_IsStrictEqual(cx, v, node);
+        qjs::JS_FreeValue(cx, v);
+        marked
+    }
+}
+
+/// Whether `props` (borrowed, an object) have `atom` as a getter of their
+/// own; `Err` (an exception pending) when a Proxy's trap threw.
+///
+/// # Safety
+///
+/// Live values and atom.
+unsafe fn is_getter(
+    cx: *mut JsContext,
+    props: JsValue,
+    atom: qjs::JSAtom,
+) -> Result<bool, JsValue> {
+    // SAFETY: per the contract; descriptor values are freed.
+    unsafe {
+        let mut desc = qjs::JSPropertyDescriptor {
+            flags: 0,
+            value: UNDEFINED,
+            getter: UNDEFINED,
+            setter: UNDEFINED,
+        };
+        // Below zero the descriptor was not filled in: nothing to free.
+        match qjs::JS_GetOwnProperty(cx, &mut desc, props, atom) {
+            r if r < 0 => return Err(qjs::JS_EXCEPTION),
+            0 => return Ok(false),
+            _ => {}
+        }
+        qjs::JS_FreeValue(cx, desc.value);
+        qjs::JS_FreeValue(cx, desc.getter);
+        qjs::JS_FreeValue(cx, desc.setter);
+        Ok(desc.flags & ACCESSOR != 0)
+    }
+}
+
 /// Unsets on `node` the props a spread's previous run set (`prev`, an
-/// object of ours, or nothing) that its new run (`next`, ours) did not.
+/// object of ours, or nothing) that its new run (`next`, ours) did not. An
+/// element prop bound on its own stays bound: its binding reads that it is
+/// gone.
 ///
 /// # Safety
 ///
@@ -3010,7 +3727,11 @@ unsafe fn unset_gone(
                 continue;
             }
             let old = qjs::JS_GetProperty(cx, prev, atom);
-            if !qjs::JS_IsUndefined(old) {
+            if qjs::JS_IsStrictEqual(cx, old, node) {
+                if qjs::JS_SetProperty(cx, next, atom, qjs::JS_DupValue(cx, old)) < 0 {
+                    r = Err(qjs::JS_EXCEPTION);
+                }
+            } else if !qjs::JS_IsUndefined(old) {
                 r = with_atom_str(cx, atom, |name| set_prop(cx, node, name, UNDEFINED, old))
                     .unwrap_or(Err(qjs::JS_EXCEPTION));
             }
@@ -3309,6 +4030,9 @@ fn new_shown(cx: *mut JsContext) -> JsValue {
     // SAFETY: a registered class owning its boxed data.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.shown as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
         qjs::JS_SetOpaque(
             obj,
             Box::into_raw(Box::new(ShownData { nodes: Vec::new() })) as *mut c_void,
@@ -3415,7 +4139,8 @@ fn insert_effect(
 /// The insert of an array holding functions (`items`, borrowed): each
 /// function gets a memo of its own, so a change in one runs only that one
 /// and the others' nodes stay (not made again), and one render effect
-/// shows them all.
+/// shows them all. A function alone in it is inserted as it would be
+/// outside an array ([`insert_run`]).
 fn insert_items(
     cx: *mut JsContext,
     parent: JsValue,
@@ -3423,6 +4148,11 @@ fn insert_items(
     items: JsValue,
     shown: JsValue,
 ) -> Result<(), JsValue> {
+    if let Some(func) = lone_function(cx, items) {
+        let r = insert_effect(cx, insert_run, [parent, marker, func, shown]);
+        unsafe { qjs::JS_FreeValue(cx, func) };
+        return r;
+    }
     let memos = memoize_run(cx, items);
     let r = insert_effect(
         cx,
@@ -3433,6 +4163,37 @@ fn insert_items(
         unsafe { qjs::JS_FreeValue(cx, memos) };
     }
     r
+}
+
+/// The function (owned) that is all array `items` holds, in arrays of its
+/// own or not: what a component gives that shows only its children
+/// (`<>{props.children}</>`). The effect of an array would call the
+/// functions of an array it gives itself, and so make them all again when
+/// any one changes. Not an `<Each>`, whose rows the array's effect shows.
+fn lone_function(cx: *mut JsContext, items: JsValue) -> Option<JsValue> {
+    // SAFETY: reads of live values; `at` is owned.
+    unsafe {
+        let mut at = qjs::JS_DupValue(cx, items);
+        for _ in 0..=MAX_DEPTH {
+            if qjs::JS_IsFunction(cx, at)
+                && node_ptr(cx, at).is_null()
+                && each_handle(cx, at).is_null()
+            {
+                return Some(at);
+            }
+            let mut len: i64 = 0;
+            if !qjs::JS_IsArray(at) || qjs::JS_GetLength(cx, at, &mut len) != 0 || len != 1 {
+                break;
+            }
+            let only = qjs::JS_GetPropertyUint32(cx, at, 0);
+            qjs::JS_FreeValue(cx, at);
+            at = only;
+        }
+        qjs::JS_FreeValue(cx, at);
+        // What reading it threw, if anything: rendering it reports that.
+        qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+    }
+    None
 }
 
 /// Whether `v` is a function that [`memoize_run`] should wrap in an
@@ -3454,32 +4215,74 @@ fn needs_item_memo(cx: *mut JsContext, v: JsValue) -> bool {
 /// For an array of children holding functions, a copy with a memo for each
 /// function (owned), made under the running owner; `None` otherwise.
 fn memoize_run(cx: *mut JsContext, value: JsValue) -> Option<JsValue> {
-    // SAFETY: reads of a live value.
+    // One function has no sibling to keep: what shows the array calls it.
+    memoize_items(cx, value, 2)
+}
+
+/// [`memoize_run`] of an array of at least `min` items. The functions of
+/// the arrays in it (a component that returns a fragment gives one) get
+/// memos too: one effect shows them all, so a function left as it is there
+/// would run again, and make its nodes again, when any other one changes.
+fn memoize_items(cx: *mut JsContext, value: JsValue, min: usize) -> Option<JsValue> {
+    match memoize_within(cx, value, min, 0, &mut { MAX_ARRAY_ITEMS }) {
+        Ok(memos) => memos,
+        Err(()) => {
+            // Left as it is, and rendering it reports the error.
+            // SAFETY: frees the pending exception, if any.
+            unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+            None
+        }
+    }
+}
+
+/// [`memoize_items`] with `budget` array items left to read; `Err` when the
+/// arrays are too long or too deep to render.
+fn memoize_within(
+    cx: *mut JsContext,
+    value: JsValue,
+    min: usize,
+    depth: u32,
+    budget: &mut u32,
+) -> Result<Option<JsValue>, ()> {
+    // SAFETY: a type check of a live value.
     if unsafe { !qjs::JS_IsArray(value) } {
-        return None;
+        return Ok(None);
     }
-    let Some(items) = array_items(cx, value) else {
-        // Too long: left as it is, and rendering it reports the error.
-        // SAFETY: frees the pending exception.
-        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
-        return None;
-    };
-    let functions = items.iter().filter(|&&v| needs_item_memo(cx, v)).count();
-    if items.len() < 2 || functions == 0 {
-        free_values(cx, items);
-        return None;
+    if depth > MAX_DEPTH {
+        return Err(());
     }
-    let items = items
-        .into_iter()
-        .map(|v| {
-            if needs_item_memo(cx, v) {
-                item_memo(cx, v)
-            } else {
-                v
+    let mut items = array_items_within(cx, value, budget).ok_or(())?;
+    // Beside another item, a function in an array has a sibling even when it
+    // is alone there.
+    let min = if items.len() > 1 { 1 } else { min };
+    let mut changed = false;
+    for i in 0..items.len() {
+        let v = items[i];
+        // SAFETY: a type check of a live value.
+        if unsafe { qjs::JS_IsArray(v) } {
+            match memoize_within(cx, v, min, depth + 1, budget) {
+                Ok(Some(memos)) => {
+                    items[i] = memos;
+                    // SAFETY: the copy holds what it needs of `v`.
+                    unsafe { qjs::JS_FreeValue(cx, v) };
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    free_values(cx, items);
+                    return Err(());
+                }
             }
-        })
-        .collect();
-    Some(new_array(cx, items))
+        } else if items.len() >= min && needs_item_memo(cx, v) {
+            items[i] = item_memo(cx, v);
+            changed = true;
+        }
+    }
+    if !changed {
+        free_values(cx, items);
+        return Ok(None);
+    }
+    Ok(Some(new_array(cx, items)))
 }
 
 /// A memo of `func` (owned), one function of an array of children, made
@@ -3522,11 +4325,12 @@ unsafe extern "C" fn item_run(
     // branch of its own, `{cond ? a : b}{props.children}`): each gets a memo
     // too, as `insert_run` gives them, or the array's effect would call
     // them all, and make their nodes again, when any one of them changes.
+    // Even a lone one: this memo's own siblings are shown by that effect.
     // Not the outputs of an `<Each>`'s rows: the rows own memos of the
     // functions they render (`own_row_output`), which the effect reads.
     if unsafe { qjs::JS_IsArray(r) }
         && each_handle(cx, unsafe { *data }).is_null()
-        && let Some(memos) = memoize_run(cx, r)
+        && let Some(memos) = memoize_items(cx, r, 1)
     {
         // SAFETY: the copy holds what it needs of `r`.
         unsafe { qjs::JS_FreeValue(cx, r) };
@@ -3554,12 +4358,21 @@ unsafe extern "C" fn insert(
 /// `None` (an exception pending) when its length throws or is longer than
 /// [`MAX_ARRAY_ITEMS`].
 fn array_items(cx: *mut JsContext, array: JsValue) -> Option<Vec<JsValue>> {
+    array_items_within(cx, array, &mut { MAX_ARRAY_ITEMS })
+}
+
+/// [`array_items`] with `budget` array items left to read.
+fn array_items_within(
+    cx: *mut JsContext,
+    array: JsValue,
+    budget: &mut u32,
+) -> Option<Vec<JsValue>> {
     // SAFETY: a type check of a live value.
     if unsafe { !qjs::JS_IsArray(array) } {
         return Some(Vec::new());
     }
     // The length is read once: a proxy's could change between reads.
-    let len = take_len(cx, array, &mut { MAX_ARRAY_ITEMS })?;
+    let len = take_len(cx, array, budget)?;
     // SAFETY: reads of a live array.
     Some(
         (0..len)
@@ -4120,9 +4933,9 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
     let make = match state.merge_live.get() {
         Some(made) => made,
         None => {
-            const SOURCE: &str = "(...sources) => {\n\
+            const SOURCE: &str = "(call) => (...sources) => {\n\
                 const own = Object.prototype.propertyIsEnumerable;\n\
-                const read = (source) => { const value = typeof source === \"function\" ? source() : source; return value !== null && typeof value === \"object\" ? value : undefined; };\n\
+                const read = (source) => { const value = typeof source === \"function\" ? call(source) : source; return value !== null && typeof value === \"object\" ? value : undefined; };\n\
                 const find = (key) => { for (let i = sources.length - 1; i >= 0; i--) { const value = read(sources[i]); if (value !== undefined && own.call(value, key)) return value; } };\n\
                 const get = (key) => { const value = find(key); return value === undefined ? undefined : value[key]; };\n\
                 return new Proxy(Object.create(null), {\n\
@@ -4146,6 +4959,18 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
             if unsafe { qjs::JS_IsException(f) } {
                 return f;
             }
+            let mut call = [reactive::new_function(cx, c"", call_source, 1)];
+            // SAFETY: a borrowed argument; both functions are ours.
+            let f = unsafe {
+                let make = qjs::JS_Call(cx, f, UNDEFINED, 1, call.as_mut_ptr());
+                qjs::JS_FreeValue(cx, call[0]);
+                qjs::JS_FreeValue(cx, f);
+                make
+            };
+            // SAFETY: an inline tag check.
+            if unsafe { qjs::JS_IsException(f) } {
+                return f;
+            }
             state.merge_live.set(Some(f));
             f
         }
@@ -4154,6 +4979,27 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
     // owned.
     unsafe { qjs::JS_Call(cx, make, UNDEFINED, argc, argv) }
 }
+
+/// `source()`, the object of props a source of [`merge_live`]'s gives, for
+/// the one that is read.
+unsafe extern "C" fn call_source(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let source = arg(argc, argv, 0);
+    // SAFETY: a borrowed function, called with nothing.
+    reactive::shared_reads_with(cx, || unsafe {
+        qjs::JS_Call(cx, source, UNDEFINED, 0, ptr::null_mut())
+    })
+}
+
+/// The flags of an accessor's descriptor. A Proxy's (its
+/// `getOwnPropertyDescriptor` trap's, as [`merge_live`]'s props give) marks
+/// one with the `HAS_GET` / `HAS_SET` flags of a definition, not `GETSET`.
+const ACCESSOR: c_int =
+    (qjs::JS_PROP_GETSET | qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET) as c_int;
 
 /// Defines `source`'s own property `atom` on `target` as it is: a getter
 /// stays a getter (props keep following what they read). A property gone
@@ -4183,11 +5029,7 @@ unsafe fn copy_property(
             0 => return Ok(()),
             _ => {}
         }
-        // A Proxy's descriptor (its `getOwnPropertyDescriptor` trap's, as
-        // `merge_live`'s props give) marks an accessor with the `HAS_GET` /
-        // `HAS_SET` flags of a definition, not `GETSET`.
-        let accessor = (qjs::JS_PROP_GETSET | qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET) as c_int;
-        let flags = if desc.flags & accessor != 0 {
+        let flags = if desc.flags & ACCESSOR != 0 {
             qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET
         } else {
             qjs::JS_PROP_HAS_VALUE | qjs::JS_PROP_HAS_WRITABLE | qjs::JS_PROP_WRITABLE
@@ -4315,12 +5157,34 @@ unsafe extern "C" fn cond(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: dups the memos and functions own.
-    let when = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let args = [arg(argc, argv, 0), arg(argc, argv, 1), arg(argc, argv, 2)];
+    cond_with(cx, args, false)
+}
+
+/// [`cond`] of `[when, then, otherwise]` (borrowed). `tracked`: the
+/// branches are readers of props ([`prop_reader`]), whose getters hold the
+/// app's expression as written, so a branch is made again when what that
+/// expression reads changes. The compiler's branches are untracked: it
+/// gives an expression in one a function of its own.
+fn cond_with(cx: *mut JsContext, args: [JsValue; 3], tracked: bool) -> JsValue {
+    let [when, then, otherwise] = args;
+    // SAFETY: a dup the memo owns.
+    let when = unsafe { qjs::JS_DupValue(cx, when) };
     let condition = reactive::memo(cx, when, true);
-    let mut data = [condition, arg(argc, argv, 1), arg(argc, argv, 2)];
-    let func = unsafe { qjs::JS_NewCFunctionData(cx, Some(cond_run), 0, 0, 3, data.as_mut_ptr()) };
-    unsafe { qjs::JS_FreeValue(cx, condition) };
+    let mut data = [condition, then, otherwise];
+    // SAFETY: the function keeps dups of `data`; `condition` is ours.
+    let func = unsafe {
+        let f = qjs::JS_NewCFunctionData(
+            cx,
+            Some(cond_run),
+            0,
+            c_int::from(tracked),
+            3,
+            data.as_mut_ptr(),
+        );
+        qjs::JS_FreeValue(cx, condition);
+        f
+    };
     let branch = reactive::memo(cx, func, false);
     reactive::finish_value(cx, branch)
 }
@@ -4328,9 +5192,7 @@ unsafe extern "C" fn cond(
 /// `cond(when, then)` (borrowed values): `then()` while `when()` is truthy,
 /// nothing otherwise (owned; an exception value when it throws).
 pub(crate) fn cond_value(cx: *mut JsContext, when: JsValue, then: JsValue) -> JsValue {
-    let mut args = [when, then, UNDEFINED];
-    // SAFETY: borrowed arguments, as `cond` takes them.
-    unsafe { cond(cx, UNDEFINED, 3, args.as_mut_ptr()) }
+    cond_with(cx, [when, then, UNDEFINED], false)
 }
 
 unsafe extern "C" fn cond_run(
@@ -4338,10 +5200,10 @@ unsafe extern "C" fn cond_run(
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
-    _magic: c_int,
+    tracked: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values (`cond`).
+    // SAFETY: three data values (`cond_with`).
     let (condition, then, otherwise) = unsafe { (*data, *data.add(1), *data.add(2)) };
     let c = unsafe { qjs::JS_Call(cx, condition, UNDEFINED, 0, ptr::null_mut()) };
     if unsafe { qjs::JS_IsException(c) } {
@@ -4353,9 +5215,13 @@ unsafe extern "C" fn cond_run(
     if !unsafe { qjs::JS_IsFunction(cx, branch) } {
         return UNDEFINED;
     }
-    reactive::untracked_with(cx, || unsafe {
-        qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut())
-    })
+    // SAFETY: a live function, kept by this one's data.
+    let render = || unsafe { qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut()) };
+    if tracked != 0 {
+        render()
+    } else {
+        reactive::untracked_with(cx, render)
+    }
 }
 
 /// A key rows are matched by: objects by identity, primitives by value.
@@ -4733,9 +5599,17 @@ pub(crate) unsafe extern "C" fn each(
     argv: *mut JsValue,
 ) -> JsValue {
     let version = reactive::new_signal(cx, qjs::JS_NewFloat64(0.0));
+    if unsafe { qjs::JS_IsException(version) } {
+        return version;
+    }
     // SAFETY: a new object of the each class owning its boxed data.
     let rows = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.each as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: nothing holds the signal, so it goes now.
+            qjs::JS_FreeValue(cx, version);
+            return obj;
+        }
         let data = EachData {
             rows: Vec::new(),
             scratch_next: Vec::new(),
@@ -4771,6 +5645,16 @@ pub(crate) unsafe extern "C" fn each(
     // SAFETY: a new callable handle owning `rows` and `rows_memo`.
     let handle = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.each_handle as _);
+        if qjs::JS_IsException(obj) || qjs::JS_IsException(rows_memo) {
+            // Out of memory: nothing will own them, so they go now.
+            qjs::JS_FreeValue(cx, rows);
+            qjs::JS_FreeValue(cx, rows_memo);
+            if qjs::JS_IsException(obj) {
+                return obj;
+            }
+            qjs::JS_FreeValue(cx, obj);
+            return qjs::JS_EXCEPTION;
+        }
         let h = EachHandle { rows, rows_memo };
         qjs::JS_SetOpaque(obj, Box::into_raw(Box::new(h)) as *mut c_void);
         obj
@@ -5666,13 +6550,21 @@ pub(crate) unsafe extern "C" fn context(
     // provider function keeps a dup of it.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.context as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
         let data = Box::new(ContextData {
             default: qjs::JS_DupValue(cx, arg(argc, argv, 0)),
         });
         qjs::JS_SetOpaque(obj, Box::into_raw(data) as *mut c_void);
         let mut fdata = [obj];
         let provider = qjs::JS_NewCFunctionData(cx, Some(provider), 1, 0, 1, fdata.as_mut_ptr());
-        qjs::JS_SetPropertyStr(cx, obj, c"Provider".as_ptr(), provider);
+        if qjs::JS_IsException(provider)
+            || qjs::JS_SetPropertyStr(cx, obj, c"Provider".as_ptr(), provider) < 0
+        {
+            qjs::JS_FreeValue(cx, obj);
+            return qjs::JS_EXCEPTION;
+        }
         obj
     }
 }
@@ -5694,8 +6586,10 @@ unsafe extern "C" fn provider(
     reactive::finish_value(cx, rendered)
 }
 
-/// The provider's owner: sets the value, then renders the children in a
-/// memo under it (so functions among them run with the value in reach).
+/// The provider's owner: sets the value, then renders the children under it
+/// (so functions among them run with the value in reach). Two memos: one
+/// reads the children, one flattens what they give, so a function among them
+/// that changes does not read the children, and make its siblings, again.
 unsafe extern "C" fn provider_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -5713,35 +6607,68 @@ unsafe extern "C" fn provider_run(
         }
         reactive::provide(cx, key, value);
         qjs::JS_FreeValue(cx, value);
-        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
+        let children = children_memo(cx, props);
         if qjs::JS_IsException(children) {
             return children;
         }
-        // A function among the children gets a memo of its own, made once
-        // here, as an error boundary's children do: the memo below then
-        // runs again for the child whose value changed, reading the
-        // others' kept values, and never calls a sibling's function again
-        // (which would make what it makes anew).
-        let children = if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
-            let memo = item_memo(cx, children);
-            if qjs::JS_IsException(memo) {
-                return memo;
-            }
-            memo
-        } else {
-            match memoize_run(cx, children) {
-                Some(memos) => {
-                    qjs::JS_FreeValue(cx, children);
-                    memos
-                }
-                None => children,
-            }
-        };
         let mut fdata = [children];
         let func = qjs::JS_NewCFunctionData(cx, Some(children_run), 0, 0, 1, fdata.as_mut_ptr());
         qjs::JS_FreeValue(cx, children);
         reactive::memo(cx, func, false)
     })
+}
+
+/// A memo of `props.children` (owned), made under the owner that set a
+/// context for them (an `ErrorBoundary`, a `Loading`, a provider, a
+/// `<Window>` off the desktops): it reads them, so that owner does not run
+/// again, which would set the context again on top of itself.
+pub(crate) fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
+    let mut data = [props];
+    // SAFETY: the function keeps a dup of the props; the memo takes it.
+    let func =
+        unsafe { qjs::JS_NewCFunctionData(cx, Some(read_children), 0, 0, 1, data.as_mut_ptr()) };
+    if unsafe { qjs::JS_IsException(func) } {
+        return func;
+    }
+    reactive::memo(cx, func, false)
+}
+
+/// A run of a [`children_memo`]. Tracked: a lone child's getter holds the
+/// app's expression as written (`{items().map(..)}`), with no effect of its
+/// own, so it is read again when what it reads changes. A function among
+/// the children gets a memo of its own here, so that it runs under the
+/// context too, and a change in it makes none of its siblings again.
+///
+/// A getter that throws keeps the memo's last value, and its error goes to
+/// the boundary above: a memo that fails runs again when it is read, and
+/// the children would render twice.
+unsafe extern "C" fn read_children(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: one data value (`children_memo`); values got are owned.
+    unsafe {
+        let owner = reactive::owner_handle(cx);
+        let children = qjs::JS_GetPropertyStr(cx, *data, c"children".as_ptr());
+        if qjs::JS_IsException(children) {
+            reactive::fail_running(cx, owner);
+            return qjs::JS_DupValue(cx, arg(argc, argv, 0));
+        }
+        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
+            return item_memo(cx, children);
+        }
+        match memoize_items(cx, children, 1) {
+            Some(memos) => {
+                qjs::JS_FreeValue(cx, children);
+                memos
+            }
+            None => children,
+        }
+    }
 }
 
 /// Unwraps children: functions called (tracked), arrays flattened.
@@ -5997,7 +6924,33 @@ unsafe extern "C" fn setup(
 pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Option<JsValue> {
     let d = dom(cx);
     let p = d.by_id(id);
+    // A detached page may still be reachable from JS after its closing end.
+    // SAFETY: a non-null lookup is a live node on the JS thread.
+    if matches!(event, EventKind::TransitionStart | EventKind::TransitionEnd)
+        && (p.is_null() || unsafe { (*p).parent_ptr.is_null() })
+    {
+        let pages = d.departing.borrow();
+        let page = pages.iter().find(|p| p.id == id)?;
+        let value = if event == EventKind::TransitionStart {
+            page.start
+        } else {
+            page.end
+        };
+        // SAFETY: the renderer owns the callback through the closing end.
+        return unsafe { qjs::JS_IsFunction(cx, value).then(|| qjs::JS_DupValue(cx, value)) };
+    }
     if p.is_null() {
+        if matches!(event, EventKind::TransitionStart | EventKind::TransitionEnd) {
+            let pages = d.departing.borrow();
+            let page = pages.iter().find(|p| p.id == id)?;
+            let value = if event == EventKind::TransitionStart {
+                page.start
+            } else {
+                page.end
+            };
+            // SAFETY: the renderer owns the callback through the closing end.
+            return unsafe { qjs::JS_IsFunction(cx, value).then(|| qjs::JS_DupValue(cx, value)) };
+        }
         // A removed dialog's dismissal: its handler, given away (owned).
         if event != EventKind::Dismiss {
             return None;
@@ -6020,11 +6973,42 @@ pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Optio
             unsafe { qjs::JS_FreeValue(cx, v) };
         }
     }
+    // A JS ref can keep a detached view alive before Core commits its queued removal.
+    if matches!(
+        event,
+        EventKind::Message
+            | EventKind::Binary
+            | EventKind::Ready
+            | EventKind::Error
+            | EventKind::LoadStart
+            | EventKind::Load
+            | EventKind::NavigationStateChange
+            | EventKind::Download
+    ) && unsafe {
+        matches!((*p).tag, Some(Tag::PluginSurface | Tag::WebView)) && !is_connected_to_root(p)
+    } {
+        return None;
+    }
     // SAFETY: live node data; a dup of the handler.
     unsafe { &(*p).handlers }
         .iter()
         .find(|&&(e, _)| e == event)
         .map(|&(_, h)| unsafe { qjs::JS_DupValue(cx, h) })
+}
+
+/// Whether `node` is currently connected to `ROOT_ID` in the live JS DOM.
+///
+/// # Safety
+/// `node` must be a live node pointer owned by the active JS context.
+unsafe fn is_connected_to_root(mut node: *mut NodeData) -> bool {
+    while !node.is_null() {
+        // SAFETY: live node pointers owned by this JS context.
+        if unsafe { (*node).id } == nsh_core::ROOT_ID {
+            return true;
+        }
+        node = unsafe { (*node).parent_ptr };
+    }
+    false
 }
 
 // --- The primitives as components -----------------------------------------------------
@@ -6074,8 +7058,7 @@ unsafe extern "C" fn render_host(
         Ok(node) => node,
         Err(e) => return e,
     };
-    let skip: &[&str] = if children { &[] } else { &["children"] };
-    let r = spread_except(cx, node, props, skip).and_then(|()| {
+    let r = spread_except(cx, node, props, &[]).and_then(|()| {
         if !children {
             return Ok(());
         }
@@ -6095,7 +7078,8 @@ unsafe extern "C" fn render_host(
     }
 }
 
-/// A function returning `props[key]` when called (owned).
+/// A function returning `props[key]` when called (owned). `props` may be a
+/// function giving them, called each time.
 pub(crate) fn prop_reader(cx: *mut JsContext, props: JsValue, key: &str) -> JsValue {
     let k = new_string(cx, key);
     let mut data = [props, k];
@@ -6115,16 +7099,38 @@ unsafe extern "C" fn read_prop(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (props, key); the atom is freed.
+    // SAFETY: two data values (props, key); the atom and the props a
+    // function gave are freed.
     unsafe {
-        if !qjs::JS_IsObject(*data) {
+        if qjs::JS_IsFunction(cx, *data) {
+            let props = qjs::JS_Call(cx, *data, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(props) {
+                return props;
+            }
+            let v = read_key(cx, props, *data.add(1));
+            qjs::JS_FreeValue(cx, props);
+            return v;
+        }
+        read_key(cx, *data, *data.add(1))
+    }
+}
+
+/// `props[key]` (both borrowed), undefined for non-objects.
+///
+/// # Safety
+///
+/// Live values.
+unsafe fn read_key(cx: *mut JsContext, props: JsValue, key: JsValue) -> JsValue {
+    // SAFETY: per the contract; the atom is freed.
+    unsafe {
+        if !qjs::JS_IsObject(props) {
             return UNDEFINED;
         }
-        let key = qjs::JS_ValueToAtom(cx, *data.add(1));
+        let key = qjs::JS_ValueToAtom(cx, key);
         if key == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
-        let v = qjs::JS_GetProperty(cx, *data, key);
+        let v = qjs::JS_GetProperty(cx, props, key);
         qjs::JS_FreeAtom(cx, key);
         v
     }
@@ -6139,19 +7145,17 @@ unsafe extern "C" fn if_component(
     argv: *mut JsValue,
 ) -> JsValue {
     let props = arg(argc, argv, 0);
-    let mut args = [
+    let args = [
         prop_reader(cx, props, "when"),
         prop_reader(cx, props, "children"),
         prop_reader(cx, props, "else"),
     ];
-    // SAFETY: `cond` keeps dups of what it uses; ours are freed.
-    unsafe {
-        let r = cond(cx, UNDEFINED, 3, args.as_mut_ptr());
-        for v in args {
-            qjs::JS_FreeValue(cx, v);
-        }
-        r
+    let r = cond_with(cx, args, true);
+    for v in args {
+        // SAFETY: `cond_with` keeps dups of what it uses; ours are freed.
+        unsafe { qjs::JS_FreeValue(cx, v) };
     }
+    r
 }
 
 /// The global `Each` (`<Each of key>` called as a component: the compiler
@@ -6292,9 +7296,8 @@ unsafe extern "C" fn boundary_run(
     }
 }
 
-/// The memo of an `ErrorBoundary`'s children: names the boundary in its
-/// context, then renders them (untracked). A function among them gets a
-/// memo of its own here, so that it runs under the boundary too.
+/// The owner of an `ErrorBoundary`'s children: names the boundary in its
+/// context, then renders them.
 unsafe extern "C" fn boundary_view(
     cx: *mut JsContext,
     _this: JsValue,
@@ -6303,28 +7306,10 @@ unsafe extern "C" fn boundary_view(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (`boundary_run`); values got are owned.
+    // SAFETY: two data values (`boundary_run`).
     let (failed, props) = unsafe { (*data, *data.add(1)) };
     reactive::provide(cx, reactive::boundary_key(cx), failed);
-    reactive::untracked_with(cx, || unsafe {
-        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
-        if qjs::JS_IsException(children) {
-            // Caught here, not as the memo's failure: a failed memo runs
-            // again when it is read, and the children would render twice.
-            reactive::catch_pending_at(cx, failed);
-            return UNDEFINED;
-        }
-        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
-            return item_memo(cx, children);
-        }
-        match memoize_run(cx, children) {
-            Some(memos) => {
-                qjs::JS_FreeValue(cx, children);
-                memos
-            }
-            None => children,
-        }
-    })
+    children_memo(cx, props)
 }
 
 /// An `ErrorBoundary`'s `reset`: renders its children again.
@@ -6341,17 +7326,141 @@ unsafe extern "C" fn boundary_reset(
     reactive::finish_value(cx, UNDEFINED)
 }
 
+// --- Loading boundaries ---------------------------------------------------------------
+
+/// `Loading({ fallback, children })`: its children, or its fallback while a
+/// resource made under them loads its first value.
+///
+/// A signal counts the first loads the boundary waits for: the children
+/// render at once in a memo whose context names it
+/// (`reactive::loading_key`), so a resource made under them adds itself
+/// (`resource::hold_boundary`) and goes when its first load ends or it is
+/// disposed. A second memo shows the fallback while the count is above 0,
+/// then the children; once shown they stay (it stops reading the count).
+pub(crate) unsafe extern "C" fn loading(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let count = reactive::new_signal(cx, qjs::JS_NewFloat64(0.0));
+    let props = arg(argc, argv, 0);
+    let mut data = [count, props];
+    // SAFETY: the functions keep dups of their data; ours are freed.
+    unsafe {
+        let func = qjs::JS_NewCFunctionData(cx, Some(loading_view), 0, 0, 2, data.as_mut_ptr());
+        if qjs::JS_IsException(func) {
+            qjs::JS_FreeValue(cx, count);
+            return func;
+        }
+        let view = reactive::memo(cx, func, false);
+        let shown = qjs::JS_NewObject(cx);
+        let mut rdata = [count, props, view, shown];
+        let func = qjs::JS_NewCFunctionData(cx, Some(loading_run), 0, 0, 4, rdata.as_mut_ptr());
+        for v in [count, view, shown] {
+            qjs::JS_FreeValue(cx, v);
+        }
+        if qjs::JS_IsException(func) {
+            return func;
+        }
+        let out = reactive::memo(cx, func, false);
+        reactive::finish_value(cx, out)
+    }
+}
+
+/// The owner of a `Loading`'s children: names the boundary's count in its
+/// context, then renders them.
+unsafe extern "C" fn loading_view(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: two data values (`loading`).
+    let (count, props) = unsafe { (*data, *data.add(1)) };
+    reactive::provide(cx, reactive::loading_key(cx), count);
+    children_memo(cx, props)
+}
+
+/// A run of a `Loading`'s memo: the fallback while first loads run, else
+/// the children's memo (for good, once shown).
+unsafe extern "C" fn loading_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: four data values (`loading`); values got are owned.
+    let (count, props, view, shown) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
+    unsafe {
+        let done = qjs::JS_GetPropertyStr(cx, shown, c"done".as_ptr());
+        let done_already = qjs::JS_ToBool(cx, done) > 0;
+        qjs::JS_FreeValue(cx, done);
+        if !done_already {
+            let n = qjs::JS_Call(cx, count, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(n) {
+                return n;
+            }
+            let mut waiting = 0.0;
+            qjs::JS_ToFloat64(cx, &mut waiting, n);
+            qjs::JS_FreeValue(cx, n);
+            if waiting > 0.0 {
+                // Made once: a count going from 2 to 1 keeps the fallback.
+                let made = qjs::JS_GetPropertyStr(cx, shown, c"made".as_ptr());
+                let made_already = qjs::JS_ToBool(cx, made) > 0;
+                qjs::JS_FreeValue(cx, made);
+                if made_already {
+                    return qjs::JS_GetPropertyStr(cx, shown, c"fallback".as_ptr());
+                }
+                let made = reactive::untracked_with(cx, || {
+                    let fallback = qjs::JS_GetPropertyStr(cx, props, c"fallback".as_ptr());
+                    if !qjs::JS_IsFunction(cx, fallback) || !node_ptr(cx, fallback).is_null() {
+                        return fallback;
+                    }
+                    let r = qjs::JS_Call(cx, fallback, UNDEFINED, 0, ptr::null_mut());
+                    qjs::JS_FreeValue(cx, fallback);
+                    r
+                });
+                if qjs::JS_IsException(made) {
+                    return made;
+                }
+                qjs::JS_SetPropertyStr(cx, shown, c"fallback".as_ptr(), qjs::JS_DupValue(cx, made));
+                qjs::JS_SetPropertyStr(cx, shown, c"made".as_ptr(), qjs::JS_TRUE);
+                return made;
+            }
+            qjs::JS_SetPropertyStr(cx, shown, c"done".as_ptr(), qjs::JS_TRUE);
+        }
+        // The children's own memo: it updates what it shows.
+        qjs::JS_DupValue(cx, view)
+    }
+}
+
 /// The globals of the renderer: `If` and `Each`, the control flow tags no
 /// app imports.
-pub(crate) fn install_globals(cx: *mut JsContext) {
+pub(crate) fn install_globals(cx: *mut JsContext) -> rquickjs::Result<()> {
     // SAFETY: the global object is ours to free; it takes the functions.
     unsafe {
         let global = qjs::JS_GetGlobalObject(cx);
-        let f = reactive::new_function(cx, c"If", if_component, 1);
-        qjs::JS_SetPropertyStr(cx, global, c"If".as_ptr(), f);
-        let f = reactive::new_function(cx, c"Each", each_component, 1);
-        qjs::JS_SetPropertyStr(cx, global, c"Each".as_ptr(), f);
+        let result = (|| {
+            for (name, func) in [
+                (c"If", if_component as reactive::Native),
+                (c"Each", each_component as reactive::Native),
+            ] {
+                let f = reactive::new_function(cx, name, func, 1);
+                if qjs::JS_IsException(f)
+                    || qjs::JS_SetPropertyStr(cx, global, name.as_ptr(), f) < 0
+                {
+                    return Err(rquickjs::Error::Exception);
+                }
+            }
+            Ok(())
+        })();
         qjs::JS_FreeValue(cx, global);
+        result
     }
 }
 
@@ -6484,12 +7593,184 @@ native! {
     }
 }
 
+/// WHATWG URL path percent-encode set plus `%` and path separators, so literal
+/// filesystem characters (` `, `#`, `?`, `%`, non-ASCII) survive a `file:` URL
+/// -> `fileURLToPath` round trip intact.
+const FILE_PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+fn encode_segment(segment: &str) -> percent_encoding::PercentEncode<'_> {
+    percent_encoding::utf8_percent_encode(segment, FILE_PATH_SEGMENT)
+}
+
+fn encode_relative_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| match seg {
+            "" | "." | ".." => std::borrow::Cow::Borrowed(seg),
+            _ => std::borrow::Cow::Owned(encode_segment(seg).to_string()),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Normalizes path segments separated by `/` (and `\` for Windows paths),
+/// collapsing `.`, `..`, and empty interior segments while preserving a
+/// trailing separator when present.
+fn normalize_path_segments(rest: &str, windows: bool) -> Vec<&str> {
+    let trailing_sep = rest.ends_with('/') || (windows && rest.ends_with('\\'));
+    let mut out = Vec::new();
+    for part in rest.split(|c| c == '/' || (windows && c == '\\')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            seg => out.push(seg),
+        }
+    }
+    if trailing_sep {
+        out.push("");
+    }
+    out
+}
+
+/// Converts an absolute POSIX (`/…`), Windows drive (`C:/…`, `C:\…`,
+/// `\\?\C:\…`, `//?/C:/…`), or Windows UNC (`//host/share/…`,
+/// `\\host\share\…`, `\\?\UNC\host\share\…`, `//?/UNC/host/share/…`)
+/// filesystem path into a `file:` URL. Returns `None` for relative paths.
+fn absolute_file_url(path: &str) -> Option<url::Url> {
+    use std::fmt::Write as _;
+
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+    {
+        if let Some(unc) = rest
+            .get(..4)
+            .filter(|p| p.eq_ignore_ascii_case("unc\\") || p.eq_ignore_ascii_case("unc/"))
+            .map(|_| &rest[4..])
+        {
+            return unc_file_url(unc);
+        }
+        return windows_drive_file_url(rest);
+    }
+
+    if let Some(url) = windows_drive_file_url(path) {
+        return Some(url);
+    }
+
+    if let Some(rest) = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//"))
+        && let Some(url) = unc_file_url(rest)
+    {
+        return Some(url);
+    }
+
+    if let Some(rest) = path.strip_prefix('/') {
+        let segments = normalize_path_segments(rest, false);
+        let mut raw = String::from("file://");
+        if segments.is_empty() {
+            raw.push('/');
+        } else {
+            for seg in segments {
+                let _ = write!(raw, "/{}", encode_segment(seg));
+            }
+        }
+        return url::Url::parse(&raw).ok();
+    }
+
+    None
+}
+
+fn windows_drive_file_url(path: &str) -> Option<url::Url> {
+    use std::fmt::Write as _;
+
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'/' | b'\\')
+    {
+        return None;
+    }
+    let drive = bytes[0] as char;
+    let segments = normalize_path_segments(&path[3..], true);
+    let mut raw = format!("file:///{drive}:");
+    if segments.is_empty() {
+        raw.push('/');
+    } else {
+        for seg in segments {
+            let _ = write!(raw, "/{}", encode_segment(seg));
+        }
+    }
+    url::Url::parse(&raw).ok()
+}
+
+fn unc_file_url(rest: &str) -> Option<url::Url> {
+    use std::fmt::Write as _;
+
+    let sep = rest.find(['/', '\\'])?;
+    let host = &rest[..sep];
+    if host.is_empty() {
+        return None;
+    }
+    let after_host = &rest[sep + 1..];
+    let (share, tail) = match after_host.find(['/', '\\']) {
+        Some(i) => (&after_host[..i], Some(&after_host[i + 1..])),
+        None => (after_host, None),
+    };
+    if share.is_empty() {
+        return None;
+    }
+    let mut base = url::Url::parse("file:///").ok()?;
+    base.set_host(Some(host)).ok()?;
+    let mut raw = base.as_str().trim_end_matches('/').to_owned();
+    let _ = write!(raw, "/{}", encode_segment(share));
+    if let Some(tail) = tail {
+        let segments = normalize_path_segments(tail, true);
+        if segments.is_empty() {
+            raw.push('/');
+        } else {
+            for seg in segments {
+                let _ = write!(raw, "/{}", encode_segment(seg));
+            }
+        }
+    }
+    url::Url::parse(&raw).ok()
+}
+
+/// Resolves a module path passed to `metaUrl(path)` against `base`.
+/// On native hosts (`native == true`), absolute filesystem paths become
+/// `file:` URLs directly instead of being joined onto `base` (which would
+/// misparse Windows drive letters like `D:/...` as URL schemes or prepend
+/// `asset:/` on POSIX).
+fn resolve_meta_url(path: &str, base: Option<&url::Url>, native: bool) -> String {
+    if native && let Some(url) = absolute_file_url(path) {
+        return url.into();
+    }
+    let encoded = encode_relative_path(path);
+    base.and_then(|base| base.join(&encoded).ok())
+        .map_or_else(|| format!("asset:/{encoded}"), String::from)
+}
+
 /// `metaUrl(path)`: what `import.meta.url` of the app's module `path`
-/// (relative to the app's directory) compiles to. The app's directory
-/// is a `file:` URL where the host has one (`${pluginDir}`: a local or
-/// packaged desktop app), else the page's URL (the web), else `asset:/`,
-/// whose relative URLs the app's assets resolve (packaged mobile apps,
-/// devices on the dev server).
+/// (relative to the app's directory, or an absolute filesystem path for a
+/// module outside it) compiles to. Absolute filesystem paths become `file:`
+/// URLs on native hosts; relative paths resolve against `${pluginDir}` as a
+/// `file:` URL where the host has one (a local or packaged desktop app, or
+/// `nsh test`), else the page's URL (the web), else `asset:/`, whose relative
+/// URLs the app's assets resolve (packaged mobile apps, devices on the dev
+/// server).
 unsafe extern "C" fn meta_url(
     cx: *mut JsContext,
     _this: JsValue,
@@ -6513,9 +7794,7 @@ unsafe extern "C" fn meta_url(
     let base = located
         .or_else(|| crate::web::web(cx).base_url.clone())
         .or_else(|| url::Url::parse("asset:/").ok());
-    let url = base
-        .and_then(|base| base.join(&path).ok())
-        .map_or_else(|| format!("asset:/{path}"), String::from);
+    let url = resolve_meta_url(&path, base.as_ref(), !cfg!(target_arch = "wasm32"));
     match crate::web::js::string(cx, &url) {
         Ok(v) => v.take(),
         Err(_) => qjs::JS_EXCEPTION,
@@ -6545,6 +7824,7 @@ mod tests {
         Command, EventKind, EventPayload, NodeId, Op, ROOT_ID, StatusBarSetting, StatusBarStyle,
     };
 
+    use super::ELEMENT_PROPS;
     use crate::Host;
 
     /// A VM out of memory while an instance of a template is being made
@@ -6572,6 +7852,47 @@ mod tests {
             "#,
         );
         assert!(host.fatal().is_some());
+    }
+
+    /// A VM out of memory while a native object holding JS values is being
+    /// made (an `each`, its handle, a context, a resource, a signal, an
+    /// animation node) fails the call and keeps none of those values: the
+    /// runtime is then freed without finding live objects (#6940). The
+    /// starting reserve is swept so the failing allocation lands on each
+    /// step of the calls in turn.
+    #[test]
+    fn natives_that_run_out_of_memory_leave_nothing_behind() {
+        for reserve in 0..48 {
+            let host = Host::with_options(crate::HostOptions {
+                limits: nsh_core::js::Limits {
+                    memory_bytes: 4 << 20,
+                    ..nsh_core::js::Limits::default()
+                },
+                ..crate::HostOptions::default()
+            })
+            .unwrap();
+            let r = host.eval_source(&format!(
+                r#"
+                import {{ each }} from "nsh:rt";
+                import {{ context, signal, resource, Animated, AnimatedValue }} from "nsh";
+                const pad = new Uint8Array({pad});
+                const kept = [pad];
+                const list = () => [1];
+                const render = () => null;
+                for (;;) {{
+                    kept.push(each(list, render, "index"));
+                    kept.push(context({{ a: 1 }}));
+                    kept.push(signal({{ b: 2 }}));
+                    kept.push(resource(() => 1, async () => 2));
+                    const v = new AnimatedValue(0);
+                    kept.push(v, Animated.add(v, v), Animated.timing(v, {{ toValue: 1 }}));
+                }}
+                "#,
+                pad = reserve * 8
+            ));
+            assert!(host.fatal().is_some(), "reserve {reserve}: {r:?}");
+            drop(host);
+        }
     }
 
     #[test]
@@ -6637,7 +7958,7 @@ mod tests {
         .unwrap();
 
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let settings: Vec<_> = ops
             .into_iter()
             .filter_map(|op| match op {
@@ -6657,11 +7978,93 @@ mod tests {
         );
     }
 
+    /// `<Loading>` shows its fallback while a resource under it (nested
+    /// boundaries: the nearest one) loads its first value, its children
+    /// once every first load ended, and keeps them on a refetch; a pending
+    /// resource that goes lets its boundary go.
+    #[test]
+    fn loading_shows_its_fallback_until_first_loads_end() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount, resource, signal, Loading } from "nsh";
+            import { element, insert, text, component, cond } from "nsh:rt";
+            const loads = {};
+            const later = (name) => resource(() => new Promise((resolve) => { loads[name] = resolve; }));
+            globalThis.loads = loads;
+            globalThis.innerShown = signal(true);
+            const Card = (name) => {
+                const r = later(name);
+                globalThis[name] = r;
+                const t = element("text");
+                insert(t, () => `${name}:${r() ?? ""}`);
+                return t;
+            };
+            mount(() => {
+                const v = element("view");
+                insert(v, component(Loading, {
+                    fallback: () => text("outer loading"),
+                    get children() {
+                        const box = element("view");
+                        insert(box, Card("a"));
+                        insert(box, component(Loading, {
+                            fallback: text("inner loading"),
+                            get children() {
+                                return cond(() => innerShown(), () => Card("b"));
+                            },
+                        }));
+                        return box;
+                    },
+                }));
+                return v;
+            });
+            "#,
+        )
+        .unwrap();
+        let shown = |host: &Host| ops(host, false);
+        // Both boundaries show their fallback; the children (view 4, with
+        // `a`'s text 6 and `b`'s text 12) are built, not inserted.
+        assert_eq!(
+            shown(&host),
+            [
+                "create 2 View",
+                "create 4 View",
+                "create 6 Text",
+                "text 8 \"a:\"",
+                "insert 8 into 6",
+                "insert 6 into 4",
+                "text 10 \"inner loading\"",
+                "create 12 Text",
+                "text 14 \"b:\"",
+                "insert 14 into 12",
+                "insert 10 into 4",
+                "text 16 \"outer loading\"",
+                "insert 16 into 2",
+                "insert 2 into 1",
+            ]
+        );
+        // `a` loads: the outer boundary shows its children; `b` waits on
+        // the inner one only.
+        host.eval_source(r#"loads.a("1");"#).unwrap();
+        assert_eq!(
+            shown(&host),
+            ["set text 8 \"a:1\"", "remove 16 from 2", "insert 4 into 2"]
+        );
+        // `b` goes while pending: the inner boundary stops waiting.
+        host.eval_source("innerShown.set(false);").unwrap();
+        assert_eq!(shown(&host), ["remove 10 from 4"]);
+        // A refetch shows no fallback again.
+        host.eval_source("a.refetch();").unwrap();
+        assert!(shown(&host).is_empty());
+        host.eval_source(r#"loads.a("2");"#).unwrap();
+        assert_eq!(shown(&host), ["set text 8 \"a:2\""]);
+    }
+
     /// The ops since the last call, one line each (`Release` and the root's
     /// layout direction left out unless `all`).
     fn ops(host: &Host, all: bool) -> Vec<String> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         format_ops(out, all)
     }
 
@@ -6702,7 +8105,7 @@ mod tests {
     /// The text JS reported with `report(value)` (a text node).
     fn reported(host: &Host) -> Vec<String> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         out.into_iter()
             .filter_map(|op| match op {
                 Op::CreateText { text, .. } => Some(text),
@@ -6861,6 +8264,153 @@ mod tests {
         assert_eq!(reported(&host), [r#"["a0","b0","b1"]"#]);
     }
 
+    /// A module with computeds of `count` at its top level, for the tests of
+    /// what those of an earlier run do: `start(shown)` runs it, then
+    /// `edit(version)` runs it again.
+    const COMPUTEDS: &str = r#"
+        import "nsh:hot";
+        import { computed, mount, signal } from "nsh";
+        import { append, element, insert, text } from "nsh:rt";
+        const count = signal(0);
+        const log = [];
+        const main = (version) => () => {
+            const double = computed(() => {
+                log.push(`${version} ${count()}`);
+                return count() * 2;
+            });
+            const label = computed(() => `${version}: ${double()}`);
+            if (version === "bad") throw new Error("half-way");
+            globalThis.label ??= label;
+            // A signal at the top level keeps the value the first run gave it.
+            const kept = __nsh_hot.keep("main", "kept", "same", signal({ double }));
+            const show = (value) => () => {
+                const t = element("text");
+                insert(t, value);
+                return t;
+            };
+            const Same = __nsh_hot.component("main", "Same", show(() => `same ${double()}`), "same");
+            const Edited = __nsh_hot.component(
+                "main", "Edited", show(() => `edited ${kept().double()}`), version);
+            if (globalThis.shown) {
+                mount(Same);
+                mount(Edited);
+            }
+        };
+        globalThis.count = count;
+        globalThis.report = () => text(JSON.stringify(log.splice(0)));
+        globalThis.log = log;
+        globalThis.start = (shown) => {
+            globalThis.shown = shown;
+            __nsh_hot.define("main", main("a"), false);
+            __nsh_hot.start("main", {});
+        };
+        globalThis.edit = (version) => __nsh_hot.update({ main: main(version) });
+    "#;
+
+    /// A computed a module's top-level code made has no owner either: the
+    /// next run of the module stops it, unless something follows it.
+    #[test]
+    fn hot_updates_stop_the_computeds_a_module_made_at_its_top_level() {
+        let host = Host::new().unwrap();
+        host.eval_source(COMPUTEDS).unwrap();
+        host.eval_source(r#"start(false); try { edit("bad"); } catch {} edit("b"); report();"#)
+            .unwrap();
+        assert_eq!(reported(&host), [r#"["a 0","bad 0","b 0"]"#]);
+        host.eval_source("count.set(1); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["b 1"]"#]);
+        // What still holds the first one (a timer) reads what it is now.
+        host.eval_source("log.push(label()); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["a 1","a: 2"]"#]);
+    }
+
+    /// A component whose code did not change keeps the computed it reads, and
+    /// so does one that reads it from a signal kept across the update.
+    #[test]
+    fn hot_updates_keep_the_computeds_that_are_still_read() {
+        let host = Host::new().unwrap();
+        host.eval_source(COMPUTEDS).unwrap();
+        host.eval_source(r#"start(true); edit("b");"#).unwrap();
+        texts(&host);
+        host.eval_source("count.set(1);").unwrap();
+        assert_eq!(texts(&host), ["set edited 2", "set same 2"]);
+    }
+
+    /// A resource stops loading as a computed stops, and loads again when it
+    /// is read.
+    #[test]
+    fn hot_updates_stop_the_resources_a_module_made_at_its_top_level() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import "nsh:hot";
+            import {{ resource, signal }} from "nsh";
+            const id = signal(0);
+            const log = [];
+            const main = (version) => () => {{
+                const user = resource(() => id() + 1, (n, {{ signal }}) => {{
+                    log.push(version + n);
+                    signal.addEventListener("abort", () => log.push(version + n + " aborted"));
+                    return new Promise((loaded) => (globalThis.loaded = () => loaded(version + n)));
+                }});
+                globalThis.user ??= user;
+            }};
+            globalThis.id = id;
+            globalThis.log = log;
+            globalThis.report = () => report(log.splice(0));
+            globalThis.edit = (version) => __nsh_hot.update({{ main: main(version) }});
+            __nsh_hot.define("main", main("a"), false);
+            __nsh_hot.start("main", {{}});
+            "#
+        ))
+        .unwrap();
+        host.eval_source(r#"edit("b"); id.set(1); report();"#)
+            .unwrap();
+        assert_eq!(
+            reported(&host),
+            [r#"["a1","b1","a1 aborted","b1 aborted","b2"]"#]
+        );
+        host.eval_source("log.push(user.loading()); loaded();")
+            .unwrap();
+        host.eval_source("log.push(user()); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["a2",true,"a2"]"#]);
+    }
+
+    /// What earlier runs computed goes with them, a store that holds its own
+    /// computeds too.
+    #[test]
+    fn hot_updates_leave_no_computeds_behind() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import "nsh:hot";
+            import { computed, resource, signal } from "nsh";
+            const count = signal(0);
+            const main = () => () => {
+                class Store {
+                    factor = signal(2);
+                    double = computed(() => count() * this.factor());
+                    items = resource(count, () => this);
+                }
+                new Store();
+            };
+            globalThis.edit = () => __nsh_hot.update({ main: main() });
+            __nsh_hot.define("main", main(), false);
+            __nsh_hot.start("main", {});
+            "#,
+        )
+        .unwrap();
+        let nodes = || {
+            host.collect_garbage();
+            // SAFETY: no JS runs meanwhile.
+            host.with_raw(|cx| unsafe { crate::reactive::graph(cx) }.slots().0)
+        };
+        host.eval_source("edit(); edit();").unwrap();
+        let before = nodes();
+        host.eval_source("for (let i = 0; i < 10; i++) edit();")
+            .unwrap();
+        assert_eq!(nodes(), before);
+    }
+
     #[test]
     fn mounting_props_events_and_text_updates() {
         let host = Host::new().unwrap();
@@ -6914,7 +8464,7 @@ mod tests {
     /// The texts made since the last call, and the last text element made.
     fn texts_and_element(host: &Host) -> (Vec<String>, Option<nsh_core::NodeId>) {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         let element = out.iter().rev().find_map(|op| match op {
             Op::Create {
                 id,
@@ -7366,7 +8916,7 @@ mod tests {
         let mut texts: HashMap<u32, String> = HashMap::new();
         let apply = |children: &mut HashMap<u32, Vec<u32>>, texts: &mut HashMap<u32, String>| {
             let mut out = Vec::new();
-            host.take_ops(&mut out);
+            out.extend(host.take_ops().ops);
             for op in out {
                 match op {
                     Op::CreateText { id, text } | Op::SetText { id, text } => {
@@ -7476,6 +9026,184 @@ mod tests {
         );
         host.eval_script("check.js", "check()").unwrap();
         assert_eq!(reported(&host), ["1"]);
+    }
+
+    /// So do dynamic children in nested arrays (components beside each other
+    /// that return fragments): a change in one fragment makes nothing of
+    /// another again, whether the fragments are among the children as they
+    /// are, given by a function there, or in a fragment of their own.
+    #[test]
+    fn dynamic_children_of_sibling_fragments_run_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ cleanup, mount, signal }} from "nsh";
+            import {{ component, cond, element, insert }} from "nsh:rt";
+            const shown = signal(false);
+            const open = signal(true);
+            const log = [];
+            globalThis.toggle = () => shown.update((v) => !v);
+            globalThis.close = () => open.set(false);
+            globalThis.check = () => report(log.splice(0));
+            const Card = () => [() => cond(() => shown(), () => text("card"))];
+            const Field = (props) => {{
+                log.push(`make ${{props.name}}`);
+                cleanup(() => log.push(`drop ${{props.name}}`));
+                return text(props.name);
+            }};
+            const Ticket = (props) => [
+                () => cond(() => open(), () => component(Field, {{ name: props.name }})),
+            ];
+            const card = () => component(Card, {{}});
+            const ticket = (name) => component(Ticket, {{ name }});
+            mount(() => {{
+                const root = element("view");
+                for (const children of [
+                    [card(), ticket("plain")],
+                    [card(), () => ticket("given")],
+                    [[card(), [ticket("nested")]]],
+                ]) {{
+                    const v = element("view");
+                    insert(v, children);
+                    insert(root, v);
+                }}
+                return root;
+            }});
+            check();
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["make plain","make given","make nested"]"#)
+        );
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); check()")
+            .unwrap();
+        assert_eq!(reported(&host).last().map(String::as_str), Some("[]"));
+        // Each still follows what it reads itself.
+        host.eval_script("close.js", "close(); check()").unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["drop plain","drop given","drop nested"]"#)
+        );
+    }
+
+    /// So do the children of a component that shows only them
+    /// (`<>{props.children}</>`): the `children` getter is alone in its
+    /// fragment, but what it gives has siblings of its own.
+    #[test]
+    fn dynamic_children_of_a_lone_getter_run_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ cleanup, mount, signal }} from "nsh";
+            import {{ component, cond, element, insert }} from "nsh:rt";
+            const shown = signal(false);
+            const open = signal(true);
+            const log = [];
+            globalThis.toggle = () => shown.update((v) => !v);
+            globalThis.close = () => open.set(false);
+            globalThis.check = () => report(log.splice(0));
+            const Group = (props) => [() => props.children];
+            const Field = () => {{
+                log.push("make");
+                cleanup(() => log.push("drop"));
+                return text("field");
+            }};
+            mount(() => {{
+                const v = element("view");
+                insert(v, component(Group, {{
+                    get children() {{
+                        return [
+                            () => cond(() => shown(), () => text("card")),
+                            () => cond(() => open(), () => component(Field, {{}})),
+                        ];
+                    }},
+                }}));
+                return v;
+            }});
+            check();
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["make"]"#)
+        );
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); check()")
+            .unwrap();
+        assert_eq!(reported(&host).last().map(String::as_str), Some("[]"));
+        // It still follows what it reads itself.
+        host.eval_script("close.js", "close(); check()").unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["drop"]"#)
+        );
+    }
+
+    /// A function alone in a fragment is shown as one outside it: an array it
+    /// gives again, changed in place, shows the change, and one that throws
+    /// runs once.
+    #[test]
+    fn a_function_alone_in_a_fragment_runs_as_a_bare_one() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{BOUNDARY}
+            const items = signal(["a"], {{ equals: false }});
+            let runs = 0;
+            globalThis.push = () => {{
+                const list = items();
+                list.push("b");
+                items.set(list);
+            }};
+            const Bad = () => {{
+                const t = element("text");
+                insert(t, [() => {{
+                    runs++;
+                    throw new Error("bad");
+                }}]);
+                return t;
+            }};
+            mount(() => {{
+                const v = element("view");
+                const t = element("text");
+                insert(t, [[() => items()]]);
+                insert(v, t);
+                insert(v, boundary(() => component(Bad, {{}}), "outer"));
+                insert(v, text("runs " + runs));
+                return v;
+            }});
+            "#
+        ))
+        .unwrap();
+        assert_eq!(texts(&host), ["a", "outer caught bad", "runs 1"]);
+        host.eval_script("push.js", "push()").unwrap();
+        assert_eq!(texts(&host), ["a", "b"]);
+    }
+
+    /// Children too deep or too many to read are an error, not a hang, with
+    /// a function among them as without: an array holding itself twice
+    /// doubles at each level.
+    #[test]
+    fn dynamic_children_in_an_array_holding_itself_are_an_error() {
+        let host = Host::new().unwrap();
+        let error = host
+            .eval_source(
+                r#"
+                import { mount } from "nsh";
+                import { element, insert } from "nsh:rt";
+                mount(() => {
+                    const v = element("view");
+                    const children = [() => null];
+                    children.push(children, children);
+                    insert(v, children);
+                    return v;
+                });
+                "#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nested too deeply"), "{error}");
     }
 
     /// `contentStyle` moves a scroll view's children into a view
@@ -7652,6 +9380,138 @@ mod tests {
         );
     }
 
+    /// A lone child is read again under the context set once for it: setting
+    /// it again on each run would stack a frame per run, which every lookup
+    /// walks and whose drop recurses. A list down to one function runs it
+    /// under the boundary as well.
+    #[test]
+    fn a_lone_child_read_many_times_keeps_one_context() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ context, mount, signal, ErrorBoundary, Loading }} from "nsh";
+            import {{ component }} from "nsh:rt";
+            const Theme = context("light");
+            const n = signal(0);
+            const seen = [];
+            const props = () => ({{
+                value: "dark",
+                fallback: (error) => text(`caught ${{error?.message}}`),
+                get children() {{
+                    const value = n();
+                    return [value].map((v) => () => {{
+                        if (v < 0) throw new Error("item");
+                        if (v % 50000 === 0) seen.push(`${{v}} ${{Theme()}}`);
+                        return null;
+                    }});
+                }},
+            }});
+            mount(() => [ErrorBoundary, Loading, Theme.Provider].map((C) => component(C, props())));
+            globalThis.run = () => {{ for (let i = 1; i <= 100000; i++) n.set(i); report(seen); }};
+            globalThis.fail = () => n.set(-1);
+            "#
+        ))
+        .unwrap();
+        host.eval_script("run.js", "run()").unwrap();
+        assert_eq!(
+            reported(&host),
+            [concat!(
+                r#"["0 light","0 light","0 dark","50000 light","50000 light","50000 dark","#,
+                r#""100000 light","100000 light","100000 dark"]"#
+            )]
+        );
+        // Without a boundary above, the two others throw out of the write.
+        assert!(host.eval_script("fail.js", "fail()").is_err());
+        assert_eq!(texts(&host), ["caught item"]);
+    }
+
+    /// A lone child that throws under providers is rendered once: a memo that
+    /// failed runs again for each reader, which nested providers double each
+    /// time. The error goes to the boundary, or out of `mount` without one.
+    #[test]
+    fn a_providers_child_that_throws_is_rendered_once() {
+        for boundary in [true, false] {
+            let host = Host::new().unwrap();
+            let result = host.eval_source(&format!(
+                r#"{REPORT}
+                import {{ context, mount, ErrorBoundary, Loading }} from "nsh";
+                import {{ component }} from "nsh:rt";
+                const Theme = context("light");
+                let runs = 0;
+                globalThis.count = () => report(runs);
+                const provide = (depth) => component(depth % 2 ? Theme.Provider : Loading, {{
+                    value: "dark",
+                    get children() {{
+                        if (depth) return provide(depth - 1);
+                        runs++;
+                        throw new Error("child");
+                    }},
+                }});
+                mount(() => {boundary}
+                    ? component(ErrorBoundary, {{
+                        fallback: (error) => text(`caught ${{error.message}}`),
+                        get children() {{ return provide(5); }},
+                    }})
+                    : provide(5));
+                "#
+            ));
+            assert_eq!(result.is_ok(), boundary, "{result:?}");
+            let shown = texts(&host);
+            assert_eq!(shown.iter().any(|t| t == "caught child"), boundary);
+            host.eval_script("count.js", "count()").unwrap();
+            assert_eq!(texts(&host), ["1"], "boundary: {boundary}");
+        }
+    }
+
+    #[test]
+    fn detached_webview_with_a_held_ref_ignores_late_events() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { element, insert, prop, text } from "nsh:rt";
+            const visible = signal(true);
+            const web = element("webview");
+            for (const name of ["Error", "Message", "Load", "LoadStart", "NavigationStateChange", "Download"]) {
+                prop(web, "on" + name, () => text(name));
+            }
+            globalThis.show = visible.set;
+            mount(() => {
+                const parent = element("view");
+                insert(parent, () => visible() ? web : null);
+                return parent;
+            });
+            "#,
+        )
+        .unwrap();
+        let dispatch = || {
+            for event in [
+                EventKind::Error,
+                EventKind::Message,
+                EventKind::Load,
+                EventKind::LoadStart,
+                EventKind::NavigationStateChange,
+                EventKind::Download,
+            ] {
+                host.dispatch_event(2, event, &EventPayload::None);
+            }
+            texts(&host)
+        };
+        let events = [
+            "Error",
+            "Message",
+            "Load",
+            "LoadStart",
+            "NavigationStateChange",
+            "Download",
+        ];
+        assert_eq!(dispatch(), events);
+        host.eval_script("detach.js", "show(false)").unwrap();
+        assert!(dispatch().is_empty());
+        host.eval_script("reattach.js", "show(true)").unwrap();
+        assert_eq!(dispatch(), events);
+    }
+
     #[test]
     fn evaluate_rejects_wrong_arguments_and_receivers() {
         let host = Host::new().unwrap();
@@ -7739,7 +9599,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let props: Vec<_> = ops
             .iter()
             .filter_map(|o| match o {
@@ -7784,7 +9644,7 @@ mod tests {
         )
         .unwrap();
         let mut first = Vec::new();
-        host.take_ops(&mut first);
+        first.extend(host.take_ops().ops);
         assert!(
             first.iter().any(|o| matches!(
                 o,
@@ -7796,7 +9656,7 @@ mod tests {
         // Only the element holds the derived node (and, through it, its value).
         host.collect_garbage();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             !ops.iter()
                 .any(|o| matches!(o, Op::Animation(AnimationOp::Release { .. }))),
@@ -7806,7 +9666,7 @@ mod tests {
         host.eval_script("drop.js", "keep = undefined").unwrap();
         host.collect_garbage();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             ops.iter()
                 .any(|o| matches!(o, Op::Animation(AnimationOp::Release { .. }))),
@@ -7833,10 +9693,10 @@ mod tests {
         assert_eq!(tooltips(&host), ["Node(2)", "Node(4)"]);
     }
 
-    /// A tooltip memo stays followed when what set it runs again with the
-    /// same memo: a spread after another of its props changed, a bound prop
-    /// after something else it read did. Each run sets the memo's element
-    /// again (the core keeps it as it is).
+    /// A tooltip memo stays followed after another prop of its spread
+    /// changed, which leaves it alone, and when what a bound prop reads
+    /// changed and gave the same memo: that sets the memo's element again
+    /// (the core keeps it as it is).
     #[test]
     fn a_tooltip_memo_is_followed_after_what_set_it_ran_again() {
         let host = Host::new().unwrap();
@@ -7860,17 +9720,238 @@ mod tests {
         .unwrap();
         assert_eq!(
             tooltips(&host),
-            [
-                "Node(2)", "Node(2)", "Node(2)", "Node(2)", "Node(4)", "Node(4)"
-            ]
+            ["Node(2)", "Node(2)", "Node(2)", "Node(4)", "Node(4)"]
         );
+    }
+
+    /// Every prop the spec types as an element is one of [`ELEMENT_PROPS`].
+    #[test]
+    fn element_props_are_those_the_spec_types_as_elements() {
+        use nsh_core::js::host::HostProps;
+        let mut specs = Vec::new();
+        <nsh_core::Prop as HostProps>::specs(&mut Default::default(), &mut specs);
+        let mut names: Vec<&str> = specs
+            .iter()
+            .filter(|s| s.ts.contains("JSX.Element"))
+            .map(|s| s.name)
+            .collect();
+        names.sort_unstable();
+        let mut ours = ELEMENT_PROPS;
+        ours.sort_unstable();
+        assert_eq!(names, ours);
+    }
+
+    /// The elements among a spread's props are built once each, whatever its
+    /// other props do: one is built again when what it reads itself changed,
+    /// is gone when it gives none, and goes with the view.
+    #[test]
+    fn a_spread_builds_an_element_again_only_for_what_it_reads() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { cleanup, signal } from "nsh";
+            import { cond, element, insert, spread } from "nsh:rt";
+            const id = signal("a");
+            const tip = signal("first");
+            const shown = signal(true);
+            // What was built, and how many of those are not let go yet.
+            const built = [];
+            let live = 0;
+            const build = (name) => {
+                built.push(name);
+                live++;
+                cleanup(() => live--);
+                return element("view");
+            };
+            const props = {
+                get tooltip() { return tip() ? build(tip()) : undefined; },
+                get dragPreview() { return build("preview"); },
+                get testID() { return id(); },
+            };
+            // `<If when={shown()}><View {...props} /></If>`.
+            insert(element("view"), cond(() => shown(), () => {
+                const v = element("view");
+                spread(v, props);
+                return v;
+            }));
+            id.set("b");
+            id.set("c");
+            tip.set("second");
+            id.set("d");
+            built.push(live);
+            tip.set("");
+            built.push(live);
+            tip.set("third");
+            shown.set(false);
+            built.push(live);
+            tip.set("fourth");
+            report(built);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        ops.extend(host.take_ops().ops);
+        // The parent is 2, the view 4, then what is built.
+        assert_eq!(
+            tooltips_of(&ops),
+            ["Node(6)", "Node(10)", "None", "Node(12)"]
+        );
+        let previews: Vec<_> = ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::SetProp {
+                    prop: nsh_core::Prop::DragPreview(content),
+                    ..
+                } => Some(*content),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews, [Some(8)]);
+        assert!(
+            ops.iter().any(|o| matches!(
+                o,
+                Op::CreateText { text, .. }
+                    if text == r#"["first","preview","second",2,1,"third",0]"#
+            )),
+            "{ops:?}"
+        );
+    }
+
+    /// A spread of what an expression gives (`{...(on() ? rest : {})}`) keeps
+    /// the element of a getter too, and loses it with the props. What the
+    /// expression builds itself is of that call of it, as the handlers it
+    /// gives with it are: it is called once a run, and its element goes for
+    /// a getter that gives none.
+    #[test]
+    fn a_spread_of_a_function_keeps_the_element_a_getter_gives() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { signal } from "nsh";
+            import { element, spread } from "nsh:rt";
+            const id = signal("a");
+            const on = signal(true);
+            let built = 0;
+            const rest = {
+                get testID() { return id(); },
+                get tooltip() { built++; return element("view"); },
+            };
+            spread(element("view"), () => (on() ? rest : {}));
+            id.set("b");
+            on.set(false);
+            on.set(true);
+            id.set("c");
+            let calls = 0;
+            const tip = element("view");
+            spread(element("view"), () => (calls++, { testID: id(), tooltip: tip }));
+            id.set("d");
+            const own = signal(true);
+            spread(element("view"), () => (own() ? { tooltip: tip } : { get tooltip() {} }));
+            own.set(false);
+            report([built, calls]);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        ops.extend(host.take_ops().ops);
+        assert_eq!(
+            tooltips_of(&ops),
+            ["Node(4)", "None", "Node(6)", "Node(8)", "Node(8)", "None"]
+        );
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Op::CreateText { text, .. } if text == "[2,2]")),
+            "{ops:?}"
+        );
+    }
+
+    /// A spread whose other prop throws builds no element for the run that
+    /// failed, and one, not one more, once it gives its props.
+    #[test]
+    fn a_failed_spread_run_leaves_no_element_behind() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { signal } from "nsh";
+            import { element, spread } from "nsh:rt";
+            const id = signal("bad");
+            let built = 0;
+            const props = {
+                get tooltip() { built++; return element("view"); },
+                get testID() {
+                    if (id() === "bad") throw new Error("no");
+                    return id();
+                },
+            };
+            const log = [];
+            const attempt = (f) => {
+                try { f(); } catch { log.push("threw"); }
+                log.push(built);
+            };
+            attempt(() => spread(element("view"), props));
+            attempt(() => id.set("a"));
+            attempt(() => id.set("bad"));
+            attempt(() => id.set("b"));
+            report(log);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(reported(&host), [r#"["threw",0,1,"threw",1,1]"#]);
+    }
+
+    /// A `tooltip` that is no element shows nothing. Text, given as it is
+    /// or by a function, and numbers also warn: the type lets them through.
+    /// The falsy values `cond && <Tooltip>…</Tooltip>` gives while `cond`
+    /// is falsy stay quiet.
+    #[test]
+    fn a_tooltip_that_is_no_element_shows_nothing_and_text_warns() {
+        const WARNING: &str = "`tooltip` takes an element: text goes in a `Tooltip` of `nsh/base`";
+        for (value, warns) in [
+            (r#""Save""#, true),
+            (r#"() => "Save""#, true),
+            ("42", true),
+            ("false", false),
+            (r#""""#, false),
+            ("0", false),
+            ("null", false),
+            ("undefined", false),
+        ] {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ element, prop }} from "nsh:rt";
+                prop(element("view"), "tooltip", {value});
+                "#
+            ))
+            .unwrap();
+            let set = tooltips(&host);
+            assert!(set.iter().all(|t| t == "None"), "{value}: {set:?}");
+            assert_eq!(host.warned(WARNING), warns, "{value}");
+        }
     }
 
     /// The tooltips the ops since the last call set.
     fn tooltips(host: &Host) -> Vec<String> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
-        ops.into_iter()
+        ops.extend(host.take_ops().ops);
+        tooltips_of(&ops)
+    }
+
+    /// The tooltips `ops` set.
+    fn tooltips_of(ops: &[Op]) -> Vec<String> {
+        ops.iter()
             .filter_map(|o| match o {
                 Op::SetProp {
                     prop: nsh_core::Prop::Tooltip(content),
@@ -8010,7 +10091,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let ids: Vec<String> = ops
             .into_iter()
             .filter_map(|o| match o {
@@ -8022,6 +10103,48 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, [r#"Some("a")"#, r#"Some("c")"#]);
+    }
+
+    /// A host element's spread never reads `children`, a getter that builds
+    /// the content: the element's own children render it. Read by the spread
+    /// too, it would be built once more on every run, and dropped.
+    #[test]
+    fn spread_leaves_children_to_the_element() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { signal, View } from "nsh";
+            import { component, element, insert, spread } from "nsh:rt";
+            const id = signal("a");
+            const reads = [];
+            const make = (name) => ({
+                get children() { reads.push(`${name} children`); return element("view"); },
+                get testID() { reads.push(`${name} ${id()}`); return id(); },
+            });
+            // `<View {...props}>{props.children}</View>`, and `<C {...props} />`
+            // where `C` holds `View`.
+            const props = make("element");
+            const v = element("view");
+            spread(v, props);
+            insert(v, () => props.children);
+            component(View, make("value"));
+            // The spreads run again.
+            id.set("b");
+            report(reads);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [concat!(
+                r#"["element a","element children","value a","value children","#,
+                r#""element b","value b"]"#
+            )]
+        );
     }
 
     /// A function source of `merge` (a spread that changes, `{...props()}`)
@@ -8088,7 +10211,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let ids: Vec<String> = ops
             .into_iter()
             .filter_map(|o| match o {
@@ -8100,6 +10223,313 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, [r#"Some("a")"#, r#"Some("b")"#, "None"]);
+    }
+
+    /// A prop set after a spread wins over the spread's value of it, also
+    /// once the spread ran again for another of its props: in JSX the later
+    /// attribute wins whatever order the effects run in.
+    #[test]
+    fn a_prop_after_a_spread_wins_after_the_spread_ran_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element, spread } from "nsh:rt";
+            const label = signal("");
+            const bold = signal(false);
+            const props = {
+              get testID() { return bold() ? "b" : "a"; },
+              get accessibilityLabel() { return label(); },
+            };
+            const v = element("view");
+            spread(v, props, { testID: 1 });
+            bindProp(v, "testID", () => `own ${props.testID}`);
+            label.set("x");
+            bold.set(true);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        ops.extend(host.take_ops().ops);
+        let last = ops.into_iter().rev().find_map(|o| match o {
+            Op::SetProp {
+                prop: nsh_core::Prop::TestId(id),
+                ..
+            } => Some(id),
+            _ => None,
+        });
+        assert_eq!(last, Some(Some("own b".into())));
+    }
+
+    /// The user makes the text of input 2 `text`, its edit `count`.
+    fn edit(host: &Host, text: &str, count: u32) {
+        let text = text.into();
+        host.dispatch_event(
+            2,
+            EventKind::ChangeText,
+            &EventPayload::Text { text, count },
+        );
+    }
+
+    /// The `value`s input 2 was given since the last call.
+    fn values(host: &Host) -> Vec<String> {
+        let mut ops = Vec::new();
+        ops.extend(host.take_ops().ops);
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    id: 2,
+                    prop: nsh_core::Prop::Value(text),
+                } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A write that leaves a signal as it was runs no effect, so none sends
+    /// the `value` it gives; the input the user typed into is given it all
+    /// the same, once, for a write after the edit.
+    #[test]
+    fn an_edited_input_is_given_its_value_for_a_write_that_changes_nothing() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element, prop } from "nsh:rt";
+            globalThis.code = signal("12");
+            const input = element("input");
+            bindProp(input, "value", () => code());
+            prop(input, "onChange", ({ value }) => { if (value !== "later") code.set("12"); });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(values(&host), ["12"]);
+        let write = || host.eval_script("write.js", "code.set('12')").unwrap();
+        write();
+        assert!(!host.has_pending_ops(), "no one typed");
+        edit(&host, "12a", 1);
+        assert!(host.has_pending_ops());
+        assert_eq!(values(&host), ["12"]);
+        assert!(!host.has_pending_ops());
+        write();
+        assert!(values(&host).is_empty(), "it shows the value already");
+        // Its handler leaves this edit for later: a write then answers it.
+        edit(&host, "later", 2);
+        assert!(!host.has_pending_ops());
+        write();
+        assert_eq!(values(&host), ["12"]);
+        // The write for an edit does not answer the one after it.
+        edit(&host, "12b", 3);
+        edit(&host, "later", 4);
+        assert!(values(&host).is_empty());
+        write();
+        assert_eq!(values(&host), ["12"]);
+    }
+
+    /// An input (node 2) that `props`, an expression, are spread on, which
+    /// read the signals `code` ("12") and `hint`.
+    fn spread_input(props: &str) -> Host {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"
+            import {{ batch, signal, split }} from "nsh";
+            import {{ element, merge, spread }} from "nsh:rt";
+            globalThis.batch = batch;
+            globalThis.code = signal("12");
+            globalThis.hint = signal("Code");
+            const getters = () => ({{
+                get value() {{ return code(); }},
+                get placeholder() {{ return hint(); }},
+            }});
+            const read = () => ({{ value: code(), placeholder: hint() }});
+            spread(element("input"), {props});
+            "#
+        ))
+        .unwrap();
+        assert_eq!(values(&host), ["12"], "{props}");
+        host
+    }
+
+    /// However an input's `value` comes among other props (an object's
+    /// getter, one a function gives, a `merge` or a `split` that reads
+    /// through either), a write of what it reads gives it to the input the
+    /// user typed into again, and a write of what another prop reads does
+    /// not.
+    #[test]
+    fn an_edited_input_is_given_the_value_of_its_spread() {
+        for props in [
+            "getters()",
+            "getters",
+            "merge(getters, { maxLength: 9 })",
+            "split(merge(getters, { maxLength: 9 }), ['maxLength'])[1]",
+            "merge(() => ({ get value() { return code(); } }), { get placeholder() { return hint(); } })",
+        ] {
+            let host = spread_input(props);
+            for (count, (script, given)) in [
+                ("hint.set('a')", None),
+                ("hint.set('a')", None),
+                ("code.set('12')", Some("12")),
+                ("hint.set('b'); code.set('12')", Some("12")),
+                (
+                    "batch(() => { hint.set('c'); code.set('12'); })",
+                    Some("12"),
+                ),
+                (
+                    "batch(() => { code.set('12'); hint.set('d'); })",
+                    Some("12"),
+                ),
+                // Another text goes to it by itself, once.
+                (
+                    "batch(() => { code.set('34'); hint.set('e'); })",
+                    Some("34"),
+                ),
+                ("code.set('12')", Some("12")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                edit(&host, "12a", count as u32);
+                assert!(values(&host).is_empty(), "nothing was written");
+                host.eval_script("write.js", script).unwrap();
+                assert_eq!(values(&host), Vec::from_iter(given), "{props}, {script}");
+                assert!(!host.has_pending_ops(), "{props}, {script}");
+            }
+            // A spread that runs again leaves nothing of the runs before.
+            host.with_raw(|cx| {
+                assert_eq!(super::dom(cx).texts.borrow()[&2].len(), 1, "{props}");
+            });
+        }
+    }
+
+    /// A function that reads all the props it gives when it is called: which
+    /// of them a write is for cannot be told, and what the user typed stays
+    /// until the text is another one.
+    #[test]
+    fn a_function_that_reads_its_props_at_once_does_not_give_an_input_its_value_back() {
+        for props in [
+            "read",
+            "merge(read, { maxLength: 9 })",
+            "split(merge(read, { maxLength: 9 }), ['maxLength'])[1]",
+        ] {
+            let host = spread_input(props);
+            for (count, (script, given)) in [
+                ("hint.set('a')", None),
+                ("hint.set('a')", None),
+                ("code.set('12')", None),
+                ("batch(() => { code.set('12'); hint.set('b'); })", None),
+                ("code.set('34')", Some("34")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                edit(&host, "12a", count as u32);
+                host.eval_script("write.js", script).unwrap();
+                assert_eq!(values(&host), Vec::from_iter(given), "{props}, {script}");
+            }
+        }
+    }
+
+    /// A text field written in Rust.
+    #[derive(Default)]
+    struct Field;
+
+    #[derive(Clone, PartialEq, nsh_core::prelude::Props)]
+    struct FieldProps {
+        #[prop(default)]
+        value: nsh_core::element::Prop<String>,
+        #[prop(default)]
+        length: nsh_core::element::Prop<u32>,
+        #[prop(default)]
+        locked: nsh_core::element::Prop<bool>,
+    }
+
+    #[derive(nsh_core::prelude::Event)]
+    enum FieldEvent {
+        Change,
+    }
+
+    impl nsh_core::prelude::Component for Field {
+        type Props = FieldProps;
+        type Event = FieldEvent;
+
+        fn view(
+            props: FieldProps,
+            cx: nsh_core::prelude::Scope<FieldEvent>,
+        ) -> impl nsh_core::prelude::IntoElement {
+            nsh_core::element::input()
+                .value(props.value)
+                .on_change(move |_: &str| cx.emit(FieldEvent::Change))
+        }
+    }
+
+    /// The user typed into an input in a component: a text or a number the
+    /// app gives the component is given again for a write of what it reads,
+    /// that one alone, though it stayed as it was.
+    #[test]
+    fn a_component_typed_into_is_given_a_text_again_for_a_write_that_changes_nothing() {
+        let mut registry = nsh_core::element::Registry::ui_set("test/field");
+        registry.register::<Field>();
+        let host = Host::with_options(crate::HostOptions {
+            ui_sets: vec![registry],
+            ..crate::HostOptions::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { Field } from "test/field";
+            globalThis.code = signal("12");
+            globalThis.length = signal(4);
+            globalThis.locked = signal(false);
+            mount(() => Field({
+                get value() { return code(); },
+                get length() { return length(); },
+                get locked() { return locked(); },
+                onChange() {},
+            }));
+            "#,
+        )
+        .unwrap();
+        let given = || -> Vec<(NodeId, &'static str)> {
+            let mut ops = Vec::new();
+            ops.extend(host.take_ops().ops);
+            ops.into_iter()
+                .filter_map(|op| match op {
+                    Op::SetProp {
+                        id,
+                        prop: nsh_core::Prop::RustProp(name, _),
+                    } => Some((id, name)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let write = |script| host.eval_script("write.js", script).unwrap();
+        let first = given();
+        let field = first[0].0;
+        let named = |names: &[&'static str]| names.iter().map(|n| (field, *n)).collect::<Vec<_>>();
+        assert_eq!(first, named(&["value", "length", "locked"]));
+        write("code.set('12')");
+        assert!(given().is_empty(), "no one typed");
+
+        let typed = || host.deliver(nsh_core::element::JsEvent::Typed { host: field });
+        typed();
+        assert!(given().is_empty(), "nothing was written since");
+        write("code.set('12')");
+        assert!(host.has_pending_ops());
+        assert_eq!(given(), named(&["value"]));
+        write("code.set('12')");
+        assert!(given().is_empty(), "it was given again already");
+
+        typed();
+        write("locked.set(false)");
+        assert!(given().is_empty(), "no input shows a boolean");
+        write("length.set(4)");
+        assert_eq!(given(), named(&["length"]));
+        // A write that changes it gives it once, as before anyone typed.
+        write("code.set('3')");
+        assert_eq!(given(), named(&["value"]));
+        write("code.set('3')");
+        assert!(given().is_empty());
     }
 
     /// A bound prop reads its name once in a run that sets the value (an
@@ -8140,7 +10570,7 @@ mod tests {
 
         let ids = |host: &Host| -> Vec<String> {
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             ops.into_iter()
                 .filter_map(|o| match o {
                     Op::SetProp {
@@ -8210,7 +10640,7 @@ mod tests {
     /// the same ones in another order (inserts as it goes).
     fn expanded(host: &Host) -> Vec<String> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         expand(out)
     }
 
@@ -8253,7 +10683,7 @@ mod tests {
         ))
         .unwrap();
         let mut sent = Vec::new();
-        host.take_ops(&mut sent);
+        sent.extend(host.take_ops().ops);
         let templates: Vec<_> = sent
             .iter()
             .filter_map(|op| match op {
@@ -8363,7 +10793,7 @@ mod tests {
 
         let styles = |host: &Host| {
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             ops.iter()
                 .filter(|o| matches!(o, Op::SetStyle { .. }))
                 .count()
@@ -8424,7 +10854,7 @@ mod tests {
         .unwrap();
         let last = |host: &Host| {
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             ops.iter().rev().find_map(|o| match o {
                 Op::SetStyle { style, .. } => Some(style.view.opacity),
                 _ => None,
@@ -8473,6 +10903,90 @@ mod tests {
         assert_eq!(&first[first.len() - 2..], ["release 2", "release 4"]);
         host.collect_garbage();
         assert!(ops(&host, true).is_empty(), "the kept view stays");
+    }
+
+    #[test]
+    fn context_menu_capturing_a_parent_collects_after_unmount() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { append, element, prop } from "nsh:rt";
+            // Make the tree outside the mount owner so only GC can break the cycle.
+            (() => {
+                const ref = { current: element("view") };
+                const child = element("view");
+                append(ref.current, child);
+                prop(child, "contextMenu", [{ label: "Copy", onSelect: () => ref.current }]);
+                globalThis.dispose = mount(() => ref.current);
+            })();
+            "#,
+        )
+        .unwrap();
+        ops(&host, true);
+        host.eval_script("unmount.js", "dispose()").unwrap();
+        host.collect_garbage();
+        let mut released = ops(&host, true);
+        released.retain(|op| op.starts_with("release "));
+        released.sort();
+        assert_eq!(released, ["release 2", "release 4"]);
+    }
+
+    #[test]
+    fn context_menu_follows_the_view_owner_not_the_updating_effect() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { effect, mount, signal } from "nsh";
+            import { element, prop } from "nsh:rt";
+            const tick = signal(0);
+            const dispose = mount(() => {
+                const view = globalThis.kept = element("view");
+                const bind = () => {
+                    const onSelect = () => view;
+                    prop(view, "contextMenu", [{ label: "Copy", onSelect }]);
+                    return new WeakRef(onSelect);
+                };
+                effect(() => {
+                    if (tick()) return;
+                    for (const clear of [undefined, []]) {
+                        const old = bind();
+                        prop(view, "contextMenu", clear);
+                        if (old.deref()) throw Error("kept cleared menu");
+                    }
+                    const old = bind();
+                    globalThis.current = bind();
+                    if (old.deref()) throw Error("kept replaced menu");
+                });
+                return view;
+            });
+            tick.set(1);
+            if (!current.deref()) throw Error("lost active menu");
+            dispose();
+            if (current.deref()) throw Error("kept disposed menu");
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn header_items_capturing_their_screen_collect() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            (() => {
+                const page = element("screen");
+                const items = [{ label: "Done", onPress: () => page }];
+                prop(page, "headerLeftItems", items);
+                prop(page, "headerRightItems", items);
+            })();
+            "#,
+        )
+        .unwrap();
+        ops(&host, true);
+        host.collect_garbage();
+        assert_eq!(ops(&host, true), ["release 2"]);
     }
 
     #[test]
@@ -8548,7 +11062,7 @@ mod tests {
         texts: &mut std::collections::HashMap<NodeId, String>,
     ) -> Vec<NodeId> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         let mut placeholders = Vec::new();
         for op in out {
             match op {
@@ -9111,44 +11625,44 @@ mod tests {
             .unwrap();
             let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut drain = Vec::new();
-            host.take_ops(&mut drain);
+            drain.extend(host.take_ops().ops);
 
             let t1 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("u.js", "updateOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let update_one_ms = t1.elapsed().as_secs_f64() * 1000.0 / 10.0;
 
             let t2 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("a.js", "appendOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let append_one_ms = t2.elapsed().as_secs_f64() * 1000.0 / 10.0;
 
             let t3 = Instant::now();
             for _ in 0..5 {
                 host.eval_script("p.js", "prependOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let prepend_one_ms = t3.elapsed().as_secs_f64() * 1000.0 / 5.0;
 
             let t4 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("s.js", "swapMid()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let swap_mid_ms = t4.elapsed().as_secs_f64() * 1000.0 / 10.0;
 
             let t5 = Instant::now();
             host.eval_script("r.js", "reverseAll()").unwrap();
-            host.take_ops(&mut drain);
+            drain.extend(host.take_ops().ops);
             let reverse_ms = t5.elapsed().as_secs_f64() * 1000.0;
 
             let t6 = Instant::now();
             host.eval_script("c.js", "clearAll()").unwrap();
-            host.take_ops(&mut drain);
+            drain.extend(host.take_ops().ops);
             let clear_ms = t6.elapsed().as_secs_f64() * 1000.0;
 
             println!(
@@ -9189,17 +11703,17 @@ mod tests {
             ))
             .unwrap();
             let mut drain = Vec::new();
-            host.take_ops(&mut drain);
+            drain.extend(host.take_ops().ops);
             let t1 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("u.js", "updateOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let update_one_ms = t1.elapsed().as_secs_f64() * 1000.0 / 10.0;
             let t2 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("a.js", "appendOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let append_one_ms = t2.elapsed().as_secs_f64() * 1000.0 / 10.0;
             println!(
@@ -9235,7 +11749,7 @@ mod tests {
             .unwrap();
             let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut ops_buf = Vec::new();
-            host.take_ops(&mut ops_buf);
+            ops_buf.extend(host.take_ops().ops);
             let placeholders: Vec<NodeId> = ops_buf
                 .iter()
                 .filter_map(|op| match *op {
@@ -9253,13 +11767,13 @@ mod tests {
                 let start = base + b * batch_size;
                 let slice = placeholders[start..start + batch_size].to_vec();
                 host.deliver(nsh_core::element::JsEvent::Rows(slice));
-                host.take_ops(&mut ops_buf);
+                ops_buf.extend(host.take_ops().ops);
             }
             let scroll_total_ms = t1.elapsed().as_secs_f64() * 1000.0;
             let per_batch_ms = scroll_total_ms / batches as f64;
             let t2 = Instant::now();
             host.eval_script("c.js", "clearAll()").unwrap();
-            host.take_ops(&mut ops_buf);
+            ops_buf.extend(host.take_ops().ops);
             let clear_ms = t2.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "lazy n={n}: mount={mount_ms:.2}ms scroll_25x20={scroll_total_ms:.2}ms ({per_batch_ms:.3}ms/batch) clear={clear_ms:.2}ms"
@@ -9286,7 +11800,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -9317,10 +11831,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let before = host.object_count();
         host.eval_script("churn.js", "churnStyles(1000);").unwrap();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let after = host.object_count();
         assert!(
             after <= before + 10,
@@ -9373,7 +11887,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let ids: Vec<_> = ops
             .iter()
             .filter_map(|o| match *o {
@@ -9394,7 +11908,7 @@ mod tests {
         // animated handles on `n` and 1 on `b` stay alive.
         host.collect_garbage();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert_eq!(
             initial_releases + releases(&ops),
             1,
@@ -9414,11 +11928,11 @@ mod tests {
         host.eval_script("plain.js", r#"showExtra.set("plain");"#)
             .unwrap();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let plain_releases = releases(&ops);
         host.collect_garbage();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             plain_releases + releases(&ops) >= 1,
             "switching to plain style must release the bound animated handle: {ops:?}"
@@ -9446,11 +11960,11 @@ mod tests {
         )
         .unwrap();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let unmount_releases = releases(&ops);
         host.collect_garbage();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             unmount_releases + releases(&ops) >= 1,
             "collecting a node must release its retained animated style handles: {ops:?}"
@@ -9498,7 +12012,7 @@ mod tests {
             .unwrap();
             let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let (bytes_before_gc, objs_before_gc) = host.heap_usage();
             host.collect_garbage();
             let (bytes_after_gc, objs_after_gc) = host.heap_usage();
@@ -9518,7 +12032,7 @@ mod tests {
             )
             .unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let id = ops
                 .iter()
                 .find_map(|o| match *o {
@@ -9564,7 +12078,7 @@ mod tests {
             )
             .unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let id = ops
                 .iter()
                 .find_map(|o| match *o {
@@ -9730,13 +12244,193 @@ mod tests {
             });
             host.eval_source(&[PRELUDE, setup].concat()).unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let t0 = Instant::now();
             host.eval_source("globalThis.run();").unwrap();
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             ops.clear();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             println!("{label}: {ms:.2}ms ({} ops)", ops.len());
         }
+    }
+
+    #[test]
+    fn meta_url_resolves_relative_paths_against_base() {
+        let file_base = url::Url::parse("file:///D:/my%20app/").unwrap();
+        let web_base = url::Url::parse("https://example.com/app/index.html").unwrap();
+        let asset_base = url::Url::parse("asset:/").unwrap();
+
+        assert_eq!(
+            super::resolve_meta_url("App.tsx", Some(&file_base), true),
+            "file:///D:/my%20app/App.tsx"
+        );
+        assert_eq!(
+            super::resolve_meta_url("lib/my helper #1 100%.ts", Some(&file_base), true),
+            "file:///D:/my%20app/lib/my%20helper%20%231%20100%25.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("../shared/util.ts", Some(&file_base), true),
+            "file:///D:/shared/util.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("App.tsx", Some(&web_base), false),
+            "https://example.com/app/App.tsx"
+        );
+        assert_eq!(
+            super::resolve_meta_url("lib/helper.js", Some(&asset_base), true),
+            "asset:/lib/helper.js"
+        );
+        assert_eq!(
+            super::resolve_meta_url("lib/my helper.js", Some(&asset_base), true),
+            "asset:/lib/my%20helper.js"
+        );
+    }
+
+    #[test]
+    fn meta_url_converts_absolute_posix_paths_to_file_urls() {
+        let asset_base = url::Url::parse("asset:/").unwrap();
+        let file_base = url::Url::parse("file:///other/app/").unwrap();
+
+        assert_eq!(
+            super::resolve_meta_url(
+                "/home/alice/project/tests/foo.test.ts",
+                Some(&asset_base),
+                true,
+            ),
+            "file:///home/alice/project/tests/foo.test.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(
+                "/home/alice/project/tests/foo.test.ts",
+                Some(&file_base),
+                true,
+            ),
+            "file:///home/alice/project/tests/foo.test.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("/home/alice/my dir/a #1 100%.ts", Some(&asset_base), true,),
+            "file:///home/alice/my%20dir/a%20%231%20100%25.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("/", Some(&asset_base), true),
+            "file:///"
+        );
+        assert_eq!(
+            super::resolve_meta_url("/a/b/../c/", Some(&asset_base), true),
+            "file:///a/c/"
+        );
+        assert_eq!(
+            super::resolve_meta_url("///foo/bar.ts", Some(&asset_base), true),
+            "file:///foo/bar.ts"
+        );
+    }
+
+    #[test]
+    fn meta_url_converts_windows_drive_and_unc_paths_to_file_urls() {
+        let asset_base = url::Url::parse("asset:/").unwrap();
+        let file_base = url::Url::parse("file:///C:/app/").unwrap();
+
+        assert_eq!(
+            super::resolve_meta_url("D:/foo/bar.ts", Some(&asset_base), true),
+            "file:///D:/foo/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("D:/foo/bar.ts", Some(&file_base), true),
+            "file:///D:/foo/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(r"d:\My Docs\中文 #1 100%.ts", Some(&asset_base), true),
+            "file:///d:/My%20Docs/%E4%B8%AD%E6%96%87%20%231%20100%25.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("C:/", Some(&asset_base), true),
+            "file:///C:/"
+        );
+        assert_eq!(
+            super::resolve_meta_url("D:/a/../../b.ts", Some(&asset_base), true),
+            "file:///D:/b.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(r"\\?\D:\foo\my file.ts", Some(&asset_base), true),
+            "file:///D:/foo/my%20file.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("//?/D:/foo/my file.ts", Some(&asset_base), true),
+            "file:///D:/foo/my%20file.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("//server/share/my dir/bar.ts", Some(&asset_base), true),
+            "file://server/share/my%20dir/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(r"\\server\share\my dir\bar.ts", Some(&asset_base), true),
+            "file://server/share/my%20dir/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(
+                "//?/UNC/server/share/my dir/bar.ts",
+                Some(&asset_base),
+                true
+            ),
+            "file://server/share/my%20dir/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(
+                r"\\?\UNC\server\share\my dir\bar.ts",
+                Some(&asset_base),
+                true
+            ),
+            "file://server/share/my%20dir/bar.ts"
+        );
+    }
+
+    #[test]
+    fn meta_url_non_native_stays_on_page_base() {
+        let web_base = url::Url::parse("https://example.com/app/").unwrap();
+        assert_eq!(
+            super::resolve_meta_url("/foo/bar.ts", Some(&web_base), false),
+            "https://example.com/foo/bar.ts"
+        );
+    }
+
+    #[test]
+    fn meta_url_in_vm_round_trips_through_new_url_and_file_url_to_path() {
+        let host = Host::new().unwrap();
+        let (input, expected_file, expected_sibling) = if cfg!(windows) {
+            (
+                "D:/my app/tests/foo.test.ts",
+                r"D:\my app\tests\foo.test.ts",
+                r"D:\my app\tests\sibling.ts",
+            )
+        } else {
+            (
+                "/tmp/my app/tests/foo.test.ts",
+                "/tmp/my app/tests/foo.test.ts",
+                "/tmp/my app/tests/sibling.ts",
+            )
+        };
+        let source = format!(
+            r#"
+            import {{ metaUrl }} from "nsh:rt";
+            import {{ fileURLToPath }} from "url";
+            const url = metaUrl({input});
+            if (!url.startsWith("file:///")) {{
+                throw new Error("expected file URL, got: " + url);
+            }}
+            const resolved = fileURLToPath(url);
+            if (resolved !== {expected_file}) {{
+                throw new Error("expected " + {expected_file} + ", got: " + resolved);
+            }}
+            const sibling = new URL("./sibling.ts", url);
+            const siblingPath = fileURLToPath(sibling);
+            if (siblingPath !== {expected_sibling}) {{
+                throw new Error("expected " + {expected_sibling} + ", got: " + siblingPath);
+            }}
+            "#,
+            input = serde_json::to_string(input).unwrap(),
+            expected_file = serde_json::to_string(expected_file).unwrap(),
+            expected_sibling = serde_json::to_string(expected_sibling).unwrap(),
+        );
+        host.eval_source(&source).unwrap();
     }
 }

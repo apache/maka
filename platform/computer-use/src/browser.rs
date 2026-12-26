@@ -19,7 +19,6 @@
 
 use crate::protocol::*;
 use base64::Engine;
-use cua_driver_core::browser::JsonStringLiteral;
 use maka_agent_facts::language::Language;
 use maka_agent_facts::tools::ToolError;
 use maka_capabilities::computer::BrowserConnection;
@@ -28,25 +27,26 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 mod ax;
-mod capability;
-mod clipboard_bridge;
-mod context;
-mod cursor;
+mod clipboard;
 mod dialogs;
 mod downloads;
-mod extension;
 mod filechooser;
 mod frames;
-mod host_handoff;
 mod origin;
 mod owned_input;
 mod ownership;
 pub(crate) mod provider;
 use provider::Provider;
-mod playwright;
+mod keyboard;
+mod primitives;
+mod shortcut;
+use primitives::*;
+mod cua_dom;
+
 mod preview;
 mod screenshot;
-mod surface;
+pub(crate) mod steps;
+
 pub(crate) use ownership::Host;
 use ownership::{BrowserIdentity, TabIdentity};
 
@@ -60,27 +60,26 @@ struct DomElement {
 struct DomCuaElement {
     element: DomElement,
     used: Vec<frames::Frame>,
-    clip: [f64; 4],
 }
 
 #[derive(Clone, Debug)]
 enum ElementRef {
-    Dom(DomElement),
     DomCua(DomCuaElement),
-    Dialog(dialogs::DialogRef),
 }
 
 use crate::desktop::validate_connections;
 
 pub(crate) struct Browsers {
+    pub(crate) preview: crate::preview::PreviewRegistry,
     driver: std::sync::Arc<tokio::sync::Mutex<crate::Driver>>,
     owner: uuid::Uuid,
     epoch: crate::desktop::NativeEpochId,
-    cursor_spec: Option<std::sync::Arc<std::sync::Mutex<crate::cursor::Spec>>>,
+    cursor_spec: Option<std::sync::Arc<crate::cursor::Spec>>,
     connections: Vec<BrowserConnection>,
     extension_providers: Vec<Provider>,
     extension_errors: Vec<String>,
-    clipboards: HashMap<String, clipboard_bridge::Backend>,
+    clipboards: HashMap<String, clipboard::Backend>,
+    pub(crate) active_tab: Option<String>,
     targets: HashMap<String, Tab>,
 }
 // Borrow the actual invocation only for this call stack. No grant or
@@ -108,12 +107,13 @@ impl<'a> BrowserCall<'a> {
 #[derive(Clone, Deserialize)]
 struct TabInfo {
     id: String,
-    #[serde(deserialize_with = "JsonStringLiteral::deserialize_raw")]
-    title: JsonStringLiteral,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
     url: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: String,
-    #[serde(rename = "webSocketDebuggerUrl")]
+    #[serde(rename = "webSocketDebuggerUrl", default)]
     websocket: Option<String>,
     #[serde(skip)]
     extension: Option<cua_driver_core::browser::ExtensionTabInfo>,
@@ -123,42 +123,34 @@ struct TabSource {
     generation: String,
     info: TabInfo,
 }
-enum InitialState {
-    Observe,
-    Deferred,
-}
+
 struct Tab {
-    page_assets: capability::Inventories,
+    observation: Option<steps::Observation>,
+
     provider: Provider,
     generation: String,
     info: TabInfo,
     connection: Option<TabConnection>,
     origin_proof: Option<origin::DocumentOrigin>,
     navigation_admission: Option<origin::NavigationAdmission>,
-    extension_claim: Option<cua_driver_core::browser::ExtensionPhysicalClaim>,
-    extension_wire: Option<cua_driver_core::browser::ExtensionWireContext>,
-    extension_host_operation: Option<extension::BoundHostOperation>,
     // Actual acknowledged provenance/order, never a metadata-derived grant.
-    extension_acquisition: Option<extension::Acquisition>,
-    fixed_presentation: Option<extension::FixedPresentationScope>,
     frame: Option<String>,
     refs: HashMap<u64, ElementRef>,
     frames: frames::Frames,
     ax: ax::Projection,
-    previous: Option<String>,
+
     navigation: Option<Navigation>,
-    cursor_world: Option<(String, u64)>,
     cursor_epoch: crate::desktop::NativeEpochId,
     cursor_owner: uuid::Uuid,
     cursor_host: std::sync::Arc<tokio::sync::Mutex<Host>>,
-    cursor_spec: Option<std::sync::Arc<std::sync::Mutex<crate::cursor::Spec>>>,
+    cursor_spec: Option<std::sync::Arc<crate::cursor::Spec>>,
     last_turn: String,
     last_execution: crate::ExecutionCorrelation,
     dialogs: Option<dialogs::Controller>,
     downloads: Option<downloads::Controller>,
     filechoosers: Option<filechooser::Store>,
-    dialog_host: Option<std::sync::Arc<dyn crate::BrowserHostEffects>>,
-    clipboard: Option<clipboard_bridge::Bridge>,
+    upload_staging: Vec<tempfile::TempDir>,
+
     clipboard_store: std::sync::Arc<crate::browser_clipboard::Store>,
     clipboard_authorization: Option<std::sync::Arc<dyn crate::BrowserAttachmentAuthorization>>,
     attachment_settlement: Option<std::sync::Arc<dyn crate::OperationSettlement>>,
@@ -195,43 +187,15 @@ impl TabConnection {
 struct ReadBudget {
     remaining: Duration,
 }
-impl ReadBudget {
-    fn new(options: &BrowserReadOptions) -> Result<Self, ToolError> {
-        Ok(Self {
-            remaining: crate::protocol::timeout_duration(options.timeout_ms.unwrap_or(3000) as f64)?,
-        })
-    }
-}
 #[derive(Clone, Copy)]
 enum ReadEffect {
     Observation,
-    ExtensionPreparation,
 }
 impl ReadEffect {
     fn interrupted(self, message: &str) -> ToolError {
         match self {
             Self::Observation => failed(message),
-            Self::ExtensionPreparation => unknown(format!(
-                "{message}; driver preparation may still be pending"
-            )),
         }
-    }
-    fn read_failure(self, error: ToolError) -> ToolError {
-        match (self, error) {
-            (Self::Observation, ToolError::OutcomeUnknown(message)) => failed(message),
-            (_, error) => error,
-        }
-    }
-    fn uncertain(self, error: &ToolError) -> bool {
-        matches!(self, Self::ExtensionPreparation)
-            && matches!(
-                error,
-                ToolError::OutcomeUnknown(_)
-                    | ToolError::CleanupUnconfirmed(_)
-                    | ToolError::Persistence(_)
-                    | ToolError::OperationUnknown { .. }
-                    | ToolError::OperationCleanupUnconfirmed { .. }
-            )
     }
 }
 async fn read_step<T>(
@@ -254,7 +218,7 @@ async fn read_step_for<T>(
         return Err(failed("Browser read cancelled"));
     }
     if budget.remaining.is_zero() {
-        return Err(failed("Playwright selector deadline exceeded"));
+        return Err(failed("Browser observation deadline exceeded"));
     }
     let began = tokio::time::Instant::now();
     let mut polled = false;
@@ -268,7 +232,7 @@ async fn read_step_for<T>(
             biased;
             _ = cancellation.cancelled() => Err("Browser read cancelled"),
             result = tokio::time::timeout(budget.remaining, tracked) => {
-                result.map_err(|_| "Playwright selector deadline exceeded")
+                result.map_err(|_| "Browser observation deadline exceeded")
             }
         }
     };
@@ -283,79 +247,19 @@ async fn read_step_for<T>(
 }
 enum Navigation {
     Loader(String),
-    Reload(String),
-    Url(String),
 }
 #[derive(Clone)]
 struct Cdp {
     connection: std::sync::Arc<cua_driver_core::browser::cdp_ws::CdpConnection>,
     dialogs: Option<dialogs::Link>,
-    extension_context: Option<cua_driver_core::browser::ExtensionWireContext>,
-    preparation: extension::PreparationTransport,
 }
-
-// Preserve the Host's typed pre-dispatch refusal/uncertainty through existing
-// anyhow CDP plumbing. This is not a transport reply or text classifier.
-#[derive(Debug)]
-struct CdpPreparationFailure(ToolError);
-impl std::fmt::Display for CdpPreparationFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, formatter)
-    }
-}
-impl std::error::Error for CdpPreparationFailure {}
 
 impl Cdp {
-    fn with_effect_scope(&self, scope: std::sync::Arc<dyn crate::BrowserEffectScope>) -> Self {
-        let mut socket = self.clone();
-        socket.preparation = self.preparation.with_effect_scope(scope);
-        socket
-    }
-
-    fn spawn_host_effect(
-        &self,
-        host: &std::sync::Arc<dyn crate::BrowserHostEffects>,
-        factory: impl FnOnce(Cdp) -> crate::HostEffectFuture + Send + 'static,
-        rejected: Box<dyn FnOnce(ToolError) + Send>,
-    ) -> Result<(), ToolError> {
-        if matches!(
-            self.preparation,
-            extension::PreparationTransport::NotRequired
-        ) {
-            // Generic CDP and metadata-only adapters retain their existing
-            // effect path. No artificial driver preparation scope is needed.
-            host.spawn_guarded(factory(self.clone()), rejected)
-        } else {
-            let socket = self.clone();
-            host.spawn_scoped_guarded(
-                Box::new(move |scope| factory(socket.with_effect_scope(scope))),
-                rejected,
-            )
-        }
-    }
-
-    /// This marker is created only before this physical CDP call is submitted.
-    /// An older effect may still be unknown; this is not its settlement proof.
-    fn is_pre_dispatch_guard_failure(error: &anyhow::Error) -> bool {
-        error.is::<CdpPreparationFailure>()
-    }
-
     fn failure(error: anyhow::Error) -> ToolError {
-        if let Some(preparation) = error.downcast_ref::<CdpPreparationFailure>() {
-            return preparation.0.clone();
-        }
-        use cua_driver_core::browser::{
-            CdpFailureDisposition,
-            cdp_ws::{CdpReplyError, ExtensionCdpRefusal},
-        };
+        use cua_driver_core::browser::{CdpFailureDisposition, cdp_ws::CdpReplyError};
         let disposition = error
             .downcast_ref::<CdpReplyError>()
-            .map(CdpReplyError::disposition)
-            .or_else(|| {
-                error
-                    .downcast_ref::<ExtensionCdpRefusal>()
-                    .map(ExtensionCdpRefusal::disposition)
-            });
+            .map(CdpReplyError::disposition);
         let message = error.to_string();
         // A matched driver invocation error can follow Chrome's timeout while
         // the Chrome effect continues. Only trusted local producer disposition
@@ -399,8 +303,6 @@ impl Cdp {
         Ok(Self {
             connection: std::sync::Arc::new(connection),
             dialogs: None,
-            extension_context: None,
-            preparation: extension::PreparationTransport::NotRequired,
         })
     }
     async fn raw_call(
@@ -409,19 +311,7 @@ impl Cdp {
         method: &str,
         params: Value,
     ) -> anyhow::Result<Value> {
-        let _preparation = self
-            .preparation
-            .before_request()
-            .await
-            .map_err(|error| anyhow::Error::new(CdpPreparationFailure(error)))?;
-        match &self.extension_context {
-            Some(context) => {
-                self.connection
-                    .call_with_extension_context(context, session, method, params)
-                    .await
-            }
-            None => self.connection.call(session, method, params).await,
-        }
+        self.connection.call(session, method, params).await
     }
     async fn raw_observation(
         &self,
@@ -429,23 +319,9 @@ impl Cdp {
         method: &str,
         params: Value,
     ) -> anyhow::Result<Value> {
-        let _preparation = self
-            .preparation
-            .before_request()
+        self.connection
+            .call_observation(session, method, params)
             .await
-            .map_err(|error| anyhow::Error::new(CdpPreparationFailure(error)))?;
-        match &self.extension_context {
-            Some(context) => {
-                self.connection
-                    .call_observation_with_extension_context(context, session, method, params)
-                    .await
-            }
-            None => {
-                self.connection
-                    .call_observation(session, method, params)
-                    .await
-            }
-        }
     }
     async fn request(&self, method: &str, params: Value) -> Result<Value, ToolError> {
         self.request_in(None, method, params).await
@@ -475,15 +351,7 @@ impl Cdp {
             dialogs.synchronize().await;
             dialogs.state.check_method(method)?;
         }
-        let _preparation = self.preparation.before_request().await?;
-        let result = match &self.extension_context {
-            Some(context) => {
-                self.connection
-                    .call_with_extension_context(context, session, method, params)
-                    .await
-            }
-            None => self.connection.call(session, method, params).await,
-        };
+        let result = self.connection.call(session, method, params).await;
         if let Some(dialogs) = &self.dialogs {
             dialogs.synchronize().await;
         }
@@ -506,28 +374,12 @@ impl Cdp {
         read: cua_driver_core::browser::cdp_ws::CdpMetadataRead,
         params: Value,
     ) -> Result<String, ToolError> {
-        let call = async {
-            let _preparation = self
-                .preparation
-                .before_request()
-                .await
-                .map_err(|error| anyhow::Error::new(CdpPreparationFailure(error)))?;
-            match &self.extension_context {
-                Some(context) => {
-                    self.connection
-                        .call_metadata_observation_with_extension_context(
-                            context, session, read, params,
-                        )
-                        .await
-                }
-                None => {
-                    self.connection
-                        .call_metadata_observation(session, read, params)
-                        .await
-                }
-            }
-        };
-        self.observe_reply(read.as_str(), call).await
+        self.observe_reply(
+            read.as_str(),
+            self.connection
+                .call_metadata_observation(session, read, params),
+        )
+        .await
     }
 
     async fn observe_reply<T>(
@@ -613,16 +465,15 @@ async fn inventory(provider: &BrowserConnection) -> Result<(String, Vec<TabInfo>
 }
 fn tab_info(provider: &Provider, tab: &TabInfo) -> Value {
     if let Some(extension) = &tab.extension {
-        return extension::tab_info(extension);
+        return provider::extension_tab_json(extension);
     }
-    json!({"id":provider.public_tab_id(&tab.id),"providerTabId":tab.id,"browserId":provider.id(),"titleJson":tab.title,"url":tab.url})
+    json!({"id":provider.public_tab_id(&tab.id),"providerTabId":tab.id,"browserId":provider.id(),"title":tab.title,"url":tab.url})
 }
 fn tab_matches(provider: &Provider, tab: &TabInfo, id: &str) -> bool {
     id == tab.id
         || id == provider.public_tab_id(&tab.id)
         || (provider.extension().is_some()
-            && cua_driver_core::browser::parse_browser_tab_id(id)
-                .is_some_and(|raw| raw.to_string() == tab.id))
+            && id.parse::<u64>().is_ok_and(|raw| raw.to_string() == tab.id))
 }
 impl Browsers {
     pub(crate) fn new(driver: std::sync::Arc<tokio::sync::Mutex<crate::Driver>>) -> Self {
@@ -637,11 +488,13 @@ impl Browsers {
             driver,
             owner,
             epoch: crate::desktop::NativeEpochId::new(),
+            preview: Default::default(),
             cursor_spec: None,
             connections: Vec::new(),
             extension_providers: Vec::new(),
             extension_errors: Vec::new(),
             clipboards: HashMap::new(),
+            active_tab: None,
             targets: HashMap::new(),
         }
     }
@@ -650,17 +503,20 @@ impl Browsers {
         driver: std::sync::Arc<tokio::sync::Mutex<crate::Driver>>,
         owner: uuid::Uuid,
         epoch: crate::desktop::NativeEpochId,
-        cursor_spec: std::sync::Arc<std::sync::Mutex<crate::cursor::Spec>>,
+        preview: crate::preview::PreviewRegistry,
+        cursor_spec: std::sync::Arc<crate::cursor::Spec>,
     ) -> Self {
         Self {
             driver,
             owner,
             epoch,
+            preview,
             cursor_spec: Some(cursor_spec),
             connections: Vec::new(),
             extension_providers: Vec::new(),
             extension_errors: Vec::new(),
             clipboards: HashMap::new(),
+            active_tab: None,
             targets: HashMap::new(),
         }
     }
@@ -677,7 +533,6 @@ impl Browsers {
         let browser = BrowserIdentity::of(provider, &generation)?;
         let host = self.host().await;
         let host = host.lock().await;
-        host.known(&browser)?;
         Ok((
             generation,
             tabs.into_iter()
@@ -686,46 +541,16 @@ impl Browsers {
         ))
     }
 
-    async fn use_tab(
-        &self,
-        identity: &TabIdentity,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-        cancellation: &CancellationToken,
-    ) -> Result<(), ToolError> {
-        let provider = self
-            .host()
-            .await
-            .lock()
-            .await
-            .tabs
-            .get(identity)
-            .map(|lease| lease.creator.provider.clone());
-        if let Some(provider) = provider {
-            self.ensure_provider_handoff(&provider, cancellation)
-                .await?;
-        }
-        self.host()
-            .await
-            .lock()
-            .await
-            .use_tab(identity, self.owner, turn, execution)
+    async fn use_tab(&self, identity: &TabIdentity) -> Result<(), ToolError> {
+        self.host().await.lock().await.use_tab(identity, self.owner)
     }
-
-    pub(crate) fn target_label(&self, id: &str) -> Option<&str> {
-        self.targets.get(id).map(|tab| tab.provider.id())
-    }
-
     pub(crate) fn configure(
         &mut self,
         connections: Vec<BrowserConnection>,
-        language: Language,
     ) -> Result<(), ToolError> {
         validate_connections(&connections)?;
         if connections != self.connections && !self.targets.is_empty() {
-            return Err(failed(
-                crate::language::i18n_catalog::browser::config_changed(language),
-            ));
+            return Err(failed("Browser configuration changed during run"));
         }
         if connections != self.connections {
             self.clipboards.clear();
@@ -733,810 +558,99 @@ impl Browsers {
         self.connections = connections;
         Ok(())
     }
-    pub(crate) async fn state(&self) -> (Vec<Value>, Vec<String>) {
-        let mut providers: Vec<_> = self
-            .connections
-            .iter()
-            .cloned()
-            .map(Provider::Cdp)
-            .collect();
-        let discovered = provider::discover(&self.driver, self.owner).await;
-        let mut errors = discovered.errors;
-        providers.extend(discovered.providers);
-        let mut browsers = Vec::new();
-        for provider in providers {
-            match self.visible_inventory(&provider).await {
-                Ok((_, tabs)) => {
-                    let mut info = provider.info();
-                    info["tabs"] = json!(
-                        tabs.iter()
-                            .map(|tab| tab_info(&provider, tab))
-                            .collect::<Vec<_>>()
-                    );
-                    browsers.push(info);
-                }
-                Err(error) => errors.push(format!("{}: {error}", provider.id())),
-            }
-        }
-        if let Err(error) = self.append_handoff_candidate(&mut browsers).await {
-            let message = error.to_string();
-            if !errors.contains(&message) {
-                errors.push(message);
-            }
-        }
-        (browsers, errors)
-    }
-    pub(crate) async fn invoke(
+    async fn download_path(
         &mut self,
-        command: Command,
-        invocation: &crate::InvocationContext<'_>,
-        cursor: &crate::cursor::Spec,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
+        handle: &str,
+        scope: &str,
+        download_id: &str,
+        call: BrowserCall<'_>,
     ) -> Result<Value, ToolError> {
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
-        if let Command::BrowserRelease { browser_id } = &command {
-            return self.release_browser(browser_id, turn, execution).await;
-        }
-        if matches!(
-            &command,
-            Command::ListBrowsers { .. }
-                | Command::ListTabs { .. }
-                | Command::GetBrowser { .. }
-                | Command::BrowserTab { .. }
-                | Command::GetTab { .. }
-                | Command::CreateBrowserTab { .. }
-                | Command::BrowserSelect { .. }
-                | Command::BrowserSelectedTab { .. }
-                | Command::BrowserNameSession { .. }
-                | Command::BrowserHistory { .. }
-                | Command::BrowserViewportSet { .. }
-                | Command::BrowserViewportReset { .. }
-                | Command::BrowserManagedTabs { .. }
-                | Command::BrowserUserOpenTabs { .. }
-                | Command::BrowserUserGetTabContext { .. }
-                | Command::BrowserUserClaimTab { .. }
-        ) {
-            let discovered = provider::discover(&self.driver, self.owner).await;
-            self.extension_providers = discovered.providers;
-            self.extension_errors = discovered.errors;
-        }
-        let options = match &command {
-            Command::GetBrowser { options } => Some(BrowserOptions {
-                id: options.id.clone(),
-                url: options.url.clone(),
-                extension_instance_id: options.extension_instance_id.clone(),
-            }),
-            _ => self.command_browser_id(&command).map(|id| BrowserOptions {
-                id: Some(id.to_owned()),
-                url: None,
-                extension_instance_id: None,
-            }),
-        };
-        if let Some(options) = options
-            && self.acquire_handoff(&options, cancellation).await?
-        {
-            let discovered = provider::discover(&self.driver, self.owner).await;
-            self.extension_providers = discovered.providers;
-            self.extension_errors = discovered.errors;
-        }
-        self.reconcile_extension_command(&command).await?;
-        self.dispatch(command, invocation, cursor, cancellation, language)
+        let BrowserCall {
+            invocation,
+            cancellation,
+            language,
+        } = call;
+        let identity = self
+            .targets
+            .get(handle)
+            .ok_or_else(|| failed("stale_tab: bind it again"))?
+            .identity()?;
+        self.use_tab(&identity).await?;
+        let tab = self
+            .targets
+            .get_mut(handle)
+            .expect("checked browser handle");
+        tab.last_turn = invocation.turn().to_owned();
+        tab.last_execution = invocation.execution_correlation().clone();
+        tab.authorize_download_path(invocation, cancellation, language)
+            .await?;
+        self.host()
+            .await
+            .lock()
+            .await
+            .downloads
+            .path(self.owner, &identity.browser, scope, download_id)
             .await
     }
-
-    // Return before polling: debug builds reserve separate construction stack
-    // slots for mutually exclusive branches, even when each future is boxed.
-    fn dispatch<'a>(
-        &'a mut self,
-        command: Command,
-        invocation: &'a crate::InvocationContext<'_>,
-        cursor: &'a crate::cursor::Spec,
-        cancellation: &'a CancellationToken,
-        language: Language,
-    ) -> futures_util::future::BoxFuture<'a, Result<Value, ToolError>> {
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
-        let call = BrowserCall::new(invocation, cancellation, language);
-        match command {
-            Command::BrowserViewportSet {
-                browser_id,
-                options,
-            } => Box::pin(async move {
-                self.set_browser_viewport(&browser_id, Some(options), call)
-                    .await
-            }),
-            Command::BrowserViewportReset { browser_id } => {
-                Box::pin(async move { self.set_browser_viewport(&browser_id, None, call).await })
-            }
-            Command::TabPageAssetsList {
-                handle: Handle::Tab(handle),
-            } => Box::pin(async move {
-                let identity = self
-                    .targets
-                    .get(&handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self.targets.get_mut(&handle).expect("checked browser tab");
-                tab.last_turn = turn.to_owned();
-                tab.last_execution = execution.clone();
-                tab.page_assets_list(call).await
-            }),
-            Command::TabPageAssetsBundle {
-                handle: Handle::Tab(handle),
-                options,
-            } => Box::pin(async move {
-                let identity = self
-                    .targets
-                    .get(&handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self.targets.get_mut(&handle).expect("checked browser tab");
-                tab.last_turn = turn.to_owned();
-                tab.last_execution = execution.clone();
-                tab.page_assets_bundle(options, call).await
-            }),
-
-            Command::BrowserSelect { selection } => {
-                Box::pin(async move { self.select_browser(selection).await })
-            }
-            Command::BrowserSelectedTab { browser_id } => {
-                Box::pin(async move { self.selected_tab(&browser_id, call).await })
-            }
-            Command::BrowserNameSession { browser_id, name } => {
-                Box::pin(async move { self.name_session(&browser_id, &name, call).await })
-            }
-            Command::BrowserHistory {
-                browser_id,
-                options,
-            } => Box::pin(async move { self.user_history(&browser_id, options, call).await }),
-            Command::BrowserCua {
-                handle: Handle::Tab(handle),
-                operation,
-            } => Box::pin(async move { self.cua(&handle, operation, call, cursor).await }),
-            Command::BrowserManagedTabs { browser_id } => {
-                Box::pin(async move { self.managed_tabs(&browser_id, call).await })
-            }
-            Command::BrowserUserOpenTabs { browser_id } => {
-                Box::pin(async move { self.user_tabs(&browser_id).await })
-            }
-            Command::BrowserScreenshot {
-                handle: Handle::Tab(handle),
-                options,
-            } => Box::pin(async move { self.screenshot(&handle, options, call).await }),
-            Command::BrowserMarkTab {
-                handle: Handle::Tab(handle),
-                status,
-            } => Box::pin(async move {
-                self.mark_tab(&handle, status, invocation, cancellation, language)
-                    .await
-            }),
-            Command::BrowserUserGetTabContext { browser_id, tab_id } => Box::pin(async move {
-                self.user_tab_context(&browser_id, &tab_id, invocation, cancellation)
-                    .await
-            }),
-            Command::BrowserUserClaimTab { browser_id, tab_id } => Box::pin(async move {
-                self.claim_user_tab(&browser_id, &tab_id, invocation, cancellation, language)
-                    .await
-            }),
-            Command::ListBrowsers { .. } => Box::pin(async move {
-                let mut browsers = Vec::new();
-                let mut failure = None;
-                for provider in self.providers(None)? {
-                    match self.visible_inventory(&provider).await {
-                        Ok(_) => browsers.push(provider.info()),
-                        Err(error) => retain_inventory_error(&mut failure, error),
-                    }
-                }
-                if let Err(error) = self.append_handoff_candidate(&mut browsers).await {
-                    retain_inventory_error(&mut failure, error);
-                }
-                if browsers.is_empty() {
-                    if let Some(error) = failure {
-                        return Err(error);
-                    }
-                    if !self.extension_errors.is_empty() {
-                        return Err(failed(self.extension_errors.join("\n")));
-                    }
-                }
-                Ok(json!(browsers))
-            }),
-            Command::ListTabs { options } => Box::pin(async move {
-                let mut tabs = Vec::new();
-                for provider in self.providers(options.browser.as_deref())? {
-                    let (_, listed) = self.visible_inventory(&provider).await?;
-                    tabs.extend(listed.iter().map(|tab| tab_info(&provider, tab)));
-                }
-                Ok(json!(tabs))
-            }),
-            Command::GetBrowser { options } => Box::pin(async move {
-                if options.id.is_none()
-                    && let Some(url) = options.url
-                {
-                    normalized_url(&url)?;
-                }
-                let id = options.id.as_deref();
-                let mut matches = Vec::new();
-                let mut failure = None;
-                for provider in self.providers(id)? {
-                    if options.extension_instance_id.as_deref().is_some_and(|id| {
-                        provider
-                            .extension()
-                            .is_none_or(|extension| extension.identity().instance_id != id)
-                    }) {
-                        continue;
-                    }
-                    match self.visible_inventory(&provider).await {
-                        Ok(_) => matches.push(provider),
-                        Err(error) => retain_inventory_error(&mut failure, error),
-                    }
-                }
-                if matches.is_empty()
-                    && let Some(error) = failure
-                {
-                    return Err(error);
-                }
-                if matches.len() != 1 {
-                    return Err(failed(
-                        crate::language::i18n_catalog::browser::selection_ambiguous(language),
-                    ));
-                }
-                Ok(matches[0].info())
-            }),
-            Command::BrowserTab {
-                browser_id,
-                reference,
-            } => Box::pin(async move {
-                let provider = self.providers(Some(&browser_id))?[0].clone();
-                match reference {
-                    BrowserTabReference::New => {
-                        self.create(
-                            provider,
-                            None,
-                            InitialState::Deferred,
-                            invocation,
-                            cancellation,
-                            language,
-                        )
-                        .await
-                    }
-                    BrowserTabReference::Existing(id) => {
-                        if id.is_empty() {
-                            return Err(failed("tab ID is required"));
-                        }
-                        let (generation, info) = match provider.extension() {
-                            Some(_) => self.extension_exact_metadata(&provider, &id, call).await?,
-                            None => {
-                                let (generation, tabs) = provider.inventory().await?;
-                                let info = tabs
-                                    .into_iter()
-                                    .find(|tab| tab_matches(&provider, tab, &id))
-                                    .ok_or_else(|| {
-                                        failed("tab is unavailable in the selected browser")
-                                    })?;
-                                (generation, info)
-                            }
-                        };
-                        self.bind(
-                            TabSource {
-                                provider,
-                                generation,
-                                info,
-                            },
-                            InitialState::Deferred,
-                            invocation,
-                            cancellation,
-                            language,
-                        )
-                        .await
-                    }
-                }
-            }),
-            command @ (Command::ClipboardRead {
-                handle: Handle::Tab(_),
-            }
-            | Command::ClipboardReadText {
-                handle: Handle::Tab(_),
-            }
-            | Command::ClipboardWrite {
-                handle: Handle::Tab(_),
-                ..
-            }
-            | Command::ClipboardWriteText {
-                handle: Handle::Tab(_),
-                ..
-            }) => Box::pin(async move {
-                let handle = match &command {
-                    Command::ClipboardRead {
-                        handle: Handle::Tab(handle),
-                    }
-                    | Command::ClipboardReadText {
-                        handle: Handle::Tab(handle),
-                    }
-                    | Command::ClipboardWrite {
-                        handle: Handle::Tab(handle),
-                        ..
-                    }
-                    | Command::ClipboardWriteText {
-                        handle: Handle::Tab(handle),
-                        ..
-                    } => handle,
-                    _ => unreachable!(),
-                };
-                let identity = self
-                    .targets
-                    .get(handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self.targets.get_mut(handle).unwrap();
-                tab.last_turn = turn.to_owned();
-                tab.last_execution = execution.clone();
-                tab.authorize(None, invocation, cancellation, language)
-                    .await?;
-                tab.ensure_clipboard_bridge(turn, call).await?;
-                check_input(cancellation)?;
-                let store = &tab.clipboard_store;
-                store
-                    .access(|items| {
-                        check_input(cancellation)?;
-                        match command {
-                            Command::ClipboardRead { .. } => Ok(json!(items)),
-                            Command::ClipboardReadText { .. } => Ok(json!(
-                                items
-                                    .iter()
-                                    .flat_map(ClipboardItem::entries)
-                                    .find(|entry| entry.mime_type() == "text/plain")
-                                    .and_then(|entry| match entry.payload() {
-                                        ClipboardPayload::Text { text } => Some(text.as_str()),
-                                        ClipboardPayload::Base64 { .. } => None,
-                                    })
-                                    .unwrap_or_default()
-                            )),
-                            Command::ClipboardWrite {
-                                items: replacement, ..
-                            } => {
-                                *items = replacement.into_vec();
-                                Ok(Value::Null)
-                            }
-                            Command::ClipboardWriteText { text, .. } => {
-                                *items = ClipboardItems::text(text).into_vec();
-                                Ok(Value::Null)
-                            }
-                            _ => unreachable!(),
-                        }
-                    })
-                    .await
-            }),
-            Command::BrowserFileChooserSetFiles {
-                handle,
-                file_chooser_id,
-                files,
-                options,
-            } => Box::pin(async move {
-                self.set_file_chooser_files(
-                    handle,
-                    file_chooser_id,
-                    files,
-                    options,
-                    BrowserCall::new(invocation, cancellation, language),
-                )
-                .await
-            }),
-            Command::BrowserDownloadPath {
-                handle: Handle::Tab(handle),
-                scope,
-                download_id,
-                options: _,
-            } => {
-                Box::pin(async move {
-                    // Check actual acquisition history before use_tab can update
-                    // the logical lease's recorded turn.
-                    self.check_download_tab_lease(
-                        &handle,
-                        invocation.turn(),
-                        invocation.execution_correlation(),
-                    )
-                    .await?;
-                    let identity = self
-                        .targets
-                        .get(&handle)
-                        .ok_or_else(|| failed("stale_tab: bind it again"))?
-                        .identity()?;
-                    self.use_tab(&identity, turn, execution, cancellation)
-                        .await?;
-                    let tab = self
-                        .targets
-                        .get_mut(&handle)
-                        .expect("checked browser handle");
-                    tab.last_turn = turn.to_owned();
-                    tab.last_execution = execution.clone();
-                    tab.authorize_download_path(invocation, cancellation, language)
-                        .await?;
-                    self.host()
-                        .await
-                        .lock()
-                        .await
-                        .download_metadata
-                        .path(self.owner, &identity.browser, &scope, &download_id)
-                        .await
-                })
-            }
-            Command::BrowserDownloadMedia {
-                handle: Handle::Tab(handle),
-                target,
-                options,
-            } => Box::pin(async move {
-                let identity = self
-                    .targets
-                    .get(&handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self
-                    .targets
-                    .get_mut(&handle)
-                    .expect("checked browser handle");
-                match target {
-                    BrowserMediaTarget::Locator { locator } => {
-                        tab.last_turn = turn.to_owned();
-                        tab.last_execution = execution.clone();
-                        tab.authorize(None, invocation, cancellation, language)
-                            .await?;
-                        tab.verify(BrowserCall::new(invocation, cancellation, language))
-                            .await?;
-                        let document = tab.document();
-                        tab.playwright_download_media(&locator, &options, document, call)
-                            .await
-                    }
-                    BrowserMediaTarget::Coordinates { .. } | BrowserMediaTarget::DomNode { .. } => {
-                        let command = if matches!(target, BrowserMediaTarget::Coordinates { .. }) {
-                            "cua_download_media"
-                        } else {
-                            "dom_cua_download_media"
-                        };
-                        let info = tab.provider.info();
-                        let name = info["name"].as_str().unwrap_or("Browser");
-                        Err(failed(format!(
-                            "{name} does not support command \"{command}\"."
-                        )))
-                    }
-                }
-            }),
-            Command::BrowserMutation {
-                handle: Handle::Tab(handle),
-                locator,
-                operation,
-            } => Box::pin(async move {
-                playwright::validate_mutation(&operation)?;
-                let identity = self
-                    .targets
-                    .get(&handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self.targets.get_mut(&handle).unwrap();
-                tab.last_turn = turn.to_owned();
-                tab.last_execution = execution.clone();
-                tab.authorize(None, invocation, cancellation, language)
-                    .await?;
-                let document = tab.document();
-                tab.playwright_mutation(&locator, operation, document, cursor, call)
-                    .await
-            }),
-            Command::BrowserEvaluate {
-                handle: Handle::Tab(handle),
-                locator,
-                mode,
-                script_json,
-                options,
-            } => Box::pin(async move {
-                if (mode == BrowserEvaluateMode::Page) != locator.is_none() {
-                    return Err(failed(
-                        "browser evaluation mode does not match its selector scope",
-                    ));
-                }
-                let identity = self
-                    .targets
-                    .get(&handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self
-                    .targets
-                    .get_mut(&handle)
-                    .expect("checked browser handle");
-                tab.last_turn = turn.to_owned();
-                tab.last_execution = execution.clone();
-                let mut budget = Some(ReadBudget {
-                    remaining: options.budget()?,
-                });
-                tab.authorize_with_budget(
-                    None,
-                    invocation,
-                    cancellation,
-                    language,
-                    extension::ClaimIntent::Implicit,
-                    &mut budget,
-                )
-                .await?;
-                tab.playwright_evaluate(
-                    locator.as_ref(),
-                    mode,
-                    &script_json,
-                    &options,
-                    budget.expect("evaluate budget remains owned by this call"),
-                    call,
-                )
-                .await
-            }),
-
-            Command::BrowserRead {
-                handle: Handle::Tab(handle),
-                locator,
-                operation,
-                options,
-            } => Box::pin(async move {
-                playwright::validate(&operation, &options)?;
-                let identity = self
-                    .targets
-                    .get(&handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self.targets.get_mut(&handle).unwrap();
-                tab.last_turn = turn.to_owned();
-                tab.last_execution = execution.clone();
-                let mut budget = Some(ReadBudget::new(&options)?);
-                tab.authorize_with_budget(
-                    None,
-                    invocation,
-                    cancellation,
-                    language,
-                    extension::ClaimIntent::Implicit,
-                    &mut budget,
-                )
-                .await?;
-                let document = tab.document();
-                tab.playwright_read(
-                    &locator,
-                    operation,
-                    budget.expect("read budget remains owned by this call"),
-                    document,
-                    call,
-                )
-                .await
-            }),
-            command @ (Command::GetJsDialog {
-                handle: Handle::Tab(_),
-                ..
-            }
-            | Command::HandleJsDialog {
-                handle: Handle::Tab(_),
-                ..
-            }) => Box::pin(async move {
-                let handle = match &command {
-                    Command::GetJsDialog {
-                        handle: Handle::Tab(handle),
-                    }
-                    | Command::HandleJsDialog {
-                        handle: Handle::Tab(handle),
-                        ..
-                    } => handle,
-                    _ => unreachable!(),
-                };
-                let identity = self
-                    .targets
-                    .get(handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self.targets.get_mut(handle).unwrap();
-                tab.last_turn = turn.to_owned();
-                tab.last_execution = execution.clone();
-                tab.authorize(None, invocation, cancellation, language)
-                    .await?;
-                if let Some(controller) = &tab.dialogs {
-                    controller.link.synchronize().await;
-                }
-                match command {
-                    Command::GetJsDialog { .. } => Ok(tab
-                        .dialogs
-                        .as_ref()
-                        .and_then(|controller| controller.link.state.current())
-                        .map(|dialog| json!(dialog.metadata))
-                        .unwrap_or(Value::Null)),
-                    Command::HandleJsDialog {
-                        dialog_id,
-                        action,
-                        prompt_text,
-                        ..
-                    } => {
-                        tab.handle_dialog(&dialog_id, action, prompt_text, invocation, cancellation)
-                            .await
-                    }
-                    _ => unreachable!(),
-                }
-            }),
-            Command::TabMetadata {
-                handle: Handle::Tab(handle),
-            } => Box::pin(async move {
-                let identity = self
-                    .targets
-                    .get(&handle)
-                    .ok_or_else(|| failed("stale_tab: bind it again"))?
-                    .identity()?;
-                self.use_tab(&identity, turn, execution, cancellation)
-                    .await?;
-                let tab = self.targets.get_mut(&handle).unwrap();
-                tab.last_turn = turn.to_owned();
-                tab.last_execution = execution.clone();
-                tab.refresh_info(call).await?;
-                if let Some(extension) = &tab.info.extension {
-                    Ok(extension::tab_info(extension))
-                } else {
-                    Ok(json!({"titleJson":tab.info.title,"url":tab.info.url}))
-                }
-            }),
-            Command::GetTab { reference, options } => {
-                Box::pin(async move {
-                    let mut matches = Vec::new();
-                    for provider in self.providers(options.browser.as_deref())? {
-                        if provider.extension().is_some()
-                            && matches!(&reference, TabReference::Id(_))
-                        {
-                            let (generation, tabs) =
-                                self.extension_session_metadata(&provider, call).await?;
-                            if let Some(tab) = tabs.into_iter().find(|tab| match &reference {
-                                TabReference::Id(id) => tab_matches(&provider, tab, id),
-                                _ => false,
-                            }) {
-                                matches.push((provider.clone(), generation, tab, true));
-                                continue;
-                            }
-                            // A real known acquisition missing from the filtered
-                            // session view is unavailable, never globally reselected.
-                            if let TabReference::Id(id) = &reference
-                                && self
-                                    .extension_has_acquisition(&provider, &generation, id)
-                                    .await?
-                            {
-                                return Err(failed(
-                                    "tab_unavailable: known tab is not in this session's visible metadata",
-                                ));
-                            }
-                        }
-                        let (generation, tabs) = provider.inventory().await?;
-                        for tab in tabs {
-                            let selected = match &reference {
-                                TabReference::Id(id) => tab_matches(&provider, &tab, id),
-                                TabReference::Url { url } => &tab.url == url,
-                                TabReference::Mention { .. } => {
-                                    return Err(failed(
-                                        "tab mentions require a connected client provider",
-                                    ));
-                                }
-                            };
-                            if selected {
-                                matches.push((provider.clone(), generation.clone(), tab, false));
-                            }
-                        }
-                    }
-                    if matches.len() != 1 {
-                        return Err(failed(
-                            crate::language::i18n_catalog::browser::tab_selection_ambiguous(
-                                language,
-                            ),
-                        ));
-                    }
-                    let (provider, generation, tab, session_metadata) = matches.pop().unwrap();
-                    if provider.extension().is_some()
-                        && !session_metadata
-                        && !self
-                            .extension_has_acquisition(&provider, &generation, &tab.id)
-                            .await?
-                    {
-                        let bound = self
-                            .claim_user_tab(
-                                provider.id(),
-                                &tab.id,
-                                invocation,
-                                cancellation,
-                                language,
-                            )
-                            .await?;
-                        let Handle::Tab(handle) =
-                            serde_json::from_value(bound["handle"].clone()).map_err(failed)?
-                        else {
-                            unreachable!()
-                        };
-                        let observed = self
-                            .observe(
-                                &handle,
-                                ObservationKind::Ax,
-                                false,
-                                invocation,
-                                cancellation,
-                                language,
-                            )
-                            .await?;
-                        let mut bound = bound;
-                        bound["state"] = observed["state"].clone();
-                        return Ok(bound);
-                    }
-                    self.bind(
-                        TabSource {
-                            provider,
-                            generation,
-                            info: tab,
-                        },
-                        InitialState::Observe,
-                        invocation,
-                        cancellation,
-                        language,
-                    )
-                    .await
-                })
-            }
-            Command::CreateBrowserTab {
-                browser_id,
-                url,
-                options,
-            } => Box::pin(async move {
-                let provider = self.providers(Some(&browser_id))?[0].clone();
-                if let Some(name) = options.session_name {
-                    self.name_session(&browser_id, &name, call).await?;
-                }
-                if options.visible.is_some() {
-                    return Err(failed("Capability is not available: visibility"));
-                }
-                let url = url.map(|url| convenience_url(&url));
-                self.create(
-                    provider,
-                    url,
-                    InitialState::Observe,
-                    invocation,
-                    cancellation,
-                    language,
-                )
-                .await
-            }),
-            Command::Observe {
-                handle: Handle::Tab(handle),
-                kind,
-                options,
-            } => Box::pin(async move {
-                self.observe(
-                    &handle,
-                    kind,
-                    !options.disable_diffing,
-                    invocation,
-                    cancellation,
-                    language,
-                )
-                .await
-            }),
-            Command::Action {
-                handle: Handle::Tab(handle),
-                action,
-            } => Box::pin(async move {
-                self.action(&handle, action, invocation, cursor, cancellation, language)
-                    .await
-            }),
-            _ => Box::pin(std::future::ready(Err(failed("invalid browser operation")))),
+    async fn attach_tab(
+        &mut self,
+        reference: TabReference,
+        browser: Option<&str>,
+        call: BrowserCall<'_>,
+    ) -> Result<Value, ToolError> {
+        let BrowserCall {
+            invocation,
+            cancellation,
+            language,
+        } = call;
+        if matches!(reference, TabReference::Mention { .. }) {
+            return Err(failed("tab mentions require a connected client provider"));
         }
+        let mut matches = Vec::new();
+        for provider in self.providers(browser)? {
+            let (generation, tabs) = provider.inventory().await?;
+            for tab in tabs {
+                let selected = match &reference {
+                    TabReference::Id(id) => tab_matches(&provider, &tab, id),
+                    TabReference::Url { url } => &tab.url == url,
+                    TabReference::Mention { .. } => unreachable!(),
+                };
+                if selected {
+                    matches.push((provider.clone(), generation.clone(), tab, false));
+                }
+            }
+        }
+        if matches.is_empty() {
+            let label = match &reference {
+                TabReference::Id(id) => {
+                    format!("Tab '{id}' not found; choose an exact ID from tabs.list")
+                }
+                TabReference::Url { url } => {
+                    format!("Tab with URL '{url}' not found; choose an exact ID from tabs.list")
+                }
+                TabReference::Mention { .. } => unreachable!(),
+            };
+            return Err(failed(label));
+        }
+        if matches.len() > 1 {
+            return Err(failed(
+                crate::language::i18n_catalog::browser::tab_selection_ambiguous(language),
+            ));
+        }
+        let (provider, generation, tab, _session_metadata) = matches.pop().unwrap();
+        self.bind(
+            TabSource {
+                provider,
+                generation,
+                info: tab,
+            },
+            invocation,
+            cancellation,
+            language,
+        )
+        .await
     }
+
     fn providers(&self, id: Option<&str>) -> Result<Vec<Provider>, ToolError> {
         let providers: Vec<_> = self
             .connections
@@ -1572,134 +686,112 @@ impl Browsers {
         &mut self,
         provider: Provider,
         url: Option<String>,
-        initial: InitialState,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
     ) -> Result<Value, ToolError> {
-        self.ensure_provider_handoff(&provider, cancellation)
-            .await?;
-        if provider.extension().is_some() {
-            return self
-                .create_extension(provider, url, initial, invocation, cancellation, language)
-                .await;
-        }
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
-        let (generation, _) = provider.inventory().await?;
-        let identity = BrowserIdentity::of(&provider, &generation)?;
-        check_input(cancellation)?;
-        let browser = Cdp::connect(&generation, provider.cdp()?).await?;
-        let host = self.host().await;
-        let mut host = host.lock().await;
-        host.known(&identity)?;
-        check_input(cancellation)?;
-        let created = browser
-            .request(
-                "Target.createTarget",
-                json!({"url":"about:blank","background":true}),
-            )
-            .await;
-        let id = match created {
-            Ok(value) => match value["targetId"].as_str() {
-                Some(id) => id.to_owned(),
-                None => {
-                    host.creation_unknown(
-                        identity, self.owner, turn, execution, provider, generation,
-                    );
-                    return Err(unknown("browser did not return a target ID"));
-                }
-            },
-            Err(error) => {
-                if matches!(error, ToolError::OutcomeUnknown(_)) {
-                    host.creation_unknown(
-                        identity, self.owner, turn, execution, provider, generation,
-                    );
-                }
-                return Err(error);
-            }
-        };
-        host.created(
-            identity.tab(&id),
-            self.owner,
-            turn,
-            execution,
-            provider.clone(),
-            generation.clone(),
-        )?;
-        drop(host);
-        let (current, tabs) = provider.inventory().await?;
-        if current != generation {
-            return Err(unknown("browser restarted after tab creation"));
-        }
-        let info = tabs.into_iter().find(|tab| tab.id == id).ok_or_else(|| {
-            unknown(crate::language::i18n_catalog::browser::created_tab_not_observable(language))
-        })?;
-        let mut bound = self
-            .bind(
+        let bound = if let Provider::Extension { connection, .. } = &provider {
+            check_input(cancellation)?;
+            let created = connection
+                .create_tab(Some("about:blank"), invocation.browser_group_title())
+                .await
+                .map_err(provider::extension_error)?;
+            let generation = connection.identity().generation.clone();
+            let info = provider::extension_tab(created);
+            let identity = BrowserIdentity::of(&provider, &generation)?.tab(&info.id);
+            self.host().await.lock().await.created(
+                identity,
+                self.owner,
+                provider.clone(),
+                generation.clone(),
+            );
+            self.bind(
                 TabSource {
                     provider,
                     generation,
                     info,
                 },
-                InitialState::Deferred,
                 invocation,
                 cancellation,
                 language,
             )
-            .await?;
+            .await?
+        } else {
+            let (generation, _) = provider.inventory().await?;
+            let identity = BrowserIdentity::of(&provider, &generation)?;
+            check_input(cancellation)?;
+            let browser = Cdp::connect(&generation, provider.cdp()?).await?;
+            let host = self.host().await;
+            let mut host = host.lock().await;
+            check_input(cancellation)?;
+            let created = browser
+                .request(
+                    "Target.createTarget",
+                    json!({"url":"about:blank","background":true}),
+                )
+                .await?;
+            let id = created["targetId"]
+                .as_str()
+                .ok_or_else(|| unknown("browser did not return a target ID"))?
+                .to_owned();
+            host.created(
+                identity.tab(&id),
+                self.owner,
+                provider.clone(),
+                generation.clone(),
+            );
+            drop(host);
+            let (current, tabs) = provider.inventory().await?;
+            if current != generation {
+                return Err(unknown("browser restarted after tab creation"));
+            }
+            let info = tabs.into_iter().find(|tab| tab.id == id).ok_or_else(|| {
+                unknown(
+                    crate::language::i18n_catalog::browser::created_tab_not_observable(language),
+                )
+            })?;
+            self.bind(
+                TabSource {
+                    provider,
+                    generation,
+                    info,
+                },
+                invocation,
+                cancellation,
+                language,
+            )
+            .await?
+        };
         let Handle::Tab(handle) =
             serde_json::from_value(bound["handle"].clone()).map_err(failed)?
         else {
             unreachable!("browser creation always binds a tab");
         };
         if let Some(url) = url {
-            self.action(
+            self.navigate(
                 &handle,
-                Action::Navigate { url },
-                invocation,
-                &crate::cursor::Spec::default(),
-                cancellation,
-                language,
+                url,
+                BrowserCall::new(invocation, cancellation, language),
             )
             .await?;
-        }
-        if matches!(initial, InitialState::Observe) {
-            let observed = self
-                .observe(
-                    &handle,
-                    ObservationKind::Ax,
-                    false,
-                    invocation,
-                    cancellation,
-                    language,
-                )
-                .await?;
-            bound["state"] = observed["state"].clone();
         }
         Ok(bound)
     }
     async fn bind(
         &mut self,
         source: TabSource,
-        initial: InitialState,
         invocation: &crate::InvocationContext<'_>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
+        _cancellation: &tokio_util::sync::CancellationToken,
+        _language: Language,
     ) -> Result<Value, ToolError> {
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
         let TabSource {
             provider,
             generation,
             info,
         } = source;
-        self.ensure_provider_handoff(&provider, cancellation)
-            .await?;
         let identity = BrowserIdentity::of(&provider, &generation)?.tab(&info.id);
-        let api_profile = provider.api_profile();
-        self.use_tab(&identity, turn, execution, cancellation)
-            .await?;
+
+        self.use_tab(&identity).await?;
         if self
             .clipboards
             .get(provider.id())
@@ -1707,7 +799,7 @@ impl Browsers {
         {
             self.clipboards.insert(
                 provider.id().to_owned(),
-                clipboard_bridge::Backend::new(provider.clone(), generation.clone()),
+                clipboard::Backend::new(provider.clone(), generation.clone()),
             );
         }
         let clipboard_store = self.clipboards[provider.id()].store.clone();
@@ -1715,26 +807,16 @@ impl Browsers {
             (tab.provider == provider && tab.identity().ok().as_ref() == Some(&identity))
                 .then(|| handle.clone())
         });
-        let new = existing.is_none();
+
         let handle = existing.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let id = provider.public_tab_id(&info.id);
         if let Some(tab) = self.targets.get_mut(&handle) {
-            if tab
-                .clipboard
-                .as_ref()
-                .is_some_and(|bridge| bridge.turn() != turn)
-            {
-                tab.cleanup_clipboard().await?;
-            }
-            if !std::sync::Arc::ptr_eq(&tab.clipboard_store, &clipboard_store) {
-                tab.cleanup_clipboard().await?;
-            }
             tab.clipboard_store = clipboard_store;
             tab.provider = provider;
             tab.generation = generation;
             tab.info = info;
-            tab.last_turn = turn.to_owned();
-            tab.last_execution = execution.clone();
+            tab.last_turn = invocation.turn().to_owned();
+            tab.last_execution = invocation.execution_correlation().clone();
         } else {
             let cursor_host = self.host().await;
             self.targets.insert(
@@ -1744,32 +826,26 @@ impl Browsers {
                     generation,
                     info,
                     connection: None,
-                    page_assets: Default::default(),
+                    observation: None,
                     origin_proof: None,
                     navigation_admission: None,
-                    extension_claim: None,
-                    extension_wire: None,
-                    extension_host_operation: None,
-                    extension_acquisition: None,
-                    fixed_presentation: None,
                     frame: None,
                     refs: HashMap::new(),
                     ax: ax::Projection::default(),
                     frames: frames::Frames::default(),
-                    previous: None,
+
                     navigation: None,
-                    cursor_world: None,
                     cursor_epoch: self.epoch,
                     cursor_owner: self.owner,
                     cursor_host,
                     cursor_spec: self.cursor_spec.clone(),
-                    last_turn: turn.to_owned(),
-                    last_execution: execution.clone(),
+                    last_turn: invocation.turn().to_owned(),
+                    last_execution: invocation.execution_correlation().clone(),
                     dialogs: None,
                     downloads: None,
                     filechoosers: None,
-                    dialog_host: invocation.browser_host_effects(),
-                    clipboard: None,
+                    upload_staging: Vec::new(),
+
                     clipboard_store,
                     clipboard_authorization: invocation
                         .browser_authorization()
@@ -1778,385 +854,98 @@ impl Browsers {
                 },
             );
         }
-        if matches!(initial, InitialState::Deferred) {
-            return Ok(
-                json!({"handle":Handle::Tab(handle),"id":id,"kind":"tab","apiProfile":api_profile,"capabilities":{"tab":capability::tab_info()}}),
-            );
-        }
-        match self
-            .observe(
-                &handle,
-                ObservationKind::Ax,
-                false,
-                invocation,
-                cancellation,
-                language,
-            )
-            .await
-        {
-            Ok(value) => Ok(
-                json!({"handle":Handle::Tab(handle),"id":id,"kind":"tab","state":value["state"],"apiProfile":api_profile,"capabilities":{"tab":capability::tab_info()}}),
-            ),
-            Err(error) => {
-                if new {
-                    let tab = self.targets.get_mut(&handle).unwrap();
-                    if let Err(cleanup) = tab.disconnect().await {
-                        return Err(ToolError::CleanupUnconfirmed(format!(
-                            "{error}; browser target cleanup: {cleanup}"
-                        )));
-                    }
-                    self.targets.remove(&handle);
-                }
-                Err(error)
-            }
-        }
+        Ok(json!({"handle":Handle::Tab(handle),"id":id}))
     }
-    async fn observe(
+    async fn navigate(
         &mut self,
         handle: &str,
-        kind: ObservationKind,
-        diff: bool,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<Value, ToolError> {
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
-        let tab = self.targets.get(handle).ok_or_else(|| {
-            failed(crate::language::i18n_catalog::browser::stale_tab_rebind(
-                language,
-            ))
-        })?;
-        let identity = tab.identity()?;
-        self.use_tab(&identity, turn, execution, cancellation)
-            .await?;
-        let tab = self.targets.get_mut(handle).unwrap();
-        tab.last_turn = turn.to_owned();
-        tab.last_execution = execution.clone();
-        let prior_frame = tab.frame.clone();
-        if !matches!(kind, ObservationKind::Screenshot) {
-            tab.refs.clear();
-            tab.frame = None;
-        }
-        tab.authorize(None, invocation, cancellation, language)
-            .await?;
-        tab.verify(BrowserCall::new(invocation, cancellation, language))
-            .await?;
-        let mut result = tab
-            .observe(kind, diff, invocation, cancellation, language)
-            .await;
-        if result.is_err()
-            && let Some(dialog) = tab.active_dialog().await
-        {
-            result = tab.observe_dialog(dialog, kind, diff, language);
-        }
-        if result.is_ok() && matches!(kind, ObservationKind::Screenshot) && prior_frame != tab.frame
-        {
-            // Compare against the actual captured document after settling and
-            // authorization, which can themselves overlap a navigation.
-            tab.refs.clear();
-            tab.previous = None;
-        }
-        if result.is_err() && tab.active_dialog().await.is_none() {
-            if let Err(error) = tab.disconnect().await {
-                result = result.map_err(|original| {
-                    ToolError::CleanupUnconfirmed(format!(
-                        "{original}; browser target cleanup: {error}"
-                    ))
-                });
-            }
-            tab.refs.clear();
-            tab.frame = None;
-        }
-        result
-    }
-    async fn action(
-        &mut self,
-        handle: &str,
-        action: Action,
-        invocation: &crate::InvocationContext<'_>,
-        cursor: &crate::cursor::Spec,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<Value, ToolError> {
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
-        let closing = matches!(&action, Action::Close);
-        let tab = self.targets.get(handle).ok_or_else(|| {
-            failed(crate::language::i18n_catalog::browser::stale_tab_rebind(
-                language,
-            ))
-        })?;
-        let identity = tab.identity()?;
-        self.use_tab(&identity, turn, execution, cancellation)
-            .await?;
-        let host = self.host().await;
-        let tab = self.targets.get_mut(handle).unwrap();
-        tab.last_turn = turn.to_owned();
-        tab.last_execution = execution.clone();
-        if !closing || tab.provider.extension().is_some() {
-            let target = match &action {
-                Action::Navigate { url } => Some(url.as_str()),
-                _ => None,
-            };
-            if matches!(action, Action::Back | Action::Forward) {
-                tab.prepare_metadata(invocation, cancellation, language)
-                    .await?;
-            } else {
-                tab.authorize(target, invocation, cancellation, language)
-                    .await?;
-            }
-        }
-        if matches!(
-            action,
-            Action::Navigate { .. } | Action::Back | Action::Forward
-        ) {
-            tab.connect_metadata().await?;
-        } else {
-            tab.verify(BrowserCall::new(invocation, cancellation, language))
-                .await?;
-        }
-        if matches!(
-            &action,
-            Action::Click {
-                target: Position::Point(_),
-                ..
-            } | Action::Scroll {
-                target: Position::Point(_),
-                ..
-            } | Action::MoveCursor {
-                target: Position::Point(_)
-            } | Action::Drag { .. }
-                | Action::TypeText { index: None, .. }
-                | Action::Paste { index: None, .. }
-                | Action::PressKey { index: None, .. }
-        ) && tab.active_dialog().await.is_none()
-        {
-            let proof = tab
-                .origin_proof
-                .clone()
-                .ok_or_else(|| failed("browser input lacks its admitted current document"))?;
-            proof.check_current(tab).await?;
-            let admitted = proof.document_identity().frame_token();
-            if tab.frame.as_ref() != Some(&admitted) {
-                tab.refs.clear();
-                tab.previous = None;
-            }
-            tab.frame = Some(admitted);
-        }
-        let mut result = if closing {
-            tab.cleanup_clipboard_current().await?;
-            tab.cleanup_filechoosers_current().await?;
-            let extension_close = tab.admit_extension_close(invocation, cancellation).await?;
-            // Held response cleanup uses this actual Close operation while its
-            // exact claim is still Live. Existing Pending releases keep their
-            // original future; no request is replayed under this socket.
-            tab.cleanup_downloads_current().await?;
-            {
-                let mut host = host.lock().await;
-                check_input(cancellation)?;
-                host.begin_close(&identity, self.owner, turn, execution)?;
-            }
-            tab.refs.clear();
-            if let Some(admission) = extension_close {
-                tab.close_extension_tab(invocation, admission)
-                    .await
-                    .map(|_| Value::Null)
-            } else {
-                tab.request("Page.close", json!({}))
-                    .await
-                    .map(|_| Value::Null)
-            }
-        } else {
-            tab.action(action, invocation, cursor, cancellation, language)
-                .await
-        };
-        if result.is_err() && tab.active_dialog().await.is_none() {
-            if let Err(error) = tab.disconnect().await {
-                result = result.map_err(|original| {
-                    ToolError::CleanupUnconfirmed(format!(
-                        "{original}; browser target cleanup: {error}"
-                    ))
-                });
-            }
-            tab.refs.clear();
-            tab.frame = None;
-        }
-        if closing && result.is_ok() {
-            tab.disconnect().await?;
-            self.targets.remove(handle);
-        }
-        result
-    }
-    pub(crate) async fn finish_turn(
-        &mut self,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-        cursor: &crate::cursor::Spec,
-        language: Language,
+        url: String,
+        call: BrowserCall<'_>,
     ) -> Result<(), ToolError> {
-        self.host().await.lock().await.check_owned_inputs(
-            self.owner,
-            Some(turn),
-            Some(execution),
-            None,
-        )?;
-        self.drain_extension_controls(Some(turn), Some(execution), None)
-            .await?;
-        for tab in self
+        validate_url(&url)?;
+        let tab = self
             .targets
-            .values()
-            .filter(|tab| tab.last_turn == turn && &tab.last_execution == execution)
-        {
-            tab.begin_disconnect();
-        }
-        let mut failures = Vec::new();
-        let mut unsettled = std::collections::HashSet::new();
-        for (handle, tab) in &mut self.targets {
-            if tab.last_turn != turn || &tab.last_execution != execution {
-                if tab.clipboard.as_ref().is_some_and(|bridge| {
-                    bridge.turn() == turn && bridge.execution_correlation() == execution
-                }) && let Err(error) = tab.cleanup_clipboard().await
-                {
-                    failures.push(error.to_string());
-                    unsettled.insert(handle.clone());
-                }
-                continue;
-            }
-            if tab
-                .connection
-                .as_ref()
-                .map(TabConnection::socket)
-                .is_some_and(|socket| !socket.connection.is_closed())
-            {
-                let _ = tab
-                    .draw_cursor(cursor, None, "idle", "hide", language)
-                    .await;
-            }
-            if let Err(error) = tab.disconnect().await {
-                failures.push(error.to_string());
-                unsettled.insert(handle.clone());
-            }
-            tab.refs.clear();
-            tab.frames = frames::Frames::default();
-            tab.frame = None;
-            tab.previous = None;
-        }
-        extension::drain_extension_cleanup(
-            &self.host().await,
-            self.owner,
-            Some(turn),
-            Some(execution),
-            None,
-            None,
+            .get(handle)
+            .ok_or_else(|| failed("Tab is not attached"))?;
+        let identity = tab.identity()?;
+        self.use_tab(&identity).await?;
+        let tab = self.targets.get_mut(handle).unwrap();
+        tab.last_turn = call.invocation.turn().to_owned();
+        tab.last_execution = call.invocation.execution_correlation().clone();
+        tab.authorize(
+            Some(&url),
+            call.invocation,
+            call.cancellation,
+            call.language,
         )
         .await?;
-        let finished = self
-            .host()
-            .await
-            .lock()
-            .await
-            .finish(self.owner, Some(turn), Some(execution))
-            .await;
-        let finished: std::collections::HashSet<_> = match finished {
-            Ok(finished) => finished.into_iter().collect(),
-            Err(error) => {
-                failures.push(error.to_string());
-                std::collections::HashSet::new()
-            }
-        };
-        self.targets.retain(|handle, tab| {
-            unsettled.contains(handle)
-                || tab
-                    .identity()
-                    .is_ok_and(|identity| !finished.contains(&identity))
-        });
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(ToolError::CleanupUnconfirmed(failures.join("; ")))
+        tab.connect_metadata().await?;
+        tab.refs.clear();
+        tab.observation = None;
+        check_input(call.cancellation)?;
+        tab.check_navigation(&url).await?;
+        let result = tab.request("Page.navigate", json!({"url":url})).await?;
+        if let Some(error) = result.get("errorText") {
+            return Err(failed(format!("navigation failed: {error}")));
         }
+        tab.navigation = result["loaderId"]
+            .as_str()
+            .map(|loader| Navigation::Loader(loader.into()));
+        if tab.navigation.is_some() {
+            tab.origin_proof = None;
+        }
+        tab.wait_ready(call.language).await
     }
-
     pub(crate) async fn retire_epoch(
         &mut self,
-        cursor: &crate::cursor::Spec,
+        _cursor: &crate::cursor::Spec,
     ) -> Result<(), ToolError> {
-        self.host().await.lock().await.check_owned_inputs(
-            self.owner,
-            None,
-            None,
-            Some(self.epoch),
-        )?;
-        self.drain_extension_controls(None, None, Some(self.epoch))
-            .await?;
-        for tab in self.targets.values() {
-            tab.begin_disconnect();
-        }
-        let mut failures = Vec::new();
-        if let Err(error) = self.remove_cursors(cursor).await {
-            failures.push(error.to_string());
-        }
-        let handles: Vec<_> = self.targets.keys().cloned().collect();
-        for handle in handles {
-            match self.targets.get_mut(&handle).unwrap().disconnect().await {
-                Ok(()) => {
-                    self.targets.remove(&handle);
-                }
-                Err(error) => failures.push(error.to_string()),
+        self.preview.clear();
+        let mut first_error = None;
+        for (_, mut tab) in self.targets.drain() {
+            if let Err(err) = tab.disconnect().await {
+                first_error.get_or_insert(err);
             }
         }
-        if failures.is_empty() {
-            for backend in self.clipboards.values() {
-                backend.store.clear().await;
-            }
-            self.clipboards.clear();
-            self.connections.clear();
-            Ok(())
-        } else {
-            Err(ToolError::CleanupUnconfirmed(failures.join("; ")))
+        self.active_tab = None;
+        if let Some(err) = first_error {
+            return Err(err);
         }
+        Ok(())
     }
 
     pub(crate) async fn close(&mut self, cursor: &crate::cursor::Spec) -> Result<(), ToolError> {
-        self.host()
-            .await
+        let retire = self.retire_epoch(cursor).await;
+        let host = self.host().await;
+        let dl_close = host.lock().await.downloads.close_owner(self.owner).await;
+        let to_close = host.lock().await.take_agent_created(self.owner);
+        for (id, provider, generation) in to_close {
+            match &provider {
+                Provider::Cdp(cdp) => {
+                    if let Ok(browser) = Cdp::connect(&generation, cdp).await {
+                        let _ = browser
+                            .request("Target.closeTarget", json!({"targetId": id.tab}))
+                            .await;
+                    }
+                }
+                Provider::Extension { connection, .. } => {
+                    if let Ok(tab_id) = id.tab.parse::<u64>() {
+                        let _ = connection.close_tab(tab_id).await;
+                    }
+                }
+            }
+        }
+        self.extension_providers.clear();
+        self.extension_errors.clear();
+        self.driver
             .lock()
             .await
-            .check_owned_inputs(self.owner, None, None, None)?;
-        self.drain_extension_controls(None, None, None).await?;
-        let mut failures = Vec::new();
-        if let Err(error) = self.retire_epoch(cursor).await {
-            failures.push(error.to_string());
-        }
-        let host = self.host().await;
-        extension::drain_extension_cleanup(&host, self.owner, None, None, None, None).await?;
-        let mut host = host.lock().await;
-        let cursor_result = host.finalize_cursors(self.owner, cursor).await;
-        let tabs_result = host.finish(self.owner, None, None).await;
-        if let Err(error) = cursor_result {
-            failures.push(error.to_string());
-        }
-        if let Err(error) = tabs_result {
-            failures.push(error.to_string());
-        }
-        if failures.is_empty() {
-            host.extension.retain(|(owner, _), _| *owner != self.owner);
-            drop(host);
-            self.extension_providers.clear();
-            self.extension_errors.clear();
-            self.driver
-                .lock()
-                .await
-                .extension_browsers
-                .close_owner(self.owner)
-                .await;
-            self.release_handoff_user().await?;
-            self.host().await.lock().await.handoffs.remove(&self.owner);
-            Ok(())
-        } else {
-            Err(ToolError::CleanupUnconfirmed(failures.join("; ")))
-        }
+            .extension_browsers
+            .close_owner(self.owner)
+            .await;
+        retire?;
+        dl_close?;
+        Ok(())
     }
 }
 impl Default for Browsers {
@@ -2167,63 +956,6 @@ impl Default for Browsers {
     }
 }
 impl Tab {
-    async fn ensure_clipboard_bridge(
-        &mut self,
-        turn: &str,
-        call: BrowserCall<'_>,
-    ) -> Result<(), ToolError> {
-        let authorization = self
-            .clipboard_authorization
-            .clone()
-            .ok_or_else(|| failed("Browser clipboard requires current attachment authorization"))?;
-        let host = self
-            .dialog_host
-            .clone()
-            .ok_or_else(|| failed("Browser clipboard requires Host effect custody"))?;
-        self.verify(call).await?;
-        if self.clipboard.as_ref().is_some_and(|bridge| {
-            !bridge.is_open()
-                || bridge.turn() != turn
-                || bridge.execution_correlation() != call.invocation.execution_correlation()
-        }) {
-            self.cleanup_clipboard().await?;
-        }
-        if self.clipboard.is_none() {
-            let store = self.clipboard_store.clone();
-            clipboard_bridge::Bridge::install(
-                self,
-                store,
-                authorization,
-                host,
-                turn,
-                call.invocation.execution_correlation(),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-    async fn cleanup_clipboard(&mut self) -> Result<(), ToolError> {
-        if let Some(bridge) = self.clipboard.as_mut() {
-            bridge.cleanup().await?;
-            self.clipboard = None;
-        }
-        Ok(())
-    }
-
-    async fn cleanup_clipboard_current(&mut self) -> Result<(), ToolError> {
-        let socket = self.connection.as_ref().map(TabConnection::socket).cloned();
-        if let Some(bridge) = self.clipboard.as_mut() {
-            let socket = socket.ok_or_else(|| {
-                ToolError::CleanupUnconfirmed(
-                    "Explicit Close lost its current admitted clipboard transport".into(),
-                )
-            })?;
-            bridge.cleanup_with_socket(Some(socket)).await?;
-            self.clipboard = None;
-        }
-        Ok(())
-    }
-
     fn begin_disconnect(&self) {
         if let Some(choosers) = &self.filechoosers {
             choosers.begin_close();
@@ -2231,32 +963,26 @@ impl Tab {
         if let Some(downloads) = &self.downloads {
             downloads.begin_close();
         }
-        if let Some(bridge) = &self.clipboard {
-            bridge.begin_close();
-        }
-        if let Some(dialogs) = &self.dialogs {
-            dialogs.host_effects(None);
-        }
     }
 
     async fn disconnect(&mut self) -> Result<(), ToolError> {
         self.check_owned_input().await?;
         self.begin_disconnect();
-        self.cleanup_clipboard().await?;
+
         self.cleanup_downloads().await?;
         self.cleanup_filechoosers().await?;
+        let staging = std::mem::take(&mut self.upload_staging);
+        if !staging.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+        }
         if let Some(dialogs) = self.dialogs.as_mut() {
             dialogs.close().await?;
         }
         self.dialogs = None;
-        self.dialog_host = None;
         self.clipboard_authorization = None;
         self.connection = None;
         self.origin_proof = None;
         self.navigation_admission = None;
-        self.extension_claim = None;
-        self.extension_wire = None;
-        self.extension_host_operation = None;
         Ok(())
     }
 
@@ -2270,18 +996,7 @@ impl Tab {
     }
 
     fn read_effect(&self) -> Result<ReadEffect, ToolError> {
-        Ok(match self.provider.extension() {
-            Some(extension)
-                if extension
-                    .capabilities()
-                    .map_err(provider::extension_error)?
-                    .attachment_preparation
-                    == cua_driver_core::browser::ExtensionAttachmentPreparation::FullPreparation =>
-            {
-                ReadEffect::ExtensionPreparation
-            }
-            _ => ReadEffect::Observation,
-        })
+        Ok(ReadEffect::Observation)
     }
 
     async fn authorize(
@@ -2291,33 +1006,8 @@ impl Tab {
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
     ) -> Result<(), ToolError> {
-        self.authorize_with_intent(
-            navigation,
-            invocation,
-            cancellation,
-            language,
-            extension::ClaimIntent::Implicit,
-        )
-        .await
-    }
-
-    async fn authorize_with_intent(
-        &mut self,
-        navigation: Option<&str>,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-        claim_intent: extension::ClaimIntent,
-    ) -> Result<(), ToolError> {
-        self.authorize_with_budget(
-            navigation,
-            invocation,
-            cancellation,
-            language,
-            claim_intent,
-            &mut None,
-        )
-        .await
+        self.authorize_with_budget(navigation, invocation, cancellation, language, &mut None)
+            .await
     }
 
     async fn authorize_with_budget(
@@ -2326,7 +1016,6 @@ impl Tab {
         invocation: &crate::InvocationContext<'_>,
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
-        claim_intent: extension::ClaimIntent,
         budget: &mut Option<ReadBudget>,
     ) -> Result<(), ToolError> {
         let effect = if budget.is_some() {
@@ -2346,14 +1035,8 @@ impl Tab {
             validate_url(url)?;
             // Establish only the existing transport before consent, so a same-URL
             // document replacement during consent cannot evade the source fence.
-            self.prepare_origin_transport_with_budget(
-                invocation,
-                cancellation,
-                language,
-                claim_intent,
-                budget,
-            )
-            .await?;
+            self.prepare_metadata_with_budget(invocation, cancellation, language, budget)
+                .await?;
             let document = self.document();
             let source =
                 read_step_for(budget, cancellation, effect, self.document_identity()).await?;
@@ -2392,14 +1075,8 @@ impl Tab {
         // An adapter may run its fixed session machinery while acquiring the
         // transport. That has a separate current Host admission and is never
         // authorized by a prior URL's site consent.
-        self.prepare_origin_transport_with_budget(
-            invocation,
-            cancellation,
-            language,
-            claim_intent,
-            budget,
-        )
-        .await?;
+        self.prepare_metadata_with_budget(invocation, cancellation, language, budget)
+            .await?;
         let document = self.document();
         let proof = read_step_for(budget, cancellation, effect, self.document_origin()).await?;
         let access = proof.access();
@@ -2422,81 +1099,10 @@ impl Tab {
         }
         read_step_for(budget, cancellation, effect, proof.check_current(self)).await?;
         check_input(cancellation)?;
-        if self
-            .clipboard
-            .as_ref()
-            .is_some_and(|bridge| bridge.turn() != invocation.turn())
-        {
-            read_step_for(budget, cancellation, effect, self.cleanup_clipboard()).await?;
-        }
-        if self.provider.extension().is_some() {
-            let wire = cua_driver_core::browser::ExtensionWireContext::new(
-                self.cursor_owner.to_string(),
-                invocation.turn(),
-            )
-            .map_err(failed)?;
-            if let Some(socket) = self.connection.as_mut().map(TabConnection::socket_mut) {
-                socket.extension_context = Some(wire.clone());
-            }
-            self.extension_wire = Some(wire);
-        }
-        let before_services_frame = if self.connection.is_some() {
-            Some(read_step_for(budget, cancellation, effect, self.frame()).await?)
-        } else {
-            None
-        };
-        let services = read_step_for(
-            budget,
-            cancellation,
-            effect,
-            invocation.prepare_browser_services(access, cancellation),
-        )
-        .await?;
-        check_input(cancellation)?;
-        read_step_for(
-            budget,
-            cancellation,
-            effect,
-            self.refresh_info(BrowserCall::new(invocation, cancellation, language)),
-        )
-        .await?;
-        if self.document() != document {
-            return Err(failed(
-                "document changed during browser attachment preparation",
-            ));
-        }
-        if let Some(frame) = before_services_frame
-            && read_step_for(budget, cancellation, effect, self.frame()).await? != frame
-        {
-            return Err(failed(
-                "document changed during browser attachment preparation",
-            ));
-        }
-        self.clipboard_authorization = services.attachment;
-        self.dialog_host = services.effects;
-        self.attachment_settlement = services.settlement;
-        if let Some(bridge) = &self.clipboard
-            && bridge.turn() == invocation.turn()
-            && bridge.execution_correlation() == invocation.execution_correlation()
-        {
-            bridge.update(
-                self.clipboard_authorization.clone(),
-                self.dialog_host.clone(),
-            );
-        }
-        if let Some(controller) = &self.dialogs {
-            controller.host_effects(self.dialog_host.clone());
-        }
-        if self.provider.extension().is_some() {
-            self.prepare_extension_with_budget(
-                invocation,
-                cancellation,
-                language,
-                claim_intent,
-                budget,
-            )
-            .await?;
-        }
+        self.clipboard_authorization = invocation
+            .browser_authorization()
+            .and_then(|auth| auth.attachment());
+        self.attachment_settlement = invocation.operation_settlement();
         Ok(())
     }
 
@@ -2511,10 +1117,6 @@ impl Tab {
             let expected = match &self.navigation {
                 None => true,
                 Some(Navigation::Loader(loader)) => frame["loaderId"].as_str() == Some(loader),
-                Some(Navigation::Reload(previous)) => frame["loaderId"]
-                    .as_str()
-                    .is_some_and(|loader| loader != previous),
-                Some(Navigation::Url(url)) => frame["url"].as_str() == Some(url),
             };
             if expected {
                 let ready = self
@@ -2551,11 +1153,6 @@ impl Tab {
         cancellation: &CancellationToken,
         language: Language,
     ) -> Result<(), ToolError> {
-        if self.provider.extension().is_some() && self.extension_acquisition.is_some() {
-            return self
-                .authorize_extension_download_path(invocation, cancellation)
-                .await;
-        }
         self.refresh_info(BrowserCall::new(invocation, cancellation, language))
             .await?;
         let source = self
@@ -2633,24 +1230,6 @@ impl Tab {
     }
 
     async fn refresh_info(&mut self, call: BrowserCall<'_>) -> Result<(), ToolError> {
-        if let Some(extension) = self.provider.extension() {
-            if extension.is_closed() || extension.identity().generation != self.generation {
-                return Err(failed("stale_tab: extension browser generation changed"));
-            }
-            let pending = self.session_metadata(call).await?;
-            let observed = pending.resolve(&self.info.id).await?;
-            if observed
-                .url
-                .as_deref()
-                .is_some_and(extension::is_internal_url)
-            {
-                return Err(failed(
-                    "tab_unavailable: raw tab is not in this session's visible metadata",
-                ));
-            }
-            self.info = provider::extension_tab(observed);
-            return Ok(());
-        }
         let (generation, tabs) = self.provider.inventory().await?;
         if generation != self.generation || !tabs.iter().any(|tab| tab.id == self.info.id) {
             self.disconnect().await?;
@@ -2693,31 +1272,17 @@ impl Tab {
                 Cdp::connect(websocket, provider).await?
             }
             Provider::Extension { connection, .. } => {
-                let claim = self.extension_claim.as_ref().ok_or_else(|| {
-                    failed("extension metadata requires its admitted physical claim")
-                })?;
+                let tab_id = self
+                    .info
+                    .id
+                    .parse::<u64>()
+                    .map_err(|_| failed("invalid extension tab id"))?;
                 Cdp {
                     connection: connection
-                        .open_cdp_channel(claim)
+                        .attach_cdp(tab_id)
                         .await
                         .map_err(provider::extension_error)?,
                     dialogs: None,
-                    extension_context: Some(self.extension_wire.clone().ok_or_else(|| {
-                        failed("extension CDP requires its admitted session/turn context")
-                    })?),
-                    preparation: match connection
-                        .capabilities()
-                        .map_err(provider::extension_error)?
-                        .attachment_preparation
-                    {
-                        cua_driver_core::browser::ExtensionAttachmentPreparation::MetadataOnly => {
-                            extension::PreparationTransport::NotRequired
-                        }
-                        cua_driver_core::browser::ExtensionAttachmentPreparation::FullPreparation
-                        | cua_driver_core::browser::ExtensionAttachmentPreparation::Unknown => {
-                            extension::PreparationTransport::Unadmitted
-                        }
-                    },
                 }
             }
         };
@@ -2741,13 +1306,13 @@ impl Tab {
                 if let Some(controller) = self.dialogs.as_mut() {
                     controller.close().await?;
                 }
+                self.cleanup_downloads().await?;
                 let socket = self
                     .connection
                     .as_mut()
                     .map(TabConnection::socket_mut)
                     .expect("connected metadata channel");
                 let controller = dialogs::Controller::start(socket.clone());
-                controller.host_effects(self.dialog_host.clone());
                 socket.dialogs = Some(controller.link.clone());
                 self.dialogs = Some(controller);
                 self.frames = frames::Frames::default();
@@ -2766,7 +1331,6 @@ impl Tab {
                 .take()
                 .map(|connection| TabConnection::Prepared(connection.into_socket()));
         }
-        self.apply_pending_viewport(call).await?;
         self.ensure_downloads().await?;
         Ok(())
     }
@@ -2790,209 +1354,6 @@ impl Tab {
                 .as_str()
                 .ok_or_else(|| failed("missing document generation"))?
         ))
-    }
-    async fn observe(
-        &mut self,
-        kind: ObservationKind,
-        diff: bool,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<Value, ToolError> {
-        if let Some(dialog) = self.active_dialog().await {
-            return self.observe_dialog(dialog, kind, diff, language);
-        }
-        self.wait_ready(language).await?;
-        crate::observation::settle(crate::observation::BROWSER_SETTLE, cancellation).await?;
-        self.authorize(None, invocation, cancellation, language)
-            .await?;
-        self.verify(BrowserCall::new(invocation, cancellation, language))
-            .await?;
-        self.request(
-            "Runtime.releaseObjectGroup",
-            json!({"objectGroup":"maka-cua"}),
-        )
-        .await?;
-        let frame = self.frame().await?;
-        let mut value = json!({});
-        if !matches!(kind, ObservationKind::Screenshot) {
-            let frames = self.frames().await?;
-            let mut nodes = Vec::new();
-            for observed in &frames {
-                let session = observed.session.as_deref();
-                self.frame_request(
-                    session,
-                    "Runtime.releaseObjectGroup",
-                    json!({"objectGroup":"maka-cua"}),
-                )
-                .await?;
-                let tree = self
-                    .frame_request(
-                        session,
-                        "Accessibility.getFullAXTree",
-                        json!({"depth":30,"frameId":observed.id}),
-                    )
-                    .await?;
-                let dom = self
-                    .frame_request(
-                        session,
-                        "DOM.getDocument",
-                        json!({"depth":30,"pierce":true}),
-                    )
-                    .await?;
-                let layout = self
-                    .frame_request(
-                        session,
-                        "DOMSnapshot.captureSnapshot",
-                        json!({
-                            "computedStyles":cua_driver_core::browser::SEMANTIC_COMPUTED_STYLES,
-                            "includePaintOrder":true,"includeDOMRects":true
-                        }),
-                    )
-                    .await?;
-                let metrics = self
-                    .frame_request(session, "Page.getLayoutMetrics", json!({}))
-                    .await?;
-                let mut tree = cua_driver_core::browser::semantic_ax_tree(
-                    &tree,
-                    &dom,
-                    &layout,
-                    &metrics,
-                    cua_driver_core::browser::store::FrameRef {
-                        kind: if observed.parent.is_none() {
-                            cua_driver_core::browser::store::FrameKind::Main
-                        } else {
-                            cua_driver_core::browser::store::FrameKind::Iframe
-                        },
-                        oopif_target_id: None,
-                        identity: Some(cua_driver_core::browser::store::FrameIdentity {
-                            frame_id: observed.id.clone(),
-                            loader_id: observed.loader.clone(),
-                        }),
-                    },
-                );
-                let scope =
-                    serde_json::to_string(&[&observed.id, &observed.loader]).map_err(failed)?;
-                let frame_nodes = tree["nodes"]
-                    .as_array_mut()
-                    .ok_or_else(|| failed("browser returned no accessibility nodes"))?;
-                for mut node in frame_nodes.drain(..) {
-                    for key in ["nodeId", "parentId"] {
-                        if let Some(id) = node[key].as_str() {
-                            node[key] = json!(format!("{scope}:{id}"));
-                        }
-                    }
-                    if let Some(children) = node["childIds"].as_array() {
-                        node["childIds"] = json!(
-                            children
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(|id| format!("{scope}:{id}"))
-                                .collect::<Vec<_>>()
-                        );
-                    }
-                    node["makaFrame"] = json!(observed);
-                    nodes.push(node);
-                }
-            }
-            if self.frames().await? != frames {
-                return Err(failed(
-                    crate::language::i18n_catalog::browser::frame_changed(language),
-                ));
-            }
-            let (full, refs) = self.ax.render(&frame, &nodes, language)?;
-            self.refs = refs;
-            let body = if diff {
-                crate::session::display_diff(self.previous.as_deref(), &full, language)
-            } else {
-                full.clone()
-            };
-            let header = crate::language::i18n_catalog::browser::tab_header(
-                language,
-                &self.info.id,
-                &self.info.url,
-            );
-            let state = format!("{header}\n{body}");
-            value["state"] = json!(state);
-            self.previous = Some(full);
-        }
-        if !matches!(kind, ObservationKind::Ax) {
-            let image = self
-                .request(
-                    "Page.captureScreenshot",
-                    json!({"format":"png","captureBeyondViewport":false}),
-                )
-                .await?;
-            let data = image["data"]
-                .as_str()
-                .ok_or_else(|| failed("browser screenshot unavailable"))?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(failed)?;
-            if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-                return Err(failed("browser screenshot is not PNG"));
-            }
-            let image_width = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as f64;
-            let image_height = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as f64;
-            if image_width == 0.0 || image_height == 0.0 {
-                return Err(failed("empty browser screenshot"));
-            }
-            value["image"] = json!({"type":"image","mimeType":"image/png","data":data});
-        }
-        if self.frame().await? != frame {
-            return Err(failed(
-                crate::language::i18n_catalog::browser::document_changed(language),
-            ));
-        }
-        self.frame = Some(frame);
-        Ok(value)
-    }
-    async fn call_element(
-        &mut self,
-        index: u64,
-        function: &str,
-        arguments: Vec<Value>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<Value, ToolError> {
-        let element = self.verify_element(index, language).await?;
-        let frame = element
-            .frame
-            .as_ref()
-            .ok_or_else(|| failed("element frame was not proven"))?;
-        let resolved = self
-            .frame_request(
-                frame.session.as_deref(),
-                "DOM.resolveNode",
-                json!({"backendNodeId":element.backend,"objectGroup":"maka-cua"}),
-            )
-            .await?;
-        let object = resolved["object"]["objectId"]
-            .as_str()
-            .ok_or_else(|| failed("element is no longer attached"))?;
-        check_input(cancellation)?;
-        let result=self.frame_request(frame.session.as_deref(),"Runtime.callFunctionOn",json!({
-            "objectId":object,"functionDeclaration":function,
-            "arguments":arguments.into_iter().map(|value|json!({"value":value})).collect::<Vec<_>>(),"returnByValue":true
-        })).await?;
-        if let Some(error) = result.get("exceptionDetails") {
-            return Err(failed(format!(
-                "element operation refused: {}",
-                error["exception"]["description"]
-            )));
-        }
-        Ok(result["result"]["value"].clone())
-    }
-    async fn focus(
-        &mut self,
-        index: Option<u64>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<(), ToolError> {
-        if let Some(index) = index {
-            self.call_element(index,"function(){ if(!this.isConnected) throw Error('detached'); this.focus(); if(this.getRootNode().activeElement!==this) throw Error('focus not confirmed'); }",vec![],cancellation, language).await?;
-        }
-        Ok(())
     }
     async fn point(&mut self, point: [f64; 2], _language: Language) -> Result<[f64; 2], ToolError> {
         let metrics = self.request("Page.getLayoutMetrics", json!({})).await?;
@@ -3029,346 +1390,6 @@ impl Tab {
         }
         Ok(())
     }
-    async fn before_element_input(
-        &mut self,
-        index: Option<u64>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<(), ToolError> {
-        self.before_input(cancellation, language).await?;
-        if let Some(index) = index {
-            self.verify_element(index, language).await?;
-        }
-        check_input(cancellation)
-    }
-    async fn action(
-        &mut self,
-        action: Action,
-        invocation: &crate::InvocationContext<'_>,
-        cursor: &crate::cursor::Spec,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<Value, ToolError> {
-        if matches!(
-            action,
-            Action::LinuxClick { .. } | Action::LinuxScroll { .. } | Action::LinuxDrag { .. }
-        ) {
-            return Err(failed(
-                "Linux extension input requires an application target",
-            ));
-        }
-        if let Some(dialog) = self.active_dialog().await {
-            return self
-                .dialog_action(dialog, action, invocation, cancellation)
-                .await;
-        }
-        if !matches!(
-            &action,
-            Action::Navigate { .. }
-                | Action::Back
-                | Action::Forward
-                | Action::Reload
-                | Action::Close
-        ) {
-            self.before_input(cancellation, language).await?;
-        }
-        let selected_index = match action.cursor_target() {
-            Some(Position::Element(index)) => Some(index),
-            _ => None,
-        };
-        if let Action::MoveCursor { target } = &action {
-            let point = self.cursor_point(target, cancellation, language).await?;
-            return self
-                .draw_cursor(cursor, Some(point), "idle", "update", language)
-                .await;
-        }
-        if cursor.enabled
-            && !matches!(
-                action,
-                Action::Click { .. } | Action::Scroll { .. } | Action::Drag { .. }
-            )
-            && let Some(target) = action.cursor_target()
-            && let Ok(point) = self.cursor_point(&target, cancellation, language).await
-        {
-            let _ = self
-                .draw_cursor(
-                    cursor,
-                    Some(point),
-                    action.cursor_action().as_str(),
-                    "update",
-                    language,
-                )
-                .await;
-        }
-        check_input(cancellation)?;
-        match action {
-            Action::MoveCursor { .. } => unreachable!("handled before input dispatch"),
-            Action::LinuxClick { .. } | Action::LinuxScroll { .. } | Action::LinuxDrag { .. } => {
-                unreachable!("refused before browser input")
-            }
-            Action::Navigate { url } => {
-                validate_url(&url)?;
-                self.refs.clear();
-                check_input(cancellation)?;
-                self.check_navigation(&url).await?;
-                let result = self.request("Page.navigate", json!({"url":url})).await?;
-                if let Some(error) = result.get("errorText") {
-                    return Err(failed(format!("navigation failed: {error}")));
-                }
-                self.navigation = result["loaderId"]
-                    .as_str()
-                    .map(|loader| Navigation::Loader(loader.into()));
-            }
-            Action::Reload => {
-                let tree = self.request("Page.getFrameTree", json!({})).await?;
-                let previous = tree["frameTree"]["frame"]["loaderId"]
-                    .as_str()
-                    .ok_or_else(|| failed("document identity unavailable"))?
-                    .to_owned();
-                self.refs.clear();
-                check_input(cancellation)?;
-                self.request("Page.reload", json!({})).await?;
-                self.navigation = Some(Navigation::Reload(previous));
-            }
-            Action::Back | Action::Forward => {
-                let history_source = self.document_identity().await?;
-                let history = self.request("Page.getNavigationHistory", json!({})).await?;
-                let index = history["currentIndex"]
-                    .as_i64()
-                    .ok_or_else(|| failed("navigation history unavailable"))?
-                    + if matches!(action, Action::Back) {
-                        -1
-                    } else {
-                        1
-                    };
-                let entry = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| history["entries"].get(index))
-                    .ok_or_else(|| failed("no navigation history in that direction"))?;
-                let target = entry["url"]
-                    .as_str()
-                    .ok_or_else(|| failed("history URL unavailable"))?;
-                self.authorize(Some(target), invocation, cancellation, language)
-                    .await?;
-                if self.document_identity().await? != history_source {
-                    return Err(failed(
-                        "document changed while browser navigation history was authorized",
-                    ));
-                }
-                self.check_navigation(target).await?;
-                self.refs.clear();
-                self.navigation = entry["url"].as_str().map(|url| Navigation::Url(url.into()));
-                check_input(cancellation)?;
-                self.request(
-                    "Page.navigateToHistoryEntry",
-                    json!({"entryId":entry["id"]}),
-                )
-                .await?;
-            }
-            Action::BringToFront => {
-                unreachable!("native window activation is dispatched before browser actions")
-            }
-            Action::Close => {
-                unreachable!("tab closure is admitted by its Host owner")
-            }
-            Action::TypeText { index, text, .. } => {
-                self.focus(index, cancellation, language).await?;
-                self.before_element_input(selected_index, cancellation, language)
-                    .await?;
-                self.request("Input.insertText", json!({"text":text}))
-                    .await?;
-            }
-            Action::Paste {
-                index,
-                text,
-                options,
-            } => {
-                if matches!(options.format, Some(PasteFormat::Html)) {
-                    let index = index.ok_or_else(|| {
-                        failed("HTML paste requires an observed editable element")
-                    })?;
-                    self.call_element(index,"function(html){ if(!this.isConnected || !this.isContentEditable) throw Error('HTML paste requires contenteditable'); this.focus(); if(!document.execCommand('insertHTML',false,html)) throw Error('HTML insertion not supported'); }",vec![json!(text)],cancellation, language).await?;
-                } else {
-                    self.focus(index, cancellation, language).await?;
-                    self.before_element_input(selected_index, cancellation, language)
-                        .await?;
-                    self.request("Input.insertText", json!({"text":text}))
-                        .await?;
-                }
-            }
-            Action::SetValue { index, value } => {
-                self.call_element(
-                    index,
-                    include_str!("browser/set-value.js"),
-                    vec![json!(value)],
-                    cancellation,
-                    language,
-                )
-                .await?;
-            }
-            Action::SelectText {
-                index,
-                text,
-                options,
-            } => {
-                let selection = match options.selection_type.unwrap_or(SelectionType::Text) {
-                    SelectionType::Text => "text",
-                    SelectionType::CursorBefore => "cursor_before",
-                    SelectionType::CursorAfter => "cursor_after",
-                };
-                self.call_element(
-                    index,
-                    include_str!("browser/select-text.js"),
-                    vec![
-                        json!(text),
-                        json!(options.prefix),
-                        json!(options.suffix),
-                        json!(selection),
-                    ],
-                    cancellation,
-                    language,
-                )
-                .await?;
-            }
-            Action::Click { target, options } => {
-                let count = options.click_count.unwrap_or(1);
-                if !(1..=3).contains(&count) {
-                    return Err(failed("clickCount must be 1 to 3"));
-                }
-                let button = options.mouse_button.unwrap_or(MouseButton::Left).name();
-                let point = match target {
-                    Position::Point(point) => self.point(point, language).await?,
-                    Position::Element(index) => {
-                        self.element_point(index, true, cancellation, language)
-                            .await?
-                    }
-                };
-                if cursor.enabled {
-                    let _ = self
-                        .draw_cursor(cursor, Some(point), "click", "update", language)
-                        .await;
-                }
-                self.before_element_input(selected_index, cancellation, language)
-                    .await?;
-                self.owned_input(cancellation, None, move |_, input, _| Box::pin(async move {
-                    let held = input.mouse_down(None, json!({"type":"mousePressed","x":point[0],"y":point[1],"button":button,"clickCount":count})).await?;
-                    input.release(held).await
-                })).await?;
-            }
-            Action::PressKey { index, key, .. } => {
-                self.focus(index, cancellation, language).await?;
-                self.before_element_input(selected_index, cancellation, language)
-                    .await?;
-                self.accessibility_key(
-                    index,
-                    &key,
-                    BrowserCall::new(invocation, cancellation, language),
-                    cursor,
-                )
-                .await?;
-            }
-            Action::Scroll {
-                target,
-                direction,
-                distance,
-            } => {
-                let distance = distance.unwrap_or(Distance::Pages(1.0));
-                match &distance {
-                    Distance::Pages(pages) if !pages.is_finite() => {
-                        return Err(failed("scroll pages must be finite"));
-                    }
-                    Distance::Pixels { pixels } if !pixels.is_finite() || *pixels <= 0.0 => {
-                        return Err(failed("scroll pixels must be positive and finite"));
-                    }
-                    _ => {}
-                }
-                let horizontal = matches!(direction, Direction::Left | Direction::Right);
-                let (point, extent) = match target {
-                    Position::Point(point) => {
-                        let point = self.point(point, language).await?;
-                        let layout = self.request("Page.getLayoutMetrics", json!({})).await?;
-                        let dimension = if horizontal {
-                            "clientWidth"
-                        } else {
-                            "clientHeight"
-                        };
-                        let extent = layout["cssVisualViewport"][dimension]
-                            .as_f64()
-                            .ok_or_else(|| failed("viewport dimensions unavailable"))?;
-                        (point, extent)
-                    }
-                    Position::Element(index) => {
-                        let extent = self.element_extent(index, horizontal, language).await?;
-                        let point = self
-                            .element_point(index, false, cancellation, language)
-                            .await?;
-                        (point, extent)
-                    }
-                };
-                let pixels = match distance {
-                    Distance::Pages(pages) => extent.max(100.0) * pages,
-                    Distance::Pixels { pixels } => pixels,
-                };
-                if !pixels.is_finite() {
-                    return Err(failed("scroll delta must be finite"));
-                }
-                let (dx, dy) = match direction {
-                    Direction::Up => (0.0, -pixels),
-                    Direction::Down => (0.0, pixels),
-                    Direction::Left => (-pixels, 0.0),
-                    Direction::Right => (pixels, 0.0),
-                };
-                if cursor.enabled {
-                    let _ = self
-                        .draw_cursor(cursor, Some(point), "scroll", "update", language)
-                        .await;
-                }
-                self.before_element_input(selected_index, cancellation, language)
-                    .await?;
-                self.request(
-                    "Input.dispatchMouseEvent",
-                    json!({"type":"mouseMoved","x":point[0],"y":point[1],"button":"none","buttons":0}),
-                ).await?;
-                check_input(cancellation)?;
-                self.request(
-                    "Input.dispatchMouseEvent",
-                    json!({"type":"mouseWheel","x":point[0],"y":point[1],"deltaX":dx,"deltaY":dy}),
-                )
-                .await?;
-            }
-            Action::Drag { from, to, .. } => {
-                let from = self.point(from, language).await?;
-                let to = self.point(to, language).await?;
-                if cursor.enabled {
-                    let _ = self
-                        .draw_cursor(cursor, Some(from), "drag", "update", language)
-                        .await;
-                }
-                self.before_element_input(selected_index, cancellation, language)
-                    .await?;
-                let cursor = cursor.clone();
-                self.owned_input(cancellation, None, move |mut page, input, cancellation| Box::pin(async move {
-                    let held = input.mouse_down(None, json!({"type":"mousePressed","x":from[0],"y":from[1],"button":"left","clickCount":1})).await?;
-                    if cursor.enabled {
-                        let _ = page.draw_cursor(&cursor, Some(to), "drag", "update", language).await;
-                    }
-                    page.before_input(&cancellation, language).await?;
-                    input.mouse_position(held, to);
-                    page.request("Input.dispatchMouseEvent",json!({"type":"mouseMoved","x":to[0],"y":to[1],"button":"left","buttons":1})).await?;
-                    input.release(held).await
-                })).await?;
-            }
-            Action::Secondary { .. } => {
-                return Err(failed(
-                    "unsupported: CDP accessibility does not expose secondary action names",
-                ));
-            }
-        }
-        if self.navigation.is_some() {
-            self.wait_ready(language).await?;
-        }
-        Ok(Value::Null)
-    }
 }
 fn validate_url(url: &str) -> Result<(), ToolError> {
     if url == "about:blank" {
@@ -3382,33 +1403,11 @@ fn validate_url(url: &str) -> Result<(), ToolError> {
     }
     Ok(())
 }
-fn normalized_url(url: &str) -> Result<String, ToolError> {
-    let url = convenience_url(url);
-    reqwest::Url::parse(&url).map_err(failed)?;
-    Ok(url)
-}
-fn convenience_url(url: &str) -> String {
-    if reqwest::Url::parse(url).is_ok() {
-        url.to_owned()
-    } else {
-        format!("https://{url}")
-    }
-}
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 fn unknown(error: impl std::fmt::Display) -> ToolError {
     ToolError::OutcomeUnknown(error.to_string())
-}
-
-fn retain_inventory_error(failure: &mut Option<ToolError>, error: ToolError) {
-    // Keep uncertainty intact when another provider only reports a known refusal.
-    if failure
-        .as_ref()
-        .is_none_or(|previous| matches!(previous, ToolError::Failed(_) | ToolError::Io { .. }))
-    {
-        *failure = Some(error);
-    }
 }
 
 fn check_input(cancellation: &tokio_util::sync::CancellationToken) -> Result<(), ToolError> {

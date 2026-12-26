@@ -55,6 +55,18 @@ impl Store {
         validate_owner(&owner)?;
         self.data.query(NotificationStates(owner, runs)).await
     }
+    /// All pending interaction request IDs for each live Run, in the same
+    /// `(created_at, request)` order as `notification_states`.
+    pub async fn pending_interaction_requests(
+        &self,
+        owner: RunOwner,
+        runs: BTreeSet<RunId>,
+    ) -> Result<BTreeMap<RunId, Vec<String>>, StoreError> {
+        validate_owner(&owner)?;
+        self.data
+            .query(PendingInteractionRequests(owner, runs))
+            .await
+    }
     /// Counts admitted operations, not the queue messages aggregated into each operation.
     pub async fn external_steering_admitted_batches(
         &self,
@@ -149,6 +161,44 @@ impl Query for NotificationStates {
             states.get_mut(&run).expect("requested Run").attention = attention;
         }
         Ok(states)
+    }
+}
+
+struct PendingInteractionRequests(RunOwner, BTreeSet<RunId>);
+impl Query for PendingInteractionRequests {
+    type Output = BTreeMap<RunId, Vec<String>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut statement = c.prepare_cached(RUN_STATES_SQL)?;
+        let mut rows = statement.query([serde_json::to_string(&self.1)?])?;
+        let mut pending = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let Some(state) = run_state(row, &self.0)? else {
+                continue;
+            };
+            if !state.stopped && state.terminal.is_none() {
+                pending.insert(state.run, state.metadata.session_id);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut statement = c.prepare_cached(
+            "SELECT wanted.key, p.request
+             FROM json_each(?1) wanted
+             CROSS JOIN agent_interaction_pending p
+             CROSS JOIN agent_interaction_requests q ON q.request=p.request
+             WHERE p.session=wanted.value AND q.run=wanted.key
+             ORDER BY p.created_at, p.request",
+        )?;
+        let mut rows = statement.query([serde_json::to_string(&pending)?])?;
+        let mut requests: BTreeMap<RunId, Vec<String>> = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            requests
+                .entry(run_id(row.get(0)?)?)
+                .or_default()
+                .push(row.get(1)?);
+        }
+        Ok(requests)
     }
 }
 
@@ -312,7 +362,7 @@ impl Query for ReferencedMcpRevisions {
         let mut retained = BTreeSet::new();
         // Filter with the existing owner/run/pending indexes before reading any
         // frontier bodies; completed history alone is not an execution reference.
-        let mut statement=c.prepare_cached("SELECT run,schema_version,owner,session,json_object('schemaVersion',json_extract(spec_doc,'$.schemaVersion'),'owner',json_extract(spec_doc,'$.owner'),'sessionId',json_extract(spec_doc,'$.sessionId'),'origin',json_extract(spec_doc,'$.origin'),'trigger',json_extract(spec_doc,'$.trigger'),'mcpRevision',json_extract(spec_doc,'$.mcpRevision')),terminal,external,r_schema_version,r_session,COALESCE(spec_doc->>'$.backend.kind'='executor' AND spec_doc->>'$.backend.selection.executor'='external',0) FROM (SELECT r.run,s.schema_version,s.owner,s.session,CASE WHEN b.id IS NOT NULL THEN jsonb(maka_content_text(b.payload,b.encoding)) END AS spec_doc,r.terminal,r.external,r.schema_version AS r_schema_version,r.session AS r_session FROM agent_runs r LEFT JOIN agent_run_specs s ON s.run=r.run LEFT JOIN contents b ON b.id=s.spec_content_id WHERE r.owner=?1 AND r.local=1 AND (r.terminal IS NULL OR r.external IS NOT NULL OR EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1) OR EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1) OR EXISTS(SELECT 1 FROM agent_cells c WHERE c.run=r.run AND c.pending=1) OR EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1) OR EXISTS(SELECT 1 FROM agent_external_publications p WHERE p.run=r.run)))")?;
+        let mut statement=c.prepare_cached("SELECT run,schema_version,owner,session,json_object('schemaVersion',json_extract(spec_doc,'$.schemaVersion'),'owner',json_extract(spec_doc,'$.owner'),'sessionId',json_extract(spec_doc,'$.sessionId'),'origin',json_extract(spec_doc,'$.origin'),'trigger',json_extract(spec_doc,'$.trigger'),'mcpRevision',json_extract(spec_doc,'$.mcpRevision')),terminal,external,r_schema_version,r_session,COALESCE(spec_doc->>'$.backend.kind'='executor' AND spec_doc->>'$.backend.selection.executor'='external',0) FROM (SELECT r.run,s.schema_version,s.owner,s.session,CASE WHEN b.id IS NOT NULL THEN jsonb(maka_content_text(b.payload,b.encoding)) END AS spec_doc,r.terminal,r.external,r.schema_version AS r_schema_version,r.session AS r_session FROM agent_runs r LEFT JOIN agent_run_specs s ON s.run=r.run LEFT JOIN contents b ON b.id=s.spec_content_id WHERE r.owner=?1 AND r.local=1 AND (r.terminal IS NULL OR r.external IS NOT NULL OR EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1) OR EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1) OR EXISTS(SELECT 1 FROM agent_cells c WHERE c.run=r.run AND c.pending=1) OR EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1 AND json_extract(e.body,'$.admitted')=1) OR EXISTS(SELECT 1 FROM agent_external_publications p WHERE p.run=r.run)))")?;
         let mut rows = statement.query([&owner])?;
         while let Some(row) = rows.next()? {
             let spec = run_metadata(row, &self.0)?;
@@ -423,18 +473,33 @@ fn terminal_needs_catalog(
         run,
         "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND pending=1",
         tool_needs_catalog,
-    )? || any_pending::<CellView>(
+    )? {
+        return Ok(true);
+    }
+    let blocking_cells = any_pending::<CellView>(
         c,
         run,
         "SELECT maka_content_text(body,body_encoding) FROM agent_cells WHERE run=? AND pending=1",
         |cell| cell.blocks_session_retirement(Some(terminal)),
-    )? || any_pending::<ExternalEffect>(
+    )?;
+    let unsettled_effects = any_pending::<ExternalEffect>(
         c,
         run,
         "SELECT body FROM agent_external_effects WHERE run=? AND pending=1",
-        |effect| effect.admitted && effect.unsettled(),
-    )? {
-        return Ok(true);
+        |effect| effect.unsettled(),
+    )?;
+    if blocking_cells || unsettled_effects {
+        let view = crate::sql::load(c, run, &[], false)?;
+        if (blocking_cells && !view.settled_interrupted_host_calls())
+            || (unsettled_effects
+                && view.external.as_ref().is_some_and(|task| {
+                    task.effects
+                        .values()
+                        .any(|effect| !view.external_effect_retired(effect))
+                }))
+        {
+            return Ok(true);
+        }
     }
     if let Some(body) = external {
         let task: ExternalTask = serde_json::from_str(body)?;

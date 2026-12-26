@@ -464,6 +464,8 @@ pub const HOST_PROPS: &[&str] = &[
     "onFocusIn",
     "onFocusOut",
     "onAccessibilityAction",
+    "onTextInput",
+    "onCompositionChange",
     "ios",
     "android",
     "macos",
@@ -578,6 +580,49 @@ pub(crate) fn export_name(type_name: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
+/// The context a component sees where it is placed ([`Above::seen`]).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Seen(super::reactive::ContextMark, Option<crate::NodeId>);
+
+/// What a component finds above it where it is placed.
+#[derive(Clone, Copy)]
+pub(crate) struct Above {
+    /// The owner it is placed under, whose context it sees.
+    pub(crate) owner: super::Owner,
+    /// What a view JS made there cannot outlive: the view providing what it
+    /// may read. Detached when nothing does.
+    pub(crate) keeper: super::Owner,
+    /// `keeper` keeps all that is seen there: nothing between the two
+    /// provides more (a region of a view may, and goes before the view),
+    /// but for a window's ref, which may be read once the window went.
+    pub(crate) keeps_all: bool,
+    /// The window JS opened between it and the component above, if any.
+    pub(crate) window: Option<crate::NodeId>,
+    /// `owner`, but around [`Self::window`]: what that component made. An
+    /// owner in the window is made again now and then, and provides the
+    /// same.
+    pub(crate) place: super::Owner,
+}
+
+impl Above {
+    /// Placed under `owner`, in what `keeper` made.
+    pub(crate) fn new(owner: super::Owner, keeper: super::Owner) -> Self {
+        Self {
+            owner,
+            keeper,
+            keeps_all: keeper.is_live() && owner.context_mark() == keeper.context_mark(),
+            window: None,
+            place: owner,
+        }
+    }
+
+    /// Names the context seen there, as [`super::Owner::context_mark`]
+    /// does.
+    pub(crate) fn seen(&self) -> Seen {
+        Seen(self.place.context_mark(), self.window)
+    }
+}
+
 /// An instance: a component's props and view, their types erased.
 pub(crate) trait AnyInstance {
     fn set_prop(&mut self, name: &str, value: Option<AnyValue>) -> Result<bool, PropError>;
@@ -599,11 +644,21 @@ pub(crate) trait AnyInstance {
     /// Where a failure of its code goes first: its owner, or where it is
     /// made before it has one.
     fn failure_owner(&self) -> super::Owner;
-    /// Made by JS (where no owner is): its view will be made under
-    /// `parent`, the owner of the nearest component above it in the tree,
-    /// so it sees that one's context, and goes with `keeper`, that
-    /// component's view.
-    fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
+    /// Made by JS (where no owner is): its view will be made under the
+    /// owner of the nearest component above it in the tree, so it sees that
+    /// one's context, and goes with what keeps that context ([`Above`]).
+    fn adopt(&mut self, above: Above);
+    /// What content placed under `owner`, in this component's view (made
+    /// and live), finds above it.
+    fn above_content(&self, owner: super::Owner) -> Above;
+    /// JS moved it out of what it was placed in, which went, and its view
+    /// stayed: the view goes on under `above`, or ends (to be made again,
+    /// [`Self::renew`]) when it would see another context there.
+    fn moved(&mut self, above: Above);
+    /// Made by JS, and its view went with the one it was placed in: its
+    /// next view is made where it is placed now ([`Self::adopt`]), with
+    /// the props it has.
+    fn renew(&mut self);
     /// It is the component of `host`, made where `parent` owns: it goes
     /// with `parent` and reads its context (or that of where it is placed,
     /// [`Self::adopt`]), then what `caller`, where its Rust element was
@@ -1113,6 +1168,10 @@ pub struct Registry {
     namespace: Option<&'static str>,
     /// The JS module a UI set is imported as (`app/native`).
     ui_set: Option<&'static str>,
+    /// The crate that defines the set ([`Registry::defined_by`]).
+    defined_by: Option<SetCrate>,
+    /// The optional runtime parts the set provides ([`Registry::provides`]).
+    provides: Arc<Vec<&'static str>>,
     /// The files its crates ship, with the targets they are for
     /// ([`Registry::assets_for`]; none: every target).
     assets: Arc<Vec<(&'static [crate::platform::Os], &'static [super::AssetFile])>>,
@@ -1130,6 +1189,27 @@ pub struct Registry {
     fakes: Arc<Vec<(&'static str, Arc<dyn crate::fake::Fake>)>>,
     /// GPU views' renderers by name ([`Registry::gpu_renderer_source`]).
     gpu_renderers: Arc<Vec<(&'static str, crate::gpu::GpuSource)>>,
+}
+
+/// The crate that defines a UI set: its Cargo package name and version
+/// (`nsh-extra`, `0.3.1`), as `#[native_module]` records them in the
+/// crate it expands in. A host reports the sets it links by it, so a
+/// package can say which version of a crate it needs.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SetCrate {
+    /// The crate's package name, as `Cargo.toml` spells it (`nsh-extra`).
+    pub name: &'static str,
+    /// The crate's version (`0.3.1`).
+    pub version: &'static str,
+}
+
+impl SetCrate {
+    /// Crate `name` at `version`.
+    pub const fn new(name: &'static str, version: &'static str) -> SetCrate {
+        SetCrate { name, version }
+    }
 }
 
 /// A function each engine serving a set runs once ([`Registry::setup`]).
@@ -1468,6 +1548,42 @@ impl Registry {
         self.ui_set.or(self.namespace)
     }
 
+    /// Records that crate `krate` defines the set. `#[native_module]`
+    /// does it for the set it makes; a submodule that records none belongs
+    /// to its parent's crate. The runtime's own sets (`nsh`, `nsh/base`)
+    /// record none.
+    #[doc(hidden)]
+    pub fn defined_by(&mut self, krate: SetCrate) -> &mut Self {
+        self.defined_by = Some(krate);
+        self
+    }
+
+    /// The crate that defines the set, if recorded
+    /// ([`Registry::defined_by`]).
+    #[doc(hidden)]
+    pub fn defining_crate(&self) -> Option<SetCrate> {
+        self.defined_by
+    }
+
+    /// Records that the set provides optional runtime part `part`, one of
+    /// `nsh_engine::HOST_PARTS` (`plot`, `diff`, `extra-camera`). A host
+    /// reports the parts its sets provide; NSH's own crates record them.
+    #[doc(hidden)]
+    pub fn provides(&mut self, part: &'static str) -> &mut Self {
+        if !self.provides.contains(&part) {
+            Arc::make_mut(&mut self.provides).push(part);
+        }
+        self
+    }
+
+    /// The optional runtime parts the set provides itself
+    /// ([`Registry::provides`]), not those of its submodules
+    /// ([`Registry::sets`] lists them).
+    #[doc(hidden)]
+    pub fn provided(&self) -> &[&'static str] {
+        &self.provides
+    }
+
     /// The runtime values and types exported as they are
     /// ([`Registry::reexport`]).
     pub fn reexports(&self) -> (&[&'static str], &[&'static str]) {
@@ -1515,14 +1631,15 @@ impl Registry {
 
     /// What the set and its submodules register that their description
     /// leaves out (the names of their fakes and GPU renderers, how many
-    /// setups they have, whether they have tokens and scroll bars): with
+    /// setups they have, whether they have tokens and scroll bars, the
+    /// parts they provide): with
     /// it, two ways of making a set compare in full (`describe_split`).
     pub(crate) fn undescribed(&self) -> String {
         let sets = self.sets().into_iter().map(|set| {
             let fakes: Vec<_> = set.fakes.iter().map(|(name, _)| *name).collect();
             let renderers: Vec<_> = set.gpu_renderers.iter().map(|(name, _)| *name).collect();
             let sources = (set.tokens.is_some(), set.scrollbars.is_some());
-            (fakes, renderers, set.setups.len(), sources)
+            (fakes, renderers, set.setups.len(), sources, set.provided())
         });
         format!("{:?}", Vec::from_iter(sets))
     }
@@ -1747,7 +1864,7 @@ impl Registry {
                 && m.spec
                     .functions
                     .iter()
-                    .any(|f| !f.getter && f.name == function)
+                    .any(|f| !f.getter && !f.setter && f.name == function)
         });
         exported
             .then(|| {
@@ -1800,7 +1917,16 @@ impl Registry {
             if m.doc.is_empty() && !merged && !m.flat {
                 out.push(m.name.to_owned());
             }
-            for f in m.functions.iter().filter(|f| f.doc.is_empty()) {
+            let documented_getter = |name: &str| {
+                m.functions
+                    .iter()
+                    .any(|f| f.getter && f.name == name && !f.doc.is_empty())
+            };
+            for f in m
+                .functions
+                .iter()
+                .filter(|f| f.doc.is_empty() && !(f.setter && documented_getter(f.name)))
+            {
                 out.push(if m.flat {
                     f.name.to_owned()
                 } else {
@@ -1954,12 +2080,25 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
     };
     // A module's object type.
     let module_object = |out: &mut String, m: &ModuleSpec| {
+        let has_getter = |name| m.functions.iter().any(|g| g.getter && g.name == name);
+        let has_setter = |name| m.functions.iter().any(|s| s.setter && s.name == name);
         out.push_str("{\n");
         for f in &m.functions {
+            if f.setter && has_getter(f.name) {
+                continue;
+            }
             for (params, returns) in signatures(f) {
                 doc(out, "  ", f.doc);
+                if f.setter {
+                    let _ = writeln!(out, "  set {}({params});", f.name);
+                    continue;
+                }
                 if f.getter {
-                    let _ = writeln!(out, "  readonly {}: {returns};", f.name);
+                    if has_setter(f.name) {
+                        let _ = writeln!(out, "  {}: {returns};", f.name);
+                    } else {
+                        let _ = writeln!(out, "  readonly {}: {returns};", f.name);
+                    }
                     continue;
                 }
                 let _ = writeln!(out, "  {}({params}): {returns};", f.name);
@@ -1987,18 +2126,21 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
         };
         // A component with methods: its ref is an object of them. Host
         // props it declares itself are its own.
-        let mut omit: Vec<&str> = HOST_PROPS
+        let mut hidden: Vec<&str> = HOST_PROPS
             .iter()
             .copied()
             .filter(|&h| !spec.host_props().any(|p| p == h))
             .collect();
         if !spec.methods.is_empty() {
-            omit.insert(0, "ref");
+            hidden.insert(0, "ref");
         }
-        let host = if omit.is_empty() {
+        let host = if hidden.is_empty() {
             "ComponentHostProps".to_owned()
         } else {
-            let names = omit.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>();
+            let names = hidden
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>();
             format!("Omit<ComponentHostProps, {}>", names.join(" | "))
         };
         if !spec.methods.is_empty() {
@@ -2079,7 +2221,7 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
             for f in m
                 .functions
                 .iter()
-                .filter(|f| !f.getter && !omit.contains(&f.name))
+                .filter(|f| !f.getter && !f.setter && !omit.contains(&f.name))
             {
                 for (params, returns) in signatures(f) {
                     doc(&mut out, "", f.doc);
@@ -2091,12 +2233,22 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
                 }
                 // A module of its name: its functions on the function.
                 if let Some(members) = registry.function_members(f.name) {
+                    let has_setter =
+                        |name| members.functions.iter().any(|s| s.setter && s.name == name);
                     let _ = writeln!(out, "export declare namespace {} {{", f.name);
                     for member in &members.functions {
+                        if member.setter {
+                            continue;
+                        }
                         for (params, returns) in signatures(member) {
                             doc(&mut out, "  ", member.doc);
                             let _ = if member.getter {
-                                writeln!(out, "  const {}: {returns};", member.name)
+                                let keyword = if has_setter(member.name) {
+                                    "let"
+                                } else {
+                                    "const"
+                                };
+                                writeln!(out, "  {keyword} {}: {returns};", member.name)
                             } else {
                                 writeln!(out, "  function {}({params}): {returns};", member.name)
                             };
@@ -2457,6 +2609,19 @@ mod tests {
         );
         assert_eq!(data(&StepperEvent::Reset), None);
         assert_eq!(StepperEvent::Reset.name(), "reset");
+    }
+
+    /// An export named in `omit` keeps its props and ref types but loses its
+    /// constant: the caller declares that value itself (`nsh-js`, or an
+    /// app's set that exports `nativeModule(...)` under the same name).
+    #[test]
+    fn an_omitted_export_keeps_its_types_but_not_its_constant() {
+        let mut registry = Registry::new();
+        registry.register::<Stepper>();
+        let ts = declarations(&registry, &["Stepper"]);
+        assert!(ts.contains("export interface StepperProps"), "{ts}");
+        assert!(ts.contains("export interface StepperRef {"), "{ts}");
+        assert!(!ts.contains("export declare const Stepper"), "{ts}");
     }
 
     #[test]

@@ -17,19 +17,45 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, platform, signal, Text, untracked, View, type JSX } from 'nsh';
-import { ContextMenu, MenuItem, TextView } from 'nsh/base';
-import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
+import {
+  cleanup,
+  computed,
+  effect,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+  type JSX,
+  type ViewRef,
+} from 'nsh';
+import { ContextMenu, MenuItem } from 'nsh/base';
+import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
+import {
+  BotChoiceCard,
+  type BotChoiceDismissHandler,
+  type BotChoiceSubmitHandler,
+} from './BotChoiceCard';
+import {
+  botChoiceItemKey,
+  formatBotMessagePlainText,
+  resolveBotChoiceNavPosition,
+  type BotOpenChoiceLike,
+} from './botChoicesCore';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
-import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
+import { MessageTextView } from './LinkContextMenu';
+import { chatMarkdownBlockGap, chatMarkdownStyles } from './MarkdownBody';
+import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
+import { isValidMessageTimestamp } from './messageTimeCore';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
@@ -54,14 +80,28 @@ import type { SideMark } from './sideQuestions';
 import {
   Button,
   C,
+  DISCLOSURE_GAP,
+  DISCLOSURE_LEADING_SLOT,
   IconButton,
   captionTextStyle,
   chatBodyTextStyle,
+  controlStyle,
+  disclosureInset,
+  dropdownMotionProps,
+  motion,
   floatingStyle,
   isTouchIdiom,
+  layered,
+  menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
   radius,
+  secondaryTextStyle,
+  singleLineText,
+  textTooltip,
 } from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
@@ -75,7 +115,11 @@ export function BotReply(props: {
   userScroll(): void;
   quote?(message: BotTranscriptMessage, text: string): boolean | void;
   comment?(message: BotTranscriptMessage, text: string): boolean | void;
-  askBeside?(message: BotTranscriptMessage, text: string | null): boolean | void;
+  askBeside?(
+    message: BotTranscriptMessage,
+    text: string | null,
+    anchorTop?: number,
+  ): boolean | void;
   sideMarks?(message: BotTranscriptMessage): readonly SideMark[];
   openSide?(sessionId: string): void;
   replyNotes?(marked: () => ReadonlySet<string>): JSX.Element;
@@ -85,8 +129,15 @@ export function BotReply(props: {
   worker?: { title: () => string; exists: () => boolean; open(): void };
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
+  highlighted?: () => boolean;
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
+  onSubmitChoice?: BotChoiceSubmitHandler;
+  onDismissChoice?: BotChoiceDismissHandler;
+  openChoices?: () => readonly BotOpenChoiceLike[];
+  highlightedChoiceKey?: () => string | null;
+  onNavigateChoice?: (target: BotOpenChoiceLike) => void;
+  registerChoiceCardRef?: (key: string, node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
   const marked = signal<ReadonlySet<string>>(new Set());
   const segmentMatches = new Map<string, readonly string[]>();
@@ -107,12 +158,37 @@ export function BotReply(props: {
   };
   return (
     <View
-      style={{ width: '100%', paddingVertical: props.metrics ? 0 : 8, gap: props.metrics ? 0 : 16 }}
+      class={
+        props.highlighted && !reduceMotion()
+          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+          : undefined
+      }
+      style={{
+        width: '100%',
+        paddingVertical: props.metrics ? 0 : 8,
+        gap: props.metrics ? 0 : 16,
+        borderRadius: radius(12),
+        backgroundColor: props.highlighted?.() ? layered(C.sheet, 'selected') : undefined,
+      }}
     >
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
           const segments = computed(() => splitSpecMarkdown(message().text));
+          const plainText = () => formatBotMessagePlainText(message());
           const hasText = () => isBotMessageExportable(message());
+          const hasAttachments = () =>
+            Boolean(props.sessionId && (message().attachments?.length ?? 0) > 0);
+          const hasContent = () => hasText() || hasAttachments() || Boolean(message().discovery);
+          const timestamp = computed(() => {
+            const value = message().at;
+            return isValidMessageTimestamp(value) ? messageTime(value) : '';
+          });
+          const timestampTooltip = () => {
+            const value = message().at;
+            return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
+          };
+          const showTimestamp = () => hasContent() && isValidMessageTimestamp(message().at);
+          const showFooter = () => hasText() || showTimestamp();
           const canExport = () => isMessageExportSupported() && hasText();
           const showExportButton = () => canExport() && !props.multiSelect?.active();
           const selectionId = () => botSelectionId(message().sequence);
@@ -164,7 +240,7 @@ export function BotReply(props: {
           const runQuote = (selected: string | null) => {
             if (!props.quote) return;
             const trimmed = selected?.trim();
-            const text = trimmed ? selected! : message().text;
+            const text = trimmed ? selected! : plainText();
             if (!text.trim()) return;
             if (props.quote(message(), text) !== false && trimmed) selection.clear();
           };
@@ -172,10 +248,14 @@ export function BotReply(props: {
             if (!props.comment || !selected?.trim()) return;
             if (props.comment(message(), selected) !== false) selection.clear();
           };
-          const runAskBeside = (selected: string | null) => {
+          const runAskBeside = (
+            selected: string | null,
+            pageBounds?: { origin: { y: number } },
+          ) => {
             if (!props.askBeside) return;
             const passage = selected?.trim() ? selected! : null;
-            if (props.askBeside(message(), passage) !== false) selection.clear();
+            if (props.askBeside(message(), passage, pageBounds?.origin.y) !== false)
+              selection.clear();
           };
           const quotePress = selection.bindPress(runQuote);
           const askPress = selection.bindPress(runAskBeside);
@@ -212,6 +292,7 @@ export function BotReply(props: {
                             <ContextMenu
                               offset={4}
                               margin={8}
+                              {...dropdownMotionProps()}
                               popupStyle={floatingStyle()}
                               onOpenChange={({ open }) => selection.holdForMenu(open)}
                               trigger={
@@ -225,7 +306,7 @@ export function BotReply(props: {
                                     })
                                   }
                                 >
-                                  <TextView
+                                  <MessageTextView
                                     ref={toc ? (node) => toc.onRef(node) : undefined}
                                     onHeadingsChange={
                                       toc ? (event) => toc.onHeadingsChange(event) : undefined
@@ -275,13 +356,13 @@ export function BotReply(props: {
                                         ? `bot/${message().sequence}`
                                         : undefined;
                                     })()}
-                                    contentStyle={{ rowGap: 16 }}
+                                    contentStyle={{
+                                      rowGap: chatMarkdownBlockGap(Boolean(props.metrics)),
+                                    }}
                                     options={{ preserveLineBreaks: true }}
                                     labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
-                                    contextMenu={textViewLinkContextMenu({ selection })}
-                                    onContextMenuSelect={(event) =>
-                                      handleTextViewLinkContextMenuSelect(event, { selection })
-                                    }
+                                    sessionId={props.sessionId}
+                                    selection={selection}
                                     onScrollIntent={props.userScroll}
                                     onLinkPress={(event) => {
                                       const target = event.target;
@@ -317,16 +398,13 @@ export function BotReply(props: {
                                     renderCodeBlockAction={(action) => (
                                       <CodeBlockAction action={action} />
                                     )}
-                                    styles={{
-                                      ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
-                                      root: { ...chatBodyTextStyle(), color: C.text },
-                                      paragraph: chatBodyTextStyle(),
-                                      link: {
-                                        color: C.accentText,
-                                        textDecorationColor: C.accentText,
-                                      },
-                                      code: { color: C.accentHover, backgroundColor: C.card },
-                                    }}
+                                    styles={chatMarkdownStyles({
+                                      reading: props.metrics
+                                        ? secondaryTextStyle
+                                        : chatBodyTextStyle(),
+                                      color: C.text,
+                                      compact: Boolean(props.metrics),
+                                    })}
                                   />
                                 </View>
                               }
@@ -359,7 +437,7 @@ export function BotReply(props: {
                               </If>
                               <MenuItem
                                 accessibilityLabel={tr('Copy message')}
-                                onSelect={() => copyText(message().text)}
+                                onSelect={() => copyText(plainText())}
                                 style={{ ...menuRowStyle(), minWidth: 160 }}
                                 hoverStyle={menuRowHoverStyle()}
                                 focusStyle={menuRowHoverStyle()}
@@ -402,7 +480,9 @@ export function BotReply(props: {
                               <If when={!!props.askBeside}>
                                 <MenuItem
                                   accessibilityLabel={askLabel()}
-                                  onSelect={() => runAskBeside(selection.current())}
+                                  onSelect={() =>
+                                    runAskBeside(selection.current(), selection.currentPageBounds())
+                                  }
                                   style={{ ...menuRowStyle(), minWidth: 160 }}
                                   hoverStyle={menuRowHoverStyle()}
                                   focusStyle={menuRowHoverStyle()}
@@ -418,6 +498,7 @@ export function BotReply(props: {
                           <ContextMenu
                             offset={4}
                             margin={8}
+                            {...dropdownMotionProps()}
                             popupStyle={floatingStyle()}
                             trigger={
                               <View>
@@ -434,7 +515,7 @@ export function BotReply(props: {
                           >
                             <MenuItem
                               accessibilityLabel={tr('Copy message')}
-                              onSelect={() => copyText(message().text)}
+                              onSelect={() => copyText(plainText())}
                               style={{ ...menuRowStyle(), minWidth: 160 }}
                               hoverStyle={menuRowHoverStyle()}
                               focusStyle={menuRowHoverStyle()}
@@ -487,6 +568,43 @@ export function BotReply(props: {
                     userScroll={props.userScroll}
                   />
                 </If>
+                <If when={Boolean(message().choices)}>
+                  {() => {
+                    const cardKey = () =>
+                      botChoiceItemKey(message().sequence, message().choices!.id);
+                    return (
+                      <BotChoiceCard
+                        sessionId={props.sessionId}
+                        sequence={message().sequence}
+                        choices={() => message().choices!}
+                        onSubmit={props.onSubmitChoice}
+                        onDismiss={props.onDismissChoice}
+                        navigation={
+                          props.openChoices
+                            ? () =>
+                                resolveBotChoiceNavPosition(
+                                  props.openChoices!(),
+                                  message().sequence,
+                                  message().choices!.id,
+                                )
+                            : undefined
+                        }
+                        onNavigateChoice={props.onNavigateChoice}
+                        highlighted={
+                          props.highlightedChoiceKey
+                            ? () => props.highlightedChoiceKey!() === cardKey()
+                            : undefined
+                        }
+                        cardRef={
+                          props.registerChoiceCardRef
+                            ? (node, previous) =>
+                                props.registerChoiceCardRef!(cardKey(), node, previous)
+                            : undefined
+                        }
+                      />
+                    );
+                  }}
+                </If>
                 <If when={!!message().discovery && !!props.openInvestigation}>
                   <Button
                     accessibilityLabel={tr('Open investigation')}
@@ -508,7 +626,7 @@ export function BotReply(props: {
               <If
                 when={props.metrics}
                 else={
-                  <If when={hasText()}>
+                  <If when={showFooter()}>
                     <View
                       class={
                         platform.idiom === 'terminal' || isTouchIdiom()
@@ -517,16 +635,22 @@ export function BotReply(props: {
                       }
                       style={{
                         flexDirection: 'row',
+                        flexWrap: 'wrap',
+                        width: '100%',
                         alignItems: 'center',
                         gap: 4,
-                        marginLeft: compactCopyInset,
+                        minWidth: 0,
+                        marginLeft:
+                          platform.idiom === 'terminal' || !hasText() ? 0 : compactCopyInset,
                       }}
                     >
-                      <LocalMessageCopy text={() => message().text} />
+                      <If when={hasText()}>
+                        <LocalMessageCopy text={plainText} />
+                      </If>
                       <If when={showExportButton()}>
                         <MessageExportButton compact exporter={exporter} />
                       </If>
-                      <If when={!!props.quote}>
+                      <If when={hasText() && !!props.quote}>
                         <IconButton
                           compact
                           label={quoteLabel()}
@@ -535,7 +659,7 @@ export function BotReply(props: {
                           {...quotePress}
                         />
                       </If>
-                      <If when={!!props.askBeside}>
+                      <If when={hasText() && !!props.askBeside}>
                         <IconButton
                           compact
                           label={askLabel()}
@@ -543,6 +667,14 @@ export function BotReply(props: {
                           focusable={selection.current()?.trim() ? false : undefined}
                           {...askPress}
                         />
+                      </If>
+                      <If when={showTimestamp()}>
+                        <Text
+                          tooltip={textTooltip(timestampTooltip)}
+                          style={{ color: C.muted, ...menuDetailTextStyle, flexShrink: 1 }}
+                        >
+                          {timestamp()}
+                        </Text>
                       </If>
                     </View>
                   </If>
@@ -557,7 +689,7 @@ export function BotReply(props: {
                     metrics={() => props.metrics!(message().at)}
                     copy={
                       <If when={hasText()}>
-                        <LocalMessageCopy text={() => message().text} />
+                        <LocalMessageCopy text={plainText} />
                       </If>
                     }
                     extra={
@@ -582,7 +714,9 @@ export function BotReply(props: {
                       : undefined
                   }
                   onAsk={
-                    props.askBeside ? (passage) => props.askBeside?.(message(), passage) : undefined
+                    props.askBeside
+                      ? (passage, anchorTop) => props.askBeside?.(message(), passage, anchorTop)
+                      : undefined
                   }
                 />
               </If>
@@ -617,27 +751,56 @@ export function BotReply(props: {
       </Each>
       <If when={props.replyNotes !== undefined && !props.metrics}>{props.replyNotes?.(marked)}</If>
       <If when={props.worker?.exists() && !props.messages().some((message) => !!message.discovery)}>
-        <Button
-          accessibilityLabel={recordLabel()}
+        <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 6,
-            alignSelf: 'flex-start',
-            maxWidth: '100%',
+            minWidth: 0,
+            marginHorizontal: platform.idiom === 'terminal' ? 0 : -8,
           }}
-          onPress={() => props.worker?.open()}
         >
-          <Icon name="split" color={C.accentText} />
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.accentText, flexShrink: 1 },
-              { numberOfLines: 1 },
-            ]}
+          <Button
+            accessibilityLabel={recordLabel()}
+            style={{
+              ...controlStyle(),
+              paddingHorizontal: disclosureInset(0),
+              flex: 1,
+              minWidth: 0,
+              flexDirection: 'row',
+              justifyContent: 'flex-start',
+              alignItems: 'center',
+              gap: DISCLOSURE_GAP,
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+            onPress={() => props.worker?.open()}
           >
-            {recordLabel()}
-          </Text>
-        </Button>
+            <View
+              style={
+                platform.idiom === 'terminal'
+                  ? { flexShrink: 0 }
+                  : {
+                      width: DISCLOSURE_LEADING_SLOT,
+                      height: DISCLOSURE_LEADING_SLOT,
+                      flexShrink: 0,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }
+              }
+            >
+              <Icon name="split" color={C.accentText} />
+            </View>
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.accentText, flex: 1, minWidth: 0 },
+                singleLineText,
+              ]}
+            >
+              {recordLabel()}
+            </Text>
+          </Button>
+        </View>
       </If>
     </View>
   );

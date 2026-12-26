@@ -62,6 +62,10 @@ const MAX_VERSION_TESTED: &str = "10.0.26100.0";
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WindowsConfig {
+    /// The files Windows packages ship besides `nsh.json` `assets`, relative to
+    /// `nsh.json` ([`crate::app_assets`]).
+    #[serde(default)]
+    pub(crate) assets: Vec<PathBuf>,
     /// Package/Identity/Name (default: the app's id).
     pub(crate) identity_name: Option<String>,
     /// Package/Identity/Publisher, a distinguished name such as
@@ -69,6 +73,12 @@ pub(crate) struct WindowsConfig {
     pub(crate) publisher: Option<String>,
     /// The publisher's name shown to users (default: the app's name).
     pub(crate) publisher_display_name: Option<String>,
+    /// What the installer's uninstaller deletes of the app's data directory
+    /// (`"removeOnUninstall": ["cache"]`): paths relative to it, a file or
+    /// a folder with all it holds. The rest of the data stays, as it does
+    /// without this (`windows.rs`, `installer`).
+    #[serde(default)]
+    pub(crate) remove_on_uninstall: Vec<String>,
 }
 
 /// The package's identity and what the manifest shows.

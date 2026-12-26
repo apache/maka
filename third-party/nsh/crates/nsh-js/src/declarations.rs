@@ -202,9 +202,9 @@ export interface OverlayProps extends CommonProps, OverlayHostProps {
 /** What JS sets on a Rust component's host itself: the app's classes
  * (appended to the component's own), its inline and state styles, its test id, its
  * accessibility, its tooltip, whether it is a stop of Tab, layout events, desktop file drops on it, the mouse over it, a context menu
- * asked for over it, the keyboard focus coming into it and leaving it, the actions assistive technologies perform, the platform-only props
+ * asked for over it, the keyboard focus coming into it and leaving it, the text an input method committed into it and that composition's progress, the actions assistive technologies perform, the platform-only props
  * (`android={{ ripple }}`) and the ref (`ref.command(name, args)`). */
-export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onFocusIn" | "onFocusOut" | "onAccessibilityAction" | "ios" | "android" | "macos" | "windows" | "desktop" | "web" | "ref"]?: ViewProps[K] };
+export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onFocusIn" | "onFocusOut" | "onAccessibilityAction" | "onTextInput" | "onCompositionChange" | "ios" | "android" | "macos" | "windows" | "desktop" | "web" | "ref"]?: ViewProps[K] };
 
 /** An operating system (`platform.os`). */
 export type OS = "ios" | "android" | "macos" | "windows" | "linux" | "web";
@@ -289,6 +289,8 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
             "measure",
             "reveal",
             "animateLayout",
+            "requestPointerLock",
+            "exitPointerLock",
         ],
     ),
     (
@@ -343,6 +345,12 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
         "The ref of a native component the embedding app registered (`nativeComponent`).",
         &["command"],
     ),
+    (
+        "PluginSurfaceRef",
+        Some("ViewRef"),
+        "A `<PluginSurface>`'s ref.",
+        &["postMessage", "postBinary"],
+    ),
 ];
 
 /// `types.d.ts`: the styles, the elements' props and events, the node and
@@ -383,6 +391,26 @@ fn element_types() -> String {
         }
         out.push_str("}\n");
     }
+    out.push_str("\n/** A `<PluginSurface>`'s ref. */\n".to_owned().as_str());
+    out.push_str(concat!(
+        "export interface PluginSurfaceRef extends ViewRef {\n",
+        "  /** Sends a JSON-compatible message to the plugin's `SpaceBridge.onMessage` listeners. */\n",
+        "  postMessage(data: unknown): void;\n",
+        "  /** Sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding. */\n",
+        "  postBinary(bytes: Uint8Array): void;\n",
+        "}\n\n",
+        "/** Minimal controlled bridge injected as `globalThis.SpaceBridge` inside a `<PluginSurface>` sandbox. */\n",
+        "export interface SpaceBridge {\n",
+        "  /** Sends a JSON-compatible control message to the host `<PluginSurface>`'s `onMessage` callback. */\n",
+        "  postMessage(data: unknown): void;\n",
+        "  /** Sends raw binary bytes to the host `<PluginSurface>`'s `onBinary` callback without JSON encoding. */\n",
+        "  postBinary(bytes: Uint8Array | ArrayBuffer): void;\n",
+        "  /** Registers a listener for host messages and returns an unsubscribe function. */\n",
+        "  onMessage(handler: (data: unknown) => void): () => void;\n",
+        "  /** Registers a listener for host binary frames and returns an unsubscribe function. */\n",
+        "  onBinary(handler: (bytes: Uint8Array) => void): () => void;\n",
+        "}\n",
+    ));
     out
 }
 
@@ -1045,6 +1073,17 @@ mod tests {
         );
         assert!(types.contains("direction?: PanDirection;"), "{types}");
         assert!(types.contains("edge?: PanEdge;"), "{types}");
+        let pan = types
+            .split("export interface PanActivation {")
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(
+            pan.contains("swipeX?: { min: number; max: number; inset: number };"),
+            "{pan}"
+        );
         let pan_event = types
             .split("export interface PanEvent {")
             .nth(1)
@@ -1436,7 +1475,7 @@ declare const text: "export default ignored";
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let on_host = ops
             .into_iter()
             .find_map(|op| match op {
@@ -1576,7 +1615,7 @@ declare const text: "export default ignored";
             ))
             .unwrap_or_else(|e| panic!("{specifier}: {e}"));
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let actual = ops
                 .into_iter()
                 .find_map(|op| match op {
@@ -1586,5 +1625,32 @@ declare const text: "export default ignored";
                 .expect("the module's names");
             assert_eq!(actual, declared.join(","), "{specifier}");
         }
+    }
+
+    #[test]
+    fn media_session_declares_writable_properties_and_action_handler() {
+        let files = bodies(&[nsh_base::registry().into()]);
+        let (_, index) = files
+            .iter()
+            .find(|(path, _)| path == "nsh/index.d.ts")
+            .expect("nsh/index.d.ts");
+        assert!(
+            index.contains("export declare const MediaSession: MediaSessionModule;"),
+            "{index}"
+        );
+        assert!(
+            index.contains("\n  metadata: MediaMetadata | null;\n"),
+            "metadata must be a read-write property (not readonly): {index}"
+        );
+        assert!(
+            index.contains("\n  playbackState: MediaSessionPlaybackState;\n"),
+            "playbackState must be a read-write property (not readonly): {index}"
+        );
+        assert!(
+            index.contains(
+                "setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void;"
+            ),
+            "{index}"
+        );
     }
 }

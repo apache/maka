@@ -30,6 +30,7 @@ use maka_event_log::applications::intents::RecordedIntent;
 use maka_plugin_core::operation::RecoveryRef;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 /// Keep this original owner after an I/O error. It retains the actual caller
@@ -69,10 +70,26 @@ impl<R, W> Connection<R, W> {
             Self::Disconnected => None,
         }
     }
-    fn unconfirm(&mut self) {
-        if let Self::Connected { access, .. } = self {
-            *access = Access::Unconfirmed;
+    fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected)
+    }
+    fn disconnect(&mut self) {
+        if let Self::Connected {
+            channel: Channel { reader, writer },
+            ..
+        } = std::mem::replace(self, Self::Disconnected)
+        {
+            // Drop both halves even if an embedding's destructor panics. Keep
+            // original custody outside these unwind boundaries.
+            let input = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reader)));
+            let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(writer)));
+            if let Err(panic) = input.and(output) {
+                std::panic::resume_unwind(panic);
+            }
         }
+    }
+    fn unconfirm(&mut self) {
+        self.disconnect();
     }
 }
 #[expect(
@@ -149,6 +166,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Call<R, W> {
     pub fn binding_retired(&self) -> bool {
         self.binding_retired
     }
+    pub fn is_disconnected(&self) -> bool {
+        self.connection.is_disconnected()
+    }
     /// The original physical call has not begun a confirmation or transferred caller custody.
     pub fn awaiting_confirmation(&self) -> bool {
         matches!(self.phase, Phase::Prepared)
@@ -159,19 +179,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Call<R, W> {
     /// unconfirmed token and immutable inputs. Remote EOF requests cancellation;
     /// it is not an acknowledgement of remote execution cleanup.
     pub fn disconnect(&mut self) {
-        if let Connection::Connected {
-            channel: Channel { reader, writer },
-            ..
-        } = std::mem::replace(&mut self.connection, Connection::Disconnected)
-        {
-            // Drop both halves even if an embedding's destructor panics. Keep
-            // original custody outside these unwind boundaries.
-            let input = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reader)));
-            let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(writer)));
-            if let Err(panic) = input.and(output) {
-                std::panic::resume_unwind(panic);
-            }
-        }
+        self.connection.disconnect();
     }
     /// Transfer descriptor observations, then chunks only after original Host
     /// reservation. No whole-payload clone or socket-backed ReadResource exists.
@@ -206,6 +214,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Call<R, W> {
             return Err("remote opening cancelled before dispatch".into());
         }
         self.phase = Phase::Opening;
+        let result = self.open_channel(open, descriptors).await;
+        if result.is_err() {
+            self.connection.unconfirm();
+        }
+        result
+    }
+    async fn open_channel(
+        &mut self,
+        open: Open,
+        descriptors: BTreeMap<String, ResourceDescriptor>,
+    ) -> Result<()> {
         let Connection::Connected { channel, access } = &mut self.connection else {
             unreachable!("a new request retains its original channel")
         };
@@ -369,6 +388,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Call<R, W> {
             None => Ok(()),
         }
     }
+    pub async fn close_timeout(&mut self, timeout: Duration) -> Result<()> {
+        match self.drain_timeout(timeout).await? {
+            Some(reply) => reply.cleanup().expect("terminal reply").clone(),
+            None => Ok(()),
+        }
+    }
+    pub async fn drain_timeout(&mut self, timeout: Duration) -> Result<Option<Reply>> {
+        match tokio::time::timeout(timeout, self.drain()).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.disconnect();
+                Err("remote cleanup timed out".into())
+            }
+        }
+    }
     pub async fn drain(&mut self) -> Result<Option<Reply>> {
         if matches!(self.phase, Phase::Closed) {
             return Ok(None);
@@ -379,9 +413,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Call<R, W> {
                 self.resources.clear();
                 self.recorded.take();
                 self.phase = Phase::Closed;
+                self.connection.disconnect();
                 return Ok(None);
             }
             Some(Access::Unconfirmed) | None => {
+                self.connection.disconnect();
                 return Err("remote cleanup remains unconfirmed".into());
             }
             _ => {}
@@ -494,10 +530,260 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Call<R, W> {
                 self.recorded.take();
                 self.resources.clear();
                 self.phase = Phase::Closed;
+                self.connection.disconnect();
             } else {
                 self.connection.unconfirm();
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::transport::Description;
+    use maka_plugin_core::{
+        composition::InstanceId, deployment::DeploymentRef, operation::receipt_reader_contract,
+    };
+    use serde_json::json;
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncReadExt, ReadBuf};
+    use uuid::Uuid;
+
+    struct TrackedRead<R> {
+        inner: R,
+        dropped: Arc<AtomicBool>,
+    }
+    impl<R> Drop for TrackedRead<R> {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+    impl<R: AsyncRead + Unpin> AsyncRead for TrackedRead<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    struct TrackedWrite<W> {
+        inner: W,
+        dropped: Arc<AtomicBool>,
+    }
+    impl<W> Drop for TrackedWrite<W> {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+    impl<W: AsyncWrite + Unpin> AsyncWrite for TrackedWrite<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    type TrackedDuplexCall = Call<
+        TrackedRead<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        TrackedWrite<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
+    >;
+
+    fn make_call(
+        client_stream: tokio::io::DuplexStream,
+    ) -> (TrackedDuplexCall, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let (r, w) = tokio::io::split(client_stream);
+        let r_dropped = Arc::new(AtomicBool::new(false));
+        let w_dropped = Arc::new(AtomicBool::new(false));
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let selection = Selection {
+            endpoint: "receipts".into(),
+            description: Description {
+                provider,
+                export: "Receipts".into(),
+                contract: receipt_reader_contract(),
+                registration_epoch: Some(Uuid::new_v4()),
+            },
+        };
+        let source = Source {
+            deployment: DeploymentRef {
+                state_domain: "0".repeat(64),
+                deployment: Uuid::new_v4(),
+                revision: 1,
+            },
+            consumer,
+            mount: Uuid::new_v4(),
+            request: Uuid::new_v4(),
+        };
+        let call = Call::new(
+            TrackedRead {
+                inner: r,
+                dropped: r_dropped.clone(),
+            },
+            TrackedWrite {
+                inner: w,
+                dropped: w_dropped.clone(),
+            },
+            selection,
+            source,
+            "read".into(),
+            json!({}),
+            Attachments::new(),
+        );
+        (call, r_dropped, w_dropped)
+    }
+
+    #[tokio::test]
+    async fn unconfirm_drops_underlying_channel_immediately() {
+        // Case 1: receive() fails with EOF -> channel drops while Call is still alive.
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (mut call, r_dropped, w_dropped) = make_call(client_io);
+            let server = tokio::spawn(async move {
+                let mut reader = Reader::new(server_io);
+                let _open: Open = reader.read().await.unwrap();
+                let _desc: BTreeMap<String, ResourceDescriptor> = reader.read().await.unwrap();
+                wire::write(&mut reader.inner, &Reply::Ready).await.unwrap();
+                drop(reader);
+            });
+            call.start().await.unwrap();
+            assert!(!r_dropped.load(Ordering::Acquire));
+            assert!(!w_dropped.load(Ordering::Acquire));
+            assert!(call.receive().await.is_err());
+            assert!(call.is_disconnected());
+            assert!(!call.cleanup_confirmed());
+            assert!(r_dropped.load(Ordering::Acquire));
+            assert!(w_dropped.load(Ordering::Acquire));
+            server.await.unwrap();
+        }
+
+        // Case 2: terminal reply with cleanup Err -> unconfirm drops channel immediately.
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (mut call, r_dropped, w_dropped) = make_call(client_io);
+            let server = tokio::spawn(async move {
+                let mut reader = Reader::new(server_io);
+                let _open: Open = reader.read().await.unwrap();
+                let _desc: BTreeMap<String, ResourceDescriptor> = reader.read().await.unwrap();
+                wire::write(&mut reader.inner, &Reply::Ready).await.unwrap();
+                wire::write(
+                    &mut reader.inner,
+                    &Reply::Finished {
+                        result: Ok(json!({"ok": true})),
+                        cleanup: Err("cleanup failed".into()),
+                    },
+                )
+                .await
+                .unwrap();
+                let mut buf = [0u8; 1];
+                assert_eq!(reader.inner.read(&mut buf).await.unwrap(), 0);
+            });
+            call.start().await.unwrap();
+            let reply = call.receive().await.unwrap();
+            assert!(matches!(
+                reply,
+                Reply::Finished {
+                    cleanup: Err(_),
+                    ..
+                }
+            ));
+            assert!(call.is_disconnected());
+            assert!(!call.cleanup_confirmed());
+            assert!(r_dropped.load(Ordering::Acquire));
+            assert!(w_dropped.load(Ordering::Acquire));
+            server.await.unwrap();
+        }
+
+        // Case 3: start() fails before Ready -> channel drops immediately.
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (mut call, r_dropped, w_dropped) = make_call(client_io);
+            drop(server_io);
+            assert!(call.start().await.is_err());
+            assert!(call.is_disconnected());
+            assert!(r_dropped.load(Ordering::Acquire));
+            assert!(w_dropped.load(Ordering::Acquire));
+        }
+
+        // Case 4: start() cancelled mid-flight leaves Access::Unconfirmed; drain() drops channel.
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (mut call, r_dropped, w_dropped) = make_call(client_io);
+            let server = tokio::spawn(async move {
+                let mut reader = Reader::new(server_io);
+                let _open: Open = reader.read().await.unwrap();
+                let _desc: BTreeMap<String, ResourceDescriptor> = reader.read().await.unwrap();
+                // Hold without sending Reply::Ready until client drops its channel.
+                let mut buf = [0u8; 1];
+                assert_eq!(reader.inner.read(&mut buf).await.unwrap(), 0);
+            });
+            let timed_out = tokio::time::timeout(Duration::from_millis(40), call.start()).await;
+            assert!(timed_out.is_err());
+            assert!(call.drain().await.is_err());
+            assert!(call.is_disconnected());
+            assert!(r_dropped.load(Ordering::Acquire));
+            assert!(w_dropped.load(Ordering::Acquire));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_timeout_drops_channel_when_peer_stalls() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (mut call, r_dropped, w_dropped) = make_call(client_io);
+        let server = tokio::spawn(async move {
+            let mut reader = Reader::new(server_io);
+            let _open: Open = reader.read().await.unwrap();
+            let _desc: BTreeMap<String, ResourceDescriptor> = reader.read().await.unwrap();
+            wire::write(&mut reader.inner, &Reply::Ready).await.unwrap();
+            wire::write(&mut reader.inner, &Reply::Subscribed)
+                .await
+                .unwrap();
+            let cancel: Control = reader.read().await.unwrap();
+            assert!(matches!(cancel, Control::Cancel));
+            // Stall without sending terminal reply; verify client drops channel on timeout.
+            let mut buf = [0u8; 1];
+            let eof = tokio::time::timeout(Duration::from_secs(2), reader.inner.read(&mut buf))
+                .await
+                .expect("server must observe EOF after client drain_timeout")
+                .unwrap();
+            assert_eq!(eof, 0);
+        });
+
+        call.start().await.unwrap();
+        assert!(matches!(call.receive().await.unwrap(), Reply::Subscribed));
+
+        let err = call
+            .drain_timeout(Duration::from_millis(80))
+            .await
+            .expect_err("stalled peer must time out drain_timeout");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(call.is_disconnected());
+        assert!(!call.cleanup_confirmed());
+        assert!(r_dropped.load(Ordering::Acquire));
+        assert!(w_dropped.load(Ordering::Acquire));
+        server.await.unwrap();
     }
 }

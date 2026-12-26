@@ -142,7 +142,9 @@ pub async fn snapshot_prompt(
         let mut cursor = source.open(0);
         while let Some(message) = cursor.next().await? {
             check(cancellation)?;
-            builder.append_recipe(&message).await?;
+            builder
+                .append_recipe(&message, Some(source.as_ref()))
+                .await?;
         }
         let captured = builder.finish_captured().await?;
         let (released, done) = tokio::sync::oneshot::channel();
@@ -226,7 +228,27 @@ impl SharedSnapshot {
         cancellation: &CancellationToken,
     ) -> Result<Option<maka_model::ChatWirePrefix>, RunError> {
         prompt
-            .prepare_chat_prefix(settings, tools, prior, cancellation)
+            .prepare_chat_prefix(settings, tools, prior, 0, cancellation)
+            .await
+    }
+
+    pub async fn prepare_chat_wire_with_ephemeral_tail(
+        &self,
+        prompt: &mut PreparedPrompt,
+        settings: &super::PromptSettings<'_>,
+        tools: &[Arc<maka_model::ToolDefinition>],
+        prior: Option<maka_model::ChatWirePrefix>,
+        ephemeral_tail_messages: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<maka_model::ChatWirePrefix>, RunError> {
+        prompt
+            .prepare_chat_prefix(
+                settings,
+                tools,
+                prior,
+                ephemeral_tail_messages,
+                cancellation,
+            )
             .await
     }
 

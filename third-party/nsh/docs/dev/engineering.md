@@ -71,7 +71,7 @@ This page is loaded on demand, not imported as an agent instruction file.
   `CodeHighlighter` or `renderCodeBlock` replaces, and the `Editor`'s default look, its colors the theme's shadcn tokens
   (search matches amber, warnings amber, information blue), its font the theme's `font-mono`, every part overridable by
   the app's `classes` / `styles`, and the same built-in syntax highlighting colors, which the app's `decorations` style over, and `DiffView`'s default look: theme tokens, added green, deleted red, every part
-  overridable by `classes` / `styles`, and the URL hint of `Link` and `TextView`'s links: the theme's popover tokens, so every app shows where a link goes (`link_hint.rs`)); a component takes the app's styles (`class`, `style`, styles per state) and children, and exposes its
+  overridable by `classes` / `styles`, and the URL hint of `Link` and `TextView`'s links: the theme's popover tokens, so every app shows where a link goes (`link_hint.rs`), and the hint in which a cut text shows all of itself (`nsh-core`'s `core/cut_text.rs`), in the same look); a component takes the app's styles (`class`, `style`, styles per state) and children, and exposes its
   parts instead of fixed markup. Its state is controlled (it reports changes, the app owns the value). The platforms
   draw nothing of NSH's either: no header where the system has none (the desktops and the web place a page's `header`
   slot), no dialog card, scrim or shadow, no native press fade (press feedback is the app's `activeStyle` /
@@ -196,6 +196,11 @@ This page is loaded on demand, not imported as an agent instruction file.
   The CLI prints through `nsh-cli`'s `ui.rs` (steps, captured tools, `error` reports), xtask through `term.rs`.
 - Dependencies are declared once in the root `Cargo.toml` `[workspace.dependencies]` (the GPUI backend's in `crates/gpui/Cargo.toml`); crates only write `.workspace = true`.
 - Every `unsafe` block has a `// SAFETY:` comment.
+- Thread-locals in the crates an Android app links (nsh-core, nsh-base, nsh-js, nsh-engine, nsh-extra,
+  nsh-platform-android) are declared with `nsh_core::pooled_thread_local!`, not std's `thread_local!`: Android has no
+  native thread-locals for Rust, so each std static takes one of the process's 128 `pthread` keys, and std aborts the
+  app when none is left. The macro is std's elsewhere; on Android its statics share one key (`nsh_core::pooled_tls`).
+  Test code may use std's. Enforced: nsh-core's `pooled_tls` test `android_crates_pool_their_thread_locals`.
 - A crate's integration tests are one test binary (`tests/<name>/main.rs` with a module per area, as
   `nsh-engine/tests/engine/`), never a new `tests/*.rs`: each binary links its own copy of the bundler, QuickJS and
   the core (about 1 GiB of debug objects apiece).

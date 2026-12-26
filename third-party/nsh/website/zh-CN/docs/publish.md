@@ -1,7 +1,7 @@
 ---
 title: 发布
 description: "把 NSH 应用发布到应用商店：iOS 的 App Store Connect 和 TestFlight、Android 的 Google Play、Linux 的 Flathub 和 Windows 的 Microsoft Store，应用标识与商店文案来自 nsh.json，以及商店凭据与发布 CI。"
-order: 18.5
+order: 20
 group: publishing
 ---
 
@@ -406,6 +406,7 @@ Google Play 接收 Android App Bundle（`.aab`）。`nsh package --target androi
 | `android.targetSdk` | `targetSdkVersion` | 默认 35。Google Play 要求新应用和更新使用较新的级别（[目标 API 级别](./packaging.md#target-api-level)）。 |
 | `android.minSdk` | `minSdkVersion` | 默认 26。Google Play 不会向低于它的设备提供应用（[最低 API 级别](./packaging.md#最低-api-级别)）。 |
 | `android.permissions` | `<uses-permission>` | 声明的权限；其中一些需要在 Play Console 中填写声明（[权限](./packaging.md#permissions)）。 |
+| `android.features` | `<uses-feature>` | 应用用到的硬件。Google Play 只把应用提供给具备其必需特性的设备（[硬件特性](./packaging.md#硬件特性)）。 |
 
 ### 构建 bundle
 

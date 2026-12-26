@@ -548,6 +548,7 @@ async fn prepare_roles<'a>(
         let row = &connections[&target.connection_slug];
         let thinking_level = decode_string::<ThinkingLevel>(&preset.thinking_level)?;
         let backend = RoleBackend::Model {
+            host_root_id: None,
             connection: target.connection_slug.clone(),
             model_id: target.model_id.clone(),
             service_tier: target.service_tier.clone(),
@@ -611,6 +612,9 @@ async fn prepare_roles<'a>(
             continue;
         }
         let save = RoleSave {
+            host_capability_ceiling: current
+                .as_ref()
+                .and_then(|d| d.summary.host_capability_ceiling),
             slug,
             location: RoleLocation::UserMaka,
             session_id: None,
@@ -719,6 +723,7 @@ impl RoleUndo {
                         instruction: previous.instruction,
                         backend: previous.summary.backend,
                         permissions: previous.summary.permissions,
+                        host_capability_ceiling: previous.summary.host_capability_ceiling,
                         workspace_mode: previous.summary.workspace,
                         skills: previous.summary.skills,
                         enabled: previous.summary.enabled,

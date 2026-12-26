@@ -23,12 +23,19 @@ import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { text } from 'node:stream/consumers';
 import { randomUUID } from 'node:crypto';
 
 const args = process.argv.slice(2);
 if (args.length === 1 && args[0] === 'update') {
-  if (process.env.FAKE_AGY_UPDATE_LOG)
+  if (process.env.FAKE_AGY_UPDATE_LOG) {
+    if (await text(process.stdin)) throw Error('Unexpected agy update input');
+    if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE === 'true')
+      throw Error('The agy update process inherited the ACP disable flag');
     await writeFile(process.env.FAKE_AGY_UPDATE_LOG, 'update\n', { flag: 'a' });
+    process.stderr.write('Installation is read-only\n');
+    process.exit(1);
+  }
   process.exit(0);
 }
 const antigravity =
@@ -40,8 +47,8 @@ if (!antigravity && args.join(' ') !== 'app-server --listen stdio://')
 if (antigravity && !process.env.FAKE_ACP_WORKER) {
   if (realpathSync(process.cwd()) === realpathSync(process.env.TMPDIR))
     throw Error('Expected the agy front not to start in its per-run temporary directory');
-  if (process.platform === 'win32' && process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true')
-    throw Error('Expected the Windows agy front to disable auto-updates by default');
+  if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true')
+    throw Error('Expected the agy front to disable auto-updates');
   const sessions = new Map();
   const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
   for await (const line of createInterface({ input: process.stdin })) {
@@ -271,7 +278,11 @@ async function readArchivedResult() {
   `);
   if (suffix.suffix !== tail) throw Error('Archive continuation did not reach the original output');
 }
-async function hostEffect() {
+function bridgeClosed(error) {
+  if (!['terminated', 'fetch failed'].includes(error.message)) throw error;
+  return record('bridge_closed');
+}
+async function initializeTools() {
   await rpc(
     'initialize',
     {
@@ -287,13 +298,17 @@ async function hostEffect() {
   if (
     !names.includes('exec') ||
     !names.includes('wait') ||
-    !names.includes('cua_repl') ||
+    names.includes('Desktop') ||
+    names.includes('Browser') ||
     names.includes('ReadImage') ||
     names.includes('Shell') ||
     names.includes('SendUser') ||
     names.includes('sleep')
   )
     throw Error('Authorized Maka tools unavailable');
+}
+async function hostEffect() {
+  await initializeTools();
   if (antigravity) return;
   const path = 'host-patch-' + job.label;
   await codeResult(
@@ -396,6 +411,12 @@ async function acp(id, method, params) {
   }
   if (method === 'session/prompt' && params.sessionId === thread) {
     const text = params.prompt.findLast((block) => block.type === 'text').text;
+    if (existsSync('hold-acp-prompt')) {
+      if (job) throw Error('Duplicate ACP task prompt');
+      job = { label: 'ACP-peer' };
+      turn = id;
+      return record('ready', { thread, promptId: id, text, held: true });
+    }
     const start = text.lastIndexOf('MAKA_EXTERNAL_CASE ');
     if (start === -1) throw Error('Missing task in ACP prompt');
     const submitted = JSON.parse(text.slice(start + 'MAKA_EXTERNAL_CASE '.length).split('\n')[0]);
@@ -423,7 +444,19 @@ async function acp(id, method, params) {
         },
       });
     }
-    await record('ready', { thread, checkpoint, promptId: id, front: process.ppid });
+    await record('ready', { thread, checkpoint, promptId: id, front: process.ppid, text });
+    const hold = 'await new Promise(resolve => setTimeout(resolve, 60000));';
+    const exec = (code) => callTool('exec', { code, yield_time_ms: 60000 }).catch(bridgeClosed);
+    if (job.label === 'ACP-bound') return exec(hold);
+    if (job.label === 'ACP-pair') return Promise.all([exec(hold), exec(hold)]);
+    if (job.label === 'ACP-local')
+      return exec(`await tools.todo_read({}); ${hold} await tools.todo_read({});`);
+    if (job.label === 'ACP-nested' || job.label === 'ACP-nested-pair') {
+      const nested = exec(
+        "await tools.Shell({command:'echo started > nested-shell-started; sleep 30',title:'Hold child',login:false});",
+      );
+      return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
+    }
     if (job.label === 'ACP-parent') {
       const child = await codeResult(
         'text(await tools.SessionCreate(' +
@@ -595,8 +628,27 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       if (antigravity) return acp(id, method, params);
       if (method === 'initialize') return reply(id, { userAgent: 'owned-codex-upstream' });
       if (method === 'initialized') return;
+      const stateDir =
+        process.env.FAKE_STATE_DIR ??
+        process.env.HOME ??
+        process.env.USERPROFILE ??
+        process.env.TMPDIR;
       if (method === 'thread/start' || method === 'thread/resume') {
         if (thread) throw Error('Second thread');
+        if (
+          method === 'thread/resume' &&
+          stateDir &&
+          existsSync(join(stateDir, 'lock-thread-' + params.threadId))
+        ) {
+          return send({
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32600,
+              message: `thread ${params.threadId} already has an active writer`,
+            },
+          });
+        }
         thread = method === 'thread/resume' ? params.threadId : randomUUID();
         mcp = params.config.mcp_servers.maka;
         await reply(id, {
@@ -608,6 +660,50 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         if (method === 'thread/resume') await tokenUsage('previous-turn', 10);
         return;
       }
+      if (method === 'thread/name/set') {
+        if (params.threadId !== thread || typeof params.name !== 'string')
+          throw Error('Invalid thread/name/set');
+        await record('thread_name_set', { thread, name: params.name });
+        return reply(id, {});
+      }
+      if (method === 'threadSection/list') {
+        const sectionsPath = stateDir ? join(stateDir, 'fake-codex-sections.json') : null;
+        let data = [];
+        if (sectionsPath && existsSync(sectionsPath)) {
+          try {
+            data = JSON.parse(await readFile(sectionsPath, 'utf8'));
+          } catch {
+            data = [];
+          }
+        }
+        return reply(id, { data, nextCursor: null });
+      }
+      if (method === 'threadSection/create') {
+        if (typeof params.name !== 'string' || !params.name)
+          throw Error('Invalid threadSection/create');
+        const delayMs = Number(process.env.FAKE_SECTION_CREATE_DELAY_MS ?? '0');
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        const sectionsPath = stateDir ? join(stateDir, 'fake-codex-sections.json') : null;
+        let data = [];
+        if (sectionsPath && existsSync(sectionsPath)) {
+          try {
+            data = JSON.parse(await readFile(sectionsPath, 'utf8'));
+          } catch {
+            data = [];
+          }
+        }
+        const section = { id: randomUUID(), name: params.name, appearance: null };
+        data.push(section);
+        if (sectionsPath) await writeFile(sectionsPath, JSON.stringify(data));
+        await record('thread_section_create', { sectionId: section.id, name: section.name });
+        return reply(id, { section });
+      }
+      if (method === 'thread/section/move') {
+        if (params.threadId !== thread || typeof params.sectionId !== 'string')
+          throw Error('Invalid thread/section/move');
+        await record('thread_section_move', { thread, sectionId: params.sectionId });
+        return reply(id, {});
+      }
       if (method === 'thread/inject_items') {
         if (params.threadId !== thread) throw Error('Wrong instruction thread');
         return reply(id, {});
@@ -618,10 +714,21 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           marker = text.lastIndexOf('MAKA_EXTERNAL_CASE ');
         if (marker < 0) throw Error('Missing closed test input');
         job = JSON.parse(text.slice(marker + 'MAKA_EXTERNAL_CASE '.length).split('\n')[0]);
-        if (!['A', 'B', 'C', 'D'].includes(job.label)) throw Error('Unknown test scenario');
+        if (!['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait'].includes(job.label))
+          throw Error('Unknown test scenario');
         turn = randomUUID();
         await reply(id, { turn: { id: turn } });
         await record('started', { thread, turn });
+        if (job.label === 'lost-wait') {
+          await initializeTools();
+          const result = await callTool('exec', {
+            code: 'await new Promise(resolve => setTimeout(resolve, 60000));',
+            yield_time_ms: 50,
+          });
+          const { cell_id } = JSON.parse(result.content[0].text.split('\n')[0]);
+          await record('ready', { thread, turn, cell_id });
+          return callTool('wait', { cell_id, yield_time_ms: 60000 }).catch(bridgeClosed);
+        }
         if (job.effect) await hostEffect();
         await writeFile('direct-write-' + job.label, job.label);
         const checkpoint = 'bound:' + thread + ':' + turn;
@@ -630,7 +737,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           turnId: turn,
           item: { type: 'agentMessage', id: 'answer-' + turn, text: checkpoint },
         });
-        await record('ready', { thread, turn, checkpoint });
+        await record('ready', { thread, turn, checkpoint, text });
         return;
       }
       if (method === 'turn/interrupt') {
@@ -656,7 +763,7 @@ createInterface({ input: socket }).on('line', (line) => {
       }
       if (
         command.action === 'root_reaped' &&
-        (job?.label === 'C' || job?.label === 'ACP-original') &&
+        ['C', 'ACP-original', 'lost-wait'].includes(job?.label) &&
         command.pid === rootPid &&
         !finished
       ) {
@@ -687,7 +794,7 @@ createInterface({ input: socket }).on('line', (line) => {
           job?.label?.startsWith('ACP-delayed-close'))
       )
         return reply(command.promptId, { stopReason: 'end_turn' });
-      if (command.action === 'complete' && ['B', 'D'].includes(job?.label))
+      if (command.action === 'complete' && ['B', 'D', 'E'].includes(job?.label))
         return terminal('completed');
       throw Error('Invalid controller action');
     })

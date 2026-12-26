@@ -91,8 +91,8 @@ impl OriginalBatch {
         at: UnixMillis,
         record_host_return: bool,
     ) -> Result<Self, RunError> {
-        let classified_error = record_host_return
-            .then(|| crate::tools::workspace_operation_is_error(&reply))
+        let recovered = record_host_return
+            .then(|| crate::tools::recovered_operation(&reply))
             .flatten();
         let (stored, content) = maka_agent_state::operation::prepare_reply(reply.clone()).await?;
         let mut changes = vec![
@@ -112,8 +112,9 @@ impl OriginalBatch {
             ),
         ];
         let mut contents: Vec<ContentBlob> = content.into_iter().collect();
-        if let Some(is_error) = classified_error {
-            let blob = maka_agent_state::operation::recovered_host_return(&stored, is_error)?;
+        if let Some((is_error, projection)) = recovered {
+            let blob =
+                maka_agent_state::operation::recovered_host_return(&stored, is_error, projection)?;
             changes.push(Change::new(
                 Fact::HostToolResultRecorded {
                     tool: key.clone(),
@@ -145,6 +146,8 @@ impl OriginalBatch {
         use std::sync::atomic::Ordering;
         let run = access.execution().run_id;
         let mut submit = !self.attempted.swap(true, Ordering::SeqCst);
+        let mut resubmitted = false;
+        let mut cause: Option<Arc<StoreError>> = None;
         loop {
             let try_combined = self.local.is_none()
                 && self.artifacts.is_empty()
@@ -216,7 +219,10 @@ impl OriginalBatch {
                         if matches!(
                             error.underlying(),
                             StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-                        ) => {}
+                        ) =>
+                    {
+                        cause = Some(Arc::new(error));
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -234,14 +240,30 @@ impl OriginalBatch {
             } else {
                 self.changes.iter().collect()
             };
-            let mut publication = state
+            let mut publication = match state
                 .publication(
                     run,
                     expected_changes.iter().map(|change| change.id).collect(),
                     None,
                 )
-                .await?;
+                .await
+            {
+                Ok(publication) => publication,
+                Err(error) => {
+                    return Err(match &cause {
+                        Some(cause) => StoreError::Shared(cause.clone()).into(),
+                        None => error.into(),
+                    });
+                }
+            };
             if publication.facts.is_empty() {
+                if resubmitted {
+                    return Err(match &cause {
+                        Some(cause) => StoreError::Shared(cause.clone()).into(),
+                        None => StoreError::OperationUnknown.into(),
+                    });
+                }
+                resubmitted = true;
                 submit = true;
                 continue;
             }
@@ -583,6 +605,17 @@ impl OriginalEffects {
                 .lock()
                 .expect("original read owners")
                 .is_empty()
+    }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let originals = self
+            .retained
+            .lock()
+            .expect("original effect owners")
+            .clone();
+        originals.iter().any(|original| match original.try_lock() {
+            Ok(material) => material.batch.is_some() && !material.acknowledged,
+            Err(_) => true,
+        })
     }
     pub(super) async fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
         let mut resources = Vec::new();

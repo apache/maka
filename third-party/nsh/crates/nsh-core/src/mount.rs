@@ -4,7 +4,7 @@ use nsh_macros::PropEnum;
 
 use crate::{
     animation::{AnimationOp, AnimationProp},
-    geometry::{Bounds, Point, Points, Size},
+    geometry::{Axis, Bounds, Point, Points, Size},
     ops::{
         AutoCapitalize, Command, EventMask, HeaderTitleAlign, ImageSource, KeyboardAppearance,
         KeyboardDismissMode, KeyboardTaps, KeyboardType, ModalAnimation, ModalPresentation, NodeId,
@@ -55,6 +55,8 @@ pub enum ViewKind {
     Native,
     /// A video player.
     Video,
+    /// An isolated plugin sub-surface running its own sandboxed QuickJS VM.
+    PluginSurface,
 }
 
 /// A web view.
@@ -196,6 +198,19 @@ impl Default for VideoProps {
     }
 }
 
+/// Properties of an isolated `<PluginSurface>` sub-surface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginSurfaceProps {
+    /// JS source code compiled locally inside the guest sandbox.
+    pub source: Option<String>,
+    /// Optional content digest used as the local compilation cache key and integrity check.
+    pub content_hash: Option<String>,
+    /// The scoped renderer resolved by the parent engine.
+    pub media: Option<crate::gpu::GpuSource>,
+    /// Per-VM heap, stack, and CPU limits.
+    pub limits: crate::space_bridge::PluginSurfaceLimits,
+}
+
 /// The properties of a native control.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NativeProps {
@@ -203,6 +218,8 @@ pub enum NativeProps {
     WebView(Box<WebProps>),
     /// A video player.
     Video(Box<VideoProps>),
+    /// An isolated plugin sub-surface.
+    PluginSurface(Box<PluginSurfaceProps>),
 }
 
 /// How a scroll view scrolls (React Native's ScrollView props).
@@ -227,6 +244,8 @@ pub struct ScrollBehavior {
     pub scrolls_to_top: bool,
     /// A mouse wheel's notches glide (`smoothWheel`).
     pub smooth_wheel: bool,
+    /// They scroll with momentum instead (`wheelMomentum`).
+    pub wheel_momentum: bool,
     /// Points a mouse wheel's line scrolls; 0 for the platform's own
     /// (`wheelLineHeight`).
     pub wheel_line_height: Points,
@@ -238,6 +257,10 @@ pub struct ScrollBehavior {
     /// the right (bottom) one. Platforms add the room they keep for the
     /// keyboard to the bottom.
     pub scrollbar_inset: EdgeInsets,
+    /// How far the content fades out at each end of the axis
+    /// (`fadingEdgeLength`); the indicator is not faded. Each end fades by
+    /// [`crate::scroll::fading_edge_strength`] of the content beyond it.
+    pub fading_edge: crate::FadingEdge,
     /// Whether taps dismiss the keyboard.
     pub keyboard_taps: KeyboardTaps,
     /// A fling moves one snap point at most (`disableIntervalMomentum`).
@@ -278,9 +301,11 @@ impl Default for ScrollBehavior {
             bounces: true,
             scrolls_to_top: true,
             smooth_wheel: false,
+            wheel_momentum: false,
             wheel_line_height: Points::ZERO,
             content_inset: EdgeInsets::default(),
             scrollbar_inset: EdgeInsets::default(),
+            fading_edge: crate::FadingEdge::default(),
             keyboard_taps: KeyboardTaps::Never,
             one_step: false,
             min_zoom: 1.0,
@@ -321,6 +346,15 @@ impl ScrollBehavior {
     /// Whether flings end at snap points.
     pub fn snaps(&self) -> bool {
         self.snap_interval.0 > 0.0 || !self.snap_offsets.is_empty()
+    }
+
+    /// Whether a touchpad scroll can move the view together with one that
+    /// scrolls across it ([`crate::input::touchpad_target`]): it stays where
+    /// the scroll leaves it, unlike one that snaps or pages, and has one
+    /// axis, unlike one that zooms.
+    #[doc(hidden)]
+    pub fn pans_freely(&self) -> bool {
+        !self.snaps() && !self.paging && !self.zooms()
     }
 
     /// The snap point a fling ends at, as in React Native: `offset` is
@@ -453,6 +487,11 @@ impl StickyCell {
 /// (`title`, `headerLeft`, `headerStyle`, ...) are ignored.
 pub const NO_NATIVE_HEADER: (Points, Points) = (Points::ZERO, Points::ZERO);
 
+/// Measures the platform's header bar, normal and with a large title
+/// ([`crate::Core::__set_header_heights_source`]).
+#[doc(hidden)]
+pub type HeaderHeightsSource = Box<dyn FnOnce() -> (Points, Points)>;
+
 /// Options of a screen: its header and transitions.
 ///
 /// The header options are the native header's (iOS, Android); a platform
@@ -506,6 +545,27 @@ pub struct ScreenConfig {
     /// }}`, iOS 18+): the shared element of that key showing outside the
     /// page, as the core found it when it sent the options.
     pub zoom_source: Option<NodeId>,
+    /// The heroes of a page with `animation="shared"` and the views they go
+    /// back into when the page is popped, as the core pairs them for a pop
+    /// it makes, in the order they stack, the lowest first: a hero inside
+    /// another listed one above it, the others by the size their sources
+    /// end at, equal ones in their sources' tree order. The order is the
+    /// one when the links were last sent: sizes changing alone do not send
+    /// them again. A platform that pops the page itself, following the
+    /// user's back gesture or a back button, can move each hero into its
+    /// source along its own transition, and then tells the engine so before
+    /// the page's [`crate::EventKind::Dismiss`]
+    /// (`EngineControl::heroes_returned`):
+    /// the core does not move them again when the app takes the page out.
+    /// Empty on other pages, with reduced motion, and while no hero has a
+    /// source. Sent again when a key, a scope, a hero's or source's
+    /// `sharedResize` or `sharedBounds` changes, when a view with a hero's
+    /// key is taken out (or what holds it is) or is itself inserted, when
+    /// the pages under the page change, when reduced motion changes, and
+    /// when the page is put back after being taken out with what holds it;
+    /// not when views only change frames, nor when a view holding a source
+    /// (not the source itself, nor the page) is put back.
+    pub hero_links: Vec<HeroLink>,
     /// Leading header item view.
     pub left: Option<NodeId>,
     /// Trailing header item view.
@@ -561,6 +621,7 @@ impl Default for ScreenConfig {
             prevent_back: false,
             animation: ScreenAnimation::Default,
             zoom_source: None,
+            hero_links: Vec::new(),
             left: None,
             right: None,
             right_system_item: None,
@@ -576,6 +637,42 @@ impl Default for ScreenConfig {
     }
 }
 
+/// A hero of a page with `animation="shared"` and the view of its key it
+/// goes back into when the page is popped ([`ScreenConfig::hero_links`]).
+/// A hero inside another listed hero whose source is inside that one's
+/// source is not listed: it moves with that one. One whose source is
+/// elsewhere is listed after it, to stack above it. The default links no
+/// views (both ids 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct HeroLink {
+    /// The shared element on the page.
+    pub hero: NodeId,
+    /// The view it goes back into, outside the page (on a page below it).
+    pub source: NodeId,
+    /// The source is keyed with `sharedBounds`: the bounds move, and the
+    /// hero's content fades out as the source's fades in.
+    pub bounds: bool,
+    /// How the hero's content follows the moving bounds (`sharedResize`).
+    pub hero_resize: crate::SharedResize,
+    /// How the source's content follows them.
+    pub source_resize: crate::SharedResize,
+}
+
+impl HeroLink {
+    /// Hero `hero` goes back into `source`; neither is keyed with
+    /// `sharedBounds`, and both lay their content out at both ends.
+    pub fn new(hero: NodeId, source: NodeId) -> Self {
+        Self {
+            hero,
+            source,
+            bounds: false,
+            hero_resize: crate::SharedResize::default(),
+            source_resize: crate::SharedResize::default(),
+        }
+    }
+}
+
 /// Options of a modal (`Dialog`).
 ///
 /// The modal itself has no look: on the desktops and the web it is a
@@ -584,6 +681,10 @@ impl Default for ScreenConfig {
 /// popup and backdrop, which the runtime renders inside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModalConfig {
+    /// Current shared view for an iOS dialog zoom.
+    pub zoom_source: Option<NodeId>,
+    /// Matching shared view inside the dialog, for UIKit's alignment rect.
+    pub zoom_target: Option<NodeId>,
     /// How it appears.
     pub animation: ModalAnimation,
     /// How it covers the screen (iOS).
@@ -624,11 +725,18 @@ pub struct ModalConfig {
     /// iOS sheets: up to this detent what is behind is not dimmed and
     /// takes touches (`largestUndimmedDetent`).
     pub largest_undimmed_detent: Option<crate::SheetDetent>,
+    /// Web: it is on its way out, mounted only for its component's own exit
+    /// motion ([`crate::ModalProp::Closing`]), so it is no page to go back
+    /// from any more.
+    #[doc(hidden)]
+    pub closing: bool,
 }
 
 impl Default for ModalConfig {
     fn default() -> Self {
         Self {
+            zoom_source: None,
+            zoom_target: None,
             animation: ModalAnimation::default(),
             presentation: ModalPresentation::default(),
             status_bar_translucent: false,
@@ -642,6 +750,7 @@ impl Default for ModalConfig {
             default_detent: None,
             grabber: false,
             largest_undimmed_detent: None,
+            closing: false,
         }
     }
 }
@@ -819,6 +928,35 @@ pub struct ImageOptions {
     pub current_color: Option<crate::style::Color>,
 }
 
+/// How far the frame of a view that goes on with another's move
+/// ([`MountItem::FrameFrom`]) is from its own place, by how far that one is
+/// from where its move goes. The same holds for their speeds.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameCarry {
+    /// `None`: each number by the same number of the other's. A side: all
+    /// four by that side alone (a view in the other's content, which its
+    /// size lays out).
+    pub side: Option<Axis>,
+    /// Of `x`, `y`, width and height.
+    pub rates: [f32; 4],
+}
+
+impl FrameCarry {
+    /// `[x, y, width, height]` (distances, or speeds) of the other's frame,
+    /// carried over.
+    pub fn carry(&self, by: [f32; 4]) -> [f32; 4] {
+        std::array::from_fn(|i| {
+            self.rates[i]
+                * match self.side {
+                    None => by[i],
+                    Some(Axis::Horizontal) => by[2],
+                    Some(Axis::Vertical) => by[3],
+                }
+        })
+    }
+}
+
 /// One instruction for the platform backend.
 ///
 /// Items must be applied in order: [`MountItem::Insert`] refers to views
@@ -888,6 +1026,43 @@ pub enum MountItem {
         id: NodeId,
         /// New frame.
         frame: Bounds<Points>,
+    },
+    /// `id` goes on with the frame move of `from`, whose place it takes (a
+    /// shared element sent back on its way): its next [`MountItem::Frame`]
+    /// in this batch, which does not animate, says where it would start had
+    /// that move ended. It starts as far from there as `from` shows from
+    /// where its move goes, and the frame after that, which animates, goes
+    /// on at the speeds `from` moves at. Before anything the batch changes,
+    /// so that `from` still shows and moves; nothing when it does not move.
+    /// Several for one view add up to where it starts (a view carried by
+    /// another on its way), with the speeds of the first that moves.
+    FrameFrom {
+        /// View.
+        id: NodeId,
+        /// The view whose move it goes on with (itself, when it is put in
+        /// another view on its way).
+        from: NodeId,
+        /// What that move's numbers are to its own.
+        by: FrameCarry,
+    },
+    /// How the content of a view follows its next [`MountItem::Frame`] in
+    /// this batch, which moves it as a shared element
+    /// ([`crate::SharedResize`]): while that frame animates, the view's
+    /// children are clipped to its moving bounds (with its corners), and
+    /// with [`crate::SharedResize::Scale`] drawn scaled from `size`, the
+    /// size they are laid out at, to those bounds
+    /// ([`crate::SharedResize::scale_to`]). Its own background, border and
+    /// drawing follow the bounds as they do without it. When the
+    /// animation ends (or a frame that does not animate replaces it), the
+    /// children show as its style says again. A frame that does not
+    /// animate drops it.
+    FrameContent {
+        /// View.
+        id: NodeId,
+        /// How the content follows.
+        resize: crate::SharedResize,
+        /// The size the children are laid out at.
+        size: Size<Points>,
     },
     /// The area the view's descendants cover outside its bounds, in its
     /// own coordinates (it contains the bounds), while overflow is visible;
@@ -1064,6 +1239,11 @@ pub enum MountItem {
         id: NodeId,
         /// How long it runs.
         duration: std::time::Duration,
+        /// The value went back to the one the running transition left: the
+        /// platform turns that run around from where it is (`nsh.progress`
+        /// back toward 0, its `sample_from` kept and its `sample_to` held as
+        /// it is) instead of starting a new one from what shows.
+        reverse: bool,
     },
     /// The shader a page or a dialog comes and goes through
     /// (`transitionShader`; `None`: its `animation`): when it is pushed,
@@ -1151,8 +1331,11 @@ pub enum MountItem {
         /// Content box relative to the view.
         content: Bounds<Points>,
     },
-    /// Configure a screen (sent before the screen is inserted into its
-    /// stack, and on every change).
+    /// Configure a screen: in the batch that inserts it into its stack, and
+    /// in each batch that changes its options. Its place in the batch is not
+    /// fixed (it may come after the screen's `Insert`, at the end of the
+    /// batch): a platform applies the stack's changes once the batch is
+    /// applied, with the options the batch left each screen.
     ScreenConfig {
         /// Screen.
         id: NodeId,

@@ -21,7 +21,7 @@ No release is recorded yet, 0.3.0 through 0.8.0 included: the first one recorded
 | Behavior: defaults, units, event payloads, the order of callbacks | everywhere | an app relies on what it saw when it was written |
 | Failures: whether a call throws or rejects, the error's class and `code` (and `permission` / `resource` of `ERR_ACCESS_DENIED`) | `nsh_core::element::codes`, each call (`docs/dev/api-naming.md` "Failures") | an app catches and branches on them; error messages are for people and may change, so no app may depend on their text |
 | The TypeScript declarations (`.nsh/types`) | generated (`crates/nsh-js/src/declarations.rs`) | an old app's source must still type-check and build when its team fixes a bug |
-| The package format (`.nshpkg`) and its signatures | `crates/nsh-package` | a package signed for an earlier release still verifies; it carries its JS source, which runs when its bytecode is not this runtime's (`BYTECODE_VERSION` may change freely) |
+| The package format (`.nshpkg`) and its signatures | `crates/nsh-package` | a package signed for an earlier release still verifies (format 1 stays readable for good; a newer format is written only for packages whose minimum runtime reads it); it carries its JS source, which runs when its bytecode is not this runtime's (`BYTECODE_VERSION` may change freely) |
 
 The standard catalog also imports `buffer`, `crypto`, `path`, `url` and `zlib` from quickjs-stdlib. That project
 owns their API, declarations and exhaustive compatibility tests, including its `Buffer` and cryptography globals.
@@ -226,6 +226,20 @@ and removes:
 ```sh
 NSH_COMPAT_APP=paint NSH_COMPAT_DUMP=1 cargo xtask compat -v
 ```
+
+## Rust nshm
+
+A host links one version of each Rust nshm and runs packages built against others, so an nshm keeps the same
+kind of record of its own API, in its crate: `nsh compat record` writes `nsh-api/` (the declarations apps build
+against, and the version that first offered each declaration and member, by the names the checks above report
+breaks by). It is committed and published with the crate, so every released version carries the record of what it
+offered. The rules are the ones `nsh-compat` holds NSH to, in one place both use (`nsh_js::surface`), applied within
+a compatible version line: an nshm follows the caret its hosts enforce (`nsh_package::HostProfile`), so a breaking
+version may remove what an earlier line offered. `nsh compat check` is the nshm's CI check: the committed record is
+fresh and packaged, and it keeps the record of the last published version (installed through `nshm::fetch`, as `nsh
+add` installs nshm), with each name's version kept and new names dated after that release. `nsh publish` and `nsh
+check` read the record of the version an app locks to hold a package's `requires` and the app's `nsh.json` to the
+versions that offer what it uses (docs/dev/signed-packages.md).
 
 ## What the checks do not see
 

@@ -21,6 +21,7 @@ mod data;
 mod definition;
 mod diagnostics;
 mod display;
+mod edit_log;
 mod fold;
 mod fold_set;
 pub(crate) mod highlight;
@@ -31,6 +32,7 @@ pub(crate) mod language;
 pub(crate) mod languages;
 pub(crate) mod layout;
 pub(crate) mod line_break;
+mod line_numbers;
 mod movement;
 mod parts;
 mod search;
@@ -46,7 +48,7 @@ pub use completion::{
     EditorCompletionRequest, EditorCompletionTrigger, EditorInlineCompletionRequest,
 };
 pub use data::{
-    EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,
+    EditorBlock, EditorBlockPlacement, EditorChange, EditorDecoration, EditorDiagnostic,
     EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity,
     EditorDiagnosticTag, EditorEdit, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
     EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPosition, EditorRange,
@@ -59,6 +61,7 @@ pub use highlighter::{
 pub use hooks::{EditorBounds, EditorHoverEvent, EditorTextPressEvent};
 pub use languages::{EditorLanguage, register_highlighter, register_language};
 pub use layout::EditorScrollBeyond;
+pub use line_numbers::EditorLineNumbers;
 use nsh_core::prelude::*;
 pub use parts::{EditorClasses, EditorPart, EditorStyles};
 pub use touch::EditorRect;
@@ -92,9 +95,10 @@ pub struct EditorProps {
     /// The editor takes the focus when it appears.
     #[prop(default)]
     pub auto_focus: Prop<bool>,
-    /// The gutter's line numbers (default true).
-    #[prop(default = true)]
-    pub line_numbers: Prop<bool>,
+    /// The gutter's line numbers (default true), or the text a function
+    /// gives each line, counted from 0.
+    #[prop(default)]
+    pub line_numbers: Prop<EditorLineNumbers>,
     /// Long lines wrap at the editor's width, rather than scrolling
     /// sideways.
     #[prop(default)]
@@ -225,14 +229,19 @@ pub struct EditorProps {
     /// (default 300).
     #[prop(default = 300.0)]
     pub inline_completion_delay: Prop<f64>,
+    /// What a paste does: `Insert` (default) inserts the pasted text after
+    /// reporting `onPaste`; `Report` inserts nothing, for the app to handle
+    /// what `onPaste` reports. Images and files are never inserted.
+    #[prop(default)]
+    pub paste_behavior: Prop<PasteBehavior>,
 }
 
 /// The events of an [`Editor`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum EditorEvent {
-    /// The text changed (the whole new text).
-    #[args(value)]
-    Change(SharedString),
+    /// The text changed: the whole new text, and the edits that made it.
+    #[args(event)]
+    Change(EditorChange),
     /// The selections changed: every one, the primary (newest) last.
     #[args(selections)]
     SelectionChange(Vec<EditorSelection>),
@@ -307,6 +316,12 @@ pub enum EditorEvent {
     /// app draws a line or a fade at an edge the text scrolls under.
     #[args(offset, content_size, size)]
     Scroll(Point<Points>, Size<Points>, Size<Points>),
+    /// The user pasted: the text, its formatting as HTML (when the
+    /// clipboard holds it), images as `File`s, any unread files (`tooLarge`),
+    /// and local files' `file:` URLs. Fired before the `onChange` of any text
+    /// inserted.
+    #[args(event)]
+    Paste(PasteEvent),
 }
 
 /// What an [`Editor`]'s `replaceAll` did.
@@ -540,11 +555,16 @@ pub struct EditorApi {
 }
 
 impl EditorApi {
+    fn ed(&self) -> &Ed {
+        self.ed.apply_pending_value();
+        &self.ed
+    }
+
     /// Whether the text has line `line`: a ref's command runs at the
     /// commit and cannot throw, so one given a line past the text does
     /// nothing and is logged.
     fn has_line(&self, method: &str, line: u32) -> bool {
-        let count = self.ed.st.borrow().buffer.line_count();
+        let count = self.ed().st.borrow().buffer.line_count();
         let has = (line as usize) < count;
         if !has {
             log::warn!("Editor.{method}: line {line} out of range (the text has {count})");
@@ -557,79 +577,79 @@ impl EditorApi {
 impl EditorApi {
     /// Takes the focus.
     pub fn focus(&self) {
-        self.ed.focus();
+        self.ed().focus();
     }
 
     /// Gives the focus up.
     pub fn blur(&self) {
-        self.ed.blur();
+        self.ed().blur();
     }
 
     /// The text.
     pub fn value(&self) -> String {
-        self.ed.text()
+        self.ed().text()
     }
 
     /// Replaces the text, as an edit undo takes back.
     pub fn set_value(&self, value: String) {
-        self.ed.set_text(&value);
+        self.ed().set_text(&value);
     }
 
     /// Applies `edits` (ranges of the text as it is, not overlapping; an
     /// overlapping one is dropped) as one edit undo takes back in one step:
     /// the selections follow the text as they do through any edit.
     pub fn edit(&self, edits: Vec<EditorEdit>) {
-        self.ed.edit(&edits);
+        self.ed().edit(&edits);
     }
 
     /// Types `text` at each selection (as typing it would, without the
     /// closing of brackets).
     pub fn insert(&self, text: String) {
-        self.ed.insert_plain(&text);
+        self.ed().insert_plain(&text);
     }
 
     /// The selections, the primary (newest) last.
     pub fn selections(&self) -> Vec<EditorSelection> {
-        self.ed.selections()
+        self.ed().selections()
     }
 
     /// Sets the selections (the last one primary) and shows the primary
     /// one.
     pub fn set_selections(&self, selections: Vec<EditorSelection>) {
-        self.ed.set_selections(&selections);
+        self.ed().set_selections(&selections);
     }
 
     /// Runs `command`, as its keys would.
     pub fn run(&self, command: EditorCommand) {
-        self.ed.run_public(command);
+        self.ed().run_public(command);
     }
 
     /// Replaces the match the primary selection is on with `text` and
     /// selects the next one (`$1`, `${name}` refer to a regular
     /// expression's groups).
     pub fn replace(&self, text: String) {
-        self.ed.replace_current(&text);
+        self.ed().replace_current(&text);
     }
 
     /// Replaces every match with `text`, as one edit: `{ count }`, how
     /// many.
     pub fn replace_all(&self, text: String) -> EditorReplaceAll {
         EditorReplaceAll {
-            count: self.ed.replace_all(&text),
+            count: self.ed().replace_all(&text),
         }
     }
 
     /// Folds the lines under line `line` (from 0).
     pub fn fold(&self, line: u32) {
         if self.has_line("fold", line) {
-            self.ed.fold(line as usize, Some(true));
+            self.ed().fold(line as usize, Some(true));
         }
     }
 
     /// Unfolds line `line`.
     pub fn unfold(&self, line: u32) {
         if self.has_line("unfold", line) {
-            self.ed.fold(line as usize, Some(false));
+            self.ed().fold(line as usize, Some(false));
         }
     }
 
@@ -637,73 +657,90 @@ impl EditorApi {
     /// once the editor has a size.
     pub fn scroll_to_line(&self, line: u32) {
         if self.has_line("scrollToLine", line) {
-            self.ed.scroll_to_line(line as usize);
+            self.ed().scroll_to_line(line as usize);
         }
+    }
+
+    /// Puts line `line` (from 0) at the top after layout. A hidden line
+    /// puts the start of its fold at the top. Clamped to the scroll range.
+    /// Call after setting `value` and restoring folds in the same update
+    /// to place the new text before its first frame.
+    pub fn reveal_line_at_top(&self, line: u32) {
+        self.ed().reveal_line_at_top(line as usize);
     }
 
     /// Whether there is an edit to take back.
     pub fn can_undo(&self) -> bool {
-        self.ed.can_undo()
+        self.ed().can_undo()
     }
 
     /// Whether there is an edit to do again.
     pub fn can_redo(&self) -> bool {
-        self.ed.can_redo()
+        self.ed().can_redo()
     }
 
     /// The primary caret's box, in the editor and in the root view: where
     /// a completion menu opens (`null` before the editor is laid out).
     pub fn caret_bounds(&self) -> Option<EditorBounds> {
-        self.ed.caret_bounds()
+        self.ed().caret_bounds()
     }
 
     /// The boxes of `range`, one per row it covers (folded rows have none),
     /// in the editor and in the root view; an empty range's is the caret's
     /// place, without a width.
     pub fn range_bounds(&self, range: EditorRange) -> Vec<EditorBounds> {
-        self.ed.range_bounds(range)
+        self.ed().range_bounds(range)
+    }
+
+    /// The offset in the text nearest to `point`, in the root view's
+    /// coordinates (as `onTextPress`'s `pagePosition`): the boundary
+    /// nearest the point, the start of its row left of the text and the
+    /// end past a line's end (`null` before the editor is laid out). It
+    /// follows scrolling and moving the views around the editor.
+    pub fn offset_at(&self, point: Point<Points>) -> Option<u32> {
+        self.ed.offset_at(point)
     }
 
     /// How far the text is scrolled, down and to the right.
     pub fn scroll_offset(&self) -> Point<Points> {
-        self.ed.scroll_offset()
+        self.ed().scroll_offset()
     }
 
     /// Scrolls the text to `offset` (the horizontal one is ignored while
     /// lines wrap).
     pub fn set_scroll_offset(&self, offset: Point<Points>) {
-        self.ed.set_scroll_offset(offset);
+        self.ed().set_scroll_offset(offset);
     }
 
     /// The text the viewport shows: from the start of its first row to the
     /// end of its last, partly shown rows included.
     pub fn visible_range(&self) -> EditorRange {
-        self.ed.visible_range()
+        self.ed().visible_range()
     }
 
     /// The primary selection's text.
     pub fn selected_text(&self) -> String {
-        self.ed.selected_text()
+        self.ed().selected_text()
     }
 
     /// The position of `offset`, in UTF-16 code units of the text as
     /// `value()` returns it (`\r\n` came in as `\n`); past the end, the
     /// end.
     pub fn offset_to_position(&self, offset: u32) -> EditorPosition {
-        self.ed.offset_to_position(offset)
+        self.ed().offset_to_position(offset)
     }
 
     /// The offset of `position`, in UTF-16 code units of the text as
     /// `value()` returns it.
     pub fn position_to_offset(&self, position: EditorPosition) -> u32 {
-        self.ed.position_to_offset(position)
+        self.ed().position_to_offset(position)
     }
 
     /// Scrolls `position` into view (unfolding what hides it), in the
     /// middle of the viewport with `center`: before the first layout, once
     /// the editor has a size.
     pub fn reveal_position(&self, position: EditorPosition, center: bool) {
-        self.ed.reveal_position(position, center);
+        self.ed().reveal_position(position, center);
     }
 
     /// Puts the caret at the start of line `line` (from 0) and scrolls it
@@ -711,7 +748,7 @@ impl EditorApi {
     /// editor has a size).
     pub fn go_to_line(&self, line: u32) {
         if self.has_line("goToLine", line) {
-            self.ed.go_to_line(line);
+            self.ed().go_to_line(line);
         }
     }
 
@@ -722,7 +759,7 @@ impl EditorApi {
             return;
         }
         let line = line as usize;
-        self.ed.fold_with(|st| st.fold_recursive(line));
+        self.ed().fold_with(|st| st.fold_recursive(line));
     }
 
     /// Unfolds the fold on line `line` and every fold inside it.
@@ -731,13 +768,13 @@ impl EditorApi {
             return;
         }
         let line = line as usize;
-        self.ed.fold_with(|st| st.unfold_recursive(line));
+        self.ed().fold_with(|st| st.unfold_recursive(line));
     }
 
     /// Folds every fold at nesting level `level` (1: those inside no
     /// other), leaving the others as they are.
     pub fn fold_level(&self, level: u32) {
-        self.ed.fold_with(|st| st.fold_level(level as usize));
+        self.ed().fold_with(|st| st.fold_level(level as usize));
     }
 
     /// Folds the lines of `range`, whether a fold can start there or not.
@@ -748,55 +785,54 @@ impl EditorApi {
             return;
         }
         let (start, end) = (range.start_line as usize, range.end_line as usize);
-        self.ed.fold_with(|st| st.fold_lines(start, end));
+        self.ed().fold_with(|st| st.fold_lines(start, end));
     }
 
     /// The folded ranges, nested ones included, by start.
     pub fn folds(&self) -> Vec<EditorFoldRange> {
-        self.ed.folds()
+        self.ed().folds()
     }
 
     /// Replaces the folded ranges (any lines; a range crossing an earlier
     /// one's end is dropped).
     pub fn set_folds(&self, folds: Vec<EditorFoldRange>) {
-        self.ed.set_folds(&folds);
+        self.ed().set_folds(&folds);
     }
 
     /// Asks for completions at the caret (`onCompletionRequest`, trigger
     /// `invoked`), the word before it the query.
     pub fn show_completions(&self) {
-        self.ed.show_completions();
+        self.ed().show_completions();
     }
 
-    /// Answers completion request `id` with `items`: the list shows them,
-    /// filtered by what has been typed since; `incomplete`, typing on asks
-    /// again. Dropped when stale (a request since, the caret left the
-    /// word); no items close the list.
+    /// Answers completion request `id` with `items`. Typing filters the list
+    /// in place. An incomplete list asks again on edits to the query.
+    /// Stale answers are dropped. An empty answer closes the list.
     pub fn present_completions(
         &self,
         id: u32,
         items: Vec<EditorCompletionItem>,
         incomplete: Option<bool>,
     ) {
-        self.ed
+        self.ed()
             .present_completions(id, items, incomplete.unwrap_or(false));
     }
 
     /// Closes the completion list.
     pub fn hide_completions(&self) {
-        self.ed.hide_completions();
+        self.ed().hide_completions();
     }
 
     /// Answers inline completion request `id` with `text`, shown at the
     /// caret until Tab inserts it or an edit or a move clears it; dropped
     /// when stale (the caret or the text changed since).
     pub fn present_inline_completion(&self, id: u32, text: String) {
-        self.ed.present_inline_completion(id, text);
+        self.ed().present_inline_completion(id, text);
     }
 
     /// Clears the inline completion.
     pub fn hide_inline_completion(&self) {
-        self.ed.hide_inline_completion();
+        self.ed().hide_inline_completion();
     }
 
     /// Answers definition request `id` (trigger `hover`) with `range`, the
@@ -805,12 +841,12 @@ impl EditorApi {
     /// changes. Dropped when stale (a request since, Mod released, an
     /// edit).
     pub fn present_definition_link(&self, id: u32, range: EditorRange) {
-        self.ed.present_definition_link(id, range);
+        self.ed().present_definition_link(id, range);
     }
 
     /// Hides the definition link.
     pub fn hide_definition_link(&self) {
-        self.ed.hide_definition_link();
+        self.ed().hide_definition_link();
     }
 }
 

@@ -184,3 +184,85 @@ test('invalid separator move is a no-op with zero storage writes and preserves r
   await restarted.initialize();
   assert.deepEqual(restarted.items(), store.items());
 });
+
+test('quick-launcher clickMode persists across restarts and stays backward-compatible with legacy payloads', async () => {
+  // Legacy config missing clickMode falls back to platform default without rewriting
+  const legacyPayload = JSON.stringify({
+    version: TRAY_MENU_CONFIG_VERSION,
+    items: [
+      { kind: 'system', id: 'open-maka' },
+      { kind: 'system', id: 'quit' },
+    ],
+  });
+  const macLegacy = createTrayMenuStore({
+    storage: createMemoryStorage({ [TRAY_MENU_STORAGE_KEY]: legacyPayload }),
+    os: 'macos',
+    supported: true,
+  });
+  await macLegacy.initialize();
+  assert.equal(macLegacy.clickMode(), 'menu');
+
+  const winLegacy = createTrayMenuStore({
+    storage: createMemoryStorage({ [TRAY_MENU_STORAGE_KEY]: legacyPayload }),
+    os: 'windows',
+    supported: true,
+  });
+  await winLegacy.initialize();
+  assert.equal(winLegacy.clickMode(), 'focus');
+
+  // Invalid clickMode falls back to platform default
+  const invalidModeStorage = createMemoryStorage({
+    [TRAY_MENU_STORAGE_KEY]: JSON.stringify({
+      version: TRAY_MENU_CONFIG_VERSION,
+      clickMode: 'bogus-mode',
+      items: [{ kind: 'system', id: 'quit' }],
+    }),
+  });
+  const invalidLoaded = createTrayMenuStore({
+    storage: invalidModeStorage,
+    os: 'macos',
+    supported: true,
+  });
+  await invalidLoaded.initialize();
+  assert.equal(invalidLoaded.clickMode(), 'menu');
+
+  // Switching to quick-launcher and back emits fresh reactive updates and survives restart
+  const storage = createMemoryStorage();
+  const observedModes = [];
+  const store = createTrayMenuStore({
+    storage,
+    os: 'macos',
+    supported: true,
+    createCell(initial) {
+      let value = initial;
+      return {
+        get: () => value,
+        set(next) {
+          value = next;
+          if (next && typeof next === 'object' && 'clickMode' in next) {
+            observedModes.push(next.clickMode);
+          }
+        },
+      };
+    },
+  });
+  await store.initialize();
+
+  store.setClickMode('quick-launcher');
+  store.setClickMode('quick-launcher'); // no-op duplicate
+  await store.whenIdle();
+  assert.equal(store.clickMode(), 'quick-launcher');
+  assert.equal(store.isDefault(), false);
+  assert.deepEqual(observedModes, ['quick-launcher']);
+  assert.equal(storage.writes.length, 1);
+
+  const reloaded = createTrayMenuStore({ storage, os: 'macos', supported: true });
+  await reloaded.initialize();
+  assert.equal(reloaded.clickMode(), 'quick-launcher');
+
+  // Resetting restores platform default clickMode
+  reloaded.resetDefault();
+  await reloaded.whenIdle();
+  assert.equal(reloaded.clickMode(), 'menu');
+  assert.equal(reloaded.isDefault(), true);
+});

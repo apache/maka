@@ -590,7 +590,7 @@ pub fn DockArea(props: DockAreaProps, cx: Scope<DockAreaEvent>) -> impl IntoElem
 /// (`SplitView`), so the slots it places in the panels are its own.
 pub(crate) fn area_view(a: AreaCx) -> View {
     a.watch();
-    super::tab_group::cancel_drag_on_escape(a);
+    super::tab_group::watch_drag(a);
     let me = element_ref();
     // Where it is in its root view, in the batch that moves it (also when
     // a container around it moved it without changing its frame).
@@ -648,6 +648,8 @@ pub(crate) struct TabDrag {
     /// The pointer, in the root view's coordinates.
     pub(crate) pointer: Point<Points>,
     pub(crate) target: Option<DropAt>,
+    /// The strip under the pointer and its next horizontal offset.
+    pub(crate) scroll: Option<(ElementRef, Points)>,
 }
 
 /// Where a drag would land.
@@ -670,8 +672,32 @@ pub(crate) struct DropAt {
 pub(crate) struct GroupRefs {
     pub(crate) group: Option<NodeId>,
     pub(crate) bar: ElementRef,
+    pub(crate) strip: ElementRef,
+    pub(crate) row: ElementRef,
     pub(crate) content: Option<ElementRef>,
     pub(crate) tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+}
+
+impl GroupRefs {
+    pub(crate) fn new(group: Option<NodeId>) -> Self {
+        Self {
+            group,
+            bar: element_ref(),
+            strip: element_ref(),
+            row: element_ref(),
+            content: group.map(|_| element_ref()),
+            tabs: Rc::default(),
+        }
+    }
+}
+
+/// The scrollable part of a tab bar, excluding its prefix and toolbar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Strip {
+    pub(crate) view: ElementRef,
+    pub(crate) viewport: Bounds<Points>,
+    pub(crate) offset: Points,
+    pub(crate) limit: Points,
 }
 
 /// A group's measured views, in the root view's coordinates.
@@ -679,6 +705,7 @@ pub(crate) struct GroupRefs {
 pub(crate) struct Zone {
     pub(crate) group: Option<NodeId>,
     pub(crate) bar: Option<Bounds<Points>>,
+    pub(crate) strip: Option<Strip>,
     pub(crate) content: Option<Bounds<Points>>,
     pub(crate) tabs: Vec<(PanelId, Bounds<Points>)>,
 }
@@ -1122,8 +1149,8 @@ impl AreaCx {
     }
 
     /// The effects that follow the layout: which panels are displayed
-    /// (each edge once, deactivations first), and the zoom ending with its
-    /// group.
+    /// (each edge once, deactivations first), the zoom ending with its
+    /// group, and active tab drags cancelling when the area locks or zooms.
     fn watch(self) {
         effect(move || {
             self.area.with(|_| ());
@@ -1213,6 +1240,14 @@ impl AreaCx {
                 .is_some_and(|node| !self.area.with(|area| area.group(node).is_some()));
             if gone {
                 untracked(|| self.set_zoom(None));
+            }
+        });
+        // Locking or zooming the area cancels any active tab drag.
+        effect(move || {
+            let locked = self.props.locked.get();
+            let zoomed = self.zoomed.get().is_some();
+            if (locked || zoomed) && self.drag.with_untracked(Option::is_some) {
+                untracked(|| self.cancel_drag());
             }
         });
     }

@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { validExcerpt } from '../stageFileQuote.ts';
+
 // Matches MAX_RANGE_BYTES in plugins/workspace/workspace-files/engine/src/files/range.rs.
 export const MAX_RANGE_CHUNK_BYTES = 256 * 1024;
 export const PDF_INITIAL_PROBE_BYTES = 64 * 1024;
@@ -85,7 +87,72 @@ export type PdfZoomMode = 'fit-width' | 'custom';
 
 export type PdfViewerErrorCode = 'password' | 'invalid' | 'version_mismatch' | 'load_failed';
 
+export type PdfAnchor = { left: number; top: number; right: number; bottom: number };
+
+export type PdfEndpoint = { run: number; offset: number; left: string; top: string };
+export type PdfTextRange = { start: PdfEndpoint; end: PdfEndpoint };
+
+export type PdfSelection = {
+  type: 'selection';
+  docId: number;
+  seq: number;
+  page: number;
+  text: string;
+  anchor: PdfAnchor | null;
+  range?: PdfTextRange;
+};
+
+export type PdfSelectionEvent =
+  | PdfSelection
+  | { type: 'selection_start' | 'dock' | 'open_ask'; docId: number; seq: number }
+  | { type: 'clear'; docId: number; seq: number; cancelPress?: boolean }
+  | { type: 'blocked'; docId: number; seq: number; reason: 'page' | 'size' };
+
+export type PdfSelectionCommand =
+  | { type: 'pin' | 'release' | 'clear_selection' | 'finish_selection'; docId: number; seq: number }
+  | { type: 'restore'; docId: number; seq: 0; page: number; text: string; range: PdfTextRange };
+
+function parseEndpoint(value: unknown): PdfEndpoint | null {
+  if (!value || typeof value !== 'object') return null;
+  const { run, offset, left, top } = value as PdfEndpoint;
+  if (
+    !isNonNegativeSafeInt(run) ||
+    !isNonNegativeSafeInt(offset) ||
+    typeof left !== 'string' ||
+    left.length > 64 ||
+    typeof top !== 'string' ||
+    top.length > 64
+  )
+    return null;
+  return { run, offset, left, top };
+}
+
+function parseTextRange(value: unknown): PdfTextRange | null {
+  if (!value || typeof value !== 'object') return null;
+  const start = parseEndpoint((value as PdfTextRange).start);
+  const end = parseEndpoint((value as PdfTextRange).end);
+  if (
+    !start ||
+    !end ||
+    start.run > end.run ||
+    (start.run === end.run && start.offset >= end.offset)
+  )
+    return null;
+  return { start, end };
+}
+
+function validAnchor(value: unknown): value is PdfAnchor {
+  if (!value || typeof value !== 'object') return false;
+  const { left, top, right, bottom } = value as PdfAnchor;
+  return (
+    [left, top, right, bottom].every((n) => Number.isFinite(n) && n >= 0 && n <= 1) &&
+    left < right &&
+    top < bottom
+  );
+}
+
 export type ViewerInboundMessage =
+  | PdfSelectionEvent
   | { type: 'ready' }
   | { type: 'open_find' }
   | {
@@ -154,6 +221,37 @@ export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | n
       return { type: 'ready' };
     case 'open_find':
       return { type: 'open_find' };
+    case 'selection_start':
+    case 'selection':
+    case 'blocked':
+    case 'clear':
+    case 'dock':
+    case 'open_ask': {
+      const { docId, seq, type } = msg;
+      if (!isPositiveSafeInt(docId) || !isPositiveSafeInt(seq)) return null;
+      if (type === 'selection') {
+        const { page, text, anchor } = msg;
+        if (
+          !isPositiveSafeInt(page) ||
+          typeof text !== 'string' ||
+          !validExcerpt(text) ||
+          (anchor !== null && !validAnchor(anchor))
+        )
+          return { type: 'clear', docId, seq };
+        const selection = { type, docId, seq, page, text, anchor } as const;
+        if (msg.range === undefined) return selection;
+        const range = parseTextRange(msg.range);
+        return range ? { ...selection, range } : { type: 'clear', docId, seq };
+      }
+      if (type === 'blocked') {
+        const { reason } = msg;
+        if (reason !== 'page' && reason !== 'size') return null;
+        return { type, docId, seq, reason };
+      }
+      if (type === 'clear' && typeof msg.cancelPress === 'boolean')
+        return { type, docId, seq, cancelPress: msg.cancelPress };
+      return { type, docId, seq };
+    }
     case 'range_request':
       if (
         !isPositiveSafeInt(msg.docId) ||

@@ -31,7 +31,8 @@ import {
   windowSize,
   type ScrollRef,
 } from 'nsh';
-import { Input, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { formatCount } from './numberFormat';
@@ -40,6 +41,7 @@ import {
   Button,
   C,
   captionTextStyle,
+  dropdownMotionProps,
   floatingStyle,
   layered,
   menuRowHoverStyle,
@@ -47,6 +49,7 @@ import {
   menuSeparatorStyle,
   PILL,
   radius,
+  SearchClearButton,
   stateLayer,
   textTooltip,
   fontSizes,
@@ -123,6 +126,10 @@ export function WorktreePicker(props: {
       align={props.align ?? (props.variant === 'card' ? 'end' : 'start')}
       offset={4}
       margin={8}
+      {...dropdownMotionProps(
+        'bottom',
+        props.align ?? (props.variant === 'card' ? 'end' : 'start'),
+      )}
       style={
         props.variant === 'card' ? { width: '100%', minWidth: 0 } : { minWidth: 0, flexShrink: 1 }
       }
@@ -409,30 +416,20 @@ function WorktreeMenu(props: {
             ? `${formatCount(filtered().length)}/${formatCount(props.entries().length)}`
             : formatCount(props.entries().length)}
         </Text>
-        <If when={query().length > 0}>
-          <Button
-            accessibilityLabel={tr('Clear')}
-            onPress={() => {
-              batch(() => {
-                query.set('');
-                highlighted.set(0);
-                scrollY.set(0);
-              });
-              scrollNode?.scrollTo({ y: 0, animated: false });
-              searchInput?.focus();
-            }}
-            style={{
-              width: 20,
-              height: 20,
-              borderRadius: radius(PILL),
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexShrink: 0,
-            }}
-          >
-            <Icon name="close" size={11} color={C.muted} />
-          </Button>
-        </If>
+        <SearchClearButton
+          compact
+          size={11}
+          visible={query().length > 0}
+          onPress={() => {
+            batch(() => {
+              query.set('');
+              highlighted.set(0);
+              scrollY.set(0);
+            });
+            scrollNode?.scrollTo({ y: 0, animated: false });
+            searchInput?.focus();
+          }}
+        />
       </View>
 
       <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />

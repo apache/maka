@@ -41,11 +41,13 @@ mod keyboard;
 mod keymap;
 mod links;
 mod login_item;
+mod media_session;
 mod menu_style;
 mod mount;
 mod native;
 mod navigation;
 mod notifications;
+mod plugin_surface;
 mod popup;
 mod presenting;
 mod quit_request;
@@ -74,13 +76,15 @@ mod xtest;
 
 pub use gtk4;
 pub use nsh_core::{
-    file_type,
+    FocusDirection, file_type,
     platform::{Appearance, Locale},
 };
 pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
 };
 
+#[cfg(feature = "js")]
+pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
 pub use crate::{

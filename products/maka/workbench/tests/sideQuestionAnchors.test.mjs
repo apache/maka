@@ -20,13 +20,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  canAskDraftQuotes,
+  hasSettledSideAnswer,
   isRunningQuote,
-  latestRowPosition,
   positionOfQuote,
   positionOfTurn,
   quoteFromSession,
-  resolveDraftQuotesAnchor,
   turnHasPosition,
 } from '../app/sideQuestionAnchors.ts';
 
@@ -90,7 +88,7 @@ test('positionOfQuote and quoteFromSession reject cross-session collisions', () 
   assert.deepEqual(positionOfQuote(local, 'bot-a', rows, null), live(10));
 });
 
-test('active Bot turn quote blocks DraftQuotes Ask beside instead of falling back to previous turn', () => {
+test('active Bot turn quote is detected as running and resolves only after turn finishes', () => {
   const rows = [
     { position: live(1), field: 'body', turnId: 't0', messageId: 'u0' },
     { position: live(2), field: 'tool_result', turnId: 't0', messageId: 'tr0' },
@@ -103,32 +101,78 @@ test('active Bot turn quote blocks DraftQuotes Ask beside instead of falling bac
     sourceTurnId: 't1',
     source: { sessionId: 'bot-a', sessionName: 'Bot', capturedAt: 100, truncated: false },
   };
+  const runningMessageQuote = {
+    text: 'tool output',
+    sourceMessageId: 'tc1',
+    source: { sessionId: 'bot-a', sessionName: 'Bot', capturedAt: 100, truncated: false },
+  };
   const finishedQuote = {
     text: 'previous reply',
     sourceMessageId: 'bot/0',
     sourceTurnId: 't0',
     source: { sessionId: 'bot-a', sessionName: 'Bot', capturedAt: 50, truncated: false },
   };
-  const latestOf = (positions) => positions.at(-1);
 
   assert.equal(isRunningQuote(runningBotQuote, 'bot-a', rows, 't1'), true);
+  assert.equal(isRunningQuote(runningMessageQuote, 'bot-a', rows, 't1'), true);
   assert.equal(isRunningQuote(finishedQuote, 'bot-a', rows, 't1'), false);
-  assert.deepEqual(latestRowPosition(rows, 't1'), live(1));
+  assert.equal(isRunningQuote(runningBotQuote, 'other-session', rows, 't1'), false);
 
-  // While t1 is running, quoting from t1 must disable DraftQuotes Ask beside (no fallback to t0).
-  assert.equal(canAskDraftQuotes([runningBotQuote], 'bot-a', rows, 't1'), false);
-  assert.equal(resolveDraftQuotesAnchor([runningBotQuote], 'bot-a', rows, 't1', latestOf), null);
-  // Mixing an older finished quote with a running quote also stays blocked until t1 finishes.
-  assert.equal(canAskDraftQuotes([finishedQuote, runningBotQuote], 'bot-a', rows, 't1'), false);
+  assert.equal(positionOfQuote(runningBotQuote, 'bot-a', rows, 't1'), null);
+  assert.equal(positionOfQuote(runningMessageQuote, 'bot-a', rows, 't1'), null);
+
+  assert.equal(isRunningQuote(runningBotQuote, 'bot-a', rows, null), false);
+  assert.deepEqual(positionOfQuote(runningBotQuote, 'bot-a', rows, null), live(3));
+  assert.deepEqual(positionOfQuote(runningMessageQuote, 'bot-a', rows, null), live(4));
+});
+
+test('hasSettledSideAnswer requires an own assistant text reply and ignores thinking, tool, work, and citation rows', () => {
+  const snapshotRows = [
+    { role: 'user', field: 'body', position: { kind: 'snapshot' } },
+    { role: 'assistant', field: 'body', position: { kind: 'snapshot' } },
+  ];
+  assert.equal(hasSettledSideAnswer(snapshotRows), false);
+
+  const userTurn = [...snapshotRows, { role: 'user', field: 'body', position: { kind: 'live' } }];
+  assert.equal(hasSettledSideAnswer(userTurn), false);
+
+  for (const nonAnswer of [
+    { role: 'assistant', field: 'thinking', position: { kind: 'live' } },
+    { role: 'assistant', field: 'body', tool: { toolUseId: 't1' }, position: { kind: 'live' } },
+    { role: 'assistant', field: 'body', work: { kind: 'folded' }, position: { kind: 'live' } },
+    { role: 'assistant', field: 'body', sourceCitation: true, position: { kind: 'live' } },
+  ]) {
+    assert.equal(hasSettledSideAnswer([...userTurn, nonAnswer]), false);
+  }
+
+  const answered = [
+    ...userTurn,
+    { role: 'assistant', field: 'body', tool: { toolUseId: 't1' }, position: { kind: 'live' } },
+    { role: 'assistant', field: 'body', position: { kind: 'live' } },
+  ];
+  assert.equal(hasSettledSideAnswer(answered), true);
+
   assert.equal(
-    resolveDraftQuotesAnchor([finishedQuote, runningBotQuote], 'bot-a', rows, 't1', latestOf),
-    null,
+    hasSettledSideAnswer([
+      ...answered,
+      { role: 'user', field: 'body', position: { kind: 'live' } },
+    ]),
+    false,
   );
-
-  // Once t1 finishes (runningTurn = null), Ask beside becomes available and anchors to t1.
-  assert.equal(canAskDraftQuotes([runningBotQuote], 'bot-a', rows, null), true);
-  assert.deepEqual(
-    resolveDraftQuotesAnchor([runningBotQuote], 'bot-a', rows, null, latestOf),
-    live(3),
+  assert.equal(
+    hasSettledSideAnswer([
+      ...answered,
+      { role: 'user', field: 'body', position: { kind: 'live' } },
+      { role: 'assistant', field: 'body', tool: { toolUseId: 't2' }, position: { kind: 'live' } },
+    ]),
+    false,
+  );
+  assert.equal(
+    hasSettledSideAnswer([
+      ...answered,
+      { role: 'user', field: 'body', position: { kind: 'live' } },
+      { role: 'assistant', field: 'body', position: { kind: 'live' } },
+    ]),
+    true,
   );
 });

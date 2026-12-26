@@ -25,6 +25,7 @@ import { errorText, isObservationCancelled, message, UiError } from './text';
 import { SUPPORTED_LOCALES } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
   AgentGlobalInstructionsView,
+  BotChoiceAutoExpire,
   LanguagePreference,
   MessagePredictionSettings,
   ModelSelection,
@@ -43,7 +44,6 @@ import { readSettingsModels } from './settingsModels';
 import { createSettingsDiscard } from './settingsDiscard';
 
 type PreferencesEditor =
-  | { kind: 'dictation'; id: number; basis: SettingsAssistantPreferences }
   | {
       kind: 'personalization';
       id: number;
@@ -247,7 +247,6 @@ export function createGeneralSettings(
       );
     };
     batch(() => {
-      facts.set(null);
       loadError.set(null);
       loading.set(true);
     });
@@ -478,27 +477,29 @@ export function createGeneralSettings(
     if (!basis || request.kind !== 'root' || !current(request) || disabled()) return;
     cancelRead();
     editor.set(
-      kind === 'dictation'
-        ? { kind, id: view(), basis }
-        : kind === 'shell'
+      kind === 'shell'
+        ? {
+            kind,
+            id: view(),
+            basis,
+            preference: basis.shell.preference,
+            executable:
+              basis.shell.executable ||
+              (basis.shell.preference === 'git_bash'
+                ? ((basis.gitBashCandidates ?? [])[0] ?? '')
+                : ''),
+          }
+        : kind === 'personalization'
           ? {
               kind,
               id: view(),
               basis,
-              preference: basis.shell.preference,
-              executable: basis.shell.executable,
+              displayName: basis.displayName,
+              avatar: basis.avatar ?? null,
             }
-          : kind === 'personalization'
-            ? {
-                kind,
-                id: view(),
-                basis,
-                displayName: basis.displayName,
-                avatar: basis.avatar ?? null,
-              }
-            : kind === 'compaction'
-              ? { kind, id: view(), basis, prompt: basis.compactionPrompt, useDefault: false }
-              : { kind, id: view(), basis, ...predictionDraft(basis) },
+          : kind === 'compaction'
+            ? { kind, id: view(), basis, prompt: basis.compactionPrompt, useDefault: false }
+            : { kind, id: view(), basis, ...predictionDraft(basis) },
     );
     if (kind === 'predictions') void loadPredictionModels();
   };
@@ -510,7 +511,7 @@ export function createGeneralSettings(
         ? form.useDefault || form.prompt !== form.basis.compactionPrompt
         : form?.kind === 'shell'
           ? form.preference !== form.basis.shell.preference ||
-            form.executable !== form.basis.shell.executable
+            (form.preference === 'git_bash' && form.executable !== form.basis.shell.executable)
           : form?.kind === 'predictions'
             ? !sameValue(
                 {
@@ -743,19 +744,17 @@ export function createGeneralSettings(
             ? tr('Theme')
             : editor()?.kind === 'promptTemplates'
               ? tr('Prompt templates')
-              : editor()?.kind === 'dictation'
-                ? tr('Dictation')
-                : editor()?.kind === 'personalization'
-                  ? tr('Personalization')
-                  : editor()?.kind === 'shell'
-                    ? tr('Bash tool shell')
-                    : editor()?.kind === 'globalInstructions'
-                      ? tr('Global instructions')
-                      : editor()?.kind === 'compaction'
-                        ? tr('Compaction prompt')
-                        : editor()?.kind === 'predictions'
-                          ? tr('Message predictions')
-                          : tr('General'),
+              : editor()?.kind === 'personalization'
+                ? tr('Personalization')
+                : editor()?.kind === 'shell'
+                  ? tr('Bash tool shell')
+                  : editor()?.kind === 'globalInstructions'
+                    ? tr('Global instructions')
+                    : editor()?.kind === 'compaction'
+                      ? tr('Compaction prompt')
+                      : editor()?.kind === 'predictions'
+                        ? tr('Message predictions')
+                        : tr('General'),
     open: ({ request, kind }: { request: GeneralAction; kind: PreferencesEditor['kind'] }) =>
       open(request, kind),
     openLocalEditor({ request, kind }: { request: GeneralAction; kind: LocalEditor['kind'] }) {
@@ -910,6 +909,16 @@ export function createGeneralSettings(
       if (request.kind !== 'root' || facts()?.defaultSandboxMode === mode) return;
       return mutate(request, { kind: 'default_sandbox', mode });
     },
+    botChoiceAutoExpire({
+      request,
+      value,
+    }: {
+      request: GeneralAction;
+      value: BotChoiceAutoExpire;
+    }) {
+      if (request.kind !== 'root' || (facts()?.botChoiceAutoExpire ?? 'off') === value) return;
+      return mutate(request, { kind: 'bot_choice_auto_expire', value });
+    },
     editShell({
       request,
       change,
@@ -919,7 +928,27 @@ export function createGeneralSettings(
     }) {
       const form = editor();
       if (!current(request) || disabled() || form?.kind !== 'shell') return;
-      editor.set({ ...form, ...change });
+      const next = { ...form, ...change };
+      if (change.preference === 'auto' && change.executable === undefined) {
+        next.executable = form.basis.shell.executable;
+      } else if (
+        change.preference === 'git_bash' &&
+        change.executable === undefined &&
+        !form.executable.trim()
+      ) {
+        next.executable = (form.basis.gitBashCandidates ?? [])[0] ?? '';
+      }
+      editor.set(next);
+    },
+    useGitBashCandidate({ request, executable }: { request: GeneralAction; executable: string }) {
+      const form = editor();
+      if (!current(request) || disabled() || form?.kind !== 'shell') return;
+      if (
+        form.preference !== 'git_bash' ||
+        !(form.basis.gitBashCandidates ?? []).includes(executable)
+      )
+        return;
+      editor.set({ ...form, executable });
     },
     editName(request: GeneralAction, displayName: string) {
       const form = editor();
@@ -987,7 +1016,6 @@ export function createGeneralSettings(
       }
       if (
         form.kind === 'globalInstructions' ||
-        form.kind === 'dictation' ||
         form.kind === 'theme' ||
         form.kind === 'appIcon' ||
         form.kind === 'trayMenu' ||
@@ -1006,7 +1034,7 @@ export function createGeneralSettings(
             value: {
               ...form.basis.shell,
               preference: form.preference,
-              executable: form.executable.trim(),
+              executable: form.preference === 'git_bash' ? form.executable.trim() : '',
             },
           },
           form,

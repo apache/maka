@@ -1,15 +1,16 @@
 //! The runtime's `List` with the engine: rows render, scrolling rebinds
 //! recycled cells and `onLoadMore` reaches JS.
 
-use std::{sync::mpsc, time::Duration};
+use std::time::Duration;
 
+use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, ViewKind, geometry::px};
 use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
 
 /// Sends batches to the test, and answers a request for a display frame
 /// at once, as a display would at its next refresh.
 struct Sink(
-    mpsc::Sender<MountBatch>,
+    Sender<MountBatch>,
     std::sync::Arc<std::sync::OnceLock<nsh_engine::EngineControl>>,
 );
 
@@ -145,14 +146,15 @@ fn config(app: &str) -> (EngineConfig, std::path::PathBuf) {
 
 /// Bundles `app` and starts it on a 320 x 500 viewport: the engine, its
 /// batches and the app's directory (the caller removes it).
-fn start(app: &str) -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
+fn start(app: &str) -> (Engine, Receiver<MountBatch>, std::path::PathBuf) {
     let (config, dir) = config(app);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let control = std::sync::Arc::new(std::sync::OnceLock::new());
     let engine = Engine::start(config, || ApproxTextEngine, Sink(tx, control.clone())).unwrap();
     let _ = control.set(engine.control());
     // A frame asked for before the control was there.
     engine.control().frame();
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx, dir)
 }
 
@@ -373,7 +375,7 @@ struct Seen {
     frame: std::sync::atomic::AtomicBool,
 }
 
-struct PacedSink(mpsc::Sender<MountBatch>, std::sync::Arc<Seen>);
+struct PacedSink(Sender<MountBatch>, std::sync::Arc<Seen>);
 
 impl MountSink for PacedSink {
     fn submit(&self, batch: MountBatch) {
@@ -396,7 +398,7 @@ impl MountSink for PacedSink {
 /// frame the engine asked for. Keeps what each text view shows.
 struct Paced {
     engine: nsh_engine::LocalEngine<ApproxTextEngine>,
-    rx: mpsc::Receiver<MountBatch>,
+    rx: Receiver<MountBatch>,
     seen: std::sync::Arc<Seen>,
     texts: std::collections::HashMap<nsh_core::NodeId, String>,
     /// Text views made so far.
@@ -423,7 +425,7 @@ impl Paced {
     }
 
     fn start_with(config: EngineConfig, dir: std::path::PathBuf) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let seen = std::sync::Arc::new(Seen::default());
         let engine =
             nsh_engine::LocalEngine::start(config, ApproxTextEngine, PacedSink(tx, seen.clone()))
@@ -845,6 +847,40 @@ mount(App);
         assert_eq!(placed, Some((100.0, animated)), "animated {animated}");
         assert_eq!(paced.errors(), Vec::<String>::new());
     }
+}
+
+/// Keyed rows filtered down to one that was not first: the row keeps its
+/// cell, and the cell of the row that was at its new index lets its content
+/// go instead of reading the same row, so the row's content lives once.
+#[test]
+fn a_keyed_row_left_alone_by_a_filter_shows_in_one_cell() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal(Array.from({ length: 7 }, (_, i) => ({ label: `row ${i}` })));
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={() => rows.update((r) => r.filter((row) => row.label === "row 3"))} style={{ height: 0 }} />
+      <List each={rows()} keyExtractor={(row) => row.label} estimatedItemSize={50} style={{ flex: 1 }}>
+        {(row) => <View style={{ height: 50 }}><Text>{row().label}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let mut paced = Paced::start(app);
+    paced.settle(|_, _| {});
+    assert!(paced.shows(0, 6), "{:?}", paced.texts);
+    paced.engine.control().dispatch_event(
+        paced.pressable.expect("the pressable view"),
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    paced.settle(|_, _| {});
+    let shown = paced.texts.values().filter(|t| *t == "row 3").count();
+    assert_eq!(shown, 1, "{:?}", paced.texts);
+    assert_eq!(paced.errors(), Vec::<String>::new());
 }
 
 /// A row added at the start of an inverted list (a chat's new message)
@@ -1617,6 +1653,82 @@ mount(App);
         .unwrap();
     assert!(first > rendered + 6, "{next}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scroll_deltas_do_not_cross_observed_phase_boundaries() {
+    use nsh_core::{EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Scroll, Text, View, mount, signal } from "nsh";
+const log = signal("");
+const note = (value: string) => log.update(s => s + value + " ");
+const rows = Array.from({ length: 50 }, (_, i) => i);
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <List testID="reader" each={rows} estimatedItemSize={40} style={{ height: 180 }}
+          scrollEventThrottle={60000}
+          onScroll={e => note(e.delta.y + "@" + e.offset.y)}
+          onScrollDragStart={() => note("start")} onScrollDragEnd={() => note("release")}
+          onMomentumStart={() => note("glide")} onMomentumEnd={() => note("stop")}
+          onScrollEnd={() => note("rest")}>
+      {() => <View style={{ height: 40 }} />}
+    </List>
+    <Scroll testID="peer" style={{ height: 100 }} onScroll={e => note("peer:" + e.delta.y)}>
+      <View style={{ height: 1000 }} />
+    </Scroll>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    app.settle(|_, _| {});
+    let id = |name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let reader = id("reader");
+    let peer = id("peer");
+    let control = app.engine.control();
+    let at = |y| point(px(0.0), px(y));
+    let phase = |event, y| control.dispatch_event(reader, event, EventPayload::Scroll(at(y)));
+    control.scroll(peer, at(5.0), u32::MAX);
+    control.scroll(reader, at(60.0), u32::MAX);
+    phase(EventKind::ScrollDragStart, 60.0);
+    control.scroll(reader, at(100.0), u32::MAX);
+    control.scroll(reader, at(108.0), u32::MAX);
+    phase(EventKind::ScrollDragEnd, 108.0);
+    phase(EventKind::MomentumStart, 108.0);
+    control.scroll(peer, at(12.0), u32::MAX);
+    control.scroll(reader, at(128.0), u32::MAX);
+    app.settle(|_, _| {});
+    let first = "60@60 start 48@108 release glide peer:12";
+    assert!(
+        app.texts.values().any(|s| s.trim() == first),
+        "{:?}",
+        app.texts
+    );
+
+    phase(EventKind::MomentumEnd, 128.0);
+    phase(EventKind::ScrollEnd, 128.0);
+    control.scroll(reader, at(110.0), u32::MAX);
+    phase(EventKind::ScrollEnd, 110.0);
+    app.settle(|_, _| {});
+    let expected = format!("{first} 20@128 stop rest -18@110 rest");
+    assert!(
+        app.texts.values().any(|s| s.trim() == expected),
+        "{:?}",
+        app.texts
+    );
 }
 
 /// A `<List>` growing in small increments reports committed measured content

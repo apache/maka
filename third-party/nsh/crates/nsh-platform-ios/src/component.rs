@@ -11,17 +11,27 @@
 //!
 //! [`MountItem::Component`]: nsh_core::MountItem::Component
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
+use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::{
-    EventKind, EventPayload, JsonValue, NodeId, Points, Size,
+    EventKind, EventPayload, FocusDirection, JsonValue, NodeId, Points, Size,
     platform::{
         CONTEXT_MENU_COMPONENT, MENU_BUTTON_COMPONENT, TAB_BAR_COMPONENT, is_reserved_component,
     },
 };
 use nsh_engine::EngineControl;
+use objc2::MainThreadMarker;
 use objc2_ui_kit::UIView;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::native_view::NshView;
+
+type FileDrops = FxHashMap<Arc<str>, Arc<nsh_core::picker::FilePickRequest>>;
 
 /// A native component made by a registered factory.
 pub trait NativeComponent {
@@ -50,6 +60,24 @@ pub trait NativeComponent {
     fn set_animated_color(&mut self, name: &str, argb: u32) {
         self.set_prop(name, Some(&JsonValue::from(argb)));
     }
+
+    /// NSH's keyboard focus landed on the component's view (only a
+    /// `focusable` element is a stop): Tab reached it (`Forward`: focus its
+    /// first control), Shift+Tab (`Backward`: its last), or the app, a
+    /// touch or UIKit's focus engine did (`Programmatic`). Returns whether
+    /// it moved the keyboard focus into a view of its own
+    /// (`becomeFirstResponder` on a subview of [`Self::view`]); NSH's focus
+    /// stays on the component meanwhile. By default it declines, and its
+    /// view keeps the focus.
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        let _ = direction;
+        false
+    }
+
+    /// NSH's keyboard focus left the component's view (and the views in
+    /// it): Tab moved on, another view took the focus, or the element went
+    /// away.
+    fn blur(&mut self) {}
 }
 
 /// What a component can tell its app. Cheap to clone; usable from any
@@ -58,6 +86,8 @@ pub trait NativeComponent {
 pub struct ComponentContext {
     id: NodeId,
     control: EngineControl,
+    /// The component's view in the surface ([`Self::focus_next`]).
+    container: Arc<MainThreadBound<objc2::rc::Weak<NshView>>>,
 }
 
 impl std::fmt::Debug for ComponentContext {
@@ -69,6 +99,17 @@ impl std::fmt::Debug for ComponentContext {
 }
 
 impl ComponentContext {
+    pub(crate) fn new(id: NodeId, control: &EngineControl, container: &NshView) -> Self {
+        Self {
+            id,
+            control: control.clone(),
+            container: Arc::new(MainThreadBound::new(
+                objc2::rc::Weak::from(container),
+                MainThreadMarker::from(container),
+            )),
+        }
+    }
+
     /// Emits event `name` with `data`: the handler `on<Name>` gets it.
     pub fn emit(&self, name: &str, data: JsonValue) {
         self.control.dispatch_event(
@@ -87,6 +128,64 @@ impl ComponentContext {
         self.control
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
     }
+
+    /// Moves NSH's keyboard focus to the stop after the component's view,
+    /// as Tab from that view does: for a component whose own controls take
+    /// Tab, once its last control passes it on.
+    pub fn focus_next(&self) {
+        self.focus_beside(false);
+    }
+
+    /// Moves NSH's keyboard focus to the stop before the component's view,
+    /// as Shift+Tab from that view does: once its first control passes it
+    /// back.
+    pub fn focus_previous(&self) {
+        self.focus_beside(true);
+    }
+
+    /// On the main queue's next turn: the component may call from any
+    /// thread, and from its own callbacks.
+    fn focus_beside(&self, backward: bool) {
+        let container = self.container.clone();
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            let Some(view) = container.get(mtm).load() else {
+                return;
+            };
+            if let Some(target) = view.keyboard_target() {
+                crate::keyboard::tab_from(&view, &target, backward);
+            }
+        });
+    }
+}
+
+thread_local! {
+    /// How the keyboard focus moves now: Tab sets it around its move
+    /// ([`moving_focus`]); anything else is the app's, a touch's or
+    /// UIKit's focus engine's.
+    static DIRECTION: Cell<FocusDirection> = const { Cell::new(FocusDirection::Programmatic) };
+    /// The component view whose component is moving the focus into its
+    /// own views ([`NativeComponent::focus`]): its resigning is no blur.
+    static HANDING_IN: Cell<Option<NodeId>> = const { Cell::new(None) };
+}
+
+/// Runs `f`, a move of the keyboard focus, as one in `direction`.
+pub(crate) fn moving_focus<R>(direction: FocusDirection, f: impl FnOnce() -> R) -> R {
+    let was = DIRECTION.replace(direction);
+    let result = f();
+    DIRECTION.set(was);
+    result
+}
+
+/// How the keyboard focus moves now ([`moving_focus`]).
+pub(crate) fn direction() -> FocusDirection {
+    DIRECTION.get()
+}
+
+/// Whether view `id` resigns the first responder to a view of its
+/// component ([`NativeComponent::focus`]): it keeps NSH's focus.
+pub(crate) fn handing_in(id: NodeId) -> bool {
+    HANDING_IN.get() == Some(id)
 }
 
 // Components may emit from any thread (their own callbacks, queues).
@@ -104,6 +203,7 @@ pub type ComponentFactory = Rc<dyn Fn(ComponentContext) -> Box<dyn NativeCompone
 #[derive(Clone)]
 pub struct Components {
     factories: Rc<RefCell<FxHashMap<Arc<str>, ComponentFactory>>>,
+    file_drops: Rc<RefCell<FileDrops>>,
     /// Names already reported as unknown.
     missing: Rc<RefCell<FxHashSet<Arc<str>>>>,
 }
@@ -120,6 +220,7 @@ impl Default for Components {
     fn default() -> Self {
         let components = Components {
             factories: Rc::default(),
+            file_drops: Rc::default(),
             missing: Rc::default(),
         };
         // NSH's own: what `nsh/base`'s exports render.
@@ -134,6 +235,33 @@ impl Default for Components {
 }
 
 impl Components {
+    /// Deliver drops on views with this `nativeID` as `onFileDrop.files` instead
+    /// of temporary URLs. Register before mounting the view. Reject the whole
+    /// drag above `limit` items; files over `max_size` deliver only metadata
+    /// (`tooLarge`). Both limits are capped as for the file picker, but zero
+    /// slots rejects all files. External drags report one unknown MIME per
+    /// offered item on entry (capped at limit + 1 for a forbidden proposal).
+    /// A failed or timed-out read delivers empty files, never a partial batch.
+    pub fn register_file_drop_contents(
+        &self,
+        native_id: &str,
+        limit: u32,
+        max_size: nsh_core::ByteSize,
+    ) {
+        let mut request = nsh_core::picker::FilePickRequest::default().max_size(max_size.bytes());
+        request.limit = limit.min(nsh_core::picker::MAX_PICKED);
+        self.file_drops
+            .borrow_mut()
+            .insert(native_id.into(), Arc::new(request));
+    }
+
+    pub(crate) fn file_drop_limits(
+        &self,
+        native_id: &str,
+    ) -> Option<Arc<nsh_core::picker::FilePickRequest>> {
+        self.file_drops.borrow().get(native_id).cloned()
+    }
+
     /// Registers `factory` under `name` (replacing an earlier one). Names
     /// under `nsh/` are NSH's own: registering one logs a warning and
     /// changes nothing.
@@ -157,13 +285,11 @@ impl Components {
         name: &Arc<str>,
         id: NodeId,
         control: &EngineControl,
+        container: &NshView,
     ) -> Option<Box<dyn NativeComponent>> {
         let factory = self.factories.borrow().get(name).cloned();
         match factory {
-            Some(factory) => Some(factory(ComponentContext {
-                id,
-                control: control.clone(),
-            })),
+            Some(factory) => Some(factory(ComponentContext::new(id, control, container))),
             None => {
                 if self.missing.borrow_mut().insert(name.clone()) {
                     log::warn!(
@@ -183,6 +309,10 @@ pub(crate) struct ComponentHost {
     pub(crate) component: Option<Box<dyn NativeComponent>>,
     /// Its animated props.
     pub(crate) bound: BoundProps,
+    /// The component moved NSH's keyboard focus into a view of its own
+    /// ([`NativeComponent::focus`]): its container keeps `focus:` until
+    /// another view takes the focus.
+    pub(crate) handed: bool,
 }
 
 impl ComponentHost {
@@ -191,6 +321,7 @@ impl ComponentHost {
             container,
             component: None,
             bound: BoundProps::default(),
+            handed: false,
         }
     }
 
@@ -220,6 +351,24 @@ impl ComponentHost {
     /// handed over again.
     pub(crate) fn forget(&mut self) {
         self.bound.forget();
+    }
+
+    /// The keyboard focus came to the container (`direction`) or left it:
+    /// the component hears it.
+    pub(crate) fn focus_changed(&mut self, focused: bool, direction: FocusDirection) {
+        let Some(component) = self.component.as_mut() else {
+            return;
+        };
+        if focused {
+            let id = self.container.id();
+            let was = HANDING_IN.replace(Some(id));
+            let moved = component.focus(direction);
+            HANDING_IN.set(was);
+            self.handed = moved && !self.container.isFirstResponder();
+        } else {
+            self.handed = false;
+            component.blur();
+        }
     }
 
     /// Puts `component` in the container, filling it.

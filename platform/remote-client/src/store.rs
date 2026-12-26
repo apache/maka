@@ -27,12 +27,15 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+use uuid::Uuid;
 
 /// Routing and identity for a paired Host; deliberately no invitation or
 /// relay credential fields.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostProfile {
+    #[serde(default)]
+    pairing_id: Uuid,
     root_id: String,
     host_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,6 +50,7 @@ pub struct HostProfile {
 impl HostProfile {
     pub(crate) fn from_ticket(payload: &PairingTicketPayload) -> Self {
         Self {
+            pairing_id: Uuid::new_v4(),
             root_id: payload.root_id.clone(),
             host_name: payload.host_name.clone(),
             platform: None,
@@ -55,6 +59,11 @@ impl HostProfile {
             direct_endpoints: payload.direct_endpoints.clone(),
             reconnect_paused: false,
         }
+    }
+
+    /// Identifies one pairing, independent of reconnects and local Host renames.
+    pub fn pairing_id(&self) -> Uuid {
+        self.pairing_id
     }
 
     pub fn root_id(&self) -> &str {
@@ -114,7 +123,18 @@ impl SavedHosts {
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error.into()),
         };
-        Ok(Self { path, profiles })
+        let mut saved = Self { path, profiles };
+        let mut upgraded = false;
+        for profile in saved.profiles.values_mut() {
+            if profile.pairing_id.is_nil() {
+                profile.pairing_id = Uuid::new_v4();
+                upgraded = true;
+            }
+        }
+        if upgraded {
+            saved.persist(saved.hosts())?;
+        }
+        Ok(saved)
     }
 
     pub fn get(&self, root_id: &str) -> Option<&HostProfile> {

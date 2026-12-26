@@ -17,10 +17,13 @@
  * under the License.
  */
 
-use crate::{Error, Fingerprint};
-use maka_capabilities::filesystem::{PinnedFile, PinnedReader, ReadRange};
+use crate::{
+    Error, Fingerprint,
+    jsonl::{self, Framing},
+};
+use maka_capabilities::filesystem::{PinnedFile, PinnedReader};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 pub(crate) struct Row {
@@ -34,11 +37,17 @@ pub(crate) struct Rows {
 }
 impl Rows {
     pub fn new(file: &PinnedFile) -> Self {
+        Self::open(file, Framing::Plain)
+    }
+    pub fn new_zstd(file: &PinnedFile) -> Self {
+        Self::open(file, Framing::AutoZstd)
+    }
+    pub(crate) fn open(file: &PinnedFile, framing: Framing) -> Self {
         let (sender, receiver) = mpsc::channel(2);
         let file = file.clone();
         let length = file.info().length;
         let task = tokio::spawn(async move {
-            file.with_reader(move |reader| Ok(scan(reader, length, sender)))
+            file.with_reader(move |reader| Ok(scan(reader, length, framing, sender)))
                 .await?
         });
         Self { receiver, task }
@@ -54,32 +63,34 @@ impl Rows {
 fn scan(
     reader: &mut PinnedReader<'_>,
     length: u64,
+    framing: Framing,
     sender: mpsc::Sender<Row>,
 ) -> Result<Fingerprint, Error> {
-    let mut digest = Sha256::new();
     let mut pending = Vec::new();
-    let mut offset = 0;
     let mut number = 0;
-    loop {
-        let page = reader.read(ReadRange {
-            offset,
-            limit: 64 * 1024,
-        })?;
-        digest.update(&page.bytes);
-        for segment in page.bytes.split_inclusive(|byte| *byte == b'\n') {
+    let (digest, torn) = jsonl::stream_chunks(jsonl::Input::Pinned(reader), framing, |bytes| {
+        for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
             pending.extend_from_slice(segment);
             if segment.last() == Some(&b'\n') {
                 number += 1;
                 emit(std::mem::take(&mut pending), number, false, &sender)?;
             }
         }
-        match page.next_offset {
-            Some(next) => offset = next,
-            None => break,
-        }
-    }
+        Ok(())
+    })?;
     let incomplete_tail = if pending.is_empty() {
-        false
+        torn
+    } else if framing == Framing::Harness {
+        sender
+            .blocking_send(Row {
+                number: number + 1,
+                raw_record: pending,
+                value: None,
+            })
+            .map_err(|_| {
+                Error::Invalid("exact source consumer closed before the read completed")
+            })?;
+        true
     } else {
         emit(pending, number + 1, true, &sender)?
     };
@@ -101,7 +112,10 @@ fn emit(
         &bytes
     };
     let mut incomplete = false;
-    let value = if json.iter().all(u8::is_ascii_whitespace) {
+    let value = if json
+        .iter()
+        .all(|byte| *byte == 0 || byte.is_ascii_whitespace())
+    {
         None
     } else {
         match serde_json::from_slice(json) {

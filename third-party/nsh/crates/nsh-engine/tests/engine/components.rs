@@ -33,15 +33,14 @@ pub(crate) fn start_with(
     config: Option<&str>,
 ) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
-    (
-        Engine::start(
-            app_config(app, environment, capabilities, config),
-            || ApproxTextEngine,
-            ChannelSink(tx),
-        )
-        .unwrap(),
-        rx,
+    let engine = Engine::start(
+        app_config(app, environment, capabilities, config),
+        || ApproxTextEngine,
+        ChannelSink(tx),
     )
+    .unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 /// The engine's configuration of [`start_with`]'s app.
@@ -81,11 +80,16 @@ pub(crate) fn app_config(
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &described).unwrap();
     EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }
+        app: nsh_engine::App::Js({
+            let app = unsafe { Bundle::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
-                .unwrap(),
-        ),
+                .unwrap();
+            // Stacks and warnings name the app's lines, as in `nsh dev`.
+            match bundle.source_map {
+                Some(map) => app.with_source_map(map),
+                None => app,
+            }
+        }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -234,13 +238,15 @@ fn a_stateful_component_steps_while_held_on((engine, rx): (Engine, Receiver<Moun
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
 }
 
-/// The batches until `done` holds for one (or nothing came for 500ms).
+/// The batches until `done` holds for one. It has to hold in the end: a busy
+/// machine makes a batch late, so this gives up only after 10 seconds without
+/// one. [`settle`] takes what comes when nothing in particular is awaited.
 pub(crate) fn until(
     rx: &Receiver<MountBatch>,
     mut done: impl FnMut(&MountBatch) -> bool,
 ) -> Vec<MountBatch> {
     let mut batches = Vec::new();
-    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+    while let Ok(batch) = rx.recv_timeout(Duration::from_secs(10)) {
         let stop = done(&batch);
         batches.push(batch);
         if stop {
@@ -250,8 +256,76 @@ pub(crate) fn until(
     batches
 }
 
+/// The batches that still come, until none did for 500ms.
+pub(crate) fn settle(rx: &Receiver<MountBatch>) -> Vec<MountBatch> {
+    let mut batches = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+        batches.push(batch);
+    }
+    batches
+}
+
 pub(crate) fn shows(batch: &MountBatch, wanted: &str) -> bool {
     text_ids(batch, wanted).is_some()
+}
+
+#[test]
+fn editor_prop_changes_do_not_write_signals_in_effects() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+console.log("editor props app starts");
+const value = signal("one");
+mount(() => (
+  <View>
+    <Editor value={value()} highlighting={false} folding={false}
+      search={{ query: "two" }}
+      onSearchChange={({ result }) => console.log("editor matches", result.count)} />
+    <Text>{() => value() === "two" ? "Replaced" : "Ready"}</Text>
+  </View>
+));
+setTimeout(() => value.set("two"), 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "Replaced"));
+    assert!(batches.iter().any(|b| shows(b, "Replaced")));
+    assert!(!crate::logs::lines_containing("editor matches 1").is_empty());
+    // Only this engine's lines: the capture is shared by the whole binary.
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "editor props app starts",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
+#[test]
+fn editor_fold_calls_follow_handler_order() {
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor, type EditorRef } from "nsh/base";
+
+const shown = signal("waiting");
+const value = signal("old");
+let editor!: EditorRef;
+const describe = (ranges) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
+mount(() => (
+  <View>
+    <Editor ref={editor} value={value()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+setTimeout(async () => {
+    value.set("fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n");
+    editor.setFolds([{ startLine: 5, endLine: 6 }]);
+    const first = editor.folds();
+    editor.foldLevel(2);
+    shown.set(describe(await first) + " | " + describe(await editor.folds()));
+}, 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "5-6 | 1-2 5-6"));
+    assert!(batches.iter().any(|b| shows(b, "5-6 | 1-2 5-6")));
 }
 
 /// `key` as pressed in the window the table's bindings belong to (a
@@ -418,6 +492,244 @@ fn a_component_hears_after_the_apps_answer_to_its_event() {
     );
 }
 
+const BATCHED_PICK: &str = r#"import { effect, mount, signal, untracked, Text, View } from "nsh";
+import { Pick } from "test/ui";
+
+function App() {
+  const a = signal(0);
+  const b = signal(0);
+  const runs = signal(0);
+  effect(() => {
+    a();
+    b();
+    untracked(() => runs.update((n) => n + 1));
+  });
+  const write = () => {
+    a.update((n) => n + 1);
+    b.update((n) => n + 1);
+  };
+  return (
+    <View>
+      <Pick value={1} onChange={write} />
+      <Text>{`runs ${runs()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+const PAIR_UPDATE: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  n.set(1);
+  // A call of the pair's methods comes after the props of the update: it
+  // sees what their effect wrote.
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={n()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// The props one element update changes from JS are set together, so an
+/// effect reading two of them runs once for the update and never sees one
+/// new and one old; a call of the component's methods after them still
+/// sees what the effect wrote.
+#[test]
+fn a_components_props_from_one_update_apply_in_one_batch() {
+    let (_engine, rx) = start(PAIR_UPDATE);
+    let mut batches = until(&rx, |b| shows(b, "method (0,0)(1,1)"));
+    batches.extend(settle(&rx));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"pair (0,0)(1,1)".to_owned()),
+        "the effect ran once for the update: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("(1,0)") || t.contains("(0,1)")),
+        "the effect saw a mix of old and new: {texts:?}"
+    );
+    assert!(
+        texts.contains(&"method (0,0)(1,1)".to_owned()),
+        "the method came after the effect: {texts:?}"
+    );
+}
+
+const PAIR_TWO_WRITES: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  await Promise.resolve();
+  n.set(1);
+  n.set(2);
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={0} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// Two writes of one prop, one after the other, each reach the component:
+/// the props set together are different ones.
+#[test]
+fn two_writes_of_one_prop_each_reach_the_component() {
+    let (_engine, rx) = start(PAIR_TWO_WRITES);
+    let mut batches = until(&rx, |b| shows(b, "method (0,0)(1,0)(2,0)"));
+    batches.extend(settle(&rx));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"method (0,0)(1,0)(2,0)".to_owned()),
+        "the effect saw 1 and then 2: {texts:?}"
+    );
+}
+
+const PAIR_TWO_UPDATES: &str = r#"import { batch, mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const m = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  await Promise.resolve();
+  m.set(1);
+  batch(() => {
+    n.set(2);
+    m.set(2);
+  });
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={m()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// The props of two element updates are two batches, though the second
+/// update starts with a prop the first did not set: the component never
+/// sees the new `a` with the `b` of the update before.
+#[test]
+fn the_props_of_two_updates_are_never_one_batch() {
+    let (_engine, rx) = start(PAIR_TWO_UPDATES);
+    let mut batches = until(&rx, |b| shows(b, "method (0,0)(0,1)(2,2)"));
+    batches.extend(settle(&rx));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"method (0,0)(0,1)(2,2)".to_owned()),
+        "the effect saw the second update whole: {texts:?}"
+    );
+}
+
+/// A Rust component's event handler runs in one handler batch, as a
+/// view's listener does: the effect that reads both signals it writes
+/// runs once after it, not once per write (#6525).
+#[test]
+fn a_components_event_handler_runs_in_one_batch() {
+    let (engine, rx) = start(BATCHED_PICK);
+    let first = until(&rx, |b| shows(b, "runs 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let after = until(&rx, |b| shows(b, "runs 2") || shows(b, "runs 3"));
+    assert!(
+        after.iter().any(|b| shows(b, "runs 2")),
+        "the effect ran after the handler"
+    );
+    // Anything the press still sends.
+    let rest = settle(&rx);
+    assert!(
+        !after.iter().chain(&rest).any(|b| shows(b, "runs 3")),
+        "the effect ran once for both writes"
+    );
+}
+
+const THROWING_PICK: &str = r#"import { mount } from "nsh";
+import { Pick } from "test/ui";
+
+mount(() => <Pick value={1} onChange={() => { throw new Error("pick-threw-6525"); }} />);
+"#;
+
+/// What a Rust component's event handler throws is reported as the app's
+/// uncaught exception, with its message.
+#[test]
+fn a_components_event_handler_error_is_reported() {
+    crate::logs::capture();
+    let (engine, rx) = start(THROWING_PICK);
+    let first = until(&rx, |b| shows(b, "pick 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while crate::logs::lines_containing("pick-threw-6525").is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let logged = crate::logs::lines_containing("pick-threw-6525");
+    assert!(
+        logged.iter().any(|l| l.contains("uncaught exception")),
+        "{logged:?}"
+    );
+}
+
 const LAZY_SHEET: &str = r#"import { mount, signal, untracked, Text } from "nsh";
 import { Sheet } from "test/ui";
 
@@ -465,7 +777,11 @@ fn a_sheet_makes_its_content_when_it_opens() {
 /// The status bar configs the app sends, until there are `count`.
 fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, bool)> {
     let mut configs = Vec::new();
-    until(rx, |batch| {
+    while configs.len() < count {
+        // As long as `until` waits: a busy machine makes a batch late.
+        let Ok(batch) = rx.recv_timeout(Duration::from_secs(10)) else {
+            break;
+        };
         for item in &batch.items {
             if let MountItem::Command {
                 id: ROOT_ID,
@@ -475,8 +791,7 @@ fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, 
                 configs.push((c.style, c.hidden));
             }
         }
-        configs.len() >= count
-    });
+    }
     configs
 }
 
@@ -2063,6 +2378,194 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
     assert_eq!(asked.expect("a pick").max_size, Some(4));
 }
 
+const FILE_DIALOG_APP: &str = r#"import { mount, signal, Text } from "nsh";
+import { FileDialog } from "nsh/desktop";
+import { readdir, readFile, writeFile } from "fs/promises";
+
+const shown = signal("");
+setTimeout(async () => {
+  const out: string[] = [];
+  const before = await readdir(globalThis.FOLDER).then(() => "read", (e) => e.code);
+  out.push(`before:${before}`);
+  const cancelled = await FileDialog.openFolder();
+  out.push(`cancelled:${cancelled}`);
+  const empty = await FileDialog.openFolder();
+  out.push(`empty:${empty ? (await readdir(empty)).length : "null"}`);
+  const folder = await FileDialog.openFolder();
+  const names = folder ? await readdir(folder) : [];
+  const deep = folder ? await readFile(`${folder}/sub/deep.txt`, "utf8") : "";
+  out.push(`big:${names.length}:${deep}`);
+  const outside = await readFile(`${folder}/../secret.txt`, "utf8").then(() => "read", (e) => e.code);
+  out.push(`outside:${outside}`);
+  const pickedFiles = await FileDialog.openFiles();
+  const fileContents = await Promise.all(pickedFiles.map((p) => readFile(p, "utf8")));
+  out.push(`files:${fileContents.join(",")}`);
+  const savedCancelled = await FileDialog.saveFile({ fileName: "Export.md" });
+  out.push(`saveCancel:${savedCancelled}`);
+  const savePath = await FileDialog.saveFile({ fileName: "Export.md" });
+  if (savePath) {
+    await writeFile(savePath, "saved-content");
+    const roundTrip = await readFile(savePath, "utf8");
+    out.push(`saved:${roundTrip}`);
+    const siblingWrite = await writeFile(`${savePath}.other`, "no").then(() => "wrote", (e) => e.code);
+    out.push(`sibling:${siblingWrite}`);
+  }
+  const refused = await FileDialog.openFile({ filters: [{ name: "None", extensions: [] }] }).catch((e) => e.name);
+  const relative = await FileDialog.openFolder({ directory: "docs" }).catch((e) => e.name);
+  out.push(`${refused} ${relative}`);
+  shown.set(out.join(" "));
+}, 0);
+
+mount(() => <Text>{shown()}</Text>);
+"#;
+
+/// `FileDialog` on a desktop: `openFolder` returns `null` when cancelled,
+/// grants read access below a picked folder (empty or large) while keeping
+/// siblings out of reach; `openFiles` grants exact file reads; `saveFile`
+/// grants exact write + read access to the chosen destination path while
+/// keeping sibling writes out of reach.
+#[test]
+fn file_dialog_grants_picked_and_saved_paths() {
+    let dir = std::env::temp_dir().join(format!("nsh-file-dialog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let empty = dir.join("empty");
+    let big = dir.join("big");
+    let save_dir = dir.join("export");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(big.join("sub")).unwrap();
+    std::fs::create_dir_all(&save_dir).unwrap();
+    for i in 0..500 {
+        std::fs::write(big.join(format!("f{i}.txt")), "x").unwrap();
+    }
+    std::fs::write(big.join("sub/deep.txt"), "deep").unwrap();
+    std::fs::write(dir.join("secret.txt"), "no").unwrap();
+    let note_a = dir.join("a.txt");
+    let note_b = dir.join("b.txt");
+    std::fs::write(&note_a, "alpha").unwrap();
+    std::fs::write(&note_b, "beta").unwrap();
+    let save_target = save_dir.join("Export.md");
+    let app = FILE_DIALOG_APP.replace(
+        "globalThis.FOLDER",
+        &format!("{:?}", big.display().to_string()),
+    );
+    let (engine, rx) = start_with(
+        &app,
+        Environment {
+            os: nsh_engine::Os::Linux,
+            file_requests: true,
+            ..Environment::default()
+        },
+        Some(r#"{ "picker": true }"#),
+        None,
+    );
+    let control = engine.control();
+    let mut answers = vec![
+        vec![],
+        vec![empty.clone()],
+        vec![big.clone()],
+        vec![note_a.clone(), note_b.clone()],
+        vec![],
+        vec![save_target.clone()],
+    ]
+    .into_iter();
+    let mut open_requests = Vec::new();
+    let mut save_requests = 0usize;
+    let wanted = "before:ERR_ACCESS_DENIED cancelled:null empty:0 big:501:deep outside:ERR_ACCESS_DENIED files:alpha,beta saveCancel:null saved:saved-content sibling:ERR_ACCESS_DENIED RangeError TypeError";
+    let batches = until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::FileRequest { id, request },
+            } = item
+            {
+                match request.as_ref() {
+                    nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
+                        open_requests.push((dialog.kind, dialog.multiple));
+                    }
+                    nsh_core::file_dialog::FileRequest::SaveDialog(_) => {
+                        save_requests += 1;
+                    }
+                    _ => {}
+                }
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::FileRequest,
+                    EventPayload::file_answer(*id, answers.next().unwrap_or_default()),
+                );
+            }
+        }
+        shows(batch, wanted)
+    });
+    assert!(batches.iter().any(|b| shows(b, wanted)), "{batches:?}");
+    assert_eq!(
+        open_requests,
+        [
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Files, true),
+        ]
+    );
+    assert_eq!(save_requests, 2);
+    assert_eq!(
+        std::fs::read_to_string(&save_target).unwrap(),
+        "saved-content"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `FileDialog` is desktop-only: iOS, Android and the web reject every
+/// method at once without asking the platform.
+#[test]
+fn file_dialog_is_desktop_only() {
+    const APP: &str = r#"import { mount, signal, Text } from "nsh";
+import { FileDialog } from "nsh/desktop";
+const shown = signal("");
+setTimeout(async () => {
+  const results = await Promise.all([
+    FileDialog.openFile().then(() => "ok", (e) => e.code),
+    FileDialog.openFiles().then(() => "ok", (e) => e.code),
+    FileDialog.openFolder().then(() => "ok", (e) => e.code),
+    FileDialog.openFolders().then(() => "ok", (e) => e.code),
+    FileDialog.saveFile().then(() => "ok", (e) => e.code),
+  ]);
+  shown.set(results.join(" "));
+}, 0);
+mount(() => <Text>{shown()}</Text>);
+"#;
+    let wanted = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    for os in [
+        nsh_engine::Os::Ios,
+        nsh_engine::Os::Android,
+        nsh_engine::Os::Web,
+    ] {
+        let (_engine, rx) = start_in(
+            APP,
+            Environment {
+                os,
+                file_requests: os != nsh_engine::Os::Web,
+                ..Environment::default()
+            },
+        );
+        let batches = until(&rx, |batch| {
+            for item in &batch.items {
+                if let MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::FileRequest { .. },
+                } = item
+                {
+                    panic!("{os:?}: FileDialog must not send FileRequest off desktops");
+                }
+            }
+            shows(batch, wanted)
+        });
+        assert!(
+            batches.iter().any(|b| shows(b, wanted)),
+            "{os:?} {batches:?}"
+        );
+    }
+}
+
 const PASTE_LIMIT: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
@@ -2341,11 +2844,20 @@ type Route = { name: string };
 const nav = createNavStack<Route>([{ name: "home" }]);
 const home = signal<"auto" | "dark">("dark");
 const open = signal(false);
-setTimeout(() => nav.push({ name: "detail" }), 30);
-setTimeout(() => home.set("auto"), 50);
-setTimeout(() => open.set(true), 70);
-setTimeout(() => open.set(false), 100);
-setTimeout(() => nav.pop(), 130);
+// Each step waits for the one before it: timers of their own come due
+// together on a busy machine and run in one turn.
+const steps = [
+  () => nav.push({ name: "detail" }),
+  () => home.set("auto"),
+  () => open.set(true),
+  () => open.set(false),
+  () => nav.pop(),
+];
+const next = () => {
+  steps.shift()?.();
+  if (steps.length) setTimeout(next, 30);
+};
+setTimeout(next, 30);
 
 mount(() => (
   <View style={{ flex: 1 }}>
@@ -2370,8 +2882,10 @@ const STATUS_BAR_DEFAULT: &str = r##"import { signal, mount, View } from "nsh";
 import { Dialog } from "nsh/base";
 
 const open = signal(false);
-setTimeout(() => open.set(true), 30);
-setTimeout(() => open.set(false), 60);
+setTimeout(() => {
+  open.set(true);
+  setTimeout(() => open.set(false), 30);
+}, 30);
 
 mount(() => (
   <View>
@@ -2593,6 +3107,52 @@ fn the_accent_color_is_the_shade_of_the_appearance_shown() {
     let (_engine, rx) = start_with(ACCENT, Environment::default(), None, None);
     let none = until(&rx, |b| shows(b, "accent null"));
     assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
+}
+
+const RUST_APPEARANCE: &str = r#"import { accentColor, colorScheme, mount, Text, View } from "nsh";
+import { ThemeToggle } from "test/ui";
+
+mount(() => (
+  <View>
+    <ThemeToggle />
+    <Text>{`js ${colorScheme()} ${accentColor()}`}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn rust_set_color_scheme_updates_js_color_scheme_and_accent() {
+    let accent = Environment {
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        accent_color: Some(nsh_core::element::AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+        ..Environment::default()
+    };
+    let (engine, rx) = start_with(RUST_APPEARANCE, accent, None, None);
+    let first = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    let toggle = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("ThemeToggle button");
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_light = until(&rx, |b| shows(b, "js light #005FB8"));
+    assert!(
+        after_light.iter().any(|b| shows(b, "js light #005FB8")),
+        "{after_light:?}"
+    );
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_dark = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    assert!(
+        after_dark.iter().any(|b| shows(b, "js dark #60CDFF")),
+        "{after_dark:?}"
+    );
 }
 
 const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
@@ -3030,13 +3590,110 @@ fn menus_reach_the_platform_and_call_back() {
 
     // On a phone, nothing is sent.
     let (_engine, rx) = start(MENU);
-    let batches = until(&rx, |batch| shows(batch, "none"));
+    let batches = settle(&rx);
     assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
         i,
         MountItem::Command {
             command: Command::Desktop(_),
             ..
         }
+    )));
+}
+
+const DOCK_MENU: &str = r#"import { mount, signal, Text } from "nsh";
+import { Menu, Window } from "nsh/desktop";
+
+const chosen = signal("none");
+Menu.setDockMenu([
+  { label: "New Window", onSelect: () => chosen.set("new window") },
+  false,
+  { label: "Clear", onSelect: () => (Menu.setDockMenu(null), chosen.set("cleared")) },
+]);
+
+mount(() => <Window id="main"><Text>{chosen()}</Text></Window>);
+"#;
+
+/// `Menu.setDockMenu` reaches macOS as items with ids, whose choice calls
+/// their function; `null` removes it; the other platforms get nothing.
+#[test]
+fn dock_menu_reaches_macos_and_calls_back() {
+    use nsh_core::desktop::{DesktopCommand, MenuItem};
+
+    let (engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+    );
+    let mut menu = None;
+    until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Desktop(command),
+            } = item
+                && let DesktopCommand::SetDockMenu(Some(items)) = &**command
+            {
+                menu = Some(items.clone());
+            }
+        }
+        shows(batch, "none")
+    });
+    let menu = menu.expect("the Dock menu");
+    let ids: Vec<(String, u32)> = menu
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Action(a) => Some((a.label.clone(), a.id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+        ["New Window", "Clear"],
+        "{menu:?}"
+    );
+    assert!(ids.iter().all(|(_, id)| *id != 0));
+    let control = engine.control();
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[0].1 as f64))]),
+    );
+    assert!(
+        until(&rx, |batch| shows(batch, "new window"))
+            .iter()
+            .any(|b| shows(b, "new window"))
+    );
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[1].1 as f64))]),
+    );
+    let batches = until(&rx, |batch| shows(batch, "cleared"));
+    assert!(batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(None))
+    )));
+
+    // Windows has no Dock menu: nothing is sent.
+    let (_engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let batches = until(&rx, |batch| shows(batch, "none"));
+    assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(_))
     )));
 }
 
@@ -3048,6 +3705,13 @@ const add = (entry) => log.set([...log(), entry]);
 const where = ({ bounds }) =>
   bounds === null ? "null" : `${bounds.origin.x},${bounds.origin.y} ${bounds.size.width}x${bounds.size.height}`;
 Tray.set({
+  menu: [{ label: "Loading" }],
+  onMenuOpen: (...args) => {
+    if (args.length !== 0) throw new Error("expected no arguments");
+    Tray.set(mail);
+  },
+});
+const mail = {
   tooltip: "Mail",
   menu: [{ label: "Open", onSelect: (...args) => add(`open ${args.length}`) }],
   onClick: (event) => {
@@ -3060,7 +3724,7 @@ Tray.set({
       });
     }
   },
-});
+};
 
 mount(() => <Window id="main"><Text>{log().join(" | ") || "none"}</Text></Window>);
 "#;
@@ -3131,9 +3795,22 @@ fn tray_clicks_report_the_icons_bounds() {
     );
 
     let set = trays(&wait("none"));
-    let [Some(first)] = &set[..] else {
+    let [Some(initial)] = &set[..] else {
         panic!("one tray: {set:?}");
     };
+    assert_ne!(initial.menu_open, 0);
+    // The popup continuation must see the tray installed by the hook,
+    // even when that is the only command and no view changed.
+    let (tx, ready) = std::sync::mpsc::channel();
+    assert!(control.prepare_tray_menu(initial.menu_open, move || tx.send(()).unwrap()));
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let updated = trays(&rx.try_iter().collect::<Vec<_>>());
+    let [Some(first)] = &updated[..] else {
+        panic!("updated tray before popup: {updated:?}");
+    };
+    assert_eq!(first.menu_open, 0);
     assert_ne!(first.click, 0);
     click(first.click, Some(frame));
     wait("1200,0 30x24");
@@ -3656,6 +4333,7 @@ fn persian_data_writes_its_own_digits() {
         locale: nsh_engine::Locale::parse("fa-IR"),
         font_scale: None,
         font_weight_offset: None,
+        ui_scale: None,
     }
     .apply(&mut environment);
     engine.control().set_environment(environment);
@@ -4012,7 +4690,7 @@ mount(App);"#;
         rx.recv_timeout(Duration::from_secs(5))
             .expect("first frame"),
     ];
-    batches.extend(until(&rx, |b| shows(b, "Pinned")));
+    batches.extend(settle(&rx));
     let (ctrl_id, initial_controls) = latest_controls(&batches, "ctrl");
     let (panel_id, _) = latest_controls(&batches, "panel");
     assert_eq!(initial_controls, vec![panel_id]);
@@ -4084,7 +4762,7 @@ mount(App);"#;
         rx.recv_timeout(Duration::from_secs(5))
             .expect("first frame"),
     ];
-    batches.extend(until(&rx, |b| shows(b, "Shown")));
+    batches.extend(settle(&rx));
     let (ctrl_id, initial_controls) = latest_controls(&batches, "ctrl");
     let (body_id, _) = latest_controls(&batches, "dialog-body");
     assert_eq!(initial_controls, vec![body_id]);
@@ -7433,13 +8111,285 @@ fn a_calendars_js_matcher_is_asked_once_per_date() {
     engine
         .control()
         .dispatch_event(previous, EventKind::Press, EventPayload::None);
-    let back = until(&rx, |_| false);
+    let back = settle(&rx);
     assert!(!back.is_empty(), "the months turned back");
     assert_eq!(
         asked(&back),
         Vec::<String>::new(),
         "a turn back asks nothing"
     );
+}
+
+const BASE_EDITOR_LINE_NUMBERS: &str = r##"import { computed, mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+
+let asked = 0;
+const names = ["north", "east", "south"];
+
+function App() {
+  const caret = signal(0);
+  const count = signal(0);
+  const text = signal("one\ntwo\nthree");
+  const numbers = computed(() => {
+    const at = caret();
+    return (line: number) => (line === at ? "here" : names[line]);
+  });
+  const long = (line: number) => {
+    asked += 1;
+    return `no. ${line}`;
+  };
+  return (
+    <View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor value={text()} lineNumbers={numbers()} style={{ flex: 1 }} />
+      </View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor value={text()} lineNumbers={(line) => (line === 2 ? "a wide text" : `${"ab"[line]}.`)} style={{ flex: 1 }} />
+      </View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor defaultValue={"line\n".repeat(9999)} lineNumbers={long} style={{ flex: 1 }} />
+      </View>
+      <View testID="move" onPress={() => caret.set(2)} />
+      <View testID="shorten" onPress={() => text.set("one\ntwo")} />
+      <View testID="count" onPress={() => count.set(asked)} />
+      <Text>{`Asked: ${count()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"##;
+
+/// `Editor`'s JS `lineNumbers` function gives the texts of the lines in and
+/// around the view, not of each line. A function a `computed` makes again
+/// as the caret moves is asked again, its texts replacing the last one's,
+/// and a line that goes no longer holds the gutter wide.
+#[test]
+fn an_editors_js_line_numbers_show_and_follow_a_new_function() {
+    let (engine, rx) = start(BASE_EDITOR_LINE_NUMBERS);
+    let press = |id| {
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+    };
+    // The gutter's texts, whichever batch each came in.
+    let texts = |batches: &[MountBatch]| {
+        let mut texts = std::collections::HashMap::new();
+        for item in batches.iter().flat_map(|b| b.items.iter()) {
+            match item {
+                MountItem::Text { id, text, .. } => {
+                    texts.insert(*id, text.text.to_string());
+                }
+                MountItem::Delete { id, .. } => {
+                    texts.remove(id);
+                }
+                _ => {}
+            }
+        }
+        texts
+    };
+    let named = |batches: &[MountBatch]| {
+        let mut texts: Vec<String> = texts(batches).into_values().collect();
+        texts.retain(|t| ["here", "north", "east", "south"].contains(&t.as_str()));
+        texts.sort();
+        texts
+    };
+    let mut all = until(&rx, |b| shows(b, "no. 2"));
+    all.extend(settle(&rx));
+    assert_eq!(named(&all), ["east", "here", "south"]);
+    press(test_view(&all, "move"));
+    all.extend(until(&rx, |b| shows(b, "north")));
+    all.extend(settle(&rx));
+    assert_eq!(named(&all), ["east", "here", "north"]);
+
+    let width = |batches: &[MountBatch], text: &str| {
+        let texts = texts(batches);
+        let id = texts.iter().find(|(_, t)| *t == text).expect(text).0;
+        frame_of(batches, *id).expect("a frame").size.width
+    };
+    let wide = width(&all, "a.");
+    press(test_view(&all, "shorten"));
+    all.extend(settle(&rx));
+    let narrow = width(&all, "a.");
+    assert!(narrow < wide / 3.0, "{narrow:?} of {wide:?}");
+
+    press(test_view(&all, "count"));
+    let counted = settle(&rx);
+    let asked = texts(&counted)
+        .into_values()
+        .find_map(|t| t.strip_prefix("Asked: ")?.parse::<u32>().ok())
+        .expect("a count");
+    assert!((1..300).contains(&asked), "asked {asked} times");
+}
+
+const BASE_EDITOR_RELATIVE_LINE_NUMBERS: &str = r##"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+
+let asked = 0;
+
+function App() {
+  const caret = signal(0);
+  const other = signal(0);
+  const count = signal(0);
+  const shown = signal(true);
+  const relative = (at: number) => (line: number) => {
+    asked += 1;
+    return line === at ? `at ${line}` : `${Math.abs(line - at)} off`;
+  };
+  return (
+    <View>
+      <If when={shown()}>
+        <View style={{ width: 400, height: 200 }}>
+          <Editor value={"one\ntwo\nthree\nfour"} lineNumbers={relative(caret())} style={{ flex: 1 }} />
+        </View>
+      </If>
+      <View testID="move" onPress={() => caret.update((at) => at + 1)} />
+      <View testID="other" onPress={() => other.update((n) => n + 1)} />
+      <View testID="hide" onPress={() => shown.set(false)} />
+      <View testID="count" onPress={() => count.set(asked)} />
+      <Text>{`Asked: ${count()}`}</Text>
+      <Text>{`Other: ${other()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"##;
+
+/// A TSX `lineNumbers` made from a signal is another function as it changes,
+/// asked once about each line; not for another signal, nor once the editor
+/// is gone.
+#[test]
+fn an_editors_js_line_numbers_made_from_a_signal_follow_it() {
+    let (engine, rx) = start(BASE_EDITOR_RELATIVE_LINE_NUMBERS);
+    let mut all = until(&rx, |b| shows(b, "at 0") && shows(b, "3 off"));
+    all.extend(settle(&rx));
+    let press = |all: &mut Vec<MountBatch>, name: &str| {
+        let id = test_view(all, name);
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        let before = all.len();
+        all.extend(settle(&rx));
+        let mut texts: Vec<String> = all[before..]
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect();
+        texts.sort();
+        texts
+    };
+    let asked = |all: &mut Vec<MountBatch>| {
+        press(all, "count")
+            .iter()
+            .find_map(|t| t.strip_prefix("Asked: ")?.parse::<u32>().ok())
+    };
+    assert_eq!(asked(&mut all), Some(4), "each line once");
+    // Lines 0, 1 and 3 have other texts; line 2 is one off again, not two.
+    let moved = press(&mut all, "move");
+    assert_eq!(moved, ["1 off", "1 off", "2 off", "at 1"]);
+    assert_eq!(asked(&mut all), Some(8), "each line once more");
+    let moved = press(&mut all, "move");
+    assert_eq!(moved, ["1 off", "1 off", "2 off", "at 2"]);
+    assert_eq!(asked(&mut all), Some(12));
+    assert_eq!(press(&mut all, "other"), ["Other: 1"]);
+    assert_eq!(asked(&mut all), None, "the count is as it was");
+    press(&mut all, "hide");
+    press(&mut all, "move");
+    assert_eq!(
+        asked(&mut all),
+        None,
+        "nobody asks for an editor that is gone"
+    );
+}
+
+/// Another line count or another function has texts to come, which a JS
+/// function gives a turn later: the gutter does not narrow for the batch
+/// between, moving the text left and back.
+#[test]
+fn an_editors_gutter_waits_for_the_js_line_numbers_to_narrow() {
+    let (engine, rx) = start(
+        r#"import { mount, signal, View } from "nsh";
+import { Editor } from "nsh/base";
+
+const text = signal("one\n".repeat(9998) + "end");
+const mark = signal("-");
+const numbers = (mark: string) => (line: number) => `${line + 1}${mark}`;
+
+mount(() => (
+  <View>
+    <View style={{ width: 400, height: 100 }}>
+      <Editor value={text()} lineNumbers={numbers(mark())} style={{ flex: 1 }} />
+    </View>
+    <View testID="add" onPress={() => text.set("one\n".repeat(9999) + "end")} />
+    <View testID="mark" onPress={() => mark.set("+")} />
+    <View testID="cut" onPress={() => text.set("one\ntwo")} />
+  </View>
+));
+"#,
+    );
+    let mut all = until(&rx, |b| shows(b, "1-"));
+    all.extend(settle(&rx));
+    let first = all
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .filter_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text.as_str() == "1-" => Some(*id),
+            _ => None,
+        })
+        .next_back()
+        .expect("the first line's number");
+    let wide = frame_of(&all, first).expect("a frame").size.width;
+    // The widths the first line's number has after a press, batch by batch.
+    let widths = |name: &str| -> Vec<f32> {
+        engine.control().dispatch_event(
+            test_view(&all, name),
+            EventKind::Press,
+            EventPayload::None,
+        );
+        let batches = settle(&rx);
+        let widths = batches
+            .iter()
+            .filter_map(|b| frame_of(std::slice::from_ref(b), first));
+        widths.map(|frame| frame.size.width.0).collect()
+    };
+    // 9 999 lines and then 10 000: a character more, and never less.
+    let added = widths("add");
+    assert!(!added.is_empty(), "the gutter widens");
+    assert!(added.iter().all(|w| *w > wide.0), "{added:?} from {wide:?}");
+    assert_eq!(widths("mark"), Vec::<f32>::new(), "as wide as before");
+    let cut = widths("cut");
+    assert!(cut.last().is_some_and(|w| *w < wide.0 / 1.5), "{cut:?}");
+    assert_eq!(cut.len(), 1, "narrower at once, not in steps");
+}
+
+/// A line the function throws for has no text, and the log says why.
+#[test]
+fn an_editors_js_line_numbers_that_throw_are_logged() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, View } from "nsh";
+import { Editor } from "nsh/base";
+
+function numbers(line: number) {
+  if (line === 1) throw new Error("no second line");
+  return `no. ${line}`;
+}
+
+mount(() => (
+  <View style={{ width: 400, height: 100 }}>
+    <Editor defaultValue={"one\ntwo\nthree"} lineNumbers={numbers} style={{ flex: 1 }} />
+  </View>
+));
+"#,
+    );
+    until(&rx, |b| shows(b, "no. 0") && shows(b, "no. 2"));
+    let logged = crate::logs::wait_for("no second line");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("line 1"), "{logged:?}");
 }
 
 const BASE_SELECT_DESKTOP: &str = r##"import { mount, Text, View } from "nsh";
@@ -7485,7 +8435,7 @@ fn a_base_select_on_a_desktop_places_its_popup_at_the_apps_trigger() {
         },
     );
     let mut all = until(&rx, |b| shows(b, "Apple"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let trigger = test_view(&all, "trigger");
     let role_of = |id: u32| {
         all.iter()
@@ -9001,7 +9951,7 @@ fn base_plot_moves_natively_with_its_motion() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_MOTION, environment);
     let mut batches = until(&rx, |b| shows(b, "hover null"));
-    batches.extend(until(&rx, |_| false));
+    batches.extend(settle(&rx));
     assert!(!timings(&batches).contains(&(1.0, 300.0)));
     assert!(
         plot_drawings(&batches)
@@ -9065,7 +10015,7 @@ fn base_plot_marks_have_parts_of_their_own_and_the_tooltip_stays_inside() {
             .iter()
             .any(|op| matches!(op, CanvasOp::FillStyle(Paint::Gradient(_))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
 
     // The area's background: the gradient from its highest point (25) to
     // its baseline (100), filling its shape; the canvas's view draws no
@@ -9200,7 +10150,7 @@ fn base_plot_marks_have_parts_of_their_own_and_the_tooltip_stays_inside() {
     // inside the right edge (140 + 60), its offset below the top.
     hover(190.0, 10.0);
     all.extend(until(&rx, |b| shows(b, "hover 2 top")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let (at, size, moved) = placed(&all);
     near(at, (0.0, 8.0));
     near(size, (60.0, 20.0));
@@ -9214,14 +10164,14 @@ fn base_plot_marks_have_parts_of_their_own_and_the_tooltip_stays_inside() {
         .dispatch_event(pointer, EventKind::Press, EventPayload::None);
     all.extend(until(&rx, |b| shows(b, "hover 2 pointer")));
     hover(190.0, 80.0);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let (at, _, moved) = placed(&all);
     near(at, (-68.0, -28.0));
     near(moved, (200.0, 80.0));
     // In the upper left: right of the cross line, below the pointer.
     hover(10.0, 10.0);
     all.extend(until(&rx, |b| shows(b, "hover 0 pointer")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let (at, _, moved) = placed(&all);
     near(at, (8.0, 8.0));
     near(moved, (0.0, 10.0));
@@ -9333,7 +10283,7 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
         d.ops
             .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x0000_ffff))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawings = plot_drawings(&all);
     // The ring and the gauge (made with the plot), and the slices (made
     // once the rows' values are read), in the order of their rows.
@@ -9467,13 +10417,13 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
     let over = until(&rx, |b| shows(b, "hover 0"));
     assert!(plot_drawings(&over).is_empty(), "no slice drawn again");
     all.extend(over);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     is(shown(&all, *s0), (1.0, 56.0));
     is(shown(&all, *s1), (0.6, 50.0));
     // Lower left: the last row's.
     hover(70.0, 70.0);
     all.extend(until(&rx, |b| shows(b, "hover 3")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     is(shown(&all, *s0), (0.6, 50.0));
     is(shown(&all, *s3), (1.0, 56.0));
     // In the hole: none; back on a slice; outside the ring: none.
@@ -9483,7 +10433,7 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
     all.extend(until(&rx, |b| shows(b, "hover 0")));
     hover(195.0, 5.0);
     all.extend(until(&rx, |b| shows(b, "hover null")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     // Gone: every slice whole again.
     is(shown(&all, *s0), (1.0, 50.0));
     is(shown(&all, *s3), (1.0, 50.0));
@@ -9557,7 +10507,7 @@ fn base_plot_pie_sweeps_in_and_lifts_on_the_pointer_spring() {
         )),
     );
     let mut over = until(&rx, |b| shows(b, "hover 1"));
-    over.extend(until(&rx, |_| false));
+    over.extend(settle(&rx));
     assert!(over.iter().flat_map(|b| b.items.iter()).any(|i| matches!(
         i,
         MountItem::Animation(AnimationOp::Start {
@@ -9573,7 +10523,7 @@ fn base_plot_pie_sweeps_in_and_lifts_on_the_pointer_spring() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_PIE_MOTION, environment);
     let mut all = until(&rx, |b| shows(b, "hover null"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawings = plot_drawings(&all);
     assert_eq!(drawings.len(), 2);
     assert!(drawings.iter().all(|(_, d)| {
@@ -9635,7 +10585,7 @@ fn base_plot_pie_radii_move_with_the_update_motion() {
 
     let (_engine, rx) = start(BASE_PLOT_PIE_UPDATE);
     let mut all = until(&rx, |b| shows(b, "pie"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(all.iter().any(updates), "the hole closes over the update");
     let switched = all.iter().position(|b| shows(b, "pie")).unwrap();
     let edges = inner_edges(&all[switched..]);
@@ -9660,7 +10610,7 @@ fn base_plot_pie_radii_move_with_the_update_motion() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_PIE_UPDATE, environment);
     let mut all = until(&rx, |b| shows(b, "pie"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!all.iter().any(updates));
     let switched = all.iter().position(|b| shows(b, "pie")).unwrap();
     let edges = inner_edges(&all[switched..]);
@@ -9696,7 +10646,7 @@ fn base_plot_arc_corners_are_rounded_and_clamped() {
     use std::f32::consts::{FRAC_PI_2, PI};
     let (_engine, rx) = start(BASE_PLOT_ARC_CORNERS);
     let mut all = until(&rx, |b| shows(b, "ready"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawings = plot_drawings(&all);
     let arcs: Vec<Vec<DrawnArc>> = drawings.iter().map(|(_, d)| drawn_arcs(&d.ops)).collect();
     let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
@@ -9820,7 +10770,7 @@ fn base_plot_sankey_layout() {
         d.ops
             .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x0000_ffff))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let clipped =
         |d: &nsh_core::canvas::Drawing| d.ops.iter().any(|op| matches!(op, CanvasOp::Clip(..)));
     let raw = plot_canvases(&all);
@@ -10002,7 +10952,7 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
     let (engine, rx) = start_in(BASE_PLOT_SANKEY_HOVER, environment);
     // The labels' texts come a turn after the rows and the links.
     let mut all = until(&rx, |b| shows(b, "v12"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let id_of = |text: &str| {
         all.iter()
             .find_map(|b| text_ids(b, text))
@@ -10087,12 +11037,12 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
     let over = until(&rx, |b| shows(b, "hover 0"));
     assert!(plot_drawings(&over).is_empty(), "nothing drawn again");
     all.extend(over);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(near(opacity(&all, to_b), 1.0) && near(opacity(&all, to_c), 1.0));
     // Over `b`: the link to `c` fades by half.
     hover(195.0, 30.0);
     all.extend(until(&rx, |b| shows(b, "hover 1")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(near(opacity(&all, to_b), 1.0), "{}", opacity(&all, to_b));
     assert!(near(opacity(&all, to_c), 0.5), "{}", opacity(&all, to_c));
     // Over a ribbon, between the nodes: none.
@@ -10103,7 +11053,7 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
         EventKind::MouseLeave,
         EventPayload::Mouse(nsh_core::MouseEvent::default()),
     );
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
 
     // The keys step through the nodes in the rows' order.
     let keymap = |all: &[MountBatch]| -> Option<std::sync::Arc<Keymap>> {
@@ -10140,7 +11090,7 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
     all.extend(until(&rx, |b| shows(b, "hover 1")));
     press(&all, "end");
     all.extend(until(&rx, |b| shows(b, "hover 2")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     press(&all, "escape");
     all.extend(until(&rx, |b| shows(b, "hover null")));
 }
@@ -10222,12 +11172,12 @@ fn base_plot_sankey_moves_to_new_flows() {
         moved.recv_timeout(Duration::from_secs(10)).unwrap();
     };
     advance(20);
-    let mut all = until(&rx, |_| false);
+    let mut all = settle(&rx);
     assert!(!all.iter().any(|b| shows(b, "late")), "not switched yet");
     advance(40);
     all.extend(until(&rx, |b| shows(b, "late")));
     advance(300);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(all.iter().any(updates), "the flows move over the update");
     let switched = all.iter().position(|b| shows(b, "late")).unwrap();
     let before = plot_drawings(&all[..switched]);
@@ -10312,7 +11262,7 @@ fn base_plot_sankey_moves_to_new_flows() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_SANKEY_UPDATE, environment);
     let mut all = until(&rx, |b| shows(b, "late"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!all.iter().any(updates));
 }
 
@@ -10393,7 +11343,7 @@ fn base_plot_sankey_moves_on_from_where_it_is_drawn() {
             .collect(),
     );
     let answered = all.len();
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     // From there, not from the first move's target (32, 72 tall), to the
     // last flows' 68, 36 tall.
     let c = plot_drawings(&all[answered..])
@@ -10520,7 +11470,7 @@ fn base_plot_arc_and_pie_angles_move_with_the_update_motion() {
 
     let (_engine, rx) = start(BASE_PLOT_ARC_TWEEN);
     let mut all = until(&rx, |b| shows(b, "late"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(all.iter().any(updates), "the angles move over the update");
     let switched = all.iter().position(|b| shows(b, "late")).unwrap();
     let arc = rim_ends(&all[switched..], 40.0 + 10.0);
@@ -10550,7 +11500,7 @@ fn base_plot_arc_and_pie_angles_move_with_the_update_motion() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_ARC_TWEEN, environment);
     let mut all = until(&rx, |b| shows(b, "late"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!all.iter().any(updates));
     let arc = rim_ends(&all, 50.0);
     assert!(
@@ -10653,7 +11603,7 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
             .count()
             >= 3
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert_eq!(plot_bleeds(&all), [8.0; 3]);
     // The marks by their paint: the grid's green stroke, the closed
     // line's red fill, and the smooth line.
@@ -10771,7 +11721,7 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
     // point there.
     hover(140.0, 55.0);
     all.extend(until(&rx, |b| shows(b, "hover 1")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let dots = moved(&all);
     assert!(
         dots.iter()
@@ -10797,7 +11747,7 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
             .any(|op| matches!(op, CanvasOp::Path(PathOp::LineTo(Num::Slot(_), _))))
     });
     all.extend(redrawn);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawn = plot_drawings(&all);
     let (_, a) = drawn.iter().find(|(id, _)| id == a_id).unwrap();
     // The first point that moves: the second row's, at 3 o'clock.
@@ -10849,7 +11799,7 @@ fn base_plot_radial_line_grows_out_as_the_plot_appears() {
             .iter()
             .any(|op| matches!(op, CanvasOp::Path(PathOp::MoveTo(_, Num::Slot(_)))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawn = plot_drawings(&all);
     let (id, line) = &drawn[0];
     let slot = line_ops(&line.ops)
@@ -10946,7 +11896,7 @@ fn base_plot_arc_and_pie_move_on_from_the_angles_drawn() {
             .collect(),
     );
     let answered = all.len();
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     // From there (the canvas's `PI / 4`, 12 o'clock its `-PI / 2`), not
     // from the first move's target (its `PI / 2`), to three quarters.
     let arc = rim_ends(&all[answered..], 50.0);
@@ -10970,7 +11920,6 @@ type Row = { v: number; n: string };
 
 function App() {
   const late = signal(false);
-  setTimeout(() => late.set(true), 100);
   const rows = (): Row[] =>
     late()
       ? [{ v: 1, n: "a" }, { v: 1, n: "b" }, { v: 0, n: "c" }]
@@ -10989,7 +11938,7 @@ function App() {
       <Plot data={[{ v: 1 }, { v: 3 }]} y="v" style={{ width: 100, height: 100 }}>
         <Pie outerRadius={40} label="v" hoverLift={6} labelLineStyle={{ stroke: "#00ff00" }} />
       </Plot>
-      <Text>{late() ? "late" : "early"}</Text>
+      <Text onPress={() => late.set(true)}>{late() ? "late" : "early"}</Text>
     </View>
   );
 }
@@ -11032,10 +11981,28 @@ fn base_plot_pie_labels_sit_outside_the_ring_with_leader_lines() {
         })
     };
 
-    let (_engine, rx) = start(BASE_PLOT_PIE_LABELS);
-    let mut all = until(&rx, |b| shows(b, "late"));
-    let late = all.len() - 1;
-    all.extend(until(&rx, |_| false));
+    let (engine, rx) = start(BASE_PLOT_PIE_LABELS);
+    // The values change once the first ones are drawn: a timer in the app
+    // comes due before that on a busy machine.
+    let mut all = until_drawn(&rx, |d| {
+        d.ops
+            .contains(&CanvasOp::StrokeStyle(Paint::Color(Color(0xff00_00ff))))
+    });
+    all.extend(settle(&rx));
+    let change = all
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the text to press");
+    engine
+        .control()
+        .dispatch_event(change, EventKind::Press, EventPayload::None);
+    let late = all.len();
+    all.extend(until(&rx, |b| shows(b, "late")));
+    all.extend(settle(&rx));
     let before = &all[..late];
     // Slice `a`, 12 to 3 o'clock: its middle up and right, the rim 40 out,
     // the elbow 50, then across to 50 right of the center. Slice `b`, the
@@ -11214,7 +12181,7 @@ fn base_plot_bars_stand_in_bands_and_stack() {
         bar_rects(&d.ops).contains(&[0.0, 20.0, 50.0, 20.0])
     });
     // The labels' function answers a turn later.
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert_eq!(plot_bleeds(&all), [8.0; 4]);
     let marks = plot_drawings(&all);
     let [(_, a), (_, b), (_, c), (_, across)] = &marks[..] else {
@@ -11329,7 +12296,7 @@ fn base_plot_bars_stand_in_bands_and_stack() {
     let hovered = until(&rx, |b| shows(b, "hover 1"));
     assert!(plot_drawings(&hovered).is_empty());
     all.extend(hovered);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let line = all
         .iter()
         .flat_map(|b| b.items.iter())
@@ -11397,7 +12364,7 @@ fn base_plot_bars_grow_and_fade_natively() {
     };
     let (engine, rx) = start(BASE_PLOT_BAR_MOTION);
     let mut batches = until_drawn(&rx, grows);
-    batches.extend(until(&rx, |_| false));
+    batches.extend(settle(&rx));
     // The appear's time: linear over 300 ms, each bar easing its slice.
     assert!(
         batches
@@ -11439,7 +12406,7 @@ fn base_plot_bars_grow_and_fade_natively() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_BAR_MOTION, environment);
     let mut batches = until(&rx, |b| shows(b, "hover null"));
-    batches.extend(until(&rx, |_| false));
+    batches.extend(settle(&rx));
     let drawings = plot_drawings(&batches);
     assert!(drawings.iter().all(|(_, d)| !grows(d)));
     assert_eq!(bar_rects(&drawings[0].1.ops).len(), 3);
@@ -11488,7 +12455,7 @@ fn base_plot_bars_and_rules_span_a_base_per_row() {
     };
     let (_engine, rx) = start(BASE_PLOT_RANGES);
     let mut all = until_drawn(&rx, |d| path_points(&d.ops).contains(&(250.0, 45.0)));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [(_, body), (_, wick), (_, stem)] = &marks[..] else {
         panic!("a bar and two rules: {marks:?}")
@@ -11578,7 +12545,7 @@ fn base_plot_dots_place_size_and_hover() {
     };
     let (engine, rx) = start(BASE_PLOT_DOTS);
     let mut all = until_drawn(&rx, |d| !drawn_arcs(&d.ops).is_empty());
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [(_, bubbles), (_, across)] = &marks[..] else {
         panic!("two dot marks: {marks:?}")
@@ -11642,7 +12609,7 @@ fn base_plot_dots_place_size_and_hover() {
     // Inside the big bubble, far from its center.
     hover(285.0, 70.0);
     all.extend(until(&rx, |b| shows(b, "hover 1")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let dot = all
         .iter()
         .flat_map(|b| b.items.iter())
@@ -11658,7 +12625,7 @@ fn base_plot_dots_place_size_and_hover() {
     // Past the small one's edge, within the reach.
     hover(115.0, 80.0);
     all.extend(until(&rx, |b| shows(b, "hover 0")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let size = frame_of(&all, dot).expect("resized").size;
     assert_eq!(size.width.0, 20.0);
     // Far from both.
@@ -11719,7 +12686,7 @@ fn base_plot_cells_place_color_and_hover() {
     };
     let (engine, rx) = start(BASE_PLOT_CELLS);
     let mut all = until_drawn(&rx, |d| !bar_rects(&d.ops).is_empty());
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [(_, cells)] = &marks[..] else {
         panic!("one cell mark: {marks:?}")
@@ -11777,7 +12744,7 @@ fn base_plot_cells_place_color_and_hover() {
     };
     hover(150.0, 50.0);
     all.extend(until(&rx, |b| shows(b, "hover 1")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let cell = all
         .iter()
         .flat_map(|b| b.items.iter())
@@ -11865,7 +12832,7 @@ fn base_plot_colors_marks_through_an_ordinal_scale() {
             && d.ops
                 .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x00ff_00ff))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawings = plot_drawings(&all);
     let fills = |d: &nsh_core::canvas::Drawing| -> Vec<Color> {
         d.ops
@@ -11976,7 +12943,7 @@ fn base_plot_axis_labels_the_ticks_of_its_scale() {
     use nsh_core::Color;
     let (engine, rx) = start(BASE_PLOT_AXIS);
     let mut all = until(&rx, |b| shows(b, "top Apr"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let parent_of = |all: &[MountBatch], child: u32| {
         all.iter()
             .flat_map(|b| b.items.iter())
@@ -12082,7 +13049,7 @@ fn base_plot_axis_labels_the_ticks_of_its_scale() {
         .control()
         .dispatch_event(domain, EventKind::Press, EventPayload::None);
     all.extend(until(&rx, |b| shows(b, "10")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     near(&all, "10", "linear", (-20.0, 0.0));
     near(&all, "4", "linear", (-20.0, 54.0));
     near(&all, "0%", "linear", (180.0, 85.0));
@@ -12134,7 +13101,7 @@ fn base_plot_marks_go_on_a_second_y_scale() {
     use nsh_core::canvas::CanvasOp;
     let (engine, rx) = start(BASE_PLOT_DUAL_AXES);
     let mut all = until(&rx, |b| shows(b, "p30"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [
         (_, bars),
@@ -12222,7 +13189,7 @@ fn a_tsx_test_id_on_a_rust_component_follows_the_app() {
     // The test ids of the card's node, each time its props went.
     let mut card = None;
     let mut sent: Vec<Option<String>> = Vec::new();
-    for batch in until(&rx, |_| false) {
+    for batch in settle(&rx) {
         for item in &batch.items {
             if let MountItem::ViewProps { id, props } = item {
                 if card.is_none() && props.test_id.as_deref() == Some("a") {
@@ -12306,7 +13273,7 @@ fn base_plot_domains_move_with_the_update_motion() {
 
     let (_engine, rx) = start(BASE_PLOT_DOMAIN_UPDATE);
     let mut all = until(&rx, |b| shows(b, "top 200"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let switched = all.iter().position(|b| shows(b, "top 200")).unwrap();
     // The batches up to the move's start and its drawing through the
     // transform (the move's end draws without one, once the platform
@@ -12389,7 +13356,7 @@ fn base_plot_domains_move_with_the_update_motion() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_DOMAIN_UPDATE, environment);
     let mut all = until(&rx, |b| shows(b, "top 200"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!all.iter().flat_map(|b| b.items.iter()).any(moves));
     assert!(
         plot_drawings(&all)
@@ -12435,7 +13402,7 @@ fn base_plot_axis_moves_with_the_domain() {
     use nsh_core::animation::Animator;
     let (_engine, rx) = start(BASE_PLOT_AXIS_GLIDE);
     let mut all = until(&rx, |b| shows(b, "top 4"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let mut animator = Animator::default();
     for item in all.iter().flat_map(|b| b.items.iter()) {
         animator.apply(item);
@@ -12527,7 +13494,7 @@ fn frame_within(all: &[MountBatch], id: u32, top: u32) -> (f32, f32) {
 fn base_plot_label_writes_texts_at_values_of_the_scales() {
     let (_engine, rx) = start(BASE_PLOT_LABEL);
     let mut all = until(&rx, |b| shows(b, "band"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let near = |text: &str, plot: &str, (x, y): (f32, f32)| {
         let id = all
             .iter()
@@ -12587,7 +13554,7 @@ fn base_plot_label_moves_with_the_domain() {
     use nsh_core::animation::Animator;
     let (_engine, rx) = start(BASE_PLOT_LABEL_GLIDE);
     let mut all = until(&rx, |b| shows(b, "top 4"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let text = all
         .iter()
         .rev()
@@ -12700,7 +13667,7 @@ fn base_plot_appear_scope_remembers_the_appears_that_finished() {
             .count()
     };
     let (engine, rx) = start(BASE_PLOT_APPEAR_SCOPE);
-    let settled = |batches: &mut Vec<MountBatch>| batches.extend(until(&rx, |_| false));
+    let settled = |batches: &mut Vec<MountBatch>| batches.extend(settle(&rx));
     let mut first = until(&rx, |b| shows(b, "state true a 1"));
     settled(&mut first);
     let (Some(inside), Some(outside)) = (started(&first, 300.0), started(&first, 200.0)) else {
@@ -12713,7 +13680,7 @@ fn base_plot_appear_scope_remembers_the_appears_that_finished() {
                 .map(|&animation| Finished::new(animation, true))
                 .collect(),
         );
-        until(&rx, |_| false)
+        settle(&rx)
     };
     let done = finish(&[inside, outside]);
     assert_eq!(plot_drawings(&done).len(), 2);
@@ -12829,7 +13796,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
     };
     let (engine, rx) = start_in(BASE_PLOT_KEYS, environment);
     let mut all = until(&rx, |b| shows(b, "hover null"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let (plot, spark) = (test_view(&all, "plot"), test_view(&all, "spark"));
     let props = |all: &[MountBatch], id: u32| {
         all.iter()
@@ -12912,7 +13879,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
     press(&all, "right");
     press(&all, "home");
     all.extend(until(&rx, |b| shows(b, "hover 0")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert_eq!(
         props(&all, plot)
             .accessibility
@@ -12924,7 +13891,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
     // A row hovered: Escape clears it, then Left starts at the last row.
     press(&all, "escape");
     all.extend(until(&rx, |b| shows(b, "hover null")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!bound(&all, "escape"));
     press(&all, "left");
     all.extend(until(&rx, |b| shows(b, "hover 3")));
@@ -12947,7 +13914,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
         .control()
         .dispatch_event(plot, EventKind::Blur, EventPayload::None);
     all.extend(until(&rx, |b| shows(b, "hover null")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!bound(&all, "right"));
 
     // A pie: its slices in the rows' order, the row without one skipped.
@@ -13032,7 +13999,7 @@ fn base_plot_reversed_scales_run_from_the_other_edge() {
     let (engine, rx) = start_in(BASE_PLOT_REVERSE, environment);
     let mut all = until_drawn(&rx, |d| path_points(&d.ops).first() == Some(&(108.0, -8.0)));
     all.extend(until(&rx, |b| shows(b, "r2")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [
         (_, down),
@@ -13254,7 +14221,7 @@ fn base_plot_treemap_lays_out_hovers_and_steps() {
     };
     let (engine, rx) = start_in(BASE_PLOT_TREEMAP, environment);
     let mut all = until(&rx, |b| shows(b, "v60"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     // One canvas of leaves: Apple, Microsoft and JPMorgan, none for the
     // leaves of 0 and below.
     let rects: Vec<[f32; 4]> = plot_drawings(&all)
@@ -13385,17 +14352,23 @@ import { MenuButton } from "nsh/base";
 import { Window } from "nsh/desktop";
 const chosen = signal("none");
 const dark = signal(false);
+const unread = signal(false);
 mount(() => <Window id="main"><View>
   <MenuButton accessibilityLabel="Account" title="me@example.com"
     accessibilityHint={dark() ? undefined : "Choose an appearance"}
     items={[
       { id: "settings", label: "Settings", icon: "gearshape" },
+      { id: "unread", label: "Unread", checked: unread(), closeOnSelect: false },
       { id: "", label: "Appearance", inline: true, singleSelection: true, items: [
         { id: "light", label: "Light", checked: !dark() },
         { id: "dark", label: "Dark", checked: dark() },
       ] },
     ]}
-    onSelect={({ id }) => { chosen.set(id); if (id === "dark") dark.set(true); }}>
+    onSelect={({ id }) => {
+      chosen.set(id);
+      if (id === "dark") dark.set(true);
+      if (id === "unread") unread.set(!unread());
+    }}>
     <Text>Account</Text>
   </MenuButton>
   <Text>{`Chosen: ${chosen()}`}</Text>
@@ -13405,7 +14378,8 @@ mount(() => <Window id="main"><View>
 /// `nsh/base`'s `MenuButton` covers its content with the system's button on
 /// iOS and Android: the menu's items, title and label reach it as data, a
 /// chosen item comes back as `onSelect({ id })`, and the new checks reach
-/// the same button. A section of one choice says so.
+/// the same button. A section of one choice says so, and an item that keeps
+/// the menu open, whose choice is reported alike.
 #[test]
 fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() {
     use nsh_core::platform::{MENU_BUTTON_COMPONENT, Os};
@@ -13424,9 +14398,10 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
             "the content shows"
         );
         let button = component_id(&initial, MENU_BUTTON_COMPONENT).expect("the system's button");
-        let appearance = |dark: bool| {
+        let menu = |unread: bool, dark: bool| {
             serde_json::json!([
                 { "id": "settings", "label": "Settings", "icon": "gearshape" },
+                { "id": "unread", "label": "Unread", "checked": unread, "closeOnSelect": false },
                 { "id": "", "label": "Appearance", "inline": true, "singleSelection": true, "items": [
                     { "id": "light", "label": "Light", "checked": !dark },
                     { "id": "dark", "label": "Dark", "checked": dark },
@@ -13435,7 +14410,7 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
         };
         assert_eq!(
             component_prop(&initial, button, "items"),
-            Some(appearance(false))
+            Some(menu(false, false))
         );
         assert_eq!(
             component_prop(&initial, button, "title"),
@@ -13449,18 +14424,27 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
             component_prop(&initial, button, "accessibilityHint"),
             Some(serde_json::json!("Choose an appearance"))
         );
-        engine.control().dispatch_event(
-            button,
-            EventKind::NativeEvent,
-            EventPayload::Native {
-                name: "select".into(),
-                data: serde_json::json!("dark"),
-            },
+        let choose = |event: &str, id: &str| {
+            engine.control().dispatch_event(
+                button,
+                EventKind::NativeEvent,
+                EventPayload::Native {
+                    name: event.into(),
+                    data: serde_json::json!(id),
+                },
+            );
+        };
+        choose("selectOpen", "unread");
+        let updates = until(&rx, |batch| shows(batch, "Chosen: unread"));
+        assert_eq!(
+            component_prop(&updates, button, "items"),
+            Some(menu(true, false))
         );
+        choose("select", "dark");
         let updates = until(&rx, |batch| shows(batch, "Chosen: dark"));
         assert_eq!(
             component_prop(&updates, button, "items"),
-            Some(appearance(true))
+            Some(menu(true, true))
         );
         assert_eq!(
             component_prop(&updates, button, "accessibilityHint"),
@@ -13735,4 +14719,216 @@ fn a_component_host_hears_the_focus_come_in_and_leave() {
         until(&rx, |b| shows(b, "log in|out")).last().unwrap(),
         "log in|out"
     ));
+}
+
+const BUTTON_STATE: &str = r##"import { mount, signal, Text } from "nsh";
+import { Button } from "nsh/base";
+
+const on = signal(false);
+
+mount(() => (
+  <Button
+    testID="bold"
+    selected={on()}
+    accessibilityState={{ pressed: on() }}
+    onPress={() => on.set(!on())}
+  >
+    <Text>{on() ? "Bold on" : "Bold off"}</Text>
+  </Button>
+));
+"##;
+
+/// A `Button`'s own `accessibilityState` (a toggle's `pressed`) stays
+/// beside its `selected` prop when either changes: binding the props'
+/// state alone dropped the app's (#5896).
+#[test]
+fn a_buttons_own_state_is_kept_beside_its_props() {
+    use nsh_core::Checked;
+    let (engine, rx) = start(BUTTON_STATE);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let state = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .rev()
+            .flat_map(|b| b.items.iter().rev())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("bold") => {
+                    Some((*id, props.accessibility.state))
+                }
+                _ => None,
+            })
+            .expect("bold")
+    };
+    let (bold, s) = state(std::slice::from_ref(&first));
+    assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
+    let press = || {
+        engine
+            .control()
+            .dispatch_event(bold, EventKind::Press, EventPayload::None)
+    };
+    press();
+    let pressed = until(&rx, |b| shows(b, "Bold on"));
+    let (_, s) = state(&pressed);
+    assert_eq!((s.selected, s.pressed), (true, Some(Checked::True)));
+    press();
+    let released = until(&rx, |b| shows(b, "Bold off"));
+    let (_, s) = state(&released);
+    assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
+}
+
+const POPUP_PLATFORM: &str = r##"import { mount, Text, View } from "nsh";
+import { Menu, MenuItem, Popover, Select } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+const macos = { backdrop: { material: "menu", blending: "behindWindow" } } as const;
+const windows = { backdrop: { material: "blur" } } as const;
+
+function App() {
+  return (
+    <View style={{ gap: 8 }}>
+      <Popover
+        open
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View><Text>PopoverTrigger</Text></View>}
+      >
+        <Text>PopoverBody</Text>
+      </Popover>
+      <Select
+        open
+        items={[{ value: "kiwi", title: "Kiwi" }]}
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View style={{ height: 30, width: 100 }}><Text>SelectTrigger</Text></View>}
+      />
+      <Menu
+        open
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View><Text>MenuTrigger</Text></View>}
+      >
+        <MenuItem><Text>MenuBody</Text></MenuItem>
+      </Menu>
+      <Popover open trigger={<View><Text>PlainTrigger</Text></View>}>
+        <Text>PlainBody</Text>
+      </Popover>
+    </View>
+  );
+}
+
+mount(() => <Window id="main"><App /></Window>);
+"##;
+
+/// `popupMacos` and `popupWindows` from TSX reach the view a base popup
+/// builds, as a view's `macos={{ backdrop }}` and `windows={{ backdrop }}`
+/// do: a popover's popup, a select's list and a menu's popup; a popup
+/// without them has none.
+#[test]
+fn base_popups_take_platform_view_props_from_tsx() {
+    use nsh_core::{
+        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, NodeId, WindowsBackdrop,
+    };
+    let (_engine, rx) = start_in(
+        POPUP_PLATFORM,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let wanted = ["PopoverBody", "Kiwi", "MenuBody", "PlainBody"];
+    let mut seen: Vec<MountBatch> = Vec::new();
+    let all_shown = |seen: &[MountBatch]| wanted.iter().all(|w| seen.iter().any(|b| shows(b, w)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !all_shown(&seen) && std::time::Instant::now() < deadline {
+        if let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+            seen.push(batch);
+        }
+    }
+    // A little more for the styles mounted after the texts.
+    seen.extend(settle(&rx));
+    let parents = |child: NodeId| -> Vec<NodeId> {
+        seen.iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match i {
+                MountItem::Insert {
+                    parent, child: c, ..
+                } if *c == child => Some(*parent),
+                _ => None,
+            })
+            .collect()
+    };
+    let style_of = |id: NodeId| {
+        seen.iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match i {
+                MountItem::ViewStyle { id: v, style } if *v == id => Some(style.clone()),
+                _ => None,
+            })
+            .next_back()
+    };
+    // The popup: the nearest view above the text whose style has a
+    // backdrop (the rows sit in the base's own views inside it).
+    let backdrops_above = |text: &str| {
+        let id = seen
+            .iter()
+            .find_map(|b| text_ids(b, text))
+            .unwrap_or_else(|| panic!("{text} is shown"));
+        let mut at = vec![id];
+        for _ in 0..12 {
+            let mut next = Vec::new();
+            for node in at {
+                for parent in parents(node) {
+                    if let Some(style) = style_of(parent)
+                        && (style.macos_backdrop.is_some() || style.windows_backdrop.is_some())
+                    {
+                        return (style.macos_backdrop, style.windows_backdrop);
+                    }
+                    next.push(parent);
+                }
+            }
+            at = next;
+        }
+        (None, None)
+    };
+    let mut macos = MacOsBackdrop::default();
+    macos.material = MacOsBackdropMaterial::Menu;
+    macos.blending = MacOsBackdropBlending::BehindWindow;
+    for text in ["PopoverBody", "Kiwi", "MenuBody"] {
+        assert_eq!(
+            backdrops_above(text),
+            (Some(macos), Some(WindowsBackdrop::default())),
+            "{text}'s popup takes both"
+        );
+    }
+    assert_eq!(
+        backdrops_above("PlainBody"),
+        (None, None),
+        "none given, none taken"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn signal_writes_in_effects_name_the_app_source_line() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { effect, mount, signal, Text } from "nsh";
+console.log("effect write site app starts");
+const source = signal("one");
+const copy = signal("");
+effect(() => copy.set(source()));
+mount(() => <Text>{() => copy() === "two" ? "Copied" : "Ready"}</Text>);
+setTimeout(() => source.set("two"), 0);
+"#,
+    );
+    until(&rx, |b| shows(b, "Copied"));
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "effect write site app starts",
+        "a signal was written in",
+    );
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    // The bundle's location is mapped back to the app's file and line.
+    assert!(warned[0].contains(".tsx:5:"), "{warned:?}");
 }

@@ -17,18 +17,31 @@
  * under the License.
  */
 
-import { computed, effect, Scroll, signal, Text, View, type ViewRef } from 'nsh';
-import { ContextMenu, Input, MenuItem } from 'nsh/base';
+import {
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  Scroll,
+  signal,
+  Text,
+  View,
+  type Signal,
+  type JSX,
+} from 'nsh';
+import { AlertDialog, ContextMenu, Input, MenuItem } from 'nsh/base';
 import {
   createDropSession,
   DragGhostOverlay,
 } from '../../../../products/maka/workbench/app/dragDrop';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
+import { toast } from '../../../../products/maka/workbench/app/toastStore';
+import { Icon, type IconName } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   Button,
   C,
   captionTextStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontWeights,
   lineWidth,
@@ -36,25 +49,57 @@ import {
   menuRowStyle,
   radius,
   stateLayer,
+  textTooltip,
+  fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
 import type { OutlineHeading } from './markdownCodec';
+import {
+  clearNoteFilters,
+  countActiveNoteFilters,
+  DEFAULT_NOTE_FILTER_STATE,
+  extractNoteFilterFacets,
+  filterAndSortNotes,
+  formatPriorityBadge,
+  hasActiveMetadataFilter,
+  matchesNoteMetadataFilters,
+  normalizeNoteStatus,
+  normalizeNoteTag,
+  prioritySortRank,
+  type FilterableNote,
+  type NoteFilterState,
+  type NoteSortBy,
+} from './noteFilters.ts';
 import type { CollectionDocSummary, PersonalNote, WorkspaceMarkdownFile } from './store';
 
+export interface TreeEdit {
+  key: string;
+  initial: string;
+  submit: (value: string) => Promise<unknown>;
+}
+
 export interface NotesDocListProps {
+  edit: Signal<TreeEdit | null>;
+  collapsed: Signal<ReadonlySet<string>>;
   notes: () => readonly PersonalNote[];
-  folders?: () => readonly string[];
+  folders: () => readonly string[];
   workspaceDocs: () => readonly WorkspaceMarkdownFile[];
   isPersonalSelected: (id: string) => boolean;
   isWorkspaceSelected: (label: string) => boolean;
+  todayDate?: () => string;
+  isTodaySelected?: () => boolean;
+  isTasksSelected?: () => boolean;
+  openTaskCount?: () => number;
+  onOpenToday?: () => void;
+  onOpenTasks?: () => void;
   onCreateNew: (folder?: string) => void;
-  onCreateFolder?: (path: string) => Promise<void> | void;
-  onDeleteFolder?: (path: string) => Promise<void> | void;
-  onMoveNote?: (id: string, targetFolder: string) => Promise<void> | void;
-  onMoveFolder?: (fromPath: string, targetFolder: string) => Promise<void> | void;
+  onCreateFolder: (path: string) => Promise<string>;
+  onDeleteFolder: (path: string, recursive: boolean) => Promise<void>;
+  onMoveNote: (id: string, targetId: string) => Promise<void>;
+  onMoveFolder: (from: string, to: string) => Promise<void>;
+  onRenameNote: (id: string, title: string) => Promise<void>;
+  onDeleteNote: (id: string) => Promise<void>;
   onOpenPersonal: (id: string) => void;
   onOpenWorkspace: (file: WorkspaceMarkdownFile) => void;
-  scrollViewport?: () => ViewRef | null;
-  scrollTick?: () => number;
 }
 
 type PersonalRow =
@@ -66,7 +111,6 @@ type PersonalRow =
       depth: number;
       collapsed: boolean;
       noteCount: number;
-      empty: boolean;
     }
   | {
       kind: 'note';
@@ -105,30 +149,60 @@ function addAncestors(set: Set<string>, folder: string) {
   }
 }
 
+export function formatNoteStatusLabel(status: string): string {
+  switch (status) {
+    case 'idea':
+      return tr('Idea');
+    case 'draft':
+      return tr('Draft');
+    case 'todo':
+      return tr('To Do');
+    case 'active':
+      return tr('Active');
+    case 'in-progress':
+      return tr('In Progress');
+    case 'done':
+      return tr('Done');
+    case 'archived':
+      return tr('Archived');
+    default:
+      return status;
+  }
+}
+
+export function formatPriorityLabel(priority: string): string {
+  const lower = priority.toLowerCase();
+  if (lower === 'low') return tr('Low');
+  if (lower === 'medium') return tr('Medium');
+  if (lower === 'high') return tr('High');
+  return formatPriorityBadge(priority) ?? priority;
+}
+
+function formatSortLabel(sortBy: NoteSortBy): string {
+  if (sortBy === 'priority') return tr('Priority');
+  if (sortBy === 'title') return tr('Title');
+  return tr('Updated');
+}
+
 function buildPersonalRows(
   notes: readonly PersonalNote[],
   folders: readonly string[],
   collapsed: ReadonlySet<string>,
-  query: string,
+  filterState: NoteFilterState,
 ): PersonalRow[] {
-  const q = query.trim().toLowerCase();
-  const filteredNotes = q
-    ? notes.filter(
-        (n) =>
-          n.title.toLowerCase().includes(q) ||
-          n.id.toLowerCase().includes(q) ||
-          n.tags.some((t) => t.toLowerCase().includes(q)),
-      )
-    : notes;
+  const q = filterState.query.trim().toLowerCase();
+  const hasMeta = hasActiveMetadataFilter(filterState);
+  const isFiltered = Boolean(q || hasMeta);
+  const filteredNotes = filterAndSortNotes(notes, filterState);
 
   const folderSet = new Set<string>();
-  if (!q) {
+  if (!isFiltered) {
     for (const f of folders) addAncestors(folderSet, f);
   }
   for (const n of filteredNotes) {
     addAncestors(folderSet, folderOf(n.id));
   }
-  if (q) {
+  if (q && !hasMeta) {
     for (const f of folders) {
       if (f.toLowerCase().includes(q)) addAncestors(folderSet, f);
     }
@@ -142,7 +216,7 @@ function buildPersonalRows(
     else notesByFolder.set(dir, [n]);
   }
 
-  const allNotesByFolderPrefix = new Map<string, number>();
+  const folderCounts = new Map<string, number>();
   const childFoldersByParent = new Map<string, string[]>();
   for (const f of folderSet) {
     const parent = folderOf(f);
@@ -152,10 +226,11 @@ function buildPersonalRows(
   }
   for (const list of childFoldersByParent.values()) list.sort();
 
-  for (const n of notes) {
+  const countSource = isFiltered ? filteredNotes : notes;
+  for (const n of countSource) {
     let dir = folderOf(n.id);
     while (dir) {
-      allNotesByFolderPrefix.set(dir, (allNotesByFolderPrefix.get(dir) ?? 0) + 1);
+      folderCounts.set(dir, (folderCounts.get(dir) ?? 0) + 1);
       dir = folderOf(dir);
     }
   }
@@ -164,9 +239,8 @@ function buildPersonalRows(
   const emitDir = (dir: string, depth: number) => {
     const subFolders = childFoldersByParent.get(dir) ?? [];
     for (const sub of subFolders) {
-      const isCollapsed = !q && collapsed.has(sub);
-      const count = allNotesByFolderPrefix.get(sub) ?? 0;
-      const hasSubFolders = (childFoldersByParent.get(sub)?.length ?? 0) > 0;
+      const isCollapsed = !isFiltered && collapsed.has(sub);
+      const count = folderCounts.get(sub) ?? 0;
       rows.push({
         kind: 'folder',
         key: `pf:${sub}`,
@@ -175,7 +249,6 @@ function buildPersonalRows(
         depth,
         collapsed: isCollapsed,
         noteCount: count,
-        empty: count === 0 && !hasSubFolders,
       });
       if (!isCollapsed) emitDir(sub, depth + 1);
     }
@@ -197,12 +270,32 @@ function buildWorkspaceRows(
   files: readonly WorkspaceMarkdownFile[],
   toggledFolders: ReadonlySet<string>,
   defaultCollapsed: boolean,
-  query: string,
+  filterState: NoteFilterState,
 ): WorkspaceRow[] {
-  const q = query.trim().toLowerCase();
-  const filtered = q
-    ? files.filter((f) => f.title.toLowerCase().includes(q) || f.label.toLowerCase().includes(q))
-    : files;
+  const q = filterState.query.trim().toLowerCase();
+  const hasMeta = hasActiveMetadataFilter(filterState);
+  const isFiltered = Boolean(q || hasMeta);
+  const filtered = files.filter((f) => {
+    if (
+      hasMeta &&
+      !matchesNoteMetadataFilters(
+        {
+          status: f.rawStatus ?? null,
+          priority: f.meta.priority ?? null,
+          tags: f.meta.tags,
+        },
+        filterState,
+      )
+    ) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      f.title.toLowerCase().includes(q) ||
+      f.label.toLowerCase().includes(q) ||
+      f.meta.tags.some((t) => t.toLowerCase().includes(q))
+    );
+  });
 
   const folderSet = new Set<string>();
   const filesByFolder = new Map<string, WorkspaceMarkdownFile[]>();
@@ -230,13 +323,28 @@ function buildWorkspaceRows(
     else childFoldersByParent.set(parent, [f]);
   }
   for (const list of childFoldersByParent.values()) list.sort();
+  if (filterState.sortBy !== 'updated') {
+    for (const list of filesByFolder.values()) {
+      list.sort((a, b) => {
+        if (filterState.sortBy === 'priority') {
+          const rankDiff = prioritySortRank(a.meta.priority) - prioritySortRank(b.meta.priority);
+          if (rankDiff !== 0) return rankDiff;
+        }
+        const cmp = a.title.localeCompare(b.title, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+        return cmp !== 0 ? cmp : a.label.localeCompare(b.label);
+      });
+    }
+  }
 
   const rows: WorkspaceRow[] = [];
   const emitDir = (dir: string, depth: number) => {
     const subFolders = childFoldersByParent.get(dir) ?? [];
     for (const sub of subFolders) {
       const isCollapsed =
-        !q && (defaultCollapsed ? !toggledFolders.has(sub) : toggledFolders.has(sub));
+        !isFiltered && (defaultCollapsed ? !toggledFolders.has(sub) : toggledFolders.has(sub));
       rows.push({
         kind: 'folder',
         key: `wf:${sub}`,
@@ -262,13 +370,96 @@ function buildWorkspaceRows(
   return rows;
 }
 
-export function NotesDocList(props: NotesDocListProps) {
-  const filterQuery = signal('');
-  const personalCollapsed = signal<ReadonlySet<string>>(new Set());
+function joinPath(parent: string, name: string) {
+  return parent ? parent + '/' + name : name;
+}
+
+async function confirmDelete(title: string) {
+  const { action } = await AlertDialog.show({
+    title,
+    actions: [
+      { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+      { id: 'delete', label: tr('Delete'), role: 'destructive' },
+    ],
+  });
+  return action === 'delete';
+}
+
+function treeAction(icon: IconName, label: string, select: () => void) {
+  const color = icon === 'trash' ? C.danger : C.text;
+  return (
+    <MenuItem
+      accessibilityLabel={label}
+      onSelect={select}
+      style={menuRowStyle()}
+      hoverStyle={menuRowHoverStyle()}
+      focusStyle={menuRowHoverStyle()}
+    >
+      <Icon name={icon} size={13} color={color} />
+      <Text style={{ ...captionTextStyle, color }}>{label}</Text>
+    </MenuItem>
+  );
+}
+
+export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element }) {
+  const filterState = signal<NoteFilterState>(DEFAULT_NOTE_FILTER_STATE);
+  const filtersExpanded = signal(false);
+  const showAllTags = signal(false);
+  const personalCollapsed = props.collapsed;
   const workspaceToggled = signal<ReadonlySet<string>>(new Set());
-  const creatingFolder = signal(false);
-  const folderDraft = signal('');
-  let folderCancelled = false;
+  const edit = props.edit;
+  cleanup(() => edit.set(null));
+  effect(() => {
+    if (edit()) return keymap.bind('escape', () => edit.set(null), { when: 'always' });
+  });
+
+  const filterQuery = () => filterState().query;
+  const setFilterQuery = (query: string) => filterState.set({ ...filterState(), query });
+  const toggleStatusFilter = (status: string) => {
+    const cur = filterState();
+    filterState.set({ ...cur, status: cur.status === status ? null : status });
+  };
+  const togglePriorityFilter = (priority: string) => {
+    const cur = filterState();
+    filterState.set({ ...cur, priority: cur.priority === priority ? null : priority });
+  };
+  const toggleTagFilter = (tag: string) => {
+    const cur = filterState();
+    filterState.set({
+      ...cur,
+      tag: cur.tag?.toLowerCase() === tag.toLowerCase() ? null : tag,
+    });
+  };
+  const facets = computed(() => {
+    const wsAsFilterable: FilterableNote[] = props.workspaceDocs().map((f) => ({
+      id: f.label,
+      title: f.title,
+      status: f.rawStatus ?? null,
+      priority: f.meta.priority ?? null,
+      tags: f.meta.tags,
+      updatedAt: 0,
+    }));
+    return extractNoteFilterFacets([...props.notes(), ...wsAsFilterable]);
+  });
+  const activeMetaCount = computed(() => countActiveNoteFilters(filterState()));
+  const hasFiltersAvailable = computed(() => facets().hasAnyMetadata || activeMetaCount() > 0);
+  const anyFilterActive = computed(() =>
+    Boolean(filterState().query.trim() || hasActiveMetadataFilter(filterState())),
+  );
+  const cycleSort = () => {
+    const cur = filterState();
+    const order: readonly NoteSortBy[] =
+      facets().priorities.length > 0 ? ['updated', 'priority', 'title'] : ['updated', 'title'];
+    const next = order[(order.indexOf(cur.sortBy) + 1) % order.length] ?? 'updated';
+    filterState.set({ ...cur, sortBy: next });
+  };
+  const resetMetadataFilters = () => {
+    filterState.set(clearNoteFilters(filterState(), { keepQuery: true }));
+  };
+  const visibleTags = computed(() => {
+    const all = facets().tags;
+    return showAllTags() ? all : all.slice(0, 10);
+  });
 
   const togglePersonalFolder = (path: string) => {
     const next = new Set(personalCollapsed());
@@ -284,36 +475,104 @@ export function NotesDocList(props: NotesDocListProps) {
     workspaceToggled.set(next);
   };
 
-  const submitNewFolder = () => {
-    const clean = folderDraft()
-      .trim()
-      .replace(/^\/+|\/+$/g, '');
-    folderDraft.set('');
-    creatingFolder.set(false);
-    if (!clean || !props.onCreateFolder) return;
-    void props.onCreateFolder(clean);
+  const run = async (action: () => Promise<unknown>) => {
+    try {
+      await action();
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      toast.show({
+        tone: 'danger',
+        message: /notes_(folder_)?already_exists/.test(message)
+          ? tr('This name is already in use.')
+          : message,
+      });
+    }
+  };
+
+  const showFolder = (path: string) => {
+    const next = new Set(personalCollapsed());
+    for (let parent = path; parent; parent = folderOf(parent)) next.delete(parent);
+    personalCollapsed.set(next);
+  };
+
+  const newNote = (folder: string) => {
+    showFolder(folder);
+    props.onCreateNew(folder);
+  };
+  const createFolder = (parent = '') => {
+    showFolder(parent);
+    edit.set({
+      key: 'create:' + parent,
+      initial: '',
+      submit: async (name) => {
+        const path = await props.onCreateFolder(joinPath(parent, name));
+        showFolder(path);
+      },
+    });
+  };
+  const nameInput = (depth: number) => {
+    const current = edit()!;
+    const draft = signal(current.initial);
+    const cancel = () => {
+      if (edit() === current) edit.set(null);
+    };
+    return (
+      <View style={{ paddingLeft: 6 + depth * 14, paddingRight: 4, paddingVertical: 2 }}>
+        <Input
+          autoFocus
+          selectTextOnFocus
+          value={draft()}
+          onChange={({ value }) => draft.set(value)}
+          onBlur={cancel}
+          onKeyPress={({ key }) => {
+            if (key === 'Escape') cancel();
+          }}
+          submitBehavior="submit"
+          onSubmit={() => {
+            const name = draft().trim();
+            cancel();
+            if (name) void run(() => current.submit(name));
+          }}
+          placeholder={current.initial ? undefined : tr('Folder name (e.g. specs/design)')}
+          style={{
+            ...captionTextStyle,
+            height: 26,
+            paddingHorizontal: 8,
+            borderRadius: radius(6),
+            borderWidth: lineWidth(),
+            borderColor: C.accent,
+            color: C.text,
+          }}
+        />
+      </View>
+    );
+  };
+
+  const deleteFolder = async (path: string) => {
+    const prefix = path + '/';
+    const count = props.notes().filter((n) => n.id.startsWith(prefix)).length;
+    const recursive = count > 0 || props.folders().some((f) => f.startsWith(prefix));
+    if (recursive) {
+      const message =
+        count === 0
+          ? tr('notes.delete_subfolders_confirm', { folder: path })
+          : tr('notes.delete_folder_confirm', { folder: path, count });
+      if (!(await confirmDelete(message))) return;
+    }
+    await props.onDeleteFolder(path, recursive);
   };
 
   type NotesDragItem =
-    | { kind: 'note'; id: string; title: string }
+    | { kind: 'note'; id: string }
     | { kind: 'folder'; path: string; name: string };
   type NotesDropTarget = { kind: 'root' } | { kind: 'folder'; path: string; name: string };
 
-  const allPersonalFolders = computed(() => {
-    const set = new Set<string>();
-    for (const f of props.folders?.() ?? []) addAncestors(set, f);
-    for (const n of props.notes()) addAncestors(set, folderOf(n.id));
-    return [...set].sort();
-  });
-
   const canDropNotesItem = (item: NotesDragItem, target: NotesDropTarget): boolean => {
     if (item.kind === 'note') {
-      if (!props.onMoveNote) return false;
       const currentDir = folderOf(item.id);
       if (target.kind === 'root') return currentDir !== '';
       return target.path !== currentDir;
     }
-    if (!props.onMoveFolder) return false;
     const currentParent = folderOf(item.path);
     if (target.kind === 'root') return currentParent !== '';
     if (target.path === item.path || target.path === currentParent) return false;
@@ -332,12 +591,13 @@ export function NotesDocList(props: NotesDocListProps) {
       return true;
     },
     onDrop: (item, target) => {
-      const destFolder = target.data.kind === 'root' ? '' : target.data.path;
-      if (item.kind === 'note') {
-        void props.onMoveNote?.(item.id, destFolder);
-      } else {
-        void props.onMoveFolder?.(item.path, destFolder);
-      }
+      const parent = target.data.kind === 'root' ? '' : target.data.path;
+      const dest = joinPath(parent, item.kind === 'note' ? item.id.split('/').at(-1)! : item.name);
+      void run(async () => {
+        if (item.kind === 'note') await props.onMoveNote(item.id, dest);
+        else await props.onMoveFolder(item.path, dest);
+        showFolder(parent);
+      });
     },
   });
 
@@ -349,14 +609,6 @@ export function NotesDocList(props: NotesDocListProps) {
     const s = dropSession.state();
     return s?.item.kind === 'folder' && s.item.path === path;
   };
-  effect(() => {
-    dropSession.registerClip('scroll')(props.scrollViewport?.() ?? null);
-  });
-  effect(() => {
-    props.scrollTick?.();
-    dropSession.invalidate();
-  });
-
   const isRootHovered = () => {
     const id = dropSession.hoveredTargetId();
     return id === 'root:header' || id === 'root:area';
@@ -367,7 +619,7 @@ export function NotesDocList(props: NotesDocListProps) {
   };
 
   const personalRows = computed(() =>
-    buildPersonalRows(props.notes(), props.folders?.() ?? [], personalCollapsed(), filterQuery()),
+    buildPersonalRows(props.notes(), props.folders(), personalCollapsed(), filterState()),
   );
 
   const wsDefaultCollapsed = computed(() => props.workspaceDocs().length > 20);
@@ -376,12 +628,15 @@ export function NotesDocList(props: NotesDocListProps) {
       props.workspaceDocs(),
       workspaceToggled(),
       wsDefaultCollapsed(),
-      filterQuery(),
+      filterState(),
     ),
   );
+  const filteredWorkspaceCount = computed(
+    () => workspaceRows().filter((r) => r.kind === 'file').length,
+  );
 
-  return (
-    <View style={{ gap: 10 }}>
+  const list = (
+    <View style={{ gap: 8 }}>
       <DragGhostOverlay
         active={() => {
           const s = dropSession.state();
@@ -394,6 +649,106 @@ export function NotesDocList(props: NotesDocListProps) {
           };
         }}
       />
+      <If when={Boolean(props.onOpenToday || props.onOpenTasks)}>
+        <View style={{ gap: 2 }}>
+          {(
+            [
+              props.onOpenToday
+                ? {
+                    icon: 'note' as const,
+                    label: tr('Today'),
+                    ariaLabel: tr("Open today's note"),
+                    selected: () => Boolean(props.isTodaySelected?.()),
+                    onPress: () => props.onOpenToday?.(),
+                    trailingText: () => props.todayDate?.().slice(5) ?? '',
+                    pill: false,
+                  }
+                : null,
+              props.onOpenTasks
+                ? {
+                    icon: 'statusSuccess' as const,
+                    label: tr('Tasks'),
+                    ariaLabel: tr('Tasks'),
+                    selected: () => Boolean(props.isTasksSelected?.()),
+                    onPress: () => props.onOpenTasks?.(),
+                    trailingText: () => {
+                      const count = props.openTaskCount?.() ?? 0;
+                      return count > 0 ? String(count) : '';
+                    },
+                    pill: true,
+                  }
+                : null,
+            ] as const
+          )
+            .filter((item): item is NonNullable<typeof item> => item !== null)
+            .map((item) => (
+              <Button
+                accessibilityLabel={item.ariaLabel}
+                onPress={item.onPress}
+                style={{
+                  minHeight: 28,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(6),
+                  backgroundColor: item.selected() ? stateLayer('selected') : 'transparent',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                <Icon
+                  name={item.icon}
+                  size={13}
+                  color={item.selected() ? C.accentText : C.secondary}
+                />
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      color: item.selected() ? C.accentText : C.text,
+                      fontWeight: item.selected() ? fontWeights.medium : fontWeights.regular,
+                      flex: 1,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {item.label}
+                </Text>
+                <If when={item.trailingText().length > 0}>
+                  <If
+                    when={item.pill}
+                    else={
+                      <Text style={{ ...captionTextStyle, fontSize: 11, color: C.muted }}>
+                        {item.trailingText()}
+                      </Text>
+                    }
+                  >
+                    <View
+                      style={{
+                        minWidth: 18,
+                        height: 16,
+                        paddingHorizontal: 5,
+                        borderRadius: radius(999),
+                        backgroundColor: item.selected() ? stateLayer('selected') : C.card,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          fontSize: 10,
+                          color: item.selected() ? C.accentText : C.secondary,
+                        }}
+                      >
+                        {item.trailingText()}
+                      </Text>
+                    </View>
+                  </If>
+                </If>
+              </Button>
+            ))}
+        </View>
+      </If>
       <View
         style={{
           flexDirection: 'row',
@@ -410,7 +765,7 @@ export function NotesDocList(props: NotesDocListProps) {
         <Icon name="search" size={12} color={C.muted} />
         <Input
           value={filterQuery()}
-          onChange={({ value }) => filterQuery.set(value)}
+          onChange={({ value }) => setFilterQuery(value)}
           placeholder={tr('Filter notes & Markdown…')}
           style={{
             ...captionTextStyle,
@@ -423,7 +778,7 @@ export function NotesDocList(props: NotesDocListProps) {
         <If when={filterQuery().length > 0}>
           <Button
             accessibilityLabel={tr('Clear filter')}
-            onPress={() => filterQuery.set('')}
+            onPress={() => setFilterQuery('')}
             style={{ width: 18, height: 18, alignItems: 'center', justifyContent: 'center' }}
           >
             <Icon name="close" size={11} color={C.muted} />
@@ -431,13 +786,279 @@ export function NotesDocList(props: NotesDocListProps) {
         </If>
       </View>
 
+      <If when={hasFiltersAvailable()}>
+        <View style={{ gap: 6 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              paddingHorizontal: 2,
+            }}
+          >
+            <Button
+              accessibilityLabel={tr('Filters')}
+              onPress={() => filtersExpanded.set(!filtersExpanded())}
+              style={{
+                height: 22,
+                paddingHorizontal: 6,
+                borderRadius: radius(6),
+                backgroundColor:
+                  filtersExpanded() || activeMetaCount() > 0
+                    ? stateLayer('selected')
+                    : 'transparent',
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+              }}
+            >
+              <Icon
+                name={filtersExpanded() ? 'down' : 'right'}
+                size={10}
+                color={activeMetaCount() > 0 ? C.accentText : C.muted}
+              />
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: activeMetaCount() > 0 ? C.accentText : C.secondary,
+                }}
+              >
+                {tr('Filters')}
+              </Text>
+              <If when={activeMetaCount() > 0}>
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    color: C.accentText,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {activeMetaCount()}
+                </Text>
+              </If>
+            </Button>
+
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <If when={activeMetaCount() > 0 || filterState().sortBy !== 'updated'}>
+                <Button
+                  accessibilityLabel={tr('Clear filters')}
+                  onPress={resetMetadataFilters}
+                  style={{
+                    height: 22,
+                    paddingHorizontal: 6,
+                    borderRadius: radius(6),
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Reset')}</Text>
+                </Button>
+              </If>
+              <Button
+                accessibilityLabel={tr('Sort')}
+                tooltip={textTooltip(() => tr('Sort'))}
+                onPress={cycleSort}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 6,
+                  borderRadius: radius(6),
+                  backgroundColor:
+                    filterState().sortBy !== 'updated' ? stateLayer('selected') : 'transparent',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    color: filterState().sortBy !== 'updated' ? C.accentText : C.muted,
+                  }}
+                >
+                  {formatSortLabel(filterState().sortBy)}
+                </Text>
+              </Button>
+            </View>
+          </View>
+
+          <If when={filtersExpanded()}>
+            <View
+              style={{
+                padding: 8,
+                gap: 8,
+                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                backgroundColor: C.card,
+              }}
+            >
+              <If when={facets().statuses.length > 0}>
+                <View style={{ gap: 4 }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                    {tr('Status')}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                    <Each of={facets().statuses} key={(opt) => opt.value}>
+                      {(opt) => {
+                        const active = () => filterState().status === opt().value;
+                        return (
+                          <Button
+                            accessibilityLabel={formatNoteStatusLabel(opt().value)}
+                            onPress={() => toggleStatusFilter(opt().value)}
+                            style={{
+                              height: 22,
+                              paddingHorizontal: 7,
+                              borderRadius: radius(6),
+                              borderWidth: lineWidth(),
+                              borderColor: active() ? C.accent : C.lineSoft,
+                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                ...captionTextStyle,
+                                color: active() ? C.accentText : C.secondary,
+                              }}
+                            >
+                              {formatNoteStatusLabel(opt().value)}
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: fontSizes.caption,
+                                lineHeight: 16,
+                                color: C.muted,
+                              }}
+                            >
+                              {opt().count}
+                            </Text>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </View>
+              </If>
+
+              <If when={facets().priorities.length > 0}>
+                <View style={{ gap: 4 }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                    {tr('Priority')}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                    <Each of={facets().priorities} key={(opt) => opt.value}>
+                      {(opt) => {
+                        const active = () => filterState().priority === opt().value;
+                        return (
+                          <Button
+                            accessibilityLabel={formatPriorityLabel(opt().value)}
+                            onPress={() => togglePriorityFilter(opt().value)}
+                            style={{
+                              height: 22,
+                              paddingHorizontal: 7,
+                              borderRadius: radius(6),
+                              borderWidth: lineWidth(),
+                              borderColor: active() ? C.accent : C.lineSoft,
+                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                ...captionTextStyle,
+                                color: active() ? C.accentText : C.secondary,
+                              }}
+                            >
+                              {formatPriorityLabel(opt().value)}
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: fontSizes.caption,
+                                lineHeight: 16,
+                                color: C.muted,
+                              }}
+                            >
+                              {opt().count}
+                            </Text>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </View>
+              </If>
+
+              <If when={facets().tags.length > 0}>
+                <View style={{ gap: 4 }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                    {tr('Tags')}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                    <Each of={visibleTags()} key={(opt) => opt.value}>
+                      {(opt) => {
+                        const active = () =>
+                          filterState().tag?.toLowerCase() === opt().value.toLowerCase();
+                        return (
+                          <Button
+                            accessibilityLabel={`#${opt().value}`}
+                            onPress={() => toggleTagFilter(opt().value)}
+                            style={{
+                              height: 22,
+                              paddingHorizontal: 7,
+                              borderRadius: radius(6),
+                              borderWidth: lineWidth(),
+                              borderColor: active() ? C.accent : C.lineSoft,
+                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 3,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                ...captionTextStyle,
+                                color: active() ? C.accentText : C.secondary,
+                              }}
+                            >
+                              {`#${opt().value}`}
+                            </Text>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                    <If when={facets().tags.length > 10}>
+                      <Button
+                        accessibilityLabel={showAllTags() ? tr('Show less') : tr('Show more')}
+                        onPress={() => showAllTags.set(!showAllTags())}
+                        style={{
+                          height: 22,
+                          paddingHorizontal: 6,
+                          borderRadius: radius(6),
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          {showAllTags() ? '−' : `+${facets().tags.length - 10}`}
+                        </Text>
+                      </Button>
+                    </If>
+                  </View>
+                </View>
+              </If>
+            </View>
+          </If>
+        </View>
+      </If>
+
       <View
         ref={dropSession.registerTarget(
           'root:area',
           { kind: 'root' },
           { label: tr('Notes'), priority: 0, clip: 'scroll' },
         )}
-        style={{ gap: 2 }}
+        style={{ gap: 2, paddingBottom: 10 }}
       >
         <View
           ref={dropSession.registerTarget(
@@ -452,7 +1073,7 @@ export function NotesDocList(props: NotesDocListProps) {
             paddingHorizontal: 8,
             paddingVertical: 4,
             borderRadius: radius(8),
-            borderWidth: lineWidth(),
+            borderWidth: 1.5,
             borderColor: isRootHovered() ? C.accent : 'transparent',
             backgroundColor: isRootHovered() ? stateLayer('selected') : 'transparent',
           }}
@@ -467,25 +1088,20 @@ export function NotesDocList(props: NotesDocListProps) {
             {tr('Notes')}
           </Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
-            <If when={Boolean(props.onCreateFolder)}>
-              <Button
-                focusable={false}
-                accessibilityLabel={tr('New folder')}
-                onPress={() => {
-                  folderCancelled = false;
-                  creatingFolder.set(!creatingFolder());
-                }}
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: radius(6),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Icon name="folder" size={13} color={C.secondary} />
-              </Button>
-            </If>
+            <Button
+              focusable={false}
+              accessibilityLabel={tr('New folder')}
+              onPress={() => createFolder()}
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: radius(6),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="folder" size={13} color={C.secondary} />
+            </Button>
             <Button
               accessibilityLabel={tr('New note')}
               onPress={() => props.onCreateNew()}
@@ -502,190 +1118,116 @@ export function NotesDocList(props: NotesDocListProps) {
           </View>
         </View>
 
-        <If when={creatingFolder()}>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-            }}
-          >
-            <Input
-              value={folderDraft()}
-              onChange={({ value }) => folderDraft.set(value)}
-              onSubmit={submitNewFolder}
-              onBlur={() => {
-                if (folderCancelled) {
-                  folderCancelled = false;
-                  return;
-                }
-                if (folderDraft().trim()) submitNewFolder();
-                else creatingFolder.set(false);
-              }}
-              onKeyPress={({ key }) => {
-                if (key === 'Escape') {
-                  folderCancelled = true;
-                  folderDraft.set('');
-                  creatingFolder.set(false);
-                }
-              }}
-              placeholder={tr('Folder name (e.g. specs/design)')}
-              autoFocus
-              style={{
-                ...captionTextStyle,
-                flex: 1,
-                minWidth: 0,
-                height: 26,
-                paddingHorizontal: 8,
-                borderRadius: radius(6),
-                borderWidth: lineWidth(),
-                borderColor: C.accent,
-                color: C.text,
-              }}
-            />
-            <Button
-              focusable={false}
-              accessibilityLabel={tr('Create folder')}
-              onPress={submitNewFolder}
-              style={{
-                width: 24,
-                height: 24,
-                borderRadius: radius(6),
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: stateLayer('selected'),
-              }}
-            >
-              <Icon name="check" size={12} color={C.accentText} />
-            </Button>
-          </View>
-        </If>
+        <If when={edit()?.key === 'create:'}>{nameInput(0)}</If>
 
         <Each of={personalRows()} key={(r) => r.key}>
           {(row) => {
             if (row().kind === 'folder') {
               const folderRow = () => row() as Extract<PersonalRow, { kind: 'folder' }>;
-              const hovered = () => isFolderHovered(folderRow().path);
-              const dragged = () => isDraggedFolder(folderRow().path);
-              const folderDragHandlers = dropSession.draggableProps(
-                () => ({
-                  kind: 'folder' as const,
-                  path: folderRow().path,
-                  name: folderRow().name,
-                }),
-                () => ({
-                  label: folderRow().name,
-                  icon: 'folder' as const,
-                  disabled: !props.onMoveFolder,
-                }),
+              const { path, name, key } = folderRow();
+              const hovered = () => isFolderHovered(path);
+              const dragged = () => isDraggedFolder(path);
+              const dragHandlers = dropSession.draggableProps(
+                () => ({ kind: 'folder', path, name }),
+                () => ({ label: name, icon: 'folder' }),
               );
               return (
-                <View
-                  ref={dropSession.registerTarget(
-                    `folder:${folderRow().path}`,
-                    { kind: 'folder', path: folderRow().path, name: folderRow().name },
-                    { label: folderRow().name, priority: 10, clip: 'scroll' },
-                  )}
-                  style={{
-                    minHeight: 28,
-                    paddingLeft: 6 + folderRow().depth * 14,
-                    paddingRight: 4,
-                    borderRadius: radius(8),
-                    borderWidth: lineWidth(),
-                    borderColor: hovered() ? C.accent : 'transparent',
-                    backgroundColor: hovered() ? stateLayer('selected') : 'transparent',
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 4,
-                    opacity: dragged() ? 0.35 : 1,
-                  }}
-                >
-                  <View
-                    {...folderDragHandlers}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                    }}
-                  >
-                    <Button
-                      accessibilityLabel={folderRow().path}
-                      onPress={() => togglePersonalFolder(folderRow().path)}
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        minHeight: 26,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 5,
-                        cursor: props.onMoveFolder ? (dragged() ? 'grabbing' : 'grab') : 'pointer',
-                      }}
-                    >
-                      <Icon
-                        name={folderRow().collapsed ? 'right' : 'down'}
-                        size={11}
-                        color={hovered() ? C.accentText : C.muted}
-                      />
-                      <Icon
-                        name={folderRow().collapsed ? 'folder' : 'folderOpen'}
-                        size={13}
-                        color={hovered() ? C.accentText : C.secondary}
-                      />
-                      <Text
-                        style={[
-                          {
-                            ...captionTextStyle,
-                            color: hovered() ? C.accentText : C.text,
-                            fontWeight: fontWeights.medium,
-                            flex: 1,
-                            minWidth: 0,
-                          },
-                          { numberOfLines: 1 },
-                        ]}
+                <View>
+                  <If
+                    when={edit()?.key === key}
+                    else={
+                      <ContextMenu
+                        disabled={dropSession.isDragging()}
+                        offset={4}
+                        {...dropdownMotionProps('bottom', 'start')}
+                        margin={8}
+                        popupStyle={{ ...floatingStyle(), minWidth: 180 }}
+                        trigger={
+                          <View
+                            role="button"
+                            accessibilityLabel={path}
+                            onPress={() => togglePersonalFolder(path)}
+                            {...dragHandlers}
+                            ref={dropSession.registerTarget(
+                              'folder:' + path,
+                              { kind: 'folder', path, name },
+                              { label: name, priority: 10, clip: 'scroll' },
+                            )}
+                            hoverStyle={
+                              hovered() ? undefined : { backgroundColor: stateLayer('hover') }
+                            }
+                            style={{
+                              minHeight: 28,
+                              paddingLeft: 6 + folderRow().depth * 14,
+                              paddingRight: 8,
+                              borderRadius: radius(8),
+                              borderWidth: 1.5,
+                              borderColor: hovered() ? C.accent : 'transparent',
+                              backgroundColor: hovered() ? stateLayer('selected') : 'transparent',
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 5,
+                              opacity: dragged() ? 0.4 : 1,
+                              cursor: dragged() ? 'grabbing' : 'grab',
+                            }}
+                          >
+                            <Icon
+                              name={folderRow().collapsed ? 'right' : 'down'}
+                              size={11}
+                              color={hovered() ? C.accentText : C.muted}
+                            />
+                            <Icon
+                              name={folderRow().collapsed ? 'folder' : 'folderOpen'}
+                              size={13}
+                              color={hovered() ? C.accentText : C.secondary}
+                            />
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  color: hovered() ? C.accentText : C.text,
+                                  fontWeight: fontWeights.medium,
+                                  flex: 1,
+                                  minWidth: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {folderRow().name}
+                            </Text>
+                            <If when={folderRow().noteCount > 0}>
+                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                                {folderRow().noteCount}
+                              </Text>
+                            </If>
+                          </View>
+                        }
                       >
-                        {folderRow().name}
-                      </Text>
-                      <If when={folderRow().noteCount > 0}>
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
-                          {folderRow().noteCount}
-                        </Text>
-                      </If>
-                    </Button>
-                  </View>
-                  <Button
-                    accessibilityLabel={tr('New note in {folder}', {
-                      folder: folderRow().name,
-                    })}
-                    onPress={() => props.onCreateNew(folderRow().path)}
-                    style={{
-                      width: 22,
-                      height: 22,
-                      borderRadius: radius(6),
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
+                        {treeAction('plus', tr('New note here'), () => newNote(path))}
+                        {treeAction('folder', tr('New subfolder'), () => createFolder(path))}
+                        {treeAction('edit', tr('Rename folder'), () =>
+                          edit.set({
+                            key,
+                            initial: name,
+                            submit: async (leaf) => {
+                              if (leaf === name) return;
+                              if (/[/\\]/.test(leaf)) throw new Error(tr('Invalid file name.'));
+                              await props.onMoveFolder(path, joinPath(folderOf(path), leaf));
+                            },
+                          }),
+                        )}
+                        {treeAction(
+                          'trash',
+                          tr('Delete folder'),
+                          () => void run(() => deleteFolder(path)),
+                        )}
+                      </ContextMenu>
+                    }
                   >
-                    <Icon name="plus" size={11} color={C.muted} />
-                  </Button>
-                  <If when={folderRow().empty && Boolean(props.onDeleteFolder)}>
-                    <Button
-                      accessibilityLabel={tr('Delete empty folder {folder}', {
-                        folder: folderRow().name,
-                      })}
-                      onPress={() => void props.onDeleteFolder?.(folderRow().path)}
-                      style={{
-                        width: 22,
-                        height: 22,
-                        borderRadius: radius(6),
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Icon name="trash" size={11} color={C.muted} />
-                    </Button>
+                    {nameInput(folderRow().depth)}
+                  </If>
+                  <If when={edit()?.key === 'create:' + path}>
+                    {nameInput(folderRow().depth + 1)}
                   </If>
                 </View>
               );
@@ -693,133 +1235,239 @@ export function NotesDocList(props: NotesDocListProps) {
             const noteRow = () => row() as Extract<PersonalRow, { kind: 'note' }>;
             const selected = () => props.isPersonalSelected(noteRow().note.id);
             const dragged = () => isDraggedNote(noteRow().note.id);
-            const currentDir = () => folderOf(noteRow().note.id);
-            const moveDestinations = computed(() => {
-              if (!props.onMoveNote) return [] as { folder: string; label: string }[];
-              const dir = currentDir();
-              const out: { folder: string; label: string }[] = [];
-              if (dir !== '') out.push({ folder: '', label: tr('Notes') });
-              for (const f of allPersonalFolders()) {
-                if (f !== dir) out.push({ folder: f, label: f });
-              }
-              return out;
-            });
+            const {
+              key,
+              note: { id },
+            } = noteRow();
             const dragHandlers = dropSession.draggableProps(
               () => ({
                 kind: 'note' as const,
                 id: noteRow().note.id,
-                title: noteRow().note.title,
               }),
               () => ({
                 label: noteRow().note.title,
                 icon: 'note' as const,
-                disabled: !props.onMoveNote,
               }),
             );
-            const nestedFolder = currentDir();
+            const nestedFolder = folderOf(id);
             const nestedFolderName = nestedFolder.split('/').at(-1) ?? nestedFolder;
-            const rowView = (
-              <View
-                ref={
-                  nestedFolder
-                    ? dropSession.registerTarget(
-                        `note-folder:${noteRow().note.id}`,
-                        { kind: 'folder', path: nestedFolder, name: nestedFolderName },
-                        { label: nestedFolderName, priority: 8, clip: 'scroll' },
-                      )
-                    : undefined
-                }
-                {...dragHandlers}
-                style={{
-                  borderRadius: radius(8),
-                  opacity: dragged() ? 0.35 : 1,
-                }}
-              >
-                <Button
-                  accessibilityLabel={noteRow().note.title}
-                  onPress={() => props.onOpenPersonal(noteRow().note.id)}
-                  style={{
-                    minHeight: 28,
-                    paddingLeft: 8 + noteRow().depth * 14,
-                    paddingRight: 8,
-                    borderRadius: radius(8),
-                    backgroundColor: selected() ? stateLayer('selected') : 'transparent',
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    cursor: props.onMoveNote ? (dragged() ? 'grabbing' : 'grab') : 'pointer',
-                  }}
-                >
-                  <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
-                  <Text
-                    style={[
-                      {
-                        ...captionTextStyle,
-                        color: selected() ? C.text : C.secondary,
-                        flex: 1,
-                        minWidth: 0,
-                      },
-                      { numberOfLines: 1 },
-                    ]}
-                  >
-                    {noteRow().note.title}
-                  </Text>
-                </Button>
-              </View>
-            );
+            const rowMeta = computed(() => {
+              const note = noteRow().note;
+              const status = normalizeNoteStatus(note.status);
+              const statusLabel = status ? formatNoteStatusLabel(status) : null;
+              const priorityLabel = note.priority ? formatPriorityLabel(note.priority) : null;
+              const isHighPriority = prioritySortRank(note.priority) <= 2;
+              const normalizedTags: string[] = [];
+              const seenTagKeys = new Set<string>();
+              for (const rawTag of note.tags) {
+                const clean = normalizeNoteTag(rawTag);
+                if (!clean) continue;
+                const key = clean.toLowerCase();
+                if (seenTagKeys.has(key)) continue;
+                seenTagKeys.add(key);
+                normalizedTags.push(clean);
+              }
+              const previewTags = normalizedTags.slice(0, 2);
+              const extraTags = Math.max(0, normalizedTags.length - previewTags.length);
+              const hasMeta = Boolean(statusLabel || priorityLabel || previewTags.length > 0);
+              return {
+                statusLabel,
+                priorityLabel,
+                isHighPriority,
+                previewTags,
+                extraTags,
+                hasMeta,
+              };
+            });
+            const title = () => noteRow().note.title;
             return (
-              <ContextMenu
-                disabled={moveDestinations().length === 0}
-                offset={4}
-                margin={8}
-                popupStyle={{ ...floatingStyle(), minWidth: 180 }}
-                trigger={rowView}
-              >
-                <Each of={moveDestinations()} key={(d) => d.folder || '__root__'}>
-                  {(dest) => (
-                    <MenuItem
-                      accessibilityLabel={`${tr('Move note')} → ${dest().label}`}
-                      onSelect={() => void props.onMoveNote?.(noteRow().note.id, dest().folder)}
-                      style={menuRowStyle()}
-                      hoverStyle={menuRowHoverStyle()}
-                      focusStyle={menuRowHoverStyle()}
-                    >
-                      <Icon
-                        name={dest().folder ? 'folder' : 'note'}
-                        size={13}
-                        color={C.secondary}
-                      />
-                      <Text
-                        style={[
-                          { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                          { numberOfLines: 1 },
-                        ]}
+              <If
+                when={edit()?.key === key}
+                else={
+                  <ContextMenu
+                    disabled={dropSession.isDragging()}
+                    offset={4}
+                    {...dropdownMotionProps('bottom', 'start')}
+                    margin={8}
+                    popupStyle={{ ...floatingStyle(), minWidth: 180 }}
+                    trigger={
+                      <View
+                        role="button"
+                        accessibilityLabel={title()}
+                        onPress={() => props.onOpenPersonal(id)}
+                        {...dragHandlers}
+                        ref={
+                          nestedFolder
+                            ? dropSession.registerTarget(
+                                'note-folder:' + id,
+                                { kind: 'folder', path: nestedFolder, name: nestedFolderName },
+                                { label: nestedFolderName, priority: 8, clip: 'scroll' },
+                              )
+                            : undefined
+                        }
+                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                        style={{
+                          minHeight: 28,
+                          paddingLeft: 8 + noteRow().depth * 14,
+                          paddingRight: 8,
+                          paddingVertical: rowMeta().hasMeta ? 5 : 0,
+                          borderRadius: radius(8),
+                          backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                          flexDirection: 'column',
+                          justifyContent: 'center',
+                          gap: 2,
+                          cursor: dragged() ? 'grabbing' : 'grab',
+                          opacity: dragged() ? 0.4 : 1,
+                        }}
                       >
-                        {`${tr('Move note')} → ${dest().label}`}
-                      </Text>
-                    </MenuItem>
-                  )}
-                </Each>
-              </ContextMenu>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
+                          <Text
+                            style={[
+                              {
+                                ...captionTextStyle,
+                                color: selected() ? C.text : C.secondary,
+                                flex: 1,
+                                minWidth: 0,
+                              },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {noteRow().note.title}
+                          </Text>
+                        </View>
+                        <If when={rowMeta().hasMeta}>
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 5,
+                              paddingLeft: 19,
+                            }}
+                          >
+                            <If when={Boolean(rowMeta().statusLabel)}>
+                              <Text
+                                style={[
+                                  {
+                                    fontSize: fontSizes.caption,
+                                    lineHeight: 16,
+                                    color: C.secondary,
+                                    flexShrink: 0,
+                                  },
+                                  { numberOfLines: 1 },
+                                ]}
+                              >
+                                {rowMeta().statusLabel!}
+                              </Text>
+                            </If>
+                            <If when={Boolean(rowMeta().priorityLabel)}>
+                              <Text
+                                style={[
+                                  {
+                                    fontSize: fontSizes.caption,
+                                    lineHeight: 16,
+                                    color: rowMeta().isHighPriority ? C.accentText : C.muted,
+                                    fontWeight: rowMeta().isHighPriority
+                                      ? fontWeights.medium
+                                      : fontWeights.regular,
+                                    flexShrink: 0,
+                                  },
+                                  { numberOfLines: 1 },
+                                ]}
+                              >
+                                {rowMeta().priorityLabel!}
+                              </Text>
+                            </If>
+                            <If when={rowMeta().previewTags.length > 0}>
+                              <Text
+                                style={[
+                                  {
+                                    fontSize: fontSizes.caption,
+                                    lineHeight: 16,
+                                    color: C.muted,
+                                    flex: 1,
+                                    minWidth: 0,
+                                  },
+                                  { numberOfLines: 1 },
+                                ]}
+                              >
+                                {rowMeta()
+                                  .previewTags.map((t) => `#${t}`)
+                                  .join(' ') +
+                                  (rowMeta().extraTags > 0 ? ` +${rowMeta().extraTags}` : '')}
+                              </Text>
+                            </If>
+                          </View>
+                        </If>
+                      </View>
+                    }
+                  >
+                    {treeAction('edit', tr('Rename'), () =>
+                      edit.set({
+                        key,
+                        initial: title(),
+                        submit: (name) => props.onRenameNote(id, name),
+                      }),
+                    )}
+                    {treeAction('plus', nestedFolder ? tr('New note here') : tr('New note'), () =>
+                      newNote(nestedFolder),
+                    )}
+                    {treeAction(
+                      'trash',
+                      tr('Delete note'),
+                      () =>
+                        void run(async () => {
+                          if (await confirmDelete(tr('Delete note “{title}”?', { title: title() })))
+                            await props.onDeleteNote(id);
+                        }),
+                    )}
+                  </ContextMenu>
+                }
+              >
+                {nameInput(noteRow().depth)}
+              </If>
             );
           }}
         </Each>
 
-        <If when={personalRows().length === 0 && filterQuery().trim().length > 0}>
-          <Text
+        <If
+          when={personalRows().length === 0 && filteredWorkspaceCount() === 0 && anyFilterActive()}
+        >
+          <View
             style={{
-              ...captionTextStyle,
-              color: C.muted,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
               paddingHorizontal: 8,
               paddingVertical: 4,
             }}
           >
-            {tr('No matching notes')}
-          </Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No matching notes')}</Text>
+            <If when={activeMetaCount() > 0}>
+              <Button
+                accessibilityLabel={tr('Clear filters')}
+                onPress={resetMetadataFilters}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 6,
+                  borderRadius: radius(6),
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                  {tr('Clear filters')}
+                </Text>
+              </Button>
+            </If>
+          </View>
         </If>
       </View>
-
-      <If when={props.workspaceDocs().length > 0}>
+      <If
+        when={
+          props.workspaceDocs().length > 0 && (!anyFilterActive() || filteredWorkspaceCount() > 0)
+        }
+      >
         <View style={{ gap: 2 }}>
           <View
             style={{
@@ -834,7 +1482,7 @@ export function NotesDocList(props: NotesDocListProps) {
               {tr('Workspace Markdown')}
             </Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>
-              {props.workspaceDocs().length}
+              {anyFilterActive() ? filteredWorkspaceCount() : props.workspaceDocs().length}
             </Text>
           </View>
           <Each of={workspaceRows()} key={(r) => r.key}>
@@ -929,6 +1577,33 @@ export function NotesDocList(props: NotesDocListProps) {
       </If>
     </View>
   );
+  const fullscreen = props.children !== undefined;
+  return (
+    <ContextMenu
+      disabled={dropSession.isDragging() || !!edit()}
+      offset={4}
+      {...dropdownMotionProps('bottom', 'start')}
+      margin={8}
+      style={fullscreen ? { flex: 1 } : undefined}
+      popupStyle={{ ...floatingStyle(), minWidth: 170 }}
+      trigger={
+        <View style={fullscreen ? { flex: 1 } : undefined}>
+          <Scroll
+            ref={dropSession.registerClip('scroll')}
+            onScroll={dropSession.invalidate}
+            style={fullscreen ? { flex: 1 } : { maxHeight: 340 }}
+            contentStyle={fullscreen ? { padding: 10, gap: 16 } : undefined}
+          >
+            {list}
+            {props.children}
+          </Scroll>
+        </View>
+      }
+    >
+      {treeAction('plus', tr('New note'), () => props.onCreateNew())}
+      {treeAction('folder', tr('New folder'), () => createFolder())}
+    </ContextMenu>
+  );
 }
 
 export interface NotesFullscreenSidebarProps extends NotesDocListProps {
@@ -941,8 +1616,6 @@ export interface NotesFullscreenSidebarProps extends NotesDocListProps {
 }
 
 export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
-  const scrollViewport = signal<ViewRef | null>(null);
-  const scrollTick = signal(0);
   return (
     <View
       style={{
@@ -952,29 +1625,7 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
         backgroundColor: C.chrome,
       }}
     >
-      <Scroll
-        ref={(node) => scrollViewport.set(node)}
-        onScroll={() => scrollTick.set(scrollTick() + 1)}
-        style={{ flex: 1 }}
-        contentStyle={{ padding: 10, gap: 16 }}
-      >
-        <NotesDocList
-          notes={props.notes}
-          folders={props.folders}
-          workspaceDocs={props.workspaceDocs}
-          isPersonalSelected={props.isPersonalSelected}
-          scrollViewport={scrollViewport}
-          scrollTick={scrollTick}
-          isWorkspaceSelected={props.isWorkspaceSelected}
-          onCreateNew={props.onCreateNew}
-          onCreateFolder={props.onCreateFolder}
-          onDeleteFolder={props.onDeleteFolder}
-          onMoveNote={props.onMoveNote}
-          onMoveFolder={props.onMoveFolder}
-          onOpenPersonal={props.onOpenPersonal}
-          onOpenWorkspace={props.onOpenWorkspace}
-        />
-
+      <NotesDocList {...props}>
         <If when={props.outline().length > 0}>
           <View style={{ gap: 2 }}>
             <Text
@@ -1084,7 +1735,7 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
             </Each>
           </View>
         </If>
-      </Scroll>
+      </NotesDocList>
     </View>
   );
 }

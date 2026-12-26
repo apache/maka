@@ -145,6 +145,10 @@ struct ImageDecor {
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
+    /// When the image's fade-in ends (`CACurrentMediaTime`), for a test's
+    /// screenshot ([`Decor::fading`]).
+    #[cfg(any(feature = "dev", test))]
+    fade_end: f64,
 }
 
 /// The layers decoration added to a view, created on demand.
@@ -179,6 +183,12 @@ impl Decor {
     /// active interactive Liquid Glass (macOS 27+).
     pub(crate) fn interactive_glass_content(&self) -> Option<&objc2_app_kit::NSView> {
         self.visual.as_ref()?.interactive_glass_content()
+    }
+
+    /// A shader draws instead of the children: their container's mask
+    /// hides them ([`hide_children`]), and nothing else may take its place.
+    pub(crate) fn hides_children(&self) -> bool {
+        self.hidden
     }
 
     #[cfg(test)]
@@ -217,6 +227,10 @@ impl Decor {
         };
         let key = ns_string!("frames");
         layer.removeAnimationForKey(key);
+        #[cfg(any(feature = "dev", test))]
+        if let Some(img) = self.image.as_deref_mut() {
+            img.fade_end = objc2_quartz_core::CACurrentMediaTime() + fade.max(0.0);
+        }
         if fade > 0.0 {
             // A crossfade from what was shown (nothing or a placeholder).
             let transition = CATransition::animation();
@@ -244,7 +258,7 @@ impl Decor {
                 .map(|t| NSNumber::new_f64(*t))
                 .collect();
             let animation = CAKeyframeAnimation::animationWithKeyPath(Some(ns_string!("contents")));
-            // SAFETY: an array of CGImages, valid `contents` values.
+            // SAFETY: an array of IOSurfaces or CGImages, valid `contents` values.
             unsafe { animation.setValues(Some(&NSArray::from_retained_slice(&values))) };
             animation.setKeyTimes(Some(&NSArray::from_retained_slice(&times)));
             // SAFETY: an immutable Core Animation constant.
@@ -257,12 +271,23 @@ impl Decor {
                 // Leave the last frame on the model layer when Core Animation
                 // removes the animation. Tint masks still use the first frame.
                 quiet(|| {
-                    // SAFETY: each value is a CGImage suitable for layer contents.
+                    // SAFETY: each value is an IOSurface or a CGImage, valid layer contents.
                     unsafe { layer.setContents(values.last().map(|frame| &**frame)) };
                 });
             }
             layer.addAnimation_forKey(&animation, Some(key));
         }
+    }
+
+    /// Whether its image still fades in ([`Decor::set_image`]). Core
+    /// Animation runs the fade on its own clock, and leaves a transition
+    /// that ended on the layer until something commits again: an idle
+    /// app's still lists it seconds later. So the time it ends is kept.
+    #[cfg(any(feature = "dev", test))]
+    pub(crate) fn fading(&self) -> bool {
+        self.image
+            .as_deref()
+            .is_some_and(|i| objc2_quartz_core::CACurrentMediaTime() < i.fade_end)
     }
 
     /// Puts the image into the picture layer, or into the tint mask.
@@ -612,7 +637,10 @@ impl Decor {
                 self.mask = None;
                 None
             };
-            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m);
+            // A scroll view's fading edges mask its container in place of
+            // a clip shape, which it never has (it takes one radius).
+            let fade = container.and_then(|_| crate::scroll::fade_mask(s));
+            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m).or(fade.as_deref());
             set_clip_mask(cl, mask, self.hidden && container.is_some());
         }
 
@@ -660,17 +688,7 @@ impl Decor {
             }
         }
 
-        if let Some((x, y, blur, color)) = crate::visual::drop_shadow(style) {
-            // `drop-shadow()`: follows the content's shape (no path).
-            layer.setShadowColor(cg_color(Color(color.0 | 0xff)).as_deref());
-            layer.setShadowOpacity((color.0 & 0xff) as f32 / 255.0);
-            layer.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
-            layer.setShadowRadius(blur as CGFloat / 2.0);
-            layer.setShadowPath(None);
-        } else {
-            layer.setShadowOpacity(0.0);
-            layer.setShadowPath(None);
-        }
+        sync_drop_shadow(layer, style);
         let covered = covers_shadows && kind != Kind::Text;
         // The corner mask sits on the view's own layer when there is no
         // container: the visual masks that layer too, and chains its masks
@@ -885,6 +903,30 @@ pub(crate) fn hide_children(view: &NshView, hidden: bool) {
     }
 }
 
+/// Sets the shadow of `style`'s `drop-shadow()` on the view's own layer.
+fn sync_drop_shadow(layer: &CALayer, style: &ViewStyle) {
+    if let Some((x, y, blur, color)) = crate::visual::drop_shadow(style) {
+        // `drop-shadow()`: follows the content's shape (no path).
+        layer.setShadowColor(cg_color(Color(color.0 | 0xff)).as_deref());
+        layer.setShadowOpacity((color.0 & 0xff) as f32 / 255.0);
+        layer.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
+        layer.setShadowRadius(blur as CGFloat / 2.0);
+        layer.setShadowPath(None);
+    } else {
+        layer.setShadowOpacity(0.0);
+        layer.setShadowPath(None);
+    }
+}
+
+/// AppKit clears a view layer's `shadowOpacity` when its appearance changes
+/// (`-[NSView _viewDidChangeAppearance:]`); re-apply the view's `drop-shadow()`
+/// without waiting for a shape change that the decor cache would skip.
+pub(crate) fn apply_drop_shadow(view: &NshView) {
+    if let Some(layer) = view.ns().layer() {
+        sync_drop_shadow(&layer, view.state().style());
+    }
+}
+
 /// Applies a view's decoration (background, corners, borders, shadows,
 /// clipping, effects) to its layers. Cheap when nothing changed.
 pub(crate) fn apply(view: &NshView) {
@@ -899,12 +941,16 @@ pub(crate) fn apply(view: &NshView) {
     let kind = Kind::of(&view.state());
     // A view that clips its children and draws outside its box (a shadow,
     // an outline) clips them in a container instead; so does one with a
-    // clip path, whose mask takes the view's own layer.
+    // clip path, whose mask takes the view's own layer, and one whose
+    // children a shared element's move scales, by their container's
+    // sublayer transform ([`NshView::moved`]).
     let needs_container = {
         let s = view.state();
         kind == Kind::View
             && s.clips()
-            && (crate::visual::draws_outside(s.style()) || s.style().clip_path().is_some())
+            && (crate::visual::draws_outside(s.style())
+                || s.style().clip_path().is_some()
+                || s.content_scale().is_some())
     };
     if needs_container && view.container_view().is_none() {
         view.ensure_container();
@@ -976,16 +1022,7 @@ pub(crate) fn apply(view: &NshView) {
 /// Whether `s` draws nothing on its view's own layer: no background,
 /// border, outline, effects, glass, backdrop, clipping or blending (#2066).
 pub(crate) fn bare(s: &ViewState) -> bool {
-    let style = s.style();
-    s.background().is_transparent()
-        && !s.borders().is_visible()
-        && style.outline.width.0 <= 0.0
-        && style.effects.is_none()
-        && style.glass_effect == Default::default()
-        && style.macos_backdrop.is_none()
-        && style.tint_color.is_none()
-        && style.clip_path().is_none()
-        && style.blend_mode == Default::default()
+    bare_style(s.style())
         && !s.clips()
         && s.anim().background.is_none()
         && s.anim().border_color.is_none()
@@ -993,25 +1030,44 @@ pub(crate) fn bare(s: &ViewState) -> bool {
         && s.gpu.is_none()
 }
 
-/// [`bare`] but for what a leaf's box draws itself (#2066): a clip, a
-/// solid background and corners sharing one radius, which its `CALayer`
-/// carries as `masksToBounds`, `backgroundColor` and `cornerRadius`
-/// ([`box_paint`]). Borders, shadows, gradients and the rest need its view.
-pub(crate) fn boxable(s: &ViewState) -> bool {
-    let style = s.style();
-    shared(&style.radii()).is_some()
-        && !s.borders().is_visible()
-        && style.outline.width.0 <= 0.0
+/// What [`bare`] asks of the style alone.
+pub(crate) fn bare_style(style: &ViewStyle) -> bool {
+    undecorated(style)
+        && !style.overflow_hidden
+        && !style.borders.is_visible()
+        && style.background_color.is_transparent()
+}
+
+/// No outline, effects, glass, tint, clip path or blend mode, none of which
+/// a leaf's layer shows.
+fn undecorated(style: &ViewStyle) -> bool {
+    style.outline.width.0 <= 0.0
         && style.effects.is_none()
         && style.glass_effect == Default::default()
         && style.macos_backdrop.is_none()
         && style.tint_color.is_none()
         && style.clip_path().is_none()
         && style.blend_mode == Default::default()
+}
+
+/// [`bare`] but for what a leaf's box draws itself (#2066): a clip, a
+/// solid background and corners sharing one radius, which its `CALayer`
+/// carries as `masksToBounds`, `backgroundColor` and `cornerRadius`
+/// ([`box_paint`]), and a plain border ([`box_border`]). Other borders,
+/// shadows, gradients and the rest need its view.
+pub(crate) fn boxable(s: &ViewState) -> bool {
+    boxable_style(s.style())
         && s.anim().background.is_none()
         && s.anim().border_color.is_none()
         && s.shader.is_none()
         && s.gpu.is_none()
+}
+
+/// What [`boxable`] asks of the style alone.
+pub(crate) fn boxable_style(style: &ViewStyle) -> bool {
+    undecorated(style)
+        && shared(&style.radii()).is_some()
+        && (!style.borders.is_visible() || plain_border(style, false).is_some())
 }
 
 /// What a leaf's box shows of a [`boxable`] view `w` × `h` points large:
@@ -1045,6 +1101,118 @@ impl BoxPaint {
         }
         if self.radius != old.radius || self.continuous != old.continuous {
             set_corners(layer, self.radius as CGFloat, self.continuous);
+        }
+    }
+}
+
+/// A border a leaf's box draws: one solid side, or two facing ones, of one
+/// color (a row's `border-b`, a table's rules), each a plain layer filled
+/// with the color. Sides that meet are one shape, as two layers would show
+/// a seam between device pixels. A ring's shape layer costs Core Animation a path to
+/// encode and rasterize, and its view a backing layer and an `NSView` in
+/// the hierarchy; a page of ruled rows has one of each per row.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct BoxBorder {
+    /// Top, right, bottom, left; 0 for a side that draws nothing.
+    widths: [f32; 4],
+    color: Color,
+    /// Drawn over the children, as [`Decor::shape`] does where they are
+    /// clipped.
+    in_front: bool,
+}
+
+/// The visible border of `s` a box can draw ([`BoxBorder`]), if it is one.
+pub(crate) fn box_border(s: &ViewState) -> Option<BoxBorder> {
+    plain_border(s.style(), s.clips())
+}
+
+/// The visible border of `style` if a box can draw it. Not one whose color
+/// may animate, which its view's layer shows.
+fn plain_border(style: &ViewStyle, in_front: bool) -> Option<BoxBorder> {
+    let b = &style.borders;
+    if !b.is_visible()
+        || b.style != BorderStyle::Solid
+        || style.animation.is_some()
+        || style.transition.is_some()
+        || shared(&style.radii()).is_none_or(|r| r > 0.0)
+    {
+        return None;
+    }
+    let widths = b.widths.to_array().map(|w| w.0.max(0.0));
+    let [top, right, bottom, left] = widths.map(|w| w > 0.0);
+    if (top || bottom) && (left || right) {
+        return None;
+    }
+    let mut colors = (0..4).filter(|&i| widths[i] > 0.0).map(|i| b.colors[i]);
+    let color = colors.next()?;
+    colors.all(|c| c == color).then_some(BoxBorder {
+        widths,
+        color,
+        in_front,
+    })
+}
+
+/// The layers a box shows its border with ([`BoxBorder`]), and what they
+/// show.
+#[derive(Default)]
+pub(crate) struct BoxSides {
+    shown: Option<(BoxBorder, (f32, f32))>,
+    layers: Vec<Retained<CALayer>>,
+}
+
+impl BoxSides {
+    /// Shows `border` (none: takes its layers out) in `host`, a box
+    /// `w` × `h` points large.
+    pub(crate) fn show(&mut self, border: Option<BoxBorder>, host: &CALayer, w: f32, h: f32) {
+        let next = border.map(|b| (b, (w, h)));
+        if self.shown == next {
+            return;
+        }
+        self.shown = next;
+        let Some(b) = border else {
+            return self.clear();
+        };
+        let [top, right, bottom, left] = b.widths;
+        // Facing sides share a box smaller than both: no pixel is painted
+        // twice, which a translucent color would show.
+        let (top, left) = (top.min(h), left.min(w));
+        let (bottom, right) = (bottom.min(h - top), right.min(w - left));
+        let sides = [
+            (0.0, 0.0, w, top),
+            (w - right, 0.0, right, h),
+            (0.0, h - bottom, w, bottom),
+            (0.0, 0.0, left, h),
+        ];
+        let color = cg_color(b.color);
+        let mut used = 0;
+        for (x, y, w, h) in sides.into_iter().filter(|s| s.2 > 0.0 && s.3 > 0.0) {
+            if used == self.layers.len() {
+                let layer = CALayer::new();
+                layer.setAnchorPoint(CGPoint::ZERO);
+                host.addSublayer(&layer);
+                self.layers.push(layer);
+            }
+            let layer = &self.layers[used];
+            layer.setZPosition(if b.in_front { IN_FRONT } else { BORDER_BEHIND });
+            layer.setBackgroundColor(color.as_deref());
+            layer.setBounds(CGRect::new(
+                CGPoint::ZERO,
+                CGSize::new(w as CGFloat, h as CGFloat),
+            ));
+            layer.setPosition(CGPoint::new(x as CGFloat, y as CGFloat));
+            used += 1;
+        }
+        for layer in self.layers.drain(used..) {
+            layer.removeFromSuperlayer();
+        }
+    }
+
+    /// Takes its layers out of the box, before the box's other layers go
+    /// to its view's or the view draws the border itself.
+    pub(crate) fn clear(&mut self) {
+        self.shown = None;
+        for layer in self.layers.drain(..) {
+            layer.removeFromSuperlayer();
         }
     }
 }
@@ -1801,5 +1969,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A state with `widths` (top, right, bottom, left) of one translucent
+    /// color.
+    fn ruled(widths: [f32; 4]) -> ViewState {
+        let mut s = ViewState::new(1, ViewKind::View);
+        let b = &mut s.style_box_mut().borders;
+        let [top, right, bottom, left] = widths.map(px);
+        b.widths = Edges {
+            top,
+            right,
+            bottom,
+            left,
+        };
+        b.colors = [Color(0x22c55e80); 4];
+        s
+    }
+
+    #[test]
+    fn a_box_draws_a_plain_border_as_the_view_does() {
+        let (w, h) = (20usize, 12usize);
+        for widths in [
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [2.0, 0.0, 3.0, 0.0],
+            [0.0, 1.0, 0.0, 4.0],
+            [8.0, 0.0, 9.0, 0.0],
+        ] {
+            let s = ruled(widths);
+            assert!(boxable(&s), "{widths:?}");
+            let host = || {
+                let l = CALayer::new();
+                l.setAnchorPoint(CGPoint::ZERO);
+                l.setBounds(CGRect::new(
+                    CGPoint::ZERO,
+                    CGSize::new(w as CGFloat, h as CGFloat),
+                ));
+                l
+            };
+            let (a, b) = (host(), host());
+            let mut sides = BoxSides::default();
+            sides.show(box_border(&s), &a, w as f32, h as f32);
+            let mut d = Decor::default();
+            let borders = s.borders();
+            d.set_ring(&b, Some(&borders), b.bounds(), CornerRadii::default(), true);
+            d.set_border_colors(&b, None, &borders);
+            let (shown, expected) = (pixels(&a, w, h), pixels(&b, w, h));
+            assert!(expected.iter().any(|&c| c != 0), "{widths:?}: a border");
+            assert!(
+                shown
+                    .iter()
+                    .zip(&expected)
+                    .all(|(x, y)| x.abs_diff(*y) <= 1),
+                "{widths:?}: the same border"
+            );
+            sides.show(None, &a, w as f32, h as f32);
+            assert!(pixels(&a, w, h).iter().all(|&c| c == 0), "taken out");
+        }
+    }
+
+    #[test]
+    fn only_plain_borders_go_in_a_box() {
+        let row = [0.0, 0.0, 1.0, 0.0];
+        let not = |what: &str, change: &dyn Fn(&mut ViewStyle)| {
+            let mut s = ruled(row);
+            change(s.style_box_mut());
+            assert!(!boxable(&s), "{what}");
+        };
+        not("dashed", &|s| s.borders.style = BorderStyle::Dashed);
+        not("round corners", &|s| s.border_radius = px(4.0));
+        not("two colors", &|s| {
+            s.borders.widths.top = px(1.0);
+            s.borders.colors[0] = Color(0xff0000ff);
+        });
+        not("sides that meet", &|s| s.borders.widths.left = px(1.0));
+        // A side that draws nothing has no say.
+        let mut s = ruled(row);
+        s.style_box_mut().borders.colors[0] = Color(0xff0000ff);
+        assert!(boxable(&s));
     }
 }

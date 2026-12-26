@@ -92,10 +92,16 @@ impl Goals {
         self.changed.send_modify(|_| {});
         self.wake.notify_one();
     }
-    pub(super) async fn save(&self, saved: Saved<BackgroundGrant>) -> Result<(), String> {
-        self.repository.save(saved).await.map_err(reason)?;
+    pub(super) async fn save_typed(
+        &self,
+        saved: Saved<BackgroundGrant>,
+    ) -> Result<(), maka_goal::goal::Error> {
+        self.repository.save(saved).await?;
         self.written();
         Ok(())
+    }
+    pub(super) async fn save(&self, saved: Saved<BackgroundGrant>) -> Result<(), String> {
+        self.save_typed(saved).await.map_err(reason)
     }
 }
 fn detail(saved: Saved<BackgroundGrant>) -> GoalDetail {
@@ -197,12 +203,14 @@ impl Owner {
         let kind = BackgroundKind::Goal(id);
         match approval.backend {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
                 thinking_level,
             } => {
                 let model = ModelSelection {
+                    host_root_id,
                     connection_id,
                     model_id,
                     service_tier,
@@ -262,7 +270,7 @@ impl Owner {
             .await
             .map_err(reason)
     }
-    pub(super) async fn retire_goal(&self, session: &str) -> Result<(), String> {
+    pub(super) async fn retire_goal(&self, session: &str) -> Result<(), GoalRetirementError> {
         let _gate = self.goals.gate.lock().await;
         match self.goals.repository.read(session).await {
             Ok(Some(mut saved)) => {
@@ -273,10 +281,13 @@ impl Owner {
                     saved
                         .goal
                         .control(maka_goal::goal::Control::Cancel)
-                        .map_err(reason)?;
+                        .map_err(GoalRetirementError::permanent)?;
                 }
                 saved.goal.pending = None;
-                self.goals.save(saved).await
+                self.goals
+                    .save_typed(saved)
+                    .await
+                    .map_err(GoalRetirementError::from)
             }
             Ok(None) => self.forget_goal(session, None).await,
             Err(maka_goal::goal::Error::Invalid(error)) => {
@@ -285,7 +296,7 @@ impl Owner {
                     .storage
                     .read(maka_goal::goal::record_key(session))
                     .await
-                    .map_err(reason)?
+                    .map_err(GoalRetirementError::from)?
                     .filter(|record| record.data.value().is_some());
                 let Some(record) = record else {
                     return self.forget_goal(session, None).await;
@@ -297,16 +308,20 @@ impl Owner {
                 );
                 self.forget_goal(session, Some(record)).await
             }
-            Err(maka_goal::goal::Error::Storage(error)) => Err(reason(error)),
+            Err(maka_goal::goal::Error::Storage(error)) => Err(error.into()),
         }
     }
-    async fn forget_goal(&self, session: &str, record: Option<Record>) -> Result<(), String> {
+    async fn forget_goal(
+        &self,
+        session: &str,
+        record: Option<Record>,
+    ) -> Result<(), GoalRetirementError> {
         let (revision, mut index) = self
             .goals
             .repository
             .schedule_snapshot()
             .await
-            .map_err(reason)?;
+            .map_err(GoalRetirementError::from)?;
         let scheduled = index.sessions.remove(session).is_some();
         if !scheduled && record.is_none() {
             return Ok(());
@@ -316,7 +331,9 @@ impl Owner {
             mutations.push(Mutation {
                 key: "schedule".into(),
                 expected_revision: revision,
-                data: Data::Present(serde_json::to_value(index).map_err(reason)?),
+                data: Data::Present(
+                    serde_json::to_value(index).map_err(GoalRetirementError::permanent)?,
+                ),
             });
         }
         if let Some(record) = record {
@@ -326,7 +343,11 @@ impl Owner {
                 data: Data::Deleted,
             });
         }
-        self.goals.storage.batch(mutations).await.map_err(reason)?;
+        self.goals
+            .storage
+            .batch(mutations)
+            .await
+            .map_err(GoalRetirementError::from)?;
         self.goals.written();
         Ok(())
     }
@@ -343,9 +364,9 @@ impl Owner {
         let owner = self.clone();
         let job = self.workers.spawn(async move {
             let session = match &input {
-                GoalChange::Create { session_id, .. } | GoalChange::Control { session_id, .. } => {
-                    session_id.clone()
-                }
+                GoalChange::Create { session_id, .. }
+                | GoalChange::Edit { session_id, .. }
+                | GoalChange::Control { session_id, .. } => session_id.clone(),
             };
             let current = owner.mutable_session(&session).await?;
             {
@@ -471,14 +492,18 @@ impl GoalMutation {
             ) => return Ok(rejected("goal_authorization_changed".into())),
             Err(error) => return Err(error),
         }
-        let revision = old.as_ref().map_or(1, |saved| saved.revision + 1);
-        match &self.input {
-            GoalChange::Create {
-                objective,
-                token_budget,
-                start,
-                ..
-            } => {
+        let actual = old.as_ref().map(|saved| saved.revision);
+        let revision = actual.unwrap_or(0) + 1;
+        let saved = match (&self.input, old) {
+            (
+                GoalChange::Create {
+                    objective,
+                    token_budget,
+                    start,
+                    ..
+                },
+                old,
+            ) => {
                 let grant = match &self.approval {
                     Ok(Some(grant)) => grant.clone(),
                     Err(error) => return Ok(rejected(error.clone())),
@@ -526,28 +551,39 @@ impl GoalMutation {
                     index,
                 )
                 .map_err(|error| StoreError::InvalidTransition(reason(error)))?;
-                Ok((
+                return Ok((
                     GoalResult::Committed {
                         goal_id: id,
                         revision,
                     },
                     mutations,
-                ))
+                ));
             }
-            GoalChange::Control {
-                goal_id,
-                revision: expected,
-                action,
-                budget,
-                approval,
-                ..
-            } => {
-                let actual = old.as_ref().map(|saved| saved.revision);
-                let Some(mut saved) =
-                    old.filter(|saved| saved.goal.id == *goal_id && saved.revision == *expected)
-                else {
-                    return Ok((GoalResult::Conflict { actual }, vec![]));
-                };
+            (
+                GoalChange::Edit {
+                    goal_id,
+                    revision: expected,
+                    objective,
+                    ..
+                },
+                Some(mut saved),
+            ) if saved.goal.id == *goal_id && saved.revision == *expected => {
+                if let Err(error) = saved.goal.edit(objective) {
+                    return Ok(rejected(reason(error)));
+                }
+                saved
+            }
+            (
+                GoalChange::Control {
+                    goal_id,
+                    revision: expected,
+                    action,
+                    budget,
+                    approval,
+                    ..
+                },
+                Some(mut saved),
+            ) if saved.goal.id == *goal_id && saved.revision == *expected => {
                 if approval.is_some() {
                     if *action != GoalControl::Resume || saved.goal.pending.is_some() {
                         return Ok(rejected("goal_approval_invalid".into()));
@@ -579,18 +615,15 @@ impl GoalMutation {
                 if let Err(error) = saved.goal.control(*action) {
                     return Ok(rejected(reason(error)));
                 }
-                let (index_revision, index) = self.schedule(connection)?;
-                let mutations = Repository::prepare_save(saved, index_revision, index)
-                    .map_err(|error| StoreError::InvalidTransition(reason(error)))?;
-                Ok((
-                    GoalResult::Committed {
-                        goal_id: *goal_id,
-                        revision,
-                    },
-                    mutations,
-                ))
+                saved
             }
-        }
+            _ => return Ok((GoalResult::Conflict { actual }, vec![])),
+        };
+        let goal_id = saved.goal.id;
+        let (index_revision, index) = self.schedule(connection)?;
+        let mutations = Repository::prepare_save(saved, index_revision, index)
+            .map_err(|error| StoreError::InvalidTransition(reason(error)))?;
+        Ok((GoalResult::Committed { goal_id, revision }, mutations))
     }
 }
 #[derive(Serialize)]
@@ -666,6 +699,51 @@ impl Statement for GoalMutation {
         )
     }
 }
+
+#[derive(Debug)]
+pub(super) enum GoalRetirementError {
+    Permanent(String),
+    Retryable(String),
+}
+
+impl GoalRetirementError {
+    fn permanent(error: impl std::fmt::Display) -> Self {
+        Self::Permanent(error.to_string())
+    }
+
+    fn retryable(error: impl std::fmt::Display) -> Self {
+        Self::Retryable(error.to_string())
+    }
+}
+
+impl std::fmt::Display for GoalRetirementError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Permanent(error) | Self::Retryable(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for GoalRetirementError {}
+
+impl From<maka_goal::goal::Error> for GoalRetirementError {
+    fn from(error: maka_goal::goal::Error) -> Self {
+        match error {
+            maka_goal::goal::Error::Invalid(error) => Self::permanent(error),
+            maka_goal::goal::Error::Storage(error) => error.into(),
+        }
+    }
+}
+
+impl From<maka_plugin_core::storage::StoreError> for GoalRetirementError {
+    fn from(error: maka_plugin_core::storage::StoreError) -> Self {
+        match error {
+            maka_plugin_core::storage::StoreError::Retired => Self::permanent(error),
+            _ => Self::retryable(error),
+        }
+    }
+}
+
 fn reason(error: impl std::fmt::Display) -> String {
     error.to_string()
 }

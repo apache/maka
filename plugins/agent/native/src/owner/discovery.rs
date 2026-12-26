@@ -1012,6 +1012,8 @@ impl Owner {
                         } else {
                             permissions()
                         },
+                        host_capabilities: Default::default(),
+                        host_capability_ceiling: Some(Default::default()),
                         native_access_before_external: None,
                         boundary_revision: 0,
                     },
@@ -1065,7 +1067,10 @@ impl Owner {
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 message_id: format!("m_{}", job.request),
-                origin: None,
+                origin: Some(MessageOrigin::Discovery {
+                    task_id: job.task_id.clone(),
+                    title: fire.title.clone(),
+                }),
                 submitted_content_digest: input.content_digest().map_err(reason)?,
                 content: input.clone(),
             },

@@ -480,7 +480,7 @@ impl NativeSurface for TerminalSurface {
             self.cancel_pointer();
             crate::text_input::terminal_composition(self.view.surface(), "", "", None, false)?;
         }
-        crate::text_input::window_focus(self.view.surface(), active);
+        crate::text_input::window_focus_for(self.view.surface(), nsh_core::ROOT_ID, active);
         self.view.surface().activation_changed(active);
         crate::system::lifecycle_changed(self.view.surface());
         self.sync_focus();
@@ -1280,6 +1280,86 @@ mod tests {
         });
         assert_eq!(terminal.editor_text().as_deref(), Some("seed"));
         assert!(!terminal.pressable_bounds("edits:0").is_empty());
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn stranded_char_after_non_focusing_shortcut_fails_pause_input() {
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        use nsh_engine::{Bundle, EngineConfig};
+        use nsh_terminal::{DevicePixels, NativeSurface, size};
+
+        let code = nsh_bundler::compile_module(
+            "StrandedTerminalPause.tsx",
+            r#"
+            import { View, keymap, mount, signal } from "nsh";
+            mount(() => {
+                const count = signal(0);
+                keymap.bind("f7", () => count.update(n => n + 1), { when: "always" });
+                return <View style={{ flex: 1 }}>
+                    <View accessibilityLabel={`count:${count()}`} onPress={() => {}} style={{ width: 80, height: 20 }} />
+                </View>;
+            });
+            "#,
+            &[],
+        )
+        .unwrap();
+        let terminal = super::TerminalSurface::new(
+            EngineConfig::new(Bundle::source(code)),
+            size(DevicePixels(320), DevicePixels(240)),
+            1.0,
+            Box::new(|frame| {
+                frame.submit().unwrap().complete().unwrap();
+            }),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let until = |label: &str, ready: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                terminal.pump_with_draw(true);
+                assert_eq!(terminal.take_error(), None);
+                if ready() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{label}");
+                std::thread::yield_now();
+            }
+        };
+        until("initial mount", &mut || {
+            !terminal.pressable_bounds("count:0").is_empty() && !terminal.has_pending()
+        });
+        assert!(terminal.text_input_target().is_none());
+
+        // Trigger a non-focusing shortcut (F7) while blurred, then type `x` before the engine
+        // catches up; `flush_pending` must preserve `x` so `pause_input` reports the stranded char.
+        {
+            let _scope = terminal.scope();
+            let mut f7 = nsh_terminal::Keystroke::default();
+            f7.key = "f7".into();
+            terminal.key(f7, true, false);
+            let mut x = nsh_terminal::Keystroke::default();
+            x.key = "x".into();
+            x.key_char = Some("x".into());
+            terminal.key(x, true, false);
+        }
+        let stranded: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+        let slot = stranded.clone();
+        terminal.pause_input(Box::new(move |res| {
+            *slot.borrow_mut() = Some(res);
+        }));
+        until("pause_input settles", &mut || stranded.borrow().is_some());
+        assert_eq!(
+            *stranded.borrow(),
+            Some(Err("pending input has no editable focus target".into()))
+        );
+        terminal.shutdown();
     }
 
     #[test]

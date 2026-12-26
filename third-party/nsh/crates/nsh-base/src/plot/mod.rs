@@ -46,7 +46,7 @@ mod series;
 mod treemap;
 mod tween;
 
-use std::rc::Rc;
+use std::{cell::RefCell, ops::Deref, rc::Rc};
 
 use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
@@ -54,6 +54,7 @@ use nsh_core::{
     element::{Registry, RowAccessor, Rows, Spring, Style, Timing},
     prelude::*,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub use self::{
     appear::{
@@ -260,8 +261,10 @@ pub struct PlotProps {
     pub align_ticks: Prop<bool>,
     /// The plot follows the pointer (`gpui-base`'s `Plot::interactive`;
     /// default true): it reports the row under it and shows the hover's
-    /// parts. It is also a stop of the keyboard focus whose keys move the
-    /// hover (Left / Right, Home / End, Escape), and screen readers'
+    /// parts. Off the desktops a finger dragged along the x axis scrubs it
+    /// until it lifts; a vertical swipe still scrolls. It is also a stop
+    /// of the keyboard focus whose keys move the hover (Left / Right,
+    /// Home / End, Escape), and screen readers'
     /// increment and decrement step through the rows. False draws the
     /// marks only (a sparkline in a list): no focus, and presses go to the
     /// views around it. Whether it offers the focus and the actions at all
@@ -351,7 +354,8 @@ pub enum PlotEvent {
     /// a `Treemap` under it (a leaf, or a group in its band or padding),
     /// or of a `RadialLine`'s row nearest to it by angle; `null` once it
     /// leaves the plot (or, over a pie, its slices; over a radial line,
-    /// its outer radius).
+    /// its outer radius). A finger scrubbing the plot reports the same, and
+    /// `null` once it lifts.
     #[args(index)]
     HoverChange(Option<u32>),
 }
@@ -372,6 +376,11 @@ pub enum ValueScale {
 /// (`alignTicks`: ai-chat's tick pitch): from 2 to 10 steps, as the plot's
 /// height allows.
 const ALIGNED_PITCH: Points = Points(32.0);
+
+/// How far a finger moves along x before it scrubs the plot, and across
+/// before it leaves the touches to the scroll view around it
+/// (`PanActivation::horizontal`).
+const SCRUB_SLOP: Points = Points(10.0);
 
 /// An axis of a plot's scales: x, y, or the second y scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -507,6 +516,9 @@ struct PlotContext {
     /// row, or no bands).
     x_categories: Memo<Option<std::sync::Arc<[SharedString]>>>,
     y_categories: Memo<Option<std::sync::Arc<[SharedString]>>>,
+    /// Category-to-first-index lookups for band axes above the scan limit.
+    x_category_index: Memo<Option<CategoryIndexMap>>,
+    y_category_index: Memo<Option<CategoryIndexMap>>,
     /// The extent of the cells' values.
     cell_extent: Memo<Option<[f64; 2]>>,
 }
@@ -579,18 +591,38 @@ impl PlotContext {
         plot
     }
 
+    /// Appends `entry` to `list` once the child's component body has run
+    /// and removes matching entries when the child's owner ends.
+    fn register_entry<T: Clone + 'static>(
+        list: Signal<Vec<T>>,
+        entry: T,
+        matches: impl Fn(&T) -> bool + 'static,
+    ) {
+        let entry = RefCell::new(Some(entry));
+        // The plot hears of the child once its body has run: a write from
+        // the body to the plot's signal would run the graph again from
+        // inside the run.
+        effect(move || {
+            if let Some(entry) = entry.borrow_mut().take() {
+                untracked(|| list.update(|all| all.push(entry)));
+            }
+        });
+        cleanup(move || {
+            if let Some(mut all) = list.try_get() {
+                let before = all.len();
+                all.retain(|item| !matches(item));
+                if all.len() != before {
+                    untracked(|| list.try_set(all));
+                }
+            }
+        });
+    }
+
     /// Adds `mark` while the current owner lives; its key.
     fn add(&self, make: impl FnOnce(u64) -> Mark) -> u64 {
         let key = self.next.get();
         self.next.replace(key + 1);
-        let marks = self.marks;
-        marks.update(|all| all.push(make(key)));
-        cleanup(move || {
-            if let Some(mut all) = marks.try_get() {
-                all.retain(|m| m.key != key);
-                marks.try_set(all);
-            }
-        });
+        Self::register_entry(self.marks, make(key), move |m| m.key == key);
         key
     }
 
@@ -600,14 +632,20 @@ impl PlotContext {
     fn add_inset(&self, need: Memo<[f32; 2]>) {
         let key = self.next.get();
         self.next.replace(key + 1);
-        let insets = self.insets;
-        insets.update(|all| all.push((key, need)));
-        cleanup(move || {
-            if let Some(mut all) = insets.try_get() {
-                all.retain(|(k, _)| *k != key);
-                insets.try_set(all);
-            }
-        });
+        Self::register_entry(self.insets, (key, need), move |(k, _)| *k == key);
+    }
+
+    /// Adds a bar series entry while the current owner lives.
+    fn add_bar(&self, entry: BarEntry, matches: impl Fn(&BarEntry) -> bool + 'static) {
+        Self::register_entry(self.bars, entry, matches);
+    }
+
+    /// Adds a cell series entry while the current owner lives; its key.
+    fn add_cell(&self, make: impl FnOnce(u64) -> CellEntry) -> u64 {
+        let key = self.next.get();
+        self.next.replace(key + 1);
+        Self::register_entry(self.cells, make(key), move |c| c.key == key);
+        key
     }
 
     /// Tests what is under the pointer with `at` while the current owner
@@ -631,21 +669,16 @@ impl PlotContext {
     ) {
         let key = self.next.get();
         self.next.replace(key + 1);
-        let hits = self.hits;
-        hits.update(|all| {
-            all.push(Hit {
+        Self::register_entry(
+            self.hits,
+            Hit {
                 key,
                 at: Rc::new(at),
                 center: Rc::new(center),
                 grid,
-            })
-        });
-        cleanup(move || {
-            if let Some(mut all) = hits.try_get() {
-                all.retain(|h| h.key != key);
-                hits.try_set(all);
-            }
-        });
+            },
+            move |h| h.key == key,
+        );
     }
 
     /// Records the clip of the appear while it runs (before what a mark
@@ -751,6 +784,87 @@ impl PlotContext {
     }
 }
 
+/// Up to this many unique band categories, a linear scan beats hashing.
+const CATEGORY_SCAN_LIMIT: usize = 8;
+
+/// First-occurrence index of each band category for `O(1)` cell lookups.
+type CategoryIndex = FxHashMap<SharedString, usize>;
+
+/// Cached index compared by `Arc::ptr_eq` inside `Memo` (`x_categories` /
+/// `y_categories` already compare slices by value).
+#[derive(Clone)]
+struct CategoryIndexMap(std::sync::Arc<CategoryIndex>);
+
+impl PartialEq for CategoryIndexMap {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for CategoryIndexMap {
+    type Target = CategoryIndex;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// First-occurrence index over `categories` when large enough to beat a scan.
+fn category_index(categories: &[SharedString]) -> Option<std::sync::Arc<CategoryIndex>> {
+    if categories.len() <= CATEGORY_SCAN_LIMIT {
+        return None;
+    }
+    let mut index = FxHashMap::with_capacity_and_hasher(categories.len(), Default::default());
+    for (i, c) in categories.iter().enumerate() {
+        if !c.is_empty() {
+            index.entry(c.clone()).or_insert(i);
+        }
+    }
+    Some(std::sync::Arc::new(index))
+}
+
+fn category_index_memo(
+    categories: Memo<Option<std::sync::Arc<[SharedString]>>>,
+) -> Memo<Option<CategoryIndexMap>> {
+    computed(move || {
+        categories.with(|c| c.as_deref().and_then(category_index).map(CategoryIndexMap))
+    })
+}
+
+/// Appends unseen non-empty categories from `texts` to `met` in first-seen
+/// order, promoting to `seen` past [`CATEGORY_SCAN_LIMIT`].
+fn add_band_categories(
+    met: &mut Vec<SharedString>,
+    seen: &mut Option<FxHashSet<SharedString>>,
+    texts: &[SharedString],
+) {
+    let mut iter = texts.iter();
+    if seen.is_none() {
+        for t in iter.by_ref() {
+            if t.is_empty() || met.contains(t) {
+                continue;
+            }
+            if met.len() < CATEGORY_SCAN_LIMIT {
+                met.push(t.clone());
+                continue;
+            }
+            let mut set = FxHashSet::with_capacity_and_hasher(met.len() + 1, Default::default());
+            set.extend(met.iter().cloned());
+            set.insert(t.clone());
+            met.push(t.clone());
+            *seen = Some(set);
+            break;
+        }
+    }
+    if let Some(seen) = seen.as_mut() {
+        for t in iter {
+            if !t.is_empty() && !seen.contains(t.as_str()) {
+                seen.insert(t.clone());
+                met.push(t.clone());
+            }
+        }
+    }
+}
+
 /// The categories of the bands of an axis whose scale is `scale`: its
 /// `domain`, else the categories the plot's `cells` read along the axis,
 /// in the order met (a band per row without any).
@@ -767,17 +881,14 @@ fn band_categories(
     }
     cells.with(|all| {
         let mut met: Vec<SharedString> = Vec::new();
+        let mut seen: Option<FxHashSet<SharedString>> = None;
         let mut any = false;
         for cell in all {
             let Some(texts) = cell.categories(axis).and_then(|c| c.try_get().flatten()) else {
                 continue;
             };
             any = true;
-            for t in texts.iter() {
-                if !t.is_empty() && !met.contains(t) {
-                    met.push(t.clone());
-                }
-            }
+            add_band_categories(&mut met, &mut seen, &texts);
         }
         any.then(|| met.into())
     })
@@ -846,6 +957,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let cells = signal(Vec::<CellEntry>::new());
     let x_categories = computed(move || band_categories(x_scale.get(), cells, Axis::X));
     let y_categories = computed(move || band_categories(y_scale.get(), cells, Axis::Y));
+    let x_category_index = category_index_memo(x_categories);
+    let y_category_index = category_index_memo(y_categories);
     let bands = move |categories: Memo<Option<std::sync::Arc<[SharedString]>>>, rows: usize| {
         categories.with(|c| c.as_ref().map_or(rows, |c| c.len()))
     };
@@ -990,9 +1103,9 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         let time = appear.time;
         match timing {
             Some(timing) if timing.duration_ms > 0.0 && !reduce_motion() && !finished => {
-                appear.easing.set(timing.easing);
+                untracked(|| appear.easing.set(timing.easing));
                 time.set(0.0);
-                appearing.set(true);
+                untracked(|| appearing.set(true));
                 let linear = Timing {
                     easing: Easing::Linear,
                     ..timing
@@ -1008,7 +1121,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             }
             _ => {
                 time.set(1.0);
-                appearing.set(false);
+                untracked(|| appearing.set(false));
                 if !finished {
                     memory.finish(&key);
                 }
@@ -1068,6 +1181,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         cells,
         x_categories,
         y_categories,
+        x_category_index,
+        y_category_index,
         cell_extent: computed(move || {
             cells.with(|all| {
                 extent(
@@ -1162,10 +1277,13 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         }
     };
     // The hovered row's parts stay on it as the rows or the scales change
-    // (at once: a domain's move carries them with the marks). Over a
-    // radial mark or across, they follow the pointer instead.
+    // (at once: a domain's move carries them with the marks). If the row is
+    // gone or no longer placed, clear the hover so callers and overlays do not
+    // stay pinned to a stale out-of-range index.
     effect(move || {
+        let len = data.with(|rows| rows.len());
         rows_at.with(|_| ());
+        hits.with(|_| ());
         marks.with(|all| {
             for mark in all {
                 let _ = mark.points.try_get();
@@ -1174,13 +1292,18 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         let Some(index) = hovered.get_untracked() else {
             return;
         };
-        if hover_axis.get_untracked() != Axis::X || hits.with_untracked(|all| !all.is_empty()) {
+        let is_radial = hits.with_untracked(|all| !all.is_empty());
+        let at = rows_at
+            .with_untracked(|rows| rows.get(index as usize).copied())
+            .filter(|at| at.is_finite());
+        if (index as usize) >= len || (!is_radial && at.is_none()) {
+            untracked(move || follow(None, None, keyed.get()));
             return;
         }
-        let Some(at) = rows_at
-            .with_untracked(|rows| rows.get(index as usize).copied())
-            .filter(|at| at.is_finite())
-        else {
+        if hover_axis.get_untracked() != Axis::X || is_radial {
+            return;
+        }
+        let Some(at) = at else {
             return;
         };
         place.row_at(at);
@@ -1195,10 +1318,27 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         });
     });
     let interactive = props.interactive;
+    let root_ref = element_ref();
     // The keyboard (`keys.rs`): the same hover, a row at a time, while the
     // plot has the focus.
     let focused = signal(false);
     let pointer_over = stored(false);
+    // Turning interactive off clears any active hover and keyboard focus so
+    // callers receive `HoverChange(None)` and stale state does not linger.
+    effect(move || {
+        if !interactive.get() {
+            untracked(move || {
+                pointer_over.replace(false);
+                if focused.get() {
+                    focused.set(false);
+                    root_ref.blur();
+                }
+                if hovered.get().is_some() {
+                    follow(None, None, false);
+                }
+            });
+        }
+    });
     // Where a radial mark has row `i`'s slice: the parts go to its middle,
     // as the pointer there would put them.
     let radial = move || hits.with_untracked(|all| !all.is_empty());
@@ -1286,7 +1426,43 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let tooltip = props.tooltip_content;
     let a11y_value = props.accessibility_value;
 
+    // The row at `position` (in the plot) is hovered: the pointer's, or
+    // the finger scrubbing it.
+    let hover_at = move |position: Point<Points>| {
+        pointer_over.replace(true);
+        place.pointer_at(position.y.0);
+        // Over a radial mark: the slice under the pointer, if any.
+        let found = hits.with_untracked(|all| {
+            (!all.is_empty()).then(|| all.iter().rev().find_map(|h| (h.at)(position)))
+        });
+        if let Some(index) = found {
+            follow(index, Some(position.x.0), false);
+            return;
+        }
+        // Across (bands down the y axis): the rows are found along y,
+        // and the tooltip follows the pointer along x.
+        let across = hover_axis.get_untracked() == Axis::Y;
+        let at = match across {
+            true => {
+                cross.x.set(position.x.0);
+                place.row_at(position.x.0);
+                position.y.0
+            }
+            false => position.x.0,
+        };
+        let nearest = rows_sorted.with_untracked(|sorted| nearest_row(sorted, at));
+        follow(nearest, None, false);
+    };
+    // The pointer left, or the finger lifted (or a scroll view took it):
+    // the hover goes.
+    let hover_end = move || {
+        pointer_over.replace(false);
+        follow(None, None, false);
+    };
+    let scrubs = interactive.get_untracked() && !is_desktop();
+
     view()
+        .element_ref(&root_ref)
         .accessible(true)
         .role(AccessibilityRole::Image)
         .optional_label(props.accessibility_label)
@@ -1305,7 +1481,13 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             // Screen readers step through the rows as the arrow keys do.
             Some(actions) => root
                 .focusable(move || interactive.get())
-                .on_focus(move || focused.set(true))
+                .on_focus(move || {
+                    if !interactive.get_untracked() {
+                        root_ref.blur();
+                        return;
+                    }
+                    focused.set(true);
+                })
                 .on_blur(move || {
                     focused.set(false);
                     // The keys' hover goes with the focus; the pointer's
@@ -1331,38 +1513,34 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             size.set(b.size);
             place.plot_is(b.size);
         })
-        // Hovering, not dragging: a drag leaves the hover where it was.
+        // Hovering, not dragging: a mouse drag leaves the hover where it
+        // was.
         .on_mouse_move(move |e: &MouseEvent| {
-            if !interactive.get_untracked() || e.pressed_button.is_some() {
-                return;
+            if interactive.get_untracked() && e.pressed_button.is_none() {
+                hover_at(e.position);
             }
-            pointer_over.replace(true);
-            place.pointer_at(e.position.y.0);
-            // Over a radial mark: the slice under the pointer, if any.
-            let found = hits.with_untracked(|all| {
-                (!all.is_empty()).then(|| all.iter().rev().find_map(|h| (h.at)(e.position)))
-            });
-            if let Some(index) = found {
-                follow(index, Some(e.position.x.0), false);
-                return;
-            }
-            // Across (bands down the y axis): the rows are found along y,
-            // and the tooltip follows the pointer along x.
-            let across = hover_axis.get_untracked() == Axis::Y;
-            let at = match across {
-                true => {
-                    cross.x.set(e.position.x.0);
-                    place.row_at(e.position.x.0);
-                    e.position.y.0
-                }
-                false => e.position.x.0,
-            };
-            let nearest = rows_sorted.with_untracked(|sorted| nearest_row(sorted, at));
-            follow(nearest, None, false);
         })
-        .on_mouse_leave(move |_: &MouseEvent| {
-            pointer_over.replace(false);
-            follow(None, None, false);
+        .on_mouse_leave(move |_: &MouseEvent| hover_end())
+        // A finger never hovers: it scrubs. On a touch device a drag along
+        // x that starts on the plot takes the touches (a vertical one still
+        // scrolls the scroll view around it) and the hover follows it until
+        // it lifts. Decided when the plot is made, as the focus is: a
+        // sparkline gates no pan, and the desktops' mouse drags stay the
+        // outer views'.
+        .when(scrubs, |root| {
+            root.claim_touches(
+                TouchClaim::on_pan(PanActivation::horizontal(SCRUB_SLOP, SCRUB_SLOP)).ask(
+                    move |request: &ClaimRequest| {
+                        if interactive.get_untracked() {
+                            request.claim();
+                        }
+                    },
+                ),
+            )
+            .on_responder_grant(move |e: &ResponderEvent| hover_at(e.location))
+            .on_responder_move(move |e: &ResponderEvent| hover_at(e.location))
+            .on_responder_release(move |_: &ResponderEvent| hover_end())
+            .on_responder_terminate(move |_: &ResponderEvent| hover_end())
         })
         .child(props.children)
         // The hover's parts, over the marks; they take no pointer, so the
@@ -1555,7 +1733,7 @@ impl TooltipPlace {
     fn row_at(&self, x: f32) {
         let right = x > self.size.get().width.0 / 2.0;
         if self.flip.x.get_untracked() != right {
-            self.flip.x.set(right);
+            untracked(|| self.flip.x.set(right));
         }
     }
 
@@ -1567,7 +1745,7 @@ impl TooltipPlace {
         self.y.set(y);
         let lower = y > self.size.get().height.0 / 2.0;
         if self.flip.y.get_untracked() != lower {
-            self.flip.y.set(lower);
+            untracked(|| self.flip.y.set(lower));
         }
     }
 
@@ -1752,7 +1930,12 @@ fn nearest_row(sorted: &[(f32, u32)], at: f32) -> Option<u32> {
 
 /// A mark's layer: it fills the plot.
 fn layer() -> View {
-    view().absolute().inset(px(0.0))
+    // Through to the plot: a finger's touches land on it, so their
+    // locations are the plot's, as the pointer's are.
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .pointer_events(PointerEvents::BoxNone)
 }
 
 /// Room a mark's canvas keeps past the plot's edges for its strokes: a
@@ -1844,7 +2027,7 @@ struct Drawings {
     observer: std::cell::RefCell<Option<DrawingObserver>>,
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static DRAWINGS: Drawings = const {
         Drawings {
             next: std::cell::Cell::new(0),
@@ -1869,9 +2052,15 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use nsh_core::geometry::{point, px};
+    use nsh_core::{
+        element::{Memo, Runtime, SharedString, computed, create_root, signal},
+        geometry::{point, px},
+    };
 
-    use super::{Curve, line, nearest_row, sorted_places};
+    use super::{
+        Axis, BandScale, CellEntry, Curve, Scale, band_categories, category_index_memo, cell, line,
+        nearest_row, sorted_places,
+    };
 
     /// [`nearest_row`] as a scan of the rows finds it: the first row of
     /// the least distance.
@@ -2005,5 +2194,149 @@ mod tests {
         // Points outside the plot (a domain narrower than the data) count.
         assert_eq!(reach(&[-5.0, 50.0], Curve::Linear), 5.0);
         assert_eq!(reach(&[], Curve::Natural), 0.0);
+    }
+
+    fn ss(items: &[&'static str]) -> std::sync::Arc<[SharedString]> {
+        items.iter().copied().map(Into::into).collect()
+    }
+
+    fn cell_entry(
+        key: u64,
+        x: Memo<Option<std::sync::Arc<[SharedString]>>>,
+        y: Memo<Option<std::sync::Arc<[SharedString]>>>,
+    ) -> CellEntry {
+        CellEntry {
+            key,
+            x,
+            y,
+            values: computed(|| None),
+        }
+    }
+
+    fn cell_of(key: u64, x: Option<&[&'static str]>, y: Option<&[&'static str]>) -> CellEntry {
+        let m = |v: Option<&[&'static str]>| {
+            let v = v.map(ss);
+            computed(move || v.clone())
+        };
+        cell_entry(key, m(x), m(y))
+    }
+
+    fn in_root(f: impl FnOnce()) {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let _ = create_root(f);
+    }
+
+    #[test]
+    fn band_categories_dedups_implicit_cell_categories_in_order() {
+        in_root(|| {
+            let band = Some(Scale::Band(BandScale::default()));
+            let cells = signal(vec![
+                cell_of(0, Some(&["b", "a", "", "b"]), Some(&[])),
+                cell_of(1, Some(&["c", "", "a", "d", "c"]), Some(&[])),
+            ]);
+            let get = |s, axis| band_categories(s, cells, axis);
+            assert_eq!(get(band.clone(), Axis::X), Some(ss(&["b", "a", "c", "d"])));
+
+            let a = ["c0", "c1", "", "c2", "c3", "c4", "c1"];
+            let b = ["c5", "c6", "c7", "c2", "c8", "c9", "c8", ""];
+            cells.set(vec![cell_of(2, Some(&a), None), cell_of(3, Some(&b), None)]);
+            let want = ss(&["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"]);
+            assert_eq!(get(band.clone(), Axis::X), Some(want));
+
+            let dom = ss(&["x", "x", "y"]);
+            let explicit = Scale::Band(BandScale {
+                domain: Some(dom.clone()),
+                ..Default::default()
+            });
+            assert_eq!(get(Some(explicit), Axis::X), Some(dom));
+            let lin = Some(Scale::Linear {
+                domain: None,
+                reverse: false,
+            });
+            assert_eq!(get(band, Axis::Y2), None);
+            assert_eq!(get(None, Axis::X), None);
+            assert_eq!(get(Some(Scale::Point { reverse: false }), Axis::X), None);
+            assert_eq!(get(lin, Axis::X), None);
+        });
+    }
+
+    #[test]
+    fn band_categories_keeps_any_and_axis_semantics() {
+        in_root(|| {
+            let band = Some(Scale::Band(BandScale::default()));
+            let (owner, gone) = create_root(|| {
+                let v = ss(&["gone"]);
+                computed(move || Some(v.clone()))
+            });
+            owner.dispose();
+            let cells = signal(vec![cell_of(0, None, None), cell_entry(1, gone, gone)]);
+            let get = |axis| band_categories(band.clone(), cells, axis);
+            assert_eq!(get(Axis::X), None);
+
+            cells.set(vec![cell_of(2, Some(&[]), None)]);
+            assert_eq!(get(Axis::X), Some(ss(&[])));
+            let mixed = cell_entry(3, gone, computed(|| Some(ss(&[""]))));
+            cells.set(vec![
+                cell_of(0, None, None),
+                mixed,
+                cell_of(4, Some(&[""]), None),
+            ]);
+            assert_eq!((get(Axis::X), get(Axis::Y)), (Some(ss(&[])), Some(ss(&[]))));
+
+            cells.set(vec![cell_of(5, Some(&["x1"]), None)]);
+            assert_eq!((get(Axis::X), get(Axis::Y)), (Some(ss(&["x1"])), None));
+            cells.set(vec![cell_of(6, None, Some(&["y1", "y2"]))]);
+            assert_eq!(
+                (get(Axis::X), get(Axis::Y)),
+                (None, Some(ss(&["y1", "y2"])))
+            );
+        });
+    }
+
+    #[test]
+    fn band_categories_and_indices_round_trip_multi_cell_grid() {
+        in_root(|| {
+            let (a, b) = (
+                cell_of(0, Some(&["d", "c", "", "b", "a"]), Some(&["r2", "r1"])),
+                cell_of(1, Some(&["b", "e", "a", "f"]), Some(&["r1", "r3"])),
+            );
+            let cells = signal(vec![a, b]);
+            let band = Scale::Band(BandScale::default());
+            let x_cats = computed(move || band_categories(Some(band.clone()), cells, Axis::X));
+            let x_idx = category_index_memo(x_cats);
+            let check = |want: &[&'static str],
+                         indexed: bool,
+                         q: &[&'static str],
+                         exp: &[Option<usize>]| {
+                let c = x_cats.get().unwrap();
+                assert_eq!((&c, x_idx.get().is_some()), (&ss(want), indexed));
+                assert_eq!(cell::indices(&ss(q), &c, x_idx.get().as_deref()), exp);
+            };
+            check(
+                &["d", "c", "b", "a", "e", "f"],
+                false,
+                &["d", "c", "", "b", "a"],
+                &[Some(0), Some(1), None, Some(2), Some(3)],
+            );
+            cells.set(vec![
+                a,
+                b,
+                cell_of(2, Some(&["g", "h", "i", "b", "j"]), Some(&["r3"])),
+            ]);
+            check(
+                &["d", "c", "b", "a", "e", "f", "g", "h", "i", "j"],
+                true,
+                &["j", "b", "", "i", "z"],
+                &[Some(9), Some(2), None, Some(8), None],
+            );
+            cells.set(vec![b]);
+            check(
+                &["b", "e", "a", "f"],
+                false,
+                &["f", "b", "d"],
+                &[Some(3), Some(0), None],
+            );
+        });
     }
 }

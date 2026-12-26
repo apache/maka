@@ -2,16 +2,17 @@
 //!
 //! The core lays everything out, so a view never measures itself: its
 //! parent places it at the frame the core gave it (`size_allocate`, with
-//! the frame's origin, the scroll offset, a sticky shift and the view's
-//! transform in one `gsk::Transform`; the offset on device pixels, see
-//! [`placement`]). Sizes are kept as `f32` points in
-//! [`ViewState::frame`] and drawing uses them; the integer allocation only
-//! bounds picking.
+//! the frame's origin, the scroll offset, a sticky shift, a zoomed scroll
+//! view's scale and the view's transform in one `gsk::Transform`; the
+//! offset on device pixels, see [`placement`]). Sizes are kept as `f32`
+//! points in [`ViewState::frame`] and drawing uses them; the integer
+//! allocation only bounds picking.
 //!
 //! A view draws itself in `snapshot`: shadows and background
-//! ([`crate::decor`]), its content (text, image, canvas, shader), its children
-//! (clipped to the rounded bounds when `overflow: hidden`), then its
-//! border, as UIKit draws layer borders over the content. Views with text
+//! ([`crate::decor`]), its content (text, image, canvas, shader), its
+//! border, its children, then its outline. A view that clips its children
+//! (to the rounded bounds) or is filled by a GTK widget has the border over
+//! them instead ([`ViewState::border_over_children`]). Views with text
 //! widen their damage by the pixels glyphs paint outside their nodes
 //! ([`TEXT_OVERHANG`]).
 //!
@@ -25,11 +26,12 @@ use gtk4::{self as gtk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 // The scroll position, extent and motion of a `ViewKind::Scroll` view.
 pub(crate) use nsh_core::scroll::ScrollState;
 use nsh_core::{
-    Bounds, EdgeInsets, EventMask, Filter, NodeId, PointerEvents, Points, TransformKind, ViewKind,
-    ViewProps, ViewStyle,
+    Bounds, ClipPath, EdgeInsets, EventMask, Filter, NodeId, PointerEvents, Points, TransformKind,
+    ViewKind, ViewProps, ViewStyle,
     animation::AnimValues,
-    geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
+    geometry::{AbsoluteLength, DefiniteLength, Point, REM_SIZE, point, size},
 };
+use rustc_hash::FxHashMap;
 
 /// Safety margin (points) around the active clip rectangle when culling
 /// offscreen children in [`NshView::snapshot_children`], covering descendant
@@ -209,7 +211,13 @@ impl ViewState {
             states: 0,
             shift: (0.0, 0.0),
             fade: 1.0,
-            scroll: matches!(kind, ViewKind::Scroll).then(Box::default),
+            // Its children are placed, scaled and hit through the zoom
+            // (`NshView::size_allocate`).
+            scroll: matches!(kind, ViewKind::Scroll).then(|| {
+                let mut s = ScrollState::default();
+                s.can_zoom = true;
+                Box::new(s)
+            }),
             text: None,
             area_selection: None,
             image: None,
@@ -278,24 +286,49 @@ impl ViewState {
         }
         // Any change of its bounds damages the old and the new ones.
         let m = TEXT_OVERHANG + if phase { 1.0 / 64.0 } else { 0.0 };
+        // Glyphs in a tight line and underlines reach past the frame.
+        let (above, below) = crate::text::vertical_overflow(self);
         snapshot.append_color(
             &gtk::gdk::RGBA::TRANSPARENT,
             &graphene::Rect::new(
                 -m,
-                -m,
+                -m - above,
                 self.frame.size.width.0 + 2.0 * m,
-                self.frame.size.height.0 + 2.0 * m,
+                self.frame.size.height.0 + 2.0 * m + above + below,
             ),
         );
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// True if its border is drawn over its children. A border is under them,
+    /// as in CSS: one placed over it (a label on an outlined field) covers
+    /// it. The clip of a view that clips is its border box, and the widget
+    /// that fills a web view, a video or a native component is as large, so
+    /// there the border goes on top to stay visible.
+    fn border_over_children(&self) -> bool {
+        self.clips()
+            || matches!(
+                self.kind,
+                ViewKind::WebView | ViewKind::Video | ViewKind::Native
+            )
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// True if GTK's own widget overflow clip (`gtk::Overflow::Hidden`)
@@ -351,10 +384,11 @@ impl ViewState {
         })
     }
 
-    /// Extra points this view's own outset shadows, outline or filters may
-    /// paint outside its frame.
+    /// Extra points this view's own text, outset shadows, outline or filters
+    /// may paint outside its frame.
     fn outer_paint_margin(&self) -> f32 {
-        let mut m = TEXT_OVERHANG;
+        let (above, below) = crate::text::vertical_overflow(self);
+        let mut m = TEXT_OVERHANG.max(above).max(below);
         if self.style.outline.is_visible() {
             m = m.max(
                 (self.style.outline.offset + self.style.outline.width)
@@ -500,6 +534,19 @@ impl ViewState {
         }
         Some(m.translate(&graphene::Point::new(-ox, -oy)))
     }
+
+    /// Whether its children are placed through a scroll zoom that clip
+    /// culling cannot follow: a zoomed scroll view, or one centering content
+    /// smaller than the viewport.
+    pub(crate) fn scroll_zoomed(&self) -> bool {
+        self.scroll.as_ref().is_some_and(|s| {
+            if !s.zooms() && s.zoom == 1.0 {
+                return false;
+            }
+            let room = s.centered(self.frame.size);
+            s.zoom != 1.0 || s.mirrored || room.x.0 != 0.0 || room.y.0 != 0.0
+        })
+    }
 }
 
 /// A rounded rectangle with radii clockwise from the top left.
@@ -523,8 +570,9 @@ fn exact_damage(dx: f32, dy: f32) -> f32 {
     }
 }
 
-/// The transform that places a child at `(x, y)` (parent coordinates),
-/// then applies its own `transform`.
+/// The transform that maps a child's coordinates to its parent: places it
+/// at `(x, y)`, scales it by `zoom` (a zoomed scroll view's), and applies
+/// its own `transform`.
 ///
 /// The offset is rounded to the surface's device pixels (`scale` of them a
 /// point; [`snap`]): frames already are (the core rounds layout to them),
@@ -532,8 +580,18 @@ fn exact_damage(dx: f32, dy: f32) -> f32 {
 /// offsets and shifts are not. A view off the pixel grid has its textures
 /// (a canvas' raster, an image) resampled across pixels, blurred; at a
 /// fractional scale (1.6) a whole point is not a whole pixel either.
-fn placement(x: f32, y: f32, transform: Option<gsk::Transform>, scale: f32) -> gsk::Transform {
-    let t = gsk::Transform::new().translate(&graphene::Point::new(snap(x, scale), snap(y, scale)));
+fn placement(
+    x: f32,
+    y: f32,
+    zoom: f32,
+    transform: Option<gsk::Transform>,
+    scale: f32,
+) -> gsk::Transform {
+    let mut t =
+        gsk::Transform::new().translate(&graphene::Point::new(snap(x, scale), snap(y, scale)));
+    if zoom != 1.0 {
+        t = t.scale(zoom, zoom);
+    }
     let t = match transform {
         Some(own) => t.transform(Some(&own)),
         None => t,
@@ -564,7 +622,40 @@ fn surface_scale(widget: &impl IsA<gtk::Widget>) -> f32 {
     widget
         .native()
         .and_then(|n| n.surface())
-        .map_or(widget.scale_factor() as f64, |s| s.scale()) as f32
+        .map_or_else(|| widget.scale_factor() as f64, |s| s.scale()) as f32
+}
+
+thread_local! {
+    /// The surface scale of the view whose snapshot or allocation is
+    /// running, which its child views (on the same surface) reuse instead
+    /// of each walking up to their native again: that walk is O(depth) a
+    /// view, and was about a quarter of NSH's own snapshot time (T-15722).
+    static SCALE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// The scale of `widget`'s surface: the one its parent view is drawing or
+/// placing at, else looked up. A root looks it up, as a root of another
+/// window may be drawn while one window's views are.
+fn inherited_scale(widget: &NshView, root: bool) -> f32 {
+    match SCALE.get() {
+        Some(scale) if !root => scale,
+        _ => surface_scale(widget),
+    }
+}
+
+/// Keeps a scale for child views until dropped.
+struct ScaleScope(Option<f32>);
+
+impl ScaleScope {
+    fn enter(scale: f32) -> Self {
+        Self(SCALE.replace(Some(scale)))
+    }
+}
+
+impl Drop for ScaleScope {
+    fn drop(&mut self) {
+        SCALE.set(self.0);
+    }
 }
 
 /// How far text may paint outside its node's bounds (points): GSK bounds a
@@ -572,6 +663,36 @@ fn surface_scale(widget: &impl IsA<gtk::Widget>) -> f32 {
 /// them hinted, with the baseline rounded to the pixel grid, a pixel or so
 /// beyond. Damage that follows the bounds misses those pixels.
 const TEXT_OVERHANG: f32 = 2.0;
+
+struct OrderedReadingChildren {
+    ordered: Vec<glib::WeakRef<gtk::Widget>>,
+    positions: FxHashMap<usize, usize>,
+}
+
+/// Cached accessible reading-order children of a scroll or `screen_order` view.
+pub(crate) struct ReadingOrderCache {
+    epoch: u64,
+    first_child: usize,
+    last_child: usize,
+    /// `None` when a non-`NshView` child forces fallback to GTK's default order.
+    order: Option<OrderedReadingChildren>,
+}
+
+thread_local! {
+    /// Monotonic epoch bumped whenever any view state or parent link changes,
+    /// invalidating cached [`ReadingOrderCache`] entries in O(1).
+    static READING_ORDER_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+fn reading_order_epoch() -> u64 {
+    READING_ORDER_EPOCH.with(Cell::get)
+}
+
+/// Invalidates cached accessible reading-order lists (e.g. after in-place child
+/// reordering).
+pub(crate) fn bump_reading_order_epoch() {
+    READING_ORDER_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
 
 /// A resize callback ([`NshView::on_resize`]).
 type Resized = Box<dyn Fn(f32, f32)>;
@@ -601,6 +722,15 @@ mod imp {
         /// Last integer size given to `size_allocate`, to detect direct GTK
         /// resizes that invalidate culled descendants.
         pub(crate) last_size: Cell<(i32, i32)>,
+        /// Scroll views in this subtree, including this view. Nested bars
+        /// follow a parent that scrolled without walking the other children.
+        pub(crate) scrolls: Cell<u32>,
+        /// Last `NshView` parent counted in `scrolls`, so `"parent"`
+        /// notifications keep ancestor counts in sync on attach, reparent and
+        /// detach.
+        pub(crate) tracked_parent: glib::WeakRef<super::NshView>,
+        /// Cached screen-order children for `AccessibleImpl` traversal.
+        pub(crate) reading_order: RefCell<Option<ReadingOrderCache>>,
     }
 
     impl Default for NshView {
@@ -612,6 +742,9 @@ mod imp {
                 reader_focus: Default::default(),
                 culled_descendants: RefCell::new(Vec::new()),
                 last_size: Cell::new((0, 0)),
+                scrolls: Cell::new(0),
+                tracked_parent: glib::WeakRef::new(),
+                reading_order: RefCell::new(None),
             }
         }
     }
@@ -650,25 +783,22 @@ mod imp {
         }
 
         fn first_accessible_child(&self) -> Option<gtk::Accessible> {
-            match self.obj().reading_children() {
-                Some(kids) => kids.first().map(|w| w.clone().upcast()),
+            match self.obj().first_reading_child() {
+                Some(child) => child.map(|w| w.upcast()),
                 None => self.parent_first_accessible_child(),
             }
         }
 
         fn next_accessible_sibling(&self) -> Option<gtk::Accessible> {
             let obj = self.obj();
-            let kids = obj
+            let next = obj
                 .parent()
                 .and_downcast::<super::NshView>()
-                .and_then(|parent| parent.reading_children());
-            let Some(kids) = kids else {
-                return self.parent_next_accessible_sibling();
-            };
-            let at = kids
-                .iter()
-                .position(|w| w == obj.upcast_ref::<gtk::Widget>())?;
-            kids.get(at + 1).map(|w| w.clone().upcast())
+                .and_then(|parent| parent.next_reading_sibling(obj.upcast_ref::<gtk::Widget>()));
+            match next {
+                Some(sibling) => sibling.map(|w| w.upcast()),
+                None => self.parent_next_accessible_sibling(),
+            }
         }
     }
 
@@ -710,15 +840,20 @@ mod imp {
             let masked = crate::decor::push_mask(snapshot, &state);
             // `clipPath`: everything below is drawn inside it, the view's
             // shadows, border and children included.
-            let clip_path = state.style.clip_path().map(|c| c.resolve(state.frame.size));
-            if let Some((r, radii)) = clip_path {
-                let rect = graphene::Rect::new(
-                    r.origin.x.0,
-                    r.origin.y.0,
-                    r.size.width.0,
-                    r.size.height.0,
-                );
-                snapshot.push_rounded_clip(&rounded(rect, radii.to_array().map(|r| r.0)));
+            let clipped = state.style.clip_path().is_some();
+            match state.style.clip_path() {
+                Some(ClipPath::Inset(inset)) => {
+                    let (r, radii) = inset.resolve(state.frame.size);
+                    let rect = graphene::Rect::new(
+                        r.origin.x.0,
+                        r.origin.y.0,
+                        r.size.width.0,
+                        r.size.height.0,
+                    );
+                    snapshot.push_rounded_clip(&rounded(rect, radii.to_array().map(|r| r.0)));
+                }
+                Some(clip) => crate::decor::push_clip_path(snapshot, clip, state.frame.size),
+                None => {}
             }
             let filters = crate::decor::push_filters(snapshot, &state);
             let (phase, changed) = self.damage.get();
@@ -748,24 +883,31 @@ mod imp {
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
             if !clip {
+                // Glyphs in a tight line and underlines may reach past it.
+                let (above, below) = crate::text::vertical_overflow(&state);
                 snapshot.push_clip(&graphene::Rect::new(
                     0.0,
-                    0.0,
+                    -above,
                     state.frame.size.width.0,
-                    state.frame.size.height.0,
+                    state.frame.size.height.0 + above + below,
                 ));
             }
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
+            crate::decor::draw_text_background(snapshot, &state);
             crate::text::draw(snapshot, &state);
             // The surface's own scale, fractional ones included.
-            let scale = surface_scale(&*obj) as f64;
+            let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);
             if state.canvas.is_some() {
                 crate::canvas::draw(snapshot, &obj, &state, scale);
             }
             if !clip {
                 snapshot.pop();
+            }
+            let border_over = state.border_over_children();
+            if !border_over {
+                crate::decor::draw_border(snapshot, &state);
             }
             let effect = crate::shader::effect(&state);
             let clip_guard = if !crate::shader::tracing()
@@ -804,17 +946,31 @@ mod imp {
             } else {
                 set_clip_current(None)
             };
+            // A shared element's move scales its children
+            // ([`ViewState::content_scale`]), over their places.
+            let scale = state.content_scale();
             drop(state);
+            if let Some((k, at)) = scale {
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(at.x.0, at.y.0));
+                snapshot.scale(k, k);
+            }
             // An effect's children are its shader's content.
             if !effect || !crate::shader::draw_effect(snapshot, &obj) {
+                // Scaled, the children are not culled against the clip,
+                // which is in unscaled coordinates (as for a zoom).
+                let _unclipped = scale.is_some().then(|| set_clip_current(None));
                 obj.snapshot_children(snapshot);
+            }
+            if scale.is_some() {
+                snapshot.restore();
             }
             drop(clip_guard);
             let state = self.state.borrow();
             // What a picture of what is behind a view leaves out (above it).
             let above = crate::shader::past();
             if !above {
-                crate::scroll::draw_indicator(snapshot, &state);
+                crate::scroll::draw_indicator(snapshot, &obj, &state);
             }
             if let (Some(piecewise), Some(inner)) = (&piecewise, &inner) {
                 if let Some(node) = inner.clone().to_node() {
@@ -825,12 +981,15 @@ mod imp {
             }
             let snapshot = outer;
             if !above {
-                crate::decor::draw_border(snapshot, &state);
+                if border_over {
+                    crate::decor::draw_border(snapshot, &state);
+                }
+                crate::decor::draw_outline(snapshot, &state);
             }
             for _ in 0..filters {
                 snapshot.pop();
             }
-            if clip_path.is_some() {
+            if clipped {
                 snapshot.pop();
             }
             if masked {
@@ -846,7 +1005,16 @@ mod imp {
     }
 
     impl ObjectImpl for NshView {
+        fn notify(&self, pspec: &glib::ParamSpec) {
+            if pspec.name() == "parent" {
+                bump_reading_order_epoch();
+                self.obj().sync_parent_scrolls();
+            }
+            self.parent_notify(pspec);
+        }
+
         fn dispose(&self) {
+            self.reading_order.borrow_mut().take();
             while let Some(child) = self.obj().first_child() {
                 child.unparent();
             }
@@ -856,9 +1024,18 @@ mod imp {
     impl WidgetImpl for NshView {
         fn focus(&self, direction: gtk::DirectionType) -> bool {
             let view = self.obj();
-            if crate::key_focus::skips_subtree(&view) || crate::key_focus::refuses_traversal(&view)
+            if crate::key_focus::traversal_skips(&view)
+                || crate::key_focus::refuses_traversal(&view)
             {
                 return false;
+            }
+            if let Some(moved) = crate::key_focus::tab_through_overlays(&view, direction) {
+                return moved;
+            }
+            match crate::native::traverse(&view, direction) {
+                crate::native::Traversal::Default => {}
+                crate::native::Traversal::Within => return self.parent_focus(direction),
+                crate::native::Traversal::Done(moved) => return moved,
             }
             crate::key_focus::offer(&view);
             let moved = self.parent_focus(direction);
@@ -880,23 +1057,31 @@ mod imp {
                 resized(width as f32, height as f32);
             }
             let state = self.state.borrow();
+            // A zoomed scroll view places each child where its zoomed origin
+            // shows (`ScrollState::to_viewport`), scaled by the zoom.
+            let zoom_place = state.scroll.as_ref().and_then(|s| {
+                (s.zooms() || s.zoom != 1.0).then(|| {
+                    let o = s.origin();
+                    let room = s.centered(state.frame.size);
+                    (s.zoom, (o.x.0, o.y.0), (room.x.0, room.y.0))
+                })
+            });
             let (sx, sy) = match &state.scroll {
-                Some(s) => {
+                Some(s) if zoom_place.is_none() => {
                     let inset = s.behavior.content_inset.map(|v| v.0);
                     (s.x.0 - inset.left, s.y.0 - inset.top)
                 }
-                None => (0.0, 0.0),
+                _ => (0.0, 0.0),
             };
             // Mirrored lists place each child at the mirror image of its
             // frame in the viewport, which also keeps cells unflipped.
-            let mirror = state
-                .scroll
-                .as_ref()
-                .is_some_and(|s| s.mirrored)
-                .then_some(state.frame.size.width.0);
+            let mirror = (zoom_place.is_none()
+                && state.scroll.as_ref().is_some_and(|s| s.mirrored))
+            .then_some(state.frame.size.width.0);
             let natives: Vec<Native> = state.natives.clone();
             drop(state);
-            let scale = surface_scale(&*self.obj());
+            let scale = inherited_scale(&self.obj(), self.resized.borrow().is_some());
+            let _inherit = ScaleScope::enter(scale);
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
                 child = widget.next_sibling();
@@ -905,8 +1090,12 @@ mod imp {
                 // without one. It is cheap: an `NshView`'s is constant, and
                 // GTK caches a native's until its next queued resize.
                 if let Some(rect) = natives.iter().find(|n| n.widget == widget).map(|n| n.rect) {
-                    let t = placement(rect.origin.x.0, rect.origin.y.0, None, scale);
+                    let t = placement(rect.origin.x.0, rect.origin.y.0, 1.0, None, scale);
                     widget.measure(gtk::Orientation::Horizontal, -1);
+                    // `GtkText` centers its line by the ascent and descent of
+                    // its last vertical measure, and an input's was taken
+                    // before GTK applied its style sheet's font.
+                    widget.measure(gtk::Orientation::Vertical, -1);
                     widget.allocate(
                         rect.size.width.0.ceil().max(0.0) as i32,
                         rect.size.height.0.ceil().max(0.0) as i32,
@@ -926,16 +1115,26 @@ mod imp {
                 };
                 let s = view.state();
                 let f = s.frame;
-                let mut x = f.origin.x.0 - sx + s.shift.0;
-                if let Some(w) = mirror {
-                    x = w - x - f.size.width.0;
-                }
+                let (x, y, zoom) = match zoom_place {
+                    Some((zoom, (ox, oy), (rx, ry))) => (
+                        (f.origin.x.0 + s.shift.0) * zoom - ox + rx,
+                        (f.origin.y.0 + s.shift.1) * zoom - oy + ry,
+                        zoom,
+                    ),
+                    None => {
+                        let mut x = f.origin.x.0 - sx + s.shift.0;
+                        if let Some(w) = mirror {
+                            x = w - x - f.size.width.0;
+                        }
+                        (x, f.origin.y.0 - sy + s.shift.1, 1.0)
+                    }
+                };
                 let own_transform = if s.uses_draw_extra(view.first_child().is_some()) {
                     None
                 } else {
                     s.transform()
                 };
-                let t = placement(x, f.origin.y.0 - sy + s.shift.1, own_transform, scale);
+                let t = placement(x, y, zoom, own_transform, scale);
                 drop(s);
                 widget.measure(gtk::Orientation::Horizontal, -1);
                 widget.allocate(
@@ -956,6 +1155,7 @@ mod imp {
                 crate::window::root_drawing(&self.obj());
             }
             let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
+            let _inherit = ScaleScope::enter(inherited_scale(&self.obj(), root));
             self.draw(snapshot);
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());
@@ -993,6 +1193,7 @@ impl NshView {
             .with_borrow_mut(|spare| spare.views.pop())
             .unwrap_or_else(Self::blank);
         *view.imp().state.borrow_mut() = ViewState::new(id, kind);
+        view.imp().scrolls.set(u32::from(kind == ViewKind::Scroll));
         view.sync_overflow();
         view
     }
@@ -1075,6 +1276,7 @@ impl NshView {
     /// Its state, to change. Call [`NshView::changed`] or
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
+        bump_reading_order_epoch();
         self.imp().state.borrow_mut()
     }
 
@@ -1088,31 +1290,97 @@ impl NshView {
         self.state().kind
     }
 
+    fn reading_axis(&self) -> Option<nsh_core::geometry::Axis> {
+        let s = self.state();
+        match &s.scroll {
+            Some(scroll) if scroll.horizontal => Some(nsh_core::geometry::Axis::Horizontal),
+            Some(_) => Some(nsh_core::geometry::Axis::Vertical),
+            None => s.props.screen_order,
+        }
+    }
+
+    /// Runs `f` on the cached reading-order `(ordered, positions)` for this
+    /// view, rebuilding at most once per [`READING_ORDER_EPOCH`]. Returns
+    /// `None` when this view uses GTK's default child order.
+    fn with_reading_order<R>(&self, f: impl FnOnce(&OrderedReadingChildren) -> R) -> Option<R> {
+        let axis = self.reading_axis()?;
+        let epoch = reading_order_epoch();
+        let first_child = self.first_child().map_or(0, |w| w.as_ptr() as usize);
+        let last_child = self.last_child().map_or(0, |w| w.as_ptr() as usize);
+        {
+            let cache = self.imp().reading_order.borrow();
+            if let Some(entry) = cache.as_ref()
+                && entry.epoch == epoch
+                && entry.first_child == first_child
+                && entry.last_child == last_child
+            {
+                return entry.order.as_ref().map(f);
+            }
+        }
+        let mut kids = Vec::new();
+        let mut child = self.first_child();
+        let mut all_views = true;
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            let Ok(view) = widget.clone().downcast::<NshView>() else {
+                all_views = false;
+                break;
+            };
+            let origin = view.state().frame.origin;
+            kids.push((origin, widget));
+        }
+        let order = if all_views {
+            nsh_core::scroll::reading_order(axis, &mut kids, |(origin, _)| *origin);
+            let mut ordered = Vec::with_capacity(kids.len());
+            let mut positions = FxHashMap::with_capacity_and_hasher(kids.len(), Default::default());
+            for (i, (_, widget)) in kids.into_iter().enumerate() {
+                positions.insert(widget.as_ptr() as usize, i);
+                ordered.push(widget.downgrade());
+            }
+            Some(OrderedReadingChildren { ordered, positions })
+        } else {
+            None
+        };
+        let result = order.as_ref().map(f);
+        *self.imp().reading_order.borrow_mut() = Some(ReadingOrderCache {
+            epoch,
+            first_child,
+            last_child,
+            order,
+        });
+        result
+    }
+
+    /// The first accessible child in reading order, or `None` if this view
+    /// uses GTK's default tree order.
+    fn first_reading_child(&self) -> Option<Option<gtk::Widget>> {
+        self.with_reading_order(|c| c.ordered.first().and_then(glib::WeakRef::upgrade))
+    }
+
+    /// The next accessible sibling after `widget` in reading order, or `None`
+    /// if this view uses GTK's default tree order.
+    fn next_reading_sibling(&self, widget: &gtk::Widget) -> Option<Option<gtk::Widget>> {
+        let ptr = widget.as_ptr() as usize;
+        self.with_reading_order(|c| {
+            let at = *c.positions.get(&ptr)?;
+            c.ordered.get(at + 1).and_then(glib::WeakRef::upgrade)
+        })
+    }
+
     /// Its child widgets in the order screen readers go through them, when
     /// that is not the tree's: a scroll view's, and a list's in its parent's
     /// viewport (`ViewProps::screen_order`), as they are on screen, along
     /// its axis, then across it ([`nsh_core::scroll::reading_order`]: a
     /// list's recycled cells are not in their rows' order); `None` for any
     /// other view, or one holding a widget that is not a view.
+    #[allow(dead_code)]
     pub(crate) fn reading_children(&self) -> Option<Vec<gtk::Widget>> {
-        let axis = {
-            let s = self.state();
-            match &s.scroll {
-                Some(scroll) if scroll.horizontal => nsh_core::geometry::Axis::Horizontal,
-                Some(_) => nsh_core::geometry::Axis::Vertical,
-                None => s.props.screen_order?,
-            }
-        };
-        let mut kids = Vec::new();
-        let mut child = self.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            let view = widget.clone().downcast::<NshView>().ok()?;
-            let origin = view.state().frame.origin;
-            kids.push((origin, widget));
-        }
-        nsh_core::scroll::reading_order(axis, &mut kids, |(origin, _)| *origin);
-        Some(kids.into_iter().map(|(_, widget)| widget).collect())
+        self.with_reading_order(|c| {
+            c.ordered
+                .iter()
+                .filter_map(glib::WeakRef::upgrade)
+                .collect::<Vec<_>>()
+        })
     }
 
     /// Something it draws changed.
@@ -1131,6 +1399,7 @@ impl NshView {
 
     /// Its frame, transform or shift changed: the parent places it again.
     pub(crate) fn moved(&self) {
+        bump_reading_order_epoch();
         self.invalidate_culled();
         if let Some(parent) = self.parent() {
             parent.queue_allocate();
@@ -1143,10 +1412,23 @@ impl NshView {
     /// picture of what is behind a view is taken ([`crate::shader`]), its
     /// child views draw anew (GTK's render nodes of the last frame have the
     /// view in them), and the widgets it hosts draw GTK's nodes until the
-    /// picture reaches that view ([`crate::shader::past`]).
+    /// picture reaches that view ([`crate::shader::past`]). A scroll view's
+    /// content fades at its fading edges ([`crate::scroll::content_fade`]),
+    /// its built-in bar does not: the mask is pushed around the content
+    /// only, inside the view's own `maskImage` when it has one.
     pub(crate) fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
+        let fade = {
+            let state = self.state();
+            crate::scroll::content_fade(&state)
+                .map(|fade| (fade, (state.frame.size.width.0, state.frame.size.height.0)))
+        };
+        // Whether the fade's mask is open: around each run of content,
+        // closed before chrome pinned over the viewport so it draws in
+        // order, unfaded.
+        let mut fading = false;
         let tracing = crate::shader::tracing();
-        let active_clip = if tracing {
+        let zoomed = self.state().scroll_zoomed();
+        let active_clip = if tracing || zoomed {
             None
         } else {
             CLIP.with(|c| c.borrow().current)
@@ -1173,6 +1455,18 @@ impl NshView {
         let mut child = self.first_child();
         while let Some(widget) = child {
             child = widget.next_sibling();
+            if let Some((stops, size)) = fade {
+                let chrome = widget.downcast_ref::<NshView>().is_some_and(|view| {
+                    crate::scroll::pinned_to_viewport(&self.state(), view.id())
+                });
+                if chrome && fading {
+                    snapshot.pop();
+                    fading = false;
+                } else if !chrome && !fading {
+                    crate::scroll::push_fade(snapshot, stops, size);
+                    fading = true;
+                }
+            }
             // A view inserted (or given a size) by a batch applied since
             // the last layout has no allocation until the next frame's;
             // snapshots taken in between (images of a screen the app
@@ -1204,7 +1498,12 @@ impl NshView {
                 // An overlay shown in a popup of its own draws there.
                 _ if crate::popup::any_open() && crate::popup::capture(self, &widget) => {}
                 Some(view) => {
-                    if let Some(clip) = active_clip {
+                    if zoomed {
+                        // The children are placed and scaled by the zoom (the
+                        // clip stack is in unzoomed coordinates).
+                        let _guard = set_clip_current(None);
+                        self.snapshot_child(&widget, snapshot);
+                    } else if let Some(clip) = active_clip {
                         let (child_clip, cull) = child_clip_rect(view, clip, sx, sy, mirror);
                         if cull {
                             culled_any = true;
@@ -1217,10 +1516,18 @@ impl NshView {
                     }
                 }
                 None => {
-                    let _guard = active_clip.map(|_| set_clip_current(None));
-                    self.snapshot_child(&widget, snapshot);
+                    if zoomed {
+                        let _guard = set_clip_current(None);
+                        self.snapshot_child(&widget, snapshot);
+                    } else {
+                        let _guard = active_clip.map(|_| set_clip_current(None));
+                        self.snapshot_child(&widget, snapshot);
+                    }
                 }
             }
+        }
+        if fading {
+            snapshot.pop();
         }
         if culled_any {
             self.register_culled();
@@ -1236,6 +1543,123 @@ impl NshView {
     /// The view's parent view, if it is attached to one.
     pub(crate) fn parent_view(&self) -> Option<NshView> {
         self.parent().and_then(|p| p.downcast::<NshView>().ok())
+    }
+
+    fn sync_parent_scrolls(&self) {
+        let new_parent = self.parent_view();
+        let old_parent = self.imp().tracked_parent.upgrade();
+        if old_parent == new_parent {
+            return;
+        }
+        let count = self.imp().scrolls.get();
+        if let Some(old) = old_parent {
+            old.track_scrolls(count, false);
+        }
+        if let Some(new) = &new_parent {
+            new.track_scrolls(count, true);
+        }
+        self.imp().tracked_parent.set(new_parent.as_ref());
+    }
+
+    fn track_scrolls(&self, count: u32, attached: bool) {
+        if count == 0 {
+            return;
+        }
+        let mut cur = Some(self.clone());
+        while let Some(view) = cur {
+            let scrolls = &view.imp().scrolls;
+            let current = scrolls.get();
+            debug_assert!(attached || current >= count);
+            scrolls.set(if attached {
+                current + count
+            } else {
+                current.saturating_sub(count)
+            });
+            cur = view.parent_view();
+        }
+    }
+
+    /// Scroll views in this subtree, including this view.
+    pub(crate) fn scroll_count(&self) -> u32 {
+        self.imp().scrolls.get()
+    }
+
+    /// The part of this view (its coordinates, an axis-aligned box) that
+    /// the views clipping around it leave in sight: where a scroll view
+    /// taller or wider than the scroll view it is in draws its indicator
+    /// ([`ScrollState::thumb_within`]), so its bar stays in view. Its own
+    /// bounds when nothing clips it.
+    ///
+    /// Computed from live `ViewState` transforms (matching `size_allocate`)
+    /// so it reflects the current scroll offset before GTK runs allocation.
+    pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
+        let frame_size = self.state().frame.size;
+        let full = Bounds::new(Point::default(), frame_size);
+        let (mut left, mut top) = (0.0f32, 0.0f32);
+        let (mut right, mut bottom) = (frame_size.width.0, frame_size.height.0);
+        // Maps `self`'s coordinates into `view`'s.
+        let mut to_ancestor = gsk::Transform::new();
+        let mut view = self.clone();
+        while let Some(parent) = view.parent_view() {
+            let local = child_to_parent(&parent, &view);
+            to_ancestor = local.transform(Some(&to_ancestor));
+            let clip = {
+                let p = parent.state();
+                p.clips().then_some(p.frame.size)
+            };
+            if let Some(clip) = clip {
+                let is_2d = matches!(
+                    to_ancestor.category(),
+                    gsk::TransformCategory::Identity
+                        | gsk::TransformCategory::_2dTranslate
+                        | gsk::TransformCategory::_2dAffine
+                        | gsk::TransformCategory::_2d
+                );
+                if is_2d {
+                    let Ok(inv) = to_ancestor.clone().invert() else {
+                        return full;
+                    };
+                    let r = inv.transform_bounds(&graphene::Rect::new(
+                        0.0,
+                        0.0,
+                        clip.width.0,
+                        clip.height.0,
+                    ));
+                    left = left.max(r.x());
+                    top = top.max(r.y());
+                    right = right.min(r.x() + r.width());
+                    bottom = bottom.min(r.y() + r.height());
+                } else {
+                    let mut min = (f32::MAX, f32::MAX);
+                    let mut max = (f32::MIN, f32::MIN);
+                    for (cx, cy) in [
+                        (0.0, 0.0),
+                        (clip.width.0, 0.0),
+                        (0.0, clip.height.0),
+                        (clip.width.0, clip.height.0),
+                    ] {
+                        let Some(p) = parent.compute_point(self, &graphene::Point::new(cx, cy))
+                        else {
+                            return full;
+                        };
+                        min = (min.0.min(p.x()), min.1.min(p.y()));
+                        max = (max.0.max(p.x()), max.1.max(p.y()));
+                    }
+                    left = left.max(min.0);
+                    top = top.max(min.1);
+                    right = right.min(max.0);
+                    bottom = bottom.min(max.1);
+                }
+            }
+            view = parent;
+        }
+        Bounds::new(
+            point(Points(left), Points(top)),
+            size(
+                Points((right - left).max(0.0)),
+                Points((bottom - top).max(0.0)),
+            ),
+        )
     }
 
     /// Its child views, bottom to top.
@@ -1295,6 +1719,55 @@ impl NshView {
     }
 }
 
+/// Live child-to-parent transform matching `size_allocate`, without
+/// depending on GTK having run allocation for the current scroll frame.
+fn child_to_parent(parent: &NshView, child: &NshView) -> gsk::Transform {
+    let ps = parent.state();
+    let zoom_place = ps.scroll.as_ref().and_then(|s| {
+        (s.zooms() || s.zoom != 1.0).then(|| {
+            let o = s.origin();
+            let room = s.centered(ps.frame.size);
+            (s.zoom, (o.x.0, o.y.0), (room.x.0, room.y.0))
+        })
+    });
+    let (sx, sy) = match &ps.scroll {
+        Some(s) if zoom_place.is_none() => {
+            let inset = s.behavior.content_inset.map(|v| v.0);
+            (s.x.0 - inset.left, s.y.0 - inset.top)
+        }
+        _ => (0.0, 0.0),
+    };
+    let mirror = (zoom_place.is_none() && ps.scroll.as_ref().is_some_and(|s| s.mirrored))
+        .then_some(ps.frame.size.width.0);
+    drop(ps);
+    let cs = child.state();
+    let f = cs.frame;
+    let (x, y, zoom) = match zoom_place {
+        Some((zoom, (ox, oy), (rx, ry))) => (
+            (f.origin.x.0 + cs.shift.0) * zoom - ox + rx,
+            (f.origin.y.0 + cs.shift.1) * zoom - oy + ry,
+            zoom,
+        ),
+        None => {
+            let mut x = f.origin.x.0 - sx + cs.shift.0;
+            if let Some(w) = mirror {
+                x = w - x - f.size.width.0;
+            }
+            (x, f.origin.y.0 - sy + cs.shift.1, 1.0)
+        }
+    };
+    let own = cs.transform();
+    drop(cs);
+    let mut t = gsk::Transform::new().translate(&graphene::Point::new(x, y));
+    if zoom != 1.0 {
+        t = t.scale(zoom, zoom);
+    }
+    match own {
+        Some(own) => t.transform(Some(&own)),
+        None => t,
+    }
+}
+
 /// Computes the active clip rectangle in `view`'s local coordinates and
 /// whether `view` lies completely outside `clip` (in its parent's local
 /// coordinates) and can be skipped during [`NshView::snapshot_children`].
@@ -1324,6 +1797,7 @@ fn child_clip_rect(
                 | ViewKind::HeaderItem
                 | ViewKind::InputAccessory
                 | ViewKind::WebView
+                | ViewKind::PluginSurface
                 | ViewKind::Video
                 | ViewKind::Native
                 | ViewKind::Input
@@ -1399,6 +1873,109 @@ mod tests {
                 };
                 assert_eq!(read(&list), expected, "{kind:?} {screen_order:?}");
             }
+        });
+    }
+
+    #[test]
+    fn reading_order_cache_invalidates_on_frame_and_tree_changes() {
+        crate::gtk_test::run(|| {
+            let read = |view: &NshView| {
+                let mut ids = Vec::new();
+                let mut at = view.first_accessible_child();
+                while let Some(next) = at {
+                    let cell = next.downcast::<NshView>().expect("a view");
+                    ids.push(cell.id());
+                    at = cell.next_accessible_sibling();
+                }
+                ids
+            };
+            let list = NshView::new(2, ViewKind::Scroll);
+            let a = NshView::new(4, ViewKind::View);
+            let b = NshView::new(6, ViewKind::View);
+            let c = NshView::new(8, ViewKind::View);
+            a.state_mut().frame = bounds(point(px(0.0), px(120.0)), size(px(100.0), px(40.0)));
+            b.state_mut().frame = bounds(point(px(0.0), px(40.0)), size(px(100.0), px(40.0)));
+            c.state_mut().frame = bounds(point(px(0.0), px(80.0)), size(px(100.0), px(40.0)));
+            a.insert_before(&list, None::<&gtk::Widget>);
+            b.insert_before(&list, None::<&gtk::Widget>);
+            c.insert_before(&list, None::<&gtk::Widget>);
+            assert_eq!(read(&list), [6, 8, 4]);
+
+            // Moving a child updates reading order.
+            a.state_mut().frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(40.0)));
+            assert_eq!(read(&list), [4, 6, 8]);
+
+            // Removing a child updates reading order.
+            c.unparent();
+            assert_eq!(read(&list), [4, 6]);
+
+            // Adding a child updates reading order.
+            let d = NshView::new(10, ViewKind::View);
+            d.state_mut().frame = bounds(point(px(0.0), px(20.0)), size(px(100.0), px(40.0)));
+            d.insert_before(&list, None::<&gtk::Widget>);
+            assert_eq!(read(&list), [4, 10, 6]);
+        });
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_reading_order_traversal() {
+        crate::gtk_test::run(|| {
+            let n = 1_000u32;
+            let list = NshView::new(1, ViewKind::Scroll);
+            for i in 0..n {
+                let cell = NshView::new(10 + i, ViewKind::View);
+                // Pseudo-shuffled positions simulating recycled list cells.
+                let row = (i.wrapping_mul(2654435761) >> 16) % n;
+                cell.state_mut().frame = bounds(
+                    point(px(0.0), px((row * 32) as f32)),
+                    size(px(200.0), px(32.0)),
+                );
+                cell.insert_before(&list, None::<&gtk::Widget>);
+            }
+
+            // BEFORE: uncached full collect + sort + linear scan per step.
+            let uncached_collect = |parent: &NshView| -> Vec<gtk::Widget> {
+                let mut kids = Vec::new();
+                let mut child = parent.first_child();
+                while let Some(widget) = child {
+                    child = widget.next_sibling();
+                    let view = widget.clone().downcast::<NshView>().unwrap();
+                    let origin = view.state().frame.origin;
+                    kids.push((origin, widget));
+                }
+                nsh_core::scroll::reading_order(Axis::Vertical, &mut kids, |(origin, _)| *origin);
+                kids.into_iter().map(|(_, w)| w).collect()
+            };
+            let t0 = std::time::Instant::now();
+            let mut before_count = 0usize;
+            let mut cur = uncached_collect(&list).into_iter().next();
+            while let Some(w) = cur {
+                before_count += 1;
+                let kids = uncached_collect(&list);
+                let pos = kids.iter().position(|x| x == &w).unwrap();
+                cur = kids.get(pos + 1).cloned();
+            }
+            let before = t0.elapsed();
+
+            // AFTER: cached AccessibleImpl traversal.
+            super::bump_reading_order_epoch();
+            let t1 = std::time::Instant::now();
+            let mut after_count = 0usize;
+            let mut at = list.first_accessible_child();
+            while let Some(next) = at {
+                after_count += 1;
+                let cell = next.downcast::<NshView>().unwrap();
+                at = cell.next_accessible_sibling();
+            }
+            let after = t1.elapsed();
+
+            assert_eq!(before_count, n as usize);
+            assert_eq!(after_count, n as usize);
+            println!(
+                "Linux GTK reading-order traversal (N={n}): before={before:?}, after={after:?}, speedup={:.1}x",
+                before.as_secs_f64() / after.as_secs_f64()
+            );
         });
     }
 
@@ -1521,6 +2098,178 @@ mod tests {
             );
             assert_eq!(box_view.overflow(), gtk::Overflow::Visible);
         });
+    }
+
+    /// The parent's border is red, the child over it blue.
+    fn border_and_child(
+        kind: ViewKind,
+        style: impl Fn(&mut nsh_core::ViewStyle) + Send + 'static,
+        hosted: bool,
+        check: impl Fn(&dyn Fn(f32, f32) -> &'static str) + Send + 'static,
+    ) {
+        use nsh_core::{Color, EdgeInsets, MountItem, ROOT_ID, ViewStyle};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(move || {
+            let surface = surface();
+            let mut parent = ViewStyle::default();
+            parent.borders.widths = EdgeInsets::all(px(10.0));
+            parent.borders.colors = [Color::rgba(255, 0, 0, 255); 4];
+            parent.background_color = Color::rgba(255, 255, 255, 255);
+            style(&mut parent);
+            let create = |id, kind, parent, at| {
+                [
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame { id, frame: at },
+                ]
+            };
+            apply(
+                &surface,
+                &create(2, kind, ROOT_ID, frame(20.0, 20.0, 100.0, 100.0)),
+            );
+            apply(
+                &surface,
+                &[MountItem::ViewStyle {
+                    id: 2,
+                    style: Box::new(parent),
+                }],
+            );
+            // Over the left border and 10 points past it.
+            let at = frame(-10.0, 30.0, 60.0, 40.0);
+            let child: gtk::Widget = if hosted {
+                let area = gtk::DrawingArea::new();
+                area.set_draw_func(|_, cx, _, _| {
+                    cx.set_source_rgb(0.0, 0.0, 1.0);
+                    let _ = cx.paint();
+                });
+                view(&surface, 2).set_native(&area, frame(0.0, 0.0, 100.0, 100.0));
+                area.upcast()
+            } else {
+                apply(&surface, &create(4, ViewKind::View, 2, at));
+                let blue = ViewStyle {
+                    background_color: Color::rgba(0, 0, 255, 255),
+                    ..Default::default()
+                };
+                apply(
+                    &surface,
+                    &[MountItem::ViewStyle {
+                        id: 4,
+                        style: Box::new(blue),
+                    }],
+                );
+                view(&surface, 4).upcast()
+            };
+            let window = show(&surface);
+            assert!(wait_until(|| child.width() > 0), "the views are laid out");
+            let snapshot = gtk::Snapshot::new();
+            surface.root.draw(&snapshot);
+            let area = gtk::graphene::Rect::new(0.0, 0.0, 200.0, 200.0);
+            let texture = window
+                .renderer()
+                .expect("a shown window has a renderer")
+                .render_texture(snapshot.to_node().expect("a drawing"), Some(&area));
+            let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
+            downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
+            let (bytes, stride) = downloader.download_bytes();
+            // The color at a point of the parent.
+            check(&|x, y| {
+                let i = (y + 20.0) as usize * stride + (x + 20.0) as usize * 4;
+                match bytes[i..i + 3] {
+                    [255, 0, 0] => "red",
+                    [0, 0, 255] => "blue",
+                    [0, 255, 0] => "green",
+                    _ => "other",
+                }
+            });
+            window.destroy();
+        });
+    }
+
+    /// Square, rounded and continuous corners.
+    const CORNERS: [(f32, bool); 3] = [(0.0, false), (20.0, false), (20.0, true)];
+
+    /// As in CSS, a child placed over its parent's border covers it, and the
+    /// parent's outline is over both.
+    #[test]
+    fn a_child_over_the_border_covers_it() {
+        for (radius, continuous) in CORNERS {
+            border_and_child(
+                ViewKind::View,
+                move |s| {
+                    s.border_radius = px(radius);
+                    s.continuous_corners = continuous;
+                    s.outline = nsh_core::Outline {
+                        width: px(4.0),
+                        color: nsh_core::Color::rgba(0, 255, 0, 255),
+                        style: nsh_core::BorderStyle::Solid,
+                        offset: px(0.0),
+                    };
+                },
+                false,
+                move |color| {
+                    let case = format!("radius {radius}, continuous {continuous}");
+                    assert_eq!(color(5.0, 50.0), "blue", "the border under it, {case}");
+                    assert_eq!(color(-7.0, 50.0), "blue", "past the border, {case}");
+                    assert_eq!(color(-2.0, 50.0), "green", "the outline, {case}");
+                    assert_eq!(color(5.0, 25.0), "red", "the border beside it, {case}");
+                },
+            );
+        }
+    }
+
+    /// A view that clips its children clips them to its border box: its
+    /// border stays over them.
+    #[test]
+    fn a_clipped_child_stays_under_the_border() {
+        for (radius, continuous) in CORNERS {
+            border_and_child(
+                ViewKind::View,
+                move |s| {
+                    s.overflow_hidden = true;
+                    s.border_radius = px(radius);
+                    s.continuous_corners = continuous;
+                },
+                false,
+                move |color| {
+                    let case = format!("radius {radius}, continuous {continuous}");
+                    assert_eq!(color(5.0, 50.0), "red", "the border, {case}");
+                    assert_eq!(color(15.0, 50.0), "blue", "the child inside, {case}");
+                    assert_ne!(color(-7.0, 50.0), "blue", "clipped, {case}");
+                },
+            );
+        }
+        border_and_child(
+            ViewKind::Scroll,
+            |_| {},
+            false,
+            |color| {
+                assert_eq!(color(5.0, 50.0), "red", "a scroll view's border");
+                assert_eq!(color(15.0, 50.0), "blue", "a scroll view's content");
+            },
+        );
+    }
+
+    /// The GTK widget of a video, a web view or a native component is as
+    /// large as its view: the border stays over it.
+    #[test]
+    fn a_widget_that_fills_its_view_stays_under_the_border() {
+        for kind in [ViewKind::Native, ViewKind::Video, ViewKind::WebView] {
+            border_and_child(
+                kind,
+                |_| {},
+                true,
+                move |color| {
+                    assert_eq!(color(5.0, 50.0), "red", "{kind:?}: the border");
+                    assert_eq!(color(50.0, 50.0), "blue", "{kind:?}: the widget");
+                },
+            );
+        }
     }
 
     #[test]
@@ -1652,6 +2401,58 @@ mod tests {
             ));
             let (_, culled) = child_clip_rect(&offscreen, clip, 0.0, 0.0, None);
             assert!(!culled);
+        });
+    }
+
+    #[test]
+    fn stopping_a_bounce_restores_the_allocated_position() {
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+        use nsh_core::{KeyframeAnimation, Keyframes, MountItem, ROOT_ID, ViewStyle};
+
+        run(|| {
+            let surface = surface();
+            let window = show(&surface);
+            let style = |animation| MountItem::ViewStyle {
+                id: 2,
+                style: Box::new(ViewStyle {
+                    animation,
+                    continuous_corners: true,
+                    ..Default::default()
+                }),
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(10.0, 50.0, 40.0, 40.0),
+                    },
+                    style(Some(KeyframeAnimation::new(Keyframes::Bounce))),
+                ],
+            );
+            let child = view(&surface, 2);
+            let y = || {
+                child
+                    .compute_point(&surface.root, &gtk::graphene::Point::new(0.0, 0.0))
+                    .unwrap()
+                    .y()
+            };
+            assert!(wait_until(|| child.width() == 40 && y() < 48.0));
+            let mut env = surface.environment.get();
+            env.reduce_motion = true;
+            surface.environment.set(env);
+            apply(&surface, &[style(None)]);
+            assert!(wait_until(|| (y() - 50.0).abs() < 0.01));
+            window.destroy();
         });
     }
 

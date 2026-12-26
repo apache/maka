@@ -38,14 +38,24 @@ import java.nio.charset.StandardCharsets;
  * when done.
  */
 public class NshView extends FrameLayout {
-    /** Receives fatal app errors on the UI thread. */
+    /** Receives the app's errors as text on the UI thread. */
     public interface ErrorListener {
         /**
-         * Called for each fatal error.
+         * Called for each error, those the app outlives (an uncaught exception) included.
          *
-         * @param message what went wrong
+         * @param message what went wrong: the message and the stack
          */
         void onError(String message);
+    }
+
+    /** Receives the app's errors with their parts on the UI thread. Register it with {@link #setAppErrorListener}. */
+    public interface AppErrorListener {
+        /**
+         * Called for each error, those the app outlives (an uncaught exception) included.
+         *
+         * @param error what went wrong
+         */
+        void onAppError(NshAppError error);
     }
 
     /**
@@ -107,12 +117,22 @@ public class NshView extends FrameLayout {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (mounter.contextClick(this, e)) return true;
         android.view.MotionEvent t = mounter.keyboardTap(e);
         boolean tracking = touches.onTouch(t);
-        // A tracked finger went down: hear the rest of the gesture even if
-        // no view takes it.
-        boolean handled = super.dispatchTouchEvent(t) || tracking;
+        // A tracked finger went down, or one whose release does something
+        // (`followsGesture`): hear the rest of the gesture even if no view takes it.
+        boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.followsGesture();
         if (t != e) t.recycle();
+        return handled;
+    }
+
+    /** A mouse wheel goes to the {@code onWheel} listener that takes it, before any view scrolls. */
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        if (mounter.wheel(this, e)) return true;
+        boolean handled = super.dispatchGenericMotionEvent(e);
+        mounter.wheelDispatched(e, handled);
         return handled;
     }
 
@@ -131,16 +151,17 @@ public class NshView extends FrameLayout {
      */
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent e) {
-        return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
+        return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e) || keys.scroll(e);
     }
 
     /**
      * Keys with Control come as shortcuts first (the window's input stage offers them before the key
-     * event, and a text field selects all, copies or pastes there): the app's shortcuts take them first.
+     * event, and a text field selects all, copies or pastes there): the app's shortcuts take them first,
+     * and a selection those the focused view leaves.
      */
     @Override
     public boolean dispatchKeyShortcutEvent(android.view.KeyEvent e) {
-        return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e);
+        return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e) || mounter.selectionShortcut(e);
     }
 
     @Override
@@ -166,11 +187,29 @@ public class NshView extends FrameLayout {
     }
 
     private final Handler main = new Handler(Looper.getMainLooper());
+
+    /**
+     * Runs {@code r} on the UI thread, as an asynchronous message: after a view invalidates, ViewRootImpl holds
+     * ordinary messages behind a sync barrier until its next traversal, so a batch posted plainly would mount a frame
+     * late. Everything the engine sends goes this way, in the order it was sent (`appStopped` after the old app's
+     * batches, a host call after the batches before it).
+     */
+    private void toUi(Runnable r) {
+        android.os.Message m = android.os.Message.obtain(main, r);
+        m.setAsynchronous(true);
+        main.sendMessage(m);
+    }
+
     private ErrorListener errorListener;
+    private AppErrorListener appErrorListener;
     /** Where `asset:/…` files come from: an http base, a directory, or APK assets. */
     private volatile String assetHttp;
-    private volatile File assetDir;
+    private volatile File[] assetDirs;
     private volatile String assetApk;
+    /** Directories holding the files of the running app's extensions ({@code ext/<id>/…}), beside the app's; or null. */
+    private volatile File[] extensionAssets;
+    /** The same of the extensions the app installed while it runs, which come first; or null. */
+    private volatile File[] installedExtensionAssets;
     private TextView status;
     private View errorView;
 
@@ -190,7 +229,16 @@ public class NshView extends FrameLayout {
      * @param trace log per-commit timings
      */
     public NshView(Context context, boolean trace) {
-        this(context, trace, new File(context.getFilesDir(), "nsh"), new File(context.getCacheDir(), "nsh"));
+        this(context, trace, 0);
+    }
+
+    /** The view of a Rust {@code AppView}, which is {@code making} it with options of its own (0: none). */
+    NshView(Context context, long making) {
+        this(context, false, making);
+    }
+
+    private NshView(Context context, boolean trace, long making) {
+        this(context, trace, new File(context.getFilesDir(), "nsh"), new File(context.getCacheDir(), "nsh"), making);
     }
 
     /**
@@ -198,14 +246,21 @@ public class NshView extends FrameLayout {
      * download in {@code cacheDir}.
      */
     NshView(Context context, boolean trace, File dataDir, File cacheDir) {
+        this(context, trace, dataDir, cacheDir, 0);
+    }
+
+    private NshView(Context context, boolean trace, File dataDir, File cacheDir, long making) {
         super(context);
         density = getResources().getDisplayMetrics().density;
         TextLayouts.cacheDir = context.getCacheDir();
+        boldText();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
         // What is kept only to draw faster goes under memory pressure and in the background.
         Caches.watch(context);
-        mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
+        // The application's resolver: an activity's holds that activity, which this view outlives (`enterActivity`).
+        mounter = new Mounter(this,
+                new Images(this::readAsset, context.getApplicationContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         touches = new TouchTracker(mounter, this);
@@ -219,6 +274,9 @@ public class NshView extends FrameLayout {
         setFocusableInTouchMode(true);
         // Not a visible focus target.
         setDefaultFocusHighlightEnabled(false);
+        // Nor a screen reader's: focusable, it would be every text's actionable ancestor, which
+        // TalkBack reads them as part of, so no text would be a stop of its own (#6959).
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
         // Apps scroll inputs clear of the keyboard themselves: when the app
         // sets no soft input mode, this makes the system resize (and report
@@ -233,28 +291,52 @@ public class NshView extends FrameLayout {
         // effect (below Android 13, or `enableOnBackInvokedCallback` off).
         // Android 8 has no such listener: there the activity's
         // `onBackPressed` hands the press to `handleBack`.
-        if (Build.VERSION.SDK_INT >= 28) addOnUnhandledKeyEventListener((v, e) -> onBackKey(e));
+        // And a selection's shortcuts: after a touch no view has the focus, so
+        // the window offers a key to nobody else (`dispatchKeyShortcutEvent`).
+        if (Build.VERSION.SDK_INT >= 28) {
+            addOnUnhandledKeyEventListener((v, e) -> onBackKey(e)
+                    || (getRootView().findFocus() == null && mounter.selectionShortcut(e)));
+        }
         // Apps keep their data in <dataDir>/<app id>: nsh in the files
         // directory unless the development host's test session says.
         // ... and the images they download in <cacheDir>/<app id>/images: nsh
         // in the cache directory.
-        handle = Native.create(this, density, trace, dataDir.getPath(), cacheDir.getPath());
+        handle = Native.create(this, density, trace, dataDir.getPath(), cacheDir.getPath(), making);
+        if (Native.perfMonitorAtLaunch()) setMeasuring(true);
         String[] rustComponents = Native.componentNames(handle);
         if (rustComponents != null) {
             for (String name : rustComponents) {
                 mounter.components.put(name, c -> new RustComponent(this, handle, c, name));
             }
         }
+        // The app starts as the view is first sized, before its first layout
+        // reports the environment. In a window already open no insets come
+        // sooner either, and what an app reads once as it starts (`platform`)
+        // would keep the defaults: version 0, and a phone.
+        publishEnvironment(null);
     }
 
     /**
-     * Receives fatal app errors (load failures, uncaught JS exceptions) on the
-     * UI thread. They are always logged.
+     * Receives the app's errors as text (load failures, uncaught JS exceptions,
+     * which the app outlives, an app stopped by a limit) on the UI thread.
+     * They are always logged. {@link #setAppErrorListener} tells them apart.
      *
      * @param listener the listener, or null for none
      */
     public void setErrorListener(ErrorListener listener) {
         errorListener = listener;
+    }
+
+    /**
+     * Receives the app's errors with their parts on the UI thread: what went
+     * wrong, whether the app can go on ({@link NshAppError#isFatal}), the
+     * message and the stack. A listener of {@link #setErrorListener} hears
+     * them too, first. The listener may load another app in this view.
+     *
+     * @param listener the listener, or null for none
+     */
+    public void setAppErrorListener(AppErrorListener listener) {
+        appErrorListener = listener;
     }
 
     /**
@@ -308,6 +390,19 @@ public class NshView extends FrameLayout {
      */
     void ownSystemBars() {
         mounter.ownsSystemBars = true;
+    }
+
+    /**
+     * Whether the apps this view loads may claim a system media session and its playback notification
+     * ({@code MediaSession} of {@code nsh}, when granted {@code mediaSession} in {@code nsh.json}). Off by default so
+     * an embedded view leaves its host app's media session alone; standalone activities turn it on. Applies at once
+     * and to every app loaded later. UI thread.
+     *
+     * @param enabled true to let loaded apps publish a media session
+     */
+    void setMediaSessionEnabled(boolean enabled) {
+        if (!enabled) mounter.clearMediaSession();
+        Native.setMediaSession(handle, enabled);
     }
 
     /**
@@ -417,6 +512,23 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * How many times as large as Android's density-independent pixels the
+     * apps are drawn (1, the default), as an interface zoom does: text,
+     * spacing, sizes, radii, borders, images and icons grow together, and the
+     * app lays out in a view that many times smaller (its breakpoints
+     * follow). With {@link #setFontScale} text grows by both. Views keep their
+     * state, focus and scroll positions; it applies at once and to every app
+     * loaded later.
+     *
+     * @param scale the scale, held to 0.5–3; one that is not finite and
+     *     positive is 1
+     */
+    public void setUiScale(float scale) {
+        hostUiScale = scale;
+        publishEnvironment(getRootWindowInsets());
+    }
+
+    /**
      * Insets the host app adds to the safe area, like UIKit's
      * {@code additionalSafeAreaInsets}: for its own UI that floats over this
      * view, such as a tab bar drawn over the content. They add to the parts
@@ -446,7 +558,7 @@ public class NshView extends FrameLayout {
      */
     public boolean loadBundleFile(File file) {
         if (file.getName().endsWith(".nshc")) {
-            reportError("bytecode only loads from the APK's assets or a signed package (.nshpkg); load bundle.js");
+            reportLoadError("bytecode only loads from the APK's assets or a signed package (.nshpkg); load bundle.js");
             return false;
         }
         try {
@@ -458,47 +570,52 @@ public class NshView extends FrameLayout {
             String app = readText(new File(file.getParentFile(), "app.json"));
             assetHttp = null;
             assetApk = null;
-            assetDir = new File(file.getParentFile(), "assets");
-            Native.load(handle, code, false, map, capabilities, app, null);
+            extensionAssets = installedExtensionAssets = null;
+            assetDirs = new File[] {new File(file.getParentFile(), "assets")};
+            Native.load(handle, code, false, map, capabilities, app, null, null);
             return true;
         } catch (Exception e) {
-            reportError("cannot read bundle " + file + ": " + e);
+            reportLoadError("cannot read bundle " + file + ": " + e);
             return false;
         }
     }
 
     /**
      * Runs {@code dir/bundle.nshc} from the APK's assets; app assets come
-     * from {@code dir/assets/}.
+     * from {@code dir/assets/}. When the bundle ships an updater
+     * configuration ({@code dir/assets/nsh-updater.json}, from
+     * {@code nsh.json}'s {@code "updater"}), a newer signed package of the
+     * app's code it downloaded ({@code nsh/updater}'s
+     * {@code downloadPackage}) runs instead, as in a packaged app: a new
+     * package runs on trial, and one that fails is reported to the error
+     * listener and not run again.
      *
      * @param dir the directory in the APK's assets
      * @return false (reported to the error listener) if it cannot be read
      */
     public boolean loadAssetBundle(String dir) {
-        return loadAssetBundle(dir, false);
-    }
-
-    /**
-     * {@link #loadAssetBundle(String)} for the activity of packaged apps
-     * ({@link AppActivity}): with {@code packages}, a newer signed package of
-     * the app's code it downloaded ({@code nsh/updater}'s
-     * {@code downloadPackage}) runs instead, when the app's
-     * {@code assets/nsh-updater.json} trusts package roots.
-     */
-    boolean loadAssetBundle(String dir, boolean packages) {
         try {
             byte[] code = Net.readAll(getContext().getAssets().open(dir + "/bundle.nshc"));
             // Null when the app declares no capabilities / has no id.
             String capabilities = readAssetText(dir + "/capabilities.json");
             String app = readAssetText(dir + "/app.json");
-            String updater = packages ? readAssetText(dir + "/assets/nsh-updater.json") : null;
+            // Null when the app takes no updates: the shipped bundle runs.
+            String updater = readAssetText(dir + "/assets/nsh-updater.json");
             assetHttp = null;
-            assetDir = null;
+            assetDirs = null;
             assetApk = dir + "/assets/";
-            Native.load(handle, code, true, null, capabilities, app, updater);
+            extensionAssets = installedExtensionAssets = null;
+            String extensions = null;
+            try {
+                if (updater != null) extensions = shippedExtensions(dir);
+            } catch (Exception e) {
+                // Those already installed still run.
+                android.util.Log.e("nsh", "cannot read the app's extensions: " + e);
+            }
+            Native.load(handle, code, true, null, capabilities, app, updater, extensions);
             return true;
         } catch (Exception e) {
-            reportError("cannot read the app bundle: " + e);
+            reportLoadError("cannot read the app bundle: " + e);
             return false;
         }
     }
@@ -512,8 +629,9 @@ public class NshView extends FrameLayout {
      */
     public void runRustApp(String dir) {
         assetHttp = null;
-        assetDir = null;
+        assetDirs = null;
         assetApk = dir + "/assets/";
+        extensionAssets = installedExtensionAssets = null;
         Native.runRust(handle);
     }
 
@@ -528,11 +646,107 @@ public class NshView extends FrameLayout {
         Native.runPackage(handle, taken);
     }
 
+    /** Called by {@code Native.load} before an app with extensions starts: where their files are. */
+    void useExtensionAssets(String[] dirs) {
+        extensionAssets = files(dirs);
+    }
+
+    /**
+     * {@link #useExtensionAssets} for all the extensions the app has installed while it runs
+     * ({@code MountSink::installed_extension_assets}, the engine thread): an upgraded one's images are read again.
+     */
+    @SuppressWarnings("unused") // by native code
+    void useInstalledExtensionAssets(String[] dirs) {
+        installedExtensionAssets = files(dirs);
+        // Ahead of the mounts of the turn that installed it, which are posted after.
+        toUi(() -> {
+            Images.clearCaches();
+            Native.forgetExtensionImages();
+        });
+    }
+
+    private static File[] files(String[] dirs) {
+        File[] files = new File[dirs.length];
+        for (int i = 0; i < dirs.length; i++) files[i] = new File(dirs[i]);
+        return files;
+    }
+
+    /** The file of an extension at {@code path} of the assets, or null: the app's own. */
+    private File extensionAsset(String path) {
+        if (!path.startsWith("ext/")) return null;
+        File installed = find(installedExtensionAssets, path);
+        return installed != null ? installed : find(extensionAssets, path);
+    }
+
+    private static File find(File[] dirs, String path) {
+        if (dirs == null) return null;
+        for (File dir : dirs) {
+            File file = new File(dir, path);
+            if (file.isFile()) return file;
+        }
+        return null;
+    }
+
+    /**
+     * The extensions the app in {@code dir} of the APK ships ({@code dir/assets/extensions}), as files the launcher
+     * reads: copied once per install of the APK into the cache directory. Null when it ships none.
+     */
+    private String shippedExtensions(String dir) throws Exception {
+        String from = dir + "/assets/extensions";
+        String[] names = getContext().getAssets().list(from);
+        if (names == null || names.length == 0) return null;
+        long installed = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0).lastUpdateTime;
+        File all = new File(getContext().getCacheDir(), "nsh-extensions");
+        File copy = new File(all, installed + "/" + dir);
+        if (copy.isDirectory()) return copy.getPath();
+        File[] old = all.listFiles();
+        if (old != null) for (File f : old) if (!f.getName().equals(Long.toString(installed))) deleteAll(f);
+        // Whole or not at all: the launcher reads a directory with the final name.
+        File part = new File(all, installed + "/" + dir + ".part");
+        deleteAll(part);
+        if (!part.mkdirs()) throw new java.io.IOException("cannot create " + part);
+        for (String name : names) {
+            if (!name.endsWith(".nshpkg")) continue;
+            try (InputStream in = getContext().getAssets().open(from + "/" + name);
+                    java.io.OutputStream out = new java.io.FileOutputStream(new File(part, name))) {
+                byte[] buf = new byte[64 * 1024];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            }
+        }
+        if (!part.renameTo(copy)) throw new java.io.IOException("cannot rename " + part);
+        return copy.getPath();
+    }
+
+    private static void deleteAll(File file) {
+        File[] files = file.listFiles();
+        if (files != null) for (File f : files) deleteAll(f);
+        file.delete();
+    }
+
+    /** Where a Rust {@code AppView}'s apps have their assets: the dev server's {@code http}, or {@code dirs} in order. */
+    void useAssets(String http, String[] dirs) {
+        File[] files = dirs == null ? null : new File[dirs.length];
+        for (int i = 0; files != null && i < files.length; i++) files[i] = new File(dirs[i]);
+        assetHttp = http;
+        assetApk = null;
+        assetDirs = files;
+        extensionAssets = installedExtensionAssets = null;
+    }
+
+    /** The asset directory that has {@code path}, the last one when none does; null without any. */
+    private File assetDirectory(String path) {
+        File[] dirs = assetDirs;
+        if (dirs == null || dirs.length == 0) return null;
+        for (File dir : dirs) if (new File(dir, path).exists()) return dir;
+        return dirs[dirs.length - 1];
+    }
+
     /** Called by {@code Native.runPackage} before the package starts. */
     void usePackageAssets(String dir) {
         assetHttp = null;
         assetApk = null;
-        assetDir = new File(dir);
+        extensionAssets = installedExtensionAssets = null;
+        assetDirs = new File[] {new File(dir)};
     }
 
     /**
@@ -634,6 +848,16 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * A component's {@link NshComponentContext#focusNext} / {@code focusPrevious}: any thread, as
+     * {@link #componentEvent}; the focus moves on the UI thread.
+     */
+    void componentFocusMove(int id, boolean forward) {
+        toUi(() -> {
+            if (handle != 0) mounter.focusFrom(id, forward);
+        });
+    }
+
+    /**
      * Handles the app's calls ({@code await host.call(name, data)}) and posts
      * ({@code host.post(name, data)}) of {@code name} on the UI thread,
      * replacing the handler it had; null removes it. The app's calls of a
@@ -665,15 +889,15 @@ public class NshView extends FrameLayout {
 
     /**
      * Reports the notification press {@code intent} carries to the app, if it does. The activity showing this view
-     * calls it from {@code onCreate} and {@code onNewIntent}, with {@code Notifications} of {@code nsh}: a press opens
-     * the app's launcher activity. An intent with extras that a notification NSH did not show (a push service's SDK's)
-     * may have opened goes to the handler Rust code sets with {@code nsh::notifications::set_foreign_handler} instead,
-     * once per intent. UI thread.
+     * calls it from {@code onCreate} (with the launch intent, when it is not being recreated) and {@code onNewIntent},
+     * with {@code Notifications} of {@code nsh}: a press opens the app's launcher activity. An intent with extras that
+     * a notification NSH did not show (a push service's SDK's) may have opened goes to the handler Rust code sets with
+     * {@code nsh::notifications::set_foreign_handler} instead, once per intent. UI thread.
      *
      * @param intent the activity's intent
      */
     public void handleNotificationIntent(android.content.Intent intent) {
-        Notifications.handleIntent(intent);
+        Notifications.handleIntent(getContext(), intent);
     }
 
     /**
@@ -689,21 +913,37 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * Hands the app text another app shared to it, as its {@code openText} event ({@code Application.on("openText")}):
+     * the text and the subject the sender gave it ({@code ""} for none). Text given before the app listens is kept
+     * until it does. UI thread.
+     *
+     * @param text the shared text
+     * @param subject the sender's subject, {@code ""} for none
+     */
+    public void openText(String text, String subject) {
+        if (text == null || text.isEmpty() || handle == 0) return;
+        mounter.eventMap(1, Native.SHARE_TEXT, new String[] {"text", "subject"},
+                new Object[] {text, subject == null ? "" : subject});
+    }
+
+    /**
      * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
      * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
-     * recreated) and {@code onNewIntent}.
+     * recreated) and {@code onNewIntent}. Does nothing for a launch from the recent apps list, which repeats the
+     * intent the task started with.
      *
      * @param intent the activity's intent
      */
     public void handleUrlSchemeIntent(android.content.Intent intent) {
         if (intent == null || !android.content.Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        if ((intent.getFlags() & android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         android.net.Uri data = intent.getData();
         if (data != null) openUrl(data.toString());
     }
 
     /** A URL the app opens ({@code request}, answered once); called by libnsh on the engine thread. */
     void openUrlMessage(String url, long request) {
-        main.post(() -> {
+        toUi(() -> {
             OpenUrlHandler handler = openUrlHandler;
             boolean handled = false;
             try {
@@ -716,7 +956,7 @@ public class NshView extends FrameLayout {
 
     /** A call ({@code call} != 0) or post of the app; called by libnsh on the engine thread. */
     void hostMessage(String name, String json, long call) {
-        main.post(() -> {
+        toUi(() -> {
             HostHandler handler = hostHandlers.get(name);
             NshHostReply reply = new NshHostReply(call);
             if (handler == null) {
@@ -740,8 +980,9 @@ public class NshView extends FrameLayout {
             int slash = rest.indexOf('/');
             assetHttp = "http://" + (slash >= 0 ? rest.substring(0, slash) : rest) + "/assets/";
         }
-        assetDir = null;
+        assetDirs = null;
         assetApk = null;
+        extensionAssets = installedExtensionAssets = null;
         return Native.connectDevServer(handle, url);
     }
 
@@ -754,6 +995,10 @@ public class NshView extends FrameLayout {
         synchronized (hostLock) {
             taken = handle;
             handle = 0;
+        }
+        if (measuring) {
+            measuring = false;
+            Choreographer.getInstance().removeFrameCallback(perfFrame);
         }
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
@@ -808,10 +1053,11 @@ public class NshView extends FrameLayout {
      * before the new app's first batch.
      */
     void appStopped() {
-        main.post(() -> {
+        toUi(() -> {
             mounter.destroyComponents();
             mounter.cancelAnimations();
             endShaders();
+            mounter.forgetViews();
         });
     }
 
@@ -838,6 +1084,9 @@ public class NshView extends FrameLayout {
     public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
         if (screen != null) screen.surfaceChanged();
+        // Backdrop needs API 31; checking first keeps older systems from loading it.
+        BackdropWatch.changed(this, target, android.os.Build.VERSION.SDK_INT >= 31
+                && target == Backdrop.inside && !Backdrop.any());
     }
 
     @Override
@@ -855,9 +1104,10 @@ public class NshView extends FrameLayout {
 
     private float keyboard;
     /**
-     * The keyboard height a modal reported, in pixels, or 0 when none holds it. A dialog is its own window: the
-     * activity's insets never see the keyboard that window raised, so the modal reports it and this stands in for
-     * the activity's until the dialog closes.
+     * The keyboard height a modal reported, in pixels, or 0 when none holds it. A dialog is its own window: from
+     * Android 11 on the activity's insets never see the keyboard that window raised (before, the keyboard is in the
+     * insets of every window it covers), so the modal reports it and this stands in for the activity's until the
+     * dialog closes.
      */
     private float modalKeyboard;
     /**
@@ -875,9 +1125,13 @@ public class NshView extends FrameLayout {
     private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
     long keyboardDuration = 250;
-    /** The host app's locale and text size ({@link #setLocale}, {@link #setFontScale}). */
+    /**
+     * The host app's locale, text size and UI scale ({@link #setLocale},
+     * {@link #setFontScale}, {@link #setUiScale}).
+     */
     private java.util.Locale hostLocale;
     private float hostFontScale;
+    private float hostUiScale = 1;
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
@@ -938,6 +1192,23 @@ public class NshView extends FrameLayout {
         firstLayoutInWindow = false;
     }
 
+    /** The {@link TextLayouts#weightAdjustment} this view's texts are laid out with. */
+    private int weightAdjustment;
+
+    /**
+     * Follows the user's bold text: laid out texts and inputs are laid out again, canvases drawn again. Read from the
+     * application's configuration, which every view of the process agrees on.
+     */
+    private void boldText() {
+        int next = TextLayouts.weightAdjustment(getContext().getApplicationContext().getResources().getConfiguration());
+        TextLayouts.weightAdjustment = next;
+        if (next == weightAdjustment) return;
+        weightAdjustment = next;
+        if (handle == 0) return;
+        Native.fontsChanged(handle);
+        mounter.fontsChanged();
+    }
+
     /**
      * Publishes the safe area and keyboard as the parts of the system bars
      * and the keyboard that overlap this view, like UIKit's safe area: an
@@ -945,12 +1216,11 @@ public class NshView extends FrameLayout {
      */
     private void publishEnvironment(WindowInsets insets) {
         if (handle == 0) return;
+        boldText();
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
-            int[] bars = SafeInsets.from(insets);
-            int keyboardBottom = Build.VERSION.SDK_INT >= 30
-                    ? insets.getInsets(WindowInsets.Type.ime()).bottom
-                    : 0;
+            int[] bars = SafeInsets.from(this, insets);
+            int keyboardBottom = mounter.keyboardHeight(this, insets);
             int[] gaps = gaps();
             int gapLeft = gaps[0], gapTop = gaps[1], gapRight = gaps[2], gapBottom = gaps[3];
             top = Math.max(0, bars[0] - gapTop);
@@ -961,9 +1231,9 @@ public class NshView extends FrameLayout {
             // bottom safe area under it included).
             ime = Math.min(getHeight(), Math.max(0, keyboardBottom - gapBottom));
         }
-        // A modal holding the keyboard owns the inset: this window's own ime is
-        // zero while a dialog has the focus, and reporting that would take the
-        // app's fields back under the keys.
+        // A modal holding the keyboard owns the inset: from Android 11 on this
+        // window's own ime is zero while a dialog has the focus, and reporting
+        // that would take the app's fields back under the keys.
         boolean settle = false;
         if (modalKeyboard == 0 && ime != keyboard) {
             keyboard = ime;
@@ -1005,6 +1275,7 @@ public class NshView extends FrameLayout {
             android.text.format.DateFormat.is24HourFormat(getContext()) ? 1 : 0,
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
+            hostUiScale,
         }, dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.
@@ -1013,6 +1284,7 @@ public class NshView extends FrameLayout {
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
                 java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag(),
+                shortDatePattern(),
                 // `accentColor()`: the dynamic colors' primary in light and
                 // in dark (Material 3's tones 40 and 80), Android 12 on.
                 Build.VERSION.SDK_INT >= 31 ? new int[] {
@@ -1029,14 +1301,36 @@ public class NshView extends FrameLayout {
     /**
      * A modal window's keyboard height, in pixels (0 when its keyboard went away).
      *
-     * A dialog owns its own window and its own insets, so the activity never learns about the keyboard that window
-     * raised. The modal reports it here, and the environment carries it while the dialog is up; {@link
-     * #keyboardFromModal}(0) hands the inset back to the activity.
+     * A dialog owns its own window and its own insets, so from Android 11 on the activity never learns about the
+     * keyboard that window raised. The modal reports it here, and the environment carries it while the dialog is up;
+     * {@link #keyboardFromModal}(0) hands the inset back to the activity.
      */
     void keyboardFromModal(int px) {
         if (modalKeyboard == px) return;
         modalKeyboard = px;
         publishEnvironment(getRootWindowInsets());
+    }
+
+    /** {@link #shortDatePattern}'s last answer, and the locales it was read for. */
+    private String shortDate = "";
+    private String shortDateLocales;
+
+    /**
+     * The user's short date format as a pattern (`localeSettings()`'s `shortDatePattern`):
+     * {@code DateFormat.getDateFormat}'s, which follows the system's date format setting where the
+     * system has one, else the locale's short date. Empty when it is no pattern. Read again only when
+     * the locales change, as the environment is published on every inset change.
+     */
+    private String shortDatePattern() {
+        String locales = java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag() + ";"
+                + getResources().getConfiguration().getLocales().toLanguageTags();
+        if (!locales.equals(shortDateLocales)) {
+            java.text.DateFormat format = android.text.format.DateFormat.getDateFormat(getContext());
+            shortDate = format instanceof java.text.SimpleDateFormat
+                    ? ((java.text.SimpleDateFormat) format).toPattern() : "";
+            shortDateLocales = locales;
+        }
+        return shortDate;
     }
 
     /** The system's time zone's ID (`localeSettings()`'s `timeZone`). */
@@ -1234,9 +1528,14 @@ public class NshView extends FrameLayout {
         // this call: the focused view hears the release here, before the
         // press goes back (`KeyDispatch` reports it once, whichever way it
         // comes; a press that did not come as a key reports nothing).
-        keys.releaseBack(android.os.SystemClock.uptimeMillis());
+        releaseBack();
         if (exiting || handle == 0) return false;
         return mounter.handleBack();
+    }
+
+    /** Back's release, reported once to the focused view: before the press goes back, or alone when it goes nowhere. */
+    void releaseBack() {
+        keys.releaseBack(android.os.SystemClock.uptimeMillis());
     }
 
     /** {@code onBackCancelled}: a held Back's release is cancelled, without going back. */
@@ -1246,6 +1545,8 @@ public class NshView extends FrameLayout {
 
     /** The back key's press went to the app (its release does too). */
     private boolean backKeyDown;
+    /** The down time of the last press, and of the last one {@link #forgetBackKey} ended. */
+    private long backKeyTime, forgottenBackKey;
 
     /**
      * The back key, as the window dispatches it without an
@@ -1266,16 +1567,43 @@ public class NshView extends FrameLayout {
         if (e.getAction() == android.view.KeyEvent.ACTION_DOWN) {
             if (e.getRepeatCount() == 0) {
                 backKeyDown = !exiting && handle != 0 && isShown() && mounter.wantsBack();
+                backKeyTime = e.getDownTime();
             } else if (backKeyDown) {
                 keys.backKey(e);
             }
             return backKeyDown;
         }
-        if (e.getAction() != android.view.KeyEvent.ACTION_UP || !backKeyDown) return false;
+        if (e.getAction() != android.view.KeyEvent.ACTION_UP) return false;
+        // `forgetBackKey`'s own, whatever press is down by now.
+        if (e.isCanceled() && e.getDownTime() == forgottenBackKey) return true;
+        if (!backKeyDown) return false;
         backKeyDown = false;
+        // First: going back may take this view off its window.
+        forgetBackKey(e);
         keys.backKey(e);
         if (!e.isCanceled()) handleBack();
         return true;
+    }
+
+    /**
+     * Ends a back gesture's press in the window, which would otherwise hand
+     * the next one to this view alone, wanted or not. From Android 13 the
+     * window makes the gesture's down and up itself, at once
+     * ({@code ViewRootImpl.sendBackKeyEvent}): the up comes in, and clears
+     * who took the down, while the down still waits for the input method, so
+     * this view is noted after that. A second, cancelled up clears it.
+     */
+    private void forgetBackKey(android.view.KeyEvent up) {
+        // Only the window's own up is a system key with a down time of its own.
+        if (Build.VERSION.SDK_INT < 33 || up.getDeviceId() != android.view.KeyCharacterMap.VIRTUAL_KEYBOARD
+                || (up.getFlags() & android.view.KeyEvent.FLAG_VIRTUAL_HARD_KEY) == 0
+                || up.getDownTime() != up.getEventTime()) {
+            return;
+        }
+        forgottenBackKey = backKeyTime;
+        new android.view.inputmethod.BaseInputConnection(this, false).sendKeyEvent(new android.view.KeyEvent(
+                backKeyTime, up.getEventTime(), android.view.KeyEvent.ACTION_UP, up.getKeyCode(), 0, up.getMetaState(),
+                up.getDeviceId(), up.getScanCode(), up.getFlags() | android.view.KeyEvent.FLAG_CANCELED, up.getSource()));
     }
 
     /** Whether the app wants back presses (registers the callback). */
@@ -1402,7 +1730,43 @@ public class NshView extends FrameLayout {
             framesParked = true;
             return;
         }
-        if (handle != 0) mounter.outputs(Native.tick(handle, nanos));
+        if (handle == 0) return;
+        long start = measuring ? System.nanoTime() : 0;
+        float[] out = Native.tick(handle, nanos);
+        mounter.outputs(out);
+        // Values moved: the bound values follow the flag (`Native.tick`).
+        if (start != 0) Native.perfWork(handle, PERF_TICK, System.nanoTime() - start, out != null && out.length > 1);
+    }
+
+    // --- Performance monitor ---------------------------------------------------
+
+    /** What {@link Native#perfWork} timed: native animations, a batch, a scroll view's move. */
+    static final int PERF_TICK = 0, PERF_DRAIN = 1, PERF_SCROLL = 2;
+
+    /**
+     * The performance monitor runs ({@code fps.rs}): the UI thread's work on the surface is timed and every display
+     * refresh closes a frame ({@link #perfFrame}). Nothing is timed while it is off.
+     */
+    boolean measuring;
+
+    private final Choreographer.FrameCallback perfFrame = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long nanos) {
+            if (!measuring || handle == 0) return;
+            android.view.Display display = getDisplay();
+            float rate = display != null ? display.getRefreshRate() : 0;
+            Native.perfVsync(handle, rate > 0 ? (long) (1e9 / rate) : 0);
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    /** Starts or stops the performance monitor: at launch ({@code NSH_FPS}) or as the app asks (`setFpsEnabled`). */
+    void setMeasuring(boolean on) {
+        if (on == measuring || handle == 0) return;
+        measuring = on;
+        Native.perfMonitor(handle, on);
+        if (on) Choreographer.getInstance().postFrameCallback(perfFrame);
+        else Choreographer.getInstance().removeFrameCallback(perfFrame);
     }
 
     /** Keeps frames coming while animated values animate. */
@@ -1415,6 +1779,17 @@ public class NshView extends FrameLayout {
             ticking = true;
             Choreographer.getInstance().postFrameCallback(frame);
         }
+    }
+
+    /**
+     * The view or one of its ancestors was hidden or shown again: whether the app wants Back depends on it (a
+     * stack pops only while it shows). A stopped activity hides its decor view, so the callback a batch released
+     * meanwhile is registered again as the activity starts, with no batch to ask (#6850).
+     */
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (handle != 0 && mounter != null && isAttachedToWindow()) mounter.updateBack();
     }
 
     @Override
@@ -1520,9 +1895,7 @@ public class NshView extends FrameLayout {
      * plain post would register the callback one vsync late and drop a frame.
      */
     void requestJsFrame() {
-        android.os.Message request = android.os.Message.obtain(main, postJsFrame);
-        request.setAsynchronous(true);
-        main.sendMessage(request);
+        toUi(postJsFrame);
     }
 
     private final Runnable gpuFrames = () -> {
@@ -1536,27 +1909,30 @@ public class NshView extends FrameLayout {
      * does not show parks it ({@link #requestFrames}).
      */
     void gpuReady() {
-        android.os.Message request = android.os.Message.obtain(main, gpuFrames);
-        request.setAsynchronous(true);
-        main.sendMessage(request);
+        toUi(gpuFrames);
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
-        main.post(() -> {
-            if (handle != 0) mounter.apply(ops, objects, seq);
+        toUi(() -> {
+            if (handle == 0) return;
+            long start = measuring ? System.nanoTime() : 0;
+            mounter.apply(ops, objects, seq);
+            if (start != 0 && measuring && handle != 0) {
+                Native.perfWork(handle, PERF_DRAIN, System.nanoTime() - start, true);
+            }
         });
     }
 
     /** The engine handled the keyboard's move: the batches the app answered with are posted before this. */
     void keyboardSettled() {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) mounter.keyboardSettled();
         });
     }
 
     /** The app's functions for the UI thread wait in Rust: run them after the batches before. */
     void runMainThreadTasks() {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) Native.runMainThreadTasks(handle);
         });
     }
@@ -1575,10 +1951,33 @@ public class NshView extends FrameLayout {
         return activity == null || activity.isFinishing() || activity.isDestroyed() ? null : activity;
     }
 
-    void reportError(String message) {
-        android.util.Log.e("nsh", message);
-        main.post(() -> {
-            if (errorListener != null) errorListener.onError(message);
+    /** An error of the running app, from {@code Host::report}: {@code kind} is a {@link NshAppError} value. */
+    void reportError(int kind, String message, String stack) {
+        report(new NshAppError(NshAppError.kind(kind), message, stack));
+    }
+
+    /** The app could not be loaded. */
+    void reportLoadError(String message) {
+        report(new NshAppError(NshAppError.Kind.LOAD, message, null));
+    }
+
+    /**
+     * The engine could not be made, from {@code Host::load}, which logged it. Only the listener that tells errors
+     * apart hears it: {@link ErrorListener} never did.
+     */
+    void engineFailed(String message) {
+        NshAppError error = new NshAppError(NshAppError.Kind.LOAD, message, null);
+        toUi(() -> {
+            if (appErrorListener != null) appErrorListener.onAppError(error);
+        });
+    }
+
+    private void report(NshAppError error) {
+        String text = error.text();
+        android.util.Log.e("nsh", text);
+        toUi(() -> {
+            if (errorListener != null) errorListener.onError(text);
+            if (appErrorListener != null) appErrorListener.onAppError(error);
         });
     }
 
@@ -1587,9 +1986,15 @@ public class NshView extends FrameLayout {
         String path = uri.startsWith("asset:/") ? uri.substring(7) : uri;
         try {
             String http = assetHttp;
-            File dir = assetDir;
+            File dir = assetDirectory(path);
             String apk = assetApk;
             if (http != null) return Net.readDevServer(http + path);
+            File extension = extensionAsset(path);
+            if (extension != null) {
+                try (InputStream in = new FileInputStream(extension)) {
+                    return Net.readAll(in);
+                }
+            }
             if (dir != null) {
                 try (InputStream in = new FileInputStream(new File(dir, path))) {
                     return Net.readAll(in);
@@ -1613,10 +2018,13 @@ public class NshView extends FrameLayout {
         }
         String path = uri.substring(7);
         String http = assetHttp;
-        File dir = assetDir;
+        File dir = assetDirectory(path);
         String apk = assetApk;
+        File extension = extensionAsset(path);
         if (http != null) {
             player.setDataSource(getContext(), android.net.Uri.parse(http + path));
+        } else if (extension != null) {
+            player.setDataSource(extension.getPath());
         } else if (dir != null) {
             player.setDataSource(new File(dir, path).getPath());
         } else if (apk != null) {
@@ -1646,7 +2054,7 @@ public class NshView extends FrameLayout {
      * them, without the host's additional insets.
      */
     private int[] barsInView(WindowInsets insets) {
-        int[] bars = SafeInsets.from(insets);
+        int[] bars = SafeInsets.from(this, insets);
         int[] gaps = gaps();
         return new int[] {
             Math.max(0, bars[0] - gaps[1]),
@@ -1680,7 +2088,7 @@ public class NshView extends FrameLayout {
 
     /** Development: a status line over the app, or none. */
     void devStatus(String text) {
-        main.post(() -> {
+        toUi(() -> {
             if (text == null) {
                 if (status != null) removeView(status);
                 status = null;
@@ -1706,7 +2114,7 @@ public class NshView extends FrameLayout {
      * none. With {@code prose} the message wraps to the screen; otherwise its lines are kept
      * (code frames, stack traces) and it scrolls sideways. */
     void devError(String title, String message, boolean prose) {
-        main.post(() -> {
+        toUi(() -> {
             if (errorView != null) removeView(errorView);
             errorView = null;
             if (title == null) return;

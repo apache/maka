@@ -23,7 +23,8 @@
 //! The platforms draw it at most once per display frame and only while the
 //! view is in sight, and only while something it reads changes: a shader
 //! reading `nsh.time` is [`Shader::animated`] and draws every frame unless
-//! paused, others draw when their size or uniforms change.
+//! paused or limited by [`ShaderLayer::frame_rate`]. A size or uniform
+//! change always requests a frame.
 //!
 //! The native backends render the module with wgpu (`nsh_engine::shader`), the web
 //! backend with WebGL 2 from the GLSL ES this module translates it into
@@ -381,6 +382,7 @@ pub struct TransitionShader(NavShaderSpec);
 impl TransitionShader {
     /// Runs `shader`, with no uniforms, for 350 ms.
     pub fn new(shader: Shader) -> Self {
+        link_compiler();
         Self(NavShaderSpec {
             source: shader.source().into(),
             uniforms: ShaderUniforms::default(),
@@ -429,6 +431,18 @@ pub(crate) fn note_use() {
     std::hint::black_box(note_use as fn());
 }
 
+/// Gives this WebAssembly module its compiler ([`set_compile`]) before the
+/// core compiles a source for Rust code: a transition's own, or the default
+/// cross-fade. The page loads a Rust app's shader gate only once it is sent
+/// a layer, and these have none until their source compiles, so the
+/// compiler cannot come with the gate. A no-op elsewhere.
+pub(crate) fn link_compiler() {
+    // `black_box`: as in the gate, or LTO calls the compiler directly
+    // wherever a source compiles and links naga into every web runtime.
+    #[cfg(all(target_arch = "wasm32", feature = "shader"))]
+    set_compile(std::hint::black_box(Shader::compile as Compile));
+}
+
 /// The transitions' default program: a cross-fade from `sample_from` to
 /// `sample_to` over `nsh.progress`. `None` only in a web runtime linked
 /// without shaders ([`set_compile`]), which has no transition to run it
@@ -439,7 +453,8 @@ pub fn crossfade() -> Option<Shader> {
     CROSSFADE
         .get_or_init(|| {
             compile_source(
-                "fn shade(uv: vec2f) -> vec4f {\n    return mix(sample_from(uv), sample_to(uv), nsh.progress);\n}\n",
+                // Mix premultiplied color so fading to transparent does not darken toward black.
+                "fn shade(uv: vec2f) -> vec4f {\n    let a = sample_from(uv);\n    let b = sample_to(uv);\n    let alpha = mix(a.a, b.a, nsh.progress);\n    let color = mix(a.rgb * a.a, b.rgb * b.a, nsh.progress);\n    return vec4f(color / max(alpha, 0.0001), alpha);\n}\n",
             )
             .map_err(|e| log::warn!(target: "js", "the cross-fade: {e}"))
             .ok()
@@ -551,8 +566,9 @@ pub struct GlslProgram {
     pub vertex: String,
     /// The fragment shader.
     pub fragment: String,
-    /// The name of the uniform block of the built-ins in `fragment`, when
-    /// it reads them (bind it to 0).
+    /// The name of the uniform block of the built-ins in `fragment`, or in
+    /// `vertex` when `fragment` does not read them. Bind it to 0, WebGL's
+    /// default for a block: when both stages read them, each has its own.
     pub builtins_block: Option<String>,
     /// The name of the uniform block of `struct Uniforms`, when it reads it
     /// (bind it to 1).
@@ -619,16 +635,16 @@ pub fn source_hash(source: &str) -> u64 {
 pub type Compile = fn(&str) -> Result<Shader, ShaderError>;
 
 #[cfg(target_arch = "wasm32")]
-thread_local! {
+crate::pooled_thread_local! {
     /// The compiler a web runtime linked: one built for an app that uses no
     /// shader leaves it out, naga with it ([`set_compile`]).
     static COMPILE: std::cell::Cell<Option<Compile>> = const { std::cell::Cell::new(None) };
 }
 
 /// Sets the compiler of this WebAssembly module's shader sources: the web
-/// runtime's gate for shaders sets it, so naga is linked only into the
-/// runtimes of apps that use shaders. The native backends always have
-/// [`Shader::compile`].
+/// runtime's gate for shaders sets it, and so do the constructors that compile
+/// a source themselves, so naga is linked only into the runtimes of apps that
+/// use shaders. The native backends always have [`Shader::compile`].
 #[cfg(target_arch = "wasm32")]
 pub fn set_compile(compile: Compile) {
     COMPILE.with(|c| c.set(Some(compile)));
@@ -641,8 +657,9 @@ pub(crate) fn compile_source(source: &str) -> Result<Shader, ShaderError> {
         match COMPILE.with(|c| c.get()) {
             Some(compile) => compile(source),
             None => Err(ShaderError::new(
-                "this web runtime has no shader compiler (it was linked for an app that \
-                 imports no `Shader`)",
+                "this web runtime has no shader compiler: `nsh` links it when the app's code \
+                 names a shader. Import `Shader`, or write the key `transitionShader` out in \
+                 the code that sets it",
             )),
         }
     }
@@ -746,8 +763,8 @@ impl Shader {
         self.0.uniform_size
     }
 
-    /// Whether it reads `nsh.time`: it then draws every frame while it is
-    /// in sight and not paused.
+    /// Whether it reads `nsh.time` and thus animates while in sight and
+    /// not paused.
     pub fn animated(&self) -> bool {
         self.0.animated
     }
@@ -1065,9 +1082,9 @@ fn glsl_es(module: &Module, info: &ModuleInfo) -> Result<GlslProgram, ShaderErro
             .map_err(|e| ShaderError::new(format!("GLSL ES: {e}")))?;
         Ok::<_, ShaderError>((out, reflection))
     };
-    let (vertex, _) = write(naga::ShaderStage::Vertex, "nsh_vertex")?;
+    let (vertex, vertex_reflection) = write(naga::ShaderStage::Vertex, "nsh_vertex")?;
     let (fragment, reflection) = write(naga::ShaderStage::Fragment, "nsh_fragment")?;
-    let block = |name: &str| {
+    let block = |reflection: &glsl::ReflectionInfo, name: &str| {
         reflection.uniforms.iter().find_map(|(handle, block)| {
             (module.global_variables[*handle].name.as_deref() == Some(name)).then(|| block.clone())
         })
@@ -1084,8 +1101,10 @@ fn glsl_es(module: &Module, info: &ModuleInfo) -> Result<GlslProgram, ShaderErro
         })
         .collect();
     Ok(GlslProgram {
-        builtins_block: block("nsh"),
-        uniforms_block: block("uniforms"),
+        // naga names a stage's blocks for that stage. The vertex stage reads
+        // the built-ins even when `shade` does not.
+        builtins_block: block(&reflection, "nsh").or_else(|| block(&vertex_reflection, "nsh")),
+        uniforms_block: block(&reflection, "uniforms"),
         pictures,
         vertex,
         fragment,
@@ -1210,6 +1229,9 @@ pub struct ShaderLayer {
     /// platform stretches a smaller frame over the box; `nsh.scale`
     /// reports the pixels per point it renders at.
     pub render_scale: f32,
+    /// Limit in Hz on redraws driven only by `nsh.time` (`frameRate`).
+    /// `None` follows the display. Only a fill takes a limit.
+    pub frame_rate: Option<f32>,
 }
 
 impl PartialEq for ShaderLayer {
@@ -1223,6 +1245,7 @@ impl PartialEq for ShaderLayer {
             && self.overflow == other.overflow
             && self.progress == other.progress
             && self.render_scale == other.render_scale
+            && self.frame_rate == other.frame_rate
     }
 }
 
@@ -1270,6 +1293,7 @@ impl ShaderLayer {
             overflow: Points::ZERO,
             progress: Percentage(0.0),
             render_scale: 1.0,
+            frame_rate: None,
         }
     }
 
@@ -1293,6 +1317,13 @@ impl ShaderLayer {
         } else {
             scale.clamp(f32::MIN_POSITIVE, 1.0)
         };
+        self
+    }
+
+    /// Caps time-driven redraws at a positive finite rate in Hz. Any
+    /// other value restores the display rate.
+    pub fn with_frame_rate(mut self, hz: f32) -> Self {
+        self.frame_rate = crate::style::frame_rate(Some(hz));
         self
     }
 
@@ -1691,5 +1722,19 @@ fn shade(uv: vec2f) -> vec4f {
         assert!(glsl.fragment.contains("uniform"), "{}", glsl.fragment);
         assert!(glsl.builtins_block.is_some());
         assert!(glsl.uniforms_block.is_some());
+    }
+
+    /// The vertex stage reads the built-ins whatever `shade` reads, so a
+    /// renderer always has a block to give them.
+    #[cfg(feature = "glsl")]
+    #[test]
+    fn a_shader_that_reads_no_builtins_still_names_their_block() {
+        let shader =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }")
+                .unwrap();
+        let glsl = shader.glsl_es().expect("translates");
+        let block = glsl.builtins_block.as_deref().expect("the vertex block");
+        assert!(glsl.vertex.contains(block), "{}", glsl.vertex);
+        assert_eq!(glsl.uniforms_block, None);
     }
 }

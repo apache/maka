@@ -84,7 +84,8 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 pub(crate) fn parse_markdown_outline(content: &str) -> Vec<NoteOutlineHeading> {
-    let lines: Vec<&str> = content.lines().collect();
+    let normalized = content.strip_prefix('﻿').unwrap_or(content);
+    let lines: Vec<&str> = normalized.lines().collect();
     let total = lines.len();
     if total == 0 {
         return Vec::new();
@@ -93,7 +94,8 @@ pub(crate) fn parse_markdown_outline(content: &str) -> Vec<NoteOutlineHeading> {
     let mut idx = 0usize;
     if lines[0].trim() == "---" {
         for (i, line) in lines.iter().enumerate().skip(1) {
-            if line.trim() == "---" {
+            let trimmed = line.trim();
+            if trimmed == "---" || trimmed == "..." {
                 idx = i + 1;
                 break;
             }
@@ -180,12 +182,14 @@ fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
 }
 
 fn frontmatter_block(content: &str) -> String {
-    let lines: Vec<&str> = content.lines().collect();
+    let normalized = content.strip_prefix('﻿').unwrap_or(content);
+    let lines: Vec<&str> = normalized.lines().collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
         return String::new();
     }
     for (i, line) in lines.iter().enumerate().skip(1) {
-        if line.trim() == "---" {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
             return lines[..=i].join("\n");
         }
     }
@@ -320,9 +324,8 @@ pub(crate) fn search_notes_sync(
     let status = input
         .status
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
+        .map(|s| crate::normalize_frontmatter_status(s, true))
+        .filter(|s| !s.is_empty());
     let limit = input
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
@@ -471,15 +474,25 @@ pub(crate) fn apply_patch_sync(
     };
 
     ensure_dirs(notes_dir)?;
+    let case_insensitive_fs =
+        crate::is_case_only_leaf_rename(&notes_dir.join("assets"), &notes_dir.join("ASSETS"));
+    let overlay_key = |id: &str| -> String {
+        if case_insensitive_fs {
+            id.to_lowercase()
+        } else {
+            id.to_owned()
+        }
+    };
 
-    let mut overlay: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut overlay: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
     let mut disk_checked: BTreeSet<String> = BTreeSet::new();
 
     let load_state = |id: &str,
-                      overlay: &mut BTreeMap<String, Option<String>>,
+                      overlay: &mut BTreeMap<String, Option<(String, String)>>,
                       disk_checked: &mut BTreeSet<String>|
-     -> Result<Result<Option<String>, ApplyPatchOutput>, String> {
-        if let Some(cached) = overlay.get(id) {
+     -> Result<Result<Option<(String, String)>, ApplyPatchOutput>, String> {
+        let key = overlay_key(id);
+        if let Some(cached) = overlay.get(&key) {
             return Ok(Ok(cached.clone()));
         }
         let disk = read_sync(notes_dir, id)?.note;
@@ -500,9 +513,9 @@ pub(crate) fn apply_patch_sync(
                 _ => {}
             }
         }
-        let content = disk.map(|d| d.content);
-        overlay.insert(id.to_owned(), content.clone());
-        Ok(Ok(content))
+        let state = disk.map(|d| (id.to_owned(), d.content));
+        overlay.insert(key, state.clone());
+        Ok(Ok(state))
     };
 
     enum PlannedStep {
@@ -520,8 +533,8 @@ pub(crate) fn apply_patch_sync(
         if from == to {
             continue;
         }
-        let src_content = match load_state(&from, &mut overlay, &mut disk_checked)? {
-            Ok(Some(c)) => c,
+        let (live_from, src_content) = match load_state(&from, &mut overlay, &mut disk_checked)? {
+            Ok(Some(state)) => state,
             Ok(None) => {
                 return Ok(ApplyPatchPlanOutcome {
                     output: ApplyPatchOutput::NotFound { id: from },
@@ -537,6 +550,26 @@ pub(crate) fn apply_patch_sync(
                 });
             }
         };
+        let from_key = overlay_key(&from);
+        let to_key = overlay_key(&to);
+        if from_key == to_key {
+            let src_path = note_path(notes_dir, &live_from);
+            let dst_path = note_path(notes_dir, &to);
+            let allowed_case_rename = src_path.parent() == dst_path.parent()
+                && crate::leaf_names_case_fold_equal(&src_path, &dst_path)
+                && (!src_path.exists() || crate::is_case_only_leaf_rename(&src_path, &dst_path));
+            if !allowed_case_rename {
+                return Err(format!(
+                    "notes_already_exists: target note `{to}` already exists"
+                ));
+            }
+            overlay.insert(to_key, Some((to.clone(), src_content)));
+            steps.push(PlannedStep::Move {
+                from: live_from,
+                to,
+            });
+            continue;
+        }
         let dst_existing = match load_state(&to, &mut overlay, &mut disk_checked)? {
             Ok(existing) => existing,
             Err(early) => {
@@ -552,9 +585,12 @@ pub(crate) fn apply_patch_sync(
                 "notes_already_exists: target note `{to}` already exists"
             ));
         }
-        overlay.insert(from.clone(), None);
-        overlay.insert(to.clone(), Some(src_content));
-        steps.push(PlannedStep::Move { from, to });
+        overlay.insert(from_key, None);
+        overlay.insert(to_key, Some((to.clone(), src_content)));
+        steps.push(PlannedStep::Move {
+            from: live_from,
+            to,
+        });
     }
 
     for op in operations {
@@ -579,13 +615,13 @@ pub(crate) fn apply_patch_sync(
                         "notes_already_exists: note `{id}` already exists; use *** Update File"
                     ));
                 }
-                overlay.insert(id.clone(), Some(content.clone()));
+                overlay.insert(overlay_key(&id), Some((id.clone(), content.clone())));
                 steps.push(PlannedStep::Add { id, content });
             }
             PatchOperation::Update { path, chunks } => {
                 let id = normalize_note_id(&path.to_string_lossy())?;
-                let current = match load_state(&id, &mut overlay, &mut disk_checked)? {
-                    Ok(Some(c)) => c,
+                let (live_id, current) = match load_state(&id, &mut overlay, &mut disk_checked)? {
+                    Ok(Some(state)) => state,
                     Ok(None) => {
                         return Ok(ApplyPatchPlanOutcome {
                             output: ApplyPatchOutput::NotFound { id },
@@ -606,14 +642,23 @@ pub(crate) fn apply_patch_sync(
                 if next.len() > MAX_NOTE_BYTES {
                     return Err("notes_content_too_large".into());
                 }
-                overlay.insert(id.clone(), Some(next.clone()));
-                steps.push(PlannedStep::Update { id, content: next });
+                overlay.insert(overlay_key(&live_id), Some((live_id.clone(), next.clone())));
+                steps.push(PlannedStep::Update {
+                    id: live_id,
+                    content: next,
+                });
             }
             PatchOperation::Delete { path } => {
                 let id = normalize_note_id(&path.to_string_lossy())?;
-                let existing = match load_state(&id, &mut overlay, &mut disk_checked)? {
-                    Ok(Some(_)) => true,
-                    Ok(None) => false,
+                let live_id = match load_state(&id, &mut overlay, &mut disk_checked)? {
+                    Ok(Some((live_id, _))) => live_id,
+                    Ok(None) => {
+                        return Ok(ApplyPatchPlanOutcome {
+                            output: ApplyPatchOutput::NotFound { id },
+                            events: Vec::new(),
+                            invalidated_ids: Vec::new(),
+                        });
+                    }
                     Err(early) => {
                         return Ok(ApplyPatchPlanOutcome {
                             output: early,
@@ -622,15 +667,8 @@ pub(crate) fn apply_patch_sync(
                         });
                     }
                 };
-                if !existing {
-                    return Ok(ApplyPatchPlanOutcome {
-                        output: ApplyPatchOutput::NotFound { id },
-                        events: Vec::new(),
-                        invalidated_ids: Vec::new(),
-                    });
-                }
-                overlay.insert(id.clone(), None);
-                steps.push(PlannedStep::Delete { id });
+                overlay.insert(overlay_key(&live_id), None);
+                steps.push(PlannedStep::Delete { id: live_id });
             }
         }
     }
@@ -1047,6 +1085,82 @@ mod tests {
         assert_eq!(page2.notes.len(), 1);
         assert!(!page2.truncated);
         assert_ne!(page1.notes[0].summary.id, page2.notes[0].summary.id);
+
+        // IdeaPool workflow statuses (idea / active) and ... delimiter are searchable directly.
+        write_note_sync(
+            dir.path(),
+            "ideas/spark",
+            "---\nstatus: idea\ntags: [pool]\n...\n# Spark\n",
+        )
+        .unwrap();
+        write_note_sync(
+            dir.path(),
+            "ideas/plain",
+            "# Plain note with no frontmatter\n",
+        )
+        .unwrap();
+        let idea_hits = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                status: Some("IDEA".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(idea_hits.total_matches, 1);
+        assert_eq!(idea_hits.notes[0].summary.id, "ideas/spark");
+        assert_eq!(idea_hits.notes[0].summary.status, "idea");
+
+        let plain_hits = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                query: Some("Plain note".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plain_hits.notes[0].summary.status, "");
+
+        // Typed JSON status: "null" must NOT degrade to unfiltered search.
+        let null_hits_empty = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                status: Some("null".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(null_hits_empty.total_matches, 0);
+
+        write_note_sync(
+            dir.path(),
+            "ideas/literal-null",
+            "---\nstatus: \"null\"\n---\n# Literal null status\n",
+        )
+        .unwrap();
+        let null_hits = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                status: Some("null".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(null_hits.total_matches, 1);
+        assert_eq!(null_hits.notes[0].summary.id, "ideas/literal-null");
+
+        // Outline skips BOM + `...` frontmatter without skipping headings before a body `---` HR.
+        let outline_doc = "﻿---\ntitle: Doc\n...\n# Intro\nText\n---\n## Details\n";
+        let outline = parse_markdown_outline(outline_doc);
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[0].text, "Intro");
+        assert_eq!(outline[0].start_line, 4);
+        assert_eq!(outline[1].text, "Details");
+        assert_eq!(outline[1].start_line, 7);
     }
 
     #[test]
@@ -1126,5 +1240,256 @@ mod tests {
             .note
             .unwrap();
         assert!(created.content.contains("Created via NotePatch."));
+    }
+
+    #[test]
+    fn apply_patch_supports_case_only_move_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = write_note_sync(dir.path(), "daily-plan", "# Daily\n\nOld line\n").unwrap();
+        let patch = [
+            "*** Begin Patch",
+            "*** Update File: Daily-Plan",
+            "@@ # Daily",
+            "-Old line",
+            "+New line",
+            "*** End Patch",
+        ]
+        .join("\n");
+        let applied = apply_patch_sync(
+            dir.path(),
+            &ApplyPatchInput {
+                patch: Some(patch),
+                moves: vec![maka_notes_api::NoteMoveOp {
+                    from: "daily-plan".into(),
+                    to: "Daily-Plan".into(),
+                }],
+                expected_revisions: BTreeMap::from([(doc.id.clone(), doc.revision.clone())]),
+            },
+        )
+        .unwrap();
+        match applied.output {
+            ApplyPatchOutput::Applied { changes } => assert_eq!(changes.len(), 2),
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().any(|name| name == "Daily-Plan.md"),
+            "expected Daily-Plan.md on disk, found {entries:?}"
+        );
+        let updated = read_sync(dir.path(), "Daily-Plan").unwrap().note.unwrap();
+        assert!(updated.content.contains("New line"));
+
+        // On case-insensitive filesystems, adding or moving another note into the old casing
+        // within the same patch must be rejected instead of clobbering the renamed note.
+        if crate::is_case_only_leaf_rename(
+            &dir.path().join("Daily-Plan.md"),
+            &dir.path().join("daily-plan.md"),
+        ) {
+            write_note_sync(dir.path(), "other", "# Other\n").unwrap();
+            let Err(add_collision) = apply_patch_sync(
+                dir.path(),
+                &ApplyPatchInput {
+                    patch: Some(
+                        [
+                            "*** Begin Patch",
+                            "*** Add File: Daily-Plan",
+                            "+# Clobber",
+                            "*** End Patch",
+                        ]
+                        .join("\n"),
+                    ),
+                    moves: vec![maka_notes_api::NoteMoveOp {
+                        from: "Daily-Plan".into(),
+                        to: "daily-plan".into(),
+                    }],
+                    expected_revisions: BTreeMap::new(),
+                },
+            ) else {
+                panic!("expected add collision error");
+            };
+            assert!(
+                add_collision.contains("notes_already_exists"),
+                "got {add_collision}"
+            );
+
+            let Err(move_collision) = apply_patch_sync(
+                dir.path(),
+                &ApplyPatchInput {
+                    patch: None,
+                    moves: vec![
+                        maka_notes_api::NoteMoveOp {
+                            from: "Daily-Plan".into(),
+                            to: "daily-plan".into(),
+                        },
+                        maka_notes_api::NoteMoveOp {
+                            from: "other".into(),
+                            to: "Daily-Plan".into(),
+                        },
+                    ],
+                    expected_revisions: BTreeMap::new(),
+                },
+            ) else {
+                panic!("expected move collision error");
+            };
+            assert!(
+                move_collision.contains("notes_already_exists"),
+                "got {move_collision}"
+            );
+            assert!(
+                read_sync(dir.path(), "Daily-Plan")
+                    .unwrap()
+                    .note
+                    .unwrap()
+                    .content
+                    .contains("New line")
+            );
+
+            // Unborn overlay collisions: Move a -> b + Add B, Add alpha + Add Alpha,
+            // Move projects/a -> projects/b + Add Projects/b, and chained Move -> result / Result.
+            write_note_sync(dir.path(), "a", "# A\n").unwrap();
+            write_note_sync(dir.path(), "f", "# F\n").unwrap();
+            write_note_sync(dir.path(), "g", "# G\n").unwrap();
+            write_note_sync(dir.path(), "projects/a", "# PA\n").unwrap();
+
+            for (label, input) in [
+                (
+                    "move-then-add-different-case",
+                    ApplyPatchInput {
+                        patch: Some(
+                            [
+                                "*** Begin Patch",
+                                "*** Add File: B",
+                                "+# B",
+                                "*** End Patch",
+                            ]
+                            .join("\n"),
+                        ),
+                        moves: vec![maka_notes_api::NoteMoveOp {
+                            from: "a".into(),
+                            to: "b".into(),
+                        }],
+                        expected_revisions: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "add-add-different-case",
+                    ApplyPatchInput {
+                        patch: Some(
+                            [
+                                "*** Begin Patch",
+                                "*** Add File: alpha",
+                                "+# alpha",
+                                "*** Add File: Alpha",
+                                "+# Alpha",
+                                "*** End Patch",
+                            ]
+                            .join("\n"),
+                        ),
+                        moves: Vec::new(),
+                        expected_revisions: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "folder-case-unborn-collision",
+                    ApplyPatchInput {
+                        patch: Some(
+                            [
+                                "*** Begin Patch",
+                                "*** Add File: Projects/b",
+                                "+# PB",
+                                "*** End Patch",
+                            ]
+                            .join("\n"),
+                        ),
+                        moves: vec![maka_notes_api::NoteMoveOp {
+                            from: "projects/a".into(),
+                            to: "projects/b".into(),
+                        }],
+                        expected_revisions: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "chained-move-case-collision",
+                    ApplyPatchInput {
+                        patch: None,
+                        moves: vec![
+                            maka_notes_api::NoteMoveOp {
+                                from: "f".into(),
+                                to: "F".into(),
+                            },
+                            maka_notes_api::NoteMoveOp {
+                                from: "F".into(),
+                                to: "result".into(),
+                            },
+                            maka_notes_api::NoteMoveOp {
+                                from: "g".into(),
+                                to: "Result".into(),
+                            },
+                        ],
+                        expected_revisions: BTreeMap::new(),
+                    },
+                ),
+            ] {
+                let Err(err) = apply_patch_sync(dir.path(), &input) else {
+                    panic!("{label}: expected notes_already_exists");
+                };
+                assert!(
+                    err.contains("notes_already_exists"),
+                    "{label}: expected notes_already_exists, got {err}"
+                );
+            }
+
+            // Two updates with differing casing in one patch share overlay state without losing edits.
+            write_note_sync(dir.path(), "foo", "# Foo\n\nred\ngreen\n").unwrap();
+            let multi_update = apply_patch_sync(
+                dir.path(),
+                &ApplyPatchInput {
+                    patch: Some(
+                        [
+                            "*** Begin Patch",
+                            "*** Update File: Foo",
+                            "@@ # Foo",
+                            "-red",
+                            "+blue",
+                            "*** Update File: FOO",
+                            "@@ # Foo",
+                            "-green",
+                            "+yellow",
+                            "*** End Patch",
+                        ]
+                        .join("\n"),
+                    ),
+                    moves: vec![maka_notes_api::NoteMoveOp {
+                        from: "foo".into(),
+                        to: "Foo".into(),
+                    }],
+                    expected_revisions: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+            match multi_update.output {
+                ApplyPatchOutput::Applied { changes } => assert_eq!(changes.len(), 3),
+                other => panic!("expected Applied, got {other:?}"),
+            }
+            let foo_doc = read_sync(dir.path(), "Foo").unwrap().note.unwrap();
+            assert!(
+                foo_doc.content.contains("blue") && foo_doc.content.contains("yellow"),
+                "expected both updates to be preserved, got {:?}",
+                foo_doc.content
+            );
+            let foo_entries: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                foo_entries.iter().any(|name| name == "Foo.md"),
+                "expected Foo.md casing preserved on disk, found {foo_entries:?}"
+            );
+        }
     }
 }

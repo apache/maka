@@ -74,12 +74,7 @@ impl Owner {
                 let source = match (&input, &reader) {
                     (CopySource::External(selection), Some(reader)) => {
                         maka_agent_facts::import::Source {
-                            adapter: match &reader.source.location {
-                                ImportLocation::Codex { .. } => "codex",
-                                ImportLocation::ClaudeCode { .. } => "claude-code",
-                                ImportLocation::OpenCode { .. } => "opencode",
-                            }
-                            .into(),
+                            adapter: super::adapter_name(&reader.source.location).into(),
                             session_id: selection.entry.session_id.clone(),
                         }
                     }
@@ -106,10 +101,20 @@ impl Owner {
                             session_id: selection.entry.session_id.clone(),
                             path: selection.entry.path.clone(),
                         };
+                        let adapter = super::adapter_name(&reader.source.location);
                         let transcript = reader
                             .adapter
                             .read_exact(reader, &selected, &mut capture)
-                            .await?;
+                            .await
+                            .map_err(|error| {
+                                Failure::from_source_error(
+                                    error,
+                                    selection.source.id,
+                                    adapter,
+                                    Some(&selection.entry.session_id),
+                                    Some(&selection.entry.path),
+                                )
+                            })?;
                         reader.validate(self).await?;
                         if preview::digest(&transcript.fingerprint)? != selection.digest
                             || self.import_sources().await?.revision != selection.source.revision
@@ -230,6 +235,8 @@ impl Owner {
             labels,
             workspace: binding,
             permissions,
+            host_capabilities: maka_sandbox::workspace::HostCapabilities::ALL,
+            host_capability_ceiling: None,
             native_access_before_external,
             boundary_revision: 0,
         };
