@@ -75,9 +75,13 @@ export interface TelegramBotIdentity {
   firstName: string;
 }
 
+export type TelegramChatType = 'private' | 'group' | 'supergroup';
+
 export interface TelegramReplyTarget {
   kind: 'telegram';
   chatId: string;
+  chatType?: TelegramChatType;
+  messageId?: number;
   replyToMessageId?: number;
   messageThreadId?: number;
 }
@@ -834,6 +838,8 @@ export function decodeGetUpdatesResponse(
     const replyTarget: TelegramReplyTarget = {
       kind: 'telegram',
       chatId,
+      chatType: isPrivate ? 'private' : chatType === 'supergroup' ? 'supergroup' : 'group',
+      messageId,
     };
     if (isGroup) {
       replyTarget.replyToMessageId = messageId;
@@ -875,6 +881,13 @@ export function parseReplyTarget(raw: unknown): TelegramReplyTarget | null {
     kind: 'telegram',
     chatId,
   };
+  if (raw.chatType === 'private' || raw.chatType === 'group' || raw.chatType === 'supergroup') {
+    target.chatType = raw.chatType;
+  }
+  const messageId = tryPositiveSafeInt(raw.messageId);
+  if (messageId !== null) {
+    target.messageId = messageId;
+  }
   const replyTo = tryPositiveSafeInt(raw.replyToMessageId);
   if (replyTo !== null) {
     target.replyToMessageId = replyTo;
@@ -1021,6 +1034,8 @@ export function buildTelegramMultipartRequest(
   };
 }
 
+export const TELEGRAM_ACK_REACTION_EMOJI = '👀';
+
 export function buildSendChatActionBody(target: TelegramReplyTarget): Record<string, unknown> {
   if (!target.chatId) {
     throw new TelegramProtocolError('invalid_target', 'missing Telegram chatId in reply target');
@@ -1033,6 +1048,24 @@ export function buildSendChatActionBody(target: TelegramReplyTarget): Record<str
     body.message_thread_id = target.messageThreadId;
   }
   return body;
+}
+
+export function buildSetMessageReactionBody(
+  target: TelegramReplyTarget,
+  messageId: number,
+  emoji: string | null,
+): Record<string, unknown> {
+  if (!target.chatId) {
+    throw new TelegramProtocolError('invalid_target', 'missing Telegram chatId in reply target');
+  }
+  if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+    throw new TelegramProtocolError('invalid_target', 'missing Telegram messageId for reaction');
+  }
+  return {
+    chat_id: target.chatId,
+    message_id: messageId,
+    reaction: emoji ? [{ type: 'emoji', emoji }] : [],
+  };
 }
 
 export function isReplyNotFoundError(error: unknown): boolean {

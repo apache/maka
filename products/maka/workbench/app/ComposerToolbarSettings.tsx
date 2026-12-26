@@ -172,7 +172,7 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
           }}
         >
           <View style={{ gap: 2 }}>
-            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.text }}>
+            <Text style={{ fontSize: fontSizes.secondary, lineHeight: 19, color: C.text }}>
               {tr('Toolbar layout')}
             </Text>
             <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
@@ -185,7 +185,7 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
               backgroundColor: C.panel,
               borderWidth: lineWidth(),
               borderColor: C.line,
-              borderRadius: radius(14),
+              borderRadius: radius(8),
               padding: 6,
               flexDirection: 'row',
               alignItems: 'center',

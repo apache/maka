@@ -28,6 +28,9 @@ mod overlap;
 #[path = "accessibility/rich_editor.rs"]
 mod rich_editor;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/ruled_rows.rs"]
+mod ruled_rows;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/sink_text.rs"]
 mod sink_text;
 #[cfg(target_os = "macos")]
@@ -42,6 +45,7 @@ fn main() {
     actions::run();
     leaf_frames::run();
     overlap::run();
+    ruled_rows::run();
     sink_text::run();
     rich_editor::run();
     editor::run();
@@ -125,6 +129,16 @@ mod macos {
                     .test_id("button")
                     .on_press(|| {})
                     .child(name("Save", "Save all")),
+            )
+            // A plain row with a rule in the button is no element of its
+            // own: the button reads the text in it once (#2066).
+            .child(
+                view().test_id("ruled-button").on_press(|| {}).child(
+                    view()
+                        .border_b_1()
+                        .border_color(rgba(0x22c55eff))
+                        .child(name("Send", "Send all")),
+                ),
             )
             .child(inline_links())
             .child(geometry())
@@ -821,6 +835,7 @@ mod macos {
         assert_eq!(read(&root, "labelled"), (None, Some("Fixed".into()), 0));
         // A button reads its name as its label.
         assert_eq!(read(&root, "button"), (Some("Save".into()), None, 0));
+        assert_eq!(read(&root, "ruled-button"), (Some("Send".into()), None, 0));
 
         check_inline_links(&root);
 
@@ -835,6 +850,10 @@ mod macos {
         );
         assert_eq!(read(&root, "labelled"), (None, Some("Fixed".into()), 0));
         assert_eq!(read(&root, "button"), (Some("Save all".into()), None, 0));
+        assert_eq!(
+            read(&root, "ruled-button"),
+            (Some("Send all".into()), None, 0)
+        );
 
         // A scroll view's content is read in the order it is on screen,
         // not the order its views were made in; elsewhere the tree's order

@@ -18,7 +18,13 @@
  */
 
 import { batch, cleanup, computed, signal } from 'nsh';
-import { host as nativeHost } from 'maka/host';
+import {
+  communityProblem,
+  inspectCommunity,
+  searchCommunity,
+  type CommunityPluginRepo,
+  type CommunitySearchScope,
+} from './community.ts';
 import type { Host } from './host';
 import { localizedPresentation, tr } from './locale';
 import { createText, errorText, message, renderText, UiError } from './text';
@@ -116,35 +122,19 @@ const initialValue = (field: SettingField): SettingValue =>
 
 export type PluginSettingsTab = 'installed' | 'marketplace';
 export type CommunityPluginCategory = 'all' | 'room' | 'quick' | 'other';
-export type CommunityRoomSpaceInfo = {
-  id: string;
-  displayName: string;
-  description: string;
-  defaultCompanionSpaces: string[];
-  capabilities: string[];
-};
-export type CommunityPluginRepo = {
-  name: string;
-  id?: string | null;
-  description: string;
-  installable: boolean;
-  category: string;
-  title: string;
-  version?: string | null;
-  roomSpaces?: CommunityRoomSpaceInfo[];
-};
 export type PluginUpdateFeedback = {
   groupId: string;
   kind: 'up_to_date' | 'unavailable' | 'available' | 'verify' | 'error';
   text: string;
 };
 type CommunityPluginCacheEntry = {
+  expiresAt: number;
   rows: CommunityPluginRepo[];
   page: number;
   more: boolean;
 };
 const communityCacheLimit = 30;
-type CommunitySearchScope = 'default' | 'room';
+const communityTtl = 5 * 60 * 1000;
 const communityScopeForCategory = (cat: CommunityPluginCategory): CommunitySearchScope =>
   cat === 'room' ? 'room' : 'default';
 const communityCacheKey = (term: string, locale: string, scope: CommunitySearchScope) =>
@@ -275,27 +265,25 @@ export function createPluginSettings(
       communityError.set('');
     });
     try {
-      const found =
-        scope === 'room'
-          ? await nativeHost.communityRoomPlugins(term, next, locale)
-          : await nativeHost.communityPlugins(term, next, locale);
+      const found = await searchCommunity(term, next, locale, scope);
       if (!alive || ticket !== communityGeneration) return;
       const combined = new Map((next === 1 ? [] : communityRows()).map((r) => [r.name, r]));
       for (const repo of found.repositories) combined.set(repo.name, repo);
       const nextRows = [...combined.values()];
       communityPage = next;
-      setCommunityCache(key, { rows: nextRows, page: next, more: found.more });
+      setCommunityCache(key, {
+        expiresAt: Date.now() + communityTtl,
+        rows: nextRows,
+        page: next,
+        more: found.more,
+      });
       batch(() => {
         communityRows.set(nextRows);
         communityMore.set(found.more);
       });
     } catch (e) {
       if (alive && ticket === communityGeneration) {
-        communityError.set(
-          String(e).includes('GitHub rate limit')
-            ? tr('GitHub rate limit reached. Try again later.')
-            : String(e),
-        );
+        communityError.set(communityProblem(e, tr));
       }
     } finally {
       if (ticket === communityGeneration) {
@@ -312,13 +300,14 @@ export function createPluginSettings(
     const term = rawTerm.trim();
     const scope = communityScopeForCategory(cat);
     const key = communityCacheKey(term, locale, scope);
+    const cached = communityCache.get(key);
+    const fresh = cached && cached.expiresAt > Date.now();
     if (communityKey === key) {
       if (communityInFlightKey === key || communityTimer !== null) return;
-      if (communityCache.has(key) || communityError() !== '') return;
+      if (fresh || communityError() !== '') return;
     }
     clearCommunityTimer();
-    const cached = communityCache.get(key);
-    if (cached) {
+    if (fresh) {
       communityGeneration++;
       communityInFlightKey = null;
       communityKey = key;
@@ -818,7 +807,7 @@ export function createPluginSettings(
       checkingUpdate.set(group.id);
       if (updateFeedback()?.groupId === group.id) updateFeedback.set(null);
       try {
-        const found = await nativeHost.communityPlugin(slug, locale);
+        const found = await inspectCommunity(slug, locale);
         if (!alive || generation !== updateCheckGeneration || updatingCommunity() !== null) return;
         const currentGroup = allGroups().find((candidate) => candidate.id === group.id);
         if (!currentGroup || !isRemovablePluginGroup(currentGroup)) return;

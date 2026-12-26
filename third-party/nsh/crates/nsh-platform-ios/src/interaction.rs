@@ -69,13 +69,15 @@ fn change(
     a
 }
 
-/// One property's change on `spring`'s physics, from rest, lasting until it
-/// settles as the core's transitions do.
+/// One property's change on `spring`'s physics, starting at `velocity`
+/// ([`crate::spring::carried`]), lasting until it settles from rest as the
+/// core's transitions do.
 fn spring_change(
     key: &NSString,
     from: &AnyObject,
     to: &AnyObject,
     spring: Spring,
+    velocity: f64,
 ) -> Retained<CABasicAnimation> {
     let a = CASpringAnimation::animationWithKeyPath(Some(key));
     // SAFETY: values read from the property this animation drives.
@@ -86,7 +88,7 @@ fn spring_change(
     a.setMass(spring.mass as CGFloat);
     a.setStiffness(spring.stiffness as CGFloat);
     a.setDamping(spring.damping as CGFloat);
-    a.setInitialVelocity(0.0);
+    a.setInitialVelocity(velocity);
     a.setDuration(spring.settle_ms() as f64 / 1000.0);
     Retained::into_super(a)
 }
@@ -124,7 +126,15 @@ impl LayerChange {
             return;
         }
         let a = match track.spring {
-            Some(spring) => spring_change(key, &from, &to, spring),
+            Some(spring) => {
+                // After a delay the value has stood still.
+                let velocity = if track.delay > 0.0 {
+                    0.0
+                } else {
+                    crate::spring::carried(&layer, key, &from, &to)
+                };
+                spring_change(key, &from, &to, spring, velocity)
+            }
             None if track.run_ms() == 0.0 => {
                 // A zero duration uses the transaction default. Hold the shown
                 // value until removal reveals the new model value.

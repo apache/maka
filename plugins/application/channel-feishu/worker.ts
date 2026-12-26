@@ -44,6 +44,8 @@ import {
   MAX_INBOUND_UTF8_BYTES,
   PAIRING_GUIDANCE_TEXT,
   TenantTokenManager,
+  addFeishuMessageReaction,
+  deleteFeishuMessageReaction,
   downloadFeishuMessageResource,
   fetchBotInfo,
   fetchWsEndpoint,
@@ -358,6 +360,11 @@ export class FeishuAccountWorker {
   private readonly dedup = new BoundedDedupCache(1024);
   private readonly sentChunkProgress = new Map<number, number>();
   private readonly pairingNoticeAt = new Map<string, number>();
+  private readonly ackReactions = new Map<
+    number,
+    { messageId: string; inFlight: Promise<string | null> }
+  >();
+  private readonly settledAckSequences = new Map<number, true>();
   private readonly inboundQueue: Uint8Array[] = [];
 
   private stopped = false;
@@ -412,6 +419,8 @@ export class FeishuAccountWorker {
     this.inboundQueue.length = 0;
     this.sentChunkProgress.clear();
     this.pairingNoticeAt.clear();
+    this.ackReactions.clear();
+    this.settledAckSequences.clear();
     this.reassembler.clear();
     this.dedup.clear();
     this.inboundSleeps.close();
@@ -797,6 +806,9 @@ export class FeishuAccountWorker {
     this.dedup.add(inbound.eventId);
     this.dedup.add(messageKey);
     if (admission.outcome === 'accepted') {
+      if (admission.feedbackStage === 'accepted') {
+        this.scheduleAckReaction(admission.sequence, inbound.messageId);
+      }
       this.nudgeOutbox();
       return;
     }
@@ -830,6 +842,68 @@ export class FeishuAccountWorker {
     }
   }
 
+  private scheduleAckReaction(sequence: number, messageId: string): void {
+    if (this.stopped || !this.config || !this.tokenManager) return;
+    if (!messageId || this.settledAckSequences.has(sequence) || this.ackReactions.has(sequence)) {
+      return;
+    }
+    const baseUrl = this.config.baseUrl;
+    const tokenManager = this.tokenManager;
+    const timeoutMs = this.options.httpTimeoutMs;
+    const inFlight = (async (): Promise<string | null> => {
+      try {
+        return await addFeishuMessageReaction(
+          this.http,
+          baseUrl,
+          tokenManager,
+          messageId,
+          undefined,
+          { timeoutMs },
+        );
+      } catch (error) {
+        this.logAckReactionFailure('add', error);
+        return null;
+      }
+    })();
+    setBounded(this.ackReactions, sequence, { messageId, inFlight });
+  }
+
+  private clearAckReaction(sequence: number): void {
+    setBounded(this.settledAckSequences, sequence, true);
+    const entry = this.ackReactions.get(sequence);
+    if (!entry) return;
+    this.ackReactions.delete(sequence);
+    if (this.stopped || !this.config || !this.tokenManager) return;
+    const baseUrl = this.config.baseUrl;
+    const tokenManager = this.tokenManager;
+    const timeoutMs = this.options.httpTimeoutMs;
+    void (async () => {
+      const reactionId = await entry.inFlight;
+      if (!reactionId || this.stopped) return;
+      try {
+        await deleteFeishuMessageReaction(
+          this.http,
+          baseUrl,
+          tokenManager,
+          entry.messageId,
+          reactionId,
+          { timeoutMs },
+        );
+      } catch (error) {
+        this.logAckReactionFailure('clear', error);
+      }
+    })();
+  }
+
+  private logAckReactionFailure(action: 'add' | 'clear', error: unknown): void {
+    const detail = redactDiagnostic(error instanceof Error ? error.message : 'reaction_failed', [
+      this.appSecret ?? undefined,
+    ]);
+    if (typeof globalThis.console?.debug === 'function') {
+      globalThis.console.debug(`[channel-feishu] ack reaction ${action} skipped: ${detail}`);
+    }
+  }
+
   private async outboxLoop(): Promise<void> {
     let consecutiveFailures = 0;
     while (!this.stopped && this.config && this.tokenManager) {
@@ -847,8 +921,16 @@ export class FeishuAccountWorker {
 
         let maxTerminalSeq = 0;
         for (const fb of pulled.feedback) {
-          if ((fb.stage === 'completed' || fb.stage === 'failed') && fb.sequence > maxTerminalSeq) {
-            maxTerminalSeq = fb.sequence;
+          if (fb.stage === 'accepted') {
+            const target = parseReplyTarget(fb.replyTarget);
+            if (target?.messageId) {
+              this.scheduleAckReaction(fb.sequence, target.messageId);
+            }
+          } else if (fb.stage === 'completed' || fb.stage === 'failed') {
+            this.clearAckReaction(fb.sequence);
+            if (fb.sequence > maxTerminalSeq) {
+              maxTerminalSeq = fb.sequence;
+            }
           }
         }
         if (maxTerminalSeq > 0) {

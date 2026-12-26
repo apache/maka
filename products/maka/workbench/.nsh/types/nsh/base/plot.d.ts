@@ -333,7 +333,7 @@ export interface PlotProps<T = any> extends Omit<ComponentHostProps, "accessibil
   y2Scale?: LinearScale | null;
   /** The ticks of the y scale and the second one fall on the same places (ECharts' `alignTicks`; true by default): while both domains are automatic (neither `yScale` nor `y2Scale` names one) and marks are on both, each is widened to nice steps (1, 2 or 5 times a power of ten), the same number of them on both, zero on the same place when both hold it, a step for about every 32 points of the plot's height (2 to 10 of them); the axes' default ticks and a `Grid` without values take those steps, so one grid serves both axes. False keeps each domain the extent of its values. */
   alignTicks?: boolean;
-  /** The plot follows the pointer (`gpui-base`'s `Plot::interactive`; default true): it reports the row under it and shows the hover's parts. It is also a stop of the keyboard focus whose keys move the hover (Left / Right, Home / End, Escape), and screen readers' increment and decrement step through the rows. False draws the marks only (a sparkline in a list): no focus, and presses go to the views around it. Whether it offers the focus and the actions at all is decided when the plot is made. */
+  /** The plot follows the pointer (`gpui-base`'s `Plot::interactive`; default true): it reports the row under it and shows the hover's parts. Off the desktops a finger dragged along the x axis scrubs it until it lifts; a vertical swipe still scrolls. It is also a stop of the keyboard focus whose keys move the hover (Left / Right, Home / End, Escape), and screen readers' increment and decrement step through the rows. False draws the marks only (a sparkline in a list): no focus, and presses go to the views around it. Whether it offers the focus and the actions at all is decided when the plot is made. */
   interactive?: boolean;
   /** The timing of its motion: the appear, the moves to new shapes and domains (`update`), the hover's fade and the keys' glide; none by default, so everything shows at once. */
   motion?: PlotMotion | null;
@@ -361,7 +361,7 @@ export interface PlotProps<T = any> extends Omit<ComponentHostProps, "accessibil
   colorScale?: ColorScale | null;
   /** The marks, drawn in order over each other (each fills the plot), and whatever the app lays over them. */
   children?: JSX.Element;
-  /** The pointer came over another row (`gpui-base`'s `TooltipState::index`): the index of the row nearest to it along the x axis (the y axis when only that one has bands), of the slice of a `Pie`, the dot of a `Dot`, the cell of a `Cell` or the node of a `Treemap` under it (a leaf, or a group in its band or padding), or of a `RadialLine`'s row nearest to it by angle; `null` once it leaves the plot (or, over a pie, its slices; over a radial line, its outer radius). */
+  /** The pointer came over another row (`gpui-base`'s `TooltipState::index`): the index of the row nearest to it along the x axis (the y axis when only that one has bands), of the slice of a `Pie`, the dot of a `Dot`, the cell of a `Cell` or the node of a `Treemap` under it (a leaf, or a group in its band or padding), or of a `RadialLine`'s row nearest to it by angle; `null` once it leaves the plot (or, over a pie, its slices; over a radial line, its outer radius). A finger scrubbing the plot reports the same, and `null` once it lifts. */
   onHoverChange?: (event: { index: number | null }) => void;
 }
 

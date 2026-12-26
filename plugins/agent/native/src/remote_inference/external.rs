@@ -334,6 +334,7 @@ impl RemoteExternalCall {
                 workspace_path: self.request.cwd.clone(),
                 tool_definitions: tools.definitions(),
                 attachments: attachments_meta,
+                supports_turn_usage_timing: true,
             },
             attachment_paths,
             _materials: Some(materials),
@@ -465,6 +466,14 @@ impl RemoteExternalCall {
                                 break Err(error);
                             }
                         }
+                        Ok(Some(ExternalServerFrame::TurnUsage {
+                            usage,
+                            model_time_ms,
+                        })) => {
+                            if let Err(error) = output.turn_usage(usage, model_time_ms).await {
+                                break Err(error);
+                            }
+                        }
                         Ok(Some(ExternalServerFrame::ToolCall { call_id, name, arguments })) => {
                             let call_cancel = cancellation.child_token();
                             active_calls.lock().unwrap().insert(call_id, call_cancel.clone());
@@ -550,21 +559,55 @@ impl RemoteExternalCall {
 
 struct RemoteOutputSink {
     tokens: AtomicU64,
+    cumulative_usage: bool,
+    supports_turn_usage_timing: bool,
     tx: mpsc::Sender<ExternalServerFrame>,
 }
 
+impl RemoteOutputSink {
+    fn record_turn_usage(&self, usage: &maka_agent_facts::executor::TurnUsage) {
+        let delta = usage
+            .tokens
+            .total_tokens()
+            .max(usage.total_tokens.unwrap_or(0));
+        self.tokens
+            .update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                if self.cumulative_usage {
+                    used.max(delta)
+                } else {
+                    used.saturating_add(delta)
+                }
+            });
+    }
+}
+
 impl OutputSink for RemoteOutputSink {
+    fn turn_usage(
+        &self,
+        usage: maka_agent_facts::executor::TurnUsage,
+        model_time_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.record_turn_usage(&usage);
+            let frame = if self.supports_turn_usage_timing {
+                ExternalServerFrame::TurnUsage {
+                    usage,
+                    model_time_ms,
+                }
+            } else {
+                ExternalServerFrame::Output(maka_agent_facts::executor::Output::TurnUsage { usage })
+            };
+            self.tx
+                .send(frame)
+                .await
+                .map_err(|_| Error::ObservationRetired)
+        })
+    }
+
     fn emit(&self, output: maka_agent_facts::executor::Output) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
             if let maka_agent_facts::executor::Output::TurnUsage { usage } = &output {
-                let delta = usage
-                    .tokens
-                    .total_tokens()
-                    .max(usage.total_tokens.unwrap_or(0));
-                self.tokens
-                    .update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                        used.saturating_add(delta)
-                    });
+                self.record_turn_usage(usage);
             }
             self.tx
                 .send(ExternalServerFrame::Output(output))
@@ -581,6 +624,8 @@ async fn remote_turn_usage_adds_steered_turns_and_total_only_reports() {
     let (tx, mut rx) = mpsc::channel(1);
     let sink = RemoteOutputSink {
         tx,
+        cumulative_usage: false,
+        supports_turn_usage_timing: true,
         tokens: AtomicU64::new(0),
     };
     let tokens = ModelUsage {
@@ -607,16 +652,163 @@ async fn remote_turn_usage_adds_steered_turns_and_total_only_reports() {
             total_tokens,
             duration_ms: None,
         };
-        sink.turn_usage(usage.clone(), None).await.unwrap();
-        let Some(ExternalServerFrame::Output(maka_agent_facts::executor::Output::TurnUsage {
+        sink.turn_usage(usage.clone(), Some(420)).await.unwrap();
+        let Some(ExternalServerFrame::TurnUsage {
             usage: forwarded,
-        })) = rx.recv().await
+            model_time_ms,
+        }) = rx.recv().await
         else {
             panic!("missing remote usage frame");
         };
         assert_eq!(forwarded, usage);
+        assert_eq!(model_time_ms, Some(420));
         assert_eq!(sink.tokens.load(Ordering::Relaxed), expected);
     }
+}
+
+#[tokio::test]
+async fn remote_turn_usage_preserves_model_time_and_avoids_double_counting_cumulative_updates() {
+    use maka_agent_facts::{executor::TurnUsage, model::ModelUsage};
+
+    let (tx, mut rx) = mpsc::channel(4);
+    let sink = RemoteOutputSink {
+        tx,
+        cumulative_usage: true,
+        supports_turn_usage_timing: true,
+        tokens: AtomicU64::new(0),
+    };
+    for (output_tokens, total_tokens, model_time_ms, expected_budget) in [
+        (70, 15_000, Some(350), 15_000),
+        (120, 30_000, Some(680), 30_000),
+        (120, 30_000, Some(700), 30_000),
+    ] {
+        let usage = TurnUsage {
+            tokens: ModelUsage {
+                input_tokens: Some(total_tokens - output_tokens),
+                output_tokens: Some(output_tokens),
+                ..Default::default()
+            },
+            total_tokens: Some(total_tokens),
+            duration_ms: None,
+        };
+        sink.turn_usage(usage.clone(), model_time_ms).await.unwrap();
+        let Some(ExternalServerFrame::TurnUsage {
+            usage: forwarded,
+            model_time_ms: forwarded_ms,
+        }) = rx.recv().await
+        else {
+            panic!("missing remote TurnUsage frame");
+        };
+        assert_eq!(forwarded, usage);
+        assert_eq!(forwarded_ms, model_time_ms);
+        assert_eq!(sink.tokens.load(Ordering::Relaxed), expected_budget);
+    }
+}
+
+#[tokio::test]
+async fn remote_external_start_and_turn_usage_frame_remain_compatible_with_older_work_hosts() {
+    use maka_agent_facts::{executor::TurnUsage, model::ModelUsage};
+
+    let legacy_start = serde_json::json!({
+        "kind": "start",
+        "payload": {
+            "session_id": "s1",
+            "runtime": "antigravity",
+            "model": null,
+            "effort": null,
+            "message": "hi",
+            "instructions": null,
+            "workspace_path": "/tmp",
+            "tool_definitions": [],
+            "attachments": []
+        }
+    });
+    let parsed: ExternalClientFrame = serde_json::from_value(legacy_start).unwrap();
+    let ExternalClientFrame::Start {
+        supports_turn_usage_timing,
+        ..
+    } = parsed
+    else {
+        panic!("expected Start frame");
+    };
+    assert!(!supports_turn_usage_timing);
+
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+    enum LegacyClientFrame {
+        Start {
+            session_id: String,
+            runtime: String,
+            model: Option<String>,
+            effort: Option<String>,
+            message: String,
+            instructions: Option<String>,
+            workspace_path: String,
+            tool_definitions: Vec<Value>,
+            attachments: Vec<RemoteAttachmentManifest>,
+        },
+    }
+    let modern_start = ExternalClientFrame::Start {
+        session_id: "s1".into(),
+        runtime: "antigravity".into(),
+        model: None,
+        effort: None,
+        message: "hi".into(),
+        instructions: None,
+        workspace_path: "/tmp".into(),
+        tool_definitions: Vec::new(),
+        attachments: Vec::new(),
+        supports_turn_usage_timing: true,
+    };
+    let wire = serde_json::to_vec(&modern_start).unwrap();
+    let LegacyClientFrame::Start {
+        session_id,
+        runtime,
+        model,
+        effort,
+        message,
+        instructions,
+        workspace_path,
+        tool_definitions,
+        attachments,
+    } = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(session_id, "s1");
+    assert_eq!(runtime, "antigravity");
+    assert_eq!(model, None);
+    assert_eq!(effort, None);
+    assert_eq!(message, "hi");
+    assert_eq!(instructions, None);
+    assert_eq!(workspace_path, "/tmp");
+    assert!(tool_definitions.is_empty());
+    assert!(attachments.is_empty());
+
+    let (tx, mut rx) = mpsc::channel(2);
+    let legacy_sink = RemoteOutputSink {
+        tx,
+        cumulative_usage: false,
+        supports_turn_usage_timing: false,
+        tokens: AtomicU64::new(0),
+    };
+    let usage = TurnUsage {
+        tokens: ModelUsage {
+            input_tokens: Some(40),
+            output_tokens: Some(10),
+            ..Default::default()
+        },
+        total_tokens: Some(50),
+        duration_ms: None,
+    };
+    legacy_sink
+        .turn_usage(usage.clone(), Some(250))
+        .await
+        .unwrap();
+    let Some(ExternalServerFrame::Output(maka_agent_facts::executor::Output::TurnUsage {
+        usage: forwarded,
+    })) = rx.recv().await
+    else {
+        panic!("older Work Host must receive legacy Output(TurnUsage) frame");
+    };
+    assert_eq!(forwarded, usage);
 }
 
 fn local_runtime_path(resolved: &Path) -> PathBuf {
@@ -729,6 +921,7 @@ pub(crate) async fn handle_external_stream(
                 workspace_path,
                 tool_definitions,
                 attachments,
+                supports_turn_usage_timing,
             })) => (
                 session_id,
                 runtime,
@@ -739,6 +932,7 @@ pub(crate) async fn handle_external_stream(
                 workspace_path,
                 tool_definitions,
                 attachments,
+                supports_turn_usage_timing,
             ),
             _ => return,
         }
@@ -754,6 +948,7 @@ pub(crate) async fn handle_external_stream(
         workspace_path,
         tool_definitions,
         attachments,
+        supports_turn_usage_timing,
     ) = start;
 
     let exec_guard = match admit_peer_execution(
@@ -927,8 +1122,8 @@ pub(crate) async fn handle_external_stream(
     let finish_signal = CancellationToken::new();
     let steering_notify = Arc::new(Notify::new());
     let steering_queue: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let pending_tools: Arc<Mutex<BTreeMap<Uuid, oneshot::Sender<(Value, Option<Error>)>>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
+    type PendingToolMap = Arc<Mutex<BTreeMap<Uuid, oneshot::Sender<(Value, Option<Error>)>>>>;
+    let pending_tools: PendingToolMap = Arc::new(Mutex::new(BTreeMap::new()));
 
     let reader_cancel = turn_cancel.clone();
     let reader_finish = finish_signal.clone();
@@ -1089,8 +1284,16 @@ pub(crate) async fn handle_external_stream(
         Some(existing) => Some(format!("{guidance}\n\n{existing}")),
         None => Some(guidance),
     };
+    let cumulative_usage = matches!(
+        maka_agent_api::executor::ExternalRuntime::parse(&runtime),
+        Ok(maka_agent_api::executor::ExternalRuntime::Native(
+            maka_agent_api::executor::NativeRuntime::Antigravity
+        ))
+    );
     let output_sink = Arc::new(RemoteOutputSink {
         tx: tx.clone(),
+        cumulative_usage,
+        supports_turn_usage_timing,
         tokens: AtomicU64::new(0),
     });
     let launch_cwd_str = scratch_cwd.to_string_lossy().into_owned();

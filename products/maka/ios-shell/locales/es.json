@@ -1084,5 +1084,6 @@
   "Running {detail}": "Ejecutando {detail}",
   "Editing {detail}": "Editando {detail}",
   "Reading {detail}": "Leyendo {detail}",
-  "Worker running": "En curso"
+  "Worker running": "En curso",
+  "Expired": "Caducado"
 }

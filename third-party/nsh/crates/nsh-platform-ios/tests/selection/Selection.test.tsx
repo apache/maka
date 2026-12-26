@@ -66,6 +66,15 @@ test("a tap beside the selection clears it", async () => {
   await app.waitUntil(() => selection(app).text === "");
 });
 
+test("a tap on an empty part of the page clears it", async () => {
+  const app = await open("./App.tsx");
+  await app.longPress("text:Alpha beta gamma");
+  await app.waitUntil(() => selection(app).text.length > 0);
+  // Outside the selectable view, where nothing takes the tap.
+  await app.drag("id:empty", { x: 0, y: 0 });
+  await app.waitUntil(() => selection(app).text === "");
+});
+
 test("a long press on selectable text opens the edit menu, and the selection copies", async () => {
   const app = await open("./App.tsx");
   // The press selects a word and UIKit builds its edit menu, asking the

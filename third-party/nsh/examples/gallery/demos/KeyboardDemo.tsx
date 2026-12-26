@@ -50,8 +50,8 @@ function Keycap(props: { label: string; name?: string; down?: boolean; wide?: bo
         justifyContent: "center",
         borderRadius: terminal ? 0 : radius.control,
         borderWidth: terminal ? 0 : 1,
-        borderColor: props.down ? colors.accent : colors.border,
-        backgroundColor: props.down ? alpha(colors.accent, 0.16) : colors.raised,
+        borderColor: props.down ? colors.text : colors.border,
+        backgroundColor: props.down ? alpha(colors.text, 0.08) : colors.raised,
         transitionProperty: "colors",
         transitionDuration: 120,
       }}
@@ -61,7 +61,7 @@ function Keycap(props: { label: string; name?: string; down?: boolean; wide?: bo
           fontSize: 12,
           fontWeight: "600",
           fontFamily: mono,
-          color: props.down ? colors.accent : colors.muted,
+          color: props.down ? colors.text : colors.muted,
           numberOfLines: 1,
         }}
       >
@@ -228,7 +228,7 @@ function HeldArrows() {
           borderRadius: radius.inset,
           borderCurve: "continuous",
           borderWidth: 1,
-          borderColor: focused() ? colors.accent : colors.border,
+          borderColor: focused() ? colors.text : colors.border,
           backgroundColor: colors.inset,
           overflow: "hidden",
           cursor: "pointer",
@@ -297,7 +297,7 @@ function HeldArrows() {
             cx.save();
             cx.shadowColor = alpha(colors.accent, focusedNow ? 0.6 : 0.32);
             cx.shadowBlur = focusedNow ? 18 : 9;
-            cx.fillStyle = heldNow.length > 0 ? colors.accentFill : colors.accent;
+            cx.fillStyle = colors.light;
             cx.beginPath();
             cx.arc(puck.x, puck.y, 9.5, 0, TAU);
             cx.fill();
@@ -312,7 +312,7 @@ function HeldArrows() {
               cx.save();
               cx.translate(puck.x, puck.y);
               cx.rotate(Math.atan2(d.y, d.x));
-              cx.fillStyle = colors.onAccent;
+              cx.fillStyle = colors.onLight;
               cx.beginPath();
               cx.moveTo(4.5, 0);
               cx.lineTo(-2.5, -3.6);
@@ -321,7 +321,7 @@ function HeldArrows() {
               cx.fill();
               cx.restore();
             } else {
-              cx.fillStyle = colors.onAccent;
+              cx.fillStyle = colors.onLight;
               cx.beginPath();
               cx.arc(puck.x, puck.y, 2.2, 0, TAU);
               cx.fill();
@@ -586,7 +586,7 @@ function CaptureAndBubbling() {
             ...insetSurface(),
             padding: 12,
             gap: 6,
-            borderColor: childFocus() ? colors.accent : colors.border,
+            borderColor: childFocus() ? colors.text : colors.border,
             cursor: "pointer",
           }}
         >
@@ -605,7 +605,7 @@ function CaptureAndBubbling() {
             <Text style={{ flex: 1, fontSize: 12, fontWeight: "600", color: colors.muted }}>Parent</Text>
             <Text style={{ fontSize: 11, fontFamily: mono, color: colors.faint }}>onKeyDown · onKeyUp</Text>
           </View>
-          <Text style={{ fontSize: 13, color: declined() ? colors.accent : colors.text, numberOfLines: 2 }}>
+          <Text style={{ fontSize: 13, color: declined() ? colors.text : colors.muted, numberOfLines: 2 }}>
             {declined() ? "Parent did not act: defaultPrevented" : action() || "Parent waits for a key"}
           </Text>
           <View style={{ gap: 3 }}>
@@ -674,7 +674,7 @@ function TypingStaysInInput() {
             ...insetSurface(),
             padding: 12,
             gap: 4,
-            borderColor: rawFocus() ? colors.accent : colors.border,
+            borderColor: rawFocus() ? colors.text : colors.border,
             cursor: "pointer",
           }}
         >

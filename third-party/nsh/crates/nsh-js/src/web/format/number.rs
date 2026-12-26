@@ -279,7 +279,14 @@ impl Value {
     /// A decimal string (`"-1234.5"`, `"1e21"`, a BigInt's digits); `None`
     /// when it is not one.
     pub(crate) fn parse(text: &str) -> Option<Value> {
-        let text = text.trim();
+        let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if text.is_empty() {
+            return Some(Value::Finite(Decimal {
+                negative: false,
+                digits: Vec::new(),
+                point: 0,
+            }));
+        }
         let (negative, rest) = match text.as_bytes().first() {
             Some(b'-') => (true, &text[1..]),
             Some(b'+') => (false, &text[1..]),
@@ -1737,7 +1744,12 @@ mod tests {
         );
         assert_eq!(text(parse("-1.5e3")), "-1,500");
         assert_eq!(text(parse(".5")), "0.5");
+        assert_eq!(text(parse("")), "0");
+        assert_eq!(text(parse("  \t\n\u{feff} ")), "0");
         assert!(Value::parse("12a").is_none());
+        assert!(Value::parse("+").is_none());
+        assert!(Value::parse("-").is_none());
+        assert!(Value::parse(".").is_none());
     }
 
     /// Significant-digit rounding magnitude follows ECMA-402 `ToRawPrecision`:

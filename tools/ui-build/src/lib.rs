@@ -207,7 +207,6 @@ fn compile_ui(
         "host",
         "AttachmentPicker",
         "ComposerInput",
-        "LiveImage",
         "MarkdownFileEditor",
         "TerminalGrid",
         "TerminalView",

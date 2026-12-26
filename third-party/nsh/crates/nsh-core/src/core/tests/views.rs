@@ -1046,6 +1046,204 @@ fn an_order_watch_looks_again_only_at_moves_among_its_elements() {
 }
 
 thread_local! {
+    static OPEN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    static AWAY: std::cell::RefCell<Vec<Vec<bool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FlapProps {
+    open: crate::element::Prop<bool>,
+    children: Children,
+}
+
+/// Places its children, made whether or not it does, in a view of its own
+/// while open.
+#[component]
+fn Flap(props: FlapProps) -> impl IntoElement {
+    view().child(when(props.open, move || view().child(props.children)))
+}
+
+/// Two watched elements beside one a flap shows.
+#[component]
+fn FlappedRows() -> impl IntoElement {
+    let refs: Vec<crate::element::ElementRef> = (0..3).map(|_| element_ref()).collect();
+    let open = signal(true);
+    OPEN.with(|o| o.set(Some(open)));
+    let (listed, seen) = (refs.clone(), std::cell::RefCell::new(vec![false; 3]));
+    let _ = crate::element::watch_placement(
+        move || listed.clone(),
+        move |_, away| {
+            if *seen.borrow() == away {
+                return false;
+            }
+            *seen.borrow_mut() = away.to_vec();
+            AWAY.with(|a| a.borrow_mut().push(away.to_vec()));
+            true
+        },
+    );
+    view()
+        .child(view().element_ref(&refs[0]))
+        .child(flap().open(open).child(view().element_ref(&refs[1])))
+        .child(view().element_ref(&refs[2]))
+}
+
+#[test]
+fn a_placement_watch_hears_an_element_leave_with_a_released_wrapper_and_come_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedRows>(|| ()));
+    c.commit().unwrap();
+    assert!(AWAY.with(|a| a.borrow().is_empty()), "all in the tree");
+    for shown in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+    }
+    assert_eq!(
+        AWAY.with(|a| a.borrow().clone()),
+        [vec![false, true, false], vec![false; 3]]
+    );
+}
+
+thread_local! {
+    static STOPS: Cell<Option<[crate::element::ElementRef; 2]>> = const { Cell::new(None) };
+}
+
+/// A flapped element and one that takes the focus only while the first is
+/// out of the tree, as a group's stop moves on.
+#[component]
+fn FlappedStop() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let (open, away) = (signal(true), signal(false));
+    OPEN.with(|o| o.set(Some(open)));
+    STOPS.with(|s| s.set(Some(refs)));
+    let _ = crate::element::watch_placement(
+        move || refs.to_vec(),
+        move |_, out| {
+            let changed = away.get_untracked() != out[0];
+            away.set(out[0]);
+            changed
+        },
+    );
+    view()
+        .child(flap().open(open).child(view().element_ref(&refs[0])))
+        .child(view().element_ref(&refs[1]).focusable(away))
+}
+
+/// An element, and an input that is enabled only once the first is laid out
+/// wide.
+#[component]
+fn MeasuredStop() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let (open, wide) = (signal(true), signal(false));
+    OPEN.with(|o| o.set(Some(open)));
+    STOPS.with(|s| s.set(Some(refs)));
+    crate::element::watch_measure(
+        move || refs[0].node(),
+        move |m, _| {
+            let now = m.frame.size.width > px(50.0);
+            if wide.get_untracked() != now {
+                wide.set(now);
+            }
+        },
+    );
+    view()
+        .child(
+            view()
+                .element_ref(&refs[0])
+                .focusable(true)
+                .h(px(10.0))
+                .w(move || if open.get() { px(10.0) } else { px(100.0) }),
+        )
+        .child(input().element_ref(&refs[1]).disabled(move || !wide.get()))
+}
+
+/// Mounts `C`, closes it and runs `ask` in the same commit: the ids of its
+/// two stops and the batch.
+fn close_and<C: crate::element::Component<Props = ()>>(
+    ask: impl FnOnce([crate::element::ElementRef; 2]),
+) -> ([NodeId; 2], Vec<MountItem>) {
+    let mut c = core();
+    c.mount_root(&Root::new::<C>(|| ()));
+    c.commit().unwrap();
+    let stops = STOPS.with(Cell::get).unwrap();
+    let ids = {
+        let _entered = c.components.runtime.enter();
+        let ids = stops.map(|s| s.node().unwrap());
+        OPEN.with(Cell::get).unwrap().set(false);
+        ask(stops);
+        ids
+    };
+    (ids, c.commit().unwrap().items)
+}
+
+/// The commands of `items`, in order.
+fn commands(items: &[MountItem]) -> Vec<(NodeId, crate::Command)> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Command { id, command } => Some((*id, command.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether view `id` takes the focus as its focus comes, by the items before.
+fn takes_focus_in_time(items: &[MountItem], id: NodeId) -> bool {
+    let focus = items
+        .iter()
+        .position(|i| {
+            matches!(i, MountItem::Command { id: to, command: crate::Command::Focus } if *to == id)
+        })
+        .expect("the focus goes out");
+    items[..focus]
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::ViewProps { id: to, props } if *to == id => Some(props.focus_stop(true)),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// The platforms take a batch's items in order, and refuse a focus to a view
+/// that does not take it yet: what a later round of the commit makes of the
+/// view goes out before its focus.
+#[test]
+fn a_focused_view_is_told_first_that_it_takes_the_focus() {
+    // What an order watch changes, at the end of the round.
+    let ([_, next], items) = close_and::<FlappedStop>(|[_, next]| next.focus());
+    assert!(takes_focus_in_time(&items, next), "{items:?}");
+    // What the layout changes.
+    let ([_, field], items) = close_and::<MeasuredStop>(|[_, field]| field.focus());
+    assert!(takes_focus_in_time(&items, field), "{items:?}");
+}
+
+/// The commands go out as the app gave them, the last word on the focus last.
+#[test]
+fn a_focus_waiting_for_its_view_keeps_its_place_among_the_commands() {
+    use crate::Command;
+    let ([first, field], items) = close_and::<MeasuredStop>(|[first, field]| {
+        field.focus();
+        field.set_selection(1, 2);
+        first.focus();
+        field.blur();
+    });
+    assert!(takes_focus_in_time(&items, field), "{items:?}");
+    assert_eq!(
+        commands(&items),
+        [
+            (field, Command::Focus),
+            (field, Command::SetSelection { start: 1, end: 2 }),
+            (first, Command::Focus),
+            (field, Command::Blur),
+        ]
+    );
+}
+
+thread_local! {
     static ACTIVE_ROW: Cell<Option<Signal<Option<usize>>>> = const { Cell::new(None) };
     static ROWS: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
 }
@@ -1605,7 +1803,7 @@ fn a_delay_wakes_the_last_waker_it_was_polled_with() {
     let _entered = c.components.runtime.enter();
     let first = Arc::new(Probe::default());
     let second = Arc::new(Probe::default());
-    let mut delay = Box::pin(timer(std::time::Duration::from_secs(60)));
+    let mut delay = std::pin::pin!(timer(std::time::Duration::from_secs(60)));
     for probe in [&first, &second] {
         let waker = std::task::Waker::from(probe.clone());
         assert!(
@@ -4037,12 +4235,12 @@ fn trailing_header_item_handlers_run_on_menu_and_drop_when_replaced() {
     assert_eq!(SELECTS.with(|c| c.get()), 2);
 }
 
-/// A selectable view's `selection_menu` reaches its view props as plain
-/// items and separators (roles, submenus and shortcuts left out), and a
-/// chosen item's `on_select` runs when the platform reports its id as
-/// the root's `Menu` event.
+/// A selectable view's `context_menu` reaches its view props as plain items,
+/// separators and the selection roles (other roles, submenus and shortcuts
+/// left out), and a chosen item's `on_select` runs when the platform reports
+/// its id as the root's `Menu` event.
 #[test]
-fn selection_menu_items_reach_the_view_and_run_when_chosen() {
+fn context_menu_items_reach_the_view_and_run_when_chosen() {
     use std::cell::Cell;
 
     use crate::{
@@ -4066,9 +4264,11 @@ fn selection_menu_items_reach_the_view_and_run_when_chosen() {
         fn view(_: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
             view()
                 .selectable(true)
-                .selection_menu(vec![
+                .context_menu(vec![
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Copy),
+                    MenuItem::role(MenuRole::SelectAll),
+                    MenuItem::role(MenuRole::Quit),
                     MenuItem::new("Highlight")
                         .shortcut("mod+h")
                         .on_select(|| CHOSEN.with(|c| c.set(c.get() + 1))),
@@ -4090,19 +4290,26 @@ fn selection_menu_items_reach_the_view_and_run_when_chosen() {
         .iter()
         .find_map(|i| match i {
             MountItem::ViewProps { props, .. } if props.selectable_view => {
-                Some(props.selection_menu.clone())
+                Some(props.context_menu.clone())
             }
             _ => None,
         })
-        .expect("the selectable view's props");
+        .expect("the selectable view's props")
+        .expect("its context menu");
     let [
+        PlatformItem::Action(copy),
+        PlatformItem::Action(select_all),
         PlatformItem::Action(highlight),
         PlatformItem::Separator,
         PlatformItem::Action(define),
     ] = &menu[..]
     else {
-        panic!("plain items and one separator between them: {menu:?}");
+        panic!("selection roles, plain items and one separator: {menu:?}");
     };
+    assert_eq!(copy.role, Some(MenuRole::Copy));
+    assert!(copy.label.is_empty());
+    assert_eq!(select_all.role, Some(MenuRole::SelectAll));
+    assert!(select_all.label.is_empty());
     assert_eq!(highlight.label, "Highlight");
     assert_eq!(highlight.shortcut, None);
     assert_ne!(highlight.id, 0);
@@ -4154,6 +4361,151 @@ fn a_native_component_from_rust_is_named() {
             if props.iter().any(|(k, _)| &**k == "items"))
     });
     assert!(props, "its props reach it");
+}
+
+/// A Rust component whose root is [`NativeHost`]: it makes that one on its
+/// own host, under a second id of that node.
+#[derive(Default)]
+struct NativeHostWrapper;
+
+impl Component for NativeHostWrapper {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        NativeHost::element(NativeHostProps {})
+    }
+}
+
+/// A Rust component whose root is a GPU view naming a registered renderer.
+#[derive(Default)]
+struct GpuViewHost;
+
+impl Component for GpuViewHost {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        crate::element::gpu_view()
+            .renderer_named("test/scene")
+            .prop("exposure", serde_json::json!(1.5))
+            .flex_1()
+    }
+}
+
+/// A Rust component whose root is [`GpuViewHost`].
+#[derive(Default)]
+struct GpuViewHostWrapper;
+
+impl Component for GpuViewHostWrapper {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        GpuViewHost::element(NativeHostProps {})
+    }
+}
+
+/// A view holding [`NativeHostWrapper`].
+#[derive(Default)]
+struct NativeHostParent;
+
+impl Component for NativeHostParent {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(NativeHostWrapper::element(NativeHostProps {}))
+    }
+}
+
+/// A view holding [`GpuViewHostWrapper`].
+#[derive(Default)]
+struct GpuViewHostParent;
+
+impl Component for GpuViewHostParent {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(GpuViewHostWrapper::element(NativeHostProps {}))
+    }
+}
+
+/// The id of the view `pred` picks out of `items`, once.
+fn the_view(items: &[MountItem], what: &str, pred: impl Fn(&MountItem) -> bool) -> NodeId {
+    let ids: Vec<NodeId> = items
+        .iter()
+        .filter(|i| pred(i))
+        .filter_map(MountItem::view)
+        .collect();
+    let [id] = ids[..] else {
+        panic!("one {what}: {items:#?}");
+    };
+    id
+}
+
+/// A native component made by a component whose root is another component
+/// is named to the platform under the id its view was made with, not the
+/// nested component's other id for that node.
+#[test]
+fn a_native_component_under_a_component_root_is_named_by_its_view_id() {
+    let mut c = core();
+    c.mount_root(&Root::new::<NativeHostParent>(|| NativeHostProps {}));
+    let items = c.commit().unwrap().items;
+    let made = the_view(&items, "native view", |i| {
+        matches!(
+            i,
+            MountItem::Create {
+                kind: ViewKind::Native,
+                ..
+            }
+        )
+    });
+    let named = the_view(
+        &items,
+        "component name",
+        |i| matches!(i, MountItem::Component { name, .. } if &**name == "test.native"),
+    );
+    let props = the_view(&items, "component props", |i| {
+        matches!(i, MountItem::ComponentProps { props, .. }
+            if props.iter().any(|(k, _)| &**k == "items"))
+    });
+    assert_eq!(named, made, "{items:#?}");
+    assert_eq!(props, made, "{items:#?}");
+}
+
+/// A GPU view made by a component whose root is another component gets
+/// its renderer under the id its view was made with.
+#[test]
+fn a_gpu_view_under_a_component_root_gets_its_renderer_by_its_view_id() {
+    let mut c = core();
+    let source = crate::gpu::GpuSource::new(1_u8);
+    let mut registry = crate::element::Registry::new();
+    registry.gpu_renderer_source("test/scene", source.clone());
+    c.set_components(registry);
+    c.mount_root(&Root::new::<GpuViewHostParent>(|| NativeHostProps {}));
+    let items = c.commit().unwrap().items;
+    let gpu = the_view(
+        &items,
+        "renderer",
+        |i| matches!(i, MountItem::GpuView { source: Some(s), .. } if *s == source),
+    );
+    let props = the_view(&items, "GPU view props", |i| {
+        matches!(i, MountItem::ComponentProps { props, .. }
+            if props.iter().any(|(k, _)| &**k == "exposure"))
+    });
+    assert_eq!(gpu, props, "{items:#?}");
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, MountItem::Create { id, .. } if *id == gpu)),
+        "the renderer names a view that was made: {items:#?}"
+    );
 }
 
 /// A Rust component that binds a native component's prop.
@@ -6626,4 +6978,53 @@ fn an_elements_accessibility_value_follows_its_signals() {
     assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
     let batch = c.commit().unwrap();
     assert_eq!(value(&batch).map(|(_, v)| v), Some(Some(range(Some(0.0)))));
+}
+
+/// A selectable view's `context_menu` is unset by default (None keeps the
+/// platform's own menu), and set to `Some` replaces it, including an empty
+/// list (a menu with no items).
+#[test]
+fn context_menu_unset_keeps_the_system_menu_and_set_replaces_it() {
+    use crate::element::desktop::MenuItem;
+
+    #[derive(Default)]
+    struct Area;
+    #[derive(Clone, PartialEq, Props)]
+    struct AreaProps {
+        /// 0: never set, 1: None, 2: empty list, 3: one item.
+        mode: u32,
+    }
+    impl Component for Area {
+        type Props = AreaProps;
+        type Event = NoEvent;
+        fn view(props: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let view = view().selectable(true);
+            match props.mode {
+                1 => view.context_menu(None).child(text("Some words")),
+                2 => view.context_menu(Vec::new()).child(text("Some words")),
+                3 => view
+                    .context_menu(vec![MenuItem::new("Highlight")])
+                    .child(text("Some words")),
+                _ => view.child(text("Some words")),
+            }
+        }
+    }
+    let menus = |batch: &MountBatch| -> Vec<Option<usize>> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.selectable_view => {
+                    Some(props.context_menu.as_ref().map(|menu| menu.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    for (mode, expected) in [(0, None), (1, None), (2, Some(0)), (3, Some(1))] {
+        let mut c = core();
+        c.mount_root(&Root::new::<Area>(move || AreaProps { mode }));
+        assert_eq!(menus(&c.commit().unwrap()), vec![expected]);
+    }
 }

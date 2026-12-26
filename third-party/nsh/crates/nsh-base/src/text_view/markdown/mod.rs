@@ -20,7 +20,7 @@
 mod anchors;
 mod autolink;
 mod cjk;
-mod container;
+pub(crate) mod container;
 mod incremental;
 mod latex;
 mod mapped;
@@ -56,7 +56,10 @@ use super::{
     extension::{ConversionId, ParseContext, ReadChildren},
     html,
 };
-use crate::mdast_tree::{Mdast, plain_text};
+use crate::{
+    mdast_parse::to_mdast,
+    mdast_tree::{Mdast, plain_text},
+};
 
 /// How deep blocks and inline content are read: deeper content is text.
 const MAX_DEPTH: usize = 32;
@@ -327,6 +330,9 @@ thread_local! {
     static LONGEST_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many bytes `markdown-rs` parses read on this thread, in all.
     static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many texts were shown as their source ([`source_tree`]) on this
+    /// thread.
+    static SOURCES_SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
@@ -336,26 +342,46 @@ fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
         PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
     }
     let mdx = parser.options.mdx;
-    match markdown::to_mdast(text, &options(parser, first, mdx)) {
-        Ok(root) => root,
-        // Only MDX fails (JSX not closed yet, a stray `{`): the text is
-        // then read as Markdown.
-        Err(err) => {
-            log::debug!("TextView: MDX not read ({err}), read as Markdown");
-            markdown::to_mdast(text, &options(parser, first, false)).unwrap_or_else(|_| {
-                Node::Root(mdast::Root {
-                    children: vec![Node::Paragraph(mdast::Paragraph {
-                        children: vec![Node::Text(mdast::Text {
-                            value: text.to_owned(),
-                            position: None,
-                        })],
-                        position: None,
-                    })],
-                    position: None,
-                })
-            })
+    let read = to_mdast(text, &options(parser, first, mdx)).or_else(|error| {
+        if !mdx {
+            return Err(error);
         }
-    }
+        // JSX not closed yet or a stray `{`: the text is then read as
+        // Markdown.
+        log::debug!("TextView: MDX not read ({error}), read as Markdown");
+        to_mdast(text, &options(parser, first, false))
+    });
+    read.unwrap_or_else(|error| {
+        log::warn!("TextView: Markdown shown as its source: {error}");
+        source_tree(text)
+    })
+}
+
+/// `text` as one paragraph of it as it is.
+fn source_tree(text: &str) -> Node {
+    #[cfg(test)]
+    SOURCES_SHOWN.with(|shown| shown.set(shown.get() + 1));
+    let last = text.rfind('\n').map_or(0, |i| i + 1);
+    let position = Some(markdown::unist::Position::new(
+        1,
+        1,
+        0,
+        1 + text.bytes().filter(|&b| b == b'\n').count(),
+        1 + text.len() - last,
+        text.len(),
+    ));
+    let text = Node::Text(mdast::Text {
+        value: text.to_owned(),
+        position: position.clone(),
+    });
+    let paragraph = Node::Paragraph(mdast::Paragraph {
+        children: vec![text],
+        position: position.clone(),
+    });
+    Node::Root(mdast::Root {
+        children: vec![paragraph],
+        position,
+    })
 }
 
 /// `markdown-rs`'s options for `parser`'s.
@@ -1321,7 +1347,7 @@ impl<'a> Converter<'a> {
         // What follows the closing tag in its block.
         let before_close = out.len();
         out.extend(html::blocks(self.parser, &close_node.value));
-        if let Some(rows) = rows.as_deref_mut() {
+        if let Some(rows) = rows {
             let r = self.source.ranges(node_range(&nodes[close]));
             rows.resize(rows.len() + (out.len() - before_close), r);
         }

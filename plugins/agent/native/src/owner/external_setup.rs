@@ -145,4 +145,91 @@ impl Owner {
             state,
         })
     }
+
+    pub(crate) async fn external_acp_candidates(
+        &self,
+        probe: bool,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<maka_agent_api::external::ExternalAcpCandidates, String> {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut ticket = scope
+            .resources
+            .reserve()
+            .map_err(|error| error.to_string())?;
+        ticket.start();
+        let outcome = if probe {
+            self.verified_acp_candidates(cwd, scope.cancellation.clone())
+                .await
+        } else {
+            crate::executor::external::acp_candidates(cwd, scope.cancellation.clone())
+                .await
+                .map(|candidates| crate::executor::external::AcpProbeOutcome {
+                    candidates,
+                    ..Default::default()
+                })
+                .map_err(|error| error.to_string())
+        };
+        let cleanup_unconfirmed = match &outcome {
+            Ok(outcome) => outcome.cleanup_unconfirmed,
+            Err(_) => false,
+        };
+        let response = match outcome {
+            Ok(outcome) if outcome.cleanup_unconfirmed => {
+                Err("ACP candidate probe cleanup is unconfirmed".into())
+            }
+            Ok(mut outcome) => {
+                if let Some(error) = outcome.error {
+                    Err(error)
+                } else {
+                    crate::executor::external::mark_configured(
+                        &mut outcome.candidates,
+                        self.settings
+                            .external
+                            .iter()
+                            .flat_map(|configuration| configuration.acp_agents.values()),
+                    );
+                    Ok(maka_agent_api::external::ExternalAcpCandidates {
+                        candidates: outcome.candidates,
+                    })
+                }
+            }
+            Err(error) => Err(error),
+        };
+        ticket.complete(if cleanup_unconfirmed {
+            Err("ACP candidate probe cleanup is unconfirmed".into())
+        } else {
+            Ok(())
+        });
+        response
+    }
+
+    async fn verified_acp_candidates(
+        &self,
+        cwd: String,
+        cancellation: CancellationToken,
+    ) -> Result<crate::executor::external::AcpProbeOutcome, String> {
+        let waiter = {
+            let mut slot = self.acp_probe.lock().await;
+            let existing = slot.as_ref().and_then(|probe| {
+                crate::executor::external::AcpProbeWaiter::try_join(probe.clone())
+            });
+            if let Some(waiter) = existing {
+                waiter
+            } else {
+                let generation = self
+                    .acp_probe_next
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                let (probe, waiter) = crate::executor::external::start_acp_probe(
+                    &self.acp_probe,
+                    generation,
+                    cwd,
+                    self.stop.child_token(),
+                );
+                *slot = Some(probe);
+                waiter
+            }
+        };
+        waiter.wait(&cancellation).await
+    }
 }

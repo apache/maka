@@ -99,6 +99,7 @@ where
         frames: frames.clone(),
     };
     let engine = Engine::start(config, || ApproxTextEngine, sink).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx, frames)
 }
 
@@ -205,6 +206,376 @@ fn the_fonts_ui_sets_ship_are_registered_before_the_first_render() {
     until(&rx, "ready");
     // Only the font is read (images load where they show).
     assert_eq!(*read.lock().unwrap(), ["asset:/@app/fonts/Script.ttf"]);
+    assert_eq!(
+        *fonts.lock().unwrap(),
+        [b"asset:/@app/fonts/Script.ttf".to_vec()]
+    );
+}
+
+/// Assets backed by a local [`nsh_core::image::loader::AssetBase`], recording
+/// every `Assets::read` and `Assets::base` call.
+struct DirAssets {
+    base: nsh_core::image::loader::AssetBase,
+    base_calls: Arc<AtomicUsize>,
+    reads: Arc<Mutex<Vec<String>>>,
+    read_error: Option<&'static str>,
+}
+
+impl Assets for DirAssets {
+    fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+        self.reads.lock().unwrap().push(uri.to_owned());
+        if let Some(err) = self.read_error {
+            return Err(err.to_owned());
+        }
+        Ok(uri.as_bytes().to_vec())
+    }
+
+    fn base(&self) -> Option<nsh_core::image::loader::AssetBase> {
+        self.base_calls.fetch_add(1, Ordering::SeqCst);
+        Some(self.base.clone())
+    }
+}
+
+/// Records both file-backed and in-memory font registrations, returning
+/// `file_result` from `register_font_file`.
+struct FileFonts {
+    inner: ApproxTextEngine,
+    file_result: Result<bool, String>,
+    file_calls: Arc<AtomicUsize>,
+    files: Arc<Mutex<Vec<std::path::PathBuf>>>,
+    bytes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl TextEngine for FileFonts {
+    type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        self.inner.prepare(text)
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        self.inner.measure(prepared, max_width)
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        self.inner.layout(prepared, size)
+    }
+
+    fn register_font(&self, data: &[u8]) -> Result<(), String> {
+        self.bytes.lock().unwrap().push(data.to_vec());
+        Ok(())
+    }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        self.file_calls.fetch_add(1, Ordering::SeqCst);
+        let Some(path) = resolve() else {
+            return Ok(false);
+        };
+        self.files.lock().unwrap().push(path);
+        self.file_result.clone()
+    }
+}
+
+/// Temporary directory for font asset tests, removed on drop.
+struct FontDir(std::path::PathBuf);
+
+impl FontDir {
+    fn new(tag: &str) -> Self {
+        let dir =
+            crate::temporary_root().join(format!("nsh-font-file-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn with_script_font(tag: &str) -> (Self, std::path::PathBuf) {
+        let dir = Self::new(tag);
+        let font = dir.0.join("@app/fonts/Script.ttf");
+        std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+        std::fs::write(&font, b"fake-ttf").unwrap();
+        (dir, font)
+    }
+}
+
+impl Drop for FontDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn file_backed_font_registration_skips_reading_asset_bytes() {
+    let (dir, font_path) = FontDir::with_script_font("direct");
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let file_calls = Arc::new(AtomicUsize::new(0));
+    let files = Arc::new(Mutex::new(Vec::new()));
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let mut set = Registry::ui_set("app/native");
+    set.assets(FILES);
+    let config = EngineConfig {
+        assets: Some(Arc::new(DirAssets {
+            base: nsh_core::image::loader::AssetBase::Directory(dir.0.clone()),
+            base_calls: Arc::default(),
+            reads: reads.clone(),
+            read_error: None,
+        })),
+        ui_sets: vec![set],
+        ..config(App::Rust(Root::of::<Label>()))
+    };
+    let registered_file_calls = file_calls.clone();
+    let registered_files = files.clone();
+    let registered_bytes = bytes.clone();
+    let _engine = Engine::start(
+        config,
+        move || FileFonts {
+            inner: ApproxTextEngine,
+            file_result: Ok(true),
+            file_calls: registered_file_calls,
+            files: registered_files,
+            bytes: registered_bytes,
+        },
+        FrameSink {
+            batches: tx,
+            frames: Arc::default(),
+        },
+    )
+    .unwrap();
+    until(&rx, "ready");
+    assert_eq!(file_calls.load(Ordering::SeqCst), 1);
+    assert!(reads.lock().unwrap().is_empty(), "expected no Assets::read");
+    assert_eq!(*files.lock().unwrap(), [font_path]);
+    assert!(
+        bytes.lock().unwrap().is_empty(),
+        "expected no register_font"
+    );
+}
+
+#[test]
+fn file_backed_font_registration_falls_back_to_bytes_on_decline_or_error() {
+    for (tag, file_result) in [
+        ("decline", Ok(false)),
+        ("error", Err("unsupported".to_owned())),
+    ] {
+        let (dir, font_path) = FontDir::with_script_font(tag);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let file_calls = Arc::new(AtomicUsize::new(0));
+        let files = Arc::new(Mutex::new(Vec::new()));
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let mut set = Registry::ui_set("app/native");
+        set.assets(FILES);
+        let config = EngineConfig {
+            assets: Some(Arc::new(DirAssets {
+                base: nsh_core::image::loader::AssetBase::Directory(dir.0.clone()),
+                base_calls: Arc::default(),
+                reads: reads.clone(),
+                read_error: None,
+            })),
+            ui_sets: vec![set],
+            ..config(App::Rust(Root::of::<Label>()))
+        };
+        let registered_file_calls = file_calls.clone();
+        let registered_files = files.clone();
+        let registered_bytes = bytes.clone();
+        let _engine = Engine::start(
+            config,
+            move || FileFonts {
+                inner: ApproxTextEngine,
+                file_result,
+                file_calls: registered_file_calls,
+                files: registered_files,
+                bytes: registered_bytes,
+            },
+            FrameSink {
+                batches: tx,
+                frames: Arc::default(),
+            },
+        )
+        .unwrap();
+        until(&rx, "ready");
+        assert_eq!(file_calls.load(Ordering::SeqCst), 1, "{tag}");
+        assert_eq!(*files.lock().unwrap(), [font_path], "{tag}");
+        assert_eq!(
+            *reads.lock().unwrap(),
+            ["asset:/@app/fonts/Script.ttf"],
+            "{tag}"
+        );
+        assert_eq!(
+            *bytes.lock().unwrap(),
+            [b"asset:/@app/fonts/Script.ttf".to_vec()],
+            "{tag}"
+        );
+    }
+}
+
+#[test]
+fn extension_asset_fonts_skip_file_backed_registration() {
+    static EXT_FONTS: &[AssetFile] = &[
+        AssetFile {
+            uri: "asset:/ext/demo/Old.ttf",
+            source: None,
+            kind: AssetKind::Font,
+        },
+        AssetFile {
+            uri: "asset:/EXT/demo/Old.ttf",
+            source: None,
+            kind: AssetKind::Font,
+        },
+        AssetFile {
+            uri: "asset:/./ext/demo/Old.ttf",
+            source: None,
+            kind: AssetKind::Font,
+        },
+        AssetFile {
+            uri: "asset:/fonts/../ext/demo/Old.ttf",
+            source: None,
+            kind: AssetKind::Font,
+        },
+    ];
+
+    let root = FontDir::new("ext-confinement");
+    let active_ext_dir = root.0.join("active");
+    let old_launch_dir = root.0.join("old-launch");
+    let stale_font = old_launch_dir.join("ext/demo/Old.ttf");
+    std::fs::create_dir_all(&active_ext_dir).unwrap();
+    std::fs::create_dir_all(old_launch_dir.join("fonts")).unwrap();
+    std::fs::create_dir_all(stale_font.parent().unwrap()).unwrap();
+    std::fs::write(&stale_font, b"stale-launch-ttf").unwrap();
+
+    let base =
+        nsh_core::image::loader::AssetBase::Directories(vec![active_ext_dir, old_launch_dir]);
+    assert!(base.asset_file("asset:/ext/demo/Old.ttf").is_some());
+    assert!(base.asset_file("asset:/./ext/demo/Old.ttf").is_some());
+    assert!(
+        base.asset_file("asset:/fonts/../ext/demo/Old.ttf")
+            .is_some()
+    );
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let base_calls = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let file_calls = Arc::new(AtomicUsize::new(0));
+    let files = Arc::new(Mutex::new(Vec::new()));
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let mut set = Registry::ui_set("app/native");
+    set.assets(EXT_FONTS);
+    let config = EngineConfig {
+        assets: Some(Arc::new(DirAssets {
+            base,
+            base_calls: base_calls.clone(),
+            reads: reads.clone(),
+            read_error: Some("removed in active extension"),
+        })),
+        ui_sets: vec![set],
+        ..config(App::Rust(Root::of::<Label>()))
+    };
+    let registered_file_calls = file_calls.clone();
+    let registered_files = files.clone();
+    let registered_bytes = bytes.clone();
+    let _engine = Engine::start(
+        config,
+        move || FileFonts {
+            inner: ApproxTextEngine,
+            file_result: Ok(true),
+            file_calls: registered_file_calls,
+            files: registered_files,
+            bytes: registered_bytes,
+        },
+        FrameSink {
+            batches: tx,
+            frames: Arc::default(),
+        },
+    )
+    .unwrap();
+    until(&rx, "ready");
+    assert_eq!(
+        file_calls.load(Ordering::SeqCst),
+        0,
+        "extension asset URIs must not invoke register_font_file"
+    );
+    assert!(files.lock().unwrap().is_empty());
+    assert!(
+        bytes.lock().unwrap().is_empty(),
+        "stale launch-time font must not be registered"
+    );
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [
+            "asset:/ext/demo/Old.ttf",
+            "asset:/EXT/demo/Old.ttf",
+            "asset:/./ext/demo/Old.ttf",
+            "asset:/fonts/../ext/demo/Old.ttf",
+        ]
+    );
+    assert_eq!(
+        base_calls.load(Ordering::SeqCst),
+        1,
+        "only startup image context setup should query Assets::base()"
+    );
+}
+
+#[test]
+fn byte_only_text_engine_skips_asset_base_probes_for_fonts() {
+    let (dir, _font_path) = FontDir::with_script_font("byte-only");
+    let base = nsh_core::image::loader::AssetBase::Directory(dir.0.clone());
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let baseline_base_calls = Arc::new(AtomicUsize::new(0));
+    let _baseline = Engine::start(
+        EngineConfig {
+            assets: Some(Arc::new(DirAssets {
+                base: base.clone(),
+                base_calls: baseline_base_calls.clone(),
+                reads: Arc::default(),
+                read_error: None,
+            })),
+            ..config(App::Rust(Root::of::<Label>()))
+        },
+        || Fonts(ApproxTextEngine, Arc::default()),
+        FrameSink {
+            batches: tx,
+            frames: Arc::default(),
+        },
+    )
+    .unwrap();
+    until(&rx, "ready");
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let base_calls = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let fonts = Arc::new(Mutex::new(Vec::new()));
+    let mut set = Registry::ui_set("app/native");
+    set.assets(FILES);
+    let registered = fonts.clone();
+    let _engine = Engine::start(
+        EngineConfig {
+            assets: Some(Arc::new(DirAssets {
+                base,
+                base_calls: base_calls.clone(),
+                reads: reads.clone(),
+                read_error: None,
+            })),
+            ui_sets: vec![set],
+            ..config(App::Rust(Root::of::<Label>()))
+        },
+        move || Fonts(ApproxTextEngine, registered),
+        FrameSink {
+            batches: tx,
+            frames: Arc::default(),
+        },
+    )
+    .unwrap();
+    until(&rx, "ready");
+    assert_eq!(
+        base_calls.load(Ordering::SeqCst),
+        baseline_base_calls.load(Ordering::SeqCst),
+        "byte-only TextEngine must not call Assets::base() when registering fonts"
+    );
+    assert_eq!(*reads.lock().unwrap(), ["asset:/@app/fonts/Script.ttf"]);
     assert_eq!(
         *fonts.lock().unwrap(),
         [b"asset:/@app/fonts/Script.ttf".to_vec()]

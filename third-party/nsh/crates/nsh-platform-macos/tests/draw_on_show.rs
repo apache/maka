@@ -6,7 +6,7 @@
 //! AppKit views live on the main thread, so this test runs without
 //! libtest's harness, on the process's own. Its arguments pick the cases to
 //! run (`window`, `unhide`, `invisible`, `scaled`, `animated`, `sharp`,
-//! `nested`, `canvas`, `shared`, `shader_effect`, `grown`); none runs all.
+//! `nested`, `canvas`, `shared`, `shader_effect`, `grown`, `momentum_stop`); none runs all.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -28,11 +28,14 @@ mod macos {
         AppOptions, AppView,
         objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::AnyObject},
         objc2_app_kit::{
-            NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
-            NSGraphicsContext, NSView, NSWindow, NSWindowStyleMask,
+            NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSEvent,
+            NSEventModifierFlags, NSEventType, NSGraphicsContext, NSScreen, NSView, NSWindow,
+            NSWindowStyleMask,
         },
-        objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
+        objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString},
     };
+    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+    use objc2_quartz_core::{CALayer, CATransaction};
 
     /// The test sets it to change the text.
     static CHANGED: AtomicBool = AtomicBool::new(false);
@@ -444,10 +447,15 @@ mod macos {
         CHANGED.store(true, Ordering::SeqCst);
         until("the change", || value(&label).as_deref() == Some("Trades"));
         spin(0.2);
-        assert_eq!(picture(&label), before, "the text was drawn while hidden");
+        assert!(
+            !drawn(&label),
+            "stale hidden text drops its old picture and does not draw while hidden"
+        );
 
         root.setHidden(false);
-        until("the new text's drawing", || picture(&label) != before);
+        until("the new text's drawing", || {
+            drawn(&label) && picture(&label) != before
+        });
 
         app.stop();
         window.close();
@@ -487,11 +495,16 @@ mod macos {
         // The text beside, always shown, draws the change once it is mounted.
         until("the change", || picture(&beside) != beside_before);
         spin(0.2);
-        assert_eq!(picture(&label), before, "the text was drawn while hidden");
+        assert!(
+            !drawn(&label),
+            "stale hidden text drops its old picture and does not draw while hidden"
+        );
 
         INVISIBLE.store(false, Ordering::SeqCst);
         until("the view shown", || !page.isHidden());
-        until("the new text's drawing", || picture(&label) != before);
+        until("the new text's drawing", || {
+            drawn(&label) && picture(&label) != before
+        });
 
         app.stop();
         window.close();
@@ -679,6 +692,294 @@ mod macos {
         if runs("grown") {
             grown(mtm);
         }
+        if runs("momentum_stop") {
+            momentum_stop_window(mtm);
+        }
+    }
+
+    /// A scroll list with offscreen deferred rows and a hosted input below it.
+    #[component]
+    fn MomentumStop() -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(
+                scroll()
+                    .test_id("scroll")
+                    .w(px(360.0))
+                    .h(px(200.0))
+                    .child(view().children((0..40).map(|i| {
+                        text(format!("Row {i}"))
+                            .test_id(&format!("row-{i}"))
+                            .h(px(40.0))
+                            .into_element()
+                    }))),
+            )
+            .child(
+                nsh_base::input()
+                    .test_id("hosted-input")
+                    .w(px(360.0))
+                    .h(px(36.0))
+                    .default_value("Hello"),
+            )
+    }
+
+    /// Content layer of `view` (the delegated layer Core Animation paints text into).
+    fn content_layer(view: &NSView) -> Option<Retained<CALayer>> {
+        let layer = view.layer()?;
+        // SAFETY: `sublayers` returns an immutable array of owned sublayers on the main thread.
+        let sublayers = unsafe { layer.sublayers() }?;
+        sublayers
+            .iter()
+            .find(|l| l.delegate().is_some())
+            .map(|l| l.retain())
+    }
+
+    /// Whether `view`'s content layer already holds a painted backing store.
+    fn has_painted_contents(view: &NSView) -> bool {
+        content_layer(view).is_some_and(|layer| {
+            // SAFETY: reading `contents` on the main thread only checks non-null.
+            unsafe { layer.contents() }.is_some()
+        })
+    }
+
+    /// Visual vertical scroll offset of `scroll_view` (committed bounds origin
+    /// minus the transient `sublayerTransform` shift).
+    fn scroll_offset_y(scroll_view: &NSView) -> f64 {
+        let container = scroll_view
+            .subviews()
+            .firstObject()
+            .expect("scroll container subview");
+        let bounds_y = container.bounds().origin.y;
+        let shift_y = container.layer().map_or(0.0, |l| l.sublayerTransform().m42);
+        bounds_y - shift_y
+    }
+
+    /// A trackpad wheel event positioned at `(x, y)` in window coordinates (AppKit y-up).
+    fn wheel_event(
+        window: &NSWindow,
+        at: (f64, f64),
+        dy: i32,
+        phase: i64,
+        momentum: i64,
+        ts: f64,
+    ) -> Retained<NSEvent> {
+        let event =
+            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, -dy, 0, 0).unwrap();
+        let main_height = NSScreen::screens(MainThreadMarker::from(window))
+            .firstObject()
+            .map_or(0.0, |s| s.frame().size.height);
+        CGEvent::set_location(
+            Some(&event),
+            objc2_core_foundation::CGPoint::new(at.0, main_height - at.1),
+        );
+        if phase != 0 {
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::ScrollWheelEventScrollPhase,
+                phase,
+            );
+        }
+        if momentum != 0 {
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::ScrollWheelEventMomentumPhase,
+                momentum,
+            );
+        }
+        CGEvent::set_timestamp(Some(&event), (ts * 1e9) as u64);
+        NSEvent::eventWithCGEvent(&event).unwrap()
+    }
+
+    fn mouse_event(
+        window: &NSWindow,
+        kind: NSEventType,
+        at: NSPoint,
+        ts: f64,
+    ) -> Retained<NSEvent> {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            at,
+            NSEventModifierFlags::empty(),
+            ts,
+            window.windowNumber(),
+            None,
+            1,
+            1,
+            1.0,
+        )
+        .unwrap()
+    }
+
+    /// Stopping an in-flight momentum fling mid-frame via `mouseDown:` (both on
+    /// `ViewObj::pointer` and on a hosted `Input`) or via embedded scroll
+    /// forwarding (`forwards_scroll`) must run `revisit_if_moved` in the same
+    /// Core Animation commit so newly revealed deferred rows draw immediately
+    /// with zero blank frame.
+    fn momentum_stop_window(mtm: MainThreadMarker) {
+        #[derive(Clone, Copy)]
+        enum StopTrigger {
+            Pointer,
+            HostedPress,
+            EmbeddedForwardsScroll,
+        }
+
+        let run_case = |trigger: StopTrigger, label: &str| {
+            let window = window(mtm);
+            let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(360.0, 260.0));
+            window.setContentSize(bounds.size);
+            let app = AppView::new(
+                mtm,
+                AppOptions {
+                    size: (360, 260),
+                    ..AppOptions::default()
+                },
+            );
+            let root = app.view();
+            if matches!(trigger, StopTrigger::EmbeddedForwardsScroll) {
+                // Embed AppView inside a host view so `forwards_scroll` treats it as embedded.
+                let host = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+                root.setFrame(bounds);
+                host.addSubview(&root);
+                window.setContentView(Some(&host));
+            } else {
+                window.setContentView(Some(&root));
+            }
+            window.orderFrontRegardless();
+            app.load(Root::of::<MomentumStop>().into());
+            until("scroll mount", || find(&root, "scroll").is_some());
+            until("row-0 mount", || find(&root, "row-0").is_some());
+            until("row-9 mount", || find(&root, "row-9").is_some());
+            until("hosted-input mount", || {
+                find(&root, "hosted-input").is_some()
+            });
+            let scroll_view = find(&root, "scroll").expect("scroll view");
+            let row0 = find(&root, "row-0").expect("row 0");
+            until("initial visible row", || drawn(&row0));
+            spin(0.15);
+
+            // Rows below the 200 pt viewport must start deferred (unpainted).
+            for i in 6..10 {
+                let row = find(&root, &format!("row-{i}")).expect("offscreen row");
+                assert!(
+                    !has_painted_contents(&row),
+                    "{label}: row-{i} must start deferred without painted contents"
+                );
+            }
+
+            // Pick NSH's root view over the scroll area (y_flipped=100 -> y_appkit=160).
+            let scroll_pt = (180.0, 160.0);
+            let content = window.contentView().expect("content view");
+            let hit_at = |pt: NSPoint| -> Retained<NSView> {
+                // SAFETY: superview point for hitTest:.
+                let outer = unsafe { content.superview() };
+                let p = outer.map_or(pt, |o| o.convertPoint_fromView(pt, None));
+                content.hitTest(p).expect("hit view")
+            };
+            let nsh_root = hit_at(NSPoint::new(scroll_pt.0, scroll_pt.1));
+
+            // Start a trackpad flick whose gesture timestamps lie just in the
+            // past so `momentum_begin` anchors `start = now(surface)` rather
+            // than in the future; 5 x 12 pt = 60 pt at 1.0 pt/ms, then 35 ms
+            // of coast adds ~34 pt (~94 pt total, squarely revealing row-6).
+            let mut ts = NSProcessInfo::processInfo().systemUptime() - 0.120;
+            nsh_root.scrollWheel(&wheel_event(&window, scroll_pt, 0, 1, 0, ts));
+            for _ in 0..5 {
+                ts += 0.012;
+                nsh_root.scrollWheel(&wheel_event(&window, scroll_pt, 12, 2, 0, ts));
+            }
+            ts += 0.012;
+            nsh_root.scrollWheel(&wheel_event(&window, scroll_pt, 0, 4, 0, ts));
+            ts += 0.012;
+            nsh_root.scrollWheel(&wheel_event(&window, scroll_pt, 10, 0, 1, ts));
+
+            // Let real time elapse while Phase::Coast is active with no display-link
+            // tick in between, so momentum_end sees t > 0 and advances past the
+            // 60 pt gesture settle into coasting motion.
+            std::thread::sleep(Duration::from_millis(35));
+            let offset_before = scroll_offset_y(&scroll_view);
+
+            let click_ts = NSProcessInfo::processInfo().systemUptime();
+            match trigger {
+                StopTrigger::Pointer => {
+                    let pt = NSPoint::new(scroll_pt.0, scroll_pt.1);
+                    nsh_root.mouseDown(&mouse_event(
+                        &window,
+                        NSEventType::LeftMouseDown,
+                        pt,
+                        click_ts,
+                    ));
+                }
+                StopTrigger::HostedPress => {
+                    // Click the hosted Input (y_flipped=218 -> y_appkit=42). Pre-queue
+                    // LeftMouseUp so AppKit's modal editor tracking returns immediately
+                    // without pumping extra frames.
+                    let input_view = find(&root, "hosted-input").expect("hosted input");
+                    let pt = input_view.convertPoint_toView(NSPoint::new(40.0, 18.0), None);
+                    let target = hit_at(pt);
+                    assert!(
+                        target != nsh_root && target.isDescendantOf(&input_view),
+                        "{label}: click point must hit a hosted AppKit subview under hosted-input"
+                    );
+                    let app_ns = NSApplication::sharedApplication(mtm);
+                    app_ns.postEvent_atStart(
+                        &mouse_event(&window, NSEventType::LeftMouseUp, pt, click_ts + 0.001),
+                        false,
+                    );
+                    window.sendEvent(&mouse_event(
+                        &window,
+                        NSEventType::LeftMouseDown,
+                        pt,
+                        click_ts,
+                    ));
+                }
+                StopTrigger::EmbeddedForwardsScroll => {
+                    // Begin a new scroll gesture over the non-scrollable strip below
+                    // hosted-input (y_flipped=248 -> y_appkit=12) so `forwards_scroll`
+                    // stops momentum and forwards the event to the host superview.
+                    let non_scroll_pt = (180.0, 12.0);
+                    nsh_root.scrollWheel(&wheel_event(&window, non_scroll_pt, 0, 1, 0, click_ts));
+                }
+            }
+
+            // Flush the exact Core Animation commit for that input event
+            // without running any subsequent display-link frame.
+            CATransaction::flush();
+
+            let offset_after = scroll_offset_y(&scroll_view);
+            assert!(
+                offset_after > offset_before + 75.0,
+                "{label}: stopping coasting momentum must advance past the 60 pt gesture settle via t > 0 coast (before={offset_before}, after={offset_after})"
+            );
+
+            // Pick a previously offscreen row (6..=9) now fully inside [offset_after, offset_after + 200].
+            let check_idx = (6..10)
+                .find(|&i| {
+                    let top = (i * 40) as f64;
+                    top >= offset_after && top + 40.0 <= offset_after + 200.0
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label}: expected a mounted deferred row in 6..10 inside viewport {offset_after}..{}",
+                        offset_after + 200.0
+                    )
+                });
+            let revealed = find(&root, &format!("row-{check_idx}")).expect("revealed row");
+            assert!(
+                has_painted_contents(&revealed),
+                "{label}: row-{check_idx} revealed by momentum stop must paint in the same CA commit (offset={offset_after})"
+            );
+
+            app.stop();
+            window.close();
+        };
+
+        run_case(StopTrigger::Pointer, "pointer");
+        run_case(StopTrigger::HostedPress, "hosted_press");
+        run_case(
+            StopTrigger::EmbeddedForwardsScroll,
+            "embedded_forwards_scroll",
+        );
+        println!("draw_on_show: momentum_stop: ok");
     }
 
     /// A host grows the view after the first mount (a row sized to a
@@ -893,7 +1194,7 @@ mod macos {
             let mut bright = 0usize;
             for y in 0..h {
                 let row = &data[y * stride..y * stride + w * 4];
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     if px[3] > 0 && (px[0] > 30 || px[1] > 30 || px[2] > 30) {
                         bright += 1;
                     }

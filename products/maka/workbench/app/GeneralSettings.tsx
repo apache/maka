@@ -25,6 +25,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
+  BotChoiceAutoExpire,
   LanguagePreference,
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
@@ -70,8 +71,9 @@ import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { ProfileAvatar } from './ProfileAvatar';
 import { Icon } from './Icon';
 import {
-  cardRaisedActiveStyle,
-  cardRaisedHoverStyle,
+  settingsControlActiveStyle,
+  settingsControlHoverStyle,
+  settingsControlSurfaceStyle,
   SettingsBody,
   SettingsButton,
   SettingsDiscard,
@@ -81,19 +83,18 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSelect,
+  SettingsStepper,
   SettingsSwitch,
   SettingsTextArea,
 } from './SettingsPage';
 import {
   Button,
-  bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
   dropdownMotionProps,
   floatingStyle,
   fontWeights,
-  IconButton,
   interactiveTransition,
   lineWidth,
   menuRowHoverStyle,
@@ -292,6 +293,28 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                 }
               />
             </SettingsAnchor>
+            <SettingsAnchor id="auto-dismiss-pending-choices">
+              <SettingsSelect
+                label={tr('Auto-dismiss pending choices')}
+                description={tr(
+                  'Automatically close unanswered Baka choice cards after this period without waking Baka.',
+                )}
+                value={facts()?.botChoiceAutoExpire ?? 'off'}
+                disabled={owner.disabled()}
+                choices={[
+                  { value: 'off', title: tr('Off') },
+                  { value: '24h', title: tr('24 hours') },
+                  { value: '3d', title: tr('3 days') },
+                  { value: '7d', title: tr('7 days') },
+                ]}
+                change={(value) =>
+                  owner.botChoiceAutoExpire({
+                    request: owner.action(),
+                    value: value as BotChoiceAutoExpire,
+                  })
+                }
+              />
+            </SettingsAnchor>
             <SettingsAnchor id="automatic-shell-titles">
               <SettingsSwitch
                 label={tr('Automatic shell titles')}
@@ -428,8 +451,35 @@ function PreferenceEditor(props: {
             }
           />
           <If when={shellEditor()?.preference === 'git_bash'}>
+            <Each of={shellEditor()?.basis.gitBashCandidates ?? []} key={(path) => path}>
+              {(path) => (
+                <SettingsRow
+                  label={tr('Detected Git Bash')}
+                  description={path()}
+                  trailing={
+                    <SettingsButton
+                      label={tr('Use')}
+                      accessibilityLabel={tr('Use {path}', { path: path() })}
+                      tone="quiet"
+                      disabled={owner.disabled()}
+                      onPress={() =>
+                        owner.useGitBashCandidate({
+                          request: owner.action(),
+                          executable: path(),
+                        })
+                      }
+                    />
+                  }
+                />
+              )}
+            </Each>
             <SettingsInput
               label={tr('Git Bash executable')}
+              description={
+                (shellEditor()?.basis.gitBashCandidates ?? []).length === 0
+                  ? tr('Not detected automatically. Enter the path to bash.exe.')
+                  : undefined
+              }
               value={shellEditor()?.executable ?? ''}
               change={(text) =>
                 owner.editShell({ request: owner.action(), change: { executable: text } })
@@ -481,7 +531,7 @@ function PreferenceEditor(props: {
                     hoverStyle={menuRowHoverStyle()}
                   >
                     <ProfileAvatar name={name()} avatar={item().avatar} size={24} />
-                    <Text style={{ ...bodyTextStyle, color: C.text, flex: 1 }}>
+                    <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                       {tr(item().label)}
                     </Text>
                     <If when={item().avatar === avatar()}>
@@ -616,17 +666,18 @@ function TimePartSelect(props: {
         <View
           style={{
             ...interactiveTransition(),
+            ...settingsControlSurfaceStyle(),
             minHeight: terminal ? 16 : 28,
+            ...(terminal ? {} : { height: 28 }),
             paddingLeft: terminal ? 0 : 10,
-            paddingRight: terminal ? 0 : 6,
+            paddingRight: terminal ? 0 : 8,
             borderRadius: terminal ? radius(8) : radius(PILL),
-            backgroundColor: terminal ? undefined : C.cardRaised,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 4,
           }}
-          hoverStyle={cardRaisedHoverStyle()}
-          activeStyle={cardRaisedActiveStyle()}
+          hoverStyle={settingsControlHoverStyle()}
+          activeStyle={settingsControlActiveStyle()}
           focusVisibleStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
@@ -1020,67 +1071,29 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void; openTra
         />
       </SettingsAnchor>
       <SettingsAnchor id="text-size">
-        <SettingsRow
+        <SettingsStepper
           label={tr('Text size')}
-          trailing={
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <IconButton
-                label={tr('Smaller text')}
-                icon="minus"
-                disabled={appearance.fontSize() <= minTextSize}
-                onPress={() => appearance.stepTextSize(-1)}
-              />
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  minWidth: 24,
-                  textAlign: 'center',
-                  color: C.text,
-                  fontVariant: ['tabular-nums'],
-                }}
-              >
-                {String(appearance.fontSize())}
-              </Text>
-              <IconButton
-                label={tr('Larger text')}
-                icon="plus"
-                disabled={appearance.fontSize() >= maxTextSize}
-                onPress={() => appearance.stepTextSize(1)}
-              />
-            </View>
-          }
+          value={String(appearance.fontSize())}
+          valueWidth={26}
+          decrementLabel={tr('Smaller text')}
+          incrementLabel={tr('Larger text')}
+          decrementDisabled={appearance.fontSize() <= minTextSize}
+          incrementDisabled={appearance.fontSize() >= maxTextSize}
+          onDecrement={() => appearance.stepTextSize(-1)}
+          onIncrement={() => appearance.stepTextSize(1)}
         />
       </SettingsAnchor>
       <SettingsAnchor id="text-weight">
-        <SettingsRow
+        <SettingsStepper
           label={tr('Text weight')}
-          trailing={
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <IconButton
-                label={tr('Lighter text')}
-                icon="minus"
-                disabled={appearance.fontWeight() <= minFontWeight}
-                onPress={() => appearance.stepFontWeight(-1)}
-              />
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  minWidth: 32,
-                  textAlign: 'center',
-                  color: C.text,
-                  fontVariant: ['tabular-nums'],
-                }}
-              >
-                {String(appearance.fontWeight())}
-              </Text>
-              <IconButton
-                label={tr('Bolder text')}
-                icon="plus"
-                disabled={appearance.fontWeight() >= maxFontWeight}
-                onPress={() => appearance.stepFontWeight(1)}
-              />
-            </View>
-          }
+          value={String(appearance.fontWeight())}
+          valueWidth={32}
+          decrementLabel={tr('Lighter text')}
+          incrementLabel={tr('Bolder text')}
+          decrementDisabled={appearance.fontWeight() <= minFontWeight}
+          incrementDisabled={appearance.fontWeight() >= maxFontWeight}
+          onDecrement={() => appearance.stepFontWeight(-1)}
+          onIncrement={() => appearance.stepFontWeight(1)}
         />
       </SettingsAnchor>
       <SettingsAnchor id="chat-line-spacing">

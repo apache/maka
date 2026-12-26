@@ -70,6 +70,8 @@ pub(crate) struct Attrs {
     pub(crate) transparent: bool,
     pub(crate) backdrop: Backdrop,
     pub(crate) shadow: bool,
+    /// It shows in screen captures and recordings.
+    pub(crate) capture: bool,
     pub(crate) progress: Option<WindowProgress>,
 }
 
@@ -99,6 +101,7 @@ impl Default for Attrs {
             transparent: false,
             backdrop: Backdrop::None,
             shadow: true,
+            capture: true,
             progress: None,
         };
         attrs.merge(&WindowAttributes::for_kind(WindowKind::Normal));
@@ -144,6 +147,7 @@ impl Attrs {
             transparent,
             backdrop,
             shadow,
+            capture,
             progress
         );
         if let Some(pointer) = diff.pointer_events {
@@ -679,6 +683,22 @@ pub(crate) fn shown(hwnd: HWND) {
     }
 }
 
+/// Leaves `hwnd` out of screen captures and recordings (`capture: false`)
+/// or puts it back: `WDA_EXCLUDEFROMCAPTURE`, which Windows 10 2004 and
+/// later have; on earlier versions the call fails and the window still
+/// shows in captures.
+fn set_capture(hwnd: HWND, capture: bool) {
+    let affinity = if capture {
+        WDA_NONE
+    } else {
+        WDA_EXCLUDEFROMCAPTURE
+    };
+    // SAFETY: a plain call on a live top-level window of this process.
+    if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, affinity) } {
+        log::debug!("window: `capture: {capture}` is not supported here: {e}");
+    }
+}
+
 /// The taskbar made the window's button (again): its progress shows on it.
 pub(crate) fn button_created(hwnd: HWND) {
     shown(hwnd);
@@ -750,12 +770,7 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
         }
     }
     let backdrop = system_backdrop(after.backdrop);
-    if changed(&|b| {
-        system_backdrop(b.backdrop) != backdrop
-            || b.shadow != after.shadow
-            || b.frameless() != after.frameless()
-    }) && (before.is_some() || backdrop != Backdrop::None || after.frameless())
-    {
+    if material_changed(before.as_ref(), &after) {
         set_material(hwnd, &after);
         // The background a composed window clears to follows its backdrop
         // ([`crate::surface::Surface::transparent`]).
@@ -772,6 +787,10 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
     }
     if changed(&|b| b.closable != after.closable) {
         set_closable(hwnd, after.closable);
+    }
+    if changed(&|b| b.capture != after.capture) && (before.is_some() || !after.capture) {
+        set_capture(hwnd, after.capture);
+        crate::popup::capture_changed(surface, hwnd);
     }
     if changed(&|b| b.closable != after.closable || b.minimizable != after.minimizable) {
         crate::window::invalidate(hwnd);
@@ -929,6 +948,18 @@ fn set_tab(hwnd: HWND, show: bool) {
 fn bare_when_zoomed(attrs: &Attrs) -> bool {
     attrs.frameless()
         || (attrs.hidden_title_bar() && system_backdrop(attrs.backdrop) != Backdrop::None)
+}
+
+/// Whether [`set_material`] runs: at open always, so a window with no
+/// backdrop gets `DWMSBT_NONE` rather than the system's `AUTO`, which
+/// tints a native title bar with the wallpaper (#7085); later only when
+/// the backdrop, shadow or frame changed.
+fn material_changed(before: Option<&Attrs>, after: &Attrs) -> bool {
+    before.is_none_or(|b| {
+        system_backdrop(b.backdrop) != system_backdrop(after.backdrop)
+            || b.shadow != after.shadow
+            || b.frameless() != after.frameless()
+    })
 }
 
 /// The system backdrop (Windows 11 22H2's Mica and Acrylic; nothing
@@ -1309,7 +1340,7 @@ fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
         SWP_NOZORDER | SWP_NOACTIVATE
     };
     // SAFETY: a plain call on a live window.
-    let _ = unsafe {
+    let resized = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -1320,6 +1351,9 @@ fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
             flags,
         )
     };
+    if resized.is_ok() && crate::window::held_placement(hwnd).is_some() {
+        crate::window::hold_placement(hwnd, crate::window_state::state(hwnd).map(|s| s.placement));
+    }
 }
 
 /// Flashes the window's taskbar button: until the user comes to it when
@@ -1352,6 +1386,30 @@ mod tests {
     };
 
     use super::*;
+
+    /// `capture: false` leaves the window out of screen captures
+    /// (`WDA_EXCLUDEFROMCAPTURE`) and `true` puts it back (#7141).
+    #[test]
+    fn capture_sets_the_display_affinity() {
+        let surface = Surface::new(Default::default());
+        let hwnd = crate::window::create(&surface, "NSH #7141", (240, 160), None, false).unwrap();
+        let affinity = || {
+            let mut value = 0u32;
+            // SAFETY: a plain query on the test's own window.
+            unsafe { GetWindowDisplayAffinity(hwnd, &mut value) }.unwrap();
+            value
+        };
+        let mut diff = WindowAttributes::default();
+        diff.capture = Some(false);
+        apply(&surface, hwnd, &diff);
+        assert!(!crate::window::shell(hwnd).unwrap().attrs().capture);
+        assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
+        diff.capture = Some(true);
+        apply(&surface, hwnd, &diff);
+        assert_eq!(affinity(), WDA_NONE.0);
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
 
     /// A frameless window that cannot be resized keeps DWM's shadow,
     /// corners and border (#6329): a frame style, yet all client area and
@@ -1565,6 +1623,20 @@ mod tests {
             WS_POPUP.0 | WS_SYSMENU.0 | WS_VISIBLE.0 | WS_MAXIMIZE.0 | WS_DISABLED.0
         );
         assert_eq!(ex, WS_EX_TOOLWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0);
+    }
+
+    #[test]
+    fn the_material_is_applied_at_open_even_with_no_backdrop() {
+        let attrs = Attrs::of_kind(WindowKind::Normal);
+        assert_eq!(attrs.backdrop, Backdrop::None);
+        assert!(material_changed(None, &attrs), "#7085: DWMSBT_NONE at open");
+        assert!(!material_changed(Some(&attrs), &attrs));
+        let mut mica = attrs;
+        mica.backdrop = Backdrop::Window;
+        assert_eq!(
+            material_changed(Some(&attrs), &mica),
+            system_backdrop(Backdrop::Window) != Backdrop::None
+        );
     }
 
     #[test]

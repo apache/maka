@@ -188,6 +188,7 @@ fn start(bundle: Bundle, loads: bool) -> (Engine, Receiver<MountBatch>, Receiver
         loads,
     };
     let engine = Engine::start(config(bundle), || ApproxTextEngine, sink).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx, requests)
 }
 

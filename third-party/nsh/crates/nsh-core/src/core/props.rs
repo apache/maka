@@ -169,53 +169,76 @@ impl<M: TextEngine> Core<M> {
         signal.update(change);
     }
 
+    /// `icon` as the app may load it; one it may not is dropped.
+    fn check_menu_icon(&mut self, icon: &mut Option<crate::ImageSource>) {
+        self.check_icon("the menu icon", icon);
+    }
+
+    /// `icon`, which messages call `what`, as the app may load it; one it
+    /// may not is dropped.
+    fn check_icon(&mut self, what: &str, icon: &mut Option<crate::ImageSource>) {
+        let Some(source) = icon else { return };
+        match self.media_source(&source.uri) {
+            Some(Some(url)) => source.uri = url,
+            Some(None) => {}
+            None => {
+                let message = media_not_granted(what, &source.uri, self.base_url.as_deref());
+                *icon = None;
+                self.deny(message);
+            }
+        }
+    }
+
+    /// `notification`'s icon as the platform loads it: what the check
+    /// granted, the file for the screen's density. One the app may not load
+    /// is dropped, and the notification shows without it.
+    pub(super) fn resolve_notification_icon(
+        &mut self,
+        notification: &mut crate::notifications::Notification,
+    ) {
+        if !self.access.is_unrestricted() {
+            self.check_icon("the notification's icon", &mut notification.icon);
+        }
+        let ratio = self.pixel_ratio();
+        if let Some(icon) = &mut notification.icon {
+            *icon = icon.resolved(ratio);
+        }
+    }
+
+    /// [`Self::check_menu_icon`] for every item of a menu and its submenus.
+    fn check_item_icons(&mut self, items: &mut [crate::desktop::MenuItem]) {
+        use crate::desktop::MenuItem;
+        for item in items {
+            match item {
+                MenuItem::Action(action) => self.check_menu_icon(&mut action.icon),
+                MenuItem::Submenu { items, icon, .. } => {
+                    self.check_menu_icon(icon);
+                    self.check_item_icons(items);
+                }
+                MenuItem::Separator => {}
+            }
+        }
+    }
+
     pub(super) fn check_menu_icons(&mut self, desktop: &mut crate::desktop::DesktopCommand) {
-        use crate::{
-            ImageSource,
-            desktop::{DesktopCommand, MenuItem},
-        };
+        use crate::desktop::{DesktopCommand, MenuItem};
         if self.access.is_unrestricted() {
             return;
         }
-        let mut check = |icon: &mut Option<ImageSource>| {
-            let Some(source) = icon else { return };
-            match self.media_source(&source.uri) {
-                Some(Some(url)) => source.uri = url,
-                Some(None) => {}
-                None => {
-                    let message =
-                        media_not_granted("the menu icon", &source.uri, self.base_url.as_deref());
-                    *icon = None;
-                    self.deny(message);
-                }
-            }
-        };
-        fn each(items: &mut [MenuItem], check: &mut impl FnMut(&mut Option<ImageSource>)) {
-            for item in items {
-                match item {
-                    MenuItem::Action(action) => check(&mut action.icon),
-                    MenuItem::Submenu { items, icon, .. } => {
-                        check(icon);
-                        each(items, check);
-                    }
-                    MenuItem::Separator => {}
-                }
-            }
-        }
-        let checked = |items: &Arc<[MenuItem]>, check: &mut dyn FnMut(&mut Option<ImageSource>)| {
+        let mut checked = |items: &Arc<[MenuItem]>| {
             let mut items = items.to_vec();
-            each(&mut items, &mut |icon| check(icon));
+            self.check_item_icons(&mut items);
             Arc::<[MenuItem]>::from(items)
         };
         match desktop {
             DesktopCommand::SetMenu(Some(items))
             | DesktopCommand::SetDockMenu(Some(items))
             | DesktopCommand::PopupMenu { items, .. } => {
-                *items = checked(items, &mut check);
+                *items = checked(items);
             }
             DesktopCommand::SetTray(Some(tray)) => {
-                check(&mut tray.icon);
-                tray.menu = checked(&tray.menu, &mut check);
+                tray.menu = checked(&tray.menu);
+                self.check_menu_icon(&mut tray.icon);
             }
             _ => {}
         }
@@ -247,11 +270,13 @@ impl<M: TextEngine> Core<M> {
         let (id, kind) = (node.id, node.kind);
         // With `webview.runtimeOrigin`, a URL `webview.hosts` does not
         // grant waits for the web view's `allowOrigin`, which may come
-        // after it in this render: it is checked when the props go out.
+        // after it in this render: it is checked when the props go out. So
+        // does one of an app's own scheme, for the web view's `url_scheme`.
         if kind == Kind::WebView
-            && self.access.allows_runtime_origin()
             && let Some(url) = web_url(&prop)
             && !url.is_empty()
+            && (self.access.allows_runtime_origin()
+                || (self.access.allows_webviews() && self.serves_url_schemes() && app_scheme(url)))
             && !self.access.allows_webview_with(url, self.web_origin(key))
         {
             self.web_unchecked.insert((key, id));
@@ -281,10 +306,19 @@ impl<M: TextEngine> Core<M> {
                     Prop::Source(Some(source))
                 }
                 None => {
-                    refuse_media(self, "the image", &source.uri);
+                    let what = if kind == Kind::Video {
+                        "the video"
+                    } else {
+                        "the image"
+                    };
+                    refuse_media(self, what, &source.uri);
                     Prop::Source(None)
                 }
             },
+            Prop::ContextMenu(Some(mut items)) => {
+                self.check_item_icons(&mut items);
+                Prop::ContextMenu(Some(items))
+            }
             Prop::Image(ImageProp::Placeholder(Some(mut source))) => {
                 match self.media_source(&source.uri) {
                     Some(granted) => {
@@ -412,15 +446,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether the web view `key` serves the scheme of `url`
+    /// (`WebView::url_scheme`): the app may open its pages without a
+    /// `webview.hosts` entry.
+    pub(super) fn serves_web_url(&self, key: Key, url: &str) -> bool {
+        match self.nodes[key as usize].rare().control.as_deref() {
+            Some(NativeProps::WebView(p)) => {
+                self.serves_url_schemes() && serves(&self.access, &p.url_schemes, url)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the platform's web views serve URL schemes: Android's and
+    /// the browser's do not, so a page of one is refused here rather than
+    /// handed to an engine that cannot load it.
+    fn serves_url_schemes(&self) -> bool {
+        !matches!(
+            self.components.environment.os,
+            crate::platform::Os::Android | crate::platform::Os::Web
+        )
+    }
+
     /// Checks the URLs of web view `key` that waited for its `allowOrigin`
-    /// ([`Self::web_unchecked`]) as its props go out: what neither
-    /// `webview.hosts` nor its origin grants is refused as a prop would be
-    /// (`onError` with `ERR_ACCESS_DENIED`, and nothing loaded).
+    /// and URL schemes ([`Self::web_unchecked`]) as its props go out: what
+    /// none of `webview.hosts`, its origin and its schemes grants is
+    /// refused as a prop would be (`onError` with `ERR_ACCESS_DENIED`, and
+    /// nothing loaded).
     pub(super) fn settle_web_urls(&mut self, key: Key) {
         let id = self.nodes[key as usize].id;
         if !self.web_unchecked.remove(&(key, id)) {
             return;
         }
+        let served = self.serves_url_schemes();
         let access = &self.access;
         let Some(NativeProps::WebView(p)) = self.nodes[key as usize]
             .rare
@@ -430,8 +488,12 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let origin = p.allow_origin.clone();
-        let refuses =
-            |url: &str| !url.is_empty() && !access.allows_webview_with(url, origin.as_ref());
+        let schemes = p.url_schemes.clone();
+        let refuses = |url: &str| {
+            !url.is_empty()
+                && !access.allows_webview_with(url, origin.as_ref())
+                && !(served && serves(access, &schemes, url))
+        };
         let mut messages = Vec::new();
         // `src`, also while `html` shows instead: clearing `html` loads it.
         let src = p.src.take_if(|url| refuses(url));
@@ -1180,7 +1242,7 @@ impl<M: TextEngine> Core<M> {
         if transition && state.value != state.shown {
             let before = std::mem::replace(&mut state.shown, state.value.clone());
             let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
-            let now = std::time::Instant::now();
+            let now = crate::time::Instant::now();
             let running = state
                 .run
                 .take()
@@ -1259,12 +1321,12 @@ impl<M: TextEngine> Core<M> {
                 if source.is_none() {
                     log::warn!(target: "js", "no GPU renderer is registered as `{name}`; the view draws nothing");
                 }
-                self.set_gpu_source(key, id, source);
+                self.set_gpu_source(key, source);
                 return Ok(());
             }
             Prop::GpuRenderer(source) => {
                 if self.nodes[key as usize].kind == Kind::GpuView {
-                    self.set_gpu_source(key, id, source);
+                    self.set_gpu_source(key, source);
                 } else {
                     log::warn!("a GPU renderer on node {id}, which is no GPU view");
                 }
@@ -1360,6 +1422,16 @@ impl<M: TextEngine> Core<M> {
             prop => prop,
         };
         let prop = self.check_prop(key, prop);
+        // After the check: a refused source never reaches a file.
+        #[cfg(not(target_arch = "wasm32"))]
+        let prop = if self.nodes[key as usize].kind == Kind::Video {
+            match self.video_source(key, prop) {
+                Some(prop) => prop,
+                None => return Ok(()),
+            }
+        } else {
+            prop
+        };
         if let Prop::ShaderSource(_)
         | Prop::Shader(_)
         | Prop::Uniforms(_)
@@ -1586,10 +1658,17 @@ impl<M: TextEngine> Core<M> {
                     }
                     if scroll.behavior.zooms() != zoomed {
                         self.scrollbars_pending.push(key);
+                        self.sticky_changed = true;
+                        if node.list.is_some() || !scroll.dependents.is_empty() {
+                            self.sticky_views.push(key);
+                        }
                     }
                     // Its content extent is measured another way
-                    // (`scroll_extent`): laid out again to report it.
-                    if centers_content(&scroll.behavior) != centered
+                    // (`scroll_extent`): laid out again to report it. Right
+                    // to left, short content of a view that can zoom lies
+                    // elsewhere (`Core::frame_geometry`).
+                    let moved = scroll.behavior.zooms() != zoomed && scroll.horizontal && node.rtl;
+                    if (centers_content(&scroll.behavior) != centered || moved)
                         && let Some(layout) = node.layout
                     {
                         self.layout.mark_dirty(layout);
@@ -1818,6 +1897,28 @@ impl<M: TextEngine> Core<M> {
                 if props.context_menu_trigger != value {
                     props.context_menu_trigger = value;
                     flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::CanvasFontSize(base) => {
+                if node.kind == Kind::Canvas {
+                    let next = (base.0.is_finite() && base.0 > 0.0).then_some(base);
+                    let was = node.rare().canvas_font_size;
+                    if was != next {
+                        node.set_rare(next, |r| &mut r.canvas_font_size);
+                        if next.is_some() && was.is_none() {
+                            self.font_sized_readers += 1;
+                        } else if next.is_none() && was.is_some() {
+                            self.font_sized_readers -= 1;
+                        }
+                        if next.is_some() {
+                            self.font_sized_pending.push(key);
+                        }
+                        if let Some(drawing) = self.nodes[key as usize].rare().drawing.clone()
+                            && self.sync_canvas_natural_size(key, &drawing)
+                        {
+                            flags |= dirty::CANVAS;
+                        }
+                    }
                 }
             }
             Prop::PinchValue(value) => {
@@ -2196,12 +2297,25 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
-            Prop::SelectionMenu(items) => {
-                let items: std::sync::Arc<[crate::desktop::MenuItem]> =
-                    crate::desktop::MenuItem::selection_menu(&items).into();
+            Prop::ContextMenu(menu) => {
+                let menu = menu.map(|items| crate::desktop::MenuItem::context_menu(&items).into());
                 let props = node.props.get_or_insert_default();
-                if props.selection_menu != items {
-                    props.selection_menu = items;
+                if props.context_menu != menu {
+                    props.context_menu = menu;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::SelectionDocument(document) => {
+                let props = node.props.get_or_insert_default();
+                if props.selection_document != document {
+                    props.selection_document = document;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::DocumentLine(line) => {
+                let props = node.props.get_or_insert_default();
+                if props.document_line != line {
+                    props.document_line = line;
                     flags |= dirty::VIEW_PROPS;
                 }
             }
@@ -2282,7 +2396,7 @@ impl<M: TextEngine> Core<M> {
             Prop::Screen(ScreenProp::Animation(a)) if node.kind == Kind::Modal => {
                 if let Some(root) = node.root.as_mut() {
                     root.modal.animation = match a {
-                        ScreenAnimation::Default => ModalAnimation::Slide,
+                        ScreenAnimation::Default | ScreenAnimation::Slide => ModalAnimation::Slide,
                         ScreenAnimation::Fade | ScreenAnimation::Shared => ModalAnimation::Fade,
                         ScreenAnimation::None => ModalAnimation::None,
                     };
@@ -2399,6 +2513,7 @@ impl<M: TextEngine> Core<M> {
                         ModalProp::DefaultDetent(v) => c.default_detent = v,
                         ModalProp::Grabber(v) => c.grabber = v,
                         ModalProp::LargestUndimmedDetent(v) => c.largest_undimmed_detent = v,
+                        ModalProp::Closing(v) => c.closing = v,
                         // The core's alone: no platform reads it.
                         ModalProp::AutoFocus(v) => {
                             root.keeps_focus = !v;
@@ -2542,6 +2657,9 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Component(name) => {
+                // `id` may be another name of the node (a nested
+                // component's host): the platform knows it by its own.
+                let id = node.id;
                 let created = node.created;
                 if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut())
                 {

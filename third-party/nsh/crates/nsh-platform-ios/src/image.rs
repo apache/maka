@@ -17,11 +17,14 @@
 
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
-    ImageData, NodeId,
+    ImageData, ImageSource, NodeId, ResizeMode,
     geometry::{Points, Size},
     image::{CacheHeaders, DiskCache, Fetched, Lookup},
 };
-use nsh_platform_apple::image_source::{self, source_size};
+use nsh_platform_apple::{
+    image_source::{self, source_size},
+    notifications::{ICON_PIXELS, IconLoaded},
+};
 use objc2::{
     AnyThread, DefinedClass, Message, define_class, msg_send, rc::Retained, runtime::ProtocolObject,
 };
@@ -59,9 +62,28 @@ pub(crate) struct DecodedImage {
     pub(crate) image: Retained<UIImage>,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// Its own size (an SVG's in points: what it lays out at), whatever size
+    /// it was decoded at; `object-fit: none` and `scale-down` fit this.
+    natural: nsh_core::image::Natural,
     cost: usize,
     /// Whether re-decoding at a larger pixel limit can produce sharper pixels.
     pub(crate) can_sharpen: bool,
+}
+
+impl DecodedImage {
+    /// Its natural size in points for `objectFit`: `source`'s declared size,
+    /// else an SVG's points or a bitmap's source pixels over its file name's
+    /// density (never over the screen scale). Matches macOS.
+    pub(crate) fn natural_points(&self, source: Option<&ImageSource>) -> (f32, f32) {
+        if let Some(size) = source.and_then(|s| s.size).filter(|s| {
+            s.width.0.is_finite() && s.height.0.is_finite() && s.width.0 > 0.0 && s.height.0 > 0.0
+        }) {
+            return (size.width.0, size.height.0);
+        }
+        let density = source.map_or(1.0, |s| nsh_core::image::loader::density(&s.uri));
+        let points = self.natural.points(density);
+        (points.width.0, points.height.0)
+    }
 }
 
 define_class!(
@@ -240,6 +262,7 @@ impl ImageCaches {
             image: UIImage::new(),
             width: 1,
             height: 1,
+            natural: nsh_core::image::Natural::Pixels(1, 1),
             cost: 4,
             can_sharpen: false,
         };
@@ -775,6 +798,64 @@ impl ImageLoader {
     }
 }
 
+/// The icons of the notifications waiting for them
+/// ([`nsh_core::notifications::Notification::icon`]): the root waits for
+/// them in the loader, as for an offscreen canvas's images.
+#[derive(Default)]
+pub(crate) struct NotificationIcons {
+    /// Each waits for the image of a cache key.
+    waiting: Vec<(String, IconLoaded)>,
+}
+
+impl NotificationIcons {
+    /// Loads `source` for a notification; `done` runs on the main thread,
+    /// before this returns when it is in memory.
+    pub(crate) fn load(
+        &mut self,
+        loader: &mut ImageLoader,
+        source: &ImageSource,
+        scale: f64,
+        done: IconLoaded,
+    ) {
+        let look = Look::default();
+        let request = loader.request(
+            nsh_core::ROOT_ID,
+            &source.uri,
+            source.data.as_ref(),
+            ICON_PIXELS,
+            None,
+            scale,
+            look,
+        );
+        match request {
+            Request::Ready(decoded) => done(first_frame(&decoded)),
+            Request::Pending => {
+                let key = ImageLoader::key(&source.uri, ICON_PIXELS, None, look);
+                self.waiting.push((key, done));
+            }
+        }
+    }
+
+    /// The image of cache key `key` finished loading, or failed.
+    pub(crate) fn image_loaded(&mut self, key: &str, result: &Result<DecodedImage, String>) {
+        for (_, done) in self.waiting.extract_if(.., |(waits, _)| waits == key) {
+            done(result.as_ref().map_err(Clone::clone).and_then(first_frame));
+        }
+    }
+}
+
+/// The bitmap of `decoded`; an animation's first frame.
+fn first_frame(decoded: &DecodedImage) -> Result<CFRetained<CGImage>, String> {
+    // SAFETY: plain getters of an immutable image.
+    let image = unsafe {
+        let first = decoded.image.images().and_then(|i| i.firstObject());
+        first.as_ref().unwrap_or(&decoded.image).CGImage()
+    };
+    image
+        .map(Into::into)
+        .ok_or_else(|| "the image has no bitmap".to_owned())
+}
+
 /// `data`'s bytes as an `NSData`, not copied: the `NSData` keeps `data`
 /// alive until it is deallocated.
 fn ns_data(data: &ImageData) -> Retained<NSData> {
@@ -834,7 +915,7 @@ pub(crate) struct Look {
 }
 
 /// How to decode: the longer side in pixels (0: natural), the pixel size
-/// of a `cover` view, the screen scale, the blur radius in pixels, a color
+/// of a view the image fills ([`fills`]), the screen scale, the blur radius in pixels, a color
 /// matrix.
 #[derive(Clone, Copy)]
 struct Decoding {
@@ -1125,6 +1206,7 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
     let scale = (raster.width as f64 / raster.size.width.0 as f64).max(d.scale);
     let (width, height) = svg_size(raster.size);
     let (max_w, max_h) = svg_max_raster(raster.size);
+    let natural = nsh_core::image::Natural::Vector(raster.size);
     Some(DecodedImage {
         cost: frame_cost(&image),
         can_sharpen: d.max_pixels > 0 && (raster.width < max_w || raster.height < max_h),
@@ -1135,6 +1217,7 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
         ),
         width,
         height,
+        natural,
     })
 }
 
@@ -1161,6 +1244,7 @@ fn decode_pixels(data: &ImageData, d: Decoding) -> Option<DecodedImage> {
         ),
         width,
         height,
+        natural: nsh_core::image::Natural::Pixels(width, height),
     })
 }
 
@@ -1222,16 +1306,30 @@ fn svg_max_raster(size: nsh_core::Size<nsh_core::Points>) -> (u32, u32) {
     (side((w * s).floor()), side((h * s).floor()))
 }
 
+/// Whether an image shown by `mode` fills both sides of its view, whatever
+/// its shape: it is then decoded large enough for both ([`decode_side`]).
+pub(crate) fn fills(mode: ResizeMode) -> bool {
+    matches!(mode, ResizeMode::Cover | ResizeMode::Stretch)
+}
+
+/// Whether zooming in on `source` decodes it again for its zoomed size: its
+/// bytes are in memory, in the app or on the device. One from the network
+/// keeps its pixels, a pinch being no reason to download it again.
+pub(crate) fn zooms_in(source: &ImageSource) -> bool {
+    let scheme = source.uri.get(..4);
+    source.data.is_some() || !scheme.is_some_and(|s| s.eq_ignore_ascii_case("http"))
+}
+
 /// Requests the unzoomed view's pixel size at the effective screen scale.
 pub(crate) fn display_pixels(side: f64, display_scale: f64, zoom: f64) -> u32 {
     ((side * display_scale * zoom.max(1.0)).ceil() as u32).min(MAX_THUMBNAIL_SIDE)
 }
 
 /// The longer side to decode an image of `width` × `height` pixels at, for
-/// a view `long` pixels on its longer side. A `cover` view of that pixel
-/// size shows the image scaled until it fills both sides, so an image of
-/// another shape than the view (a tall screenshot in a wide card) needs a
-/// longer side past the view's to stay sharp. [`thumbnail_limit`] still
+/// a view `long` pixels on its longer side. A `cover` or `fill` view of that
+/// pixel size (`cover`) shows the image scaled until it fills both sides, so
+/// an image of another shape than the view (a tall screenshot in a wide
+/// card) needs a longer side past the view's to stay sharp. [`thumbnail_limit`] still
 /// bounds it by the image's own size and the decoded byte budget.
 fn decode_side(long: u32, cover: Option<(u32, u32)>, (width, height): (u32, u32)) -> u32 {
     let Some((view_width, view_height)) = cover.filter(|_| long > 0 && width > 0 && height > 0)
@@ -1401,6 +1499,7 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
             image,
             width,
             height,
+            natural: nsh_core::image::Natural::Pixels(width, height),
             cost,
             can_sharpen,
         };
@@ -1735,6 +1834,29 @@ mod tests {
         assert!(decoded.cost <= DECODED_BYTES);
     }
 
+    /// A zoom decodes again what needs no download.
+    #[test]
+    fn a_zoom_decodes_local_images_again() {
+        let source = |uri: &str| {
+            let mut source = ImageSource::default();
+            source.uri = uri.into();
+            source
+        };
+        for uri in ["asset:/a.png", "file:///a.png", "/var/a.png"] {
+            assert!(zooms_in(&source(uri)), "{uri}");
+        }
+        for uri in [
+            "https://a.com/a.png",
+            "http://a.com/a.png",
+            "HTTPS://a.com/a.png",
+        ] {
+            assert!(!zooms_in(&source(uri)), "{uri}");
+        }
+        assert!(zooms_in(
+            &source("data:image/gif;base64,R0lGODlhAQABAAAAACw=").inline()
+        ));
+    }
+
     /// A tall screenshot covering a wide card is decoded wide enough to fill
     /// the card's width, not to the card's longer side (which left it a few
     /// pixels wide and enlarged several times); other modes keep the
@@ -1756,6 +1878,15 @@ mod tests {
         );
         assert_eq!(decode_side(468, Some((468, 300)), (0, 0)), 468);
         assert_eq!(decode_side(0, Some((468, 300)), (780, 5064)), 0);
+        // `fill` stretches an image to both sides as `cover` crops it to.
+        let filling = [ResizeMode::Cover, ResizeMode::Stretch];
+        assert!(filling.into_iter().all(fills));
+        let fitting = [
+            ResizeMode::Contain,
+            ResizeMode::Center,
+            ResizeMode::ScaleDown,
+        ];
+        assert!(!fitting.into_iter().any(fills));
 
         let tall = encode(&solid_frame(780, 5064, 1.0), ImageFormat::Png).unwrap();
         let tall = CFData::from_bytes(&tall);
@@ -2209,5 +2340,157 @@ mod tests {
         // Active B2 completion still settles normally.
         assert_eq!(loader.finish(id2, &key, &Ok(decoded)), Some(vec![1]));
         assert!(!loader.inflight.contains_key(&key));
+    }
+
+    fn source_at(uri: &str, size: Option<(f32, f32)>) -> ImageSource {
+        ImageSource {
+            uri: uri.into(),
+            size: size.map(|(w, h)| Size::new(Points(w), Points(h))),
+            scales: Default::default(),
+            data: None,
+        }
+    }
+
+    fn assert_rect(frame: objc2_core_foundation::CGRect, x: f32, y: f32, w: f32, h: f32) {
+        let (fx, fy, fw, fh) = (
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        );
+        assert!(
+            (fx - x as CGFloat).abs() < 0.05
+                && (fy - y as CGFloat).abs() < 0.05
+                && (fw - w as CGFloat).abs() < 0.05
+                && (fh - h as CGFloat).abs() < 0.05,
+            "expected rect ({x}, {y}, {w}, {h}), got ({fx}, {fy}, {fw}, {fh})"
+        );
+    }
+
+    #[test]
+    fn object_fit_none_and_scale_down_use_source_points_on_a_3x_screen() {
+        use nsh_core::{
+            Color, ImageRendering, ObjectPosition, ViewStyle, canvas::render::ImageFormat,
+        };
+        use nsh_platform_apple::canvas_image::encode;
+        use objc2::{MainThreadMarker, MainThreadOnly};
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_ui_kit::UIView;
+
+        use crate::decor::{Decor, Kind};
+
+        // SAFETY: views and layers in this test belong to this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let icon_src = source_at("asset:/icon.png", None);
+
+        // 60x40 source pixels on a 3x screen: natural size is 60x40 points,
+        // not 20x13.33.
+        let small_png = encode(&solid_frame(60, 40, 1.0), ImageFormat::Png).unwrap();
+        let small = decode(&CFData::from_bytes(&small_png), decoding(0, 3.0)).unwrap();
+        let natural = small.natural_points(Some(&icon_src));
+        assert_eq!(natural, (60.0, 40.0));
+
+        let view = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 150.0)),
+        );
+        let mut decor = Decor::for_image();
+        decor.apply(
+            &view,
+            Kind::Image,
+            &ViewStyle::default(),
+            Color::TRANSPARENT,
+            mtm,
+        );
+        for mode in [ResizeMode::Center, ResizeMode::ScaleDown] {
+            decor.set_fit(mode, ObjectPosition::CENTER, ImageRendering::Auto);
+            decor.set_image(Some((&small.image, natural)), 0.0);
+            assert_rect(decor.picture_frame(), 70.0, 55.0, 60.0, 40.0);
+        }
+        let top_left = ObjectPosition::parse("left top").unwrap();
+        decor.set_fit(ResizeMode::Center, top_left, ImageRendering::Auto);
+        assert_rect(decor.picture_frame(), 0.0, 0.0, 60.0, 40.0);
+
+        // A 600x400 source downsampled to 300 px for a 200x150 point box still
+        // fits its 600x400 point natural size: scale-down contains it to
+        // 200 x 133.33, not the decoded raster's 100 x 66.67 points.
+        let big_png = encode(&solid_frame(600, 400, 0.5), ImageFormat::Png).unwrap();
+        let big = decode(&CFData::from_bytes(&big_png), decoding(300, 3.0)).unwrap();
+        assert_eq!((big.width, big.height), (600, 400));
+        assert_eq!(CGImage::width(Some(&cg(&big))), 300);
+        let big_src = source_at("https://example.com/big.png", None);
+        decor.set_fit(
+            ResizeMode::ScaleDown,
+            ObjectPosition::CENTER,
+            ImageRendering::Auto,
+        );
+        decor.set_image(Some((&big.image, big.natural_points(Some(&big_src)))), 0.0);
+        assert_rect(
+            decor.picture_frame(),
+            0.0,
+            (150.0 - 400.0 / 3.0) as f32 / 2.0,
+            200.0,
+            400.0 / 3.0,
+        );
+    }
+
+    #[test]
+    fn natural_points_honor_declared_size_density_suffix_and_rgba() {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::encode;
+
+        // @3x / @2x siblings without declared dimensions divide by file density.
+        let at3x_png = encode(&solid_frame(180, 120, 1.0), ImageFormat::Png).unwrap();
+        let at3x = decode(&CFData::from_bytes(&at3x_png), decoding(0, 3.0)).unwrap();
+        assert_eq!(
+            at3x.natural_points(Some(&source_at("asset:/icon@3x.png", None))),
+            (60.0, 40.0)
+        );
+        assert_eq!(
+            at3x.natural_points(Some(&source_at("asset:/icon@3x.png", Some((60.0, 40.0))))),
+            (60.0, 40.0)
+        );
+        // A declared point size wins over file-name density too.
+        assert_eq!(
+            at3x.natural_points(Some(&source_at("asset:/icon@3x.png", Some((30.0, 20.0))))),
+            (30.0, 20.0)
+        );
+        // Invalid declared size falls back to the variant's own points.
+        assert_eq!(
+            at3x.natural_points(Some(&source_at("asset:/icon@3x.png", Some((0.0, 40.0))))),
+            (60.0, 40.0)
+        );
+
+        let at2x_png = encode(&solid_frame(120, 80, 1.0), ImageFormat::Png).unwrap();
+        let at2x = decode(&CFData::from_bytes(&at2x_png), decoding(0, 3.0)).unwrap();
+        assert_eq!(
+            at2x.natural_points(Some(&source_at("asset:/icon@2x.png", None))),
+            (60.0, 40.0)
+        );
+
+        // In-memory RGBA PNG bytes lay out one point per pixel unless `size` is set.
+        let rgba = nsh_core::image::rgba_png(30, 20, &vec![255u8; 30 * 20 * 4]);
+        let pixels = decode(&CFData::from_bytes(&rgba), decoding(0, 3.0)).unwrap();
+        assert_eq!(
+            pixels.natural_points(Some(&source_at("data:image/png;nsh-key=abc", None))),
+            (30.0, 20.0)
+        );
+        assert_eq!(
+            pixels.natural_points(Some(&source_at(
+                "data:image/png;nsh-key=abc",
+                Some((15.0, 10.0))
+            ))),
+            (15.0, 10.0)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "svg")]
+    fn natural_points_of_svg_uses_its_intrinsic_points() {
+        let logo = decode(&CFData::from_bytes(LOGO), decoding(144, 3.0)).unwrap();
+        assert_eq!(
+            logo.natural_points(Some(&source_at("asset:/logo.svg", None))),
+            (48.0, 24.0)
+        );
     }
 }

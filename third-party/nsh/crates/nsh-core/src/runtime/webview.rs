@@ -10,8 +10,8 @@ pub(crate) struct WebView;
 #[module]
 impl WebView {
     /// Resolves with whether a web view's ref gives its page trusted input
-    /// here (`sendInput`): the platform delivers it (macOS) and the app's
-    /// capabilities grant `webview.input` (`"webview": { "input": true }`
+    /// here (`sendInput`): the platform delivers it (macOS, Windows, Android)
+    /// and the app's capabilities grant `webview.input` (`"webview": { "input": true }`
     /// in nsh.json, also when it declares none). Where it resolves
     /// `false`, `sendInput` does nothing.
     pub(crate) fn input_available() -> Later<bool> {

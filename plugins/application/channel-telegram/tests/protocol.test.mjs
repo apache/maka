@@ -269,7 +269,7 @@ test('decodeGetUpdatesResponse enforces chatScope, idempotent externalMessageId,
     externalMessageId: 'u100:m10',
     text: 'Hello DM',
     hasAttachments: false,
-    replyTarget: { kind: 'telegram', chatId: '1001' },
+    replyTarget: { kind: 'telegram', chatId: '1001', chatType: 'private', messageId: 10 },
   });
 
   // private_and_mentions admits DM, @mention in group, and reply-to-bot in forum topic.
@@ -285,6 +285,8 @@ test('decodeGetUpdatesResponse enforces chatScope, idempotent externalMessageId,
   assert.deepEqual(mentionBatch.messages[1].replyTarget, {
     kind: 'telegram',
     chatId: '-100555',
+    chatType: 'supergroup',
+    messageId: 11,
     replyToMessageId: 11,
   });
   assert.equal(mentionBatch.messages[2].conversationId, '-100999:topic:77');
@@ -300,6 +302,8 @@ test('decodeGetUpdatesResponse enforces chatScope, idempotent externalMessageId,
   assert.deepEqual(mentionBatch.messages[2].replyTarget, {
     kind: 'telegram',
     chatId: '-100999',
+    chatType: 'supergroup',
+    messageId: 13,
     replyToMessageId: 13,
     messageThreadId: 77,
   });
@@ -404,4 +408,26 @@ test('buildSendMessageBody uses plain text by default without parse_mode', () =>
   assert.equal(body.allow_sending_without_reply, true);
   assert.equal(body.message_thread_id, 77);
   assert.equal('parse_mode' in body, false);
+});
+
+test('buildSetMessageReactionBody encodes 👀 add and [] clear payloads', () => {
+  const target = protocol.parseReplyTarget({
+    kind: 'telegram',
+    chatId: '1001',
+    chatType: 'private',
+    messageId: 42,
+  });
+  assert.deepEqual(
+    protocol.buildSetMessageReactionBody(target, 42, protocol.TELEGRAM_ACK_REACTION_EMOJI),
+    {
+      chat_id: '1001',
+      message_id: 42,
+      reaction: [{ type: 'emoji', emoji: '👀' }],
+    },
+  );
+  assert.deepEqual(protocol.buildSetMessageReactionBody(target, 42, null), {
+    chat_id: '1001',
+    message_id: 42,
+    reaction: [],
+  });
 });

@@ -18,11 +18,12 @@
  */
 
 import { ComposerInput, type ComposerInputRef, type ComposerInputState } from 'maka/host';
-import { cleanup, effect, keymap, signal, untracked, View } from 'nsh';
+import { cleanup, computed, effect, keymap, signal, Text, untracked, View } from 'nsh';
 import type { CaretEvent, StyleProp, TextStyle } from 'nsh';
 import type { ComposerEditor, EditorKeyOptions } from './ComposerEditor';
 import type { ComposerPaste } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { materialSymbols } from './materialSymbols';
+import { bindHoldDictationTarget, isHoldDictationListeningEnabled } from './holdDictation';
+import { Icon } from './Icon';
 import { C, inputTextStyle, isTouchIdiom } from './ui';
 
 type Selection = { start: number; end: number };
@@ -76,11 +77,13 @@ export function RichInput(props: Props) {
   const native = signal<ComposerInputRef | null>(null);
   const status = signal<ComposerInputState | null>(null);
   const composition = signal(false);
+  const liveSelection = signal<Selection>({ start: 0, end: 0 });
   const valueCount = signal(0);
   const height = signal(inputTextStyle.lineHeight);
   let alive = true;
   let frame: ReturnType<typeof requestAnimationFrame> | undefined;
   const focused = signal(false);
+  let focusEpoch = 0;
   const captureKeys = signal<{ key: string; fallback: boolean }[]>([]);
   const bindings = new Map<object, Binding>();
   const keymapBindings = new Map<object, Binding>();
@@ -145,6 +148,7 @@ export function RichInput(props: Props) {
       (state) => {
         if (current && alive) {
           status.set(state);
+          liveSelection.set(state.selection);
           caretMoved();
         }
       },
@@ -209,6 +213,48 @@ export function RichInput(props: Props) {
     const cap = styleMaxHeight(props.style);
     return cap !== undefined ? Math.min(height(), cap) : height();
   };
+  type RichHoldSnapshot = {
+    expectedText: string;
+    expectedSelection: Selection;
+    focusEpoch: number;
+  };
+  const holdEnabled = () => !props.readonly && isHoldDictationListeningEnabled();
+  const hold = bindHoldDictationTarget(
+    {
+      readonly: () => props.readonly,
+      composing: () => Boolean(composition() || status()?.composing),
+      scrollable: () => true,
+      selection: () => liveSelection(),
+      captureSnapshot: (): RichHoldSnapshot => ({
+        expectedText: props.value,
+        expectedSelection: { ...liveSelection() },
+        focusEpoch,
+      }),
+      async insertText(text, rawSnapshot) {
+        const node = native();
+        const snap = rawSnapshot as RichHoldSnapshot | null;
+        if (
+          !node ||
+          !snap ||
+          !focused() ||
+          focusEpoch !== snap.focusEpoch ||
+          props.readonly ||
+          composition() ||
+          status()?.composing
+        ) {
+          return false;
+        }
+        return node.replaceRange({
+          expectedText: snap.expectedText,
+          expectedSelection: snap.expectedSelection,
+          start: snap.expectedSelection.start,
+          end: snap.expectedSelection.end,
+          text,
+        });
+      },
+    },
+    holdEnabled,
+  );
   return (
     <View
       style={[
@@ -220,7 +266,15 @@ export function RichInput(props: Props) {
       onFileDrop={props.onFileDrop}
       onFileDragEnter={props.onFileDragEnter}
       onFileDragLeave={props.onFileDragLeave}
-      onLayout={caretMoved}
+      onLayout={(event) => {
+        hold.onLayout(event);
+        caretMoved();
+      }}
+      onTouchStartCapture={holdEnabled() ? hold.onTouchStartCapture : undefined}
+      onTouchMoveCapture={holdEnabled() ? hold.onTouchMoveCapture : undefined}
+      onTouchEndCapture={holdEnabled() ? hold.onTouchEndCapture : undefined}
+      onTouchCancelCapture={holdEnabled() ? hold.onTouchCancelCapture : undefined}
+      onKeyDown={holdEnabled() ? (event) => hold.onKeyPress(event.key) : undefined}
     >
       <ComposerInput
         ref={(node) => native.set(node)}
@@ -231,13 +285,38 @@ export function RichInput(props: Props) {
         sourceOffset={props.sourceOffset ?? 0}
         valueCount={valueCount()}
         readOnly={props.readonly}
-        openSessionReferences={props.onOpenSessionReference !== undefined}
         pasteFiles={props.onPaste !== undefined}
-        onOpenSessionReference={props.onOpenSessionReference}
         placeholder={props.placeholder}
-        tokenColor={C.accentText}
-        tokenBackgroundColor={`${C.accent}20`}
-        tokenIcon={materialSymbols.menu_book.outline}
+        linkColor={C.accentText}
+        renderReference={({ name, session }) => {
+          const open = computed(() => {
+            const handler = props.onOpenSessionReference;
+            return session && props.readonly && handler ? () => handler(session) : undefined;
+          });
+          return (
+            <View
+              role={open() ? 'link' : undefined}
+              accessibilityLabel={open() ? name : undefined}
+              onPress={open()}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                verticalAlign: 'text-bottom',
+                gap: 4,
+                paddingHorizontal: props.readonly ? 0 : 4,
+                borderRadius: 4,
+                backgroundColor: props.readonly ? 'transparent' : `${C.accent}20`,
+                cursor: open() ? 'pointer' : undefined,
+                pointerEvents: open() ? 'auto' : 'none',
+              }}
+            >
+              <If when={!session}>
+                <Icon name="book" size={13} color={C.accentText} />
+              </If>
+              <Text style={{ color: C.accentText, lineHeight: 16 }}>{name}</Text>
+            </View>
+          );
+        }}
         captureKeys={captureKeys()}
         styles={{
           root: { ...inputTextStyle, color: C.text },
@@ -256,17 +335,22 @@ export function RichInput(props: Props) {
           caretMoved();
         }}
         onChange={(event) => {
+          hold.onKeyPress('change');
           valueCount.set(event.count);
           props.onChange?.({ value: event.value });
           caretMoved();
         }}
         onSelectionChange={(event) => {
+          liveSelection.set(event);
           props.onSelectionChange?.(event);
           caretMoved();
         }}
         onCompositionChange={({ composing }) => composition.set(composing)}
         onSubmit={props.onSubmit}
-        onKey={key}
+        onKey={(event) => {
+          hold.onKeyPress(event.key);
+          key(event);
+        }}
         onPasteFiles={props.onPaste}
         onFocus={() => {
           focused.set(true);
@@ -274,6 +358,8 @@ export function RichInput(props: Props) {
         }}
         onBlur={() => {
           focused.set(false);
+          focusEpoch += 1;
+          hold.onBlur();
           props.onBlur?.();
         }}
       />

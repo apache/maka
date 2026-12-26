@@ -420,7 +420,6 @@ export function Chat() {
         <If when={reasoning()}>
           <View style={{ gap: 8 }}>
             <Press
-              scale={0.98}
               onPress={() => {
                 if (live()) return;
                 LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
@@ -501,8 +500,11 @@ export function Chat() {
    * the list centers as a block and its notes keep their lines. */
   const listWidth = titleColumn + 16 + Math.max(...featured.map((f) => f.note.length)) * 8;
 
+  // Centered while it fits; in a short window it scrolls, rather than reach
+  // under the header and the suggestions.
   const empty = (
-    <View style={{ ...column, flex: 1, justifyContent: "center", paddingHorizontal: 16, paddingVertical: 24, gap: 24 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ flexGrow: 1, justifyContent: "center" }}>
+    <View style={{ ...column, paddingHorizontal: 16, paddingVertical: 24, gap: 24 }}>
         <Appear>
           <View style={{ alignItems: "center", gap: 12 }}>
             <IconTile name="spark" tint={colors.accent} size={56} />
@@ -541,10 +543,12 @@ export function Chat() {
               const s = scenarios.find((x) => x.id === f().id)!;
               return (
                 <View style={{ width: "47%", flexGrow: 1 }}>
-                  <Appear index={i() + 1}>
-                    <Press onPress={() => play(s.id)} accessibilityLabel={s.chip}>
+                  <Appear index={i() + 1} flex>
+                    <Press onPress={() => play(s.id)} accessibilityLabel={s.chip} style={{ flexGrow: 1 }}>
                       <View
                         style={{
+                          // As tall as its neighbor, whose title may take two lines.
+                          flexGrow: 1,
                           minHeight: 104,
                           padding: 12,
                           gap: 8,
@@ -556,7 +560,7 @@ export function Chat() {
                           borderColor: colors.border,
                         }}
                       >
-                        <Icon name={f().icon} size={18} tint={colors.accent} />
+                        <Icon name={f().icon} size={18} tint={colors.muted} />
                         <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>{s.chip}</Text>
                         <Text style={{ fontSize: 12, color: colors.muted }}>{f().note}</Text>
                       </View>
@@ -568,6 +572,7 @@ export function Chat() {
           </Each>
         </View>
     </View>
+    </Scroll>
   );
 
   const chips = [...scenarios.map((s) => ({ id: s.id, label: s.chip })), { id: "history", label: "Load a long conversation" }];
@@ -743,19 +748,21 @@ export function Chat() {
           </View>
         </View>
 
-        {/* Suggestions while the conversation is empty (a terminal lists
-            them in the empty state instead, one per row). */}
-        <If when={!messages().length && !terminal}>
+        {/* While the conversation is empty, the suggestions its cards do not
+            show (the desktop layout lists them all beside it, a terminal in
+            the empty state, one per row). */}
+        <If when={!messages().length && !wide && !terminal}>
           <Scroll horizontal scrollbar={false} keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}>
             <View style={{ flexDirection: "row", gap: 8, paddingHorizontal: 16, paddingVertical: 8 }}>
-              <Each of={chips}>
+              <Each of={chips.filter((c) => !featured.some((f) => f.id === c.id))}>
                 {(chip) => (
                   <Press onPress={() => play(chip().id)} hitSlop={4} accessibilityLabel={chip().label}>
                     <View
                       style={{
                         height: 36,
                         paddingHorizontal: 14,
-                        borderRadius: 18,
+                        borderRadius: radius.inset,
+                        borderCurve: "continuous",
                         justifyContent: "center",
                         ...finish.pill,
                         borderWidth: 1,
@@ -835,7 +842,7 @@ export function Chat() {
                   </View>
                 }
               >
-                <Press onPress={stop} scale={0.9} accessibilityLabel="Stop generating">
+                <Press onPress={stop} accessibilityLabel="Stop generating">
                   <View style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: colors.light, ...finish.light }}>
                     <Glyph name="stop" size={16} tint={colors.onLight} />
                   </View>
@@ -888,8 +895,8 @@ export function Chat() {
             <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>New chat</Text>
           </View>
         </Press>
-        <Text style={{ fontSize: 11, fontWeight: "600", color: colors.faint, letterSpacing: 0.6, paddingHorizontal: 12, paddingTop: 18, paddingBottom: 6 }}>
-          CONVERSATIONS
+        <Text style={{ fontSize: 12, fontWeight: "500", color: colors.faint, paddingHorizontal: 12, paddingTop: 18, paddingBottom: 6 }}>
+          Conversations
         </Text>
         <Each of={chips}>
           {(chip) => (

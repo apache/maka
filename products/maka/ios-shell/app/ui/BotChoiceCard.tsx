@@ -71,9 +71,11 @@ export function BotChoiceCard(props: {
       const { resolution } = result;
       onSettled(
         generation,
-        resolution.dismissedBy
-          ? tr('Request closed')
-          : formatChoiceResolutionSummary(resolution, choices),
+        resolution.dismissedBy === 'system'
+          ? tr('Expired')
+          : resolution.dismissedBy
+            ? tr('Request closed')
+            : formatChoiceResolutionSummary(resolution, choices),
         !resolution.dismissedBy,
       );
     } catch (cause) {

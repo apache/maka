@@ -262,8 +262,8 @@ if (found) {
 ## 扩展
 
 `nsh.json` 声明了 `"extensions"`（应用提供给扩展的 API 和为扩展签名的根密钥）的应用，会在自己的代码之上运行扩展包，
-由 `nsh/extensions` 列出和激活。以下函数让扩展保持最新，规则与 OTA 包相同：每个扩展有自己的已下载、试运行和已安装版本，
-新版本从应用下次启动时开始运行（扩展不能卸载）。
+由 `nsh/extensions` 列出、激活、热安装和卸载。以下函数让扩展保持最新，规则与 OTA 包相同：每个扩展有自己的已下载、试运行和已安装版本。
+通过 `downloadExtension` 下载的新版本默认在下次启动时生效，也可以调用 `Extensions.install(id)` 在不重启应用的情况下立即激活。
 
 ### checkForExtension
 

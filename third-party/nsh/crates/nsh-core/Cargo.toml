@@ -153,14 +153,16 @@ nsh-updater = { workspace = true, optional = true }
 # initializes it over JNI (nsh-platform-android).
 rustls-platform-verifier = { workspace = true, optional = true }
 
-[target.'cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 # `process`'s children on Windows: their jobs (`runtime/process.rs`); the
-# machine's memory for the image budget (`image/memory.rs`).
+# machine's memory for the image budget (`image/memory.rs`); Windows OS error
+# names (`element/system.rs`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
+  "Win32_Networking_WinSock",
   "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
@@ -175,6 +177,10 @@ slab.workspace = true
 nsh-core = { path = ".", features = ["shader"] }
 # The tests use `futures_util` directly.
 futures-util.workspace = true
+# The updater's tests patch real signed packages, one signed again as a
+# newer `nsh` would.
+nsh-package.workspace = true
+ed25519-dalek.workspace = true
 # The `unit_types` check reads the crate's public API.
 syn = { workspace = true, features = ["visit"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }

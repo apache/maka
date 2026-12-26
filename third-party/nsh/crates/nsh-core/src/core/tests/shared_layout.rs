@@ -226,17 +226,14 @@ fn a_shared_element_moves_its_corners_from_its_pairs() {
 }
 
 #[test]
-fn a_shared_element_with_its_pairs_corners_sends_no_style() {
+fn a_shared_element_with_its_pairs_corners_transitions_no_style() {
     let mut c = core();
     shared_scene(&mut c);
     c.commit().unwrap();
     let batch = open(&mut c, 0.0, Vec::new(), Vec::new());
-    assert!(
-        !batch
-            .items
-            .iter()
-            .any(|m| matches!(m, MountItem::ViewStyle { id: 10, .. }))
-    );
+    assert!(!batch.items.iter().any(
+        |m| matches!(m, MountItem::ViewStyle { id: 10, style } if style.transition.is_some())
+    ));
 }
 
 #[test]

@@ -39,7 +39,8 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
      `Application.restart()` does (`DesktopCommand::Restart`): this run quits, and the new version starts once it has
      exited (`nsh_core::restart`). Or `installOnQuit` unpacks and checks it now (`Installation::stage`) and leaves the
      swap (`Staged::finish`) for when the app quits: the desktop runners call `nsh_core::restart::run_at_exit` once
-     their run has ended, before a restart, and the user's next start opens the new version.
+     their run has ended, before a restart, and the user's next start opens the new version. On macOS a system quit
+     the app approved ends the process inside AppKit, so `applicationWillTerminate:` calls it too.
    - On Android, `nsh-platform-android` installs an `AndroidUpdater` hook (`Updater.java`, `nsh_core::runtime::set_android_updater`)
      in `JNI_OnLoad`. `canInstall` requires `REQUEST_INSTALL_PACKAGES` declared in the manifest, NSH's narrow
      `com.longbridge.nsh.UpdateApkProvider` registered at `<package>.nsh-updater` (`!exported`, `grantUriPermissions`,
@@ -75,10 +76,12 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
 1. `nsh.json` `"updater": { "packages": { "roots": [<root.pub>] } }`: `nsh package` writes the roots and the shipped
    bundle's `build` into `nsh-updater.json` (`Config::packages`, `Config::build`).
 2. `nsh update-manifest --package <file.nshpkg>` checks the package (its signature, the app's id, the roots) and
-   writes `latest.json`'s `"package"`: `version`, `build`, `url`, `sha256`, `size`, `minRuntime`, and the
+   writes `latest.json`'s `"package"`: `version`, `build`, `url`, `sha256` (of the file as downloaded, which may be
+   compressed: not the package's identity, which `TrustStore` revokes by), `size`, `minRuntime`, and the
    header's `requires` / `parts` when the package has any (`PackageAsset`, the same shape as
    `nsh_package::Requirements`; absent means none, so older manifests read as before). `platforms` may be empty: a
-   release can be a package alone.
+   release can be a package alone. `--previous-package <old.nshpkg>` (repeatable) adds `deltas`: zstd patches from
+   earlier packages (`nsh_updater::Delta`), whose `base` and `result` are the two packages' identities.
 3. `checkForPackage` offers it when its build is newer than the running one (the running package's, else
    `Config::build`) and the host meets the entry's needs (`Config::check_package` with
    `UpdaterHost::host_profile`, the profile the engine's download verification uses; one `HostProfile::check` for
@@ -91,17 +94,27 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
    the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime, and the
    nshm and parts it needs against the engine's host profile; nothing accepted), then renames it to `next.nshpkg`. Transport and HTTP failures keep the part for the next call; a refused
-   package (hash, size or verification failure) removes it.
+   package (hash, size or verification failure) removes it. When the entry offers a patch from a package the device
+   has, the patch downloads instead, is checked against the manifest and verified as a whole download; any failure
+   downloads the whole package. `downloadExtension` does the same. Packages above a size bound, and a device on the
+   shipped bundle, download whole.
 5. The launchers (`nsh-{macos,linux,windows,ios}-app`, Android's `AppActivity` through `Native.load`) call
    `nsh_engine::updates::launch` / `package_to_run` with the platform's host profile (`host_profile()`, from the UI
    sets it serves). A `trying.nshpkg` left by the last launch crashed: it is
-   deleted. A `next.nshpkg` that verifies, is the app's and newer than the shipped build is renamed to
-   `trying.nshpkg` and runs on trial ([`Bundle::trial`]); else `current.nshpkg` runs if it still verifies and is
+   deleted. A `next.nshpkg` that verifies, is the app's and newer than the shipped build is installed as
+   `trying.nshpkg` (the bytes verified, in their raw encoding, so launches never decompress; on disk in full before
+   they replace anything) and runs on trial ([`Bundle::trial`]); else `current.nshpkg` runs if it still verifies and is
    newer than the shipped build (a newer app removes it); else the shipped bundle. Every failure there is logged and
    runs the shipped bundle. A package whose nshm or parts this build does not offer is skipped but kept (a later
    app build may run it), as an incompatible extension is. Such a kept `next.nshpkg` is verified again, and its
    refusal logged, at every launch until a download replaces it or an app build meets it: a full hash on the startup
    path, accepted as `current.nshpkg` is hashed at every launch already.
+   On desktops the app may run already, which the platform finds out only later (single instance, links, files). The
+   first process holds `updates/lock` until it exits. A launch that does not get it and will hand over and exit
+   (`hands_over`, from `app.json`) changes nothing and picks `current.nshpkg`; another instance of an app that runs
+   several leaves a package on trial alone and otherwise chooses as above. A process that put a package on trial and
+   then hands over without starting its engine puts it back as `next.nshpkg` (`Unstarted`). On Windows a restarted
+   app waits for the process it replaces before it takes the lock.
 6. The engine reports the trial: a fatal error (`AppError::is_fatal`) deletes `trying.nshpkg` (the next launch goes
    back), and so does a package whose requirements the engine's own UI sets do not meet, which runs no code (the
    launcher checked it against the profile of the same sets, so only an embedder running other sets gets there, and
@@ -118,7 +131,8 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
 A package runs as the installed app: the shipped app's id (a package of another id is refused), URL schemes,
 trusted paths and update configuration (`Bundle::updater_config`: `nsh/updater` reads the shipped
 `nsh-updater.json`, never the package's), and its own declared capabilities granted at most what the shipped app
-declares (`Policy::granted`). Its assets are its own (extracted to `updates/packages/<id>/<sha256>/assets`; the other
+declares (`Policy::granted`). Its assets are its own (extracted to `updates/packages/<id>/<identity>/assets`, by the
+package's identity, so a package compressed or not shares them; the other
 packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shellInfo()` is the installed app
 (its shell): the shipped `nsh-updater.json`'s `version` and `build` (what `nsh package` also wrote as the iOS
 `CFBundleShortVersionString` / `CFBundleVersion`), the runtime's crate version, and `UpdaterHost::runs_packages`.
@@ -164,9 +178,11 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
 - **Swapping.** Linux renames the whole directory, which keeps a user's own name for it. macOS keeps the `.app`
   directory and swaps its `Contents` (`swap_entries` at the bundle's top level), so the bundle stays the same file: a
   new directory at the same path left a pinned Dock tile bound to the old one, and the restarted app showed as a second
-  Dock icon until it was quit. Only a bundle the update renames moves as a whole. Windows
-  cannot rename a directory holding the running executable, but can rename the executable: `swap_entries` swaps entry
-  by entry, undoes on failure, and the next check removes what was still in use.
+  Dock icon until it was quit. Only a bundle the update renames moves as a whole. Windows cannot rename a directory
+  holding the running executable or an open file (such as a file-backed font), but can rename the files themselves:
+  `swap_entries` swaps entry by entry (descending into in-use directories and evacuating removed ones), undoes on
+  failure, and records any nested directories that kept leftovers in `.nsh-updater-leftovers` so the next
+  `remove_leftovers` cleans only them without walking the whole installation.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is

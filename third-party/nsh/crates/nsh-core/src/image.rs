@@ -355,7 +355,11 @@ impl fmt::Debug for ImageData {
 /// whitespace and padding ignored) or percent-encoded (`%xx` escapes
 /// decoded, invalid ones kept as they are).
 pub fn decode_data_uri(uri: &str) -> Result<(&str, Vec<u8>), String> {
-    let rest = uri.strip_prefix("data:").ok_or("not a data: URI")?;
+    decode_data(uri.strip_prefix("data:").ok_or("not a data: URI")?)
+}
+
+/// [`decode_data_uri`] of what follows the scheme.
+pub(crate) fn decode_data(rest: &str) -> Result<(&str, Vec<u8>), String> {
     let (meta, data) = rest.split_once(',').ok_or("malformed data: URI")?;
     match meta.strip_suffix(";base64") {
         Some(mime) => Ok((mime, base64(data)?)),

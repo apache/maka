@@ -1084,5 +1084,6 @@
   "Running {detail}": "{detail} 실행 중",
   "Editing {detail}": "{detail} 편집 중",
   "Reading {detail}": "{detail} 읽는 중",
-  "Worker running": "처리 중"
+  "Worker running": "처리 중",
+  "Expired": "만료됨"
 }

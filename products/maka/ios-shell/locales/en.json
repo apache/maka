@@ -1084,5 +1084,6 @@
   "Running {detail}": "Running {detail}",
   "Editing {detail}": "Editing {detail}",
   "Reading {detail}": "Reading {detail}",
-  "Worker running": "Working"
+  "Worker running": "Working",
+  "Expired": "Expired"
 }

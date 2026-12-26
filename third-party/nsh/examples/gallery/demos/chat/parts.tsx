@@ -32,7 +32,7 @@ export function Caret() {
       style={{
         width: 8,
         height: 16,
-        marginLeft: 2,
+        marginStart: 2,
         borderRadius: 2,
         backgroundColor: colors.accent,
         animationName: "pulse",
@@ -46,7 +46,7 @@ export function Caret() {
 /** A small icon button under a reply (44 pt touch target). */
 export function ActionButton(props: { glyph: GlyphName; label: string; active?: boolean; tone?: Tone; onPress: () => void }) {
   return (
-    <Press onPress={props.onPress} scale={0.86} accessibilityLabel={props.label} accessibilityState={{ selected: props.active }}>
+    <Press onPress={props.onPress} accessibilityLabel={props.label} accessibilityState={{ selected: props.active }}>
       <View style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", margin: 4 }}>
         <View
           style={{
@@ -85,8 +85,8 @@ export function FileChip(props: { file: FileRef; onRemove?: () => void }) {
         alignItems: "center",
         gap: 10,
         height: 48,
-        paddingLeft: 10,
-        paddingRight: props.onRemove ? 4 : 14,
+        paddingStart: 10,
+        paddingEnd: props.onRemove ? 4 : 14,
         borderRadius: radius.control,
         borderCurve: "continuous",
         backgroundColor: colors.raised,
@@ -105,7 +105,7 @@ export function FileChip(props: { file: FileRef; onRemove?: () => void }) {
         <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>{(props.file.name.split(".").pop() ?? "file").toUpperCase()} · {props.file.size}</Text>
       </View>
       <If when={props.onRemove}>
-        <Press onPress={props.onRemove} accessibilityLabel="Remove file" scale={0.85}>
+        <Press onPress={props.onRemove} accessibilityLabel="Remove file">
           <View style={{ width: 40, height: 44, alignItems: "center", justifyContent: "center" }}>
             <Glyph name="close" size={14} tint={colors.muted} />
           </View>

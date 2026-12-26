@@ -388,7 +388,7 @@ fn entry(row: Vec<Cell>, root: &Path, selected_root: &Path) -> Result<Option<(Ke
                 None
             }
         })
-        .find(|text| !text.is_empty())
+        .find(|text| !text.is_empty() && !text.eq_ignore_ascii_case("Imported session"))
         .unwrap_or_else(|| id.clone());
     let observed = epoch(&updated_ms).or_else(|| epoch(&updated));
     let key = Key {
