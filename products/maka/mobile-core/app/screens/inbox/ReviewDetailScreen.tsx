@@ -22,6 +22,9 @@ import {
   computed,
   effect,
   keyboardFrame,
+  lifecycle,
+  network,
+  reduceMotion,
   safeAreaInsets,
   Scroll,
   type ScrollRef,
@@ -42,29 +45,31 @@ import {
 import {
   hostQuery,
   watchHost,
-  onWatchAvailability,
+  hasAgentEndpoint,
   type AgentDeliveryPage,
   type AgentInteractionRecord,
 } from '../../bridge';
 import { ApprovalActions, ApprovalOutcome } from '../../ui/ApprovalCard';
 import { QuestionFields, questionDraft } from '../../ui/QuestionForm';
 import { tr } from '../../locale';
-import { activeHostInfo, hostById } from '../../state/hostPool';
-import { isInboxItemBusy, respondInboxItem, type InboxItem } from '../../state/inbox';
+import {
+  activeHostInfo,
+  hostById,
+  connectSavedHost,
+  hostConnectionProgress,
+  hostStatusText,
+  hasOfflineMirror,
+} from '../../state/hostPool';
+import {
+  dismissInboxRequest,
+  isInboxItemBusy,
+  respondInboxItem,
+  type InboxItem,
+} from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader, StatusDot } from '../../ui';
+import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
+import { BannerNotice } from '../../ui/BannerNotice';
 import { glassSurfaceStyle } from '../../ui/Glass';
-
-function outcomeSummary(
-  outcome: import('../../../../../../packages/plugin-sdk/src/generated/runtime').InteractionOutcome,
-): string {
-  const approved = approvalOutcome(outcome);
-  return approved === null
-    ? tr('Already resolved on another device')
-    : approved
-      ? tr('Approved on another device')
-      : tr('Denied on another device');
-}
 
 let reviewSequence = 0;
 
@@ -82,39 +87,83 @@ export function ReviewDetailScreen(props: {
   const draft = questionDraft();
   const hostName = () => hostById(props.item.rootId)?.hostName ?? props.item.hostName;
   const liveRecord = signal<AgentInteractionRecord | null>(props.item.record);
-  let disposed = false;
-  let read = 0;
-
-  const refreshAuthoritativeRecord = async () => {
-    const request = ++read;
-    const generation = activeHostInfo(props.item.rootId)?.generation;
-    try {
-      const latest = await hostQuery<AgentInteractionRecord | null>(
-        'agent',
-        'interaction',
-        { sessionId: props.item.sessionId, requestId: props.item.requestId },
-        props.item.rootId,
-      );
-      if (
-        !disposed &&
-        request === read &&
-        latest &&
-        activeHostInfo(props.item.rootId)?.generation === generation
-      ) {
-        liveRecord.set(latest);
-      }
-    } catch {
-      // Keep current record on transient read failure.
-    }
+  const { rootId, sessionId, requestId } = props.item;
+  const connection = computed(() => activeHostInfo(rootId));
+  const availableGeneration = computed(() =>
+    network().online && hasAgentEndpoint(connection()) ? connection()?.generation : undefined,
+  );
+  const online = () => availableGeneration() !== undefined;
+  const retry = signal(0);
+  type Sync =
+    | { kind: 'loading' | 'missing' }
+    | { kind: 'ready'; generation: number }
+    | { kind: 'failed'; error: string };
+  const sync = signal<Sync>({ kind: 'loading' });
+  const failure = () => {
+    const status = sync();
+    return status.kind === 'failed' ? status.error : undefined;
   };
-
-  const connectionGeneration = computed(() => activeHostInfo(props.item.rootId)?.generation);
+  const outcome = () => liveRecord()?.outcome;
+  const resolved = computed(() => !!outcome());
+  const openedPending = !resolved();
+  const local = signal(false);
+  const decision = () => approvalOutcome(outcome());
+  const resultTitle = () => {
+    if (outcome()?.kind === 'closure') return tr('Request is unavailable');
+    if (decision() === null) return local() ? tr('Done') : tr('Already resolved on another device');
+    if (local()) return decision() ? tr('Allowed') : tr('Denied');
+    return decision() ? tr('Approved on another device') : tr('Denied on another device');
+  };
+  const req = () => liveRecord()?.request;
+  const busy = () => isInboxItemBusy(props.item.key);
+  const ready = () => {
+    const status = sync();
+    return status.kind === 'ready' && status.generation === availableGeneration() && !resolved();
+  };
+  const input = { sessionId, after: 0 };
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
   effect(() => {
-    const { rootId, sessionId } = props.item;
-    const generation = connectionGeneration();
-    if (generation === undefined) return;
-    untracked(() => void refreshAuthoritativeRecord());
-    const input = { sessionId, after: 0 };
+    retry();
+    const generation = availableGeneration();
+    if (resolved() || generation === undefined || !props.active() || lifecycle() !== 'active')
+      return;
+    let read = 0;
+    const fail = (cause: unknown) => {
+      ++read;
+      sync.set({ kind: 'failed', error: cause instanceof Error ? cause.message : String(cause) });
+    };
+    const refresh = async () => {
+      const request = ++read;
+      sync.set({ kind: 'loading' });
+      try {
+        const latest = await hostQuery<AgentInteractionRecord | null>(
+          'agent',
+          'interaction',
+          { sessionId, requestId },
+          rootId,
+          generation,
+        );
+        if (read !== request || connection()?.generation !== generation) return;
+        const original = props.item.record?.execution;
+        if (
+          latest &&
+          original &&
+          (latest.execution.runId !== original.runId || latest.execution.turnId !== original.turnId)
+        ) {
+          liveRecord.set(null);
+          sync.set({ kind: 'missing' });
+          return;
+        }
+        if (!latest || latest.outcome) dismissInboxRequest(rootId, sessionId, requestId);
+        liveRecord.set(latest);
+        sync.set(latest ? { kind: 'ready', generation } : { kind: 'missing' });
+      } catch (cause) {
+        if (read === request && connection()?.generation === generation) fail(cause);
+      }
+    };
     const stop = watchHost<AgentDeliveryPage>(
       rootId,
       generation,
@@ -122,48 +171,52 @@ export function ReviewDetailScreen(props: {
       'watch',
       input,
       (page) => {
+        if (page.kind === 'room') input.after = page.through;
         if (page.kind === 'events') input.after = page.nextAfter;
-        if (page.kind === 'interactions' && !liveRecord()?.outcome)
-          void refreshAuthoritativeRecord();
+        if (page.kind === 'interactions' && !busy()) void refresh();
       },
-      (cause) => console.warn('Could not watch review', cause),
+      fail,
     );
-    onWatchAvailability(stop.setAvailable, props.active);
-    cleanup(stop);
-  });
-  cleanup(() => {
-    disposed = true;
+    untracked(() => void refresh());
+    cleanup(() => {
+      ++read;
+      stop();
+      sync.set({ kind: 'loading' });
+    });
   });
 
-  const record = () => liveRecord() ?? props.item.record;
-  const req = () => record()?.request;
-  const settled = signal<{ title: string; accepted: boolean } | null>(null);
-  const isResolvedRemotely = () => {
-    const out = record()?.outcome;
-    return !!settled() || (out !== null && out !== undefined);
+  const title = () => {
+    const request = req();
+    if (request?.kind === 'form') return request.message;
+    return interactionTitle(request, props.item.sessionTitle);
   };
-  const openedPending = !isResolvedRemotely();
-  const busy = () => isInboxItemBusy(props.item.key);
 
-  const title = () => interactionTitle(req(), props.item.sessionTitle);
-
-  const scopeDetail = () => (req() ? approvalDetail(req()!) : {});
+  const scopeDetail = () => {
+    const request = req();
+    if (request?.kind === 'form' || request?.kind === 'system_permission')
+      return { permissions: tr('Review on Desktop'), command: undefined };
+    return request ? approvalDetail(request) : {};
+  };
   const controls = () => approvalControls(req());
 
   const submitAnswer = async (payload: Record<string, unknown>) => {
-    if (isResolvedRemotely() || busy() || (questions() && !draft.canSubmit())) return;
+    if (
+      !props.active() ||
+      lifecycle() !== 'active' ||
+      !ready() ||
+      busy() ||
+      (questions() && !draft.canSubmit())
+    )
+      return;
     const result = await respondInboxItem(props.item, payload, props.active);
-    if (result && !disposed) {
-      const request = req();
-      if (request?.kind === 'question' || request?.kind === 'form') {
-        if (props.active()) props.onBack();
-      } else {
-        const accepted = approvalOutcome(result.outcome);
-        if (accepted !== null)
-          settled.set({ title: accepted ? tr('Allowed') : tr('Denied'), accepted });
-      }
-      await refreshAuthoritativeRecord();
+    if (disposed) return;
+    if (!result) {
+      retry.update((n) => n + 1);
+      return;
     }
+    local.set(true);
+    liveRecord.set(result);
+    if (questions() && props.active()) props.onBack();
   };
 
   const questions = () => {
@@ -171,16 +224,13 @@ export function ReviewDetailScreen(props: {
     return r?.kind === 'question' ? r.questions : null;
   };
 
-  const showActions = () =>
-    !isResolvedRemotely() && (questions() || controls().primary || controls().deny);
+  const showActions = () => ready() && (questions() || controls().primary || controls().deny);
 
   return (
     <NavPage
       style={{ flex: 1 }}
       title={interactionBadge(props.item.summary.kind)}
       hidesBottomBarWhenPushed
-      headerTransparent
-      headerBackgroundOnScroll
       headerShadowVisible={false}
       header={
         <ScreenHeader
@@ -198,6 +248,10 @@ export function ReviewDetailScreen(props: {
     const insets = safeAreaInsets();
     const detailsRef = signal<ScrollRef | undefined>(undefined);
     const actionsHeight = signal(0);
+    effect(() => {
+      if (resolved() || sync().kind === 'missing' || sync().kind === 'failed')
+        untracked(() => detailsRef()?.scrollTo({ y: -insets().top, animated: !reduceMotion() }));
+    });
     const keyboardHeight = () => keyboardFrame().height;
     const bottom = () => (keyboardHeight() || insets().bottom) + 8;
     return (
@@ -208,45 +262,84 @@ export function ReviewDetailScreen(props: {
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
           contentStyle={{
-            paddingTop: insets().top + 16,
+            paddingTop: 12,
             paddingLeft: Math.max(0, insets().left - spacing.pageX),
             paddingRight: Math.max(0, insets().right - spacing.pageX),
             paddingBottom: bottom() + (showActions() ? actionsHeight() + 8 : 12),
           }}
         >
-          {/* Authoritative Remote Resolution Banner */}
-          <If when={isResolvedRemotely()}>
+          <If when={resolved()}>
             <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 16 }}>
               <ApprovalOutcome
                 focusOutcome={() => openedPending && props.active()}
-                title={
-                  settled()?.title ??
-                  outcomeSummary(
-                    record()
-                      ?.outcome as import('../../../../../../packages/plugin-sdk/src/generated/runtime').InteractionOutcome,
-                  )
-                }
+                title={resultTitle()}
                 accepted={
-                  settled()?.accepted ??
-                  outcomeSummary(
-                    record()
-                      ?.outcome as import('../../../../../../packages/plugin-sdk/src/generated/runtime').InteractionOutcome,
-                  ) === tr('Approved on another device')
+                  decision() === true ||
+                  outcome()?.kind === 'question_answer' ||
+                  outcome()?.kind === 'system_permission_granted'
                 }
               />
             </View>
           </If>
-
-          {/* Source Attribution */}
-          <InsetGroup header={tr('Source')}>
+          <If when={!online()}>
+            <BannerNotice
+              title={
+                !network().online
+                  ? tr('Offline')
+                  : connection()
+                    ? tr('Computer has no available endpoint')
+                    : hostStatusText(rootId)
+              }
+              source={hostName()}
+              actionLabel={
+                network().online &&
+                !connection() &&
+                hostById(rootId) &&
+                !hostConnectionProgress(rootId)
+                  ? tr('Connect')
+                  : undefined
+              }
+              onAction={() => void connectSavedHost(rootId)}
+            />
+          </If>
+          <If when={online() && !resolved()}>
+            <If when={sync().kind === 'loading'}>
+              <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 12 }}>
+                <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+                  {tr('Syncing…')}
+                </Text>
+              </View>
+            </If>
+            <If when={sync().kind === 'failed' || sync().kind === 'missing'}>
+              <BannerNotice
+                tone="warning"
+                title={
+                  sync().kind === 'missing'
+                    ? tr('Request is unavailable')
+                    : tr('Could not sync Pending')
+                }
+                detail={failure()}
+                actionLabel={tr('Retry')}
+                onAction={() => retry.update((n) => n + 1)}
+              />
+            </If>
+          </If>
+          <InsetGroup header={tr('Open Conversation')}>
             <GroupRow
+              testID="review-open-conversation"
               leading={<Icon name="laptop" color={token('primary')} size={18} />}
-              title={hostName()}
-              subtitle={[props.item.workspaceName, props.item.sessionTitle]
+              title={props.item.sessionTitle}
+              subtitle={[hostName(), props.item.workspaceName].filter(Boolean).join(' · ')}
+              chevron
+              disabled={!online() && !hasOfflineMirror(hostById(rootId))}
+              accessibilityLabel={[
+                tr('Open Conversation'),
+                props.item.sessionTitle,
+                hostName(),
+                props.item.workspaceName,
+              ]
                 .filter(Boolean)
                 .join(' · ')}
-              chevron
-              accessibilityLabel={tr('Open Conversation')}
               onPress={() =>
                 props.onOpenConversation(
                   props.item.rootId,
@@ -258,24 +351,9 @@ export function ReviewDetailScreen(props: {
             />
           </InsetGroup>
 
-          {/* Request Details */}
-          <If when={!questions() || isResolvedRemotely()}>
+          <If when={req() && (!questions() || resolved())}>
             <InsetGroup header={tr('Request details')}>
               <View style={{ paddingHorizontal: 16, paddingVertical: 14, gap: 10 }}>
-                <If when={!isResolvedRemotely()}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <StatusDot kind={'waiting'} size={7} />
-                    <Text
-                      style={{
-                        ...type.caption,
-                        fontWeight: '600',
-                        color: token('warning-foreground'),
-                      }}
-                    >
-                      {interactionBadge(props.item.summary.kind)}
-                    </Text>
-                  </View>
-                </If>
                 <Text style={{ ...type.headline, color: token('foreground') }}>{title()}</Text>
 
                 <If when={scopeDetail().command}>
@@ -287,7 +365,7 @@ export function ReviewDetailScreen(props: {
                       backgroundColor: token('grouped-bg'),
                     }}
                   >
-                    <Text style={{ ...type.mono, color: token('foreground') }}>
+                    <Text style={{ ...type.mono, color: token('foreground'), userSelect: 'text' }}>
                       {scopeDetail().command}
                     </Text>
                   </View>
@@ -311,31 +389,14 @@ export function ReviewDetailScreen(props: {
             </InsetGroup>
           </If>
 
-          <If when={questions() && !isResolvedRemotely()}>
+          <If when={questions() && !resolved()}>
             <QuestionFields
               questions={questions()!}
-              busy={busy()}
+              busy={busy() || !ready()}
               draft={draft}
               surface="grouped"
             />
           </If>
-
-          {/* Open Conversation Shortcut */}
-          <View style={{ paddingHorizontal: spacing.pageX, marginTop: 14 }}>
-            <ActionButton
-              testID="review-open-conversation"
-              title={tr('Open Conversation')}
-              variant="glassQuiet"
-              onPress={() =>
-                props.onOpenConversation(
-                  props.item.rootId,
-                  props.item.sessionId,
-                  hostName(),
-                  props.item.sessionTitle,
-                )
-              }
-            />
-          </View>
         </Scroll>
         <If when={showActions()}>
           <View
