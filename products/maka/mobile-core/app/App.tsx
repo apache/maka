@@ -88,7 +88,6 @@ import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
-import { DeviceDetailScreen } from './screens/settings/DeviceDetailScreen';
 import type { HostSettingDomain } from './screens/settings/hostSettingDomains';
 import {
   RolesSettingsScreen,
@@ -203,7 +202,6 @@ type SettingsRoute =
   | { name: 'skill'; rootId: string; target: SkillTarget }
   | { name: 'root' }
   | ({ name: 'notes' } & NotesTarget)
-  | { name: 'device'; rootId: string }
   | { name: 'computer'; rootId: string }
   | { name: 'hostSetting'; domain: HostSettingDomain; rootId: string; backLabel?: string }
   | { name: 'providers'; rootId: string; catalog: () => ConnectionCatalog | null }
@@ -1020,7 +1018,6 @@ function MainTabShell() {
         active={() => activeTab() === tab && nav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
-        onPending={nativeTabs ? () => showPending() : undefined}
         onBaka={
           nativeTabs
             ? (rootId) => {
@@ -1133,15 +1130,6 @@ function MainTabShell() {
               backLabel: hostById(rootId)?.hostName,
             })
           }
-        />
-      );
-    }
-    if (route.name === 'device') {
-      return (
-        <DeviceDetailScreen
-          rootId={route.rootId}
-          onOpenNotes={openNotes}
-          onBack={() => settingsNav.remove(route)}
         />
       );
     }
@@ -1352,10 +1340,6 @@ function MainTabShell() {
           settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
         }
         onOpenComputer={(rootId) => settingsNav.push({ name: 'computer', rootId })}
-        onOpenDevice={(rootId) => settingsNav.push({ name: 'device', rootId })}
-        onOpenHostSetting={(domain, rootId) =>
-          settingsNav.push({ name: 'hostSetting', domain, rootId })
-        }
       />
     );
   };

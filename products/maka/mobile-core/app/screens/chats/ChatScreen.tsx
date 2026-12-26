@@ -904,7 +904,7 @@ export function ChatScreen(
       isBot: isBot(),
       hostName: hostName(),
       workspacePath: session().workspace?.path,
-      multiHost: savedHosts().length > 1,
+      multiHost: !props.bakaHome && savedHosts().length > 1,
       labels: {
         creatingFork: tr('Creating fork…'),
         sideQuestion: tr('Side Question'),
@@ -4358,7 +4358,9 @@ export function ChatScreen(
                     numberOfLines: 1,
                   }}
                 >
-                  {tr('Connected to {name}', { name: hostName() })}
+                  {savedHosts().length === 1
+                    ? tr('Connected to {name}', { name: hostName() })
+                    : undefined}
                 </Text>
               </View>
             </If>
