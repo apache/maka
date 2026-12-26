@@ -626,7 +626,7 @@ export function SideComposer(props: {
 export function SideNotes(props: {
   /**
    * Those not underlined in the reply (asked about all of it, or about text not found in
-   * it), and underlined ones that are working, waiting or unread.
+   * it), and underlined ones that are working, waiting or unread while their card is closed.
    */
   questions(): readonly Pick<AgentSession, 'id' | 'title' | 'activity' | 'hasUnread'>[];
   /** The side question whose card is open. */

@@ -1564,7 +1564,208 @@ async fn format_context_entry_header(
     Ok(header)
 }
 
+fn sanitize_excluded_tool_result_entry(entry: &str) -> Option<String> {
+    if entry.contains("Current pinned: [") {
+        return None;
+    }
+    for line in entry.lines() {
+        if let Some(rest) = line.strip_prefix("Result: ") {
+            let trimmed = rest.trim();
+            if trimmed.starts_with('{')
+                && trimmed.contains("\"maxPinned\"")
+                && serde_json::from_str::<serde_json::Value>(trimmed)
+                    .is_ok_and(|v| maka_agent_state::recall::is_manage_memory_json(&v))
+            {
+                return None;
+            }
+        }
+    }
+    match maka_agent_state::recall::strip_recall_memory_facts(entry) {
+        Some(stripped) => Some(if stripped.is_empty() || stripped.ends_with('\n') {
+            stripped
+        } else {
+            format!("{stripped}\n")
+        }),
+        None => Some(entry.to_owned()),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExcludedToolResultAction {
+    SkipRow,
+    ReplaceResult(String),
+    Default,
+}
+
+fn classify_stored_external_return(
+    returned: &maka_agent_facts::external_effects::StoredExternalReturn,
+) -> ExcludedToolResultAction {
+    use maka_agent_facts::external_effects::StoredExternalReturn;
+    use maka_agent_facts::tool_output::{DurableToolProjection, StoredProjection, ToolOutput};
+    match returned {
+        StoredExternalReturn::Output {
+            projection, output, ..
+        } => {
+            if let ToolOutput::Operation(reply) = output
+                && maka_agent_state::recall::is_manage_memory_operation_reply(reply)
+            {
+                return ExcludedToolResultAction::SkipRow;
+            }
+            if let ToolOutput::Json(value) = output
+                && maka_agent_state::recall::is_manage_memory_json(value)
+            {
+                return ExcludedToolResultAction::SkipRow;
+            }
+            if let (
+                StoredProjection::Inline(DurableToolProjection::Text { text }),
+                ToolOutput::Json(output_json),
+            ) = (projection, output)
+                && let Some(sanitized) =
+                    maka_agent_state::recall::sanitize_recall_text_with_facts_json(
+                        text,
+                        output_json,
+                    )
+            {
+                return ExcludedToolResultAction::ReplaceResult(sanitized);
+            }
+            ExcludedToolResultAction::Default
+        }
+        StoredExternalReturn::Failure { diagnostic, .. } => {
+            if diagnostic.contains("Current pinned: [") {
+                ExcludedToolResultAction::SkipRow
+            } else {
+                ExcludedToolResultAction::Default
+            }
+        }
+    }
+}
+
+async fn classify_excluded_tool_result(
+    data: &data::DataSource,
+    item: &maka_agent_state::session_history::source_tree::SourceItem,
+    row: &projection::Row,
+) -> ExcludedToolResultAction {
+    use maka_agent_facts::artifact::ToolReturn;
+    use maka_agent_facts::external_effects::{ExternalEffectEvent, StoredExternalReturn};
+    use maka_agent_facts::tool_output::{
+        AcceptedToolResult, DurableToolProjection, ReturnedToolResult, ToolOutput,
+    };
+    let maka_agent_state::session_history::source_tree::SourceItem::Canonical(canonical) = item
+    else {
+        return ExcludedToolResultAction::Default;
+    };
+    let Some((_, projection::Field::Content(reference))) = row
+        .fields
+        .iter()
+        .find(|(field, _)| *field == wire::SourceField::Result)
+    else {
+        return ExcludedToolResultAction::Default;
+    };
+    if matches!(
+        &canonical.recorded.fact,
+        Fact::ExternalEffect {
+            event: ExternalEffectEvent::Returned { .. },
+            ..
+        }
+    ) {
+        return match data::content::<StoredExternalReturn>(data, canonical.recorded.run, reference)
+            .await
+        {
+            Ok(returned) => classify_stored_external_return(&returned),
+            Err(_) => ExcludedToolResultAction::Default,
+        };
+    }
+    let Ok(accepted) =
+        data::content::<AcceptedToolResult>(data, canonical.recorded.run, reference).await
+    else {
+        return ExcludedToolResultAction::Default;
+    };
+    match accepted {
+        AcceptedToolResult::Host { result: ret_ref } => {
+            if let Ok(returned) = data::content::<ToolReturn<ReturnedToolResult>>(
+                data,
+                canonical.recorded.run,
+                &ret_ref,
+            )
+            .await
+                && let ToolOutput::Operation(reply) = &returned.body.output
+                && maka_agent_state::recall::is_manage_memory_operation_reply(reply)
+            {
+                return ExcludedToolResultAction::SkipRow;
+            }
+        }
+        AcceptedToolResult::Operation { reply, .. } => {
+            if maka_agent_state::recall::is_manage_memory_operation_reply(&reply) {
+                return ExcludedToolResultAction::SkipRow;
+            }
+        }
+        AcceptedToolResult::Local { result: ret_ref } => {
+            if let Ok(returned) = data::content::<ToolReturn<ReturnedToolResult>>(
+                data,
+                canonical.recorded.run,
+                &ret_ref,
+            )
+            .await
+            {
+                if let ToolOutput::Json(value) = &returned.body.output
+                    && maka_agent_state::recall::is_manage_memory_json(value)
+                {
+                    return ExcludedToolResultAction::SkipRow;
+                }
+                if let (DurableToolProjection::Text { text }, ToolOutput::Json(output_json)) =
+                    (&returned.body.projection, &returned.body.output)
+                    && let Some(sanitized) =
+                        maka_agent_state::recall::sanitize_recall_text_with_facts_json(
+                            text,
+                            output_json,
+                        )
+                {
+                    return ExcludedToolResultAction::ReplaceResult(sanitized);
+                }
+            }
+        }
+        _ => {}
+    }
+    ExcludedToolResultAction::Default
+}
+
 async fn write_context_entry(
+    header: &str,
+    data: &data::DataSource,
+    item: &maka_agent_state::session_history::source_tree::SourceItem,
+    row: projection::Row,
+    exclude_memory_tools: bool,
+    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    if exclude_memory_tools && row.chunk.role == wire::Role::ToolResult {
+        match classify_excluded_tool_result(data, item, &row).await {
+            ExcludedToolResultAction::SkipRow => return Ok(()),
+            ExcludedToolResultAction::ReplaceResult(sanitized) => {
+                if sanitized.is_empty() {
+                    return Ok(());
+                }
+                stream::write_sanitized_bytes(writer, header.as_bytes(), stop).await?;
+                stream::write_sanitized_bytes(writer, b"Result: ", stop).await?;
+                stream::write_sanitized_bytes(writer, sanitized.as_bytes(), stop).await?;
+                stream::write_sanitized_bytes(writer, b"\n", stop).await?;
+                return Ok(());
+            }
+            ExcludedToolResultAction::Default => {}
+        }
+        let mut buf = Vec::new();
+        write_context_entry_raw(header, data, item, row, &mut buf, stop).await?;
+        let text = String::from_utf8(buf)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        if let Some(sanitized) = sanitize_excluded_tool_result_entry(&text) {
+            stream::write_sanitized_bytes(writer, sanitized.as_bytes(), stop).await?;
+        }
+        return Ok(());
+    }
+    write_context_entry_raw(header, data, item, row, writer, stop).await
+}
+
+async fn write_context_entry_raw(
     header: &str,
     data: &data::DataSource,
     item: &maka_agent_state::session_history::source_tree::SourceItem,
@@ -1598,12 +1799,21 @@ async fn write_context_entry(
     Ok(())
 }
 
+fn is_excluded_memory_context_row(row: &projection::Row) -> bool {
+    row.chunk
+        .tool
+        .as_ref()
+        .and_then(|tool| tool.call.as_ref())
+        .is_some_and(|call| maka_agent_state::recall::is_manage_memory_tool_name(&call.name))
+}
+
 /// Read-only context for an external executor's exact admitted prefix. The
 /// SessionHistory is the live read capability; `cut` alone grants nothing.
 pub(crate) async fn readable_context_into(
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
+    exclude_memory_tools: bool,
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
@@ -1635,8 +1845,20 @@ pub(crate) async fn readable_context_into(
             let source::Selected {
                 data, item, row, ..
             } = selected;
+            if exclude_memory_tools && is_excluded_memory_context_row(&row) {
+                continue;
+            }
             let header = format_context_entry_header(&data, &item, &row).await?;
-            write_context_entry(&header, &data, &item, row, writer, stop).await?;
+            write_context_entry(
+                &header,
+                &data,
+                &item,
+                row,
+                exclude_memory_tools,
+                writer,
+                stop,
+            )
+            .await?;
         }
         if !advanced {
             break;
@@ -1649,6 +1871,7 @@ pub(crate) async fn readable_context_tail(
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
+    exclude_memory_tools: bool,
     max_bytes: usize,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<ReadableContextTail, String> {
@@ -1687,6 +1910,9 @@ pub(crate) async fn readable_context_tail(
             let source::Selected {
                 data, item, row, ..
             } = selected;
+            if exclude_memory_tools && is_excluded_memory_context_row(&row) {
+                continue;
+            }
             let header = format_context_entry_header(&data, &item, &row).await?;
             let remaining = max_bytes.saturating_sub(used_bytes);
             if !entries.is_empty() && header.len() > remaining {
@@ -1694,8 +1920,16 @@ pub(crate) async fn readable_context_tail(
                 break 'pages;
             }
             let mut entry_writer = BoundedEntryWriter::new(remaining.max(header.len()));
-            let write_result =
-                write_context_entry(&header, &data, &item, row, &mut entry_writer, stop).await;
+            let write_result = write_context_entry(
+                &header,
+                &data,
+                &item,
+                row,
+                exclude_memory_tools,
+                &mut entry_writer,
+                stop,
+            )
+            .await;
             if stop.is_cancelled() {
                 return Err("agent_history_cancelled".into());
             }
@@ -1808,6 +2042,77 @@ mod fragment_metadata_tests {
     use super::*;
 
     #[test]
+    fn stored_external_return_classifies_paginated_recall_and_manage_memory() {
+        use maka_agent_facts::external_effects::StoredExternalReturn;
+        use maka_agent_facts::tool_call::ToolSettlement;
+        use maka_agent_facts::tool_output::{DurableToolProjection, ToolOutput};
+
+        // 1. Paginated Recall page 2 starting mid-fact must strip truncated fact tail and keep passage.
+        let recall_json = serde_json::json!({
+            "searchedEverySession": true,
+            "facts": [{
+                "id": "m_12345678",
+                "content": "external_recall_secret_cut_mid_fact"
+            }],
+            "passages": [{ "sessionId": "s1" }]
+        });
+        let page2 = concat!(
+            "secret_cut_mid_fact\"}",
+            "\nContinue facts with facts_after=1\n",
+            "\nSession: Team chat (s1)\nAnchor: m1\nVisible passage keep_me\n"
+        );
+        let external_recall = StoredExternalReturn::from_output(
+            &ToolOutput::Json(recall_json),
+            false,
+            &DurableToolProjection::Text {
+                text: page2.to_owned(),
+            },
+            Vec::new(),
+            None,
+        );
+        match classify_stored_external_return(&external_recall) {
+            ExcludedToolResultAction::ReplaceResult(cleaned) => {
+                assert!(
+                    !cleaned.contains("secret_cut_mid_fact"),
+                    "truncated fact tail must be stripped: {cleaned}"
+                );
+                assert!(
+                    cleaned.contains("Visible passage keep_me"),
+                    "regular passage must be preserved: {cleaned}"
+                );
+            }
+            other => panic!("expected ReplaceResult for external Recall, got {other:?}"),
+        }
+
+        // 2. ManageMemory JSON return & pinned-cap failure must be skipped completely.
+        let manage_json = serde_json::json!({
+            "ok": true,
+            "counts": { "pinned": 1, "maxPinned": 20, "hot": 1, "total": 1 },
+            "entries": [{ "id": "m_12345678", "content": "private_secret" }]
+        });
+        let external_manage = StoredExternalReturn::from_output(
+            &ToolOutput::Json(manage_json.clone()),
+            false,
+            &DurableToolProjection::Json { value: manage_json },
+            Vec::new(),
+            None,
+        );
+        assert_eq!(
+            classify_stored_external_return(&external_manage),
+            ExcludedToolResultAction::SkipRow
+        );
+
+        let pinned_cap_failure = StoredExternalReturn::Failure {
+            settlement: ToolSettlement::Failed,
+            diagnostic: "pinned memory limit reached. Current pinned: [m_12345678] secret".into(),
+        };
+        assert_eq!(
+            classify_stored_external_return(&pinned_cap_failure),
+            ExcludedToolResultAction::SkipRow
+        );
+    }
+
+    #[test]
     fn continuation_fragment_clears_recommendations_while_first_fragment_keeps_them() {
         let mut chunk: wire::Chunk = serde_json::from_value(serde_json::json!({
             "importedTurn": null,
@@ -1914,7 +2219,17 @@ mod readable_context_tail_tests {
             origin: Option<MessageOrigin>,
             executor: Option<maka_agent_facts::executor::Selection>,
         ) -> (RunId, Head) {
-            let content = content.into();
+            self.admit_inputs(content.into(), origin, None, executor)
+                .await
+        }
+
+        async fn admit_inputs(
+            &mut self,
+            content: MessageInput,
+            origin: Option<MessageOrigin>,
+            steering: Option<MessageOrigin>,
+            executor: Option<maka_agent_facts::executor::Selection>,
+        ) -> (RunId, Head) {
             let msg_id = format!("msg-{}", self.ts);
             let source_msg = RootSourceMessage {
                 message: DeliveredMessage {
@@ -1933,10 +2248,18 @@ mod readable_context_tail_tests {
                 submitted_intent: None,
                 from_channel: false,
             };
+            let mut source_messages = vec![source_msg];
+            if let Some(origin) = steering {
+                let mut next = source_messages[0].clone();
+                next.message.message_id = format!("{msg_id}-steering");
+                next.message.origin = Some(origin);
+                next.disposition = MessageDisposition::Steering;
+                source_messages.push(next);
+            }
             let input = ContentBlob::json(&RunInput::Message {
                 content,
                 request_fingerprint: None,
-                source_messages: vec![source_msg],
+                source_messages,
             })
             .unwrap();
             let dummy_ref = self.dummy.reference().clone();
@@ -2108,6 +2431,61 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
+    async fn snapshot_chat_preserves_non_room_input_in_folded_groups() {
+        let room = MessageOrigin::Room {
+            root_id: None,
+            session_id: "room".into(),
+            message_id: "mention".into(),
+            author: maka_agent_facts::room::RoomAuthor::Human,
+            reply_to: None,
+            mentions: vec![],
+            hop_count: None,
+        };
+        let space = MessageOrigin::RoomSpace {
+            room_id: "room".into(),
+            space_id: "board".into(),
+            seat_id: "seat".into(),
+        };
+        let automation = MessageOrigin::Automation {
+            automation_id: "task".into(),
+            title: "Report".into(),
+        };
+        let worker = MessageOrigin::BotWorker {
+            session_id: "worker".into(),
+            run_id: None,
+        };
+        let mut fx = Fixture::open().await;
+        for (first, second) in [
+            (room.clone(), automation.clone()),
+            (space.clone(), automation.clone()),
+            (room.clone(), worker.clone()),
+            (space.clone(), worker.clone()),
+            (room.clone(), space.clone()),
+        ] {
+            fx.admit_inputs("update".into(), Some(first), Some(second), None)
+                .await;
+        }
+        let snap = fx.snapshot(fx.history.capture().await.unwrap()).await;
+        for position in [P::Start, P::Tail] {
+            let wire::Page::Ready { chunks, .. } =
+                snapshot_page(&snap, position, true, V::Chat, &CancellationToken::new())
+                    .await
+                    .unwrap();
+            let expected = [&automation, &automation, &worker, &worker, &room];
+            assert_eq!(chunks.len(), expected.len());
+            for (chunk, origin) in chunks.iter().zip(expected) {
+                assert_eq!(chunk.origin.as_ref(), Some(origin));
+                let work = chunk.work.as_ref().unwrap();
+                assert_eq!(work.messages, 2);
+                assert_eq!(
+                    work.reported_worker.as_deref(),
+                    (origin == &worker).then_some("worker")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn canonical_history_sanitizes_nul_for_read_and_preserves_raw_facts() {
         use maka_agent_authority::executor::HISTORY_FILE;
         use maka_agent_facts::attachment::{AttachmentKind, AttachmentRef, StorageRef};
@@ -2156,7 +2534,7 @@ mod readable_context_tail_tests {
         let root = fx._dir.path().canonicalize().unwrap();
         let path = root.join(HISTORY_FILE);
         let mut file = tokio::fs::File::create(&path).await.unwrap();
-        readable_context_into(&fx.history, &cut, None, &mut file, &stop)
+        readable_context_into(&fx.history, &cut, None, false, &mut file, &stop)
             .await
             .unwrap();
         file.flush().await.unwrap();
@@ -2170,7 +2548,7 @@ mod readable_context_tail_tests {
         assert!(text.contains(r#"a\u0000b"#));
         assert!(text.contains(&format!("开始{}结束", "?".repeat(212))));
 
-        let tail = readable_context_tail(&fx.history, &cut, None, text.len(), &stop)
+        let tail = readable_context_tail(&fx.history, &cut, None, false, text.len(), &stop)
             .await
             .unwrap();
         assert!(!tail.truncated);
@@ -2220,11 +2598,11 @@ mod readable_context_tail_tests {
 
         // Within budget: byte-for-byte identical to forward readable_context_into.
         let mut forward = Vec::new();
-        readable_context_into(&fx.history, &cut, None, &mut forward, &stop)
+        readable_context_into(&fx.history, &cut, None, false, &mut forward, &stop)
             .await
             .unwrap();
         let forward_str = String::from_utf8(forward).unwrap();
-        let full_tail = readable_context_tail(&fx.history, &cut, None, 64 * 1024, &stop)
+        let full_tail = readable_context_tail(&fx.history, &cut, None, false, 64 * 1024, &stop)
             .await
             .unwrap();
         assert!(!full_tail.truncated);
@@ -2232,18 +2610,26 @@ mod readable_context_tail_tests {
 
         // Incremental after_run matches forward output after r1.
         let mut forward_after_r1 = Vec::new();
-        readable_context_into(&fx.history, &cut, Some(r1), &mut forward_after_r1, &stop)
-            .await
-            .unwrap();
+        readable_context_into(
+            &fx.history,
+            &cut,
+            Some(r1),
+            false,
+            &mut forward_after_r1,
+            &stop,
+        )
+        .await
+        .unwrap();
         let forward_after_r1 = String::from_utf8(forward_after_r1).unwrap();
-        let tail_after_r1 = readable_context_tail(&fx.history, &cut, Some(r1), 64 * 1024, &stop)
-            .await
-            .unwrap();
+        let tail_after_r1 =
+            readable_context_tail(&fx.history, &cut, Some(r1), false, 64 * 1024, &stop)
+                .await
+                .unwrap();
         assert!(!tail_after_r1.truncated);
         assert_eq!(tail_after_r1.text, forward_after_r1);
 
         // Empty incremental window after latest run.
-        let empty = readable_context_tail(&fx.history, &cut, Some(r3), 64 * 1024, &stop)
+        let empty = readable_context_tail(&fx.history, &cut, Some(r3), false, 64 * 1024, &stop)
             .await
             .unwrap();
         assert!(!empty.truncated);
@@ -2251,7 +2637,7 @@ mod readable_context_tail_tests {
 
         // Tight budget fitting entries 2 and 3 drops entry 1 whole without stripping entry 2's header.
         let budget = forward_after_r1.len();
-        let truncated_tail = readable_context_tail(&fx.history, &cut, None, budget, &stop)
+        let truncated_tail = readable_context_tail(&fx.history, &cut, None, false, budget, &stop)
             .await
             .unwrap();
         assert!(truncated_tail.truncated);
@@ -2290,7 +2676,7 @@ mod readable_context_tail_tests {
 
         // Single oversized entry with no earlier entries: header intact, body truncated cleanly on UTF-8 boundary.
         let budget = header.len() + ENTRY_BODY_TRUNCATED_SUFFIX.len() + 25;
-        let tail = readable_context_tail(&fx.history, &cut, None, budget, &stop)
+        let tail = readable_context_tail(&fx.history, &cut, None, false, budget, &stop)
             .await
             .unwrap();
         assert!(!tail.truncated);
@@ -2301,7 +2687,7 @@ mod readable_context_tail_tests {
         // Add another oversized entry after an earlier one: older entry omitted => truncated = true.
         let _r2 = fx.admit_message(&huge_body, Some(origin)).await;
         let cut2 = fx.history.capture().await.unwrap();
-        let tail2 = readable_context_tail(&fx.history, &cut2, None, budget, &stop)
+        let tail2 = readable_context_tail(&fx.history, &cut2, None, false, budget, &stop)
             .await
             .unwrap();
         assert!(tail2.truncated);
@@ -3376,6 +3762,7 @@ mod readable_context_tail_tests {
             &fx.history,
             &cut,
             None,
+            false,
             64 * 1024,
             &CancellationToken::new(),
         )

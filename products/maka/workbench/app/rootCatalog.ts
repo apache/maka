@@ -150,18 +150,9 @@ export function createRootCatalog(
   checkConnections: () => void,
   options?: {
     excludeCatalogRootId?: () => string | null;
-    selectedRef?: () => { rootId: string; sessionId: string } | null;
   },
 ) {
   const excludedCatalogRootId = () => options?.excludeCatalogRootId?.() ?? null;
-  const selectedRef = () => options?.selectedRef?.() ?? null;
-  const selectedRemoteWorker = signal<{
-    rootId: string;
-    botSessionId: string;
-    session: CatalogSession;
-  } | null>(null);
-  let selectedWorkerLookupKey = '';
-  let selectedWorkerToken = 0;
   const localSessions = signal<readonly CatalogSession[]>([]);
   const filter = signal<AgentSessionFilter>('all');
   const groupedConsumers = new Set<symbol>();
@@ -1155,78 +1146,12 @@ export function createRootCatalog(
   }
   effect(identifyCheckouts);
 
-  effect(() => {
-    change();
-    if (!active()) {
-      selectedWorkerLookupKey = '';
-      selectedRemoteWorker.set(null);
-      return;
-    }
-    const sel = selectedRef();
-    if (!sel || sel.rootId === excludedCatalogRootId()) {
-      selectedWorkerLookupKey = '';
-      selectedRemoteWorker.set(null);
-      return;
-    }
-    const read = sources.get(sel.rootId);
-    const botId = read?.botSessionId ?? null;
-    if (!read || read.mirrored || !botId || sel.sessionId === botId) {
-      selectedWorkerLookupKey = '';
-      selectedRemoteWorker.set(null);
-      return;
-    }
-    if ((read.botWorkers ?? []).some((row) => row.id === sel.sessionId)) {
-      selectedWorkerLookupKey = '';
-      if (selectedRemoteWorker()?.session.id !== sel.sessionId) selectedRemoteWorker.set(null);
-      return;
-    }
-    const key = `${sel.rootId}\0${botId}\0${sel.sessionId}`;
-    if (key === selectedWorkerLookupKey) return;
-    selectedWorkerLookupKey = key;
-    selectedRemoteWorker.set(null);
-    const token = ++selectedWorkerToken;
-    const client = rootClient(sel.rootId);
-    void (async () => {
-      try {
-        const meta = await client.query('agent', 'sessionMetadata', {
-          sessionIds: [sel.sessionId],
-        });
-        if (!alive || selectedWorkerToken !== token) return;
-        const item = meta.sessions.find((row) => row.id === sel.sessionId);
-        if (!item || item.archived || item.parentSessionId !== botId) return;
-        const page = await client.query('agent', 'list', {
-          kind: 'agent',
-          filter: 'all',
-          includeArchived: false,
-          scope: { kind: 'children', sessionId: botId },
-          position: { kind: 'at', cursor: sel.sessionId },
-        });
-        if (!alive || selectedWorkerToken !== token) return;
-        const found = page.sessions.find((row) => row.id === sel.sessionId);
-        if (found && !found.archived) {
-          selectedRemoteWorker.set({ rootId: sel.rootId, botSessionId: botId, session: found });
-        }
-      } catch {
-        // Non-fatal if the remote worker is unreachable or removed.
-      }
-    })();
-  });
-
   const botStates = computed<ReadonlyMap<string, RootBotState>>(() => {
     change();
-    const extra = selectedRemoteWorker();
     const map = new Map<string, RootBotState>();
     for (const [rootId, read] of sources) {
       if (read.mirrored) continue;
-      let workers = read.botWorkers ?? [];
-      if (
-        extra &&
-        extra.rootId === rootId &&
-        extra.botSessionId === (read.botSessionId ?? null) &&
-        !workers.some((row) => row.id === extra.session.id)
-      ) {
-        workers = [...workers, extra.session];
-      }
+      const workers = read.botWorkers ?? [];
       const botId = read.botSessionId ?? null;
       const botWindowRow =
         read.filter === 'all' && botId ? read.window?.sessions.get(botId) : undefined;
@@ -1348,7 +1273,17 @@ export function createRootCatalog(
       const projects = new Map(
         [...sources].map(([rootId, read]) => [rootId, read.projects ?? []] as const),
       );
-      return groupLogicalProjects(merged().rows, projects, identities);
+      const baseRows = merged().rows;
+      const extraUnread = unreadSessions();
+      let combined = baseRows;
+      if (extraUnread.length > 0) {
+        const seen = new Set(baseRows.map((row) => `${row.ref.rootId}\0${row.ref.sessionId}`));
+        const missing = extraUnread.filter(
+          (row) => !seen.has(`${row.ref.rootId}\0${row.ref.sessionId}`),
+        );
+        if (missing.length > 0) combined = [...baseRows, ...missing];
+      }
+      return groupLogicalProjects(combined, projects, identities);
     }),
     errors: computed(() => {
       change();

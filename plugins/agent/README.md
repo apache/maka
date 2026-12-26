@@ -54,9 +54,7 @@ These are public Agent service methods, not an ACP-only privilege. The key is sh
 
 ## Memory records
 
-User-controlled memory endpoints (`memories`, `memory`, `memoryHistory`, `changeMemory`, `memorySource`, and `memoryEvidence` in [`api/src/contract/memory.rs`](api/src/contract/memory.rs)) manage personal and project-scoped memory records on the State Root. Edits use revision CAS; suppressing a record hides matching content from ordinary reads and history while retaining the underlying audit record. Model reads require live execution authority plus both `memory.enabled` and `memory.agentReadEnabled` in settings preferences (disabling model reads leaves user management available). Assertions can bind verified conversation spans via `changeMemory.add_evidence`, and `create.incognito` marks an immutable memory-privacy boundary inherited by derived sessions.
-
-Automatic compaction and marked Runs share one background extraction queue.
+Baka-exclusive memory endpoints (`memories`, `memory`, `changeMemory`, `manageMemory`, and `loadedMemories` in [`api/src/contract/memory.rs`](api/src/contract/memory.rs)) manage persistent personal memories stored in `baka_memories` with cache-invalidation metadata (`baka_memory_meta`) and a derived CJK+identifier FTS5 index (`baka_memory_terms`). Ordinary conversations, Baka worker sub-sessions, Rooms, and non-DM group chats are hard-isolated from Baka memories. In Baka runs (both built-in models and external executors), a frozen hot-tier snapshot (up to 20 pinned / 1,000 tokens + up to 40 active / 1,500 tokens, with at most 15 temporary entries) is reused across warm turns to protect Prompt Cache and refreshed on explicit mutations, expiry, compaction, handoff, or 60-minute idle staleness; cold memories are queried on demand via `ManageMemory(list)` or `Recall`. Model reads require both `memory.enabled` and `memory.agentReadEnabled` in settings preferences (disabling model reads leaves user management available).
 
 ## Proactive discovery
 

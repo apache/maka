@@ -34,6 +34,7 @@ struct DictationHostState {
     revision: u64,
     include_loopback_choice: bool,
     include_openai_choice: bool,
+    include_proprietary_choices: bool,
     fail_connections_query: bool,
     created_connection_credential_configured: bool,
     allow_loopback: bool,
@@ -327,6 +328,51 @@ impl DictationTestHost {
                 }));
             }
 
+            if state.include_proprietary_choices {
+                choices.push(json!({
+                    "name": "Deepgram",
+                    "providerName": "deepgram",
+                    "basis": { "connectionId": "conn-deepgram", "revision": 3 },
+                    "supportedProtocols": ["deepgram_listen_v1"],
+                    "defaultProtocol": "deepgram_listen_v1",
+                    "defaultModel": "nova-3",
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "api.deepgram.com",
+                    "hasCredential": true,
+                    "apiKeyRequired": true,
+                    "ready": true,
+                    "blockedReason": null
+                }));
+                choices.push(json!({
+                    "name": "Alibaba CN",
+                    "providerName": "alibaba-cn",
+                    "basis": { "connectionId": "conn-dashscope", "revision": 4 },
+                    "supportedProtocols": ["dashscope_asr"],
+                    "defaultProtocol": "dashscope_asr",
+                    "defaultModel": "qwen3-asr-flash",
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "dashscope.aliyuncs.com",
+                    "hasCredential": true,
+                    "apiKeyRequired": true,
+                    "ready": true,
+                    "blockedReason": null
+                }));
+                choices.push(json!({
+                    "name": "Doubao Speech",
+                    "providerName": "volcengine-speech",
+                    "basis": { "connectionId": "conn-volcengine", "revision": 5 },
+                    "supportedProtocols": ["volcengine_asr_flash"],
+                    "defaultProtocol": "volcengine_asr_flash",
+                    "defaultModel": "volc.bigasr.auc_turbo",
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "openspeech.bytedance.com",
+                    "hasCredential": true,
+                    "apiKeyRequired": true,
+                    "ready": true,
+                    "blockedReason": null
+                }));
+            }
+
             let resolved = if state.target_connection_id == "conn-local" {
                 json!({
                     "connectionId": "conn-local",
@@ -350,6 +396,45 @@ impl DictationTestHost {
                     "model": state.target_model,
                     "audioDestination": "remote_endpoint",
                     "endpointHost": "api.openai.com",
+                    "ready": true,
+                    "blockedReason": null
+                })
+            } else if state.target_connection_id == "conn-deepgram" {
+                json!({
+                    "connectionId": "conn-deepgram",
+                    "name": "Deepgram",
+                    "providerName": "deepgram",
+                    "basis": { "connectionId": "conn-deepgram", "revision": 3 },
+                    "protocol": state.target_protocol,
+                    "model": state.target_model,
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "api.deepgram.com",
+                    "ready": true,
+                    "blockedReason": null
+                })
+            } else if state.target_connection_id == "conn-dashscope" {
+                json!({
+                    "connectionId": "conn-dashscope",
+                    "name": "Alibaba CN",
+                    "providerName": "alibaba-cn",
+                    "basis": { "connectionId": "conn-dashscope", "revision": 4 },
+                    "protocol": state.target_protocol,
+                    "model": state.target_model,
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "dashscope.aliyuncs.com",
+                    "ready": true,
+                    "blockedReason": null
+                })
+            } else if state.target_connection_id == "conn-volcengine" {
+                json!({
+                    "connectionId": "conn-volcengine",
+                    "name": "Doubao Speech",
+                    "providerName": "volcengine-speech",
+                    "basis": { "connectionId": "conn-volcengine", "revision": 5 },
+                    "protocol": state.target_protocol,
+                    "model": state.target_model,
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "openspeech.bytedance.com",
                     "ready": true,
                     "blockedReason": null
                 })
@@ -917,6 +1002,120 @@ fn local_windows_models_add_deepseek_offers_dictation_toggle() {
     app.press("text:DeepSeek").unwrap();
     app.wait_for("label:API key").unwrap();
     assert!(app.shows("Use for dictation"));
+}
+
+#[test]
+fn proprietary_stt_connections_surface_model_hints_and_protocol_notes() {
+    for (conn_id, protocol, model, expected_note, expect_volc_desc) in [
+        (
+            "conn-deepgram",
+            "deepgram_listen_v1",
+            "nova-3",
+            "Cloud · api.deepgram.com · Deepgram",
+            false,
+        ),
+        (
+            "conn-dashscope",
+            "dashscope_asr",
+            "qwen3-asr-flash",
+            "Cloud · dashscope.aliyuncs.com · DashScope",
+            false,
+        ),
+        (
+            "conn-volcengine",
+            "volcengine_asr_flash",
+            "volc.bigasr.auc_turbo",
+            "Cloud · openspeech.bytedance.com · Volcengine Doubao",
+            true,
+        ),
+    ] {
+        let state = Arc::new(Mutex::new(DictationHostState {
+            storage_prefix: Some(format!("prop-{conn_id}:")),
+            revision: 1,
+            include_proprietary_choices: true,
+            target_connection_id: conn_id.into(),
+            target_protocol: protocol.into(),
+            target_model: Some(model.into()),
+            ..Default::default()
+        }));
+        let mut app = dictation_settings_app(Arc::clone(&state));
+        app.wait_for("text:Enable dictation").unwrap();
+        app.press("role:switch[Enable dictation]").unwrap();
+        app.wait_for(&format!("text:{expected_note}")).unwrap();
+        app.wait_for("text:Model").unwrap();
+        app.wait_for("text:Advanced").unwrap();
+        assert_eq!(
+            app.shows("Volcengine speech resource ID, such as volc.bigasr.auc_turbo."),
+            expect_volc_desc,
+            "unexpected Volcengine resource ID hint for {conn_id}"
+        );
+        app.press("text:Advanced").unwrap();
+        app.wait_for("text:Language").unwrap();
+        assert_eq!(
+            app.shows("Optional regional language code, such as zh-CN, en-US, or ja-JP."),
+            expect_volc_desc,
+            "unexpected Volcengine regional language hint for {conn_id}"
+        );
+    }
+
+    // Edit and save a custom Volcengine resource ID through Settings -> Dictation and confirm re-echo.
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("prop-save-volc:".into()),
+        revision: 1,
+        include_proprietary_choices: true,
+        target_connection_id: "conn-volcengine".into(),
+        target_protocol: "volcengine_asr_flash".into(),
+        target_model: Some("volc.bigasr.auc_turbo".into()),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Cloud · openspeech.bytedance.com · Volcengine Doubao")
+        .unwrap();
+    app.wait_for("text:volc.bigasr.auc_turbo").unwrap();
+
+    app.type_text("label:Model", ".custom").unwrap();
+    app.wait_for("role:button[Save dictation settings]")
+        .unwrap();
+    app.press("role:button[Save dictation settings]").unwrap();
+    app.wait_for_gone("text:Discard changes", std::time::Duration::from_secs(3))
+        .unwrap();
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard.target_model.as_deref(),
+            Some("volc.bigasr.auc_turbo.custom")
+        );
+        assert_eq!(guard.target_protocol, "volcengine_asr_flash");
+    }
+
+    // Re-mount a fresh Settings -> Dictation instance against the same persisted state:
+    // typing ".v2" produces "volc.bigasr.auc_turbo.custom.v2" only if the saved custom ID echoed back.
+    let mut reopened = dictation_settings_app(Arc::clone(&state));
+    reopened.wait_for("text:Enable dictation").unwrap();
+    reopened.press("role:switch[Enable dictation]").unwrap();
+    reopened
+        .wait_for("text:Cloud · openspeech.bytedance.com · Volcengine Doubao")
+        .unwrap();
+    reopened.type_text("label:Model", ".v2").unwrap();
+    reopened
+        .wait_for("role:button[Save dictation settings]")
+        .unwrap();
+    reopened
+        .press("role:button[Save dictation settings]")
+        .unwrap();
+    reopened
+        .wait_for_gone("text:Discard changes", std::time::Duration::from_secs(3))
+        .unwrap();
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard.target_model.as_deref(),
+            Some("volc.bigasr.auc_turbo.custom.v2")
+        );
+        assert_eq!(guard.target_protocol, "volcengine_asr_flash");
+    }
 }
 
 #[test]

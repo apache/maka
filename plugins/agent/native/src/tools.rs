@@ -62,7 +62,7 @@ use uuid::Uuid;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectedTool {
-    pub(crate) requests_memory_extraction: bool,
+    pub(crate) baka_memory_tool: bool,
     pub(crate) requires_turn: bool,
     selection: ServiceTool,
     binding: String,
@@ -261,6 +261,10 @@ impl Declarations {
 
     pub fn excluding(&self, names: &[&str]) -> Self {
         Self(self.0.excluding(names))
+    }
+
+    pub fn with_direct_only(&self, names: &[&str]) -> Self {
+        Self(self.0.with_direct_only(names))
     }
 
     pub fn with_additional(
@@ -749,10 +753,9 @@ pub(crate) fn catalog(
             };
             let selected = SelectedTool {
                 requires_turn: contract == &questions_contract
-                    || (contract == agent_contract && matches!(selection.method.as_str(),
-                        "rememberConversation" | "requestMemoryExtraction")),
-                requests_memory_extraction: contract == agent_contract
-                    && selection.method == "requestMemoryExtraction",
+                    || (contract == agent_contract && selection.method == "manageMemory"),
+                baka_memory_tool: contract == agent_contract
+                    && selection.method == "manageMemory",
                 discovery_group,
                 selection: selection.clone(),
                 binding: binding.execution_basis().into(),

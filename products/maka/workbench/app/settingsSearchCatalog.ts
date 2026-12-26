@@ -78,10 +78,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['connections', 'Connections', '模型连接 providers'],
     ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
   ],
-  memory: [
-    ['pinned-memories', 'Pinned memories', '常驻记忆 固定记忆 personal project 个人 项目'],
-    ['automatic-memories', 'Automatic memories', '自动记忆 提取 recall'],
-  ],
+  memory: [['baka-memories', 'Baka memories', 'Baka 记忆 置顶 自动 提取 recall memory']],
   roles: [],
   skills: [['skills', 'Skills', '技能']],
   mcp: [
@@ -121,11 +118,15 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['system-cache', 'System & cache', '系统 缓存 数据库 compact vacuum 更新'],
   ],
   imports: [
-    ['imports', 'Import', '导入 对话 会话 历史 迁移 claude codex opencode antigravity import'],
+    [
+      'imports',
+      'Import',
+      '导入 对话 会话 历史 迁移 claude codex opencode antigravity deepseek harness dsh import',
+    ],
     [
       'sources',
       'Conversation sources',
-      '来源 目录 文件夹 claude codex opencode antigravity sources',
+      '来源 目录 文件夹 claude codex opencode antigravity deepseek harness dsh sources',
     ],
   ],
   'remote-access': [

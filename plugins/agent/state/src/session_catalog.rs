@@ -47,7 +47,7 @@ mod planned;
 mod query;
 pub(crate) use index::{
     fact_message, has_unknown_effects, index_batch, index_fact, index_run, refresh_activity_at,
-    refresh_snapshot_activity, run_status, sets_message_backend,
+    refresh_snapshot_activity, run_status,
 };
 pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;

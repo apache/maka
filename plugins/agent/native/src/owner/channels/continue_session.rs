@@ -211,7 +211,7 @@ pub(super) fn parse_channel_command(text: &str) -> Option<ChannelCommand> {
 
 /// Fail-closed DM boundary check per channel kind so group chats can never list or attach
 /// to personal desktop conversations.
-pub(super) fn is_direct_message_target(
+pub(in crate::owner) fn is_direct_message_target(
     channel_kind: &str,
     conversation_id: &str,
     sender_id: &str,

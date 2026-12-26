@@ -255,7 +255,7 @@ const CHANNEL_DENIED_REASON: &str = "Application settings cannot be modified fro
 
 fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
     match origin {
-        MessageOrigin::DiscoveryReport { .. } => {
+        MessageOrigin::Discovery { .. } | MessageOrigin::DiscoveryReport { .. } => {
             "Application settings cannot be modified during discovery patrols or reports."
         }
         MessageOrigin::BotWorker { .. } => {
@@ -1283,7 +1283,7 @@ mod tests {
                 UPDATE,
                 json!({
                     "expectedRevision": 2,
-                    "memory": { "agentReadEnabled": true },
+                    "memory": { "agentReadEnabled": false },
                     "compactionPrompt": "   "
                 }),
             )
@@ -1457,7 +1457,7 @@ mod tests {
             fx.wait_done(&session_full, &direct).await;
             let policy = fx.policy().await;
             assert_eq!(policy.revision, 3);
-            assert!(policy.policy.memory.agent_read_enabled);
+            assert!(!policy.policy.memory.agent_read_enabled);
             assert_eq!(policy.policy.compaction_prompt, None);
 
             let spawn = fx.send(&session_full, json!("spawn-child")).await;

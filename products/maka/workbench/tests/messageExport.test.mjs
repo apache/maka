@@ -201,6 +201,60 @@ test('formatMessagesAsMarkdown and formatMessagesAsPlainText handle single and m
   assert.equal(formatMessagesAsPlainText([]), '');
 });
 
+test('exports keep inline code backslashes and math TeX intact when escapes are present', () => {
+  const md = ['Quote: **Q4/\\_signed\\_/Terms.pdf**', 'Regex: `a\\.b` and math $x\\_i$.'].join(
+    '\n',
+  );
+  const messages = [{ role: 'user', author: 'You', markdown: md }];
+  const seenTex = [];
+  const html = buildMessageExportHtml(messages, {
+    renderMathSvg: (tex) => {
+      seenTex.push(tex);
+      return '<svg></svg>';
+    },
+  });
+  assert.deepEqual(seenTex, ['x_i']);
+  assert.ok(html.includes('<strong>Q4/_signed_/Terms.pdf</strong>'));
+  assert.ok(html.includes('<code>a\\.b</code>'));
+  assert.ok(markdownToPlainText(md).includes('Q4/_signed_/Terms.pdf'));
+  assert.ok(markdownToPlainText(md).includes('a\\.b'));
+});
+
+test('exports treat one backslash before a code opener as escaped and two as a literal backslash', () => {
+  const one = 'Regex: \\`a\\.b`';
+  const two = 'Regex: \\\\`a\\.b`';
+  const htmlOne = buildMessageExportHtml([{ role: 'user', author: 'You', markdown: one }]);
+  const htmlTwo = buildMessageExportHtml([{ role: 'user', author: 'You', markdown: two }]);
+  assert.ok(!htmlOne.includes('<code>'));
+  assert.ok(htmlOne.includes('`a.b`'));
+  assert.ok(htmlTwo.includes('<p>Regex: \\<code>a\\.b</code></p>'));
+  assert.ok(markdownToPlainText(one).includes('`a.b`'));
+  assert.ok(markdownToPlainText(two).includes('\\a\\.b'));
+});
+
+test('exports pair backslashes before links and escape the opener only for odd runs', () => {
+  const link = '[manual](guide.md)';
+  const anchor = '<a href="guide.md">manual</a>';
+  for (const [count, expectedHtml, expectedText] of [
+    [0, anchor, 'manual'],
+    [1, link, link],
+    [2, '\\' + anchor, '\\manual'],
+    [3, '\\' + link, '\\' + link],
+    [4, '\\\\' + anchor, '\\\\manual'],
+  ]) {
+    const markdown = 'Docs: ' + '\\'.repeat(count) + link;
+    const html = buildMessageExportHtml([{ role: 'user', author: 'You', markdown }]);
+    assert.ok(html.includes('<p>Docs: ' + expectedHtml + '</p>'), markdown);
+    assert.equal(markdownToPlainText(markdown), 'Docs: ' + expectedText);
+  }
+});
+
+test('brackets in plain text do not split surrounding emphasis', () => {
+  const markdown = '**See \\\\[draft] and \\\\\\[manual](guide.md)**';
+  const html = buildMessageExportHtml([{ role: 'user', author: 'You', markdown }]);
+  assert.ok(html.includes('<p><strong>See \\[draft] and \\[manual](guide.md)</strong></p>'));
+});
+
 test('exports preserve spaced asterisks alongside emphasis', () => {
   const text = 'Volume: 2 * 3 * 4 = *24*';
   const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];

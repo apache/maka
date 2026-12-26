@@ -4319,13 +4319,16 @@ impl Cx {
                         HintAt::Pointer,
                     ))
                 };
+                let has_mark = inlines_have_mark(content);
                 let el = span
                     .element_ref(&target)
                     .focusable(true)
                     .text_color(move || theme().primary)
-                    .underline()
-                    .text_decoration_color(move || theme().primary.opacity(0.4))
-                    .text_decoration_thickness(px(1.0))
+                    .when(!has_mark, |t| {
+                        t.underline()
+                            .text_decoration_color(move || theme().primary.opacity(0.4))
+                            .text_decoration_thickness(px(1.0))
+                    })
                     // No offset of its own: the native backends clip a
                     // decoration to the text's box, so a fixed one below a
                     // tight line's box hides the underline (#447).
@@ -4350,10 +4353,37 @@ impl Cx {
                 content,
             } => {
                 let id = SharedString::from(id.clone());
+                let in_link = self.link.borrow().is_some();
                 let span = self.span(content, key);
+                let active = *active;
+                let part = if active { Part::ActiveMark } else { Part::Mark };
+                if in_link {
+                    let class_prop = self.props.classes;
+                    let style_prop = self.props.styles;
+                    let mut el = span
+                        .underline()
+                        .text_decoration_color(move || {
+                            theme().primary.opacity(if active { 0.65 } else { 0.45 })
+                        })
+                        .text_decoration_thickness(px(1.0));
+                    if !self.typed.is_empty() {
+                        let style = std::mem::take(el.style());
+                        *el.style() = self.typed.refine(part, style);
+                    }
+                    return el
+                        .app_class(move || class_prop.with(|classes| classes.get(part).cloned()))
+                        .inline_style(move || {
+                            style_prop.with(|styles| {
+                                styles
+                                    .get(part)
+                                    .map(style_without_color)
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .into_element();
+                }
                 let mut label = String::new();
                 super::document::inline_text(content, &mut label);
-                let active = *active;
                 let hint = (!is_terminal() && title.is_some()).then(|| {
                     let title = title.clone().map(SharedString::from);
                     link_hint(|| None, move || title.clone(), HintAt::Pointer)
@@ -4371,8 +4401,7 @@ impl Cx {
                     .when_some(title.clone(), |t, title| t.hint(title))
                     .when_some(hint, |t, hint| t.child(hint))
                     .on_press(self.mark_press(id));
-                self.part(el, if active { Part::ActiveMark } else { Part::Mark })
-                    .into_element()
+                self.part(el, part).into_element()
             }
             Inline::Image(image) => {
                 if self.stream_frame.is_some() {
@@ -5696,6 +5725,42 @@ fn copy_icon(done: &AnimatedValue) -> AnyElement {
 
 /// The text color that reads on background `bg`: near black on a light
 /// color, near white on a dark one (by relative luminance).
+fn style_without_color(style: &nsh_core::element::Style) -> nsh_core::element::Style {
+    nsh_core::element::Style::from_decls(
+        style
+            .decls()
+            .iter()
+            .filter(|decl| {
+                !matches!(
+                    decl,
+                    nsh_core::StyleDecl::Set(nsh_core::StyleKey::Color, _)
+                        | nsh_core::StyleDecl::Default(nsh_core::StyleKey::Color, _)
+                        | nsh_core::StyleDecl::CurrentColor(nsh_core::StyleKey::Color)
+                )
+            })
+            .cloned(),
+    )
+}
+
+fn inlines_have_mark(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Mark { .. } => true,
+        Inline::Source { content, .. }
+        | Inline::Strong { content }
+        | Inline::Emphasis { content }
+        | Inline::Strikethrough { content }
+        | Inline::Underline { content }
+        | Inline::Highlight { content, .. }
+        | Inline::SearchMatch { content, .. }
+        | Inline::TextStyle { content, .. }
+        | Inline::Superscript { content }
+        | Inline::Subscript { content }
+        | Inline::Small { content }
+        | Inline::Link { content, .. } => inlines_have_mark(content),
+        _ => false,
+    })
+}
+
 fn ink_on(bg: Hsla) -> Hsla {
     let c = nsh_core::color::Rgba::from(bg);
     let lin = |v: f32| {

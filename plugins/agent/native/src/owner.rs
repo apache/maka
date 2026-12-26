@@ -166,7 +166,7 @@ struct CapturedRun {
     internal_bindings: Arc<BTreeMap<String, Option<String>>>,
     automatic_memory_epoch: Option<u64>,
     memory_admission: maka_agent_facts::memory::MemoryAdmission,
-    memory: Option<Arc<MemoryProjection>>,
+    memory: Option<Arc<maka_agent_facts::memory::MemoryProjection>>,
     behavior: Option<SystemPrompt>,
     model: Option<crate::model::AcceptedModel>,
     executor: Option<crate::executor::Accepted>,
@@ -357,6 +357,7 @@ pub(crate) struct Owner {
     role_write_lock: tokio::sync::Mutex<()>,
     legacy_presets_migrated: tokio::sync::OnceCell<()>,
     pub import_roots: Vec<workspace::Root>,
+    import_summaries: Arc<maka_session_import::catalog::SummaryCache>,
     pub(crate) managed_worktrees: std::path::PathBuf,
     /// The user's home directory, which a leading `~` in a caller's path
     /// stands for.
@@ -647,13 +648,7 @@ impl Owner {
                     "agent_configuration_unavailable"
                 })?,
         );
-        let durable = if execution.is_none() {
-            durable.with_checkpoint_memory_policy(Arc::new(memory::CheckpointPolicy(
-                configuration.clone(),
-            )))
-        } else {
-            durable
-        };
+
         let recall = Arc::new(recall::Recall {
             authority: Default::default(),
             store: persistence.store().clone(),
@@ -742,14 +737,7 @@ impl Owner {
         let services = context.services();
         let managed = execution.is_some();
         let prepared_tools = tokio::task::spawn_blocking(move || {
-            if managed {
-                settings.tools.retain(|tool| {
-                    tool.method != "requestMemoryExtraction"
-                        || !services
-                            .binding(&tool.target)
-                            .is_ok_and(|binding| binding.contract() == &*crate::AGENT_CONTRACT)
-                });
-            }
+            let _ = managed;
             let mut catalog =
                 crate::tools::catalog(services, &settings.tools, additional, &always_visible)?;
             catalog.tools = catalog
@@ -878,6 +866,7 @@ impl Owner {
             prefix,
             data_source,
             import_roots,
+            import_summaries: Default::default(),
             managed_worktrees,
             home,
             revision,
@@ -1892,8 +1881,10 @@ impl Owner {
         if basis.model.is_none() {
             excluded.push(compaction::TOOL);
         }
-        if basis.automatic_memory_epoch.is_none() {
-            excluded.extend(self.memory_extraction_tool_names());
+        if !self.is_baka_memory_session(session)
+            || basis.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded
+        {
+            excluded.extend(self.baka_memory_tool_names());
         }
         Ok(if excluded.is_empty() {
             selected
@@ -1901,10 +1892,10 @@ impl Owner {
             selected.excluding(&excluded)
         })
     }
-    fn memory_extraction_tool_names(&self) -> impl Iterator<Item = &str> {
+    fn baka_memory_tool_names(&self) -> impl Iterator<Item = &str> {
         self.tool_basis
             .iter()
-            .filter(|tool| tool.requests_memory_extraction)
+            .filter(|tool| tool.baka_memory_tool)
             .map(crate::tools::SelectedTool::name)
     }
     fn select_catalog_tools(
@@ -1938,7 +1929,12 @@ impl Owner {
                     })
             })
             .collect();
-        catalog.excluding(&excluded)
+        let selected = catalog.excluding(&excluded);
+        if session.is_some_and(|id| self.is_baka_memory_session(id)) {
+            selected.with_direct_only(&["Recall"])
+        } else {
+            selected
+        }
     }
 }
 pub(crate) fn is_external_selection(selection: &maka_agent_facts::executor::Selection) -> bool {

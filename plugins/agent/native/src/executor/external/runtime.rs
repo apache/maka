@@ -1130,6 +1130,37 @@ impl Pipe {
             exit_deadline: None,
         }
     }
+    #[cfg(test)]
+    pub(super) fn duplex(
+        input: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        reader: BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+        stop: CancellationToken,
+        retired: CancellationToken,
+        failed: CancellationToken,
+    ) -> Self {
+        Self {
+            wire: Wire::Lines {
+                input,
+                reader,
+                buffer: Vec::new(),
+            },
+            next_id: 0,
+            line_bytes: 0,
+            parsing: None,
+            encoding: None,
+            events: Default::default(),
+            ignored_responses: Default::default(),
+            setup_usage: None,
+            cancellation: stop.clone(),
+            retired,
+            stop,
+            observation: None,
+            exited: CancellationToken::new(),
+            failed,
+            watch_failed: CancellationToken::new(),
+            exit_deadline: None,
+        }
+    }
     pub fn turn_started(&self) {
         if let Some(observation) = &self.observation {
             observation

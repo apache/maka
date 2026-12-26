@@ -1992,7 +1992,12 @@ export type DictationTarget = {
   protocol: DictationProtocol;
   model?: string | null;
 };
-export type DictationProtocol = 'deepseek_tools_asr' | 'openai_audio_transcriptions';
+export type DictationProtocol =
+  | 'deepseek_tools_asr'
+  | 'openai_audio_transcriptions'
+  | 'deepgram_listen_v1'
+  | 'dashscope_asr'
+  | 'volcengine_asr_flash';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -3208,47 +3213,7 @@ export type AgentScheduleResult =
       kind: 'rejected';
       reason: string;
     };
-export type MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
-export type MemoryStatement = 'unspecified' | 'assertion' | 'preference' | 'intention';
-export type MemoryTemporal =
-  | {
-      kind: 'unspecified';
-    }
-  | {
-      kind: 'timeless';
-    }
-  | {
-      kind: 'interval';
-      start: number;
-      end?: number | null;
-    };
-export type MemoryScope =
-  | {
-      kind: 'personal';
-    }
-  | {
-      kind: 'project';
-      sessionId: string;
-    }
-  | {
-      kind: 'registered_project';
-      projectId: string;
-      path: string;
-    };
-export type RecallFactSource =
-  | {
-      kind: 'user_operation';
-      operationId: string;
-      [k: string]: unknown | undefined;
-    }
-  | {
-      kind: 'conversation';
-      sessionId: string;
-      row: HistoryRowAddress;
-      start: number;
-      end: number;
-      [k: string]: unknown | undefined;
-    };
+export type MemorySource = 'user' | 'baka';
 /**
  * Safe declarative workspace access bound for a role.
  * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
@@ -3315,6 +3280,7 @@ export type AgentImportsPage =
   | {
       kind: 'catalog';
       source: AgentImportSourceRef;
+      archiveStatusUnknown?: boolean;
       /**
        * @maxItems 16
        */
@@ -3651,6 +3617,10 @@ export type AgentImportLocation =
     }
   | {
       kind: 'antigravity';
+      path: string;
+    }
+  | {
+      kind: 'deepseek_harness';
       path: string;
     };
 export type AgentImportRecordKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'note';
@@ -5059,6 +5029,11 @@ export type MessageOrigin =
   | {
       kind: 'discovery_report';
       sessionId: string;
+    }
+  | {
+      kind: 'discovery';
+      taskId: string;
+      title: string;
     };
 export type AgentRoomAuthor =
   | {
@@ -7027,6 +7002,7 @@ export interface AgentExternalAcpCandidate {
   executable: string;
   args: string[];
   configured: boolean;
+  configuredId?: string | null;
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
@@ -8685,20 +8661,15 @@ export interface AgentRecallPage {
   gaps: string[];
 }
 export interface RecallFact {
-  metadata: MemoryMetadata;
   id: string;
-  revision: number;
-  assertion: number;
-  scope: MemoryScope;
-  body: string;
-  sources: RecallFactSource[];
-  sourcesComplete: boolean;
-  [k: string]: unknown | undefined;
-}
-export interface MemoryMetadata {
-  kind: MemoryKind;
-  statement: MemoryStatement;
-  temporal: MemoryTemporal;
+  content: string;
+  pinned: boolean;
+  source: MemorySource;
+  sourceSessionId?: string | null;
+  sourceMessageId?: string | null;
+  expiresAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
 }
 export interface AgentSession {
   hostCapabilities?: HostCapabilities;
@@ -8841,6 +8812,7 @@ export interface AgentImportPreview {
   records: number;
   bytes: number;
   incompleteTail: boolean;
+  attachmentsUnavailable?: boolean;
   /**
    * @maxItems 8
    */

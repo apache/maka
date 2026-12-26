@@ -301,6 +301,32 @@ impl ToolCatalog {
         self.filtered(|_, entry| entry.nesting == ToolNesting::DirectOnly)
     }
 
+    /// Marks the named tools as `DirectOnly` (excluded from Code Mode `exec` nesting)
+    /// without altering their definitions or authority.
+    pub fn with_direct_only(&self, names: &[&str]) -> Self {
+        let mut changed = false;
+        let mut next = (*self.entries).clone();
+        for name in names {
+            if let Some(entry) = next.get_mut(*name)
+                && entry.nesting != ToolNesting::DirectOnly
+            {
+                *entry = Arc::new(RegisteredTool {
+                    nesting: ToolNesting::DirectOnly,
+                    ..(**entry).clone()
+                });
+                changed = true;
+            }
+        }
+        if !changed {
+            return self.clone();
+        }
+        Self {
+            entries: Arc::new(next),
+            discovery: self.discovery,
+            request_bindings: self.request_bindings.clone(),
+        }
+    }
+
     pub fn is_direct_only(&self, name: &str) -> bool {
         self.entries
             .get(name)

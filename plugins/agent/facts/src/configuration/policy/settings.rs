@@ -61,6 +61,14 @@ pub struct MemoryPolicy {
     pub enabled: bool,
     pub agent_read_enabled: bool,
 }
+impl Default for MemoryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            agent_read_enabled: true,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "DecisionPolicy")]
@@ -141,6 +149,9 @@ pub const MAX_DICTATION_PROMPT_CHARS: usize = 1024;
 pub enum DictationProtocol {
     DeepseekToolsAsr,
     OpenaiAudioTranscriptions,
+    DeepgramListenV1,
+    DashscopeAsr,
+    VolcengineAsrFlash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

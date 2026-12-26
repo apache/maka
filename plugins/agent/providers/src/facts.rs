@@ -46,6 +46,9 @@ pub enum AuthKind {
 pub enum AudioTranscriptionProtocol {
     DeepseekToolsAsr,
     OpenaiAudioTranscriptions,
+    DeepgramListenV1,
+    DashscopeAsr,
+    VolcengineAsrFlash,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

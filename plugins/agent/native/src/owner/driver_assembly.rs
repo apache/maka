@@ -282,7 +282,7 @@ impl Owner {
             .for_run(access.clone(), &mcp.bindings, live_tools)
             .map_err(RunError::InvalidInput)?;
         let owner = access.owner().map_err(RunError::InvalidInput)?;
-        let can_mark_memory = access.spec().automatic_memory_epoch.is_some();
+
         let live_tools =
             super::image_generation::bind_for_run(owner.clone(), access.clone(), live_tools)
                 .map_err(RunError::InvalidInput)?;
@@ -298,9 +298,15 @@ impl Owner {
             live_tools,
         )
         .map_err(RunError::InvalidInput)?;
+        let is_baka_memory = self.is_baka_memory_session(&access.execution().session_id);
         let live_tools =
             super::quick_tools_tools::bind_for_run(owner, access, &self.tools, live_tools)
                 .map_err(RunError::InvalidInput)?;
+        let live_tools = if is_baka_memory {
+            live_tools.with_direct_only(&["Recall"])
+        } else {
+            live_tools
+        };
         // Keep the admitted tool declarations across Host activations.
         let direct_only: std::collections::BTreeSet<_> =
             live_tools.direct_only().names().into_iter().collect();
@@ -325,10 +331,6 @@ impl Owner {
                         != mcp.bindings.get(&definition.name)
             })
             .map(|definition| definition.name.as_str())
-            .chain(
-                self.memory_extraction_tool_names()
-                    .filter(|_| !can_mark_memory),
-            )
             .collect();
         let catalog = live_tools.excluding(&excluded);
         let always_visible: Vec<_> = [
@@ -486,6 +488,13 @@ impl Owner {
                         } else { source };
                         let model = driver_model::DriverModel {
                         memory: basis.memory.clone(),
+                        compacted_memory: Default::default(),
+                        allow_memory_replay: self.is_baka_memory_session(&view.spec.session_id)
+                            && view.spec.memory_admission
+                                == maka_agent_facts::memory::MemoryAdmission::Enabled,
+                        exclude_memory_tools: !self.is_baka_memory_session(&view.spec.session_id)
+                            || view.spec.memory_admission
+                                == maka_agent_facts::memory::MemoryAdmission::Excluded,
                         state: state.clone(),
                         history: state.session_history(view.spec.owner.clone(), view.spec.session_id.clone()),
                         log: Arc::new(lease.store()),
@@ -575,8 +584,25 @@ impl Owner {
                         }
                         let inputs = driver_executor_inputs::NativeInputs::new(self.clone(), access.clone(), claim.clone()).map_err(|error| RunError::InvalidInput(error.to_string()))?;
                         let instructions: Option<SystemPrompt> = self.run_content(view.run, &view.spec.system_prompt).await?;
+                        let memory_block = if self.is_baka_memory_session(&view.spec.session_id)
+                            && view.spec.memory_admission
+                                == maka_agent_facts::memory::MemoryAdmission::Enabled
+                        {
+                            basis
+                                .memory
+                                .as_deref()
+                                .and_then(maka_agent_facts::memory::MemoryProjection::active_memories_block)
+                        } else {
+                            None
+                        };
+                        let instructions = match (instructions.map(|prompt| prompt.text), memory_block) {
+                            (Some(base), Some(mem)) if !base.trim().is_empty() => Some(format!("{base}\n\n{mem}")),
+                            (_, Some(mem)) => Some(mem),
+                            (Some(base), None) => Some(base),
+                            (None, None) => None,
+                        };
                         let state_root = self.store.owned_root()?.canonical_path().to_path_buf();
-                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions: instructions.map(|prompt| prompt.text), cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
+                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
                     }
                     _ => return Err(RunError::InvalidInput("Run has no unique current backend".into())),
                 };

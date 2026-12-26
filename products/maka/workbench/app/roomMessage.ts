@@ -470,15 +470,45 @@ function isBlockquoteLine(line: string): boolean {
   return line.trimStart().startsWith('>');
 }
 
+function escapeQuoteLabel(label: string): string {
+  return label.replace(/[\\`*_~$\[]/g, (ch, offset: number, text: string) => {
+    // Keep underscores inside ASCII words (for example Q4_report.pdf) literal.
+    if (
+      ch === '_' &&
+      /[A-Za-z0-9]/.test(text[offset - 1] ?? '') &&
+      /[A-Za-z0-9]/.test(text[offset + 1] ?? '')
+    ) {
+      return ch;
+    }
+    return `\\${ch}`;
+  });
+}
+
+function codeSpanQuoteLabel(label: string): string {
+  let maxRun = 0;
+  for (const run of label.match(/`+/g) ?? []) {
+    maxRun = Math.max(maxRun, run.length);
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const pad = label.startsWith('`') || label.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${label}${pad}${fence}`;
+}
+
+function formatQuoteLabel(label: string): string {
+  if (escapeQuoteLabel(label) === label) return label;
+  // A code span keeps the literal filename contiguous in stored text so Room search can find it.
+  return codeSpanQuoteLabel(label);
+}
+
 export function formatRoomQuote(quote: QuoteRef): string {
-  const header = quote.label ? `> **${quote.label}**\n` : '';
+  const header = quote.label ? `> **${formatQuoteLabel(quote.label)}**\n` : '';
   const body = quote.text
     .split(/\r?\n/)
     .map((line) => `> ${line}`)
     .join('\n');
   const block = header + body;
   // The Room host scans even blockquotes for mentions and unescapes a backslash before @.
-  const quoted = block.includes('](maka://') ? block.replace(/\[(?=\\?@)/g, '\\u005b') : block;
+  const quoted = block.includes('](maka://') ? block.replace(/\\?\[(?=\\?@)/g, '\\u005b') : block;
   return quote.note ? `${quoted}\n\n${quote.note}` : quoted;
 }
 
@@ -551,7 +581,8 @@ export function stripInlineMention(text: string, sessionId: string): string {
   return text.replace(re, '');
 }
 
-const MARKDOWN_LINK_RE = /\[((?:\\[^\r\n]|[^\]\\\r\n])+)\]\((?:[^)\r\n]+)\)/g;
+const PREVIEW_TOKEN_RE =
+  /(?<![\\`])(?:\\\\)*(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)|(?<!\\)(\\*)\[((?:\\[^\r\n]|[^\[\]\\\r\n])+)\]\([^\r\n)]+\)/g;
 
 /** Format raw Room message Markdown into clean single/multi-line preview prose for quotes, pins, and search snippets. */
 export type RoomLink = {
@@ -564,11 +595,31 @@ export function formatRoomLatency(rttMs: number): string {
   return rounded < 1 ? '<1 ms' : `${rounded} ms`;
 }
 
+const GENERATED_QUOTE_LABEL_RE =
+  /(?<=(?:^|[\s…])> \*\*|^…)(`+)(?!`)(.*?)(?<!`)\1(?=\*\*(?:$|[\r\n…]| >))/g;
+
 export function formatRoomPreviewText(text: string): string {
-  return text
-    .replace(MARKDOWN_LINK_RE, (_, label: string) => label.replace(/\\([\[\]\\])/g, '$1'))
-    .replace(/\s+/g, ' ')
-    .trim();
+  const preview = (part: string) =>
+    part
+      .replace(PREVIEW_TOKEN_RE, (match, ticks, slashes: string, label: string) => {
+        if (ticks) return match;
+        const prefix = '\\'.repeat(Math.floor(slashes.length / 2));
+        if (slashes.length % 2) return prefix + match.slice(slashes.length);
+        return prefix + label.replace(/\\([\[\]\\])/g, '$1');
+      })
+      .replace(/\s+/g, ' ');
+
+  let out = '';
+  let cursor = 0;
+  for (const match of text.matchAll(GENERATED_QUOTE_LABEL_RE)) {
+    let label = match[2]!;
+    if (label.startsWith(' ') && label.endsWith(' ') && /[^ ]/.test(label)) {
+      label = label.slice(1, -1);
+    }
+    out += preview(text.slice(cursor, match.index)) + label;
+    cursor = match.index + match[0].length;
+  }
+  return (out + preview(text.slice(cursor))).trim();
 }
 
 export type RoomInlineSegment =

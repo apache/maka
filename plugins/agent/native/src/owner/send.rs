@@ -341,32 +341,12 @@ impl Owner {
         if parent.cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err("agent_closed".into());
         }
-        let (snapshot, master_epoch) = self
+        let snapshot = self
             .configuration
-            .runtime_policy_with_memory_epoch()
+            .runtime_policy()
             .await
             .map_err(|_| "agent_preferences_unavailable")?;
-        let capture_automatic = matches!(pins, PinCapture::NewRun | PinCapture::Queued)
-            && snapshot.policy.memory.enabled
-            && snapshot.policy.memory.agent_read_enabled
-            && self.store.checkpoint_execution().is_none();
-        let (room, automatic_grant) = if capture_automatic {
-            self.store
-                .data_writer()
-                .map_err(|e| e.to_string())?
-                .query(maka_agent_state::memory::automatic::SendState {
-                    owner: self.run_owner(),
-                    session: id.to_owned(),
-                })
-                .await
-                .map_err(|e| e.to_string())?
-        } else {
-            (
-                self.rooms()?.exists(id).await.map_err(|e| e.to_string())?,
-                None,
-            )
-        };
-        if room {
+        if self.rooms()?.exists(id).await.map_err(|e| e.to_string())? {
             return Err("agent_room_has_no_backend".into());
         }
         if self.settings.bot {
@@ -476,52 +456,18 @@ impl Owner {
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
-        let user_run = !external
+        let baka_memory_eligible = is_bot
             && !matches!(pins, PinCapture::Excluded)
-            && matches!(
-                parent.identity,
-                maka_capabilities::call::Identity::Native
-                    | maka_capabilities::call::Identity::Remote { .. }
-            );
-        let memory_admission = self.memory_admission(&session.configuration, user_run, &snapshot);
-        let pinned = if matches!(pins, PinCapture::NewRun | PinCapture::Continuation)
-            && memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled
-        {
-            Some(
-                self.pin_capture(id, &session.configuration, snapshot.revision)
-                    .await?,
-            )
+            && snapshot.policy.memory.enabled
+            && snapshot.policy.memory.agent_read_enabled;
+        let memory_admission = if matches!(pins, PinCapture::Excluded) {
+            maka_agent_facts::memory::MemoryAdmission::Excluded
+        } else if baka_memory_eligible {
+            maka_agent_facts::memory::MemoryAdmission::Enabled
         } else {
-            None
+            maka_agent_facts::memory::MemoryAdmission::Unknown
         };
-        let automatic_memory_epoch = if capture_automatic
-            && (!is_bot
-                || automatic_grant
-                    .as_ref()
-                    .is_some_and(|grant| grant.enabled && grant.master_epoch == master_epoch))
-            && memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled
-        {
-            match self
-                .capture_automatic_memory_epoch(
-                    id,
-                    &session.configuration,
-                    automatic_grant,
-                    master_epoch,
-                    pinned
-                        .as_ref()
-                        .map(|capture| capture.scopes.project.location.as_str()),
-                )
-                .await
-            {
-                Ok(epoch) => epoch,
-                Err(error) => {
-                    tracing::warn!(session=id, %error, "Automatic memory capture unavailable");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let automatic_memory_epoch = None;
         let core = if is_bot {
             bot::bot_prompt(
                 language,
@@ -548,16 +494,40 @@ impl Owner {
                 advertise_roles,
             )
             .await?;
-        let memory = match pinned {
-            Some(capture) => self
-                .store
-                .data_writer()
-                .map_err(|e| e.to_string())?
-                .query(capture)
-                .await
-                .map_err(|e| e.to_string())?
-                .map(Arc::new),
-            None => None,
+        let backend_changed = if baka_memory_eligible && matches!(pins, PinCapture::NewRun) {
+            self.latest_session_run(id).await?.is_some_and(|latest| {
+                match (&latest.spec.backend, &model, &executor) {
+                    (BackendSpec::Model { binding: prev, .. }, Some(curr), None) => {
+                        prev != &curr.binding
+                    }
+                    (
+                        BackendSpec::Executor {
+                            selection: prev, ..
+                        },
+                        None,
+                        Some(curr),
+                    ) => {
+                        prev.executor != curr.selection.executor
+                            || prev.settings != curr.selection.settings
+                    }
+                    _ => true,
+                }
+            })
+        } else {
+            false
+        };
+        let memory = if baka_memory_eligible
+            && matches!(pins, PinCapture::NewRun | PinCapture::Continuation)
+        {
+            let is_continuation = matches!(pins, PinCapture::Continuation);
+            self.capture_baka_memory_projection(
+                id,
+                is_continuation || backend_changed,
+                is_continuation,
+            )
+            .await?
+        } else {
+            None
         };
         let basis = CapturedRun {
             automatic_memory_epoch,
@@ -571,6 +541,7 @@ impl Owner {
                 session.configuration.compaction_prompt.as_deref(),
                 &snapshot,
                 language,
+                is_bot,
             )),
             collaboration_mode: session.configuration.collaboration_mode,
             background_kind: BackgroundKind::Interactive,
@@ -743,11 +714,32 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let delivery = if self.bot.is(&id) {
+        let channel_origin = if origin.is_none() && self.settings.bot && self.bot.is(&id) {
+            self.configuration
+                .channel_inbox_origin_for_operation(operation.operation)
+                .await
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
+        let from_channel = channel_origin.is_some();
+        let is_non_dm_channel = channel_origin.as_ref().is_some_and(|ch| {
+            !super::channels::is_direct_message_target(
+                &ch.channel_kind,
+                &ch.conversation_id,
+                &ch.sender_id,
+                &ch.reply_target,
+            )
+        });
+        let is_room_origin = matches!(
+            origin,
+            Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
+        );
+        let memory_isolated = is_room_origin || is_non_dm_channel;
+        let delivery = if memory_isolated {
+            SendDelivery::Queue
+        } else if self.bot.is(&id) {
             match origin {
-                Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }) => {
-                    SendDelivery::Queue
-                }
                 Some(MessageOrigin::Session { .. }) if self.settings.bot => {
                     delivery.unwrap_or(SendDelivery::Queue)
                 }
@@ -809,14 +801,9 @@ impl Owner {
             (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
             _ => ActiveDelivery::Queue,
         };
-        // A later Run captures its own memory projection. Steering cannot change
-        // the active Run's projection, even when it falls back to a followup.
-        let queued_eligibility = if origin.is_none()
-            && matches!(
-                parent.identity,
-                maka_capabilities::call::Identity::Native
-                    | maka_capabilities::call::Identity::Remote { .. }
-            ) {
+        // A later Run captures its own memory projection. Rooms and non-DM group chats
+        // are hard-isolated from Baka memory even when queued.
+        let queued_eligibility = if !memory_isolated {
             maka_agent_facts::memory::MemoryAdmission::Disabled
         } else {
             maka_agent_facts::memory::MemoryAdmission::Excluded
@@ -840,7 +827,7 @@ impl Owner {
                 Followup::Queued(view.run)
             }
         });
-        let pins = if origin.is_some() {
+        let pins = if memory_isolated {
             PinCapture::Excluded
         } else if active.is_some() {
             PinCapture::Queued
@@ -865,17 +852,9 @@ impl Owner {
             }
             Err(error) => return Err(error.into()),
         };
-        let from_channel = origin.is_none()
-            && self.settings.bot
-            && self.bot.is(&id)
-            && self
-                .configuration
-                .channel_inbox_contains_operation(operation.operation)
-                .await
-                .map_err(|error| error.to_string())?;
         let initial_steering = active.is_some() && matches!(active_delivery, ActiveDelivery::Steer);
         if !initial_steering {
-            self.check_pinned_model(&id, &basis)?;
+            self.check_pinned_model(&basis)?;
         }
         let skill_tools = self.skill_tool_names(
             &id,
@@ -1037,7 +1016,7 @@ impl Owner {
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
         if initial_steering {
-            self.check_pinned_model(&id, &basis)?;
+            self.check_pinned_model(&basis)?;
         }
         basis.memory = None;
         basis.memory_admission = queued_eligibility;

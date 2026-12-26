@@ -12,8 +12,8 @@
     }
   },
   "include": [
-    "../../../products/maka/ios-shell/app/Entry.tsx",
-    "../../../products/maka/ios-shell/app/native.d.ts",
+    "../../../products/maka/mobile-core/app/Entry.tsx",
+    "../../../products/maka/mobile-core/app/native.d.ts",
     "../../../products/maka/web-nsh/App.tsx",
     "../../../products/maka/workbench/app/Bootstrap.tsx",
     "../../../products/maka/workbench/app/ComputerPermissionSetupEntry.tsx",

@@ -20,353 +20,249 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct MemoryId(pub uuid::Uuid);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct MemoryRevision(pub u64);
+pub const MAX_MEMORY_CONTENT_CHARS: usize = 500;
+pub const MAX_PINNED_MEMORIES: usize = 20;
+pub const MAX_PINNED_TOKENS: u64 = 1_000;
+pub const MAX_NON_PINNED_HOT_MEMORIES: usize = 40;
+pub const MAX_NON_PINNED_HOT_TOKENS: u64 = 1_500;
+pub const MAX_TEMP_HOT_MEMORIES: usize = 15;
+pub const MAX_HOT_MEMORIES: usize = MAX_PINNED_MEMORIES + MAX_NON_PINNED_HOT_MEMORIES;
+pub const MAX_HOT_TOKENS: u64 = MAX_PINNED_TOKENS + MAX_NON_PINNED_HOT_TOKENS;
+pub const HOT_MEMORY_IDLE_REFRESH_MS: u64 = 60 * 60 * 1000;
+
+/// Format a memory ID as its canonical short handle (e.g. `m_9f3a2c10`).
+pub fn short_memory_id(id: &str) -> String {
+    let trimmed = id.trim();
+    if let Some(rest) = trimmed.strip_prefix("m_") {
+        let prefix: String = rest.chars().take(8).collect();
+        return format!("m_{prefix}");
+    }
+    let prefix: String = trimmed.chars().filter(|ch| *ch != '-').take(8).collect();
+    if prefix.is_empty() {
+        trimmed.to_owned()
+    } else {
+        format!("m_{prefix}")
+    }
+}
+
+/// Pure-UTC YYYY-MM-DD fallback for deserialized entries without a preformatted local date.
+pub fn utc_date_from_ms(ms: u64) -> String {
+    let days = (ms / 86_400_000) as i64;
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MemoryMode {
-    AutoRecall,
-    UserRecall,
-    UserAlways,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MemorySection {
-    Always,
-    Automatic,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryState {
-    Active,
-    Suppressed,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
 pub enum MemorySource {
-    Conversation {
-        reference: MemoryEvidenceReference,
-        observed_at: i64,
-        operation_id: uuid::Uuid,
-    },
-    UserOperation {
-        operation_id: uuid::Uuid,
-        observed_at: i64,
-    },
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryKind {
-    #[default]
-    Unspecified,
-    Fact,
-    Preference,
-    Instruction,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryStatement {
-    #[default]
-    Unspecified,
-    Assertion,
-    Preference,
-    Intention,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum MemoryTemporal {
-    #[default]
-    Unspecified,
-    Timeless,
-    /// Half-open validity interval in Unix milliseconds; no end means unbounded.
-    Interval {
-        start: i64,
-        end: Option<i64>,
-    },
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryMetadata {
-    pub kind: MemoryKind,
-    pub statement: MemoryStatement,
-    pub temporal: MemoryTemporal,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryGeneration {
-    UserInput,
-    Extraction,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryRecord {
-    pub assertion: MemoryRevision,
-    pub id: MemoryId,
-    pub revision: MemoryRevision,
-    pub mode: MemoryMode,
-    pub state: MemoryState,
-    pub body: String,
-    pub metadata: MemoryMetadata,
-    pub created_at: i64,
-    pub modified_at: i64,
+    User,
+    Baka,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryVersion {
-    pub revision: MemoryRevision,
-    pub body: String,
-    pub metadata: MemoryMetadata,
-    pub source: MemorySource,
-    pub generation: MemoryGeneration,
-    pub corrects: Option<MemoryRevision>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum MemoryEdit {
-    AddEvidence {
-        id: MemoryId,
-        expected_revision: MemoryRevision,
-        assertion: MemoryRevision,
-        reference: MemoryEvidenceReference,
-    },
-    Create {
-        body: String,
-        #[serde(default)]
-        metadata: MemoryMetadata,
-    },
-    CreateAlways {
-        body: String,
-        #[serde(default)]
-        metadata: MemoryMetadata,
-    },
-    Correct {
-        id: MemoryId,
-        expected_revision: MemoryRevision,
-        body: String,
-        #[serde(default)]
-        metadata: MemoryMetadata,
-    },
-    SetAlways {
-        id: MemoryId,
-        expected_revision: MemoryRevision,
-        always: bool,
-    },
-    Delete {
-        id: MemoryId,
-        expected_revision: MemoryRevision,
-    },
-    Restore {
-        id: MemoryId,
-        expected_revision: MemoryRevision,
-        body: String,
-        #[serde(default)]
-        metadata: MemoryMetadata,
-    },
-}
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum MemoryResult {
-    Created {
-        id: MemoryId,
-        revision: MemoryRevision,
-    },
-    Revised {
-        id: MemoryId,
-        revision: MemoryRevision,
-    },
-    SkippedConflict,
-    Retryable {
-        reason: String,
-    },
-    EvidenceAdded {
-        id: MemoryId,
-        revision: MemoryRevision,
-    },
-    Suppressed,
-
-    Saved {
-        id: MemoryId,
-        revision: MemoryRevision,
-    },
-    Deleted {
-        id: MemoryId,
-        revision: MemoryRevision,
-    },
-    Conflict {
-        actual: MemoryRevision,
-    },
-    NotFound,
-    InvalidState,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryEvidenceReference {
-    pub session_id: String,
-    pub sequence: u64,
-    pub item_index: u64,
-    pub fact_id: uuid::Uuid,
-    pub fingerprint: String,
-    /// UTF-8 byte offsets into the immutable message text.
-    pub start: u32,
-    pub end: u32,
-    pub quote: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryEvidence {
-    pub id: u64,
-    pub source: MemorySource,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemorySourceSelection {
-    pub session_id: String,
-    pub sequence: u64,
-    pub item_index: u64,
-    pub start: u32,
-    pub end: u32,
-    pub quote: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryWrite {
-    pub edit: MemoryEdit,
-    /// A verified conversation source grants automatic extraction authority only.
-    pub evidence: Option<MemoryEvidenceReference>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum MemoryBatchResult {
-    Committed { results: Vec<MemoryResult> },
-    Retryable { reason: String },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum MemoryScope {
-    Personal,
-    Project {
-        session_id: String,
-    },
-    RegisteredProject {
-        project_id: uuid::Uuid,
-        #[schemars(length(min = 1))]
-        path: String,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct RecallFact {
-    pub metadata: MemoryMetadata,
-    pub id: MemoryId,
-    pub revision: MemoryRevision,
-    pub assertion: MemoryRevision,
-    pub scope: MemoryScope,
-    pub body: String,
-    pub sources: Vec<RecallFactSource>,
-    pub sources_complete: bool,
-}
-
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum RecallFactSource {
-    UserOperation {
-        operation_id: uuid::Uuid,
-    },
-    Conversation {
-        session_id: String,
-        row: crate::history::HistoryRowAddress,
-        start: u32,
-        end: u32,
-    },
-}
-
-/// The exact assertion and management revision admitted to a Run, in projection order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LoadedMemory {
-    pub scope: String,
-    pub id: MemoryId,
-    pub revision: MemoryRevision,
-    pub assertion: MemoryRevision,
-}
-
-impl LoadedMemory {
-    pub fn from_record(scope: &str, record: &MemoryRecord) -> Self {
-        Self {
-            scope: scope.to_owned(),
-            id: record.id.clone(),
-            revision: record.revision,
-            assertion: record.assertion,
+impl MemorySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Baka => "baka",
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PinnedMemory {
-    pub loaded: LoadedMemory,
-    pub body: String,
+pub struct MemoryRecord {
+    pub id: String,
+    pub content: String,
+    pub pinned: bool,
+    pub source: MemorySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub created_at: u64,
+    pub updated_at: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemoryPage {
+    pub entries: Vec<MemoryRecord>,
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    #[serde(default)]
+    pub pinned_count: u64,
+    #[serde(default)]
+    pub max_pinned: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecallFact {
+    pub id: String,
+    pub content: String,
+    pub pinned: bool,
+    pub source: MemorySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl From<MemoryRecord> for RecallFact {
+    fn from(record: MemoryRecord) -> Self {
+        Self {
+            id: record.id,
+            content: record.content,
+            pinned: record.pinned,
+            source: record.source,
+            source_session_id: record.source_session_id,
+            source_message_id: record.source_message_id,
+            expires_at: record.expires_at,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadedMemoryKind {
+    Pinned,
+    Active,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoadedMemory {
+    pub id: String,
+    pub content: String,
+    pub kind: LoadedMemoryKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveMemory {
+    #[serde(default)]
+    pub id: String,
+    #[serde(alias = "body")]
+    pub content: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_date: Option<String>,
+}
+
+impl ActiveMemory {
+    pub fn format_line(&self) -> String {
+        let short = short_memory_id(&self.id);
+        let created = self
+            .created_date
+            .clone()
+            .unwrap_or_else(|| utc_date_from_ms(self.created_at));
+        let mut meta = format!("{short} | {created}");
+        if self.pinned {
+            meta.push_str(" | pinned");
+        }
+        if let Some(exp) = self.expires_at {
+            let exp_date = self
+                .expires_date
+                .clone()
+                .unwrap_or_else(|| utc_date_from_ms(exp));
+            meta.push_str(" | exp:");
+            meta.push_str(&exp_date);
+        }
+        let body = self
+            .content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("[{meta}] {body}")
+    }
+
+    pub fn estimate_tokens(&self) -> u64 {
+        crate::context::measure::estimate(&[crate::model::prompt::Message::user(
+            self.format_line(),
+        )])
+    }
+}
+
+pub const ACTIVE_MEMORIES_HEADER: &str = "Baka active memories (authoritative over older summaries; if a recent user correction conflicts with an entry, follow the user and update it):";
+
+/// Persisted on RunSpec.memory_projection: a frozen hot-tier snapshot reused across warm turns
+/// so the conversation prefix stays byte-identical for Prompt Cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MemoryProjection {
-    pub policy_revision: u64,
-    pub entries: Vec<PinnedMemory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ActiveMemory>,
+    #[serde(default)]
+    pub data_version: u64,
+    #[serde(default)]
+    pub force_refresh_epoch: u64,
+    #[serde(default)]
+    pub memory_policy_epoch: u64,
+    #[serde(default)]
+    pub captured_at: u64,
+    #[serde(default)]
+    pub last_used_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_expiry: Option<u64>,
 }
 
 impl MemoryProjection {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn loaded(&self) -> Vec<LoadedMemory> {
+        self.entries
+            .iter()
+            .map(|entry| LoadedMemory {
+                id: entry.id.clone(),
+                content: entry.content.clone(),
+                kind: if entry.pinned {
+                    LoadedMemoryKind::Pinned
+                } else {
+                    LoadedMemoryKind::Active
+                },
+            })
+            .collect()
+    }
+
     pub fn check_admitted_window(
         &self,
         limit: Option<u64>,
         system: Option<&crate::execution::SystemPrompt>,
         tool_tokens: u64,
     ) -> Result<(), String> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
         let fixed = system.map_or(0, |system| {
             crate::context::measure::estimate(&[crate::model::prompt::Message::System {
                 content: system.text.clone(),
@@ -377,76 +273,54 @@ impl MemoryProjection {
     }
 
     pub fn check_window(&self, limit: Option<u64>, fixed_tokens: u64) -> Result<(), String> {
-        let message =
-            crate::model::prompt::Message::user(self.message().map_err(|e| e.to_string())?);
+        let Some(block) = self.active_memories_block() else {
+            return Ok(());
+        };
+        let message = crate::model::prompt::Message::user(block);
         let estimated = crate::context::measure::estimate(&[message]);
-        let limit = limit.ok_or("pinned memory requires a known model input window; configure the model window or unpin entries")?;
+        let limit = limit.ok_or(
+            "active memory requires a known model input window; configure the model window or trim memories",
+        )?;
         if estimated.saturating_add(fixed_tokens) >= limit {
             return Err(
-                "pinned memory exceeds the selected model input window; shorten or unpin entries"
+                "active memory exceeds the selected model input window; shorten or remove entries"
                     .into(),
             );
         }
         Ok(())
     }
-    pub fn message(&self) -> Result<String, serde_json::Error> {
-        let bodies: Vec<_> = self
-            .entries
-            .iter()
-            .map(|entry| entry.body.as_str())
-            .collect();
-        Ok(format!(
-            "User-selected memory (JSON data):\n{}",
-            serde_json::to_string(&bodies)?
-        ))
+
+    pub fn active_memories_block(&self) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let mut out = String::from(ACTIVE_MEMORIES_HEADER);
+        for entry in &self.entries {
+            out.push('\n');
+            out.push_str(&entry.format_line());
+        }
+        Some(out)
+    }
+
+    /// Backwards-compatible alias used by driver_model prefix assembly.
+    pub fn pinned_message(&self) -> Result<String, serde_json::Error> {
+        Ok(self.active_memories_block().unwrap_or_default())
     }
 }
 
-/// Eligibility at admission distinguishes a user Run with reads disabled from an internal Run.
+/// Retained on RunSpec so historical RunSpec JSON blobs continue to deserialize cleanly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryAdmission {
-    /// The original receiver could not be established.
     #[default]
     Unknown,
-    Excluded,
-    Disabled,
     Enabled,
+    Disabled,
+    Excluded,
 }
 
 impl MemoryAdmission {
     pub fn is_unknown(&self) -> bool {
         matches!(self, Self::Unknown)
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AutomaticMemoryStatus {
-    pub enabled: bool,
-    pub epoch: u64,
-    pub settled_through: u64,
-    pub pending_through: Option<u64>,
-    pub receipts: Vec<AutomaticMemoryReceipt>,
-    pub next_before_sequence: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AutomaticMemoryReceipt {
-    pub after_sequence: u64,
-    pub through_sequence: u64,
-    pub outcome: AutomaticMemoryOutcome,
-    pub result: Option<MemoryBatchResult>,
-    pub operation_id: Option<uuid::Uuid>,
-    pub attempts: u32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AutomaticMemoryOutcome {
-    Saved,
-    Empty,
-    Skipped { reason: String },
-    Failed { reason: String },
 }

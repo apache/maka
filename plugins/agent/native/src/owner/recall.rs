@@ -164,10 +164,10 @@ impl Recall {
         call: &Scope,
         query: &search::Query,
         source_session: Option<&str>,
-    ) -> maka_agent_state::memory::recall::FactPage {
+    ) -> maka_agent_state::memory::RecallFactPage {
         self.load_facts(call, query, source_session)
             .await
-            .unwrap_or_else(|reason| maka_agent_state::memory::recall::FactPage {
+            .unwrap_or_else(|reason| maka_agent_state::memory::RecallFactPage {
                 gaps: vec![reason],
                 ..Default::default()
             })
@@ -178,70 +178,37 @@ impl Recall {
         call: &Scope,
         query: &search::Query,
         source_session: Option<&str>,
-    ) -> Result<maka_agent_state::memory::recall::FactPage, String> {
-        use crate::contract::MemoryScope;
-        let owner = self
-            .authority
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or("Memory owner unavailable")?;
-        let check_access = |requested: MemoryScope| {
-            let owner = owner.clone();
-            async move {
-                if let Some(session_id) = source_session {
-                    owner
-                        .memory_read_access_for_session(session_id, &requested)
-                        .await
-                } else {
-                    owner.memory_read_access(call, &requested).await
-                }
-            }
+    ) -> Result<maka_agent_state::memory::RecallFactPage, String> {
+        let Some(owner) = self.authority.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(maka_agent_state::memory::RecallFactPage::default());
         };
-        check_access(MemoryScope::Personal).await?;
-        let personal = owner.memory_scope(MemoryScope::Personal).await?;
-        let session = source_session
-            .map(str::to_owned)
-            .or_else(|| call.identity.agent().map(|e| e.session_id.clone()))
-            .or_else(|| query.session_id.clone());
-        let mut project_gap = None;
-        let project = if let Some(session_id) = session {
-            let requested = MemoryScope::Project {
-                session_id: session_id.clone(),
-            };
-            match check_access(requested.clone()).await {
-                Ok(()) => match owner.memory_scope(requested).await {
-                    Ok(scope) => Some((scope, session_id)),
-                    Err(reason) => {
-                        project_gap = Some(reason);
-                        None
-                    }
-                },
-                Err(reason) => {
-                    project_gap = Some(reason);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let data = self.data(call).map_err(|e| e.to_string())?;
-        let mut page = data
-            .query(maka_agent_state::memory::recall::SearchFacts {
-                personal,
-                project,
-                terms: query.terms.clone(),
-                after: query.facts_after.unwrap_or(0),
-                limit: query.limit.unwrap_or(16),
-                since: query.since,
-                until: query.until,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(reason) = project_gap {
-            page.gaps.push(reason);
+        // Hard boundary: only Baka (or direct non-agent callers) may read Baka memories.
+        let caller_session =
+            source_session.or_else(|| call.identity.agent().map(|e| e.session_id.as_str()));
+        if let Some(session_id) = caller_session
+            && !owner.is_baka_memory_session(session_id)
+        {
+            return Ok(maka_agent_state::memory::RecallFactPage::default());
         }
-        check_access(MemoryScope::Personal).await?;
-        Ok(page)
+        if let Some(execution) = call.identity.agent()
+            && owner.is_run_memory_excluded(execution.run_id).await?
+        {
+            return Ok(maka_agent_state::memory::RecallFactPage::default());
+        }
+        if !owner.memory_read_enabled().await? {
+            return Ok(maka_agent_state::memory::RecallFactPage::default());
+        }
+        let data = self.data(call).map_err(|e| e.to_string())?;
+        data.query(maka_agent_state::memory::SearchRecallFacts {
+            terms: query.terms.clone(),
+            since: query.since,
+            until: query.until,
+            now_ms: super::now(),
+            after: query.facts_after.unwrap_or(0),
+            limit: query.limit.unwrap_or(16),
+        })
+        .await
+        .map_err(|e| e.to_string())
     }
 
     pub async fn query(
