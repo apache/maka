@@ -24,6 +24,16 @@ import type { LivePreviewSnapshot } from '../../streaming';
 
 const actions = new Map<string, MessageKey>([
   ['Read', 'Read file'],
+  ['NoteSearch', 'Search notes'],
+  ['NoteRead', 'Read note'],
+  ['NotePatch', 'Write note'],
+  ['CreateGoal', 'Create goal'],
+  ['GetGoal', 'Read goal'],
+  ['GoalStatus', 'Update goal status'],
+  ['Skill', 'Read skill'],
+  ['SkillSearch', 'Search skills'],
+  ['ModelList', 'Find available models'],
+  ['AgentRole', 'Manage agent roles'],
   ['Write', 'Write file'],
   ['Edit', 'Edit file'],
   ['ApplyPatch', 'Patch file'],

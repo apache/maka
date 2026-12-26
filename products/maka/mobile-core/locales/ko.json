@@ -1132,5 +1132,13 @@
   "Update checklist": "체크리스트 업데이트",
   "Manage scheduled tasks": "자동화 관리",
   "Send a message to the user": "사용자에게 메시지 보내기",
-  "Wait for a new event": "새 이벤트 대기"
+  "Wait for a new event": "새 이벤트 대기",
+  "Read note": "노트 읽기",
+  "Write note": "노트 작성",
+  "Create goal": "목표 만들기",
+  "Read goal": "목표 읽기",
+  "Update goal status": "목표 상태 업데이트",
+  "Read skill": "스킬 읽기",
+  "Find available models": "사용 가능한 모델 찾기",
+  "Manage agent roles": "역할 관리"
 }

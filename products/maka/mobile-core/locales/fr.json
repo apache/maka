@@ -1132,5 +1132,13 @@
   "Update checklist": "Mettre à jour la liste de contrôle",
   "Manage scheduled tasks": "Gérer les automatisations",
   "Send a message to the user": "Envoyer un message à l’utilisateur",
-  "Wait for a new event": "Attendre un nouvel événement"
+  "Wait for a new event": "Attendre un nouvel événement",
+  "Read note": "Lire la note",
+  "Write note": "Écrire la note",
+  "Create goal": "Créer un objectif",
+  "Read goal": "Lire l’objectif",
+  "Update goal status": "Mettre à jour l’état de l’objectif",
+  "Read skill": "Lire la compétence",
+  "Find available models": "Rechercher des modèles disponibles",
+  "Manage agent roles": "Gérer les rôles d’agent"
 }

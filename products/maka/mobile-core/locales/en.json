@@ -1132,5 +1132,13 @@
   "Update checklist": "Update checklist",
   "Manage scheduled tasks": "Manage automations",
   "Send a message to the user": "Send a message to the user",
-  "Wait for a new event": "Wait for a new event"
+  "Wait for a new event": "Wait for a new event",
+  "Read note": "Read note",
+  "Write note": "Write note",
+  "Create goal": "Create goal",
+  "Read goal": "Read goal",
+  "Update goal status": "Update goal status",
+  "Read skill": "Read skill",
+  "Find available models": "Find available models",
+  "Manage agent roles": "Manage agent roles"
 }

@@ -1132,5 +1132,13 @@
   "Update checklist": "更新待办",
   "Manage scheduled tasks": "管理自动化",
   "Send a message to the user": "给用户发消息",
-  "Wait for a new event": "等待新事件"
+  "Wait for a new event": "等待新事件",
+  "Read note": "读取笔记",
+  "Write note": "写入笔记",
+  "Create goal": "创建目标",
+  "Read goal": "查看目标",
+  "Update goal status": "更新目标状态",
+  "Read skill": "读取技能",
+  "Find available models": "查找可用模型",
+  "Manage agent roles": "管理角色"
 }

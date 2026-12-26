@@ -1132,5 +1132,13 @@
   "Update checklist": "チェックリストを更新",
   "Manage scheduled tasks": "自動化を管理",
   "Send a message to the user": "ユーザーにメッセージを送信",
-  "Wait for a new event": "新しいイベントを待機"
+  "Wait for a new event": "新しいイベントを待機",
+  "Read note": "ノートを読み取る",
+  "Write note": "ノートに書き込む",
+  "Create goal": "ゴールを作成",
+  "Read goal": "ゴールを確認",
+  "Update goal status": "ゴールの状態を更新",
+  "Read skill": "スキルを読み取る",
+  "Find available models": "利用可能なモデルを検索",
+  "Manage agent roles": "ロールを管理"
 }

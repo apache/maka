@@ -1132,5 +1132,13 @@
   "Update checklist": "Обновить список задач",
   "Manage scheduled tasks": "Управление автоматизациями",
   "Send a message to the user": "Отправить сообщение пользователю",
-  "Wait for a new event": "Ждать новое событие"
+  "Wait for a new event": "Ждать новое событие",
+  "Read note": "Прочитать заметку",
+  "Write note": "Записать заметку",
+  "Create goal": "Создать цель",
+  "Read goal": "Прочитать цель",
+  "Update goal status": "Обновить статус цели",
+  "Read skill": "Прочитать навык",
+  "Find available models": "Найти доступные модели",
+  "Manage agent roles": "Управление ролями агента"
 }
