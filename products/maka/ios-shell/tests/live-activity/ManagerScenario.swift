@@ -52,12 +52,17 @@ struct ManagerScenario: App {
         let runningOnly = MakaActivity.ContentState(running: 3, waiting: 0, observedAt: Date(), finished: false)
         let waitingOnly = MakaActivity.ContentState(running: 0, waiting: 1, observedAt: Date(), finished: false)
         let ended = MakaActivity.ContentState(running: 0, waiting: 0, observedAt: Date(), finished: true)
-        guard activityMessages(state: mixed, stale: false, historicalWaiting: false) == [.waiting(2), .running(7)],
-              activityMessages(state: runningOnly, stale: false, historicalWaiting: false) == [.running(3)],
-              activityMessages(state: waitingOnly, stale: false, historicalWaiting: false) == [.waiting(1)],
-              activityMessages(state: mixed, stale: true, historicalWaiting: true) == [.staleWaiting],
-              activityMessages(state: runningOnly, stale: true, historicalWaiting: false) == [.stale],
-              activityMessages(state: ended, stale: true, historicalWaiting: true) == [.finished],
+        guard activityMessages(state: mixed, historicalWaiting: false) == [.waiting(2), .running(7)],
+              activityMessages(state: runningOnly, historicalWaiting: false) == [.running(3)],
+              activityMessages(state: waitingOnly, historicalWaiting: false) == [.waiting(1)],
+              activityMessages(state: mixed, historicalWaiting: true) == [.staleWaiting],
+              mixed.isVisible(at: mixed.observedAt, stale: false),
+              !mixed.isVisible(at: mixed.observedAt, stale: true),
+              !runningOnly.isVisible(at: runningOnly.observedAt, stale: true),
+              waitingOnly.isVisible(at: waitingOnly.observedAt.addingTimeInterval(299), stale: false),
+              !waitingOnly.isVisible(at: waitingOnly.observedAt.addingTimeInterval(300), stale: false),
+              ended.isVisible(at: ended.observedAt, stale: true),
+              activityMessages(state: ended, historicalWaiting: true) == [.finished],
               ActivityMessage.running(1).localizationKey == "%lld session is running",
               ActivityMessage.running(2).localizationKey == "%lld sessions are running",
               ActivityMessage.waiting(1).localizationKey == "%lld session is waiting",
@@ -69,18 +74,22 @@ struct ManagerScenario: App {
         let manager = ActivityManager.shared
         await manager.end().value
         let old = MakaActivity.ContentState(running: 1, waiting: 1, observedAt: Date().addingTimeInterval(-301), finished: false)
-        let waiting: Activity<MakaActivity>
-        if #available(iOS 16.2, *) {
-            waiting = try Activity.request(attributes: MakaActivity(), content: ActivityContent(state: old, staleDate: Date().addingTimeInterval(-1)), pushType: nil)
-        } else {
-            waiting = try Activity.request(attributes: MakaActivity(), contentState: old, pushType: nil)
+        func request(_ state: MakaActivity.ContentState) throws -> Activity<MakaActivity> {
+            if #available(iOS 16.2, *) {
+                return try Activity.request(attributes: MakaActivity(), content: ActivityContent(state: state, staleDate: state.expiresAt), pushType: nil)
+            }
+            return try Activity.request(attributes: MakaActivity(), contentState: state, pushType: nil)
         }
+        let staleWaiting = try request(old)
+        await manager.reconcile().value
+        try await eventually(.waitingNotEnded) { staleWaiting.activityState == .ended || staleWaiting.activityState == .dismissed }
+        let waiting = try request(mixed)
         await manager.reconcile().value
         await manager.update(running: 1, waiting: 0, observedAt: Date(), partial: true).value
         try await eventually(.lostWaiting) {
             let state = waiting.contentState
             return state.running == 1 && state.waiting == 0 &&
-                activityMessages(state: state, stale: false, historicalWaiting: false) == [.staleWaiting, .running(1)]
+                activityMessages(state: state, historicalWaiting: false) == [.staleWaiting, .running(1)]
         }
         guard waiting.activityState != .ended && waiting.activityState != .dismissed else { throw Failure.lostWaiting }
         await manager.update(running: 0, waiting: 0, observedAt: Date()).value
@@ -111,6 +120,16 @@ struct ManagerScenario: App {
         await refresh.value
         guard running.activityState == .ended || running.activityState == .dismissed else { print("running state: \(running.activityState) observed: \(running.contentState.observedAt)"); throw Failure.runningNotEnded }
         guard let fresh = Activity<MakaActivity>.activities.first(where: { $0.activityState == .active }), fresh.contentState.running == 2 else { throw Failure.noActivity }
+        await manager.end().value
+        await manager.update(running: 0, waiting: 1, observedAt: Date().addingTimeInterval(-298)).value
+        guard let expiring = Activity<MakaActivity>.activities.first(where: { $0.activityState == .active && $0.contentState.waiting == 1 }) else { throw Failure.noActivity }
+        try await eventually(.waitingNotEnded) { expiring.activityState == .ended || expiring.activityState == .dismissed }
+        await manager.update(running: 3, waiting: 0, observedAt: Date().addingTimeInterval(-298)).value
+        guard let renewed = Activity<MakaActivity>.activities.first(where: { $0.activityState == .active && $0.contentState.running == 3 }) else { throw Failure.noActivity }
+        await manager.update(running: 4, waiting: 0, observedAt: Date()).value
+        await manager.update(running: 0, waiting: 0, observedAt: old.observedAt).value
+        try await Task.sleep(for: .seconds(2.5))
+        guard renewed.activityState == .active, renewed.contentState.running == 4 else { throw Failure.noActivity }
         await manager.end().value
         let final = MakaActivity.ContentState(running: 0, waiting: 0, observedAt: Date(), finished: true)
         let probe: Activity<MakaActivity>

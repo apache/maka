@@ -18,7 +18,6 @@
  */
 "No active sessions" = "没有活跃对话";
 "Attention was needed at last sync" = "上次同步时有待处理";
-"Activity expired" = "活动状态已过期";
 "Observed at" = "更新于";
 "Last observed" = "上次更新";
 "Activity at last sync" = "上次同步时的活动";

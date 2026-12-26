@@ -25,34 +25,48 @@ import WidgetKit
 struct MakaLiveWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: MakaActivity.self) { context in
-            ActivityCard(state: context.state, startedAt: context.attributes.startedAt,
-                         stale: isStale(context), historicalWaiting: historicalWaiting(context))
-                .activityBackgroundTint(ActivityPhase.surface)
-                .widgetURL(URL(string: "maka://activity"))
+            if isVisible(context) {
+                ActivityCard(state: context.state, startedAt: context.attributes.startedAt,
+                             historicalWaiting: historicalWaiting(context))
+                    .activityBackgroundTint(ActivityPhase.surface)
+                    .widgetURL(URL(string: "maka://activity"))
+            }
         } dynamicIsland: { context in
-            DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { MakaSignature(phase: ActivityPhase(context.state)) }
+            let visible = isVisible(context)
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    if visible { MakaSignature(phase: ActivityPhase(context.state)) }
+                }
                 DynamicIslandExpandedRegion(.trailing) {
-                    ThinkingMark(phase: ActivityPhase(context.state), fresh: !isStale(context) && !historicalWaiting(context))
-                        .frame(width: 40, height: 40).privacySensitive()
+                    if visible {
+                        ThinkingMark(phase: ActivityPhase(context.state), fresh: !historicalWaiting(context))
+                            .frame(width: 40, height: 40).privacySensitive()
+                    }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    ActivityDetails(state: context.state, stale: isStale(context),
-                                    historicalWaiting: historicalWaiting(context))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 6)
+                    if visible {
+                        ActivityDetails(state: context.state, historicalWaiting: historicalWaiting(context))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 6)
+                    }
                 }
             } compactLeading: {
-                MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
-                    .frame(width: 17, height: 17).privacySensitive()
+                if visible {
+                    MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
+                        .frame(width: 17, height: 17).privacySensitive()
+                }
             } compactTrailing: {
-                MiniCount(state: context.state, fresh: miniFresh(context))
-                    .foregroundStyle(ActivityPhase(context.state).tint(fresh: miniFresh(context)))
-                    .privacySensitive()
+                if visible {
+                    MiniCount(state: context.state, fresh: miniFresh(context))
+                        .foregroundStyle(ActivityPhase(context.state).tint(fresh: miniFresh(context)))
+                        .privacySensitive()
+                }
             } minimal: {
-                MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
-                    .frame(width: 18, height: 18).privacySensitive()
+                if visible {
+                    MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
+                        .frame(width: 18, height: 18).privacySensitive()
+                }
             }
             .widgetURL(URL(string: "maka://activity"))
         }
@@ -62,13 +76,14 @@ struct MakaLiveWidget: Widget {
 private func historicalWaiting(_ context: ActivityViewContext<MakaActivity>) -> Bool {
     if context.state.historicalOnly { return true }
     guard context.state.waiting > 0 else { return false }
-    if #available(iOS 16.2, *) { return context.isStale }
+    if #available(iOS 16.2, *) { return false }
     return true
 }
 
-private func isStale(_ context: ActivityViewContext<MakaActivity>) -> Bool {
-    if #available(iOS 16.2, *) { return context.isStale }
-    return false
+private func isVisible(_ context: ActivityViewContext<MakaActivity>) -> Bool {
+    let stale: Bool
+    if #available(iOS 16.2, *) { stale = context.isStale } else { stale = false }
+    return context.state.isVisible(at: Date(), stale: stale)
 }
 
 private struct ActivityCard: View {
@@ -76,14 +91,13 @@ private struct ActivityCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let state: MakaActivity.ContentState
     let startedAt: Date
-    let stale: Bool
     let historicalWaiting: Bool
 
     var body: some View {
         let phase = ActivityPhase(state)
-        let fresh = !stale && !historicalWaiting
+        let fresh = !historicalWaiting
         let tint = phase.tint(fresh: fresh)
-        let expires = state.observedAt.addingTimeInterval(MakaActivity.freshness)
+        let expires = state.expiresAt
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
@@ -96,7 +110,7 @@ private struct ActivityCard: View {
                             .privacySensitive()
                     }
                 }
-                ActivityDetails(state: state, stale: stale, historicalWaiting: historicalWaiting)
+                ActivityDetails(state: state, historicalWaiting: historicalWaiting)
             }
             Spacer(minLength: 0)
             ThinkingMark(phase: phase, fresh: fresh)
@@ -115,11 +129,10 @@ private struct ActivityDetails: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isLuminanceReduced) private var dimmed
     let state: MakaActivity.ContentState
-    let stale: Bool
     let historicalWaiting: Bool
 
     var body: some View {
-        let messages = activityMessages(state: state, stale: stale, historicalWaiting: historicalWaiting)
+        let messages = activityMessages(state: state, historicalWaiting: historicalWaiting)
         let motion = !reduceMotion && !dimmed
         VStack(alignment: .leading, spacing: 4) {
             ForEach(messages) { message in
@@ -129,7 +142,7 @@ private struct ActivityDetails: View {
                     .transition(motion ? .push(from: .bottom) : .identity)
             }
             if !state.historicalOnly {
-                (Text(LocalizedStringKey(stale || historicalWaiting ? "Last observed" : "Observed at"))
+                (Text(LocalizedStringKey(historicalWaiting ? "Last observed" : "Observed at"))
                     + Text(" ") + Text(state.observedAt, style: .time))
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.72))
@@ -258,7 +271,7 @@ private struct MakaMarkStroke: Shape {
 }
 
 private func miniFresh(_ context: ActivityViewContext<MakaActivity>) -> Bool {
-    if #available(iOS 16.2, *) { return !context.isStale && !context.state.historicalOnly }
+    if #available(iOS 16.2, *) { return !context.state.historicalOnly }
     return false
 }
 
