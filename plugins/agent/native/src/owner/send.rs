@@ -714,7 +714,9 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let channel_origin = if origin.is_none() && self.settings.bot && self.bot.is(&id) {
+        let has_baka_memory_history = self.has_baka_memory_history(&id).await?;
+        let is_bot = self.bot.is(&id);
+        let channel_origin = if origin.is_none() && has_baka_memory_history {
             self.configuration
                 .channel_inbox_origin_for_operation(operation.operation)
                 .await
@@ -722,7 +724,7 @@ impl Owner {
         } else {
             None
         };
-        let from_channel = channel_origin.is_some();
+        let from_channel = is_bot && channel_origin.is_some();
         let is_non_dm_channel = channel_origin.as_ref().is_some_and(|ch| {
             !super::channels::is_direct_message_target(
                 &ch.channel_kind,
@@ -735,10 +737,10 @@ impl Owner {
             origin,
             Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
         );
-        let memory_isolated = is_room_origin || is_non_dm_channel;
+        let memory_isolated = has_baka_memory_history && (is_room_origin || is_non_dm_channel);
         let delivery = if memory_isolated {
             SendDelivery::Queue
-        } else if self.bot.is(&id) {
+        } else if is_bot {
             match origin {
                 Some(MessageOrigin::Session { .. }) if self.settings.bot => {
                     delivery.unwrap_or(SendDelivery::Queue)

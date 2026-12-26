@@ -3216,18 +3216,23 @@ mod prompt_tests {
     fn notes_need_the_full_tool_set_and_recall_is_optional() {
         let mut tools = held(&["NoteSearch", "NoteRead", "NotePatch"]);
         let notes = bot_prompt(Language::ZH_CN, &tools, None);
-        assert!(notes.contains("先查笔记；"));
+        assert!(notes.contains("背景不明时先查笔记，"));
+        assert!(notes.ends_with("升级整理进笔记。"));
         assert!(!notes.contains("Recall"));
         assert!(!notes.contains("ScheduledTask"));
         tools.extend(held(&["Recall", "ScheduledTask"]));
         let full = bot_prompt(Language::ZH_CN, &tools, None);
-        assert!(full.contains("先查笔记（需要翻历史对话原话再用 Recall）；"));
-        assert!(full.contains("制造噪音。\n需要定时提醒"));
+        assert!(full.contains("升级整理进笔记。（需要翻历史对话原话再用 Recall）"));
+        assert!(full.contains("（需要翻历史对话原话再用 Recall）\n需要定时提醒"));
         for index in 0..3 {
             let mut partial = tools.clone();
             partial.remove(index);
             let prompt = bot_prompt(Language::ZH_CN, &partial, None);
-            assert!(!prompt.contains("个人笔记") && !prompt.contains("Recall"));
+            assert!(
+                !prompt.contains("个人记忆")
+                    && !prompt.contains("个人笔记")
+                    && !prompt.contains("Recall")
+            );
             assert!(prompt.ends_with(bot_i18n::prompt_scheduled_task(Language::ZH_CN)));
         }
     }
@@ -3261,11 +3266,11 @@ mod prompt_tests {
         };
         let full = bot_prompt(Language::ZH_CN, &tools, Some(all));
         assert!(full.starts_with("你是 Baka，生活在 Maka 中的常驻个人 Agent。"));
-        assert!(full.contains("不授予这些能力）。\n\n个人笔记"));
+        assert!(full.contains("不授予这些能力）。\n\n个人记忆（ManageMemory）与个人笔记"));
         assert!(!full.contains("当前模型"));
         let partial = bot_prompt(Language::ZH_CN, &tools, Some(image));
         assert!(partial.contains(
-            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人笔记"
+            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人记忆（ManageMemory）与个人笔记"
         ));
         let text_only = bot_prompt(Language::EN, &[], Some(text));
         assert!(text_only.contains("cannot delegate"));
