@@ -1,0 +1,104 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { AgentObservation } from '../../bridge';
+import type { MessageKey } from '../../locale';
+import type { HistoryRow } from '../../state/chat';
+import type { LivePreviewSnapshot } from '../../streaming';
+
+const actions = new Map<string, MessageKey>([
+  ['Read', 'Read file'],
+  ['Write', 'Write file'],
+  ['Edit', 'Edit file'],
+  ['ApplyPatch', 'Patch file'],
+  ['Glob', 'Find files'],
+  ['Grep', 'Search files'],
+  ['WebFetch', 'Read web page'],
+  ['WebSearch', 'Search the web'],
+  ['Shell', 'Run command'],
+  ['ProcessRead', 'Read process output'],
+  ['ProcessInput', 'Send process input'],
+  ['ProcessStop', 'Stop process'],
+  ['exec', 'Run script'],
+  ['wait', 'Wait for script'],
+  ['tool_search', 'Find tools'],
+  ['Recall', 'Search conversation history'],
+  ['RecallMore', 'Read surrounding messages'],
+  ['RecallMaterial', 'Read historical attachment'],
+  ['SessionList', 'Find conversations'],
+  ['SessionRead', 'Inspect conversation'],
+  ['SessionCreate', 'Create conversation'],
+  ['SessionSend', 'Send message to agent'],
+  ['SessionStop', 'Stop conversation run'],
+  ['SessionManage', 'Manage conversation'],
+  ['SessionRespond', 'Respond to a request'],
+  ['todo_read', 'Read checklist'],
+  ['todo_write', 'Update checklist'],
+  ['ScheduledTask', 'Manage scheduled tasks'],
+  ['SendUser', 'Send a message to the user'],
+  ['sleep', 'Wait for a new event'],
+]);
+
+type Run = Pick<NonNullable<AgentObservation['run']>, 'runId' | 'state' | 'recovery'>;
+
+export function bakaLiveStatus(
+  run: Run,
+  preview: LivePreviewSnapshot,
+  waiting: boolean,
+): MessageKey {
+  if (waiting || run.state === 'waiting_for_user') return 'Waiting for your response';
+  if (run.recovery) return 'Waiting to retry';
+  if (run.state === 'admitted') return 'Preparing…';
+  if (run.runId !== preview.runId) return 'Working…';
+  const tool = preview.tools.findLast((tool) => tool.running);
+  if (tool)
+    return tool.name === 'Shell' ? 'Running a command' : (actions.get(tool.name) ?? 'Running tool');
+  if (preview.tools.length) return 'Preparing tool';
+  if (preview.body.trim()) return 'Generating answer…';
+  if (preview.thinking.trim()) return 'Thinking…';
+  return 'Working…';
+}
+
+export function bakaLiveSteps(preview: LivePreviewSnapshot, tr: (key: MessageKey) => string) {
+  return preview.tools.map((tool) => ({
+    kind: 'tool' as const,
+    key: tool.toolUseId,
+    label: tr(tool.running ? (actions.get(tool.name) ?? 'Running tool') : 'Preparing tool'),
+    isError: false,
+  }));
+}
+
+export function bakaHistorySteps(rows: readonly HistoryRow[], tr: (key: MessageKey) => string) {
+  const steps = new Map<string, { kind: 'tool'; key: string; label: string; isError: boolean }>();
+  for (const row of rows) {
+    const tool = row.first.tool;
+    if (!tool) continue;
+    const key = tool.toolUseId || row.key;
+    const previous = steps.get(key);
+    steps.set(key, {
+      kind: 'tool',
+      key,
+      label: tool.call
+        ? tr(actions.get(tool.call.name) ?? 'Tool call')
+        : (previous?.label ?? tr('Tool call')),
+      isError: !!(previous?.isError || tool.result?.isError),
+    });
+  }
+  return [...steps.values()];
+}

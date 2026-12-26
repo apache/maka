@@ -277,6 +277,7 @@ import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
+import { bakaHistorySteps, bakaLiveStatus, bakaLiveSteps } from './bakaActivity';
 
 type ActivityEntry =
   | { kind: 'thinking'; key: string; text: string }
@@ -507,9 +508,10 @@ type ActivityRead = {
 
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
-  live?: { waiting: boolean; runningTools: number };
+  live?: { waiting: boolean; runningTools: number; bakaStatus?: ReturnType<typeof bakaLiveStatus> };
   history?: {
     summary?: ActivitySummary;
+    bakaTurn?: DisplayTurn;
     expanded: boolean;
     detail?: ActivityRead;
     onToggle: () => void;
@@ -518,7 +520,8 @@ function CollapsibleActivity(props: {
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
   const localExpanded = signal(false);
-  const canExpand = () => !!props.history || props.activity.length > 0;
+  const canExpand = () =>
+    !!props.history || props.activity.length > (props.live?.bakaStatus ? 1 : 0);
   const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
   const toggle = () => {
     hapticSelection();
@@ -529,7 +532,35 @@ function CollapsibleActivity(props: {
     props.history ? props.history.summary : summarizeActivity(props.activity),
   );
 
+  const visible = () => {
+    const turn = props.history?.bakaTurn;
+    if (!turn) return !!props.live || !!summary();
+    return !!(
+      summary()?.tools ||
+      turn.folded?.foldedWork?.messages ||
+      turn.groups.some((group) => group.work?.messages)
+    );
+  };
+  const steps = computed<readonly ActivityEntry[]>(() => {
+    const turn = props.history?.bakaTurn;
+    if (!turn) return props.activity;
+    if (!expanded()) return [];
+    return bakaHistorySteps(
+      coalesceHistoryRows([...turn.activity, ...(props.history?.detail?.value ?? [])]),
+      tr,
+    );
+  });
+  const prose = computed(() =>
+    props.history?.bakaTurn && expanded()
+      ? props.activity.filter(
+          (entry): entry is ActivityBody =>
+            entry.kind === 'body' && entry.row.first.role === 'assistant',
+        )
+      : [],
+  );
   const summaryText = () => {
+    if (props.live?.bakaStatus) return tr(props.live.bakaStatus);
+    if (props.history?.bakaTurn) return tr('Activity');
     const counts = summary();
     if (props.live?.waiting) return tr('Waiting for your response');
     const toolCount = props.live?.runningTools ?? counts?.tools ?? 0;
@@ -553,7 +584,7 @@ function CollapsibleActivity(props: {
   };
 
   return (
-    <If when={props.live || summary()}>
+    <If when={visible()}>
       <View style={{ marginBottom: 8 }}>
         <View
           role={canExpand() ? 'button' : undefined}
@@ -609,7 +640,14 @@ function CollapsibleActivity(props: {
           </If>
         </View>
 
-        <If when={expanded()}>
+        <If
+          when={
+            expanded() &&
+            (!props.history?.bakaTurn ||
+              steps().length > 0 ||
+              props.history.detail?.kind !== 'ready')
+          }
+        >
           <View
             style={{
               marginTop: 6,
@@ -632,7 +670,7 @@ function CollapsibleActivity(props: {
                 onPress={() => props.history?.onRetry()}
               />
             </If>
-            <Each of={props.activity} key={(entry) => entry.key}>
+            <Each of={steps()} key={(entry) => entry.key}>
               {(entry) => {
                 const thought = () => {
                   const item = entry();
@@ -677,7 +715,14 @@ function CollapsibleActivity(props: {
                     <If when={tool()}>
                       {(tool) => (
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <StatusDot kind={tool().isError ? 'error' : 'online'} size={6} />
+                          <If
+                            when={
+                              !props.live?.bakaStatus &&
+                              (!props.history?.bakaTurn || tool().isError)
+                            }
+                          >
+                            <StatusDot kind={tool().isError ? 'error' : 'online'} size={6} />
+                          </If>
                           <Text
                             style={{
                               ...type.footnote,
@@ -702,6 +747,9 @@ function CollapsibleActivity(props: {
             </Each>
           </View>
         </If>
+        <Each of={prose()} key={(entry) => entry.key}>
+          {(entry) => props.renderBody?.(entry)}
+        </Each>
       </View>
     </If>
   );
@@ -1620,15 +1668,25 @@ export function ChatScreen(
     const p = ctrl.livePreview();
     return isRunning() || Boolean(p.body.trim() || p.activity.length);
   };
-  const liveActivity = computed<ActivityEntry[]>(() =>
-    ctrl
-      .livePreview()
-      .activity.map((entry) =>
-        entry.kind === 'thinking'
-          ? entry
-          : { kind: 'tool', key: entry.key, label: entry.tool.name, isError: false },
-      ),
-  );
+  const liveActivity = computed<ActivityEntry[]>(() => {
+    const preview = ctrl.livePreview();
+    if (isBot()) return preview.runId === ctrl.runTarget()?.runId ? bakaLiveSteps(preview, tr) : [];
+    return preview.activity.map((entry) =>
+      entry.kind === 'thinking'
+        ? entry
+        : { kind: 'tool', key: entry.key, label: entry.tool.name, isError: false },
+    );
+  });
+  const bakaStatus = computed(() => {
+    if (!isBot()) return;
+    const run = ctrl.observation()?.run;
+    if (!run || !isRunning()) return;
+    const waiting = ctrl
+      .pendingInteractions()
+      .some(({ execution }) => execution.runId === run.runId);
+    if (ctrl.stoppingTarget()?.phase === 'pending') return 'Stopping reply…' as const;
+    return bakaLiveStatus(run, ctrl.livePreview(), waiting);
+  });
 
   const availableHeight = signal(windowSize().height);
   const hasReferences = () => !ctrl.isRoom() && !!(quotes().length || links().length);
@@ -2775,6 +2833,7 @@ export function ChatScreen(
                 activity={activity()}
                 history={{
                   summary: historyActivitySummary(props.turn),
+                  bakaTurn: isBot() ? props.turn : undefined,
                   expanded: expanded(),
                   detail: detail(),
                   onToggle: () => toggleActivity(props.turn.activityKey),
@@ -4557,15 +4616,20 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <CollapsibleActivity
-                    activity={liveActivity()}
-                    live={{
-                      waiting:
-                        ctrl.observation()?.run?.state === 'waiting_for_user' ||
-                        ctrl.pendingInteractions().length > 0,
-                      runningTools: ctrl.livePreview().tools.filter((tool) => tool.running).length,
-                    }}
-                  />
+                  <If when={!isBot() || bakaStatus()}>
+                    <CollapsibleActivity
+                      activity={liveActivity()}
+                      live={{
+                        bakaStatus: bakaStatus(),
+                        waiting: isBot()
+                          ? bakaStatus() === 'Waiting for your response'
+                          : ctrl.observation()?.run?.state === 'waiting_for_user' ||
+                            ctrl.pendingInteractions().length > 0,
+                        runningTools: ctrl.livePreview().tools.filter((tool) => tool.running)
+                          .length,
+                      }}
+                    />
+                  </If>
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <ChatMarkdown
                       markdown={ctrl.livePreview().body}
