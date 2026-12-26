@@ -133,6 +133,19 @@ pub struct ProviderError {
     pub retryable: Option<bool>,
     pub data: Value,
 }
+impl ProviderError {
+    /// Input and output filled the context window: an overflow, not an output limit.
+    pub(crate) fn context_window_filled() -> Self {
+        Self {
+            message: Some("The response filled the model context window.".into()),
+            kind: Some("model_context_window_exceeded".into()),
+            code: None,
+            status: None,
+            retryable: None,
+            data: Value::Null,
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub enum Event {
     Raw(Value),
