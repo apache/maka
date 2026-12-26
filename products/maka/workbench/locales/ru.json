@@ -5063,5 +5063,11 @@
   "Configured": "Настроено",
   "Verify ACP support": "Проверить поддержку ACP",
   "Verifying local ACP agents…": "Проверка локальных ACP-агентов…",
-  "Verification starts each detected agent locally to complete the ACP handshake.": "При проверке каждый обнаруженный агент запускается локально для завершения рукопожатия ACP."
+  "Verification starts each detected agent locally to complete the ACP handshake.": "При проверке каждый обнаруженный агент запускается локально для завершения рукопожатия ACP.",
+  "Deepgram": "Deepgram",
+  "DashScope": "DashScope",
+  "Volcengine Doubao": "Volcengine Doubao",
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "Идентификатор речевого ресурса Volcengine, например volc.bigasr.auc_turbo.",
+  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "Выбранная модель не поддерживает пакетную диктовку. Выберите модель с поддержкой пакетного распознавания.",
+  "Optional regional language code, such as zh-CN, en-US, or ja-JP.": "Необязательный региональный код языка, например zh-CN, en-US или ja-JP."
 }

@@ -5063,5 +5063,11 @@
   "Configured": "구성됨",
   "Verify ACP support": "ACP 지원 확인",
   "Verifying local ACP agents…": "로컬 ACP 에이전트 확인 중…",
-  "Verification starts each detected agent locally to complete the ACP handshake.": "검증은 감지된 각 에이전트를 로컬에서 실행하여 ACP 핸드셰이크를 완료합니다."
+  "Verification starts each detected agent locally to complete the ACP handshake.": "검증은 감지된 각 에이전트를 로컬에서 실행하여 ACP 핸드셰이크를 완료합니다.",
+  "Deepgram": "Deepgram",
+  "DashScope": "DashScope",
+  "Volcengine Doubao": "Volcengine Doubao",
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "Volcengine 음성 리소스 ID(예: volc.bigasr.auc_turbo).",
+  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "선택한 모델은 일괄 받아쓰기를 지원하지 않습니다. 일괄 처리 호환 모델을 선택하세요.",
+  "Optional regional language code, such as zh-CN, en-US, or ja-JP.": "선택적 지역 언어 코드(예: zh-CN, en-US, ja-JP)."
 }

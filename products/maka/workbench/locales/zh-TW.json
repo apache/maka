@@ -5063,5 +5063,11 @@
   "Configured": "已設定",
   "Verify ACP support": "驗證 ACP 支援",
   "Verifying local ACP agents…": "正在驗證本機 ACP Agent…",
-  "Verification starts each detected agent locally to complete the ACP handshake.": "驗證會在本機啟動每個偵測到的 Agent，以完成 ACP 握手。"
+  "Verification starts each detected agent locally to complete the ACP handshake.": "驗證會在本機啟動每個偵測到的 Agent，以完成 ACP 握手。",
+  "Deepgram": "Deepgram",
+  "DashScope": "阿里百煉",
+  "Volcengine Doubao": "火山豆包",
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "火山語音資源 ID，例如 volc.bigasr.auc_turbo。",
+  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "所選模型不支援批次聽寫，請選擇相容的批次辨識模型。",
+  "Optional regional language code, such as zh-CN, en-US, or ja-JP.": "選填區域語言代碼，例如 zh-CN、en-US 或 ja-JP。"
 }

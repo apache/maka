@@ -1964,7 +1964,12 @@ export type DictationTarget = {
   protocol: DictationProtocol;
   model?: string | null;
 };
-export type DictationProtocol = 'deepseek_tools_asr' | 'openai_audio_transcriptions';
+export type DictationProtocol =
+  | 'deepseek_tools_asr'
+  | 'openai_audio_transcriptions'
+  | 'deepgram_listen_v1'
+  | 'dashscope_asr'
+  | 'volcengine_asr_flash';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {

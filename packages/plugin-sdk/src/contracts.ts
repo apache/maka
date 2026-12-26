@@ -91352,7 +91352,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               BotChoiceAutoExpire: {
                 type: 'string',
@@ -94611,7 +94617,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               SettingsDictationChoice: {
                 type: 'object',
@@ -99068,7 +99080,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
             },
           },
@@ -100097,7 +100115,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               BotChoiceAutoExpire: {
                 type: 'string',
@@ -103577,7 +103601,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               BotChoiceAutoExpire: {
                 type: 'string',
