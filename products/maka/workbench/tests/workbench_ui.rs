@@ -90,6 +90,8 @@ mod spreadsheet_viewer;
 mod stage_session_isolation;
 #[path = "workbench_ui/storage_search_anchors.rs"]
 mod storage_search_anchors;
+#[path = "workbench_ui/storage_system_and_nav.rs"]
+mod storage_system_and_nav;
 #[path = "workbench_ui/stream_reveal.rs"]
 mod stream_reveal;
 #[path = "workbench_ui/terminal_sidebar.rs"]
