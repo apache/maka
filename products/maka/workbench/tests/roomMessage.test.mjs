@@ -98,12 +98,14 @@ test('Stage quote labels keep literal Markdown punctuation in Room and exports',
     'Q4/$var$/Terms.pdf · Page 2',
     'Q4/~old~/Terms.pdf · Page 2',
     'Q4/[draft](v2).pdf · Page 2',
+    'cost$$.pdf · Page 2',
+    'Q4$&.pdf · Page 2',
   ];
   for (const label of labels) {
     const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
     assert.equal(markdownToPlainText(block).split('\n')[0], label);
     const html = renderMarkdownToHtml(block);
-    assert.ok(html.includes(`<strong><code>${label}</code></strong>`));
+    assert.ok(html.includes(`<strong><code>${label.replaceAll('&', '&amp;')}</code></strong>`));
     assert.ok(!html.includes('<a href="v2"'));
     assert.ok(formatRoomPreviewText(block).includes(label));
   }
@@ -111,6 +113,16 @@ test('Stage quote labels keep literal Markdown punctuation in Room and exports',
     formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' }),
     '> **`Q4/_signed_/Terms.pdf · Page 2`**\n> line',
   );
+});
+
+test('Room previews keep literal Stage filenames after search folds the draft onto one line', () => {
+  const quote = buildPdfQuote('audit[draft](v2).pdf', 'Page 2', '[read](guide.md)');
+  const draft = `Take a look\n\n${formatRoomQuote(quote)}`;
+  const expected = 'Take a look > **audit[draft](v2).pdf · Page 2** > read';
+  assert.equal(formatRoomPreviewText(draft), expected);
+  const snippet = draft.replace(/\s+/g, ' ');
+  assert.equal(formatRoomPreviewText(snippet), expected);
+  assert.ok(formatRoomPreviewText('…' + snippet.slice(snippet.indexOf('`'))).includes(quote.label));
 });
 
 test('Quote labels with plain underscores stay searchable and previews show the original name', () => {

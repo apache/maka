@@ -133,64 +133,6 @@ export function readMarkdownDestination(raw: string): string {
 
 const EMPTY_ASSETS: ReadonlyMap<string, string> = new Map();
 
-interface InlineCodeSpan {
-  start: number;
-  end: number;
-  content: string;
-}
-
-function isEscapedAt(text: string, index: number): boolean {
-  let backslashes = 0;
-  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) {
-    backslashes += 1;
-  }
-  return backslashes % 2 === 1;
-}
-
-function findInlineCodeSpan(raw: string, from: number): InlineCodeSpan | null {
-  let index = from;
-  while (index < raw.length) {
-    if (raw[index] !== '`') {
-      index += 1;
-      continue;
-    }
-    let openLen = 1;
-    while (raw[index + openLen] === '`') openLen += 1;
-    if (isEscapedAt(raw, index)) {
-      index += openLen;
-      continue;
-    }
-    let search = index + openLen;
-    let close = -1;
-    while (search < raw.length) {
-      const next = raw.indexOf('`', search);
-      if (next === -1) break;
-      let runLen = 1;
-      while (raw[next + runLen] === '`') runLen += 1;
-      if (runLen === openLen) {
-        close = next;
-        break;
-      }
-      search = next + runLen;
-    }
-    if (close === -1) {
-      index += openLen;
-      continue;
-    }
-    let content = raw.slice(index + openLen, close);
-    if (
-      content.length >= 2 &&
-      content.startsWith(' ') &&
-      content.endsWith(' ') &&
-      /[^ ]/.test(content)
-    ) {
-      content = content.slice(1, -1);
-    }
-    return { start: index, end: close + openLen, content };
-  }
-  return null;
-}
-
 export function renderInlineMarkdown(
   raw: string,
   options: InlineMarkdownOptions = {},
@@ -201,34 +143,35 @@ export function renderInlineMarkdown(
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
   // and script/data URL schemes are rejected before emitting anchor or image tags.
   const tokenRe =
-    /(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|((?<!\\)\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|((?<!\\)\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
+    /(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|((?<!\\)\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|((?<!\\)\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)|(?<!\\)\\+(?=`)|(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/g;
   let out = '';
   let lastIdx = 0;
-  while (lastIdx < raw.length) {
-    tokenRe.lastIndex = lastIdx;
-    const match = tokenRe.exec(raw);
-    const code = findInlineCodeSpan(raw, lastIdx);
-    if (!code && !match) break;
-    if (code && (!match || code.start <= match.index)) {
-      let prefixEnd = code.start;
-      const strong =
-        prefixEnd - lastIdx >= 2 &&
-        raw.slice(prefixEnd - 2, prefixEnd) === '**' &&
-        raw.startsWith('**', code.end);
-      if (strong) prefixEnd -= 2;
-      if (prefixEnd > lastIdx) {
-        out += formatTextEmphases(raw.slice(lastIdx, prefixEnd), paragraph);
-      }
-      const codeHtml = `<code>${escHtml(code.content.replaceAll('\n', ' '))}</code>`;
-      out += strong ? `<strong>${codeHtml}</strong>` : codeHtml;
-      lastIdx = strong ? code.end + 2 : code.end;
+  for (let match = tokenRe.exec(raw); match; match = tokenRe.exec(raw)) {
+    if (match[0] === '\\') {
+      tokenRe.lastIndex += 1;
       continue;
     }
-    if (!match) break;
-    if (match.index > lastIdx) {
-      out += formatTextEmphases(raw.slice(lastIdx, match.index), paragraph);
-    }
-    if (match[1]) {
+    const ticks = match.groups?.ticks;
+    let prefix = raw.slice(lastIdx, match.index);
+    const strong = ticks && /(?:^|\n)\*\*$/.test(prefix) && raw.startsWith('**', tokenRe.lastIndex);
+    if (strong) prefix = prefix.slice(0, -2);
+    if (prefix) out += formatTextEmphases(prefix, paragraph);
+    if (match[0][0] === '\\') {
+      const count = match[0].length;
+      out += '\\'.repeat(Math.floor(count / 2));
+      if (count % 2) {
+        out += '`';
+        tokenRe.lastIndex += 1;
+      }
+    } else if (ticks) {
+      let code = match[0].slice(ticks.length, -ticks.length).replaceAll('\n', ' ');
+      if (code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) {
+        code = code.slice(1, -1);
+      }
+      const codeHtml = `<code>${escHtml(code)}</code>`;
+      out += strong ? `<strong>${codeHtml}</strong>` : codeHtml;
+      if (strong) tokenRe.lastIndex += 2;
+    } else if (match[1]) {
       const alt = match[2] ?? '';
       const rawUrl = readMarkdownDestination(match[3] ?? '');
       if (rawUrl.startsWith('note-asset://')) options.onImageAssetUri?.(rawUrl);
@@ -273,7 +216,7 @@ export function renderInlineMarkdown(
         out += `<code>${escHtml(match[9])}</code>`;
       }
     }
-    lastIdx = match.index + match[0].length;
+    lastIdx = tokenRe.lastIndex;
   }
   if (lastIdx < raw.length) {
     out += formatTextEmphases(raw.slice(lastIdx), paragraph);

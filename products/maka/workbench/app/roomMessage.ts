@@ -594,38 +594,26 @@ export function formatRoomLatency(rttMs: number): string {
   return rounded < 1 ? '<1 ms' : `${rounded} ms`;
 }
 
-const GENERATED_QUOTE_LABEL_RE = /^(\s*>\s*\*\*)(`+)(.*?)\2(\*\*.*)$/;
+const GENERATED_QUOTE_LABEL_RE =
+  /(?<=(?:^|[\s…])> \*\*|^…)(`+)(?!`)(.*?)(?<!`)\1(?=\*\*(?:$|[\r\n…]| >))/g;
 
 export function formatRoomPreviewText(text: string): string {
-  let open = '\uE000';
-  let close = '\uE001';
-  while (text.includes(open) || text.includes(close)) {
-    open += '\uE000';
-    close += '\uE001';
+  const preview = (part: string) =>
+    part
+      .replace(MARKDOWN_LINK_RE, (_, label: string) => label.replace(/\\([\[\]\\])/g, '$1'))
+      .replace(/\s+/g, ' ');
+
+  let out = '';
+  let cursor = 0;
+  for (const match of text.matchAll(GENERATED_QUOTE_LABEL_RE)) {
+    let label = match[2]!;
+    if (label.startsWith(' ') && label.endsWith(' ') && /[^ ]/.test(label)) {
+      label = label.slice(1, -1);
+    }
+    out += preview(text.slice(cursor, match.index)) + label;
+    cursor = match.index + match[0].length;
   }
-  const labels: string[] = [];
-  const encoded = text
-    .split('\n')
-    .map((line) => {
-      const match = GENERATED_QUOTE_LABEL_RE.exec(line);
-      if (!match) return line;
-      let label = match[3]!;
-      if (label.length >= 2 && label.startsWith(' ') && label.endsWith(' ') && /[^ ]/.test(label)) {
-        label = label.slice(1, -1);
-      }
-      const token = `${open}${labels.length}${close}`;
-      labels.push(label);
-      return `${match[1]!}${token}${match[4]!}`;
-    })
-    .join('\n')
-    .replace(MARKDOWN_LINK_RE, (_, label: string) => label.replace(/\\([\[\]\\])/g, '$1'))
-    .replace(/\s+/g, ' ')
-    .trim();
-  let out = encoded;
-  for (let i = 0; i < labels.length; i += 1) {
-    out = out.replaceAll(`${open}${i}${close}`, labels[i]!);
-  }
-  return out;
+  return (out + preview(text.slice(cursor))).trim();
 }
 
 export type RoomInlineSegment =

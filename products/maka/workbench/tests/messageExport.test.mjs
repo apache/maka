@@ -227,7 +227,7 @@ test('exports treat one backslash before a code opener as escaped and two as a l
   const htmlTwo = buildMessageExportHtml([{ role: 'user', author: 'You', markdown: two }]);
   assert.ok(!htmlOne.includes('<code>'));
   assert.ok(htmlOne.includes('`a.b`'));
-  assert.ok(htmlTwo.includes('\\<code>a\\.b</code>'));
+  assert.ok(htmlTwo.includes('<p>Regex: \\<code>a\\.b</code></p>'));
   assert.ok(markdownToPlainText(one).includes('`a.b`'));
   assert.ok(markdownToPlainText(two).includes('\\a\\.b'));
 });
