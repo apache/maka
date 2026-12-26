@@ -134,6 +134,10 @@ const nshStub = [
   '}',
   "export const platform = { os: 'ios' };",
   'export const token = (name) => name;',
+  'export const reduceMotion = () => false;',
+  'export const keyboardFrame = () => ({ height: 0 });',
+  'export const windowSize = () => ({ width: 320, height: 640 });',
+  'export const safeArea = () => ({ top: 0, right: 0, bottom: 0, left: 0 });',
   "export const Scroll = 'Scroll';",
   "export const Text = 'Text';",
   "export const View = 'View';",
@@ -142,7 +146,7 @@ const nshStub = [
 const stubSources: Record<string, string> = {
   nsh: nshStub,
   'nsh/base':
-    "export const Input = 'Input'; export const MenuButton = 'MenuButton'; export const Sheet = 'Sheet';",
+    "export const Input = 'Input'; export const MenuButton = 'MenuButton'; export const Sheet = 'Sheet'; export const Dialog = 'Dialog';",
   'nsh-system-controls': "export const SegmentedControl = 'SegmentedControl';",
   '../../bridge':
     'export class MutationRejected extends Error {} export const hasAgentEndpoint = () => true;',
@@ -173,7 +177,7 @@ const stubSources: Record<string, string> = {
   '../../ui':
     "export const ActionButton = 'ActionButton'; export const BannerNotice = 'BannerNotice'; export const GroupRow = 'GroupRow'; export const Icon = 'Icon'; export const InsetGroup = 'InsetGroup'; export const StatusDot = 'StatusDot';",
   '../../ui/SheetHeader':
-    "export const confirmDiscard = () => globalThis.__newChatTest.confirmDiscard(); export const SheetHeader = 'SheetHeader'; export const sheetInsets = () => ({ extraGutters: () => ({}), keyboardBounds: () => ({}), bottomPadding: () => 0 });",
+    "export const confirmDiscard = () => globalThis.__newChatTest.confirmDiscard(); export const SheetHeader = 'SheetHeader';",
 };
 
 async function loadSheet() {
@@ -195,7 +199,12 @@ async function loadSheet() {
     jsxFactory: '__h',
     jsxFragment: '__Frag',
     banner: {
-      js: "const __h = (type, props, ...children) => ({ type, props: props ?? {}, children }); const __Frag = 'Frag'; const If = 'If'; const Each = 'Each';",
+      js: `
+        const __h = (type, props, ...children) => typeof type === 'function'
+          ? type({ ...props, children })
+          : { type, props: props ?? {}, children };
+        const __Frag = 'Frag'; const If = 'If'; const Each = 'Each';
+      `,
     },
     plugins: [
       {
@@ -424,9 +433,10 @@ test('external close resets NewChatSheet fields without calling onClose and re-s
     await flushMicrotasks();
     assert.deepEqual(env.projectCalls, ['host-a', 'host-b', 'host-c']);
 
-    const sheet = findNode(tree, (n) => n.type === 'Sheet');
-    assert.ok(sheet, 'Sheet should exist');
-    sheet.props.onCancel();
+    const sheet = findNode(tree, (n) => n.type === 'Dialog');
+    assert.ok(sheet, 'Dialog should exist');
+    assert.equal(sheet.props.presentation, 'pageSheet');
+    sheet.props.onCancel({ reason: 'swipe' });
     await flushMicrotasks();
     assert.equal(env.confirmDiscardCalls, 0);
 
@@ -586,11 +596,14 @@ test('stale create resolving after external close and reopen does not pollute ne
 
     // Draft B remains editable and dirty.
     titleInput.props.onChange({ value: 'Draft B Edited' });
-    const sheet = findNode(tree, (n) => n.type === 'Sheet');
-    assert.ok(sheet, 'Sheet should exist');
-    sheet.props.onCancel();
+    const sheet = findNode(tree, (n) => n.type === 'Dialog');
+    assert.ok(sheet, 'Dialog should exist');
+    assert.equal(sheet.props.presentation, 'pageSheet');
+    sheet.props.onCancel({ reason: 'swipe' });
     await flushMicrotasks();
     assert.equal(env.confirmDiscardCalls, 1);
+    assert.equal(open(), true);
+    assert.equal(closeCalls, 0);
 
     // Submitting draft B succeeds cleanly with a fresh operationId.
     primary.props.onPress();
