@@ -731,7 +731,15 @@ export class MakaWebRpcClient {
     origin: string,
     wsFactory: (url: string) => WebSocketLike,
   ): Promise<FramedSocket> {
-    const ticket = await tickets.requestWebTicket(rootId);
+    let ticket: WebTicket;
+    try {
+      ticket = await tickets.requestWebTicket(rootId);
+    } catch (cause) {
+      if (cause instanceof TypeError) {
+        throw new HostOfflineError('disconnected', cause.message || 'Network request failed.');
+      }
+      throw cause;
+    }
     if (ticket.status === 'host_offline') {
       throw new HostOfflineError('host_offline', 'Computer is offline.', ticket.mirrorPath);
     }
