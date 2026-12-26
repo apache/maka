@@ -23,8 +23,14 @@ import {
   botTurnActivity,
   botTurnEnding,
   createBotTranscriptCore,
+  groupBotReplyMessages,
+  reportedWorkers,
   shouldAcknowledgeBotReply,
 } from '../app/botTranscriptCore.ts';
+import {
+  bakaUserMessagePreviewLines,
+  userMessagePreview,
+} from '../../../../plugins/shared/userMessagePreview.ts';
 import {
   HistoryRows,
   canRegenerateFromText,
@@ -416,4 +422,195 @@ test('a folded wake anchors the Bot SendUser reply without creating a direct pro
   assert.equal(reply.label, 'Personal alert');
   assert.equal(reply.botReply, true);
   assert.deepEqual(reply.anchor.position, anchor.position);
+});
+
+test('same turnId with two independent worker SendUser reports preserves attribution across reload', async () => {
+  const persistedOutbox = [
+    {
+      sequence: 1,
+      messageId: 'su-n1',
+      index: 0,
+      text: 'Ordinary 1.',
+      at: 1_700_000_000_000,
+      turnId: 'turn-shared',
+    },
+    {
+      sequence: 2,
+      messageId: 'su-n2',
+      index: 0,
+      text: 'Ordinary 2.',
+      at: 1_700_000_000_500,
+      turnId: 'turn-shared',
+    },
+    {
+      sequence: 3,
+      messageId: 'su-w1',
+      index: 0,
+      text: 'Git status checked.',
+      at: 1_700_000_001_000,
+      turnId: 'turn-shared',
+      workerSessionId: 'worker-git',
+    },
+    {
+      sequence: 4,
+      messageId: 'su-w1-extra',
+      index: 0,
+      text: 'Git status details.',
+      at: 1_700_000_001_500,
+      turnId: 'turn-shared',
+      workerSessionId: 'worker-git',
+    },
+    {
+      sequence: 5,
+      messageId: 'su-w2',
+      index: 0,
+      text: 'Docs counted.',
+      at: 1_700_000_002_000,
+      turnId: 'turn-shared',
+      workerSessionId: 'worker-docs',
+    },
+    {
+      sequence: 6,
+      messageId: 'su-w1-again',
+      index: 0,
+      text: 'Git follow-up.',
+      at: 1_700_000_003_000,
+      turnId: 'turn-shared',
+      workerSessionId: 'worker-git',
+    },
+  ];
+
+  // Simulate reloading history from botOutbox into a fresh transcript core.
+  const host = {
+    query: async (_endpoint, _method, input) => {
+      if (input.limit === 0) {
+        return { sessionId: SESSION, isBot: true, through: 6, messages: [] };
+      }
+      return {
+        sessionId: SESSION,
+        isBot: true,
+        through: 6,
+        nextAfter: null,
+        nextBefore: null,
+        messages: persistedOutbox.map((m) => ({ ...m })),
+      };
+    },
+    subscribe: async () => ({
+      next: () => new Promise(() => {}),
+      close: async () => {},
+    }),
+  };
+
+  let resolveReady;
+  const ready = new Promise((resolve) => {
+    resolveReady = resolve;
+  });
+  const transcript = createBotTranscriptCore(host, SESSION, () => {
+    if (transcript.outboxStatus() === 'ready') resolveReady();
+  });
+  transcript.isBot();
+  await ready;
+
+  const reloaded = transcript.forTurn('turn-shared');
+  assert.equal(reloaded.length, 6);
+  assert.deepEqual(
+    reloaded.map((m) => m.workerSessionId ?? null),
+    [null, null, 'worker-git', 'worker-git', 'worker-docs', 'worker-git'],
+  );
+
+  // Adjacent same-source messages share one group: [ordinary x2], [A x2], [B], [A] => 4 groups.
+  const groups = groupBotReplyMessages(reloaded, {
+    legacyTurnWorkers: ['worker-git', 'worker-docs'],
+  });
+  assert.equal(groups.length, 4);
+  assert.equal(groups[0].workerSessionId, undefined);
+  assert.deepEqual(
+    groups[0].messages.map((m) => m.sequence),
+    [1, 2],
+  );
+  assert.equal(groups[1].workerSessionId, 'worker-git');
+  assert.deepEqual(
+    groups[1].messages.map((m) => m.sequence),
+    [3, 4],
+  );
+  assert.equal(groups[2].workerSessionId, 'worker-docs');
+  assert.deepEqual(
+    groups[2].messages.map((m) => m.sequence),
+    [5],
+  );
+  assert.equal(groups[3].workerSessionId, 'worker-git');
+  assert.deepEqual(
+    groups[3].messages.map((m) => m.sequence),
+    [6],
+  );
+
+  transcript.close();
+});
+
+test('groupBotReplyMessages keeps legacy single-worker compatibility and never guesses on ambiguous legacy turns', () => {
+  const legacyMessages = [
+    {
+      sequence: 10,
+      messageId: 'm10',
+      index: 0,
+      text: 'Part 1',
+      at: 1000,
+      turnId: 't-legacy',
+    },
+    {
+      sequence: 11,
+      messageId: 'm11',
+      index: 0,
+      text: 'Part 2',
+      at: 1005,
+      turnId: 't-legacy',
+    },
+  ];
+
+  // Unambiguous single legacy worker falls back cleanly and shares one group.
+  const singleLegacy = groupBotReplyMessages(legacyMessages, {
+    legacyTurnWorkers: ['worker-only'],
+  });
+  assert.equal(singleLegacy.length, 1);
+  assert.equal(singleLegacy[0].workerSessionId, 'worker-only');
+  assert.equal(singleLegacy[0].messages.length, 2);
+
+  // Multiple workers in a legacy turn without per-message workerSessionId must NOT guess.
+  const ambiguousLegacy = groupBotReplyMessages(legacyMessages, {
+    legacyTurnWorkers: ['worker-a', 'worker-b'],
+  });
+  assert.equal(ambiguousLegacy.length, 1);
+  assert.equal(ambiguousLegacy[0].workerSessionId, undefined);
+
+  // reportedWorkers collects all distinct worker origins in a turn.
+  const rows = [
+    { turnId: 't-multi', origin: { kind: 'bot_worker', sessionId: 'worker-a' } },
+    { turnId: 't-multi', origin: { kind: 'session_completion', sessionId: 'worker-b' } },
+    { turnId: 't-multi', work: { reportedWorker: 'worker-a' } },
+  ];
+  assert.deepEqual(reportedWorkers(rows, 't-multi'), ['worker-a', 'worker-b']);
+});
+
+test('Baka long user message preview uses 7-line width-aware threshold while ordinary chats keep 5 lines', () => {
+  const sixLines = ['任务一', '', '任务二', '1. 独立执行', '2. 不要统一总结', '3. 不改文件'].join(
+    '\n',
+  );
+  // Ordinary chat (5-line default) folds 6-line messages.
+  assert.notEqual(userMessagePreview(sixLines, false), null);
+  // Baka main chat (7 lines, wide bubble) keeps 6-line messages unfolded.
+  assert.equal(
+    userMessagePreview(sixLines, false, {
+      maxLines: bakaUserMessagePreviewLines,
+      columnsPerLine: 64,
+    }),
+    null,
+  );
+  // Genuine 9-line overflow still folds cleanly in Baka main chat.
+  const nineLines = Array.from({ length: 9 }, (_, i) => `第 ${i + 1} 行内容`).join('\n');
+  const folded = userMessagePreview(nineLines, false, {
+    maxLines: bakaUserMessagePreviewLines,
+    columnsPerLine: 64,
+  });
+  assert.notEqual(folded, null);
+  assert.ok(folded.endsWith('…'));
 });

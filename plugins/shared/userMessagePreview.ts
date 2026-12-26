@@ -19,21 +19,44 @@
 
 const previewLength = 320;
 export const userMessagePreviewLines = 5;
+export const bakaUserMessagePreviewLines = 7;
 const link = /\[((?:\\[^\r\n]|[^[\]\\\r\n])+)\]\([^\r\n)]+\)/y;
 const wideCharacter =
   /[\p{Ideographic}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}\uFF01-\uFF60]/u;
 
-export function userMessagePreview(text: string, compact = false): string | null {
-  const columnBudget = compact ? 160 : 400;
+export type UserMessagePreviewOptions = {
+  /** Maximum visible lines before collapsing. Defaults to `userMessagePreviewLines` (5). */
+  maxLines?: number;
+  /** Half-width character columns per visual line (measured from bubble width). */
+  columnsPerLine?: number;
+  /** Maximum characters in the generated preview excerpt. */
+  maxChars?: number;
+};
+
+export function userMessagePreview(
+  text: string,
+  compact = false,
+  options?: UserMessagePreviewOptions,
+): string | null {
+  const maxLines = Math.max(1, options?.maxLines ?? userMessagePreviewLines);
+  const columnsPerLine =
+    options?.columnsPerLine !== undefined
+      ? Math.max(16, Math.floor(options.columnsPerLine))
+      : undefined;
+  const maxChars = options?.maxChars ?? (maxLines > userMessagePreviewLines ? 520 : previewLength);
+  const columnBudget =
+    columnsPerLine !== undefined ? columnsPerLine * maxLines : compact ? 160 : 400;
   const body = text.trimEnd();
   if (
+    columnsPerLine === undefined &&
     body.length * 2 <= columnBudget &&
-    body.split(/\r\n|\r|\n/, userMessagePreviewLines + 1).length <= userMessagePreviewLines
+    body.split(/\r\n|\r|\n/, maxLines + 1).length <= maxLines
   ) {
     return null;
   }
   let preview = '';
   let lines = 1;
+  let lineColumns = 0;
   let columns = 0;
   for (let at = 0; at < body.length; ) {
     let visible;
@@ -48,7 +71,8 @@ export function userMessagePreview(text: string, compact = false): string | null
     if (visible === undefined) {
       if (body[at] === '\r' || body[at] === '\n') {
         at += body.startsWith('\r\n', at) ? 2 : 1;
-        if (++lines > userMessagePreviewLines) break;
+        if (++lines > maxLines) break;
+        lineColumns = 0;
         preview += '\n';
         continue;
       }
@@ -56,18 +80,28 @@ export function userMessagePreview(text: string, compact = false): string | null
       at += visible.length;
     }
     for (const char of visible) {
-      columns += wideCharacter.test(char) ? 2 : 1;
-      if (columns > columnBudget) return excerpt(preview);
+      const width = wideCharacter.test(char) ? 2 : 1;
+      columns += width;
+      if (columnsPerLine !== undefined) {
+        if (lineColumns + width > columnsPerLine) {
+          if (++lines > maxLines) return excerpt(preview, maxChars);
+          lineColumns = width;
+        } else {
+          lineColumns += width;
+        }
+      } else if (columns > columnBudget) {
+        return excerpt(preview, maxChars);
+      }
       preview += char;
     }
   }
-  return lines > userMessagePreviewLines ? excerpt(preview) : null;
+  return lines > maxLines ? excerpt(preview, maxChars) : null;
 }
 
-function excerpt(text: string): string {
+function excerpt(text: string, limit: number): string {
   return (
     text
-      .slice(0, previewLength)
+      .slice(0, limit)
       .replace(/[\uD800-\uDBFF]$/, '')
       .trimEnd() + '…'
   );

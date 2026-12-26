@@ -1246,13 +1246,34 @@ impl Owner {
                     }
                 }
                 let effort = effort_pass.applied(recipient, &identity);
+                let recipient_is_bot = self.is_bot_session(recipient).await.unwrap_or(false);
                 let Some(prepared) = self
                     .enqueue_candidates(
                         (recipient, &identity),
                         watches,
                         origin,
                         |language| {
-                            notice.message(worker_session, &display_message_id, &result, language)
+                            let mut text = notice.message(
+                                worker_session,
+                                &display_message_id,
+                                &result,
+                                language,
+                            );
+                            if recipient_is_bot {
+                                if matches!(
+                                    language,
+                                    Language::ZH_CN | Language::ZH_TW | Language::ZH_HK
+                                ) {
+                                    text.push_str(&format!(
+                                        "\n如果通过 SendUser 或 sleep.reply 向用户回报该后台任务结果，请在该条消息的 workerSessionId 字段填入 \"{worker_session}\"。"
+                                    ));
+                                } else {
+                                    text.push_str(&format!(
+                                        "\nWhen reporting this worker task via SendUser or sleep.reply, set workerSessionId to \"{worker_session}\" on that message."
+                                    ));
+                                }
+                            }
+                            text
                         },
                         effort,
                         now,

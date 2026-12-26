@@ -1078,6 +1078,13 @@ export function Conversation(props: ConversationProps) {
   // Memoize by value so watchBotOutbox readThrough ticks do not restart inspector effects.
   const stableBotView = computed(() => botView());
   const stableBotTurns = computed(() => bot.turns());
+  const bakaMainChat = () =>
+    botView() === 'bot' &&
+    reading() === 'chat' &&
+    !props.compact &&
+    !props.side &&
+    (platform.idiom === 'desktop' || platform.idiom === 'mac') &&
+    platform.os !== 'web';
   const readingSize = signal({ width: 640, height: 192 });
   let historyOffset = 0;
   let historyMaxOffset = 0;
@@ -1442,6 +1449,11 @@ export function Conversation(props: ConversationProps) {
       for (const entry of queued()?.entries ?? []) {
         const id = senderSession(entry.origin);
         if (id !== null) ids.add(id);
+      }
+      for (const list of bot.turns().values()) {
+        for (const item of list) {
+          if (item.workerSessionId) ids.add(item.workerSessionId);
+        }
       }
       return ids;
     },
@@ -10092,6 +10104,7 @@ export function Conversation(props: ConversationProps) {
             };
             return (
               <BotReply
+                bakaChat={bakaMainChat}
                 retrySpec={botRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => displayTitle() ?? undefined}
@@ -10199,6 +10212,18 @@ export function Conversation(props: ConversationProps) {
                 }
                 scrollTick={selectionScrollTick}
                 openInvestigation={openWorker}
+                resolveWorker={
+                  canOpenWorker()
+                    ? (workerId: string) => ({
+                        title: () => senders.session(workerId)?.title ?? '',
+                        exists: () => senders.session(workerId) !== null,
+                        open: () => openWorker(workerId),
+                      })
+                    : undefined
+                }
+                legacyTurnWorkers={() =>
+                  reportedWorkers(historyRows().byTurn.get(initial.turnId) ?? [], initial.turnId)
+                }
                 worker={
                   worker() !== undefined && canOpenWorker()
                     ? {
@@ -10281,6 +10306,7 @@ export function Conversation(props: ConversationProps) {
               : undefined;
           return (
             <MessageRow
+              bakaChat={bakaMainChat}
               item={row}
               retrySpec={rowRetrySpec(row)}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}

@@ -53,6 +53,7 @@ import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import { isInvitationOnly } from './RoomInviteCard';
 import { formatGuestAgentName } from './roomMessage';
 import { UserMessageBody, userMessagePreviewText } from './UserMessageBody';
+import { bakaUserMessagePreviewLines } from '../../../../plugins/shared/userMessagePreview';
 import { useLiveMessageStyle } from './roomMotion';
 import {
   animateDisclosure,
@@ -68,7 +69,9 @@ import {
   disclosureTitleStyle,
   layered,
   floatingStyle,
+  highContrast,
   IconButton,
+  isDark,
   isTouchIdiom,
   lineWidth,
   menuRowHoverStyle,
@@ -215,6 +218,7 @@ type MessageRowToggle = {
 
 export function MessageRow({
   item,
+  bakaChat,
   retrySpec,
   localQuickReply,
   compactChat,
@@ -261,6 +265,8 @@ export function MessageRow({
   testID,
 }: {
   item: () => Row;
+  /** Desktop main-view Baka chat layout: soft right-aligned user bubble without border/shadow. */
+  bakaChat?(): boolean;
   fillingPrefix?(): boolean;
   compactChat?: boolean;
   /** Drawn in a card beside the conversation, on the sidebar's tone. */
@@ -396,6 +402,8 @@ export function MessageRow({
         const quickDetails = () => !row().position && Boolean(row().replyInfo);
         const actionRow = () => iconActions() || quickDetails();
         const sourceId = () => `${sessionId}/${rowKey(row())}`;
+        const isBakaMainChat = () => Boolean(bakaChat?.()) && platform.idiom !== 'terminal';
+        const userBubbleWidth = signal(0);
         const userPresentation = computed(() => userMessagePresentation(row()));
         const userMarkdownVirtualized = computed(
           () =>
@@ -403,7 +411,12 @@ export function MessageRow({
             userPresentation().kind === 'markdown' &&
             !isInvitationOnly(row().text) &&
             expanded() &&
-            userMessagePreviewText(row().text) !== null,
+            userMessagePreviewText(
+              row().text,
+              isBakaMainChat()
+                ? { maxLines: bakaUserMessagePreviewLines, availableWidth: userBubbleWidth() }
+                : undefined,
+            ) !== null,
         );
         const sender = () => {
           const value = row();
@@ -802,6 +815,8 @@ export function MessageRow({
         );
         const enterStyle = useLiveMessageStyle(Boolean(isLive?.()));
         const userTopSpacer = () => user() && !compactChat;
+        const userTopPadding = () => (!userTopSpacer() ? 0 : isBakaMainChat() ? 6 : 16);
+        const bakaBubbleFill = () => (isDark() ? '#323b49' : '#eaf0f6');
         const message = (
           <View
             testID={testID}
@@ -810,7 +825,7 @@ export function MessageRow({
             // 12 pt before the reply. The full transcript has actions underneath.
             style={[
               {
-                paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
+                paddingTop: !multiSelect ? userTopPadding() : 0,
                 paddingBottom: user()
                   ? compactChat
                     ? 12
@@ -1229,6 +1244,12 @@ export function MessageRow({
                         }
                       >
                         <View
+                          onLayout={({ bounds }) => {
+                            const width = bounds.size.width;
+                            if (width > 0 && Math.abs(width - userBubbleWidth()) >= 2) {
+                              userBubbleWidth.set(width);
+                            }
+                          }}
                           class={
                             highlighted && !reduceMotion()
                               ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
@@ -1249,19 +1270,30 @@ export function MessageRow({
                               ? {
                                   borderRadius: compactChat ? radius(12) : radius(14),
                                 }
-                              : {
-                                  borderRadius: radius(12),
-                                  borderWidth: lineWidth(),
-                                  borderColor: C.lineSoft,
-                                  ...raisedShadow(),
-                                }),
-                            backgroundColor: highlighted?.()
-                              ? layered(C.surface, 'selected')
-                              : beside
-                                ? C.panel
-                                : platform.idiom === 'terminal'
-                                  ? C.card
-                                  : C.surface,
+                              : isBakaMainChat()
+                                ? {
+                                    borderRadius: radius(13),
+                                    ...(highContrast()
+                                      ? { borderWidth: lineWidth(), borderColor: C.line }
+                                      : { borderWidth: 0 }),
+                                  }
+                                : {
+                                    borderRadius: radius(12),
+                                    borderWidth: lineWidth(),
+                                    borderColor: C.lineSoft,
+                                    ...raisedShadow(),
+                                  }),
+                            backgroundColor: isBakaMainChat()
+                              ? highlighted?.()
+                                ? layered(bakaBubbleFill(), 'selected')
+                                : bakaBubbleFill()
+                              : highlighted?.()
+                                ? layered(C.surface, 'selected')
+                                : beside
+                                  ? C.panel
+                                  : platform.idiom === 'terminal'
+                                    ? C.card
+                                    : C.surface,
                           }}
                         >
                           <MessageQuotes
@@ -1276,6 +1308,8 @@ export function MessageRow({
                           <UserMessageBody
                             text={() => row().text}
                             expanded={expanded}
+                            maxLines={isBakaMainChat() ? bakaUserMessagePreviewLines : undefined}
+                            availableWidth={isBakaMainChat() ? userBubbleWidth : undefined}
                             menu={menu ? withMenu : undefined}
                             onCollapse={selection.clear}
                           >
@@ -1429,7 +1463,7 @@ export function MessageRow({
         const rowContent = !menu ? message : withMenu(message);
         if (!multiSelect) return rowContent;
         return (
-          <View style={{ alignSelf: 'stretch', paddingTop: userTopSpacer() ? 16 : 0 }}>
+          <View style={{ alignSelf: 'stretch', paddingTop: userTopPadding() }}>
             <View
               style={{
                 alignSelf: 'stretch',

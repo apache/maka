@@ -33,10 +33,25 @@ import {
   userMessagePreviewLines,
 } from '../../../../plugins/shared/userMessagePreview';
 
-export function userMessagePreviewText(text: string): string | null {
+export function userMessagePreviewText(
+  text: string,
+  options?: { maxLines?: number; availableWidth?: number },
+): string | null {
+  const compact = windowSize().width < 600;
+  const maxLines = options?.maxLines;
+  const width = options?.availableWidth;
+  const columnsPerLine =
+    maxLines !== undefined
+      ? width && width > 60
+        ? Math.max(24, Math.floor((width - 28) / 7.5))
+        : compact
+          ? 36
+          : 68
+      : undefined;
   return userMessagePreview(
     text.replace(roomInvitation, () => tr('Room invitation')),
-    windowSize().width < 600,
+    compact,
+    maxLines !== undefined ? { maxLines, columnsPerLine } : undefined,
   );
 }
 
@@ -46,8 +61,20 @@ export function UserMessageBody(props: {
   children: JSX.Element;
   menu?(body: JSX.Element): JSX.Element;
   onCollapse?(): void;
+  /** Override max preview lines (e.g. 7 in Baka main chat). Ordinary chats leave unset (5). */
+  maxLines?: number;
+  /** Measured available width (px) inside the user bubble for width-aware wrap calculation. */
+  availableWidth?(): number;
 }) {
-  const preview = computed(() => userMessagePreviewText(props.text()));
+  const effectiveMaxLines = () => props.maxLines ?? userMessagePreviewLines;
+  const preview = computed(() =>
+    userMessagePreviewText(
+      props.text(),
+      props.maxLines !== undefined
+        ? { maxLines: effectiveMaxLines(), availableWidth: props.availableWidth?.() }
+        : undefined,
+    ),
+  );
   const expanded = () => props.expanded();
   const label = () => (expanded() ? tr('Collapse message') : tr('Expand message'));
   const previewBody = () => (
@@ -55,7 +82,7 @@ export function UserMessageBody(props: {
       style={{
         ...readingTextStyle(),
         color: C.text,
-        numberOfLines: userMessagePreviewLines,
+        numberOfLines: effectiveMaxLines(),
         textOverflow: 'ellipsis',
       }}
     >
