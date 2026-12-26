@@ -59,6 +59,7 @@ pub(crate) use attachments::{
 pub(crate) use candidates::{
     AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
 };
+pub(crate) use custom_acp::test_connection as test_custom_acp_connection;
 pub(crate) use history::{HistoryDelivery, Inputs};
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 

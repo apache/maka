@@ -21,7 +21,13 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { computed, inputAction, View } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
-import { filterAcpCandidates, resolveConfiguredAcpCandidateId } from './externalAgentCore';
+import {
+  filterAcpCandidates,
+  formatConnectedAcpSummary,
+  needsAcpExecutionConsent,
+  needsAcpSaveConsent,
+  resolveConfiguredAcpCandidateId,
+} from './externalAgentCore';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { InlineCallout } from './Feedback';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
@@ -245,18 +251,41 @@ export function ExternalAgentSection(props: {
 export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner }) {
   const owner = props.owner;
   const draft = () => owner.editor()!;
-  const needsConsent = () => draft().enabled && !draft().wasEnabled;
   const canSave = () =>
     !owner.writeBlocked() &&
     draft().name.trim().length > 0 &&
     draft().executable.trim().length > 0 &&
-    (!needsConsent() || draft().acknowledged);
+    !needsAcpSaveConsent(draft());
+  const canTestConnection = () =>
+    !owner.writeBlocked() &&
+    owner.connectionTest().kind !== 'testing' &&
+    draft().executable.trim().length > 0 &&
+    !needsAcpExecutionConsent(draft());
   const filteredCandidates = () =>
     filterAcpCandidates(owner.discovery().candidates, owner.discovery().query);
   const showCandidateSearch = () =>
     draft().mode === 'add' &&
     !owner.discovery().loading &&
     (owner.discovery().candidates.length > 5 || owner.discovery().query.trim().length > 0);
+  const connectedMessage = () => {
+    const state = owner.connectionTest();
+    return state.kind === 'connected'
+      ? tr('Connected · {summary}', {
+          summary: formatConnectedAcpSummary(state.protocolVersion, state.agent),
+        })
+      : '';
+  };
+  const failedMessage = () => {
+    const state = owner.connectionTest();
+    if (state.kind !== 'failed') return '';
+    if (state.reason === 'not_found') return tr('Executable not found.');
+    if (state.reason === 'unsupported') return tr('Unsupported ACP executable.');
+    return tr('ACP connection failed.');
+  };
+  const failedDetail = () => {
+    const state = owner.connectionTest();
+    return state.kind === 'failed' ? (state.detail ?? undefined) : undefined;
+  };
   return (
     <SettingsBody
       footerShown
@@ -438,7 +467,7 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
           change={(envText) => owner.updateEditor({ envText })}
         />
       </SettingsSection>
-      <If when={needsConsent()}>
+      <If when={!draft().wasEnabled}>
         <SettingsSection title={tr('Permissions')}>
           <SettingsRow
             label={tr('Native full-access mode')}
@@ -456,6 +485,27 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
           />
         </SettingsSection>
       </If>
+      <SettingsSection>
+        <SettingsRow
+          label={tr('Test connection')}
+          trailing={
+            <SettingsButton
+              label={
+                owner.connectionTest().kind === 'testing' ? tr('Testing…') : tr('Test connection')
+              }
+              tone="quiet"
+              disabled={!canTestConnection()}
+              onPress={inputAction(owner.testAcpConnection, owner.action())}
+            />
+          }
+        />
+        <If when={owner.connectionTest().kind === 'connected'}>
+          <InlineCallout tone="info" icon="statusSuccess" message={connectedMessage()} />
+        </If>
+        <If when={owner.connectionTest().kind === 'failed'}>
+          <InlineCallout tone="danger" message={failedMessage()} detail={failedDetail()} />
+        </If>
+      </SettingsSection>
       <If when={draft().mode === 'edit'}>
         <SettingsSection>
           <SettingsRow

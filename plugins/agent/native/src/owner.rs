@@ -396,6 +396,8 @@ pub(crate) struct Owner {
     pub(crate) retiring: CancellationToken,
     acp_probe: crate::executor::external::AcpProbeSlot,
     acp_probe_next: std::sync::atomic::AtomicU64,
+    acp_connection_test: Arc<Mutex<Option<(u64, CancellationToken)>>>,
+    acp_connection_test_next: std::sync::atomic::AtomicU64,
 }
 impl Owner {
     pub(super) fn execution_contains_session(&self, session: &str) -> bool {
@@ -914,6 +916,8 @@ impl Owner {
             retiring: CancellationToken::new(),
             acp_probe: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             acp_probe_next: std::sync::atomic::AtomicU64::new(0),
+            acp_connection_test: Arc::new(Mutex::new(None)),
+            acp_connection_test_next: std::sync::atomic::AtomicU64::new(0),
         });
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {
             return Err(initialization::InitializationError::instance(

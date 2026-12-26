@@ -54,6 +54,7 @@ function makeOperations() {
     pendingKnown: () => true,
     pending: () => [],
     run: async (fn) => fn(),
+    mutate: async () => ({ status: 'committed' }),
   };
 }
 
@@ -173,7 +174,7 @@ after(() => {
   teardownRuntime?.();
 });
 
-function createHarness(onReadSettings) {
+function createHarness(onReadSettings, { onControl } = {}) {
   const host = {
     async query(endpoint, method, input) {
       if (endpoint === 'management' && method === 'read') {
@@ -194,6 +195,10 @@ function createHarness(onReadSettings) {
         return onReadSettings(input);
       }
       throw new Error(`Unexpected host.query: ${endpoint}.${method}`);
+    },
+    async control(method, input) {
+      if (onControl) return onControl(method, input);
+      throw new Error(`Unexpected host.control: ${method}`);
     },
   };
   return createExternalAgentSettings(host, makeOperations(), () => true);
@@ -349,4 +354,141 @@ test('late Edit A completion is ignored after switching to Edit C or closing edi
     assert.equal(owner.editor(), null);
     assert.equal(owner.failure(), null);
   }
+});
+
+test('testAcpConnection enforces consent, routes validation errors inline, calls control mutation, and resets on edits and close', async () => {
+  const calls = [];
+  let pendingControl = null;
+  const owner = createHarness(
+    async () =>
+      snapshotFields({ name: 'Agent A', executable: '/usr/local/bin/agent-a', enabled: false }),
+    {
+      onControl(method, input) {
+        calls.push({ method, input });
+        pendingControl = deferred();
+        return pendingControl.promise;
+      },
+    },
+  );
+
+  owner.activate();
+  await flushMicrotasks();
+  owner.openAddAcp(owner.action());
+  await flushMicrotasks();
+
+  owner.updateEditor({ name: 'Demo', executable: '/usr/local/bin/demo', argsText: '--acp' });
+  // Unacknowledged Add mode must block Test connection and show inline failure, not editor.error.
+  owner.testAcpConnection(owner.action());
+  assert.equal(calls.length, 0);
+  assert.equal(owner.editor()?.error, null);
+  assert.equal(owner.connectionTest().kind, 'failed');
+
+  // Acknowledged but invalid args must also route to connectionTest, not editor.error.
+  owner.updateEditor({ acknowledged: true, argsText: '"unterminated' });
+  owner.testAcpConnection(owner.action());
+  assert.equal(calls.length, 0);
+  assert.equal(owner.editor()?.error, null);
+  assert.equal(owner.connectionTest().kind, 'failed');
+
+  // Valid acknowledged input invokes host.control('testExternalAcpAgent', ...).
+  owner.updateEditor({ argsText: '--acp', envText: 'FOO=bar' });
+  owner.testAcpConnection(owner.action());
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'testExternalAcpAgent');
+  assert.deepEqual(calls[0].input, {
+    executable: '/usr/local/bin/demo',
+    args: ['--acp'],
+    env: { FOO: 'bar' },
+  });
+  assert.equal(owner.connectionTest().kind, 'testing');
+
+  // Editing executable resets connectionTest and invalidates the in-flight response.
+  const stale = pendingControl;
+  owner.updateEditor({ executable: '/usr/local/bin/demo-2' });
+  assert.equal(owner.connectionTest().kind, 'idle');
+  stale.resolve({
+    operationId: 'op-1',
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: {
+          kind: 'returned',
+          result: { kind: 'success', value: { kind: 'connected', protocolVersion: 'ACP v2' } },
+        },
+      },
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(owner.connectionTest().kind, 'idle');
+
+  // Re-test succeeds and updates connectionTest to connected.
+  owner.testAcpConnection(owner.action());
+  pendingControl.resolve({
+    operationId: 'op-2',
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: {
+          kind: 'returned',
+          result: {
+            kind: 'success',
+            value: { kind: 'connected', protocolVersion: 'ACP v2', agent: 'Demo 1.0' },
+          },
+        },
+      },
+    },
+  });
+  await flushMicrotasks();
+  assert.deepEqual(owner.connectionTest(), {
+    kind: 'connected',
+    protocolVersion: 'ACP v2',
+    agent: 'Demo 1.0',
+  });
+
+  // Switch to Edit mode on disabled Agent A: no-op saveAcp and confirmRemoveAcp reset connectionTest.
+  owner.openEditAcp({ ...owner.action(), runtime: 'agent-a' });
+  await flushMicrotasks();
+  assert.equal(owner.connectionTest().kind, 'idle');
+  owner.updateEditor({ acknowledged: true });
+  owner.testAcpConnection(owner.action());
+  pendingControl.resolve({
+    operationId: 'op-3',
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: {
+          kind: 'returned',
+          result: { kind: 'success', value: { kind: 'connected', protocolVersion: 'ACP v1' } },
+        },
+      },
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(owner.connectionTest().kind, 'connected');
+  await owner.saveAcp(owner.action());
+  assert.equal(owner.editor(), null);
+  assert.equal(owner.connectionTest().kind, 'idle');
+
+  owner.openEditAcp({ ...owner.action(), runtime: 'agent-a' });
+  await flushMicrotasks();
+  owner.updateEditor({ acknowledged: true });
+  owner.testAcpConnection(owner.action());
+  pendingControl.resolve({
+    operationId: 'op-4',
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: {
+          kind: 'returned',
+          result: { kind: 'success', value: { kind: 'connected', protocolVersion: 'ACP v1' } },
+        },
+      },
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(owner.connectionTest().kind, 'connected');
+  owner.requestRemoveAcp({ ...owner.action(), runtime: 'agent-a' });
+  await owner.confirmRemoveAcp(owner.action());
+  assert.equal(owner.editor(), null);
+  assert.equal(owner.connectionTest().kind, 'idle');
 });
