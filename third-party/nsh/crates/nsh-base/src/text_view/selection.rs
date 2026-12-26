@@ -781,12 +781,15 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
             }
         }
         Block::CodeBlock(code) => {
-            let fence = if code.code.contains("```") {
-                "````"
-            } else {
-                "```"
-            };
-            out.push_str(fence);
+            // A fence in a Markdown example must stay inside the copied block.
+            let longest = code
+                .code
+                .split(|c| c != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            let fence = "`".repeat(3.max(longest + 1));
+            out.push_str(&fence);
             if let Some(lang) = &code.language {
                 out.push_str(lang);
             }
@@ -801,7 +804,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
             }
             out.push('\n');
             out.push_str(indent);
-            out.push_str(fence);
+            out.push_str(&fence);
         }
         Block::Math { tex, .. } => {
             let _ = write!(out, "$$\n{indent}{tex}\n{indent}$$");
@@ -814,8 +817,22 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     out.push(' ');
                     let mut text = String::new();
                     md_inlines(&cell.content, &mut text);
-                    out.push_str(&text.replace('|', "\\|").replace('\n', " "));
+                    // Plain text is already escaped. Inline code and link
+                    // destinations can still contain a bare separator.
+                    let mut escaped = false;
+                    for c in text.chars() {
+                        if c == '|' && !escaped {
+                            out.push('\\');
+                        }
+                        out.push(if c == '\n' { ' ' } else { c });
+                        escaped = c == '\\' && !escaped;
+                    }
                     out.push_str(" |");
+                    // Keep the following cells under their headings even
+                    // though Markdown has no colspan.
+                    for _ in 1..cell.span() {
+                        out.push_str("  |");
+                    }
                 }
             };
             // Markdown has no table without a header: a table with none
@@ -987,6 +1004,14 @@ fn md_url(url: &str) -> String {
 /// written ([`escape_markdown`]).
 fn escape_block_start(out: &mut String, from: usize) {
     let line = &out[from..];
+    // Three dashes, even with spaces between them, would become a rule.
+    if line.starts_with('-')
+        && line.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
+        && line.bytes().filter(|&b| b == b'-').count() >= 3
+    {
+        out.insert(from, '\\');
+        return;
+    }
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
     let at = match line.as_bytes().get(digits) {
         Some(b'.' | b')') if (1..=9).contains(&digits) => digits,
@@ -1417,6 +1442,16 @@ mod tests {
         assert_eq!(without_list_markers("1.5\tx"), "1.5\tx");
     }
 
+    #[test]
+    fn copied_hyphens_remain_a_paragraph() {
+        for text in ["---", "------", "-- --", "--hello"] {
+            let source = Parser::new().html(&format!("<p>{text}</p>"));
+            let md = to_markdown(&source);
+            assert_eq!(doc(&md).plain_text(), text);
+        }
+        assert_eq!(to_markdown(&doc("---")), "---");
+    }
+
     // A paragraph that starts as a list item would: its number is its
     // text, not a marker (#3284).
     #[test]
@@ -1574,12 +1609,33 @@ mod tests {
     }
 
     #[test]
+    fn copied_pipes_stay_in_the_cell() {
+        let html = "<table><tr><th>A</th><th>B</th></tr><tr><td>a|b</td><td><code>c|d</code></td></tr></table>";
+        let md = to_markdown(&Parser::new().html(html));
+        assert_eq!(md, "| A | B |\n| --- | --- |\n| a\\|b | `c\\|d` |");
+        assert_eq!(doc(&md).plain_text(), "A\tB\na|b\tc|d");
+    }
+
+    #[test]
     fn table_rows_keep_the_header() {
         let md = "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
         assert_eq!(
             sel(md, "3\t4", TextSelectionFormat::Markdown),
             "| a | b |\n| --- | --- |\n| 3 | 4 |"
         );
+    }
+
+    #[test]
+    fn copied_spanning_cells_keep_their_columns() {
+        let html = "<table><tr><th colspan=2>Group</th><th>C</th></tr>\
+                    <tr><td>A</td><td>B</td><td>3</td></tr>\
+                    <tr><td colspan=2>Total</td><td>4</td></tr></table>";
+        let md = to_markdown(&Parser::new().html(html));
+        assert_eq!(
+            md,
+            "| Group |  | C |\n| --- | --- | --- |\n| A | B | 3 |\n| Total |  | 4 |"
+        );
+        assert!(matches!(&doc(&md).blocks[..], [Block::Table(_)]));
     }
 
     /// A table without a header copies without one: no empty header row
@@ -1608,6 +1664,17 @@ mod tests {
             ),
             "| 1 | 2 |\n| --- | --- |"
         );
+    }
+
+    #[test]
+    fn copied_code_keeps_a_fence_inside_the_block() {
+        for run in ["```", "````", "```````"] {
+            let html = format!("<pre>before\n{run}\nafter</pre>");
+            let source = Parser::new().html(&html);
+            let md = to_markdown(&source);
+            assert_eq!(doc(&md).plain_text(), source.plain_text(), "{md}");
+            assert_eq!(doc(&md).blocks.len(), 1);
+        }
     }
 
     /// Copied as Markdown, an inline code span reads back as the same

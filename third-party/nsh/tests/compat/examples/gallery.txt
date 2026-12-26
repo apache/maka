@@ -6,7 +6,7 @@ expect Gallery
 expect Apps
 expect Elements
 expect Stocks
-expect A live watchlist and a stock: candles, depth, the tape, a tick every 50 ms
+expect A live portfolio, watchlist and stock: allocation, candles, depth, orders, a tick every 50 ms
 prop label:Stocks accessibilityLabel Stocks
 frame label:Stocks 1 1 356 60
 # Apps.

@@ -1136,6 +1136,31 @@ impl Keymap {
         focus: KeyFocus,
         repeat: bool,
     ) -> KeyMatch {
+        self.find_among(&self.bindings, window, keystroke, focus, repeat)
+    }
+
+    /// [`Self::find_with`] among the bindings older than binding `id`: what a
+    /// key it passes on does. Nothing for an unknown id.
+    pub(crate) fn find_below(
+        &self,
+        id: u32,
+        window: crate::NodeId,
+        keystroke: Keystroke,
+        focus: KeyFocus,
+        repeat: bool,
+    ) -> KeyMatch {
+        let end = self.bindings.iter().position(|b| b.id == id).unwrap_or(0);
+        self.find_among(&self.bindings[..end], window, keystroke, focus, repeat)
+    }
+
+    fn find_among(
+        &self,
+        bindings: &[KeyBinding],
+        window: crate::NodeId,
+        keystroke: Keystroke,
+        focus: KeyFocus,
+        repeat: bool,
+    ) -> KeyMatch {
         let KeyFocus {
             editing,
             control,
@@ -1145,7 +1170,7 @@ impl Keymap {
             && !editing
             && crate::input::presses_focused_control(keystroke.key, keystroke.modifiers);
         let mut found = None;
-        for binding in self.bindings.iter().rev() {
+        for binding in bindings.iter().rev() {
             if binding.keystroke != keystroke
                 || (editing && !binding.in_text)
                 || binding.window.is_some_and(|w| w != window)

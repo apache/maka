@@ -180,7 +180,10 @@ pub struct PlotAxisProps {
     /// of the tick's value and index. Without one, the category of a band
     /// on a band scale of categories (its `domain`, or its cells'), else
     /// d3's default: the value with the decimals the step between ticks
-    /// needs, thousands grouped (`1,500`, `0.25`, `−2`).
+    /// needs, thousands grouped (`1,500`, `0.25`, `−2`). For explicit ticks
+    /// on a linear scale, try up to six decimal places to distinguish
+    /// different values. Keep the step's precision if that fails or if
+    /// the step already needs more places.
     pub format: Prop<Option<TickFormat>>,
     /// The Tailwind classes of its labels, the `label` part: a text per
     /// tick, centered on it along the edge (along the x scale's edge the
@@ -819,8 +822,9 @@ impl ScaleTicks {
                 }
             }
             ScaleTicks::Linear([lo, hi], _) => {
+                let explicit = values.is_some();
                 let count = f64::from(count.unwrap_or(DEFAULT_TICKS));
-                let values = match values {
+                let values: Arc<[f64]> = match values {
                     Some(values) => {
                         let slack = (hi - lo) * 1e-9;
                         values
@@ -831,10 +835,11 @@ impl ScaleTicks {
                     }
                     None => linear_ticks(lo, hi, count).into(),
                 };
-                TickValues {
-                    values,
-                    precision: precision(lo, hi, count),
+                let mut precision = precision(lo, hi, count);
+                if explicit {
+                    precision = explicit_precision(&values, precision);
                 }
+                TickValues { values, precision }
             }
             ScaleTicks::Rows { places, rows } => {
                 let values = match values {
@@ -968,6 +973,33 @@ fn precision(lo: f64, hi: f64, count: f64) -> usize {
     }
 }
 
+/// Keep the axis precision unless two distinct values round to the same
+/// label. Only neighbours in value order can collide. Leave the caller's
+/// order intact for drawing and for the index passed to a formatter.
+fn explicit_precision(values: &[f64], base: usize) -> usize {
+    if base >= 6 {
+        return base;
+    }
+    let mut sorted;
+    let values = if values.is_sorted() {
+        values
+    } else {
+        sorted = values.to_vec();
+        sorted.sort_unstable_by(f64::total_cmp);
+        &sorted
+    };
+    for digits in base..=6 {
+        let scale = 10f64.powi(digits as i32);
+        if values.windows(2).all(|pair| {
+            pair[0] == pair[1] || (pair[0] * scale).round() != (pair[1] * scale).round()
+        }) {
+            return digits;
+        }
+    }
+    // Extra digits would still leave a collision (e.g. 0.3 and 0.1 + 0.2).
+    base
+}
+
 /// The decimals a tick `step` apart needs, up to six (0.25: two).
 fn step_precision(step: f64) -> usize {
     (0..6)
@@ -1060,6 +1092,61 @@ mod tests {
         assert!((top + 0.02 * (100.0 - top) - 5.0).abs() < 1e-4, "{top}");
         // A tick past the domain has no share and needs nothing.
         assert_eq!(label_insets(&h, &[], 100.0), [0.0, 0.0]);
+    }
+
+    fn explicit_labels(hi: f64, values: &[f64]) -> Vec<SharedString> {
+        let ticks = ScaleTicks::Linear([0.0, hi], None).ticks(None, Some(values));
+        ticks
+            .values
+            .iter()
+            .map(|&v| default_text(v, ticks.precision))
+            .collect()
+    }
+
+    #[test]
+    fn explicit_ticks_keep_the_precision_of_a_small_domain() {
+        assert_eq!(
+            explicit_labels(1e-7, &[0., 2.5e-8, 1e-7]),
+            ["0.00000000", "0.00000003", "0.00000010"]
+        );
+        assert_eq!(
+            explicit_labels(5e-6, &[0., 2.5e-6, 5e-6]),
+            ["0.0000000", "0.0000025", "0.0000050"]
+        );
+    }
+
+    #[test]
+    fn explicit_ticks_add_a_sixth_decimal_only_when_it_helps() {
+        assert_eq!(explicit_labels(100., &[0., 1e-6]), ["0.000000", "0.000001"]);
+        assert_eq!(explicit_labels(100., &[0., 1e-7]), ["0", "0"]);
+        assert_eq!(
+            explicit_labels(1., &[0.1 + 0.2, 0.3, 1.]),
+            ["0.3", "0.3", "1.0"]
+        );
+    }
+
+    #[test]
+    fn computed_ticks_keep_the_axis_precision_when_labels_are_distinct() {
+        assert_eq!(
+            explicit_labels(100., &[0., 100. / 3., 200. / 3., 100.]),
+            ["0", "33", "67", "100"]
+        );
+        assert_eq!(explicit_labels(1., &[1. / 3., 2. / 3.]), ["0.3", "0.7"]);
+        assert_eq!(explicit_labels(48731.27, &[48731.27 / 4.]), ["12,183"]);
+        assert_eq!(
+            explicit_labels(100., &[0.25, 50., 0.4, 0.25]),
+            ["0.3", "50.0", "0.4", "0.3"]
+        );
+    }
+
+    #[test]
+    fn explicit_fractional_ticks_have_distinct_labels() {
+        let ticks = ScaleTicks::Linear([0.0, 100.0], None)
+            .ticks(None, Some(&[0.25, 0.4, 0.26, 50.0, 101.125]));
+        assert_eq!(ticks.values.len(), 4);
+        assert_eq!(default_text(ticks.values[0], ticks.precision), "0.25");
+        assert_eq!(default_text(ticks.values[1], ticks.precision), "0.40");
+        assert_eq!(default_text(ticks.values[2], ticks.precision), "0.26");
     }
 
     /// d3's default text: the step's decimals, thousands grouped, a minus

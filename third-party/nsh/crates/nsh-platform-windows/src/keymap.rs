@@ -85,25 +85,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     // bindings) makes the field's text the newer: the selection around it
     // goes.
     if keystroke.is_some() && crate::text_input::copies_around(surface, window) {
-        let field = crate::text_input::focused_in(surface, window);
         let m = event.modifiers;
         let is_unmatched_shifted_copy =
             found == KeyMatch::None && m.ctrl && m.shift && !m.alt && !m.meta && event.vk == 0x43;
         let focus_binding = found
             .fired()
             .is_some_and(|id| table.bindings().iter().any(|b| b.id == id && b.for_focus));
-        let document_copy = focus_binding
-            && event.vk == 0x43
-            && field.is_some_and(|view| {
-                view.state()
-                    .props
-                    .accessibility
-                    .value
-                    .as_ref()
-                    .and_then(|value| value.text_selection)
-                    .is_some_and(|(start, end)| start != end)
-            });
-        if (matches!(found, KeyMatch::Fire(_)) && is_text_command(event) && !document_copy)
+        if (matches!(found, KeyMatch::Fire(_)) && is_text_command(event))
             || is_unmatched_shifted_copy
         {
             let done =

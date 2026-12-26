@@ -933,7 +933,8 @@ impl ColorScale {
                     span if span == 0.0 || !span.is_finite() => 0.0,
                     span => (value - from) / span,
                 };
-                match value < p {
+                let first_half = if lo > hi { value > p } else { value < p };
+                match first_half {
                     true => (1.0 - side(p, lo)) * 0.5,
                     false => 0.5 + side(p, hi) * 0.5,
                 }
@@ -1543,6 +1544,19 @@ mod tests {
         // All values on the pivot: the middle.
         assert_eq!(scale.shade(0.0, [0.0, 0.0]), Some(white));
         assert_eq!(scale.shade(f64::NAN, domain), None);
+    }
+
+    #[test]
+    fn descending_colors_keep_the_pivot_in_the_middle() {
+        let [a, b, c] = [0xff0000ff, 0xffffffff, 0x00ff00ff].map(|c| Hsla::from(Color(c)));
+        let forward = ColorScale::from(DivergingScale::new([a, b, c]).pivot(2.0));
+        let reverse = ColorScale::from(DivergingScale::new([c, b, a]).pivot(2.0));
+        for value in [-5.0, 0.0, 1.0, 2.0, 7.0, 12.0, 20.0] {
+            assert_eq!(
+                reverse.shade(value, [12.0, 0.0]),
+                forward.shade(value, [0.0, 12.0])
+            );
+        }
     }
 
     /// A band domain without repeats keeps each category's first place.

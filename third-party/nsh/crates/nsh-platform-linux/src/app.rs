@@ -1361,7 +1361,12 @@ mod desktop_entry_tests {
         crate::gtk_test::run(|| {
             let view = AppView::new(AppOptions::default());
             let surface = view.surface.clone();
-            let scheme = || surface.environment.get().color_scheme;
+            let scheme = || {
+                let app = surface.appearance.get();
+                app.resolve(surface.environment.get().color_scheme)
+            };
+            // What the engine hears, which resolves the app's own itself.
+            let system = || surface.environment.get().color_scheme;
             view.set_appearance(Appearance::Dark);
             assert_eq!(scheme(), ColorScheme::Dark);
             view.set_appearance(Appearance::Light);
@@ -1369,8 +1374,12 @@ mod desktop_entry_tests {
             // The app's own appearance wins over the host's.
             crate::system::set_appearance(&surface, Appearance::Dark);
             assert_eq!(scheme(), ColorScheme::Dark);
+            assert_eq!(system(), ColorScheme::Light);
+            view.set_appearance(Appearance::Dark);
+            assert_eq!(system(), ColorScheme::Dark);
             view.set_appearance(Appearance::Light);
             assert_eq!(scheme(), ColorScheme::Dark);
+            assert_eq!(system(), ColorScheme::Light);
             // Under "system" the host's again.
             crate::system::set_appearance(&surface, Appearance::System);
             assert_eq!(scheme(), ColorScheme::Light);

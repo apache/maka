@@ -240,6 +240,7 @@ use jni::{JavaVM, sys::jint};
 /// Called by the VM when `System.loadLibrary("nsh")` runs.
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
+    logger::log_panics();
     match java::init(vm) {
         // Chinese and Japanese words for long presses and double taps.
         Ok(()) => {

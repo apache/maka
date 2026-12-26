@@ -1866,8 +1866,8 @@ impl Headless {
                 EventPayload::file_answer(id, paths),
             );
         }
-        if self.screen.take_back_asked() {
-            self.go_back(false);
+        if let Some(window) = self.screen.take_back_asked() {
+            self.go_back_to(self.screen.back_target_in(window));
         }
         // A page's history follows its pages, dialogs and address.
         self.sync_history();
@@ -2804,7 +2804,7 @@ impl Headless {
         {
             return self.done();
         }
-        if !self.go_back(true) {
+        if !self.go_back() {
             return Err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
@@ -2819,7 +2819,7 @@ impl Headless {
     /// `keyboard.press("escape")` that have already run them).
     pub(super) fn back_step(&mut self) -> Result<(), String> {
         self.step("back");
-        if !self.go_back(true) {
+        if !self.go_back() {
             return Err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
@@ -2851,20 +2851,23 @@ impl Headless {
         self.done()
     }
 
-    /// Goes back as a platform does; false when nothing could. `ask`: the
+    /// Goes back as a platform does; false when nothing could. The
     /// root's back listener hears it first, outside dialogs (the overlays'
     /// `onCancel`, `BackHandler`; what none takes comes back as the app's
     /// `Command::Back`, which goes back without asking).
-    fn go_back(&mut self, ask: bool) -> bool {
+    fn go_back(&mut self) -> bool {
         let control = self.engine.control();
         let target = self.screen.back_target();
-        if ask
-            && !matches!(target, Back::Close { .. })
-            && self.screen.hears(ROOT_ID, EventKind::BackPress)
+        if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
         {
             control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
             return true;
         }
+        self.go_back_to(target)
+    }
+
+    fn go_back_to(&mut self, target: Back) -> bool {
+        let control = self.engine.control();
         match target {
             Back::Pop(screen) => {
                 // Platforms tell a page that listens of every back press.
@@ -4034,7 +4037,8 @@ impl Headless {
     /// the platform's own rule picks move — along the wheel's axis (a
     /// vertical wheel over a horizontal carousel scrolls the page around
     /// it), with room left that way (an inner one passing it on at its
-    /// edge). A view that hosts native content scrolls itself: no scroll
+    /// edge); a diagonal one also moves the scroll view across that one. A
+    /// view that hosts native content scrolls itself: no scroll
     /// view around it moves. Where nothing takes it, nothing moves.
     pub fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
@@ -4091,27 +4095,33 @@ impl Headless {
         }
         // Where nothing listens and no scroll view a wheel by this delta
         // moves is around the pointer, nothing moves.
-        let Some(scroll) = self.screen.wheel_scroll(hit, delta) else {
+        let scrolls = self.screen.wheel_scrolls(hit, delta);
+        if scrolls.is_empty() {
             return self.done();
-        };
+        }
+        for (scroll, delta) in scrolls {
+            self.wheel_by(scroll, delta);
+        }
+        self.display_frame();
+        self.done()
+    }
+
+    /// Moves `scroll` by a wheel's `delta`, within its content.
+    fn wheel_by(&mut self, scroll: NodeId, delta: Point<Points>) {
         let horizontal = self.screen.scroll(scroll).is_some_and(|s| s.horizontal);
         // A horizontal view moves by a horizontal wheel, or by a vertical
         // one where nothing around it scrolls vertically, as the core's
         // choice ([`nsh_core::input::scroll_target`]) has it.
-        let distance = if horizontal {
-            if delta.x.0 != 0.0 {
-                delta.x.0
-            } else {
-                delta.y.0
-            }
+        let distance = if horizontal && delta.x.0 != 0.0 {
+            delta.x
         } else {
-            delta.y.0
+            delta.y
         };
         let start = self
             .screen
             .scroll(scroll)
             .map_or(Points::ZERO, |s| if horizontal { s.x } else { s.y });
-        let target = (start + Points(distance)).clamp(Points::ZERO, self.screen.scroll_end(scroll));
+        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(scroll));
         if let Some(state) = self.screen.scroll_mut(scroll) {
             if horizontal {
                 state.x = target;
@@ -4123,8 +4133,6 @@ impl Headless {
             self.animator
                 .scrolled(scroll, point(x, y), &mut self.screen);
         }
-        self.display_frame();
-        self.done()
     }
 }
 
@@ -6874,6 +6882,51 @@ mod tests {
         app.press_key("z").unwrap();
         assert_eq!(app.screen().input(field).map(|i| i.text.as_str()), Some(""));
         assert_eq!(app.screen().count("text:focuses 0"), Ok(1));
+    }
+
+    #[test]
+    fn an_auto_focused_input_keeps_the_focus_over_the_calls_before_it() {
+        // A menu's trigger given the focus back, then the field its choice
+        // made (#7994).
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        let Pick::One(trigger) = app.screen().view(&Selector::parse("id:after").unwrap()) else {
+            panic!("one view after the region");
+        };
+        let field = 9001;
+        app.apply(&MountBatch {
+            items: vec![
+                MountItem::Command {
+                    id: trigger,
+                    command: Command::Focus,
+                },
+                MountItem::Create {
+                    id: field,
+                    kind: nsh_core::ViewKind::Input,
+                },
+                MountItem::Input {
+                    id: field,
+                    config: Box::new(nsh_core::InputConfig {
+                        auto_focus: true,
+                        ..Default::default()
+                    }),
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: field,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: field,
+                    frame: nsh_core::Bounds::new(
+                        nsh_core::Point::new(Points(0.0), Points(0.0)),
+                        nsh_core::Size::new(Points(120.0), Points(30.0)),
+                    ),
+                },
+            ],
+        });
+        assert_eq!(app.screen().focused(), Some(field));
+        assert_eq!(app.screen().key_focus(), None);
     }
 
     #[test]
@@ -10013,6 +10066,29 @@ mod tests {
         app.wheel("id:short", point(px(0.0), px(30.0))).unwrap();
         assert_eq!(app.screen().scroll(inner).unwrap().y, px(20.0));
         assert_eq!(app.screen().scroll(page).unwrap().y, px(60.0));
+    }
+
+    #[test]
+    fn a_diagonal_wheel_scrolls_a_view_along_each_axis() {
+        let mut app = start_linux(crate::windowed_root::<WheelAxes>());
+        app.first_render().unwrap();
+        let at = |app: &Headless, s: &str| match app.screen().view(&Selector::parse(s).unwrap()) {
+            Pick::One(id) => {
+                let scroll = app.screen().scroll(id).unwrap();
+                (scroll.x, scroll.y)
+            }
+            _ => panic!("{s} is shown"),
+        };
+        // One that drifts sideways moves the page only.
+        app.wheel("id:slide", point(px(5.0), px(12.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, Points::ZERO);
+        assert_eq!(at(&app, "id:page").1, px(12.0));
+        app.wheel("id:slide", point(px(8.0), px(3.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, px(8.0));
+        assert_eq!(at(&app, "id:page").1, px(12.0));
+        app.wheel("id:slide", point(px(-6.0), px(-12.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, px(2.0));
+        assert_eq!(at(&app, "id:page").1, Points::ZERO);
     }
 
     #[component]

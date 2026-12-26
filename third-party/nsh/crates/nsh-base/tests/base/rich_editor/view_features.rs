@@ -1930,3 +1930,229 @@ fn a_decorations_style_applies_over_its_class() {
     app.wait_for("text:end4!").unwrap();
     assert_eq!(span(&app, "styled").font_size, px(25.0));
 }
+
+/// Takes Escape so many times, as a suggestion list does while it shows.
+struct TakesEscape(std::sync::atomic::AtomicU32);
+
+impl nsh_base::rich_editor::state::PluginSpec for TakesEscape {
+    fn handle_key_down(
+        &self,
+        _state: &EditorState,
+        event: &nsh_base::rich_editor::state::KeyEvent,
+        _dispatch: &mut dyn FnMut(nsh_base::rich_editor::state::Transaction),
+    ) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        event.key == "Escape" && self.0.load(Relaxed) > 0 && self.0.fetch_sub(1, Relaxed) > 0
+    }
+}
+
+/// An editor in an app that binds Escape, Control+S and Control+B.
+#[component]
+fn EscapePage(props: HarnessProps) -> impl IntoElement {
+    let ran = signal(0);
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| ran.update(|n| *n += 1),
+    );
+    let shortcuts = signal(String::new());
+    for (keystroke, name) in [("ctrl+s", 's'), ("ctrl+shift+p", 'p'), ("ctrl+b", 'b')] {
+        on_key_with(
+            keystroke,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..Default::default()
+            },
+            move |_| shortcuts.update(|s| s.push(name)),
+        );
+    }
+    let session = props.session.clone().expect("a session");
+    let read = session.clone();
+    let range = move || {
+        let state = read.state();
+        let s = state.selection();
+        format!("Sel {}-{}", s.from(), s.to())
+    };
+    let shown = signal(range());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .size_full()
+                    .on_selection_change(move |_: &_| shown.set(range())),
+            ),
+        )
+        .child(text(move || shown.get()))
+        .child(text(move || format!("Ran {}", ran.get())))
+        .child(text(move || format!("Shortcuts {}.", shortcuts.get())))
+        .child(text("Ready"))
+}
+
+fn start_escape_page(taken: Option<u32>) -> Headless {
+    let mut app = start_escape::<EscapePage>(taken);
+    app.wait_for("text:Ready").unwrap();
+    focus_start(&mut app);
+    app
+}
+
+fn start_escape<C: Component<Props = HarnessProps>>(taken: Option<u32>) -> Headless {
+    let props = move || {
+        let schema = schema();
+        let mut plugins: Vec<nsh_base::rich_editor::state::Plugin> = Vec::new();
+        if let Some(times) = taken {
+            plugins.push(Arc::new(TakesEscape(times.into())));
+        }
+        plugins.extend(starter::plugins(&schema));
+        let doc = schema.node_from_json(&paragraphs(&["abc"])).unwrap();
+        let state =
+            EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
+        HarnessProps {
+            session: Some(EditorSession::new(state, NodeViews::new())),
+        }
+    };
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(props))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).expect("the engine starts")
+}
+
+#[test]
+fn escape_the_editor_has_no_use_for_reaches_the_apps_binding() {
+    let mut app = start_escape_page(None);
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Ran 1");
+    // A selection collapses, and only that.
+    keys(&mut app, &["ctrl+a"]);
+    see(&mut app, "Sel 0-5");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Sel 4-4");
+    see(&mut app, "Ran 1");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Ran 2");
+
+    let mut app = start_escape_page(Some(1));
+    keys(&mut app, &["escape", "ctrl+a"]);
+    see(&mut app, "Sel 0-5");
+    see(&mut app, "Ran 0");
+}
+
+/// An editor in a dialog of a window of the app's own, over one in the
+/// main window with a dialog of its own.
+#[component]
+fn EscapeDialogPage(props: HarnessProps) -> impl IntoElement {
+    let main = signal(0);
+    let own = signal(0);
+    let session = props.session.clone().expect("a session");
+    let other = EditorSession::new(session.state(), NodeViews::new());
+    // Brings the page's window to the front of the other, opened last.
+    let window = nsh_core::element::desktop::current_window();
+    on_key_with(
+        "f6",
+        KeyOptions {
+            scope: nsh_core::element::KeyScope::App,
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| window.focus(),
+    );
+    let dialog = |id: &'static str, session: EditorSession, closed: Signal<i32>| {
+        nsh_base::dialog()
+            .on_cancel(move |_: &_| closed.update(|n| *n += 1))
+            .child(
+                view()
+                    .test_id(id)
+                    .w(px(400.0))
+                    .h(px(200.0))
+                    .child(rich_editor().editor(session).size_full()),
+            )
+    };
+    view().child(dialog("main", session, main)).child(
+        nsh_core::element::desktop::window()
+            .id("own")
+            .content(move || {
+                view()
+                    .child(dialog("own", other.clone(), own))
+                    .child(text(move || {
+                        format!("Main {} own {}", main.get(), own.get())
+                    }))
+            }),
+    )
+}
+
+#[test]
+fn escape_the_editor_has_no_use_for_closes_the_dialog_with_the_focus() {
+    for (focused, closed) in [("id:main", "Main 1 own 0"), ("id:own", "Main 0 own 1")] {
+        let mut app = start_escape::<EscapeDialogPage>(None);
+        app.wait_for(focused).unwrap();
+        if focused == "id:main" {
+            keys(&mut app, &["f6"]);
+        }
+        app.type_text(focused, "").unwrap();
+        // A selection collapses first.
+        keys(&mut app, &["ctrl+a", "escape"]);
+        see(&mut app, "Main 0 own 0");
+        keys(&mut app, &["escape"]);
+        see(&mut app, closed);
+    }
+}
+
+#[test]
+fn a_plugin_takes_escape_before_the_dialog() {
+    let mut app = start_escape::<EscapeDialogPage>(Some(1));
+    app.wait_for("id:main").unwrap();
+    keys(&mut app, &["f6"]);
+    app.type_text("id:main", "").unwrap();
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Main 0 own 0");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Main 1 own 0");
+}
+
+/// An editor in a dialog that Escape does not close, only asks to.
+#[component]
+fn KeptDialogPage(props: HarnessProps) -> impl IntoElement {
+    let asked = signal(0);
+    let session = props.session.clone().expect("a session");
+    nsh_base::dialog()
+        .close_on_escape(false)
+        .on_cancel(move |_: &_| asked.update(|n| *n += 1))
+        .child(
+            view()
+                .test_id("editor")
+                .w(px(400.0))
+                .h(px(200.0))
+                .child(rich_editor().editor(session).size_full()),
+        )
+        .child(text(move || format!("Asked {}", asked.get())))
+}
+
+#[test]
+fn escape_in_an_editor_only_asks_a_dialog_it_does_not_close() {
+    let mut app = start_escape::<KeptDialogPage>(None);
+    app.wait_for("id:editor").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    keys(&mut app, &["escape", "escape"]);
+    // Still up, with what it says in it.
+    see(&mut app, "Asked 2");
+}
+
+#[test]
+fn shortcuts_the_editor_has_no_use_for_reach_the_apps_bindings() {
+    let mut app = start_escape_page(None);
+    keys(&mut app, &["ctrl+s"]);
+    see(&mut app, "Shortcuts s.");
+    // With a selection too, which stays.
+    keys(&mut app, &["ctrl+a", "ctrl+shift+p"]);
+    see(&mut app, "Shortcuts sp.");
+    see(&mut app, "Sel 0-5");
+    // Bold is the editor's.
+    keys(&mut app, &["ctrl+b", "ctrl+s"]);
+    see(&mut app, "Shortcuts sps.");
+}

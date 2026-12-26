@@ -424,6 +424,7 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        crate::view::begin_bare_leaves();
         self.selection_dirty.set(
             items
                 .iter()
@@ -479,6 +480,11 @@ impl Mounter {
                             let mut props = (**props).clone();
                             props.accessibility = Default::default();
                             props.test_id = None;
+                            props.selection_margins = Default::default();
+                            props != Default::default()
+                        } else if props.selection_margins != Default::default() {
+                            let mut props = (**props).clone();
+                            props.selection_margins = Default::default();
                             props != Default::default()
                         } else {
                             **props != Default::default()
@@ -547,6 +553,7 @@ impl Mounter {
         let rasters = std::mem::take(&mut self.rasters);
         self.show_moved(rasters);
         self.draw_shown();
+        crate::view::dress_shown_leaves();
         crate::view::compact_gone_leaves();
         self.layout_animation = None;
         self.frame_content = None;
@@ -1090,6 +1097,7 @@ impl Mounter {
                     .unwrap_or(crate::view::ViewState::default_props());
                 if old.selectable_view != props.selectable_view
                     || old.selection_document != props.selection_document
+                    || old.selection_margins != props.selection_margins
                 {
                     self.selection_dirty.set(true);
                 }

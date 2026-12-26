@@ -263,7 +263,11 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         view: view.clone(),
         view_new: env.get_method_id(view_class, "<init>", "(Landroid/content/Context;J)V")?,
         view_submit: env.get_method_id(view_class, "submit", "([B[Ljava/lang/Object;J)V")?,
-        view_report_error: env.get_method_id(view_class, "reportError", "(Ljava/lang/String;)V")?,
+        view_report_error: env.get_method_id(
+            view_class,
+            "reportError",
+            "(ILjava/lang/String;Ljava/lang/String;)V",
+        )?,
         view_read_asset: env.get_method_id(view_class, "readAsset", "(Ljava/lang/String;)[B")?,
         view_request_frame: env.get_method_id(view_class, "requestJsFrame", "()V")?,
         view_run_main_thread_tasks: env.get_method_id(view_class, "runMainThreadTasks", "()V")?,

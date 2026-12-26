@@ -2197,7 +2197,12 @@ impl Mounter {
             MountItem::Events { id, events } => self.set_events(id, events),
             MountItem::Appearance { appearance } => {
                 if let Some(root) = self.slot(nsh_core::ROOT_ID) {
-                    crate::system::set_appearance(appearance, root.native.view());
+                    let view = root.native.view();
+                    let apply = || crate::system::set_appearance(appearance, view);
+                    match view.downcast_ref::<crate::surface::RootView>() {
+                        Some(root) => root.with_app_appearance(apply),
+                        None => apply(),
+                    }
                 }
             }
             MountItem::LayoutDirection { rtl } => {
@@ -2898,7 +2903,7 @@ impl Mounter {
                 video.capture_frame(&request, time);
             }
             (Command::Focus | Command::FocusInPlace, Native::Input(input)) => {
-                input.editor_view().becomeFirstResponder();
+                crate::input::take_asked_focus(input.editor_view());
                 crate::keyboard::request_focus(input.editor_view());
             }
             (Command::Blur, Native::Input(input)) => {
@@ -6732,6 +6737,9 @@ impl Mounter {
         let Some(s) = self.slot_mut(id) else { return };
         s.key_capture = props.key_capture.clone();
         s.disabled = props.accessibility.state.disabled;
+        if let Native::Input(input) = &s.native {
+            input.set_disabled(props.disabled);
+        }
         s.key_parent = props.key_parent;
         s.long_press_delay = props.long_press_delay;
         s.pan_scroll_handoff = props.pan_scroll_handoff;
@@ -7793,6 +7801,7 @@ impl Mounter {
             zoom.as_deref(),
             s.decor.container(view),
             &pinned,
+            self.mtm,
         );
     }
 
@@ -10212,6 +10221,8 @@ mod tests {
         let at = |x: CGFloat, y: CGFloat| NSValue::new(CGPoint::new(x, y));
         let sized = |w: CGFloat, h: CGFloat| NSValue::new(CGSize::new(w, h));
         let layer = CALayer::new();
+        let tree = crate::test_tree::TestTree::new();
+        tree.hold(&layer);
         let add = |a: &CASpringAnimation, key: &str| {
             layer.addAnimation_forKey(a, Some(&NSString::from_str(key)));
         };

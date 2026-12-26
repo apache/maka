@@ -489,8 +489,9 @@ impl Mounter {
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
                 let was_draw_extra = view.uses_draw_extra();
-                let new_document =
-                    view.state().props.selection_document != props.selection_document;
+                let new_document = view.state().props.selection_document
+                    != props.selection_document
+                    || view.state().props.selection_margins != props.selection_margins;
                 view.set_can_target(!matches!(props.pointer_events, PointerEvents::None));
                 view.state_mut().props = props.clone();
                 crate::input::props_changed(surface, view);
@@ -670,7 +671,7 @@ impl Mounter {
                     crate::input::open_edit_menu(surface, view, *bounds, actions);
                 }
             }
-            Command::CloseEditMenu => crate::input::close_edit_menu(),
+            Command::CloseEditMenu => crate::input::close_edit_menu(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
                 crate::input::command(surface, view, command);

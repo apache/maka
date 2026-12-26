@@ -1,0 +1,5 @@
+{
+  "name": "Dialog bars",
+  "id": "com.longbridge.nsh.barchecks",
+  "capabilities": { "statusBar": true }
+}

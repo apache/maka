@@ -9921,6 +9921,7 @@ dependencies = [
  "gdk4-x11",
  "gtk4",
  "image",
+ "libc",
  "log",
  "nsh-base",
  "nsh-core",

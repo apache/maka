@@ -127,6 +127,7 @@ WORKFLOWS = {
             "examples/counter/**", "examples/gallery/**", "examples/gallery-rs/**",
             "examples/rust-exports/**", "examples/post-editor/**", "examples/tasks-rs/**",
             "examples/extra/**", "tests/compat/rust/generic-maps/**", "tests/compat/rust/tagged-enum/**", ".github/ci/wasi-test.mjs",
+            "tests/web/tree/**",
         ],
     },
 }

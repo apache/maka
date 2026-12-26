@@ -155,8 +155,8 @@ enum Phase {
     Thumb { start: f32 },
     /// Wheel or touchpad input: the last at `last` (ms), `total` points
     /// so far; `gesture` for touchpads (begin / end), not mouse wheels.
-    /// A `smoothWheel` view's notches glide (`glide`, [`wheel_glide`]) to
-    /// `raw`, where they point; otherwise `raw` is where the view is.
+    /// A `smoothWheel` or `wheelMomentum` view's notches glide (`glide`,
+    /// [`wheel_glide`]) to `raw`, where they point; otherwise `raw` is where the view is.
     Wheel {
         last: f64,
         total: f32,
@@ -2334,25 +2334,27 @@ pub fn wheel_begin(host: &impl ScrollHost) {
 /// Scrolls the view by `delta` (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub fn wheel(host: &impl ScrollHost, delta: Point<Points>) {
-    wheel_by(host, delta, false);
+    wheel_by(host, delta, None);
 }
 
 /// A mouse wheel's notch of `delta` on a view that [`smooth_wheel`]s: it
 /// glides there as Chromium's does ([`wheel_glide`]), and a notch during
 /// the glide moves where it goes on from where the last one pointed, at the
-/// speed it has, so a run of notches is one motion. It settles as
-/// [`wheel`] does.
+/// speed it has, so a run of notches is one motion; with momentum where the
+/// view has it (`wheelMomentum`), by how many `notches` the wheel turned
+/// and when. It settles as [`wheel`] does.
 #[doc(hidden)]
-pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>) {
-    wheel_by(host, delta, true);
+pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>, notches: wheel_glide::Notches) {
+    wheel_by(host, delta, Some(notches));
 }
 
-/// Whether a mouse wheel's notches glide on the view (`smoothWheel`): not
-/// where they step through snap points or pages, or zoom.
+/// Whether a mouse wheel's notches glide on the view (`smoothWheel`,
+/// `wheelMomentum`): not where they step through snap points or pages, or zoom.
 #[doc(hidden)]
 pub fn smooth_wheel(host: &impl ScrollHost) -> bool {
     host.scroll(|s, _| {
-        s.behavior.smooth_wheel && !s.zooms() && !s.behavior.snaps() && !s.behavior.paging
+        let b = &s.behavior;
+        (b.smooth_wheel || b.wheel_momentum) && !s.zooms() && !b.snaps() && !b.paging
     })
     .unwrap_or(false)
 }
@@ -2380,7 +2382,7 @@ pub fn wheel_line(
     point(axis(delta.x, line.x), axis(delta.y, line.y))
 }
 
-fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
+fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, notches: Option<wheel_glide::Notches>) {
     let (dx, dy) = (delta.x.0, delta.y.0);
     if !enabled(host) {
         return;
@@ -2398,9 +2400,10 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
             (false, 0.0, None)
         }
     };
-    let smooth = smooth && !gesture;
+    let notches = notches.filter(|_| !gesture);
+    let smooth = notches.is_some();
     let now = host.now();
-    let Some((pos, to, total)) = host.scroll(|s, size| {
+    let Some((to, total, glide)) = host.scroll(|s, size| {
         let (min, max) = s.range(size);
         let d = if s.zooms() {
             Offset::new(dx, dy)
@@ -2412,31 +2415,45 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
             // Vertical wheels scroll horizontal views too.
             Offset::new(dy, 0.0)
         };
+        let total = total + d.along(s.horizontal);
         let pos = s.pos();
+        // Past an edge (the refresh space) wheels only move back.
+        let stop = |from: Offset, d: Offset| {
+            let one =
+                |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
+            Offset::new(
+                one(from.x, d.x, min.x, max.x),
+                one(from.y, d.y, min.y, max.y),
+            )
+        };
+        if let Some(notches) = notches
+            && s.behavior.wheel_momentum
+        {
+            let (glide, to) = wheel_glide::Glide::notch(
+                last.map(|(raw, glide)| (glide, raw.into())),
+                pos.into(),
+                d.into(),
+                notches,
+                now,
+                |from, d| stop(from.into(), d.into()).into(),
+            );
+            return (to.into(), total, glide);
+        }
         // A smooth wheel's notches add up from where the last one pointed,
         // not from where its glide has got to.
         let from = match last {
             Some((raw, _)) if smooth => raw,
             _ => pos,
         };
-        // Past an edge (the refresh space) wheels only move back.
-        let one =
-            |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
-        (
-            pos,
-            Offset::new(
-                one(from.x, d.x, min.x, max.x),
-                one(from.y, d.y, min.y, max.y),
-            ),
-            total + d.along(s.horizontal),
-        )
+        let to = stop(from, d);
+        let glide = match last {
+            _ if !smooth => wheel_glide::Glide::default(),
+            Some((raw, g)) if now < g.end() => g.retargeted(raw.into(), to.into(), now),
+            _ => wheel_glide::Glide::new(pos.into(), to.into(), now),
+        };
+        (to, total, glide)
     }) else {
         return;
-    };
-    let glide = match last {
-        _ if !smooth => wheel_glide::Glide::default(),
-        Some((raw, g)) if now < g.end() => g.retargeted(raw.into(), to.into(), now),
-        _ => wheel_glide::Glide::new(pos.into(), to.into(), now),
     };
     set_phase(
         host,
@@ -4247,14 +4264,14 @@ mod tests {
         smooth.behavior.smooth_wheel = true;
         let host = TestHost::new(smooth);
         assert!(smooth_wheel(&host));
-        wheel_smooth(&host, pt(0.0, 40.0));
+        wheel_smooth(&host, pt(0.0, 40.0), notch(host.now()));
         // It eases there instead of jumping.
         assert_eq!(host.state.borrow().y.0, 0.0);
         frame(&host, 60.0);
         let y = host.state.borrow().y.0;
         assert!(y > 0.0 && y < 40.0, "{y}");
         // A notch during the glide goes on from where the last pointed.
-        wheel_smooth(&host, pt(0.0, 40.0));
+        wheel_smooth(&host, pt(0.0, 40.0), notch(host.now()));
         assert!(matches!(
             host.state.borrow().live.phase,
             Phase::Wheel { gesture: false, raw, .. } if raw.y == 80.0
@@ -4274,6 +4291,63 @@ mod tests {
         assert!(!smooth_wheel(&host));
         let mut paging = scroll_state((300.0, 10_000.0), false);
         paging.behavior.smooth_wheel = true;
+        paging.behavior.paging = true;
+        assert!(!smooth_wheel(&TestHost::new(paging)));
+    }
+
+    /// A whole notch of a mouse wheel at `time` (ms).
+    fn notch(time: f64) -> wheel_glide::Notches {
+        wheel_glide::Notches::new(1.0, time)
+    }
+
+    #[test]
+    fn wheel_momentum_leaves_slow_notches_their_length() {
+        // Ten notches 125 ms apart of a line that grows with the view
+        // (Linux): as far as without it.
+        let mut state = scroll_state((900.0, 50_000.0), false);
+        state.behavior.wheel_momentum = true;
+        let host = TestHost::new(state);
+        let mut now = 0.0;
+        for i in 0..10 {
+            now = f64::from(i) * 125.0;
+            host.tick(now);
+            wheel_smooth(&host, pt(0.0, 86.2), notch(now));
+        }
+        while let Some(next) = deadline(&host, now) {
+            now = next;
+            host.tick(now);
+        }
+        let y = host.state.borrow().y.0;
+        assert!((y - 862.0).abs() < 0.5, "{y}");
+    }
+
+    #[test]
+    fn wheel_momentum_coasts_after_a_fast_run() {
+        let mut state = scroll_state((300.0, 10_000.0), false);
+        state.behavior.wheel_momentum = true;
+        let host = TestHost::new(state);
+        assert!(smooth_wheel(&host));
+        let y = || host.state.borrow().y.0;
+        wheel_smooth(&host, pt(0.0, 20.0), notch(host.now()));
+        host.tick(0.0);
+        // Most of a notch lands in the first frame.
+        assert!((y() - 12.0).abs() < 0.01, "{}", y());
+        for i in 1..10 {
+            host.tick(f64::from(i) * 22.0);
+            wheel_smooth(&host, pt(0.0, 20.0), notch(host.now()));
+        }
+        let mut now = 198.0;
+        host.tick(now);
+        let stopped = y();
+        while let Some(next) = deadline(&host, now) {
+            now = next;
+            host.tick(now);
+        }
+        assert!(y() > stopped + 100.0, "{stopped} {}", y());
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        // Not where notches step through pages.
+        let mut paging = scroll_state((300.0, 10_000.0), false);
+        paging.behavior.wheel_momentum = true;
         paging.behavior.paging = true;
         assert!(!smooth_wheel(&TestHost::new(paging)));
     }
