@@ -38,7 +38,7 @@ export const BAKA_MOTION_TOKENS = {
     blinkStartSec: 0.14,
     blinkDurationSec: 0.16,
   },
-  /** Thinking runs continuously: rhythmic head bob, eye scan, and orbiting comet arc. */
+  /** Thinking runs continuously: rhythmic head bob and eye scan. */
   thinking: {
     bobPeriodSec: 1.35,
     tiltDeg: 9.5,
@@ -46,8 +46,6 @@ export const BAKA_MOTION_TOKENS = {
     squash: 0.045,
     gazeX: 1.15,
     gazeY: -0.45,
-    orbitPeriodSec: 1.55,
-    orbitArcRad: Math.PI * 0.78,
   },
   /** Waiting-for-you runs a 1.18s hop + ripple burst, then rests at 0Hz until the next beat. */
   waiting: {
@@ -101,9 +99,6 @@ export type BakaAvatarPose = {
   readonly eyeOpen: number;
   /** Expressive eye shape for the current state/moment. */
   readonly eyeStyle: BakaEyeStyle;
-  /** Thinking orbiting comet arc progress [0..1] and alpha [0..1]. */
-  readonly orbitPhase: number;
-  readonly orbitAlpha: number;
   /** Waiting ripple ping progress [0..1] and alpha [0..1]. */
   readonly rippleProgress: number;
   readonly rippleAlpha: number;
@@ -137,8 +132,6 @@ export type BakaAvatarMotionEngine = {
   scaleY: number;
   eyeX: number;
   eyeY: number;
-  orbitAlpha: number;
-  orbitPhase: number;
   glowAlpha: number;
   badgeScale: number;
   badgeAlpha: number;
@@ -178,7 +171,6 @@ function snapToSettled(engine: BakaAvatarMotionEngine, reducedMotion: boolean): 
   engine.scaleY = 1;
   engine.eyeX = 0;
   engine.eyeY = state === 'waiting-for-you' && !reducedMotion ? -0.55 : 0;
-  engine.orbitAlpha = state === 'thinking' ? (reducedMotion ? 0.85 : 1) : 0;
   engine.glowAlpha = settledGlowAlpha(state);
   engine.badgeScale = hasBadge ? 1 : 0;
   engine.badgeAlpha = hasBadge ? 1 : 0;
@@ -227,8 +219,6 @@ export function createBakaAvatarMotion(initialState: BakaAvatarState): BakaAvata
     scaleY: 1,
     eyeX: 0,
     eyeY: initialState === 'waiting-for-you' ? -0.55 : 0,
-    orbitAlpha: initialState === 'thinking' ? 1 : 0,
-    orbitPhase: 0,
     glowAlpha: settledGlowAlpha(initialState),
     badgeScale: hasBadge ? 1 : 0,
     badgeAlpha: hasBadge ? 1 : 0,
@@ -331,7 +321,6 @@ export function stepBakaAvatarMotion(
   let targetScaleY = 1;
   let targetEyeX = 0;
   let targetEyeY = 0;
-  let targetOrbitAlpha = 0;
   let targetGlowAlpha = settledGlowAlpha(engine.state);
   let targetBadgeScale = engine.state !== 'idle' && engine.state !== 'thinking' ? 1 : 0;
   let targetBadgeAlpha = targetBadgeScale;
@@ -357,9 +346,7 @@ export function stepBakaAvatarMotion(
     targetScaleX = 1 - (bounce - 0.4) * cfg.squash * 0.65;
     targetEyeX = Math.sin(w + 0.35) * cfg.gazeX;
     targetEyeY = cfg.gazeY - bounce * 0.25;
-    targetOrbitAlpha = 1;
     targetGlowAlpha = 0.14 + 0.06 * Math.sin(w * 0.8);
-    engine.orbitPhase = (engine.orbitPhase + dt / cfg.orbitPeriodSec) % 1;
   } else if (burst === 'waiting') {
     const cfg = BAKA_MOTION_TOKENS.waiting;
     burstDuration = cfg.burstDurationSec;
@@ -442,7 +429,6 @@ export function stepBakaAvatarMotion(
   engine.scaleY += (targetScaleY - engine.scaleY) * follow;
   engine.eyeX += (targetEyeX - engine.eyeX) * Math.min(1, dt * 16);
   engine.eyeY += (targetEyeY - engine.eyeY) * Math.min(1, dt * 16);
-  engine.orbitAlpha += (targetOrbitAlpha - engine.orbitAlpha) * Math.min(1, dt * 12);
   engine.glowAlpha += (targetGlowAlpha - engine.glowAlpha) * Math.min(1, dt * 12);
   engine.badgeScale += (targetBadgeScale - engine.badgeScale) * Math.min(1, dt * 28);
   engine.badgeAlpha += (targetBadgeAlpha - engine.badgeAlpha) * Math.min(1, dt * 24);
@@ -481,8 +467,6 @@ export function sampleBakaAvatarPose(
       eyeY: 0,
       eyeOpen: 1,
       eyeStyle,
-      orbitPhase: 0.15,
-      orbitAlpha: state === 'thinking' ? 0.85 : 0,
       rippleProgress: 0,
       rippleAlpha: 0,
       glowAlpha: state === 'thinking' || state === 'waiting-for-you' ? 0.15 : 0,
@@ -526,8 +510,6 @@ export function sampleBakaAvatarPose(
     eyeY: engine.eyeY,
     eyeOpen,
     eyeStyle,
-    orbitPhase: engine.orbitPhase,
-    orbitAlpha: engine.orbitAlpha,
     rippleProgress,
     rippleAlpha,
     glowAlpha: engine.glowAlpha,
