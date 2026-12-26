@@ -38,7 +38,7 @@ function App() {
                 {...segments.segment({ selected: () => cycle() === c() })}
                 checkedStyle={segments.thumbStyle}
               >
-                <Text style={segments.label(cycle() === c())}>{c()}</Text>
+                <Text {...segments.label(() => cycle() === c())}>{c()}</Text>
               </Radio>
             )}
           </Each>

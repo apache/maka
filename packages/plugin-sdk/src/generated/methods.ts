@@ -273,7 +273,7 @@ export type AgentAutomaticMemoryOutput_MemoryResult =
 /**
  * Who dismissed an open Bot choice card without submitting a choice.
  */
-export type AgentBotOutboxOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
+export type AgentBotOutboxOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
 /**
  * Selection cardinality for an inline Bot decision prompt.
  */
@@ -966,7 +966,7 @@ export type AgentDeliverRootOperationInput_CompletionStatus = 'completed' | 'fai
 /**
  * Who dismissed an open Bot choice card without submitting a choice.
  */
-export type AgentDismissBotChoiceOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
+export type AgentDismissBotChoiceOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
 export type AgentExternalUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -1514,7 +1514,7 @@ export type AgentLoadedHistoryCheckpointToolImageInput_RunId = string;
 /**
  * Who dismissed an open Bot choice card without submitting a choice.
  */
-export type AgentMarkBotReadOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
+export type AgentMarkBotReadOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
 /**
  * Selection cardinality for an inline Bot decision prompt.
  */
@@ -2375,7 +2375,7 @@ export type AgentResolveRevealTargetInput_FileReadPath =
 /**
  * Who dismissed an open Bot choice card without submitting a choice.
  */
-export type AgentRespondBotChoiceOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
+export type AgentRespondBotChoiceOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
 export type AgentRespondBotChoiceOutput_AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
@@ -4585,7 +4585,7 @@ export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
 /**
  * Who dismissed an open Bot choice card without submitting a choice.
  */
-export type AgentWatchBotOutboxOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
+export type AgentWatchBotOutboxOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
 /**
  * Selection cardinality for an inline Bot decision prompt.
  */
@@ -4730,6 +4730,7 @@ export type SettingsAssistantPreferencesOutput_DictationTarget = {
 export type SettingsAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions';
+export type SettingsAssistantPreferencesOutput_BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type SettingsCatalogModelsInput_CatalogModelReference = Runtime.CatalogModelReference;
 export type SettingsChannelPairInput_SettingsChannelPairingDecision =
   | 'pending'
@@ -5301,6 +5302,11 @@ export type SettingsWatchAssistantPreferencesOutput_DictationTarget = {
 export type SettingsWatchAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions';
+export type SettingsWatchAssistantPreferencesOutput_BotChoiceAutoExpire =
+  | 'off'
+  | '24h'
+  | '3d'
+  | '7d';
 export type SettingsWatchModelSharesOutput_ModelShareStatus =
   | 'pending'
   | 'active'
@@ -6087,6 +6093,11 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentExecutorsRead;
       output: Runtime.AgentExecutors;
+    };
+    externalAcpCandidates: {
+      mode: 'query';
+      input: Runtime.AgentExternalAcpCandidatesRead;
+      output: Runtime.AgentExternalAcpCandidates;
     };
     externalAgents: {
       mode: 'query';
@@ -8546,6 +8557,7 @@ export interface ServiceMethods {
         memory: SettingsAssistantPreferencesOutput_MemoryPolicy;
         defaultSandboxMode: SettingsAssistantPreferencesOutput_Mode;
         shell: SettingsAssistantPreferencesOutput_ShellPolicy;
+        gitBashCandidates: string[];
         decisions: SettingsAssistantPreferencesOutput_DecisionPolicy;
         promptTemplates: SettingsAssistantPreferencesOutput_PromptTemplate[];
         imageGeneration: SettingsAssistantPreferencesOutput_ImageGenerationPolicy;
@@ -8554,6 +8566,7 @@ export interface ServiceMethods {
         storageLifecycle: SettingsAssistantPreferencesOutput_StorageLifecyclePolicy;
         remoteModelSharing: SettingsAssistantPreferencesOutput_RemoteModelSharingPolicy;
         dictation: SettingsAssistantPreferencesOutput_DictationPolicy;
+        botChoiceAutoExpire: SettingsAssistantPreferencesOutput_BotChoiceAutoExpire;
       };
     };
     catalogModels: {
@@ -9291,6 +9304,7 @@ export interface ServiceMethods {
         memory: SettingsWatchAssistantPreferencesOutput_MemoryPolicy;
         defaultSandboxMode: SettingsWatchAssistantPreferencesOutput_Mode;
         shell: SettingsWatchAssistantPreferencesOutput_ShellPolicy;
+        gitBashCandidates: string[];
         decisions: SettingsWatchAssistantPreferencesOutput_DecisionPolicy;
         promptTemplates: SettingsWatchAssistantPreferencesOutput_PromptTemplate[];
         imageGeneration: SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy;
@@ -9299,6 +9313,7 @@ export interface ServiceMethods {
         storageLifecycle: SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy;
         remoteModelSharing: SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy;
         dictation: SettingsWatchAssistantPreferencesOutput_DictationPolicy;
+        botChoiceAutoExpire: SettingsWatchAssistantPreferencesOutput_BotChoiceAutoExpire;
       };
     };
     watchModelShares: {
@@ -11202,6 +11217,8 @@ export interface AgentGithubPullRequestDetailOutput_AgentGitHubPullDetail {
   state: string;
   draft: boolean;
   merged: boolean;
+  mergedAt: string | null;
+  mergedBy: string | null;
   author: string;
   headRef: string;
   headSha: string;

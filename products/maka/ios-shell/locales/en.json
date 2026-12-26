@@ -1085,5 +1085,10 @@
   "Running {detail}": "Running {detail}",
   "Editing {detail}": "Editing {detail}",
   "Reading {detail}": "Reading {detail}",
-  "Worker running": "Working"
+  "Worker running": "Working",
+  "Expired": "Expired",
+  "Join Room…": "Join Room…",
+  "Invite to Room…": "Invite to Room…",
+  "Invite to Room": "Invite to Room",
+  "Enter a valid Room invitation link.": "Enter a valid Room invitation link."
 }

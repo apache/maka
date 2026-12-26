@@ -80,8 +80,6 @@ export function DiffScreen(props: {
       title={fileName()}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
-      headerTransparent
-      headerBackgroundOnScroll
       header={<ScreenHeader title={fileName()} backLabel={tr('Changes')} onBack={props.onBack} />}
     >
       <DiffContent />
@@ -193,6 +191,69 @@ export function DiffScreen(props: {
     const bottom = () => insets().bottom + 8;
     return (
       <View style={{ flex: 1, backgroundColor: token('canvas') }}>
+        <View
+          style={{
+            paddingVertical: 8,
+            paddingLeft: insets().left + 12,
+            paddingRight: insets().right + 12,
+            backgroundColor: token('grouped-bg'),
+            borderBottomWidth: spacing.hairline,
+            borderBottomColor: token('separator'),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <Text
+            role="header"
+            accessibilityLabel={tr('Diff: {path}', { path: props.file.path })}
+            accessibilityState={{ selected: hasSelection() }}
+            accessibilityValue={selected() ? { text: rangeValue(selected()!) } : undefined}
+            accessibilityActions={lineActions().map(({ name, label }) => ({ name, label }))}
+            onAccessibilityAction={({ actionName }) =>
+              lineActions()
+                .find((action) => action.name === actionName)
+                ?.run()
+            }
+            style={{
+              ...type.mono,
+              fontSize: 12,
+              color: token('muted-foreground'),
+              flex: 1,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis-middle',
+            }}
+          >
+            {props.file.path}
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <If when={props.file.added > 0}>
+              <Text
+                style={{
+                  ...type.caption,
+                  fontWeight: '600',
+                  fontVariant: ['tabular-nums'],
+                  color: token('diff-add-fg'),
+                }}
+              >
+                {'+' + formatCount(props.file.added)}
+              </Text>
+            </If>
+            <If when={props.file.deleted > 0}>
+              <Text
+                style={{
+                  ...type.caption,
+                  fontWeight: '600',
+                  fontVariant: ['tabular-nums'],
+                  color: token('diff-del-fg'),
+                }}
+              >
+                {'-' + formatCount(props.file.deleted)}
+              </Text>
+            </If>
+          </View>
+        </View>
         <DiffView
           testID="diff-code"
           ref={(ref) => diffScroll.set(ref)}
@@ -250,72 +311,8 @@ export function DiffScreen(props: {
                 )
               : undefined
           }
-          renderFileHeader={() => (
-            <View
-              style={{
-                paddingHorizontal: 12,
-                flex: 1,
-                backgroundColor: token('grouped-bg'),
-                borderBottomWidth: spacing.hairline,
-                borderBottomColor: token('separator'),
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 10,
-              }}
-            >
-              <Text
-                role="header"
-                accessibilityLabel={tr('Diff: {path}', { path: props.file.path })}
-                accessibilityState={{ selected: hasSelection() }}
-                accessibilityValue={selected() ? { text: rangeValue(selected()!) } : undefined}
-                accessibilityActions={lineActions().map(({ name, label }) => ({ name, label }))}
-                onAccessibilityAction={({ actionName }) =>
-                  lineActions()
-                    .find((action) => action.name === actionName)
-                    ?.run()
-                }
-                style={{
-                  ...type.mono,
-                  fontSize: 12,
-                  color: token('muted-foreground'),
-                  flex: 1,
-                  numberOfLines: 1,
-                  textOverflow: 'ellipsis-middle',
-                }}
-              >
-                {props.file.path}
-              </Text>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <If when={props.file.added > 0}>
-                  <Text
-                    style={{
-                      ...type.caption,
-                      fontWeight: '600',
-                      fontVariant: ['tabular-nums'],
-                      color: token('diff-add-fg'),
-                    }}
-                  >
-                    {'+' + formatCount(props.file.added)}
-                  </Text>
-                </If>
-                <If when={props.file.deleted > 0}>
-                  <Text
-                    style={{
-                      ...type.caption,
-                      fontWeight: '600',
-                      fontVariant: ['tabular-nums'],
-                      color: token('diff-del-fg'),
-                    }}
-                  >
-                    {'-' + formatCount(props.file.deleted)}
-                  </Text>
-                </If>
-              </View>
-            </View>
-          )}
           contentInset={{
-            top: insets().top,
+            top: 0,
             bottom: props.canQuote ? quoteBarHeight() + bottom() + 8 : insets().bottom,
           }}
           style={{ flex: 1, marginLeft: insets().left, marginRight: insets().right }}

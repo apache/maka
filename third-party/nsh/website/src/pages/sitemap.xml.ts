@@ -1,4 +1,5 @@
 import type { APIRoute } from 'astro';
+import { builtEffects } from '../lib/effects';
 import { homeCopy } from '../lib/home';
 import { machineLocales } from '../lib/locales';
 import { pages } from '../lib/sections';
@@ -11,12 +12,15 @@ export const GET: APIRoute = async () => {
   const en = await pages('en');
   const zh = await pages('zh-CN');
   const abs = (href: string) => new URL(href, SITE_URL).href;
+  const effects = builtEffects();
 
   // Each entry lists its translations, so search engines pair the locales.
   const entries: { href: string; en?: string; zh?: string }[] = [];
-  for (const [e, z] of [[url(''), url('zh-CN')], [url('playground'), url('zh-CN/playground')], [url('gallery'), url('zh-CN/gallery')], [url('apps'), url('zh-CN/apps')], [url('directory'), url('zh-CN/directory')], [url('releases'), url('zh-CN/releases')], [url('releases/upgrade'), url('zh-CN/releases/upgrade')], [url('brand'), url('zh-CN/brand')], ...(await getShowcaseApps()).map((app) => [url(`apps/${app.id}`), url(`zh-CN/apps/${app.id}`)])]) {
+  for (const [e, z] of [[url(''), url('zh-CN')], [url('playground'), url('zh-CN/playground')], [url('gallery'), url('zh-CN/gallery')], ...(effects.length > 0 ? [[url('effects'), url('zh-CN/effects')]] : []), [url('apps'), url('zh-CN/apps')], [url('directory'), url('zh-CN/directory')], [url('releases'), url('zh-CN/releases')], [url('releases/upgrade'), url('zh-CN/releases/upgrade')], [url('brand'), url('zh-CN/brand')], ...(await getShowcaseApps()).map((app) => [url(`apps/${app.id}`), url(`zh-CN/apps/${app.id}`)])]) {
     entries.push({ href: e, en: e, zh: z }, { href: z, en: e, zh: z });
   }
+  // An effect's page is English alone.
+  for (const effect of effects) entries.push({ href: url(`effects/${effect.id}`) });
   for (const page of [...en, ...zh]) {
     const enPage = en.find((p) => p.section === page.section && p.slug === page.slug);
     const zhPage = zh.find((p) => p.section === page.section && p.slug === page.slug);

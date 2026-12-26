@@ -18,7 +18,8 @@
  */
 
 import { cleanup, signal, Text } from 'nsh';
-import { Input, MenuItem, MenuSeparator } from 'nsh/base';
+import { MenuItem, MenuSeparator } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentProject, AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
 import { Icon } from './Icon';
@@ -32,14 +33,12 @@ import {
 } from './projectRegistration';
 import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import { SettingsButton } from './SettingsPage';
+import { modalInputStyle } from './SettingsField';
 import { errorText, renderText, type UiText } from './text';
 import {
   C,
   captionTextStyle,
   controlDisabledStyle,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -196,16 +195,7 @@ export function ProjectRenameDialog(props: {
         onChange={({ value }) => name.set(value)}
         onSubmit={() => void submit()}
         placeholder={tr('Project name')}
-        style={{
-          height: 32,
-          color: C.text,
-          backgroundColor: C.background,
-          paddingHorizontal: 8,
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: inputBorderRadius(),
-          ...inputTextStyle,
-        }}
+        style={modalInputStyle(saving())}
         focusStyle={{ borderColor: C.accent }}
       />
       <If when={renderText(error())}>

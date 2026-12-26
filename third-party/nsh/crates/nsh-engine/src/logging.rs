@@ -166,16 +166,29 @@ impl Logger {
 }
 
 /// A panic hook, as `std::panic::set_hook` takes it.
-type PanicHook = dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static;
+#[doc(hidden)]
+pub type PanicHook = dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static;
 
 /// How many times a panic tries the file, a millisecond apart, before its
 /// line is given up.
 const PANIC_LOCK_TRIES: usize = 100;
 
-/// The panic hook that writes each panic to `logger`'s file (with a
-/// backtrace when `RUST_BACKTRACE` asks for one) and then runs `previous`,
-/// which prints it to stderr as before.
+/// The panic hook that writes each panic to `logger`'s file and then runs
+/// `previous`, which prints it to stderr as before.
 fn log_panics(logger: &'static Logger, previous: Box<PanicHook>) -> Box<PanicHook> {
+    panic_hook(|text| logger.write_panic(text), previous)
+}
+
+/// The panic hook that hands each panic's description to `write` (the
+/// thread, the place and the message, with a backtrace when
+/// `RUST_BACKTRACE` asks for one) and then runs `previous`. `write` runs on
+/// the panicking thread, whatever that thread holds: it must not wait for a
+/// lock. For the platform crates.
+#[doc(hidden)]
+pub fn panic_hook(
+    write: impl Fn(&str) + Send + Sync + 'static,
+    previous: Box<PanicHook>,
+) -> Box<PanicHook> {
     Box::new(move |info| {
         let thread = std::thread::current();
         let mut text = panic_text(thread.name(), info.location(), info.payload());
@@ -183,7 +196,7 @@ fn log_panics(logger: &'static Logger, previous: Box<PanicHook>) -> Box<PanicHoo
         if backtrace.status() == BacktraceStatus::Captured {
             text.push_str(&format!("\nstack backtrace:\n{backtrace}"));
         }
-        logger.write_panic(text.trim_end());
+        write(text.trim_end());
         previous(info);
     })
 }

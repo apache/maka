@@ -1085,5 +1085,10 @@
   "Running {detail}": "Ejecutando {detail}",
   "Editing {detail}": "Editando {detail}",
   "Reading {detail}": "Leyendo {detail}",
-  "Worker running": "En curso"
+  "Worker running": "En curso",
+  "Expired": "Caducado",
+  "Join Room…": "Unirse a la sala…",
+  "Invite to Room…": "Invitar a la sala…",
+  "Invite to Room": "Invitar a la sala",
+  "Enter a valid Room invitation link.": "Introduce un enlace de invitación a una sala válido."
 }

@@ -68,6 +68,7 @@ const FORWARDED: &[&str] = &[
     "bounces",
     "scrollsToTop",
     "smoothWheel",
+    "wheelMomentum",
     "wheelLineHeight",
     "contentInset",
     "scrollbarInset",
@@ -1255,7 +1256,8 @@ unsafe extern "C" fn forward_run(
 }
 
 /// Sends prop `wire` of the list (`props[atom]`) when it changed from the
-/// value kept at `prev[at]`.
+/// value kept at `prev[at]`; an element (a `tooltip`) follows a binding of
+/// its own, not to be built again when another prop changes.
 fn forward(
     cx: *mut JsContext,
     node: JsValue,
@@ -1265,6 +1267,9 @@ fn forward(
     wire: &str,
     atom: qjs::JSAtom,
 ) -> Result<(), JsValue> {
+    if dom::takes_element(wire) {
+        return dom::bind_element_once(cx, node, props, (wire, atom), prev, at);
+    }
     let mut value = get_atom(cx, props, atom);
     // SAFETY: inline checks and reads of live values; `prev` keeps the
     // value, the old one is freed.
@@ -2508,7 +2513,7 @@ mod tests {
             List({ each: [], children: () => null, initialScrollAtEnd: false });
         "#).unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let commands: Vec<_> = ops
             .into_iter()
             .filter_map(|op| match op {
@@ -2527,6 +2532,59 @@ mod tests {
                 },
             ]
         ));
+    }
+
+    /// A list's `tooltip` is built once, whatever its other props do, and
+    /// follows what it reads.
+    #[test]
+    fn a_list_builds_its_tooltip_again_only_for_what_it_reads() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.eval_source(
+            r#"
+            import { List, signal } from "nsh";
+            import { element, text } from "nsh:rt";
+            const id = signal("a");
+            const on = signal(true);
+            let built = 0;
+            List({
+                each: [],
+                children: () => null,
+                get testID() { return id(); },
+                get tooltip() {
+                    if (!on()) return undefined;
+                    built++;
+                    return element("view");
+                },
+            });
+            id.set("b");
+            id.set("c");
+            const kept = built;
+            on.set(false);
+            on.set(true);
+            text(`${kept} ${built}`);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        ops.extend(host.take_ops().ops);
+        let tooltips = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    nsh_core::Op::SetProp {
+                        prop: nsh_core::Prop::Tooltip(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(tooltips, 3, "set, unset and set again: {ops:?}");
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, nsh_core::Op::CreateText { text, .. } if text == "1 2")),
+            "{ops:?}"
+        );
     }
 
     #[test]
@@ -2562,7 +2620,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -2634,7 +2692,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .into_iter()
             .find_map(|op| match op {
@@ -2685,7 +2743,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .into_iter()
             .find_map(|op| match op {
@@ -2744,7 +2802,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .into_iter()
             .find_map(|op| match op {
@@ -2757,7 +2815,7 @@ mod tests {
             .unwrap();
         host.bind_list(list, &[(0, 0), (1, 1)]);
         let mut after_ops = Vec::new();
-        host.take_ops(&mut after_ops);
+        after_ops.extend(host.take_ops().ops);
         assert!(
             !after_ops.iter().any(|op| matches!(
                 op,
@@ -2810,7 +2868,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .into_iter()
             .find_map(|op| match op {
@@ -2874,7 +2932,7 @@ mod tests {
             )
             .unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let list = ops
                 .into_iter()
                 .find_map(|op| match op {
@@ -2929,7 +2987,7 @@ mod tests {
             )
             .unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let list = ops
                 .into_iter()
                 .find_map(|op| match op {
@@ -2984,7 +3042,7 @@ mod tests {
             )
             .unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let list = ops
                 .into_iter()
                 .find_map(|op| match op {
@@ -3046,7 +3104,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .into_iter()
             .find_map(|op| match op {
@@ -3094,7 +3152,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -3152,7 +3210,7 @@ mod tests {
             );
         }
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let made = |wanted: &str| {
             ops.iter()
                 .filter(
@@ -3183,7 +3241,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.clear();
         assert!(
             host.eval_script(
@@ -3192,7 +3250,7 @@ mod tests {
             )
             .unwrap()
         );
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(diffs[0].as_splice(), Some((3, 0, 1)), "{diffs:?}");
@@ -3219,7 +3277,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.clear();
         assert!(
             host.eval_script(
@@ -3228,7 +3286,7 @@ mod tests {
             )
             .unwrap()
         );
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(
@@ -3261,7 +3319,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.clear();
         assert!(
             host.eval_script(
@@ -3270,7 +3328,7 @@ mod tests {
             )
             .unwrap()
         );
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(diffs[0].as_splice(), Some((0, 240, 240)), "{diffs:?}");
@@ -3296,7 +3354,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.clear();
         assert!(
             host.eval_script(
@@ -3306,7 +3364,7 @@ mod tests {
             )
             .unwrap()
         );
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(
@@ -3341,7 +3399,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -3483,7 +3541,7 @@ mod tests {
             );
         };
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -3510,14 +3568,14 @@ mod tests {
         );
         assert_reads(2, "same-identity snapshot must not re-read rows");
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.clear();
         assert!(
             host.eval_script("replace-capture", "replaceCapture(); true")
                 .unwrap()
         );
         assert_reads(4, "replacement must not compare every row key");
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let mut texts: Vec<_> = ops
             .iter()
             .filter_map(|op| match op {
@@ -3570,7 +3628,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -3583,13 +3641,13 @@ mod tests {
             .unwrap();
         host.bind_list(list, &[(0, 1)]);
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(ops.iter().any(|op| matches!(op,
             Op::CreateText { text, .. } if text == "C"
         )));
         ops.clear();
         assert!(host.eval_script("prepend", "prepend(); true").unwrap());
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(ops.iter().any(|op| matches!(
             op,
             Op::SetProp {
@@ -3629,7 +3687,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -3642,13 +3700,13 @@ mod tests {
             .unwrap();
         host.bind_list(list, &[(0, 1)]);
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.clear();
         assert!(
             host.eval_script("refresh", "refreshInPlace(); true")
                 .unwrap()
         );
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             ops.iter().any(|op| matches!(op,
                 Op::CreateText { text, .. } | Op::SetText { text, .. }
@@ -3686,7 +3744,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -3699,10 +3757,10 @@ mod tests {
             .unwrap();
         host.bind_list(list, &[(0, 0)]);
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.clear();
         assert!(host.eval_script("update-row", "updateRow(); true").unwrap());
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             ops.iter().any(|op| matches!(op,
                 Op::CreateText { text, .. } | Op::SetText { text, .. }
@@ -3891,7 +3949,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -4043,7 +4101,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let lists: Vec<_> = ops
             .iter()
             .filter_map(|op| match op {
@@ -4068,7 +4126,7 @@ mod tests {
         // the list, and `splice_run` length getter disposing must not panic, UAF, leak
         // the empty root, or emit a post-disposal count op.
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.clear();
         host.eval_source(
             r#"
@@ -4149,7 +4207,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let splice_list = ops
             .iter()
             .filter_map(|op| match op {
@@ -4270,7 +4328,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -4347,7 +4405,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -4360,7 +4418,7 @@ mod tests {
             .unwrap();
         host.bind_list(list, &[(0, 0)]);
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             host.eval_script("bound-initial", "seen[seen.length - 1] === '0:old0'")
                 .unwrap()
@@ -4386,7 +4444,7 @@ mod tests {
             .unwrap()
         );
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
 
         // Close the previous snapshot (both length and at throw), then replace with arrays.
         assert!(
@@ -4394,7 +4452,7 @@ mod tests {
                 .unwrap()
         );
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert_eq!(diffs(&ops), vec![ListDiff::splice(2, 0, 2, 1)]);
         assert!(ops.iter().any(|op| matches!(
             op,
@@ -4413,7 +4471,7 @@ mod tests {
                 .unwrap()
         );
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert_eq!(diffs(&ops), vec![ListDiff::splice(1, 1, 0, 2)]);
         assert!(ops.iter().any(|op| matches!(
             op,
@@ -4442,7 +4500,7 @@ mod tests {
             .unwrap()
         );
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert_eq!(diffs(&ops), vec![ListDiff::splice(3, 0, 3, 2)]);
         assert!(
             host.eval_script("cell-proxy-0", "seen[seen.length - 1] === '0:p0'")
@@ -4467,7 +4525,7 @@ mod tests {
             .unwrap()
         );
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert_eq!(diffs(&ops), vec![ListDiff::splice(2, 0, 0, 2)]);
         assert!(ops.iter().any(|op| matches!(
             op,
@@ -4521,7 +4579,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -4563,7 +4621,7 @@ mod tests {
 
         ops.clear();
         host.bind_list(list, &[(0, 0), (1, 2)]);
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let cells: Vec<nsh_core::NodeId> = ops
             .iter()
             .filter_map(|op| match op {
@@ -4581,7 +4639,7 @@ mod tests {
         // Recycled: slot 0 now shows row 3; its text changes first.
         ops.clear();
         host.bind_list(list, &[(0, 3)]);
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             ops.iter()
                 .any(|op| matches!(op, Op::SetText { text, .. } if text == "d")),
@@ -4593,7 +4651,7 @@ mod tests {
         // The same row again: nothing changes, the index is confirmed.
         ops.clear();
         host.bind_list(list, &[(0, 3)]);
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert_eq!(indices(&ops), [(cells[0], 3)], "{ops:?}");
         assert!(
             !ops.iter().any(|op| matches!(op, Op::SetText { .. })),
@@ -4632,7 +4690,7 @@ mod tests {
         ))
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -4646,7 +4704,7 @@ mod tests {
         let binds: Vec<(u32, u32)> = (0..CELLS).map(|slot| (slot, slot)).collect();
         ops.clear();
         host.bind_list(list, &binds);
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let cells: Vec<nsh_core::NodeId> = ops
             .iter()
             .filter_map(|op| match op {
@@ -4674,7 +4732,7 @@ mod tests {
                         assert!(super::set(cx, node, "cellIndex", value).is_ok());
                     }
                     ops.clear();
-                    host.take_ops(&mut ops);
+                    ops.extend(host.take_ops().ops);
                 }
                 old = old.min(t.elapsed());
                 let t = Instant::now();
@@ -4687,7 +4745,7 @@ mod tests {
                         assert!(crate::dom::push_op(cx, op).is_ok());
                     }
                     ops.clear();
-                    host.take_ops(&mut ops);
+                    ops.extend(host.take_ops().ops);
                 }
                 new = new.min(t.elapsed());
             }
@@ -4711,7 +4769,7 @@ mod tests {
             let binds: Vec<(u32, u32)> = (0..CELLS).map(|slot| (slot, start + slot)).collect();
             host.bind_list(list, &binds);
             ops.clear();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
         }
         println!(
             "bind_list of {CELLS} cells: {:.2}us/bind",
@@ -4743,7 +4801,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -4756,7 +4814,7 @@ mod tests {
             .unwrap();
         host.bind_list(list, &[(0, 0), (1, 1), (2, 2)]);
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             host.eval_script(
                 "reverse-10k",
@@ -4765,7 +4823,7 @@ mod tests {
             .unwrap()
         );
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let d = diffs(&ops);
         assert_eq!(d.len(), 1, "{d:?}");
         assert_eq!(d[0].as_splice(), Some((0, 10_000, 10_000)));
@@ -4808,7 +4866,7 @@ mod tests {
             ))
             .unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let list = ops
                 .iter()
                 .find_map(|op| match op {
@@ -4822,7 +4880,7 @@ mod tests {
             let binds: Vec<(u32, u32)> = (0..45).map(|i| (i, i)).collect();
             host.bind_list(list, &binds);
             ops.clear();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
 
             let t = Instant::now();
             assert!(
@@ -4831,7 +4889,7 @@ mod tests {
             );
             let elapsed = t.elapsed();
             ops.clear();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             assert_eq!(diffs(&ops).len(), 1);
             eprintln!("js list reorder {n} rows (45 cells): {elapsed:?}");
         }

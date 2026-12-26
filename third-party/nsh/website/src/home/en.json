@@ -1,125 +1,267 @@
 {
   "title": "Native Shell — Build once, native everywhere | Rust UI framework",
-  "description": "Native Shell is a Rust-first native UI framework: build one app in TSX for iOS, Android, macOS, Windows, Linux and the web, with each platform’s own UI and interaction, and extend it with Rust where it needs to.",
+  "description": "Native Shell is a native UI framework with a Rust core: build one app in TSX for iOS, Android, macOS, Windows, Linux and the web, with a design of your own and the system’s own interaction, and extend it with Rust where it needs to.",
   "slogan": "Build once, native everywhere",
-  "lead": "Write only TSX and ship native clients that keep pace with Rust. One codebase runs on 8 platforms, each with the system’s own UI and interaction.",
+  "lead": "A native UI framework built on Rust. Write one codebase in TSX and ship clients for 8 platforms, with the performance of a pure Rust app.",
   "idle": "Your app sits in the middle. Each arch around it is a platform.",
   "start": "Get started",
   "gallery": "Gallery",
-  "try": "Playground",
-  "heroStats": [
-    "FPS",
-    "first frame",
-    "platforms"
-  ],
-  "numbersTitle": "A client written in TSX, right beside Rust",
-  "numbersLead": "In NSH only your app’s code is JS. The reactive graph, the renderer, layout and every module are Rust. TSX and Rust apps share the same native execution pipeline.",
+  "numbersTitle": "Quick to start, light to run",
+  "numbersLead": "The core of NSH is Rust: layout, drawing, animation and state updates all happen there. You write the app in TSX and get a client that performs like one written in Rust.",
   "stats": [
     "22 live sparklines, an order book and a tape updating together, frame p95 about 7 ms",
-    "Engine startup (75–155 µs)",
     "First frame of a counter app",
     "One tap, from event to commit",
-    "A hello world’s app code",
-    "A TSX app’s download on the web (Wasm runtime)"
+    "A hello world’s app code"
   ],
   "compareHead": "Small apps measured: a few MB above the bare system window",
-  "compareCols": [
-    "",
-    "TSX",
-    "Rust",
-    "Bare system window"
-  ],
-  "compareRows": [
-    "Memory footprint, macOS",
-    "Private dirty memory, Linux (GTK, GL)",
-    "Above the system window, macOS / Linux",
-    "Private working set, Windows"
-  ],
-  "sizeHead": "Size on each platform: nsh init’s hello world",
-  "sizeCols": [
-    "",
-    "TSX executable",
-    "TSX package",
-    "Rust executable",
-    "Rust package"
-  ],
-  "sizeRows": [
-    "macOS (Apple silicon)",
-    "Linux (x86_64)",
-    "Windows (x86_64)",
-    "Web"
-  ],
-  "sizeWeb": "~1.1 MB download",
-  "numbersNote": "Release builds. Memory at rest: macOS footprint on a Mac mini (Apple M6) with 0.8.1 (the counter app at its own window size; the Rust template and the system window, which holds one label, at 480 × 640); Linux private dirty memory on an NVIDIA RTX 3060 Ti (nsh init’s TSX and Rust templates and a GTK window with one label, all at 480 × 640); Windows private working set. Each platform’s measure, with RSS and USS, is in the report. Sizes: nsh package’s release builds, with link-time optimization and stripped; the TSX executable holds the QuickJS runtime, the app’s code is under 1 KB; the package is the zipped .app on macOS, the .tar.gz on Linux and the .zip on Windows; on the web, what the browser downloads, runtime and app.",
+  "numbersNote": "Release builds, memory at rest. Each platform has its own measure, so compare within one platform.",
   "numbersCta": "The full performance report",
-  "zeroTitle": "TSX with 0 dependencies",
-  "zeroLead": "An app is the files below. The nsh command line brings its own bundler and toolchain, and the modules you import are native.",
+  "zeroTitle": "Native apps in TSX, as fast as Rust",
+  "zeroLead": "Think of TSX in NSH as the language for describing interfaces: components, state and logic are written in it, and the Rust core does the rest. For most apps, TSX is all you need.",
   "zeroPoints": [
-    "One nsh executable creates, runs, tests and packages",
-    "~120 ms from saving a file to the new version running",
-    "nsh check type-checks with TypeScript 7’s native tsc"
+    [
+      "One nsh command",
+      "creates, runs, tests and packages your app"
+    ],
+    [
+      "~120 ms",
+      "from saving a file to the new version running"
+    ],
+    [
+      "Rust when you need it",
+      "Heavy computation goes into an nshm extension, and a whole app can be Rust too"
+    ]
   ],
-  "viewsTitle": "8 platforms, each with the system’s own controls",
-  "viewsLead": "NSH builds each UI from what its platform already has. On each operating system, text input, selection, input methods and accessibility come from the system, and what a new OS release brings to them reaches the app with it.",
-  "cols": [
-    "Platform",
-    "Views",
-    "Text",
-    "Text input",
-    "Requires"
-  ],
-  "embedNote": "Maps, web views, video and any native view the host registers are one more subview in the same hierarchy: they lay out, clip, scroll and take touches with the rest of the app.",
-  "embedCta": "The backend of each platform",
-  "formTitle": "One app, in each device’s own form",
-  "formLead": "The same compiled code runs twice here, and only the device differs. With a pointer it is a window with its conversations at the side; on a phone the buttons and the composer float in Liquid Glass with the thread scrolling beneath; in a terminal it sits on the character grid. The app is written once.",
-  "desktop": "Desktop",
-  "phone": "Phone",
-  "terminal": "Terminal",
-  "formHint": "Live: type a message",
-  "formCaption": "Desktop and phone run live in your browser on Native Shell’s web runtime. The terminal is real output of nsh run --target tui.",
-  "pending": "The live preview is not built yet: run bun run dev (or cargo xtask web).",
-  "tuiCta": "Explore TUI",
-  "langTitle": "Rust, where the app needs it",
-  "langLead": "A TSX app imports Rust components, modules and classes through nshm, its own crate in ext/ or one from crates.io, for native speed, the platform or a crate. A whole app can be Rust too: the same elements and signals, compiled to native code.",
-  "langCta": "Building with Rust",
-  "fastTitle": "Only the views that changed are touched",
-  "fastLead": "Every element is a view the platform keeps. A change runs only the expressions that read the changed signal, in one batch per frame. The main thread never waits for JS and native animations run without it, so scrolling and animation hold 120 FPS and the app sits near idle at rest.",
-  "fastPress": "Press +1",
-  "fastLegend": "The two texts that read the signals change and the history gains a row; no other view is touched.",
-  "fastIdle": "18 nodes, at rest",
-  "fastTouched": "Updated by this press",
-  "fastKept": "Left untouched",
-  "fastStat": "1 commit · 7 mount items",
-  "fastCta": "How it stays fast",
-  "shipTitle": "After release, your app can still take new UI",
-  "shipLead": "Your team can write it, or a model can generate it for each request. It reaches the device as a signed module, runs in a sandbox the host sets, and shows natively.",
-  "trust": "Trust boundary",
-  "flow": [
-    {
-      "title": "Write",
-      "body": "Your team or a model writes a TSX module."
+  "zeroNote": "TSX in NSH is only the syntax: it is not React, and not part of the Node.js ecosystem.",
+  "features": {
+    "native": {
+      "title": "Native in how it behaves",
+      "lead": "The look is yours, the feel is the system’s. What people are used to on their own devices works in your app too.",
+      "cta": "Design principles",
+      "items": [
+        {
+          "title": "Input methods and autofill",
+          "body": "The system’s text fields handle input methods, autocorrection, suggestions and saved passwords."
+        },
+        {
+          "title": "Text selection",
+          "body": "Handles, the edit menu, copy and look up all come from the system."
+        },
+        {
+          "title": "Scrolling",
+          "body": "Momentum, bounce, scroll bars and pull to refresh feel as they do in the system’s apps."
+        },
+        {
+          "title": "Menus and shortcuts",
+          "body": "A popup at the pointer on desktops, a sheet from the bottom on phones, and each system’s own shortcuts."
+        },
+        {
+          "title": "Navigation and going back",
+          "body": "Swipe back on iOS and predictive back on Android: the page follows the finger."
+        },
+        {
+          "title": "Screen readers and text size",
+          "body": "VoiceOver and TalkBack read your interface, and text follows the size people choose."
+        }
+      ]
     },
-    {
-      "title": "Check",
-      "body": "Type-check it, then run its tests headless."
-    },
-    {
-      "title": "Sign",
-      "body": "An Ed25519-signed .nshpkg, its release key certified by an offline root."
-    },
-    {
-      "title": "Run",
-      "body": "The device verifies the signature, certificate and revocations. Each view gets a VM with memory, call-time and node limits, and only the capabilities the host grants."
+    "cards": [
+      {
+        "title": "One design, the same everywhere",
+        "body": "Your interface doesn’t take the look of the system’s controls. Define it with Tailwind CSS, share one codebase between phone and desktop, and switch layouts with classes such as md:. Where one platform should differ, add ios: or android:.",
+        "cta": "Tailwind"
+      },
+      {
+        "title": "More than 60 headless UI components",
+        "body": "From buttons and dialogs to data tables, a code editor, a terminal and charts, with interaction, keyboard use and accessibility taken care of. They come without a look, so you are free to style them the way you need.",
+        "cta": "All components"
+      },
+      {
+        "title": "Motion and shaders",
+        "body": "Springs, gestures that follow the finger and GPU shaders are ready to use.",
+        "cta": "Shader"
+      },
+      {
+        "title": "Fits into the app you have",
+        "body": "Hand one part of an app you already have to NSH, such as this price chart. The rest stays as it is, and that part can be updated after release.",
+        "cta": "Embedding"
+      },
+      {
+        "title": "Interfaces written by AI",
+        "body": "Let a model answer in TSX: people get an interface they can use, running in a sandbox you define.",
+        "cta": "Sandbox and capabilities"
+      }
+    ],
+    "show": {
+      "talk": {
+        "title": "Sunrise hike",
+        "question": "Best spot for the sunrise?",
+        "answer": [
+          "Take the ridge trail by the river.",
+          "It is an easy 40-minute walk.",
+          "Start at 5:50 to be in time."
+        ],
+        "more": "Ask anything",
+        "new": "New chat",
+        "recent": "Recent",
+        "chats": [
+          "Sunrise hike",
+          "Packing list",
+          "Train to the lake",
+          "Trail snacks"
+        ]
+      },
+      "type": {
+        "asked": "How fast is it?",
+        "typed": "NSH is ",
+        "steps": "f: for from first / fa: fast far fact / fas: fast faster fashion / fast: fast faster fastest"
+      },
+      "select": {
+        "line": "The Rust core draws it all.",
+        "pick": "Rust core",
+        "menu": [
+          "Copy",
+          "Look Up",
+          "Translate",
+          "Share"
+        ]
+      },
+      "mail": [
+        "Mia Chen",
+        "Oscar Lind",
+        "Priya Rao",
+        "Tom Hale"
+      ],
+      "menu": [
+        "Reply",
+        "Forward",
+        "Mark as Unread",
+        "Delete"
+      ],
+      "back": {
+        "list": "Library",
+        "play": "Play",
+        "albums": [
+          [
+            "First Light",
+            "The Palms"
+          ],
+          [
+            "Night Flight",
+            "Nora Vale"
+          ],
+          [
+            "Above the Clouds",
+            "Daydream"
+          ]
+        ],
+        "songs": [
+          [
+            "Afterglow",
+            "3:42"
+          ],
+          [
+            "Slow Current",
+            "4:05"
+          ]
+        ]
+      },
+      "read": {
+        "row": "Hot reload",
+        "spoken": "Hot reload, switch, on"
+      },
+      "shader": "Shader",
+      "embed": {
+        "spans": [
+          "1D",
+          "2H",
+          "1H"
+        ],
+        "looks": [
+          "Line",
+          "Candles"
+        ],
+        "note": "Built with NSH"
+      },
+      "ask": {
+        "chat": [
+          "Make a to-do list I can check off and add to",
+          "Done. Click a task to finish it, or add one at the bottom."
+        ],
+        "requests": [
+          [
+            "Group by day",
+            "Grouped, today first."
+          ],
+          [
+            "Finished ones last",
+            "Done. A finished task moves down."
+          ],
+          [
+            "Add a progress bar",
+            "Added. It follows what you check off."
+          ]
+        ],
+        "again": "Start over",
+        "more": "Ask for a change",
+        "title": "To-do",
+        "left": "{n} left",
+        "groups": [
+          [
+            "Today",
+            [
+              [
+                "Install nsh",
+                "9:30"
+              ],
+              [
+                "Write the first screen",
+                "11:00"
+              ],
+              [
+                "Try it on an iPhone",
+                "15:00"
+              ]
+            ]
+          ],
+          [
+            "This week",
+            [
+              [
+                "Package for Windows",
+                "Thu"
+              ],
+              [
+                "Embed in our app",
+                "Fri"
+              ]
+            ]
+          ]
+        ],
+        "add": "Add a task"
+      },
+      "parts": {
+        "look": "Component style",
+        "looks": ["Plain", "Soft", "Terminal"],
+        "button": "Continue",
+        "input": "Search",
+        "select": [
+          "Auto",
+          "Light",
+          "Dark"
+        ],
+        "tabs": [
+          "D",
+          "W",
+          "M"
+        ],
+        "tooltip": "Copy link",
+        "copied": "Copied",
+        "toast": "Saved"
+      }
     }
-  ],
-  "waysHead": "Three ways to ship, one engine",
-  "foundTitle": "Behavior from NSH, the look from you",
-  "foundLead": "nsh/base holds unstyled base components that own state, focus, keyboard and accessibility, and the app styles every part. One nsh command line does the rest.",
-  "kitNote": [
-    "Building for the desktop only? ",
-    "GPUI Kit",
-    ", from the same Longbridge team, is a ready-to-use UI component library for macOS, Windows and Linux. Much of NSH's design comes from GPUI Kit, and apps built with NSH embed directly in GPUI and GPUI Kit apps."
-  ],
+  },
   "closeTitle": [
     "Native views and interaction,",
     "your visual design"
@@ -127,8 +269,6 @@
   "closeBody": "Install nsh and have your first TSX app running in a minute.",
   "closeCta": "Start building",
   "platforms": "Platforms",
-  "chat": "Chat",
-  "terminalLabel": "The chat in a terminal",
   "surfaces": {
     "Windows": {
       "input": "RichEdit, TSF"
@@ -150,35 +290,7 @@
       "needs": "Embedded in GPUI and GPUI Kit apps"
     }
   },
-  "ways": [
-    {
-      "label": "Standalone apps",
-      "body": "Write it in TSX, extend it with Rust where needed, and package an installable iOS, Android, macOS, Windows or Linux app, or a static website.",
-      "cta": "Getting started"
-    },
-    {
-      "label": "Dynamic UI and plugins",
-      "body": "Embed a view on any screen and load signed TSX modules into it at run time, next to the host’s own native components.",
-      "cta": "Embedding, per platform"
-    },
-    {
-      "label": "AI-generated UI",
-      "body": "A model writes a module per request, so the app answers with an interface. Your server checks and signs it.",
-      "cta": "Signing and sandboxing"
-    }
-  ],
-  "found": [
-    {
-      "title": "Unstyled base components",
-      "body": "Navigation, dialogs, menus, popovers, tabs, selects, data tables, a code editor and a rich text kernel. Style every part with Tailwind classes or typed styles."
-    },
-    {
-      "title": "One toolchain, for people and agents",
-      "body": "One nsh executable creates, builds, type-checks, hot-reloads, tests, packages and signs. Declarations are generated from the Rust sources and the docs are served as llms.txt, so an agent runs the whole loop with the same commands."
-    },
-    {
-      "title": "Checked on every target",
-      "body": "The same tests run headless, and in real windows, an iOS simulator, an Android device or a browser, with the platform’s own input."
-    }
-  ]
+  "memoryBare": "Bare system window",
+  "terminal": "Terminal",
+  "embedded": "Embedded"
 }

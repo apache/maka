@@ -1,5 +1,7 @@
 //! Owned browser value handles. A slot ID includes its generation; it is
 //! meaningful only to this Wasm instance's browser host.
+use std::mem::ManuallyDrop;
+
 use nsh_core::{
     element::{JsPrimitive, PropError},
     js::host::{HostInput, HostList},
@@ -71,7 +73,13 @@ impl Value {
         Ok((!n.is_nan()).then_some(n as usize))
     }
     pub(super) fn kind(&self) -> u32 {
-        invoke(0, self.0, 0, 0, 0.0) as u32
+        // The host gives `undefined`, `null` and the booleans these IDs and no
+        // others.
+        match self.0 {
+            id @ 0..=1 => id,
+            2 | 3 => 2,
+            id => invoke(0, id, 0, 0, 0.0) as u32,
+        }
     }
     pub(super) fn number(n: f64) -> Self {
         Self(invoke(18, 0, 0, 0, n) as u32)
@@ -118,11 +126,18 @@ impl Value {
         Self::checked(invoke(23, 0, 0, 0, 0.0))
     }
     pub(super) fn array(items: impl IntoIterator<Item = Self>) -> Result<Self, PropError> {
-        let array = Self::checked(invoke(21, 0, 0, 0, 0.0))?;
-        for (i, value) in items.into_iter().enumerate() {
-            Self::checked(invoke(22, array.0, i as u32, value.0, 0.0))?;
-        }
-        Ok(array)
+        let ids: Vec<u32> = items.into_iter().map(Self::into_raw).collect();
+        // One call makes the array and releases the items.
+        Self::checked(invoke(21, 0, ids.as_ptr() as u32, ids.len() as u32, 0.0))
+    }
+    /// The array `[a, b]`.
+    pub(super) fn pair(a: u32, b: u32) -> Result<Self, PropError> {
+        Self::checked(invoke(57, a, b, 0, 0.0))
+    }
+    /// The number at `i` of the array this is.
+    pub(super) fn number_at(&self, i: usize) -> Option<f64> {
+        let n = invoke(58, self.0, i as u32, 0, 0.0);
+        (!n.is_nan()).then_some(n)
     }
     pub(super) fn set(&self, key: &str, value: &Self) -> Result<(), PropError> {
         let key = Self::string(key)?;
@@ -191,6 +206,18 @@ impl Value {
     pub(super) fn call(&self, this: &Self, args: &Self) -> Result<Self, PropError> {
         Self::checked(invoke(26, self.0, this.0, args.0, 0.0))
     }
+    /// Calls this with no `this` and no arguments.
+    pub(super) fn call0(&self) -> Result<Self, PropError> {
+        Self::checked(invoke(56, self.0, 0, 0, 0.0))
+    }
+    /// Calls this with no `this` and one argument, without an array for it.
+    pub(super) fn call1(&self, a: &Self) -> Result<Self, PropError> {
+        Self::checked(invoke(56, self.0, a.0, 0, 1.0))
+    }
+    /// Calls this with no `this` and two arguments, without an array for them.
+    pub(super) fn call2(&self, a: &Self, b: &Self) -> Result<Self, PropError> {
+        Self::checked(invoke(56, self.0, a.0, b.0, 2.0))
+    }
     pub(super) fn read_bytes(&self) -> Option<Vec<u8>> {
         let n = invoke(5, self.0, 0, 0, 0.0);
         if n.is_nan() || n == EXCEPTION as f64 {
@@ -209,28 +236,45 @@ impl Value {
 }
 impl HostInput for Value {
     fn is_nullish(&self) -> bool {
-        self.kind() < 2
+        self.0 < 2
     }
     fn is_object(&self) -> bool {
-        matches!(self.kind(), 5..=7)
+        self.0 >= 4 && matches!(self.kind(), 5..=7)
     }
     fn as_bool(&self) -> Option<bool> {
-        (self.kind() == 2).then_some(self.0 == 3)
+        matches!(self.0, 2 | 3).then_some(self.0 == 3)
     }
     fn as_number(&self) -> Option<f64> {
-        (self.kind() == 3).then(|| invoke(2, self.0, 0, 0, 0.0))
+        if self.0 < 4 {
+            return None;
+        }
+        let n = invoke(2, self.0, 0, 0, 0.0);
+        // Not a number, or one that reads as a failure does.
+        if (n.is_nan() || n == EXCEPTION as f64) && self.kind() != 3 {
+            return None;
+        }
+        Some(n)
     }
     fn as_string(&self) -> Option<String> {
-        if self.kind() != 4 {
+        if self.0 < 4 {
             return None;
         }
-        let units = invoke(3, self.0, 0, 0, 0.0);
-        if units.is_nan() || units == EXCEPTION as f64 {
+        // One call encodes the string into the buffer, which most names and
+        // short values fit; one too small gets the string's length in UTF-16
+        // units back, negated. Most text takes a byte per unit, and none
+        // takes more than three.
+        let mut short = [0u8; 64];
+        let written = invoke(4, self.0, short.as_mut_ptr() as u32, 64, 0.0);
+        if written.is_nan() || written == EXCEPTION as f64 {
             return None;
         }
-        // One call encodes the string into the buffer: most text takes a
-        // byte per UTF-16 unit, and none takes more than three.
-        let units = units as usize;
+        if written >= 0.0 {
+            let written = host_len(written, short.len()).ok()?;
+            return std::str::from_utf8(&short[..written])
+                .ok()
+                .map(str::to_owned);
+        }
+        let units = -written as usize;
         let mut bytes: Vec<u8> = Vec::with_capacity(units);
         loop {
             let written = invoke(
@@ -247,7 +291,7 @@ impl HostInput for Value {
                 unsafe { bytes.set_len(written) };
                 return String::from_utf8(bytes).ok();
             }
-            if written != -1.0 || bytes.capacity() >= units * 3 {
+            if written.is_nan() || written >= 0.0 || bytes.capacity() >= units * 3 {
                 return None;
             }
             bytes.reserve_exact(units * 3);
@@ -291,6 +335,26 @@ impl HostList for Value {
     }
     fn item(&self, index: usize) -> Option<Self> {
         self.index(index).ok()
+    }
+}
+
+/// The most arguments a call into Rust takes (`nsh_browser_call`).
+pub(super) const ARGS: usize = 6;
+
+/// The arguments of one call from the page, borrowed: the page puts and
+/// releases their handles, so one Rust only reads costs no reference count.
+/// What Rust keeps is cloned. An argument not given is `undefined`.
+pub(super) struct Args([ManuallyDrop<Value>; ARGS]);
+impl Args {
+    /// `ids` must stay retained by the page until the call returns.
+    pub(super) fn borrowed(ids: [u32; ARGS]) -> Self {
+        Self(ids.map(|id| ManuallyDrop::new(Value(id))))
+    }
+    pub(super) fn index(&self, i: usize) -> Result<&Value, PropError> {
+        self.0
+            .get(i)
+            .map(|value| &**value)
+            .ok_or_else(|| PropError("the call takes no such argument".into()))
     }
 }
 

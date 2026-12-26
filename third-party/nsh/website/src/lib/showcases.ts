@@ -2,11 +2,13 @@
 // checked out next to this repository (`../nsh-showcases`) or at
 // `SHOWCASES_DIR`. The catalog's own scripts validate it and render its
 // READMEs; this module reads the manifests and the Featured order. The site
-// serves each app's media from its own build (`pages/apps/[id]/[file].ts`).
+// serves each app's media from its own build (`pages/apps/[id]/[file].ts`),
+// the screenshots as WebP (`showcase-webp.ts`).
 import { existsSync } from 'node:fs';
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { convertToWebp } from './showcase-webp';
 
 export interface ShowcaseApp {
   id: string;
@@ -28,6 +30,8 @@ export interface ShowcaseApp {
   media: string[];
   /** Previews taller than wide (phone screenshots), shown by their top part. */
   tall: string[];
+  /** The screenshots served as WebP: each PNG's name to its converted file. */
+  webp: Record<string, string>;
   hasReadme: boolean;
 }
 
@@ -97,6 +101,7 @@ export async function loadShowcases(root: string): Promise<ShowcaseApp[]> {
         for (const name of manifest.previews) if (/\.png$/i.test(name) && (await isTall(join(dir, name)))) tall.push(name);
         return tall;
       })(),
+      webp: {},
       hasReadme: files.includes('README.md'),
     });
   }
@@ -120,6 +125,22 @@ async function catalogModule(name: string) {
 
 let catalog: Promise<ShowcaseApp[]> | undefined;
 
+/** Has the site serve the apps' screenshots as WebP, converted into `cache`. */
+export async function useWebp(root: string, apps: ShowcaseApp[], cache = process.env.NSH_SHOWCASES_WEBP_CACHE ?? resolve('.versions/webp')) {
+  const path = (app: ShowcaseApp, name: string) => join(root, 'apps', app.id, name);
+  const pngs = (app: ShowcaseApp) => app.media.filter((name) => /\.png$/i.test(name));
+  const converted = await convertToWebp(apps.flatMap((app) => pngs(app).map((name) => path(app, name))), cache);
+  for (const app of apps) {
+    for (const name of pngs(app)) {
+      const webp = converted.get(path(app, name));
+      if (webp) app.webp[name] = webp;
+    }
+  }
+}
+
+/** The name the site serves an app's media file under. */
+export const servedName = (app: ShowcaseApp, name: string) => (app.webp[name] ? name.replace(/\.png$/i, '.webp') : name);
+
 /**
  * The validated catalog. Without a checkout the site builds with no apps,
  * unless `NSH_REQUIRE_SHOWCASES` is set (the published site's build).
@@ -133,7 +154,10 @@ export function getShowcaseApps(): Promise<ShowcaseApp[]> {
     }
     const { validateCatalog } = await catalogModule('validate.ts');
     await validateCatalog(root);
-    return loadShowcases(root);
+    const apps = await loadShowcases(root);
+    // `astro dev` serves the catalog's PNGs, so it starts without converting.
+    if (!import.meta.env.DEV) await useWebp(root, apps);
+    return apps;
   })());
 }
 
@@ -141,10 +165,11 @@ export function getShowcaseApps(): Promise<ShowcaseApp[]> {
 export async function getShowcaseReadme(app: ShowcaseApp, mediaBase: string): Promise<string> {
   const { renderReadme } = await catalogModule('readme.ts');
   const markdown = await readFile(join(showcaseRoot(), 'apps', app.id, 'README.md'), 'utf8');
-  return renderReadme(markdown, app, mediaBase);
+  const html: string = renderReadme(markdown, app, mediaBase);
+  return Object.keys(app.webp).reduce((out, name) => out.replaceAll(`"${mediaBase}/${name}"`, `"${mediaBase}/${servedName(app, name)}"`), html);
 }
 
-/** An app media file's bytes. */
-export function readShowcaseMedia(id: string, name: string): Promise<Buffer> {
-  return readFile(join(showcaseRoot(), 'apps', id, name));
+/** The bytes the site serves for an app's media file. */
+export function readShowcaseMedia(app: ShowcaseApp, name: string): Promise<Buffer> {
+  return readFile(app.webp[name] ?? join(showcaseRoot(), 'apps', app.id, name));
 }

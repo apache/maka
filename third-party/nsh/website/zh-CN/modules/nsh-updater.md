@@ -152,7 +152,7 @@ Android 上，NSH 会在应用私有缓存目录中重新校验摘要并写出�
 | `ERR_NSH_UPDATE_PERMISSION_REQUIRED` | 仅 Android：用户从系统设置返回但未开启「安装未知应用」。已下载的 APK 会保留，可再次调用 `installAndRestart()` 重试。 |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | 确认 `checkForUpdate()` 找到了更新，且 `canInstall` 为 `true`（`installOnQuit` 仅支持桌面端）。 |
 
-Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字；Windows 上逐个文件替换，有一个失败就全部恢复。
+Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字；Windows 上逐个文件替换，有一个失败就全部恢复。在 Windows 上，如果当前应用自身以不允许删除共享的方式打开了安装目录内的文件（例如正在播放的本地视频或音频），`installAndRestart` 会等到应用退出并关闭窗口后再完成替换并启动新版本；如果退出时替换仍然失败，已安装的应用保持不变，保留已下载的更新包，失败写入日志，并重新启动旧版本。如果文件被其他程序占用，`installAndRestart` 会立即 reject 并保持应用打开，同时在系统报告占用进程时写出其名称。
 
 ## installOnQuit
 
@@ -262,8 +262,8 @@ if (found) {
 ## 扩展
 
 `nsh.json` 声明了 `"extensions"`（应用提供给扩展的 API 和为扩展签名的根密钥）的应用，会在自己的代码之上运行扩展包，
-由 `nsh/extensions` 列出和激活。以下函数让扩展保持最新，规则与 OTA 包相同：每个扩展有自己的已下载、试运行和已安装版本，
-新版本从应用下次启动时开始运行（扩展不能卸载）。
+由 `nsh/extensions` 列出、激活、热安装和卸载。以下函数让扩展保持最新，规则与 OTA 包相同：每个扩展有自己的已下载、试运行和已安装版本。
+通过 `downloadExtension` 下载的新版本默认在下次启动时生效，也可以调用 `Extensions.install(id)` 在不重启应用的情况下立即激活。
 
 ### checkForExtension
 

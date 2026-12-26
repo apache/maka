@@ -5,10 +5,11 @@
 //!
 //! A control laid out along the reading direction (a row of tabs, a
 //! horizontal slider, a carousel) binds its keys with
-//! [`bind_while_directed`]: in a right-to-left layout its row runs from the
-//! right, so Left and Right trade places, as WAI-ARIA's patterns say (Left
-//! moves to the next tab, raises the slider). Up and Down, Home and End
-//! keep theirs.
+//! [`bind_while_directed`] or, when following a container's own layout
+//! direction, [`bind_while_directed_in`]: in a right-to-left layout its row
+//! runs from the right, so Left and Right trade places, as WAI-ARIA's
+//! patterns say (Left moves to the next tab, raises the slider). Up and
+//! Down, Home and End keep theirs.
 
 use std::{borrow::Cow, rc::Rc};
 
@@ -25,7 +26,7 @@ pub(crate) fn bind_while<A: Copy + 'static>(
     keys: &'static [(&'static str, bool, A)],
     run: impl Fn(A) + 'static,
 ) {
-    bind(active, When::NotEditing, false, keys, run);
+    bind(active, When::NotEditing, || false, keys, run);
 }
 
 /// [`bind_while`] for a control laid out along the reading direction: in
@@ -36,7 +37,25 @@ pub(crate) fn bind_while_directed<A: Copy + 'static>(
     keys: &'static [(&'static str, bool, A)],
     run: impl Fn(A) + 'static,
 ) {
-    bind(active, When::NotEditing, true, keys, run);
+    bind(active, When::NotEditing, layout_rtl, keys, run);
+}
+
+/// [`bind_while_directed`] following an element's own layout direction
+/// (falling back to the surface's [`layout_rtl`] while no element carries
+/// the ref).
+pub(crate) fn bind_while_directed_in<A: Copy + 'static>(
+    active: impl Fn() -> bool + 'static,
+    rtl: ReadSignal<Option<bool>>,
+    keys: &'static [(&'static str, bool, A)],
+    run: impl Fn(A) + 'static,
+) {
+    bind(
+        active,
+        When::NotEditing,
+        move || rtl.get().unwrap_or_else(layout_rtl),
+        keys,
+        run,
+    );
 }
 
 /// [`bind_while`] firing as `when` says: [`When::Always`] for a control
@@ -48,13 +67,13 @@ pub(crate) fn bind_while_when<A: Copy + 'static>(
     keys: &'static [(&'static str, bool, A)],
     run: impl Fn(A) + 'static,
 ) {
-    bind(active, when, false, keys, run);
+    bind(active, when, || false, keys, run);
 }
 
 fn bind<A: Copy + 'static>(
     active: impl Fn() -> bool + 'static,
     when: When,
-    follows_direction: bool,
+    rtl: impl Fn() -> bool + 'static,
     keys: &'static [(&'static str, bool, A)],
     run: impl Fn(A) + 'static,
 ) {
@@ -64,7 +83,7 @@ fn bind<A: Copy + 'static>(
             return;
         }
         // Read only while bound: a direction change binds the keys again.
-        let rtl = follows_direction && layout_rtl();
+        let rtl = rtl();
         for &(keystroke, repeat, action) in keys {
             let run = run.clone();
             on_key_with(

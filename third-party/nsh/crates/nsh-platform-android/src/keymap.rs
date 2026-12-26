@@ -500,8 +500,9 @@ fn keyboard_key(code: i32) -> bool {
 /// character with the modifiers held, Shift's `A`, AltGr's `@`, the
 /// layout's `é` or `ж`) goes to the bindings of typed characters (a
 /// list's typeahead, [`Keymap::find_typed`]), which report it with the
-/// text. The core takes none while a field edits, so an input method's
-/// composing keys never do.
+/// text. While a field edits, only a binding that fires in text takes
+/// it; an input method's composing keys stay its own, as it sees keys
+/// before the view hierarchy does.
 #[allow(clippy::too_many_arguments)]
 fn shortcut(
     host: &crate::host::Host,

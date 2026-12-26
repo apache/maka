@@ -105,9 +105,8 @@ impl ProtocolSession {
             .binding
             .bound(NativeBinding {
                 adapter_version: match task {
-                    NativeTask::AntigravityAcp { .. } | NativeTask::CustomAcp { .. } => {
-                        SESSION_TITLE_VERSION
-                    }
+                    NativeTask::AntigravityAcp { .. } => LIVE_TURN_USAGE_VERSION,
+                    NativeTask::CustomAcp { .. } => SESSION_TITLE_VERSION,
                     NativeTask::Codex { .. } => CONTEXT_VERSION,
                     _ => PRESENTATION_VERSION,
                 },

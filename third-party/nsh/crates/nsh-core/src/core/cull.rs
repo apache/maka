@@ -305,6 +305,7 @@ impl<M: TextEngine> Core<M> {
             containing,
             rounded: l,
             frame,
+            selection_margins,
         } = self.frame_geometry(key, layout, &unrounded, origin, ratio, true);
         let frame = if hidden {
             // As `Core::emit_frames_in` does for a made cell: a cell waiting
@@ -329,7 +330,15 @@ impl<M: TextEngine> Core<M> {
             }
             frame
         };
+        let selection_margins = if hidden {
+            (crate::Points::ZERO, crate::Points::ZERO)
+        } else {
+            selection_margins
+        };
         let node = &mut self.nodes[key as usize];
+        if node.kind == Kind::Text && node.rare().selection_margins != selection_margins {
+            node.rare_mut().selection_margins = selection_margins;
+        }
         if node.frame != frame {
             let (resized, has_fractions, parent, id, has_layout_event) = (
                 node.frame.size != frame.size,
@@ -1461,8 +1470,8 @@ impl<M: TextEngine> Core<M> {
         changed
     }
 
-    /// How `parent` lays out the children rendered in it that are not
-    /// placeholders: the average size of those in its flow, or that all
+    /// How `parent` lays out the visible children rendered in it that are
+    /// not placeholders: the average size of those in its flow, or that all
     /// of them are placed absolutely; `None` without any.
     fn rendered_size(&self, parent: Key) -> Option<Rendered> {
         let (mut width, mut height, mut count) = (0.0f32, 0.0f32, 0u32);
@@ -1470,7 +1479,10 @@ impl<M: TextEngine> Core<M> {
         for &child in &self.nodes[parent as usize].children {
             let node = &self.nodes[child as usize];
             let Some(layout) = node.layout else { continue };
+            // An invisible child is no row to take a size from: a windowed
+            // list's spacer stands for all the rows it leaves out.
             if node.placeholder
+                || node.view_style.hidden
                 || node.is_layout_root()
                 || node.is_overlay()
                 || self.layout.displays_none(layout)

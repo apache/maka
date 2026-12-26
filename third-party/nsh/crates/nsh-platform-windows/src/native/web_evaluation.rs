@@ -5,7 +5,8 @@
 //! as `EventKind::WebEvaluation`. The core keeps the deadline (it sends
 //! `Command::CancelEvaluate`); the page cancels with
 //! `ERR_NSH_WEBVIEW_ABORTED` when the document navigates, the browser
-//! process fails or the web view goes away.
+//! process fails or the web view goes away, and with
+//! `ERR_NSH_WEBVIEW_SCRIPT` when scripts are disabled.
 //!
 //! Callbacks hold only weak state; a per-request serial makes late ones
 //! harmless after a navigation, a cancellation or a reused request id.
@@ -47,6 +48,15 @@ struct Pending {
     serial: u64,
     poll: String,
     cleanup: String,
+    timer: Option<usize>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(id) = self.timer.take() {
+            cancel_timer(id);
+        }
+    }
 }
 
 impl Evaluations {
@@ -86,6 +96,7 @@ impl Evaluations {
                 serial,
                 poll: script::poll_script(&key),
                 cleanup: script::cleanup_script(&key),
+                timer: None,
             },
         );
         self.run(request, serial, &script::start_script(source, &key));
@@ -95,6 +106,12 @@ impl Evaluations {
     /// is closing or was never made).
     pub(super) fn abort(&self, request: u32, message: &str) {
         self.error(request, codes::WEBVIEW_ABORTED, message);
+    }
+
+    /// Answers request `request` as rejected because scripts are disabled,
+    /// without running it (queued before the web view was ready).
+    pub(super) fn reject_scripts_disabled(&self, request: u32) {
+        self.error(request, codes::WEBVIEW_SCRIPT, "the page runs no scripts");
     }
 
     /// Forgets request `request` without replying (the core gave up on it).
@@ -116,6 +133,16 @@ impl Evaluations {
     pub(super) fn process_terminated(&self) {
         self.process_gone.set(true);
         self.cancel_all(codes::WEBVIEW_ABORTED, "the web content process ended");
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_process_gone(&self) -> bool {
+        self.process_gone.get()
+    }
+
+    /// The page stopped running scripts: its evaluations fail.
+    pub(super) fn scripts_disabled(&self) {
+        self.cancel_all(codes::WEBVIEW_SCRIPT, "the page runs no scripts");
     }
 
     /// The web view goes away: its evaluations are aborted.
@@ -152,12 +179,15 @@ impl Evaluations {
             .is_some_and(|entry| entry.serial == serial)
     }
 
-    fn cleanup(&self, entry: Pending) {
+    fn cleanup(&self, mut entry: Pending) {
+        if let Some(id) = entry.timer.take() {
+            cancel_timer(id);
+        }
         if let Some(web) = self.web() {
             // SAFETY: WebView2 calls on the live web view, on its thread.
             let _ = unsafe {
                 web.ExecuteScript(
-                    &HSTRING::from(entry.cleanup),
+                    &HSTRING::from(entry.cleanup.as_str()),
                     None::<&ICoreWebView2ExecuteScriptCompletedHandler>,
                 )
             };
@@ -239,18 +269,37 @@ impl Evaluations {
         match classify(text.as_deref()) {
             Step::Poll => {
                 let state = Rc::downgrade(self);
-                after(POLL_MS, move || {
+                let timer = after(POLL_MS, move || {
                     let Some(state) = state.upgrade() else { return };
                     let poll = state
                         .pending
-                        .borrow()
-                        .get(&request)
+                        .borrow_mut()
+                        .get_mut(&request)
                         .filter(|entry| entry.serial == serial)
-                        .map(|entry| entry.poll.clone());
+                        .map(|entry| {
+                            entry.timer = None;
+                            entry.poll.clone()
+                        });
                     if let Some(poll) = poll {
                         state.run(request, serial, &poll);
                     }
                 });
+                if let Some(timer) = timer {
+                    let stale = {
+                        let mut pending = self.pending.borrow_mut();
+                        if let Some(entry) = pending
+                            .get_mut(&request)
+                            .filter(|entry| entry.serial == serial)
+                        {
+                            entry.timer.replace(timer)
+                        } else {
+                            Some(timer)
+                        }
+                    };
+                    if let Some(id) = stale {
+                        cancel_timer(id);
+                    }
+                }
             }
             Step::Done => self.finish(request, serial, text.unwrap_or_default()),
             Step::Fail(code, message) => self.finish(request, serial, envelope(code, message)),
@@ -303,8 +352,9 @@ thread_local! {
     static TIMERS: RefCell<HashMap<usize, Box<dyn FnOnce()>>> = RefCell::default();
 }
 
-/// Runs `f` on this thread's message loop after `ms` milliseconds.
-fn after(ms: u32, f: impl FnOnce() + 'static) {
+/// Runs `f` on this thread's message loop after `ms` milliseconds, returning
+/// the timer id so cancellation can stop it before it fires.
+fn after(ms: u32, f: impl FnOnce() + 'static) -> Option<usize> {
     unsafe extern "system" fn fire(_: windows::Win32::Foundation::HWND, _: u32, id: usize, _: u32) {
         // SAFETY: a thread timer this module set.
         let _ = unsafe { KillTimer(None, id) };
@@ -320,12 +370,65 @@ fn after(ms: u32, f: impl FnOnce() + 'static) {
     let id = unsafe { SetTimer(None, 0, ms, Some(fire)) };
     if id != 0 {
         TIMERS.with(|t| t.borrow_mut().insert(id, Box::new(f)));
+        Some(id)
+    } else {
+        None
     }
+}
+
+/// Cancels a pending one-shot thread timer created by [`after`].
+fn cancel_timer(id: usize) {
+    // SAFETY: a thread timer this module set.
+    let _ = unsafe { KillTimer(None, id) };
+    let _ = TIMERS.try_with(|t| t.borrow_mut().remove(&id));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type RecordedReply = (EventKind, u32, serde_json::Value);
+
+    fn collect_replies() -> (Rc<RefCell<Vec<RecordedReply>>>, Reply) {
+        let replies = Rc::new(RefCell::new(Vec::new()));
+        let sink = replies.clone();
+        let send: Reply = Box::new(move |kind, payload| {
+            let EventPayload::Map(fields) = payload else {
+                panic!("expected map payload");
+            };
+            let id = fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    PayloadValue::Number(n) if *k == "id" => Some(*n as u32),
+                    _ => None,
+                })
+                .expect("missing evaluation request id");
+            let data = fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    PayloadValue::Str(s) if *k == "data" => {
+                        Some(serde_json::from_str::<serde_json::Value>(s).expect("valid envelope"))
+                    }
+                    _ => None,
+                })
+                .expect("missing evaluation data");
+            sink.borrow_mut().push((kind, id, data));
+        });
+        (replies, send)
+    }
+
+    fn insert_pending(evals: &Evaluations, request: u32, serial: u64) {
+        let key = format!("__nsh_evaluation_{request}_{serial}");
+        evals.pending.borrow_mut().insert(
+            request,
+            Pending {
+                serial,
+                poll: script::poll_script(&key),
+                cleanup: script::cleanup_script(&key),
+                timer: None,
+            },
+        );
+    }
 
     #[test]
     fn reads_execute_script_answers() {
@@ -348,5 +451,90 @@ mod tests {
             classify(Some(&big)),
             Step::Fail(codes::QUOTA_EXCEEDED, _)
         ));
+    }
+
+    #[test]
+    fn scripts_disabled_cancels_in_flight_evaluations_with_script_error() {
+        let (replies, send) = collect_replies();
+        let evals = Evaluations::new(send);
+        insert_pending(&evals, 1, 1);
+        insert_pending(&evals, 2, 2);
+
+        evals.scripts_disabled();
+
+        assert!(evals.pending.borrow().is_empty());
+        let mut recorded = replies.borrow().clone();
+        recorded.sort_by_key(|(_, id, _)| *id);
+        assert_eq!(recorded.len(), 2);
+        for (expected_id, (kind, id, data)) in [1u32, 2u32].into_iter().zip(recorded) {
+            assert_eq!(kind, EventKind::WebEvaluation);
+            assert_eq!(id, expected_id);
+            assert_eq!(data["status"], "error");
+            assert_eq!(data["code"], codes::WEBVIEW_SCRIPT);
+            assert_eq!(data["message"], "the page runs no scripts");
+        }
+
+        // A late ExecuteScript callback after scripts were disabled must be ignored.
+        evals.answered(
+            1,
+            1,
+            Some(r#""{\"status\":\"ok\",\"value\":42}""#.to_owned()),
+        );
+        assert_eq!(replies.borrow().len(), 2);
+        assert!(evals.pending.borrow().is_empty());
+
+        // Calling scripts_disabled again when nothing is pending sends no extra replies.
+        evals.scripts_disabled();
+        assert_eq!(replies.borrow().len(), 2);
+    }
+
+    #[test]
+    fn scripts_disabled_cancels_pending_poll_timers_without_leaking() {
+        let (replies, send) = collect_replies();
+        let evals = Evaluations::new(send);
+        insert_pending(&evals, 7, 1);
+
+        // Simulate a pending Promise response that arms a poll timer.
+        evals.answered(7, 1, Some(r#""{\"status\":\"pending\"}""#.to_owned()));
+
+        let timer_id = evals
+            .pending
+            .borrow()
+            .get(&7)
+            .and_then(|entry| entry.timer)
+            .expect("poll step should arm a thread timer");
+        assert!(TIMERS.with(|t| t.borrow().contains_key(&timer_id)));
+
+        evals.scripts_disabled();
+
+        assert!(evals.pending.borrow().is_empty());
+        assert!(
+            !TIMERS.with(|t| t.borrow().contains_key(&timer_id)),
+            "poll timer must be cancelled and removed from TIMERS"
+        );
+        let recorded = replies.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, EventKind::WebEvaluation);
+        assert_eq!(recorded[0].1, 7);
+        assert_eq!(recorded[0].2["status"], "error");
+        assert_eq!(recorded[0].2["code"], codes::WEBVIEW_SCRIPT);
+        assert_eq!(recorded[0].2["message"], "the page runs no scripts");
+    }
+
+    #[test]
+    fn reject_scripts_disabled_replies_with_script_error() {
+        let (replies, send) = collect_replies();
+        let evals = Evaluations::new(send);
+
+        evals.reject_scripts_disabled(3);
+
+        assert!(evals.pending.borrow().is_empty());
+        let recorded = replies.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, EventKind::WebEvaluation);
+        assert_eq!(recorded[0].1, 3);
+        assert_eq!(recorded[0].2["status"], "error");
+        assert_eq!(recorded[0].2["code"], codes::WEBVIEW_SCRIPT);
+        assert_eq!(recorded[0].2["message"], "the page runs no scripts");
     }
 }

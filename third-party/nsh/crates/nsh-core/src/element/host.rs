@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use super::{
-    Accessible, AnyElement, Interactive, IntoReactive,
-    builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
+    Accessible, AnyElement, Interactive, IntoReactive, Reactive,
+    builder::{BoundAttrs, ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
         ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
@@ -69,6 +69,7 @@ crate::static_reactive!(Vec<crate::HeaderItem>: Vec<crate::HeaderItem>);
 crate::static_reactive!(super::header::HeaderItem: super::header::HeaderItem);
 crate::static_reactive!(Vec<super::header::HeaderItem>: Vec<super::header::HeaderItem>);
 crate::static_reactive!(Vec<super::desktop::MenuItem>: Vec<super::desktop::MenuItem>);
+crate::static_reactive!(Option<Vec<super::desktop::MenuItem>>: Vec<super::desktop::MenuItem>);
 crate::static_reactive!(SheetDetent: SheetDetent);
 crate::static_reactive!(Vec<SheetDetent>: Vec<SheetDetent>);
 crate::static_reactive!(KeyboardAppearance: KeyboardAppearance);
@@ -388,6 +389,16 @@ pub fn canvas(painter: impl IntoReactive<Painter>) -> CanvasView {
 
 crate::static_reactive!(Painter: Painter, Drawing);
 
+impl CanvasView {
+    /// Scales a fitted drawing's natural size by the canvas's resolved
+    /// font size (and its enclosing text's font scale) over `base`.
+    #[doc(hidden)]
+    pub fn scale_by_font_size(mut self, base: Points) -> Self {
+        set(&mut self.0, Prop::CanvasFontSize(base));
+        self
+    }
+}
+
 /// An SVG image drawn as authored, in its own colors, as an `<svg>` written
 /// inline in a web page draws: `svg(asset!("logo.svg"))`, a URL, a file or
 /// the markup itself (`svg(ImageSrc::svg_markup(include_str!("logo.svg")))`).
@@ -473,9 +484,21 @@ fn svg_drawing(
                 lease.replace(crate::image::Lease::none());
                 return;
             };
-            if let Some((drawing, held)) = crate::svg::drawings::now(&location) {
+            if let Some((drawing, source_key, held)) =
+                crate::svg::drawings::now_keyed(&location, &context)
+            {
                 shown.set(Some(drawing));
                 lease.replace(held);
+                if let Some(refresh) =
+                    crate::svg::drawings::revalidate(location, context, source_key)
+                {
+                    task.replace(Some(super::spawn(async move {
+                        if let Some((drawing, held)) = refresh.await {
+                            shown.set(Some(drawing));
+                            lease.replace(held);
+                        }
+                    })));
+                }
                 return;
             }
             let load = crate::svg::drawings::load(location, context);
@@ -515,6 +538,8 @@ pub fn shader_effect() -> ShaderView {
 /// drew, `sample_to` what they draw now, `nsh.progress` how far it is.
 /// Without a program it cross-fades ([`ShaderView::fallback`]).
 pub fn shader_transition() -> ShaderView {
+    // The default cross-fade compiles in the core.
+    crate::shader::link_compiler();
     shader_view(Tag::ShaderTransition)
 }
 
@@ -528,6 +553,8 @@ pub fn screen_effect() -> ShaderView {
 /// [`ShaderView::value`] changes, as [`shader_transition`] does for its
 /// children. It takes no space and has no children.
 pub fn screen_transition() -> ShaderView {
+    // The default cross-fade compiles in the core.
+    crate::shader::link_compiler();
     shader_view(Tag::ScreenTransition)
 }
 
@@ -756,8 +783,12 @@ pub fn native(name: &str) -> NativeView {
 impl Input {
     /// The text, when the component controls it (update it from
     /// [`Self::on_change`]).
-    pub fn value(self, text: impl IntoReactive<String>) -> Self {
-        self.bind_prop(text, |text: String| Prop::Value(text))
+    pub fn value(mut self, text: impl IntoReactive<String>) -> Self {
+        match text.into_reactive() {
+            Reactive::Static(text) => set_in(&mut self.0.attrs.props, Prop::Value(text)),
+            Reactive::Bound(text) => self.0.bound_attrs.push(BoundAttrs::Value(text)),
+        }
+        self
     }
 
     /// The first text, when the input keeps its own.
@@ -1278,7 +1309,9 @@ impl NavPage {
         self.bind_prop(pop, |v| Prop::Screen(ScreenProp::PopOnBack(v)))
     }
 
-    /// How the screen enters and leaves.
+    /// How the screen enters and leaves (default
+    /// [`ScreenAnimation::Default`]: the system's transition on mobile, no
+    /// animation on desktop).
     pub fn animation(self, animation: impl IntoReactive<ScreenAnimation>) -> Self {
         self.bind_prop(animation, |a| Prop::Screen(ScreenProp::Animation(a)))
     }
@@ -1684,6 +1717,14 @@ impl Dialog {
         self.bind_prop(close, |v: bool| Prop::Modal(ModalProp::CloseOnSwipe(v)))
     }
 
+    /// Internal (components): it is on its way out, kept mounted while its
+    /// component's own exit motion runs (`nsh-base`'s `Sheet`): the web
+    /// player keeps no history entry for it from then on.
+    #[doc(hidden)]
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |v: bool| Prop::Modal(ModalProp::Closing(v)))
+    }
+
     /// Opening it gives the keyboard focus to its first control (default
     /// true; desktops and the web, TS: `autoFocus`). With `false` no
     /// control in it has the focus until Tab moves it in, so a Return or
@@ -1901,7 +1942,9 @@ impl WebView {
     /// ([`WebResourceRequest::respond`](crate::web_resource::WebResourceRequest::respond)),
     /// now or later and from any thread, and the web engine loads them as
     /// it loads any subresource, with no `data:` URL or script in between
-    /// (iOS and macOS, Linux, Windows). The platform calls `handler` on its main
+    /// (iOS and macOS, Linux, Windows). A page of the scheme that the app
+    /// itself shows (`web_view("app-assets://app/")`, or as a base URL)
+    /// needs no `webview.hosts` entry. The platform calls `handler` on its main
     /// thread, so it returns at once and leaves slow work to a thread of
     /// its own. Several schemes are several calls; one called again
     /// replaces its handler. `scheme` is a letter followed by letters,
@@ -2820,6 +2863,23 @@ impl Painter {
                 rule: FillRule::NonZero,
             },
             CanvasOp::Fill(None, FillRule::NonZero),
+        )
+    }
+
+    /// Fits `view_box` into the canvas's laid-out box ([`ViewPaint::Fit`]),
+    /// centered with its aspect ratio kept, and lays the canvas out at
+    /// `view_box.size` where its style sets no size. Record it before the
+    /// operations drawn in `view_box`'s coordinates.
+    #[doc(hidden)]
+    pub fn fit_view_box(self, view_box: Bounds<Points>) -> Self {
+        self.view_paint(
+            ViewPaint::Fit(crate::canvas::ViewBoxFit {
+                view_box,
+                align: Some((Percentage(0.5), Percentage(0.5))),
+                slice: false,
+                size: view_box.size,
+            }),
+            CanvasOp::Transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(Num::Const)),
         )
     }
 

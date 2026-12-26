@@ -997,7 +997,8 @@ impl Host {
                     &mut output,
                     &Response::RemoteAccessStatus(
                         self.remote_access_status(invite_id, matches!(authority, Authority::Local))
-                            .await,
+                            .await
+                            .map(Box::new),
                     ),
                 )
                 .await

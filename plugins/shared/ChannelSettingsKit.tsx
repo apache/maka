@@ -33,6 +33,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontWeights,
   menuRowHoverStyle,
@@ -149,6 +150,7 @@ export function ChannelAccountActions(props: {
           align="end"
           offset={6}
           margin={8}
+          {...dropdownMotionProps('bottom', 'end')}
           popupStyle={floatingStyle()}
           trigger={
             <Button

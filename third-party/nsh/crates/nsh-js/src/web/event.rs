@@ -79,7 +79,10 @@ impl Object for Target {
 impl Target {
     fn remove(&mut self, kind: &str, callback: Raw, capture: bool) {
         if let Some(i) = self.listeners.iter().position(|l| {
-            l.kind == kind && l.capture == capture && js::same(l.callback.raw(), callback)
+            l.kind == kind
+                && l.capture == capture
+                && !l.callback.is_undefined()
+                && js::same(l.callback.raw(), callback)
         }) {
             let l = self.listeners.remove(i);
             l.removed.set(true);
@@ -403,9 +406,17 @@ native!(
 
 native!(
     fn remove_event_listener(cx, this, args) {
+        drop(target(cx, this)?);
         let kind = js::to_string(cx, args.get(0))?;
+        let callback = args.get(1);
+        if !js::is_nullish(callback) && !js::is_object(callback) {
+            return Err(js::type_error(cx, "the listener is not an object"));
+        }
         let capture = capture_option(cx, args.get(2))?;
-        target(cx, this)?.remove(&kind, args.get(1), capture);
+        if js::is_nullish(callback) {
+            return Ok(V::undefined());
+        }
+        target(cx, this)?.remove(&kind, callback, capture);
         Ok(V::undefined())
     }
 );
@@ -633,12 +644,12 @@ pub(crate) fn abort(cx: Ctx, s: Raw, reason: Raw) -> R<()> {
     };
     let mut dependents = Vec::new();
     for w in weak {
-        let d = js::invoke(cx, w.raw(), "deref", &[])?;
+        let d = super::weak_deref(cx, w.raw())?;
         if js::is_undefined(d.raw()) {
             continue;
         }
         let mut dep = signal(cx, d.raw())?;
-        if !dep.aborted {
+        if dep.dependent && !dep.aborted {
             dep.aborted = true;
             dep.reason = reason.clone_ref();
             drop(dep);
@@ -751,8 +762,6 @@ native!(
             }
         }
         signal(cx, result.raw())?.dependent = true;
-        let g = js::global(cx);
-        let weak_ref = js::get(cx, g.raw(), "WeakRef")?;
         for s in &signals {
             // A dependent signal's sources stand for it.
             let sources = {
@@ -771,7 +780,7 @@ native!(
                 if already {
                     continue;
                 }
-                let weak = js::construct(cx, weak_ref.raw(), &[result.raw()])?;
+                let weak = super::weak_ref(cx, result.raw())?;
                 let stale = {
                     let mut src = signal(cx, source.raw())?;
                     src.dependents.push(weak);
@@ -793,7 +802,7 @@ fn prune(cx: Ctx, s: Raw) -> R<()> {
     let weak = std::mem::take(&mut signal(cx, s)?.dependents);
     let mut alive = Vec::with_capacity(weak.len());
     for w in weak {
-        let d = js::invoke(cx, w.raw(), "deref", &[])?;
+        let d = super::weak_deref(cx, w.raw())?;
         if !js::is_undefined(d.raw()) {
             alive.push(w);
         }

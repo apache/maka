@@ -194,6 +194,7 @@ impl ContextPredicate {
             text,
             tokens,
             at: 0,
+            nesting: 0,
         };
         let predicate = parser.or()?;
         if parser.at != parser.tokens.len() {
@@ -262,10 +263,36 @@ fn tokenize(text: &str) -> Result<Vec<Token>, ActionError> {
     Ok(tokens)
 }
 
+/// How deep `!` and parentheses nest in a predicate: parsing it, evaluating
+/// it and dropping it recurse into each.
+const MAX_NESTING: usize = 64;
+
+/// The longest run of `&&` or `||` kept as a chain, each term one deeper than
+/// the next: a longer one is a balanced tree of them, evaluated in the same
+/// order.
+const MAX_CHAIN: usize = 8;
+
+/// `terms` (at least one) joined by `join`, from the left.
+fn join(
+    mut terms: Vec<ContextPredicate>,
+    join_two: fn(Box<ContextPredicate>, Box<ContextPredicate>) -> ContextPredicate,
+) -> ContextPredicate {
+    let two = |a, b| join_two(Box::new(a), Box::new(b));
+    if terms.len() > MAX_CHAIN {
+        let right = terms.split_off(terms.len() / 2);
+        return two(join(terms, join_two), join(right, join_two));
+    }
+    let mut terms = terms.into_iter();
+    let first = terms.next().expect("a term");
+    terms.fold(first, two)
+}
+
 struct Parser<'a> {
     text: &'a str,
     tokens: Vec<Token>,
     at: usize,
+    /// How many `!` and parentheses it is inside of.
+    nesting: usize,
 }
 
 impl Parser<'_> {
@@ -282,28 +309,43 @@ impl Parser<'_> {
         }
     }
 
-    fn or(&mut self) -> Result<ContextPredicate, ActionError> {
-        let mut left = self.and()?;
-        while self.eat(&Token::Or) {
-            left = ContextPredicate::Or(Box::new(left), Box::new(self.and()?));
+    fn nest(&mut self) -> Result<(), ActionError> {
+        self.nesting += 1;
+        if self.nesting > MAX_NESTING {
+            return Err(ActionError(format!(
+                "a context predicate nests `!` and parentheses at most {MAX_NESTING} deep"
+            )));
         }
-        Ok(left)
+        Ok(())
+    }
+
+    fn or(&mut self) -> Result<ContextPredicate, ActionError> {
+        let mut terms = vec![self.and()?];
+        while self.eat(&Token::Or) {
+            terms.push(self.and()?);
+        }
+        Ok(join(terms, ContextPredicate::Or))
     }
 
     fn and(&mut self) -> Result<ContextPredicate, ActionError> {
-        let mut left = self.unary()?;
+        let mut terms = vec![self.unary()?];
         while self.eat(&Token::And) {
-            left = ContextPredicate::And(Box::new(left), Box::new(self.unary()?));
+            terms.push(self.unary()?);
         }
-        Ok(left)
+        Ok(join(terms, ContextPredicate::And))
     }
 
     fn unary(&mut self) -> Result<ContextPredicate, ActionError> {
         if self.eat(&Token::Not) {
-            return Ok(ContextPredicate::Not(Box::new(self.unary()?)));
+            self.nest()?;
+            let inner = self.unary()?;
+            self.nesting -= 1;
+            return Ok(ContextPredicate::Not(Box::new(inner)));
         }
         if self.eat(&Token::Open) {
+            self.nest()?;
             let inner = self.or()?;
+            self.nesting -= 1;
             if !self.eat(&Token::Close) {
                 return Err(self.error("missing )"));
             }
@@ -531,6 +573,41 @@ mod tests {
         keymap
             .resolve(&key(keys, os), chain)
             .map(|a| a.name().to_owned())
+    }
+
+    /// A predicate is read, evaluated and dropped recursively: how deep it
+    /// nests is limited, how many terms it joins is not, on the stack of a
+    /// small thread too.
+    #[test]
+    fn a_predicate_nests_to_a_depth_and_joins_any_number_of_terms() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let context = KeyContext::new("a");
+                let holds = |text: &str| ContextPredicate::parse(text).unwrap().eval(&context);
+                let parens = |n: usize| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+                assert!(holds(&format!("{}a", "!".repeat(MAX_NESTING))));
+                assert!(holds(&parens(MAX_NESTING)));
+                for deep in [
+                    format!("{}a", "!".repeat(MAX_NESTING + 1)),
+                    format!("{}a", "!".repeat(100_000)),
+                    parens(MAX_NESTING + 1),
+                    parens(100_000),
+                ] {
+                    assert!(ContextPredicate::parse(&deep).is_err());
+                }
+                for n in [1, 7, 8, 9, 100, 20_000] {
+                    assert!(holds(&format!("a{}", " && a".repeat(n))), "{n}");
+                    assert!(!holds(&format!("a{} && b", " && a".repeat(n))), "{n}");
+                    assert!(holds(&format!("b{} || a", " || b".repeat(n))), "{n}");
+                    assert!(!holds(&format!("b{}", " || b".repeat(n))), "{n}");
+                }
+                // Not deeper than the nesting, side by side.
+                assert!(holds(&format!("!b{}", " && !(b)".repeat(1_000))));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

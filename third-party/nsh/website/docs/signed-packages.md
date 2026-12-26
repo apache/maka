@@ -215,7 +215,7 @@ what it needs or not.
 A package is one file: a JSON header (app id, name, version, build, the declared capabilities, the bytecode version,
 the minimum runtime, the [native code it needs](#native-code-a-package-needs), the signing time, the release key's
 certificate and a table of files with their SHA-256), then
-the files, then the release key's Ed25519 signature over everything before it. The files are:
+the files, usually compressed, then the release key's Ed25519 signature. The files are:
 
 - the app's JS source (always),
 - its bytecode, used only when the device's runtime has the same bytecode version (otherwise the source runs, so a
@@ -223,7 +223,10 @@ the files, then the release key's Ed25519 signature over everything before it. T
 - its source map (unless it was published with `--source-map file` or `none`),
 - the assets it imports (images, fonts).
 
-The package's identity, used for revocation, is the SHA-256 of the whole file.
+The signature covers the package's content, not how it is stored, and so does its identity, used for revocation:
+the SHA-256 of the package with its files uncompressed. `nsh verify` prints it. A package that is not compressed (one
+built for older runtimes with a lower [minimum runtime](#which-runtimes-run-a-package), or too small to gain from it) has the SHA-256 of its file as identity; a
+compressed one does not, so revoke packages by what `nsh verify` prints, not by a checksum of the file.
 
 ### Packages from newer versions of NSH
 

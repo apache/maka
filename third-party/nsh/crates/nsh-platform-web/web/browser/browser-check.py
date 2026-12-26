@@ -133,6 +133,24 @@ result.promiseBrand=Menu.popup([]) instanceof Promise;
 result.bufferBrand=Buffer.from('abc') instanceof Uint8Array;
 result.runs++;
 ''')
+        (root / "idle.js").write_text('''import {mount,signal,setTheme,setFontScale} from 'nsh';
+import {Checkbox} from 'nsh/base';
+import {setLocale} from 'nsh/i18n';
+import {element,prop,append,insert} from 'nsh:rt';
+const checked=signal(false);
+const writes={
+  component:()=>checked.set(true),
+  theme:()=>setTheme({cssVars:{light:{primary:'#ff0000'},dark:{primary:'#ff0000'}}}),
+  fontScale:()=>setFontScale(2),
+  locale:()=>setLocale('ar'),
+};
+window.writeLater=name=>setTimeout(writes[name],0);
+mount(()=>{const root=element('view');
+const box=element('view');prop(box,'testID','themed');prop(box,'class','bg-primary');prop(box,'style',{width:20,height:20});append(root,box);
+const text=element('text');prop(text,'testID','text');prop(text,'style',{fontSize:10});insert(text,'text');append(root,text);
+append(root,Checkbox({get checked(){return checked();},accessibilityLabel:'box'}));
+return root;});
+''')
         (root / "scroll.js").write_text('''import {mount,signal} from 'nsh';
 import {element,prop,append,insert} from 'nsh:rt';
 mount(()=>{const root=element('view');const scroll=element('scroll');
@@ -213,6 +231,27 @@ bindProp(picker,'accessibilityValue',()=>picked()?{text:picked()}:undefined);
 control({role:'combobox',accessibilityLabel:'Size',accessibilityValue:{text:'Large'}},'Large');
 control({role:'combobox',accessibilityLabel:'Hinted',accessibilityHint:'Opens a calendar',accessibilityValue:{text:'2026/07/08'}},'Pick another date');
 control({role:'adjustable',accessibilityLabel:'Volume',accessibilityValue:{min:0,max:100,now:40,text:'40 percent'}});
+return root;});
+''')
+        (root / "inputs.js").write_text('''import {mount,signal} from 'nsh';
+import {element,prop,bindProp,append,insert,spread} from 'nsh:rt';
+import {Command} from 'nsh/base';
+mount(()=>{const root=element('view'),label=element('text'),heard=signal(0);
+prop(label,'testID','heard');insert(label,()=>String(heard()));append(root,label);
+const field=(name,first,change)=>{const value=signal(first),input=element('input');
+prop(input,'testID',name);prop(input,'style',{width:200,height:30});bindProp(input,'value',()=>value());
+prop(input,'onChange',e=>{heard.update(n=>n+1);change(value,e.value);});append(root,input);return value;};
+field('digits','',(value,typed)=>value.set(typed.replace(/[^0-9]/g,'')));
+field('short','',(value,typed)=>value.set(typed.slice(0,3)));
+const later=field('later','ok',()=>{});window.answer=()=>later.set('ok');
+const register=(name,change)=>{const value=signal(''),input=element('input');
+spread(input,()=>({testID:name,style:{width:200,height:30},get value(){return value();},get placeholder(){return 'edits: '+heard();},
+onChange:e=>{heard.update(n=>n+1);change(value,e.value);}}));append(root,input);};
+register('code',(value,typed)=>value.set(typed.replace(/[^0-9]/g,'')));
+register('draft',()=>{});
+const query=signal('');
+append(root,Command({testID:'search',items:[],searchStyle:{width:200,height:30},get query(){return query();},
+onQueryChange:e=>{heard.update(n=>n+1);query.set(e.query.replace(/[^0-9]/g,''));}}));
 return root;});
 ''')
         (root / "touch.js").write_text('''import {mount} from 'nsh';
@@ -309,6 +348,38 @@ async def check_platform_props(page):
         "set": ["rgb(0, 255, 0)", "desktop"],
         "web emptied": ["rgba(0, 0, 0, 0)", "desktop"],
     }, seen
+
+
+async def check_idle_writes(page):
+    """What a browser timer writes shows without waiting for input, though the engine has nothing else to do."""
+    # `due`: whether the engine asked to be pumped again.
+    await page.evaluate('''()=>{
+      const schedule=player.schedule;
+      window.due=true;
+      player.schedule=function(delay){window.due=delay>=0;return schedule.call(this,delay);};
+      return player.runModule('./idle.js');
+    }''')
+    await page.locator("[data-testid=themed]").wait_for(state="attached")
+    shown = {
+        "component": "!!document.querySelector('[role=checkbox][aria-checked=true]')",
+        "theme": "getComputedStyle(document.querySelector('[data-testid=themed]')).backgroundColor === 'rgb(255, 0, 0)'",
+        "fontScale": "[...document.querySelectorAll('[data-testid=text], [data-testid=text] *')]"
+                     ".some(el => getComputedStyle(el).fontSize === '20px')",
+        "locale": "document.documentElement.lang === 'ar' || !!document.querySelector('[dir=rtl], [lang=ar]')",
+    }
+    late = []
+    for write, visible in shown.items():
+        await page.wait_for_function("!due && !player.pumpRequested", timeout=20000)
+        assert not await page.evaluate(visible), write
+        await page.evaluate("write => document.querySelector('iframe').contentWindow.writeLater(write)", write)
+        try:
+            await page.wait_for_function(visible, timeout=2000)
+        except TimeoutError:
+            late.append(write)
+            # Input pumps the engine, so the next write starts from an idle one.
+            await page.evaluate("player.requestPump()")
+    assert not late, f"not shown until the next input: {late}"
+    await page.evaluate("player.stop()")
 
 
 async def check_state_styles(page):
@@ -549,6 +620,63 @@ async def check_value_descriptions(page):
             "aria-value*": ["Volume"],
         },
         "Due's node left": False,
+    }, seen
+    assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
+    await page.evaluate("player.stop()")
+
+
+async def check_rejected_typing(page):
+    """An input goes back to the value the app writes, the one it held too: with the edit its handler writes it for,
+    an input method's once it is done composing, and whenever the app writes it for one the handler left. So does the
+    input in a component written in Rust (`search`: a `Command`'s), whose text the app gives as a prop, and one with the
+    props a function gives (`code`), which keeps what the user types while only its other props change (`draft`)."""
+    await page.evaluate("errors.length=0; player.options.onError=e=>errors.push(e); player.runModule('./inputs.js')")
+    field = lambda name: page.locator(f"[data-testid={name}] input")
+    await field("later").wait_for()
+    cdp = await page.context.new_cdp_session(page)
+    seen, heard = {}, 0
+
+    async def shown(name):
+        # What an edit's handler changes shows together: its answer has reached the field once its count shows.
+        nonlocal heard
+        label = "Number(document.querySelector('[data-testid=heard]').textContent)"
+        await page.wait_for_function(f"n => {label} > n", arg=heard)
+        heard = await page.evaluate(label)
+        return await field(name).input_value()
+
+    typing = {"digits": "12a3", "short": "abcd", "search": "12a3", "code": "12a3", "draft": "abc", "later": "x"}
+    for name, keys in typing.items():
+        await field(name).click()
+        seen[name] = []
+        for key in keys:
+            await page.keyboard.press(key)
+            seen[name].append(await shown(name))
+
+    await field("digits").click()
+    seen["composing"] = []
+    for text in ["n", "ni"]:
+        await cdp.send("Input.imeSetComposition", {"text": text, "selectionStart": len(text), "selectionEnd": len(text)})
+        seen["composing"].append(await shown("digits"))
+    await cdp.send("Input.insertText", {"text": "\u4f60"})
+    seen["composed"] = await shown("digits")
+
+    # Nothing else changes with this write. Without the fix the text stays: the assertion below says so.
+    await page.evaluate("document.querySelector('iframe').contentWindow.answer()")
+    try:
+        await page.wait_for_function("document.querySelector('[data-testid=later] input').value === 'ok'", timeout=3000)
+    except TimeoutError:
+        pass
+    seen["answered"] = await field("later").input_value()
+    assert seen == {
+        "digits": ["1", "12", "12", "123"],
+        "short": ["a", "ab", "abc", "abc"],
+        "search": ["1", "12", "12", "123"],
+        "code": ["1", "12", "12", "123"],
+        "draft": ["a", "ab", "abc"],
+        "later": ["okx"],
+        "composing": ["123n", "123ni"],
+        "composed": "123",
+        "answered": "ok",
     }, seen
     assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
     await page.evaluate("player.stop()")
@@ -1175,6 +1303,7 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                     if suite in ("all", "interaction"):
                         cases += [(name, test, ()) for name, test in [
                             ("platform-props", check_platform_props),
+                            ("idle-writes", check_idle_writes),
                             ("pointer-styles", check_state_styles),
                             ("slop-hover", check_slop_hover),
                             ("touch-pointer-fields", check_touch_pointer_fields),
@@ -1184,6 +1313,7 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                             ("tooltip", check_tooltip_function),
                             ("scroll-content", check_scroll_content),
                             ("value-descriptions", check_value_descriptions),
+                            ("rejected-typing", check_rejected_typing),
                         ]]
                     passed = [await run_case(browser, url, directory, *case) for case in cases]
                     summary.update(passed=sum(passed), total=len(passed), status="passed" if all(passed) else "failed")

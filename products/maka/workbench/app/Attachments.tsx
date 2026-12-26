@@ -41,7 +41,10 @@ import type {
   AgentHistoryAttachment,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { BotTranscriptMessage } from './botTranscript';
-import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import type {
+  ComposerAttachments,
+  ComposerUploadRow,
+} from '../../../../packages/plugin-sdk/src/composer-view.js';
 
 export type AttachmentFilePreview = {
   readonly sessionId: string;
@@ -72,6 +75,8 @@ import { Icon } from './Icon';
 import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
 import { openMediaInStage, type MediaPreview } from './viewers/MediaViewer';
+import { desktopLeaseHost, openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
+import { offersSystemPermissions } from './systemPermissionsCore';
 
 const image = (mime?: string, kind?: string) =>
   ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp', 'image/avif'].includes(
@@ -510,6 +515,8 @@ export function DraftAttachments(props: {
   const pickerFocused = signal(false);
   const isWeb = platform.os === 'web';
   const isTerminal = platform.idiom === 'terminal';
+  const offersPermissions = (row: ComposerUploadRow) =>
+    offersSystemPermissions(row, platform, desktopLeaseHost.canOpenSystemPermissions());
   const hasFooter = () =>
     owner.rows().length > 0 || Boolean(owner.notice()) || Boolean(owner.error());
   return (
@@ -778,11 +785,22 @@ export function DraftAttachments(props: {
                       { userSelect: 'text' },
                     ]}
                   >
-                    {row().error!}
+                    {offersPermissions(row()) ? tr('permissionSettings.fileDenied') : row().error!}
                   </Text>
                 </If>
                 <If when={row().kind === 'failed'}>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    <If when={offersPermissions(row())}>
+                      <Button
+                        accessibilityLabel={tr('desktopLeases.openSystemPermissions')}
+                        onPress={openDesktopLeaseSystemPermissions}
+                        style={controlStyle()}
+                      >
+                        <Text style={{ color: C.text }}>
+                          {tr('desktopLeases.openSystemPermissions')}
+                        </Text>
+                      </Button>
+                    </If>
                     <Button
                       accessibilityLabel={tr('Remove failed attachment {name}', {
                         name: row().name,

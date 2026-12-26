@@ -45,7 +45,10 @@ pub(crate) fn app(dir: &Path, root: Option<Root>) -> io::Result<App> {
     if bundle.is_file() {
         // SAFETY: the bytecode is a resource of this app's own package, which `nsh package`
         // compiled for this runtime.
-        return Ok(App::from(unsafe { Bundle::read_trusted(&bundle) }?));
+        let mut bundle = unsafe { Bundle::read_trusted(&bundle) }?;
+        // The app runs the programs its package ships.
+        bundle.system_paths.installed_assets = Some(dir.join("assets"));
+        return Ok(App::from(bundle));
     }
     root.map(App::Rust).ok_or_else(|| {
         io::Error::other(format!(

@@ -1,10 +1,8 @@
 // What text fields look like, shared by the gallery's form and control demos
 // and the website's (through `demo.ts`): a recessed well on the field color,
-// a stronger edge under the pointer, and one focus look for every field,
-// a 2-point accent edge fading in while the field, or a view in it, has the
-// keys. The edges are classes: the states' order puts `hover:` above
-// `focus-within:`, which only a class can turn around (`hover:focus-within:`),
-// and the border takes the accent with the outline, which not every platform
+// an edge that stays as it is under the pointer, and one focus look for every
+// field, a 2-point accent edge fading in while the field, or a view in it, has
+// the keys. The border takes the accent with the outline, which not every platform
 // draws over the border.
 import type { InputStyle, ViewStyle } from "nsh";
 import { platform, Text } from "nsh";
@@ -50,10 +48,6 @@ export interface FieldLookOptions {
 interface EdgeOptions {
   /** The edge at rest: a border color class (`border-input`). */
   rest: string;
-  /** The edge under the pointer (`border-faint`), none for a field that takes no hover. */
-  hover?: string;
-  /** The variant the hover takes (`hover`, `enabled:hover`). */
-  hoverVariant?: string;
   /** The focus tone: the accent, or the danger tone while invalid. */
   invalid?: boolean;
   /**
@@ -64,18 +58,17 @@ interface EdgeOptions {
 }
 
 /**
- * A well's edge as classes: at rest, stronger under the pointer, and while
- * it (or a view in it) has the keys a 2-point edge in the accent, the
- * border and the outline together, hovered or not; in the terminal the
- * border is the field's line, so it takes the accent alone.
+ * A well's edge as classes: at rest, the same under the pointer (a field
+ * that changes as the pointer passes looks unsteady), and while it (or a
+ * view in it) has the keys a 2-point edge in the accent, the border and the
+ * outline together; in the terminal the border is the field's line, so it
+ * takes the accent alone.
  */
 export function edgeClass(o: EdgeOptions): string {
   const tone = o.invalid ? "destructive" : "brand";
   const focus = o.focus ?? "focus-within";
-  const hover = o.hoverVariant ?? "hover";
   return [
     o.rest,
-    o.hover ? `${hover}:${o.hover} ${hover}:${focus}:border-${tone}` : "",
     `${focus}:border-${tone}`,
     terminal ? "" : `outline-2 -outline-offset-1 outline-${tone}/0 ${focus}:outline-${tone}`,
     "transition-colors duration-150 motion-reduce:transition-none",
@@ -88,9 +81,8 @@ export function edgeClass(o: EdgeOptions): string {
  * A field's fill and edge (after gpui-kit's `input_background` / `input_style`):
  * the window background in light, a translucent tint of the input border in dark
  * (`dark:bg-input/30`), and a muted fill while disabled (`bg-input/80`, dimmed to
- * 50% by `disabledStyle`), framed by a 1-point `border-input` edge that strengthens
- * under the pointer, takes the danger tone while invalid, and stays quiet
- * (`border-line`, no hover) while read-only or disabled. The terminal keeps
+ * 50% by `disabledStyle`), framed by a 1-point `border-input` edge that takes
+ * the danger tone while invalid, and is quieter (`border-line`) while read-only or disabled. The terminal keeps
  * `bg-field` and its line.
  */
 function fieldEdge(o: FieldLookOptions | undefined): string {
@@ -99,11 +91,11 @@ function fieldEdge(o: FieldLookOptions | undefined): string {
   const flat = !!read(o?.readonly) || disabled;
   if (terminal) {
     if (invalid) return edgeClass({ rest: "border-destructive", invalid });
-    return flat ? edgeClass({ rest: "border-line" }) : edgeClass({ rest: "border-input", hover: "border-faint" });
+    return flat ? edgeClass({ rest: "border-line" }) : edgeClass({ rest: "border-input" });
   }
   const fill = disabled ? "bg-input/80" : "bg-background dark:bg-input/30 disabled:bg-input/80";
   if (invalid) return `${fill} ${edgeClass({ rest: "border-destructive", invalid })}`;
-  return `${fill} ${flat ? edgeClass({ rest: "border-line" }) : edgeClass({ rest: "border-input", hover: "border-faint" })}`;
+  return `${fill} ${flat ? edgeClass({ rest: "border-line" }) : edgeClass({ rest: "border-input" })}`;
 }
 
 function frame(o: FieldLookOptions | undefined): ViewStyle {
@@ -211,7 +203,7 @@ const press = terminal
 export const numberInputClasses = {
   frame: terminal
     ? "h-4 flex-row items-stretch bg-field pl-2 disabled:opacity-50"
-    : [pointer ? "h-8 rounded-[7px]" : "h-11 rounded-lg", "flex-row items-stretch overflow-hidden border bg-background dark:bg-input/30 disabled:bg-input/80", edgeClass({ rest: "border-input", hover: "border-faint", hoverVariant: "enabled:hover" })].join(" "),
+    : [pointer ? "h-8 rounded-[7px]" : "h-11 rounded-lg", "flex-row items-stretch overflow-hidden border bg-background dark:bg-input/30 disabled:bg-input/80", edgeClass({ rest: "border-input" })].join(" "),
   press,
   stepBefore: (w: string) => `${w} ${press} border-r border-line`,
   stepAfter: (w: string) => `${w} ${press} border-l border-line`,
@@ -282,7 +274,7 @@ export function numberInputSteps(kind: "split" | "pair", w: string, icon: number
  * calendar's popup, so in dark it is shadcn's input there (`bg-input/30`, a shade over the popup) rather than the
  * field color, which is the page's and would read as a hole.
  */
-export const timeFieldClass = [pointer ? "h-8 rounded-[7px] px-2" : "h-11 rounded-lg px-3", terminal ? "items-center border bg-field" : "items-center border bg-background dark:bg-input/30 disabled:bg-input/80", edgeClass({ rest: "border-input", hover: "border-faint", hoverVariant: "enabled:hover" })].join(" ");
+export const timeFieldClass = [pointer ? "h-8 rounded-[7px] px-2" : "h-11 rounded-lg px-3", terminal ? "items-center border bg-field" : "items-center border bg-background dark:bg-input/30 disabled:bg-input/80", edgeClass({ rest: "border-input" })].join(" ");
 
 /** The cells of a code of six: 36 × 44 with a pointer, 44 × 52 on a touch screen. */
 export const otpCells = pointer ? "w-9 h-11 text-lg" : "w-11 h-13 text-xl";
@@ -296,7 +288,7 @@ export interface OtpCellOptions {
 }
 
 /**
- * A one-time code's cells (spread on `OtpInput`): wells that a digit (a
+ * A one-time code's cells (spread on `OtpInput`): wells with the fields' edge that a digit (a
  * bullet too) lifts out of (`data-filled:`), the cell taking the next digit
  * edged in the accent while the code has the keys (the fields' focus edge),
  * a verdict's tone over all of them, every change fading; the caret a
@@ -308,7 +300,7 @@ export function otpCellLook(o?: OtpCellOptions) {
   return {
     cellClass: terminal
       ? "w-10 h-12 items-center justify-center border border-line font-semibold text-foreground focus:border-brand disabled:opacity-50"
-      : `${cells} items-center justify-center rounded-lg border border-line bg-inset font-semibold text-foreground data-filled:border-input data-filled:bg-card data-filled:focus:border-brand disabled:opacity-50 ${edgeClass({ rest: "", focus: "focus" })}`,
+      : `${cells} items-center justify-center rounded-lg border border-input bg-inset font-semibold text-foreground data-filled:border-faint data-filled:bg-card data-filled:focus:border-brand disabled:opacity-50 ${edgeClass({ rest: "", focus: "focus" })}`,
     get cellStyle(): ViewStyle {
       const tone = read(o?.tone);
       if (terminal) return tone ? { borderColor: toneColor(tone) } : {};
