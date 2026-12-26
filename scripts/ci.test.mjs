@@ -1774,3 +1774,143 @@ test('an iOS app-only change runs the TypeScript contracts suite', () => {
     assert.ok(plan.suites.contracts, input);
   }
 });
+
+test('Android APK workflow narrows pull_request paths to Android-dependent crates and gates protected signing', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/android-apk.yml'), 'utf8');
+  const push = workflow.split('  push:\n')[1].split('\n  pull_request:\n')[0];
+  const pr = workflow.split('  pull_request:\n')[1].split('\npermissions:')[0];
+  assert.match(push, /^    branches: \[main\]\n    paths:\n/);
+  assert.match(pr, /^    branches: \[main\]\n    paths:\n/);
+  const pushInputs = parseYamlEventPaths(workflow, 'push');
+  const prInputs = parseYamlEventPaths(workflow, 'pull_request');
+  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g)) {
+    assert.ok(pushInputs.includes(`${action}/action.yml`), `push: ${action}`);
+    assert.ok(prInputs.includes(`${action}/action.yml`), `pull_request: ${action}`);
+  }
+  for (const input of [
+    'products/maka/mobile-core/**',
+    'products/maka/android-shell/**',
+    'platform/operation-id/**',
+    'platform/plugin-core/**',
+    'platform/remote-*/**',
+    'plugins/shared/MirrorBrowser.tsx',
+    'plugins/shared/ServerEnrollmentForm.tsx',
+    'plugins/shared/makaServer.ts',
+    'products/maka/workbench/app/botChoicesCore.ts',
+    'products/maka/workbench/app/queueOrder.ts',
+    'products/maka/workbench/app/roomSpacesCore.ts',
+    'products/maka/workbench/app/workerProgress.ts',
+    'scripts/rust/package-android.mjs',
+    'scripts/rust/package-android.test.mjs',
+    '.github/workflows/android-apk.yml',
+  ]) {
+    assert.ok(pushInputs.includes(input), `push: ${input}`);
+    assert.ok(prInputs.includes(input), `pull_request: ${input}`);
+  }
+  for (const androidNsh of [
+    'third-party/nsh/crates/nsh-base/**',
+    'third-party/nsh/crates/nsh-core/**',
+    'third-party/nsh/crates/nsh-engine/**',
+    'third-party/nsh/crates/nsh-macros/**',
+    'third-party/nsh/crates/nsh-platform-android/**',
+    'packages/plugin-sdk/src/index.ts',
+    'packages/plugin-sdk/src/message-prediction.ts',
+    'packages/plugin-sdk/src/composer-view.ts',
+    'packages/plugin-sdk/src/generated/runtime.ts',
+    'packages/plugin-sdk/src/generated/methods.ts',
+  ]) {
+    assert.ok(prInputs.includes(androidNsh), `pull_request should keep ${androidNsh}`);
+  }
+  for (const appleOnly of [
+    'third-party/nsh/crates/nsh-platform-apple/**',
+    'third-party/nsh/crates/nsh-platform-ios/**',
+    'products/maka/ios-shell/**',
+  ]) {
+    assert.equal(prInputs.includes(appleOnly), false, `pull_request should omit ${appleOnly}`);
+  }
+  for (const mainOnly of [
+    'Cargo.toml',
+    'Cargo.lock',
+    'package.json',
+    'package-lock.json',
+    'scripts/ci.mjs',
+    'scripts/ci/**',
+    'packages/plugin-sdk/**',
+    'third-party/nsh/**',
+  ]) {
+    assert.ok(pushInputs.includes(mainOnly), `push should keep ${mainOnly}`);
+    assert.equal(prInputs.includes(mainOnly), false, `pull_request should omit ${mainOnly}`);
+  }
+  assert.match(workflow, /runs-on: ubuntu-latest/);
+  assert.match(workflow, /apt-get install -y clang libclang-dev llvm-dev/);
+  assert.match(workflow, /LIBCLANG_PATH=\$\(\/usr\/bin\/llvm-config --libdir\)/);
+  assert.match(
+    workflow,
+    /if: github\.event_name == 'workflow_dispatch' && inputs\.sign && github\.ref == 'refs\/heads\/main' && github\.ref_protected/,
+  );
+  assert.match(workflow, /environment: android-release/);
+  const asfYaml = readFileSync(join(root, '.asf.yaml'), 'utf8');
+  const androidReleaseEnv = asfYaml.split('    android-release:\n')[1]?.split('\n    nightly:')[0];
+  assert.ok(androidReleaseEnv, '.asf.yaml should declare protected android-release environment');
+  assert.match(androidReleaseEnv, /prevent_self_review: true/);
+  assert.match(androidReleaseEnv, /- name: main\n\s+type: branch/);
+  assert.doesNotMatch(workflow, /--ks-pass|--key-pass/);
+  assert.match(workflow, /- name: Remove Android signing material\n\s+if: always\(\)/);
+  for (const [, uses] of workflow.matchAll(/uses:\s+([^\s]+)/g)) {
+    assert.ok(
+      uses.startsWith('actions/') || uses.startsWith('./.github/actions/'),
+      `unexpected third-party action in android-apk.yml: ${uses}`,
+    );
+  }
+});
+
+test('Nightly keeps Android unsigned and release isolates Android signing with unsigned fallback', () => {
+  const buildArtifacts = readFileSync(
+    join(root, '.github/workflows/build-release-artifacts.yml'),
+    'utf8',
+  );
+  const nightly = readFileSync(join(root, '.github/workflows/nightly.yml'), 'utf8');
+  const release = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+
+  const androidBuildJob = buildArtifacts
+    .split('  build-android:\n')[1]
+    ?.split('\n  compat-gate:')[0];
+  assert.ok(androidBuildJob, 'build-release-artifacts.yml should define build-android');
+  assert.match(androidBuildJob, /runs-on: ubuntu-latest/);
+  assert.match(androidBuildJob, /apt-get install -y clang libclang-dev llvm-dev/);
+  assert.match(androidBuildJob, /LIBCLANG_PATH=\$\(\/usr\/bin\/llvm-config --libdir\)/);
+  assert.match(androidBuildJob, /--profile release/);
+  assert.match(androidBuildJob, /--unsigned/);
+  assert.match(androidBuildJob, /Maka-nightly-android-arm64-unsigned\.apk/);
+  assert.match(androidBuildJob, /Maka-\$\{VERSION\}-android-arm64-unsigned\.apk/);
+  assert.match(androidBuildJob, /name: \$\{\{ inputs\.channel \}\}-pkg-android-arm64/);
+  assert.doesNotMatch(androidBuildJob, /secrets\./);
+
+  const requiredSecrets = [
+    'ANDROID_KEYSTORE_BASE64',
+    'ANDROID_KEYSTORE_PASSWORD',
+    'ANDROID_KEY_ALIAS',
+    'ANDROID_KEY_PASSWORD',
+  ];
+  for (const secret of requiredSecrets) {
+    assert.doesNotMatch(
+      nightly,
+      new RegExp(secret),
+      `nightly.yml must not reference Android signing secret ${secret}`,
+    );
+    assert.match(
+      release,
+      new RegExp(`${secret}: \\$\\{\\{ secrets\\.${secret} \\}\\}`),
+      `release.yml should pass ${secret} via env`,
+    );
+  }
+  assert.doesNotMatch(nightly, /--sign-apk|--allow-debug-signing/);
+  assert.match(release, /--sign-apk/);
+  assert.doesNotMatch(release, /--ks-pass|--key-pass|--allow-debug-signing/);
+  assert.match(
+    release,
+    /::notice::Android signing secrets not configured in release environment; publishing unsigned Android APK/,
+  );
+  assert.match(release, /rm -f "\$unsigned_apk"/);
+  assert.match(release, /- name: Remove Android signing material\n\s+if: always\(\)/);
+});

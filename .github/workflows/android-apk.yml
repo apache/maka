@@ -1,0 +1,386 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Rust build profile
+        type: choice
+        options: [release, dev]
+        default: release
+      sign:
+        description: Sign the release APK on protected main (android-release approval)
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "products/maka/mobile-core/**"
+      - "products/maka/android-shell/**"
+      - "plugins/agent/conversations/navigationTriggers.ts"
+      - "plugins/agent/composer/ui/composerCompletionSyntax.ts"
+      - "products/maka/workbench/app/agentLoader.ts"
+      - "products/maka/workbench/app/botChoicesCore.ts"
+      - "products/maka/workbench/app/botTranscriptCore.ts"
+      - "products/maka/workbench/app/botWorkerStatus.ts"
+      - "products/maka/workbench/app/composerCommands.ts"
+      - "products/maka/workbench/app/composerUsageSummary.ts"
+      - "products/maka/workbench/app/duration.ts"
+      - "products/maka/workbench/app/history.ts"
+      - "products/maka/workbench/app/messageExportSelectionCore.ts"
+      - "products/maka/workbench/app/messageTimeCore.ts"
+      - "products/maka/workbench/app/promptHistory.ts"
+      - "products/maka/workbench/app/promptTemplatesCore.ts"
+      - "products/maka/workbench/app/queueOrder.ts"
+      - "products/maka/workbench/app/roomMessage.ts"
+      - "products/maka/workbench/app/roomSpacesCore.ts"
+      - "products/maka/workbench/app/scopedRoots.ts"
+      - "products/maka/workbench/app/skillMessageCore.ts"
+      - "products/maka/workbench/app/skillTokenText.ts"
+      - "products/maka/workbench/app/streamPacing.ts"
+      - "products/maka/workbench/app/timelineMarksCore.ts"
+      - "products/maka/workbench/app/usageLimitsPresentation.ts"
+      - "products/maka/workbench/app/usageLimitsReading.ts"
+      - "products/maka/workbench/app/workerProgress.ts"
+      - "plugins/shared/MirrorBrowser.tsx"
+      - "plugins/shared/ServerEnrollmentForm.tsx"
+      - "plugins/shared/makaServer.ts"
+      - "plugins/shared/userMessagePreview.ts"
+      - "platform/operation-id/**"
+      - "platform/plugin-core/**"
+      - "platform/remote-*/**"
+      - "third-party/nsh/**"
+      - "third-party/nsh-system-controls/**"
+      - "third-party/reqwest/**"
+      - "third-party/image-webp/**"
+      - "tools/ui-build/**"
+      - "packages/plugin-sdk/**"
+      - "locales.manifest.json"
+      - "scripts/i18n/**"
+      - "assets/logo.png"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "LICENSE"
+      - "NOTICE"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/ci.mjs"
+      - "scripts/ci/**"
+      - "scripts/rust/cargo.mjs"
+      - "scripts/rust/package-android.mjs"
+      - "scripts/rust/package-android.test.mjs"
+      - ".github/actions/setup-forge/action.yml"
+      - ".github/workflows/android-apk.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "products/maka/mobile-core/**"
+      - "products/maka/android-shell/**"
+      - "plugins/agent/conversations/navigationTriggers.ts"
+      - "plugins/agent/composer/ui/composerCompletionSyntax.ts"
+      - "products/maka/workbench/app/agentLoader.ts"
+      - "products/maka/workbench/app/botChoicesCore.ts"
+      - "products/maka/workbench/app/botTranscriptCore.ts"
+      - "products/maka/workbench/app/botWorkerStatus.ts"
+      - "products/maka/workbench/app/composerCommands.ts"
+      - "products/maka/workbench/app/composerUsageSummary.ts"
+      - "products/maka/workbench/app/duration.ts"
+      - "products/maka/workbench/app/history.ts"
+      - "products/maka/workbench/app/messageExportSelectionCore.ts"
+      - "products/maka/workbench/app/messageTimeCore.ts"
+      - "products/maka/workbench/app/promptHistory.ts"
+      - "products/maka/workbench/app/promptTemplatesCore.ts"
+      - "products/maka/workbench/app/queueOrder.ts"
+      - "products/maka/workbench/app/roomMessage.ts"
+      - "products/maka/workbench/app/roomSpacesCore.ts"
+      - "products/maka/workbench/app/scopedRoots.ts"
+      - "products/maka/workbench/app/skillMessageCore.ts"
+      - "products/maka/workbench/app/skillTokenText.ts"
+      - "products/maka/workbench/app/streamPacing.ts"
+      - "products/maka/workbench/app/timelineMarksCore.ts"
+      - "products/maka/workbench/app/usageLimitsPresentation.ts"
+      - "products/maka/workbench/app/usageLimitsReading.ts"
+      - "products/maka/workbench/app/workerProgress.ts"
+      - "plugins/shared/MirrorBrowser.tsx"
+      - "plugins/shared/ServerEnrollmentForm.tsx"
+      - "plugins/shared/makaServer.ts"
+      - "plugins/shared/userMessagePreview.ts"
+      - "platform/operation-id/**"
+      - "platform/plugin-core/**"
+      - "platform/remote-*/**"
+      - "third-party/nsh/crates/nsh-base/**"
+      - "third-party/nsh/crates/nsh-bundler/**"
+      - "third-party/nsh/crates/nsh-core/**"
+      - "third-party/nsh/crates/nsh-engine/**"
+      - "third-party/nsh/crates/nsh-extra/**"
+      - "third-party/nsh/crates/nsh-gpu/**"
+      - "third-party/nsh/crates/nsh-i18n/**"
+      - "third-party/nsh/crates/nsh-js/**"
+      - "third-party/nsh/crates/nsh-macros/**"
+      - "third-party/nsh/crates/nsh-package/**"
+      - "third-party/nsh/crates/nsh-platform-android/**"
+      - "third-party/nsh/crates/nsh-updater/**"
+      - "third-party/nsh-system-controls/**"
+      - "third-party/reqwest/**"
+      - "third-party/image-webp/**"
+      - "tools/ui-build/**"
+      - "packages/plugin-sdk/src/index.ts"
+      - "packages/plugin-sdk/src/message-prediction.ts"
+      - "packages/plugin-sdk/src/composer-view.ts"
+      - "packages/plugin-sdk/src/generated/runtime.ts"
+      - "packages/plugin-sdk/src/generated/methods.ts"
+      - "locales.manifest.json"
+      - "scripts/i18n/**"
+      - "assets/logo.png"
+      - "scripts/rust/package-android.mjs"
+      - "scripts/rust/package-android.test.mjs"
+      - ".github/actions/setup-forge/action.yml"
+      - ".github/workflows/android-apk.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  apk:
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install JavaScript build dependencies
+        run: npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+
+      - uses: ./.github/actions/setup-forge
+        with:
+          targets: aarch64-linux-android
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: android-apk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-apk-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install bindgen libclang dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev llvm-dev
+          echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
+
+      - name: Verify Android SDK, NDK 27, and JDK 17
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$sdk_root" ]]; then
+            echo "::error::Android SDK not found at $sdk_root"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          missing=()
+          [[ -f "$sdk_root/platforms/android-35/android.jar" ]] || missing+=("platforms;android-35")
+          [[ -x "$sdk_root/build-tools/35.0.1/apksigner" ]] || missing+=("build-tools;35.0.1")
+
+          ndk_dir=""
+          if [[ -n "${ANDROID_NDK_HOME:-}" && "$(basename "$ANDROID_NDK_HOME")" == 27.* && -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64" ]]; then
+            ndk_dir="$ANDROID_NDK_HOME"
+          else
+            ndk_dir="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d -name '27.*' 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -z "$ndk_dir" ]]; then
+            missing+=("ndk;27.3.13750724")
+          fi
+
+          if (( ${#missing[@]} > 0 )); then
+            if [[ ! -x "$sdkmanager" ]]; then
+              echo "::error::Missing Android SDK components (${missing[*]}) and sdkmanager not found at $sdkmanager"
+              exit 1
+            fi
+            (set +o pipefail; yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null)
+            "$sdkmanager" --sdk_root="$sdk_root" "${missing[@]}"
+            if [[ -z "$ndk_dir" ]]; then
+              ndk_dir="$sdk_root/ndk/27.3.13750724"
+            fi
+          fi
+
+          echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS_DIR=$sdk_root/build-tools/35.0.1" >> "$GITHUB_ENV"
+          if [[ -n "${JAVA_HOME_17_X64:-}" && -x "$JAVA_HOME_17_X64/bin/javac" ]]; then
+            echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          fi
+          echo "Using ANDROID_HOME=$sdk_root ANDROID_NDK_HOME=$ndk_dir build-tools=35.0.1"
+
+      - name: Validate i18n, mobile-core, and Android packaging tests
+        run: |
+          node scripts/i18n/check.mjs
+          node --test scripts/rust/package-android.test.mjs products/maka/mobile-core/tests/*.test.ts
+
+      - name: Build and verify ARM64 APK
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PROFILE: ${{ inputs.profile }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            profile="dev"
+          else
+            profile="${INPUT_PROFILE:-release}"
+          fi
+          pkg_args=(
+            scripts/rust/package-android.mjs
+            --profile "$profile"
+            --version-code "$BUILD_NUMBER"
+            --out dist/android
+          )
+          if [[ "$profile" == "release" ]]; then
+            pkg_args+=(--unsigned)
+          fi
+          node "${pkg_args[@]}"
+
+          cd dist/android
+          sha256sum -c Maka-android-arm64-v8a.apk.sha256
+          unzip -Z1 Maka-android-arm64-v8a.apk > "$RUNNER_TEMP/maka-android-entries"
+          for required in \
+            AndroidManifest.xml \
+            classes.dex \
+            lib/arm64-v8a/libnsh.so \
+            assets/LICENSE \
+            assets/NOTICE \
+            assets/katex.LICENSE.txt; do
+            grep -Fx "$required" "$RUNNER_TEMP/maka-android-entries"
+          done
+          "$ANDROID_BUILD_TOOLS_DIR/zipalign" -c -P 16 4 Maka-android-arm64-v8a.apk
+          if [[ "$profile" != "release" ]]; then
+            "$ANDROID_BUILD_TOOLS_DIR/apksigner" verify --verbose Maka-android-arm64-v8a.apk
+          fi
+
+      - uses: actions/upload-artifact@v7
+        id: upload
+        with:
+          name: Maka-android-arm64-v8a-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            dist/android/Maka-android-arm64-v8a.apk
+            dist/android/Maka-android-arm64-v8a.apk.sha256
+
+  sign:
+    needs: apk
+    if: github.event_name == 'workflow_dispatch' && inputs.sign && github.ref == 'refs/heads/main' && github.ref_protected
+    environment: android-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.apk.outputs.artifact-id }}
+          path: unsigned
+
+      - name: Verify Android signing inputs and build-tools
+        env:
+          INPUT_PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          profile="${INPUT_PROFILE:-release}"
+          if [[ "$profile" != "release" ]]; then
+            echo "::error::Refusing to sign a dev/debuggable APK with release credentials."
+            exit 1
+          fi
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -x "$sdk_root/build-tools/35.0.1/apksigner" ]]; then
+            sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+            (set +o pipefail; yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null)
+            "$sdkmanager" --sdk_root="$sdk_root" "build-tools;35.0.1"
+          fi
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS_DIR=$sdk_root/build-tools/35.0.1" >> "$GITHUB_ENV"
+          (cd unsigned && sha256sum -c Maka-android-arm64-v8a.apk.sha256)
+
+      - name: Sign the already-built APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$ANDROID_KEYSTORE_PASSWORD" || -z "$ANDROID_KEY_ALIAS" || -z "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "::error::Android signing requires all four secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD."
+            exit 1
+          fi
+          umask 077
+          signing=$(mktemp -d "$RUNNER_TEMP/maka-android-signing.XXXXXX")
+          echo "MAKA_ANDROID_SIGNING_DIR=$signing" >> "$GITHUB_ENV"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$signing/release.keystore"
+          umask 022
+          ANDROID_KEYSTORE_PATH="$signing/release.keystore" \
+            node scripts/rust/package-android.mjs \
+              --sign-apk unsigned/Maka-android-arm64-v8a.apk \
+              --out dist/signed-android
+          cd dist/signed-android
+          sha256sum -c Maka-android-arm64-v8a.apk.sha256
+
+      - name: Remove Android signing material
+        if: always()
+        run: |
+          if [[ -n "${MAKA_ANDROID_SIGNING_DIR:-}" ]]; then
+            rm -rf "$MAKA_ANDROID_SIGNING_DIR"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Maka-android-arm64-v8a-signed-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            dist/signed-android/Maka-android-arm64-v8a.apk
+            dist/signed-android/Maka-android-arm64-v8a.apk.sha256

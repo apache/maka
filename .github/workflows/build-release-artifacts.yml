@@ -199,6 +199,132 @@ jobs:
           staged_v8_artifact: ${{ inputs.v8_linux_arm64_pinned != 'true' && 'v8-linux-arm64-staged' || '' }}
           save_v8_cache: "false"
 
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install JavaScript build dependencies
+        run: npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+
+      - uses: ./.github/actions/setup-forge
+        with:
+          targets: aarch64-linux-android
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: android-apk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-apk-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install bindgen libclang dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev llvm-dev
+          echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
+
+      - name: Verify Android SDK, NDK 27, and JDK 17
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$sdk_root" ]]; then
+            echo "::error::Android SDK not found at $sdk_root"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          missing=()
+          [[ -f "$sdk_root/platforms/android-35/android.jar" ]] || missing+=("platforms;android-35")
+          [[ -x "$sdk_root/build-tools/35.0.1/apksigner" ]] || missing+=("build-tools;35.0.1")
+
+          ndk_dir=""
+          if [[ -n "${ANDROID_NDK_HOME:-}" && "$(basename "$ANDROID_NDK_HOME")" == 27.* && -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64" ]]; then
+            ndk_dir="$ANDROID_NDK_HOME"
+          else
+            ndk_dir="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d -name '27.*' 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -z "$ndk_dir" ]]; then
+            missing+=("ndk;27.3.13750724")
+          fi
+
+          if (( ${#missing[@]} > 0 )); then
+            if [[ ! -x "$sdkmanager" ]]; then
+              echo "::error::Missing Android SDK components (${missing[*]}) and sdkmanager not found at $sdkmanager"
+              exit 1
+            fi
+            (set +o pipefail; yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null)
+            "$sdkmanager" --sdk_root="$sdk_root" "${missing[@]}"
+            if [[ -z "$ndk_dir" ]]; then
+              ndk_dir="$sdk_root/ndk/27.3.13750724"
+            fi
+          fi
+
+          echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS_DIR=$sdk_root/build-tools/35.0.1" >> "$GITHUB_ENV"
+          if [[ -n "${JAVA_HOME_17_X64:-}" && -x "$JAVA_HOME_17_X64/bin/javac" ]]; then
+            echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Build and verify unsigned ARM64 release APK
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$CHANNEL" == "release" ]]; then
+            out_name="Maka-${VERSION}-android-arm64-unsigned.apk"
+          else
+            out_name="Maka-nightly-android-arm64-unsigned.apk"
+          fi
+          node scripts/rust/package-android.mjs \
+            --profile release \
+            --unsigned \
+            --version-name "$VERSION" \
+            --version-code "$BUILD_NUMBER" \
+            --out-name "$out_name" \
+            --out dist/android
+          cd dist/android
+          sha256sum -c "${out_name}.sha256"
+          unzip -Z1 "$out_name" > "$RUNNER_TEMP/maka-android-entries"
+          for required in \
+            AndroidManifest.xml \
+            classes.dex \
+            lib/arm64-v8a/libnsh.so \
+            assets/LICENSE \
+            assets/NOTICE \
+            assets/katex.LICENSE.txt; do
+            grep -Fx "$required" "$RUNNER_TEMP/maka-android-entries"
+          done
+          "$ANDROID_BUILD_TOOLS_DIR/zipalign" -c -P 16 4 "$out_name"
+          mkdir -p "$GITHUB_WORKSPACE/android-out"
+          cp "$out_name" "$GITHUB_WORKSPACE/android-out/$out_name"
+
+      - name: Upload Android ARM64 APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.channel }}-pkg-android-arm64
+          path: android-out/*
+          if-no-files-found: error
+          compression-level: 0
+
   compat-gate:
     env:
       MAKA_BUILD_VERSION: ${{ inputs.version }}

@@ -309,6 +309,62 @@ jobs:
             exit "$result"
           fi
 
+      - name: Sign Android release APK
+        if: inputs.publish_release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          unsigned_name="Maka-${VERSION}-android-arm64-unsigned.apk"
+          unsigned_apk="dist/${unsigned_name}"
+          signed_name="Maka-${VERSION}-android-arm64.apk"
+          signed_apk="dist/${signed_name}"
+          if [[ ! -f "$unsigned_apk" ]]; then
+            echo "::error::Expected unsigned release Android APK at $unsigned_apk"
+            exit 1
+          fi
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" && -z "$ANDROID_KEYSTORE_PASSWORD" && -z "$ANDROID_KEY_ALIAS" && -z "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "::notice::Android signing secrets not configured in release environment; publishing unsigned Android APK (${unsigned_name}) for self-signing."
+            exit 0
+          fi
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$ANDROID_KEYSTORE_PASSWORD" || -z "$ANDROID_KEY_ALIAS" || -z "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "::error::Android signing requires all four secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD."
+            exit 1
+          fi
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+          if [[ ! -x "$sdk_root/build-tools/35.0.1/apksigner" ]]; then
+            sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+            (set +o pipefail; yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null)
+            "$sdkmanager" --sdk_root="$sdk_root" "build-tools;35.0.1"
+          fi
+          export ANDROID_HOME="$sdk_root"
+          export ANDROID_BUILD_TOOLS_DIR="$sdk_root/build-tools/35.0.1"
+          umask 077
+          signing=$(mktemp -d "$RUNNER_TEMP/maka-android-signing.XXXXXX")
+          echo "MAKA_ANDROID_SIGNING_DIR=$signing" >> "$GITHUB_ENV"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$signing/release.keystore"
+          umask 022
+          ANDROID_KEYSTORE_PATH="$signing/release.keystore" \
+            node scripts/rust/package-android.mjs \
+              --sign-apk "$unsigned_apk" \
+              --out-name "$signed_name" \
+              --out dist-android-signed
+          (cd dist-android-signed && shasum -a 256 -c "${signed_name}.sha256")
+          mv "dist-android-signed/${signed_name}" "$signed_apk"
+          rm -f "$unsigned_apk"
+          rm -rf dist-android-signed
+
+      - name: Remove Android signing material
+        if: always()
+        run: |
+          if [[ -n "${MAKA_ANDROID_SIGNING_DIR:-}" ]]; then
+            rm -rf "$MAKA_ANDROID_SIGNING_DIR"
+          fi
+
       - name: Install pinned npm for OIDC Trusted Publishing
         if: inputs.publish_npm
         run: npm install --global --no-audit --no-fund npm@12.2.1
