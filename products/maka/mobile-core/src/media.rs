@@ -62,6 +62,10 @@ impl StagedFile {
         })
     }
 
+    pub fn close(self) -> std::io::Result<()> {
+        self._directory.close()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -89,14 +93,18 @@ impl StagedFile {
     }
 }
 
-pub fn document_name(mime: &str, name: &str) -> Option<String> {
-    let suffix = match mime {
+pub(crate) fn document_suffix(mime: &str) -> Option<&'static str> {
+    Some(match mime {
         "application/pdf" => "pdf",
         "text/plain" | "text/markdown" | "text/csv" | "application/json" => "txt",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
         _ => return None,
-    };
+    })
+}
+
+pub fn document_name(mime: &str, name: &str) -> Option<String> {
+    let suffix = document_suffix(mime)?;
     let stem = Path::new(name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -109,6 +117,20 @@ pub fn document_name(mime: &str, name: &str) -> Option<String> {
         })
         .unwrap_or("Document");
     Some(format!("{stem}.{suffix}"))
+}
+
+pub struct DocumentGallery {
+    pub index: u32,
+    pub count: u32,
+    pub request: nsh_core::element::Callback<Option<u32>>,
+    pub pages: tokio::sync::mpsc::Receiver<DocumentPage>,
+}
+
+pub struct DocumentPage {
+    pub index: u32,
+    pub name: String,
+    pub blob: ImageData,
+    pub done: oneshot::Sender<Result<(), JsError>>,
 }
 
 #[derive(Clone)]
@@ -137,9 +159,10 @@ pub(crate) async fn preview_document(
     blob: ImageData,
     item: PreviewItem,
     cancel: CancellationToken,
+    gallery: Option<DocumentGallery>,
 ) -> Result<PreviewResult, JsError> {
     attachment_platform()
-        .preview_document(blob, item, cancel)
+        .preview_document(blob, item, gallery, cancel)
         .await
 }
 
