@@ -211,6 +211,8 @@ fn main() -> ExitCode {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run() -> Result<(), String> {
+    #[cfg(unix)]
+    maka_host_runtime::ipc::raise_open_file_limit();
     #[cfg(windows)]
     wait_for_restarting_pid()?;
 
