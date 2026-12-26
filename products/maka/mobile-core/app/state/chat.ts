@@ -234,11 +234,11 @@ export function coalesceHistoryRows(rows: HistoryRow[]): HistoryRow[] {
   return merged;
 }
 
-export function historyQuote(row: HistoryRow, text: string): QuoteRef {
+export function historyQuote(row: HistoryRow, text: string, assistant: string): QuoteRef {
   const { messageId, turnId, role } = row.first;
   return {
     text: trimHostWhitespace(text),
-    label: role === 'user' ? tr('You') : 'Maka',
+    label: role === 'user' ? tr('You') : assistant,
     sourceMessageId: messageId ?? undefined,
     sourceTurnId: turnId ?? undefined,
   };
