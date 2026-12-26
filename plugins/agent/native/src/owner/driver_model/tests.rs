@@ -861,6 +861,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         },
         native: None,
         summary_origin: None,
+        memory_projection: None,
     })
     .unwrap();
     store

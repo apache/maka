@@ -333,6 +333,15 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     return Ok(None);
                 }
                 Box::pin(async move {
+                    if driver.exclude_memory_tools
+                        && matches!(
+                            part,
+                            ModelPart::ToolCall { call }
+                                if maka_agent_state::recall::is_manage_memory_tool_name(&call.name)
+                        )
+                    {
+                        return Ok(());
+                    }
                     if !allowed_attempts.contains(attempt) {
                         assistant.flush(view, prefix_attempt, messages).await?;
                         messages.append(Message::user(format!("Late original-model observation (data only, not a replayable assistant item; no completion inferred):\n{}",serde_json::to_string(&json!({"attempt":attempt,"part":part})).map_err(RunError::Json)?))).await?;
@@ -431,10 +440,21 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                 })
             }
             Fact::ToolResultAccepted { tool, outcome, .. } => Box::pin(async move {
-                let key = (driver.live_replay(reader, view.run)
+                let exclude_memory = driver.exclude_memory_tools;
+                let cached_call = tool_calls.get(tool).cloned();
+                if exclude_memory {
+                    let call = match cached_call.clone() {
+                        Some(call) => call,
+                        None => reader.tool_call(view.run, tool).await?,
+                    };
+                    if maka_agent_state::recall::is_manage_memory_tool_name(&call.name) {
+                        return Ok(());
+                    }
+                }
+                let key = (!exclude_memory
+                    && driver.live_replay(reader, view.run)
                     && matches!(outcome, AcceptedResult::Succeeded | AcceptedResult::Failed))
                 .then_some((fact.id, modalities));
-                let cached_call = tool_calls.get(tool).cloned();
                 let projected = driver
                     .replay_cache
                     .tool_result(&driver.resources, key, async {
@@ -445,7 +465,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                         if call.provider_executed {
                             return Ok(None);
                         }
-                        let output = driver
+                        let mut output = driver
                             .project_accepted_fact(
                                 reader,
                                 view,
@@ -457,6 +477,10 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 preloaded,
                             )
                             .await?;
+                        if exclude_memory && call.name == "Recall" {
+                            let recall_json = load_recall_output_json(reader, view.run, fact).await;
+                            strip_memory_facts_from_tool_output(&mut output, recall_json.as_ref());
+                        }
                         Ok(Some(ReplayedTool {
                             message: tool_message(&call, output),
                             requests_compaction: call.name == crate::owner::compaction::TOOL
@@ -712,5 +736,61 @@ fn failed_turn_note(
             maka_agent_facts::i18n::driver::failed_turn_note_with_reason(language, reason)
         }
         None => maka_agent_facts::i18n::driver::failed_turn_note(language).into(),
+    }
+}
+
+async fn load_recall_output_json(
+    reader: &HistorySource<'_>,
+    run: maka_agent_facts::durable::RunId,
+    fact: &maka_agent_facts::durable::RecordedFact,
+) -> Option<serde_json::Value> {
+    let Fact::ToolResultAccepted { result, .. } = &fact.fact else {
+        return None;
+    };
+    let accepted: maka_agent_facts::tool_output::AcceptedToolResult =
+        reader.decode(run, result).await.ok()?;
+    let maka_agent_facts::tool_output::AcceptedToolResult::Local { result: ret_ref } = accepted
+    else {
+        return None;
+    };
+    let returned: maka_agent_facts::artifact::ToolReturn<
+        maka_agent_facts::tool_output::ReturnedToolResult,
+    > = reader.decode(run, &ret_ref).await.ok()?;
+    match returned.body.output {
+        maka_agent_facts::tool_output::ToolOutput::Json(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn sanitize_recall_text(text: &str, recall_json: Option<&serde_json::Value>) -> Option<String> {
+    if let Some(json) = recall_json
+        && let Some(stripped) =
+            maka_agent_state::recall::sanitize_recall_text_with_facts_json(text, json)
+    {
+        return Some(stripped);
+    }
+    maka_agent_state::recall::strip_recall_memory_facts(text)
+}
+
+fn strip_memory_facts_from_tool_output(
+    output: &mut ToolOutput,
+    recall_json: Option<&serde_json::Value>,
+) {
+    match output {
+        ToolOutput::Text(value) | ToolOutput::ErrorText(value) => {
+            if let Some(stripped) = sanitize_recall_text(value, recall_json) {
+                *value = stripped;
+            }
+        }
+        ToolOutput::Content(parts) => {
+            for part in parts {
+                if let maka_model::prompt::ContentPart::Text { text, .. } = part
+                    && let Some(stripped) = sanitize_recall_text(text, recall_json)
+                {
+                    *text = stripped;
+                }
+            }
+        }
+        ToolOutput::Json(_) | ToolOutput::ErrorJson(_) => {}
     }
 }

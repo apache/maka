@@ -229,14 +229,9 @@ export function installation(
       'Read, save, or delete file-driven reusable Agent Roles stored in project (.maka/agents/<slug>.md) or personal (~/.maka/agents/<slug>.md) locations. Available roles for the current workspace are already listed in your system prompt; call AgentRole only to inspect full instructions or when the user explicitly asks to create, edit, or delete a role (especially personal roles outside the workspace sandbox). Role files support optional backend (native model or external executor), declarative permissions (inherit | read_only | workspace_write), workspace mode (same | worktree), associated skills, and markdown instructions.',
     ],
     [
-      'requestMemoryExtraction',
-      'RequestMemoryExtraction',
-      'When this ordinary conversation contains durable project information worth remembering, request a background review after the run completes. Call with {}. True means the request was recorded. False means this run is ineligible. The user controls automatic extraction for this conversation.',
-    ],
-    [
-      'rememberConversation',
-      'RememberConversation',
-      'Save a grounded memory when the user asks to remember something. Use scope="personal" for a personal preference across projects. The default scope is the current project. Use mode="organize" when asked to organize the discussion. The Host reads the original user request. Report the actual outcome returned by the tool.',
+      'manageMemory',
+      'ManageMemory',
+      'Maintain Baka\'s concise, self-contained personal memories (add, update, delete, list). Use when the user asks to remember, update, or forget something, or when you verify a reusable fact while working (preferences, standing constraints, recurring context, or environment conditions). Do not log one-off task chatter. Every entry must stand on its own without the original chat (<= 300 chars, explicit subject & scope, no vague references like "this/that/recently", absolute dates YYYY-MM-DD). Prefer update on an existing short ID over adding near-duplicates; set expiresInDays or expiresDate (YYYY-MM-DD) for temporary facts; delete superseded entries. Active memory IDs appear at the top of the conversation; use list to inspect or search memories cleanly. Reserve pinned: true (max 20) for core standing facts that must never be evicted.',
     ],
     [
       'sessionList',
@@ -291,7 +286,7 @@ export function installation(
       description,
       result: 'json',
       confirmation: 'preapproved',
-      nestable: true,
+      nestable: name !== 'ManageMemory',
     });
   const agent: CompositionConfiguration['agent'] = {
     toolDiscovery: true,

@@ -253,7 +253,7 @@ fn tool_group(name: &str) -> (String, String) {
         n if n.starts_with("Session") => ("sessions", "Sessions & Rooms"),
         n if n.starts_with("Plugin") => ("plugins", "Plugins & Deployments"),
         n if n.starts_with("Mcp") => ("mcp_management", "MCP server management"),
-        n if n.starts_with("Recall") || n == "RememberConversation" => {
+        n if n.starts_with("Recall") || n == "ManageMemory" => {
             ("memory", "Conversation memory & recall")
         }
         n if n.starts_with("Artifact") => ("artifacts", "Artifacts"),

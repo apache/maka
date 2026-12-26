@@ -887,6 +887,10 @@ impl Boundary {
         });
         if bot {
             values["bot"] = json!(true);
+            values["tools"]
+                .as_array_mut()
+                .unwrap()
+                .push(service_tool("ManageMemory", "manageMemory"));
         }
         if scheduled_tasks {
             values["scheduledTasks"] = json!(true);
@@ -955,7 +959,7 @@ impl Boundary {
                     "import": "agent",
                     "grant": {
                         "methods": [
-                            "create", "sessionCreate", "roomManage", "testScheduleScript", "openBot", "send", "work", "observe",
+                            "create", "fork", "sessionCreate", "roomManage", "testScheduleScript", "openBot", "send", "work", "observe",
                             "queue", "editQueue", "pendingInteractions",
                             "interaction", "respond", "execution", "continueRun",
                             "predictNextMessage", "changeMemory", "compact",

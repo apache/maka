@@ -168,9 +168,6 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "saveRole"
                     | "deleteRole"
                     | "changeMemory"
-                    | "reconcileMemories"
-                    | "extractMemories"
-                    | "setAutomaticMemory"
                     | "saveGitHubToken"
                     | "deleteGitHubToken"
             ))

@@ -98,8 +98,7 @@ const BIN_ENV: &str = "MAKA_COMPAT_BIN";
 const ATTACHMENT_BYTES: &[u8] = "compat capsule attachment — 兼容性附件\n".as_bytes();
 const COMPACTION_PROMPT: &str = "Preserve upgrade compatibility markers across restarts.";
 const SESSION_SYSTEM_PROMPT: &str = "Preserve session system prompt markers across restarts.";
-const AUTOMATIC_MEMORY_PROMPT: &str = "Compatibility fixture for automatic memory.";
-const AUTOMATIC_USAGE_PROMPT: &str = "Record this preference for the upgrade usage check.";
+
 const COMPACT_MEMORY_INPUT: &str = "Use cobalt for this project's diagrams.";
 const MANUAL_COMPACT_PROMPT: &str = "Produce the manual compatibility checkpoint.";
 const AUTOMATIC_COMPACT_PROMPT: &str = "PR7-CUT";
@@ -1533,104 +1532,6 @@ async fn wait_work_completed(client: &Client, session: &str, target: Value) -> V
     }
 }
 
-async fn set_global_memory(client: &Client, enabled: bool) {
-    let prefs = call(
-        client,
-        "settings",
-        "assistantPreferences",
-        json!({}),
-        Attachments::new(),
-    )
-    .await;
-    let result = call(
-        client,
-        "settings",
-        "updateAssistantPreferences",
-        json!({
-            "expectedRevision": prefs["revision"],
-            "mutation": {"kind": "memory", "value": {"enabled": enabled, "agentReadEnabled": enabled}}
-        }),
-        Attachments::new(),
-    ).await;
-    assert_eq!(result["kind"], "committed", "{result}");
-}
-
-async fn seed_automatic_memory(
-    client: &Client,
-    workspace: &Path,
-    connection_id: &str,
-) -> AutomaticMemoryCapsule {
-    set_global_memory(client, false).await;
-    let automatic_session = call(
-            client,
-            "agent",
-            "create",
-            json!({
-                "title": "Compat automatic memory", "automaticTitle": false, "labels": [],
-                "workspace": {"kind": "directory", "path": workspace},
-                "backend": {"kind":"model", "connectionId":connection_id, "modelId":"gpt-4.1", "thinkingLevel":null}
-            }),
-            Attachments::new(),
-        ).await;
-    assert_eq!(automatic_session["kind"], "created", "{automatic_session}");
-    let session_id = automatic_session["session"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let seeded = call(
-        client,
-        "agent",
-        "submitMessage",
-        json!({"sessionId": session_id, "message": AUTOMATIC_MEMORY_PROMPT}),
-        Attachments::new(),
-    )
-    .await;
-    assert_eq!(seeded["kind"], "queued", "{seeded}");
-    wait_run_completed(client, &session_id, seeded["messageId"].as_str().unwrap()).await;
-    let before = call(
-        client,
-        "agent",
-        "automaticMemory",
-        json!({"sessionId":session_id}),
-        Attachments::new(),
-    )
-    .await;
-    assert_eq!(before["enabled"], false, "{before}");
-    assert_eq!(before["epoch"], 0, "{before}");
-    set_global_memory(client, true).await;
-    let inherited = call(
-        client,
-        "agent",
-        "automaticMemory",
-        json!({"sessionId": session_id}),
-        Attachments::new(),
-    )
-    .await;
-    assert_eq!(inherited["enabled"], true, "{inherited}");
-    assert_eq!(inherited["epoch"], 0, "{inherited}");
-    assert_eq!(inherited["receipts"], json!([]), "{inherited}");
-    let (status, authorization) = call_with_ref(
-        client,
-        "agent",
-        "setAutomaticMemory",
-        json!({"sessionId": session_id, "enabled": true}),
-        Attachments::new(),
-    )
-    .await;
-    assert_eq!(status["enabled"], true, "{status}");
-    assert!(status["settledThrough"].as_u64().unwrap() > 0, "{status}");
-    assert!(status["pendingThrough"].is_null(), "{status}");
-    assert_eq!(
-        status["receipts"][0]["outcome"]["kind"], "skipped",
-        "{status}"
-    );
-    AutomaticMemoryCapsule {
-        session_id,
-        status,
-        authorization: authorization.unwrap(),
-    }
-}
-
 async fn wait_successful_script_check(client: &Client, task_id: &str) -> u64 {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut first_due = None;
@@ -1783,53 +1684,6 @@ fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
                 }),
             )
             .finish(FinishReason::ToolCalls);
-    }
-    if let Some(message) = last_user.filter(|message| {
-        message["content"]
-            .to_string()
-            .contains(AUTOMATIC_USAGE_PROMPT)
-    }) {
-        let response = TurnPlan::new().with_response_id("compat-memory-usage");
-        if body["tools"].as_array().is_none_or(Vec::is_empty) {
-            let proposal: Value =
-                serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
-            assert!(
-                proposal["sources"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|source| source == AUTOMATIC_USAGE_PROMPT)
-            );
-            return response
-                .push_text(r#"{"candidates":[]}"#)
-                .with_usage(Usage::new(23, 6))
-                .finish(FinishReason::Stop);
-        }
-        if let Some(result) = messages
-            .iter()
-            .find(|message| message["tool_call_id"] == "compat-memory-marker")
-        {
-            assert!(
-                result["content"].as_str().unwrap().ends_with("true"),
-                "{result}"
-            );
-            return response.push_text("Done.").finish(FinishReason::Stop);
-        }
-        return response.push_tool_call("compat-memory-marker", "exec", json!({
-            "code":"text(await tools.RequestMemoryExtraction({}));","yield_time_ms":15000,"max_output_tokens":1000
-        })).finish(FinishReason::ToolCalls);
-    }
-    if messages.iter().any(|message| {
-        message["role"] == "user"
-            && message["content"]
-                .to_string()
-                .contains(AUTOMATIC_MEMORY_PROMPT)
-    }) {
-        return TurnPlan::new()
-            .with_response_id("compat-automatic-memory")
-            .push_text("Automatic memory compatibility answer.")
-            .with_usage(Usage::new(120, 20))
-            .finish(FinishReason::Stop);
     }
     let has_exec = body["tools"]
         .as_array()
@@ -2178,29 +2032,29 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "negative activity_at after v100 upgrade in {rel}"
                 );
             }
-            if has_runs > 0 && versions.contains(&98) {
-                let retired: bool = conn
+            if has_runs > 0 && versions.contains(&114) {
+                let legacy_memory_objects: u32 = conn
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM agent_memories WHERE state='unresolved')
-                        OR EXISTS(SELECT 1 FROM agent_memory_relations WHERE kind='conflict')",
+                        "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'agent_memor%'",
                         [],
                         |row| row.get(0),
                     )
                     .unwrap();
-                assert!(
-                    !retired,
-                    "memory conflict candidates survived upgrade in {rel}"
+                assert_eq!(
+                    legacy_memory_objects, 0,
+                    "legacy agent_memory* schema objects survived v114 upgrade in {rel}"
                 );
-                let mut receipts = conn.prepare(
-                    "SELECT result FROM agent_memory_automatic_receipts WHERE result IS NOT NULL",
-                ).unwrap();
-                let mut rows = receipts.query([]).unwrap();
-                while let Some(row) = rows.next().unwrap() {
-                    serde_json::from_str::<maka_agent_facts::memory::MemoryBatchResult>(
-                        row.get_ref(0).unwrap().as_str().unwrap(),
+                let baka_memory_tables: u32 = conn
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('baka_memories','baka_memory_terms')",
+                        [],
+                        |row| row.get(0),
                     )
                     .unwrap();
-                }
+                assert_eq!(
+                    baka_memory_tables, 2,
+                    "Baka Memory v2 tables missing after v114 upgrade in {rel}"
+                );
             }
             if has_runs > 0 && versions.contains(&72) {
                 // v72 installs an empty preparation journal on old Roots, without
@@ -2253,7 +2107,7 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     assert_eq!(manifest.publication.to_string(), id);
                 }
             }
-            if has_runs > 0 && versions.contains(&76) {
+            if has_runs > 0 && versions.contains(&76) && !versions.contains(&114) {
                 let remaining: u32 = conn.query_row(
                     "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'agent_memory_automatic_*'",
                     [], |row| row.get(0),
@@ -2261,18 +2115,6 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     remaining, 0,
                     "unexpected automatic memory triggers in {rel}"
-                );
-                let idle_deadlines: u64 = conn
-                    .query_row(
-                        "SELECT count(*) FROM agent_memory_automatic_sessions
-                     WHERE pending_through IS NULL AND retry_at != 0",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    idle_deadlines, 0,
-                    "idle automatic memory has a retry deadline in {rel}"
                 );
             }
             if has_runs > 0 && versions.contains(&70) {
@@ -3998,27 +3840,38 @@ async fn produce_capsule(
         assert_eq!(role["kind"], "saved", "{role}");
         let preset_id = role["role"]["summary"]["slug"].as_str().unwrap().to_owned();
 
-        // 6. Personal Memory assertion + Recall index warmup.
+        // 6. Baka Memory v2 preference + assertion + Recall index warmup.
+        let mem_prefs = call(&client, "settings", "assistantPreferences", json!({}), Attachments::new()).await;
+        let mem_enabled = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": mem_prefs["revision"],
+                "mutation": {"kind": "memory", "value": {"enabled": true, "agentReadEnabled": true}}
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(mem_enabled["kind"], "committed", "{mem_enabled}");
         let memory_body = format!("Compat persisted memory assertion {nonce}");
         let memory = call(
             &client,
             "agent",
             "changeMemory",
             json!({
-                "scope": {"kind": "personal"},
-                "edit": {
-                    "kind": "create",
-                    "body": memory_body
-                }
+                "kind": "create",
+                "content": memory_body,
+                "pinned": false
             }),
             Attachments::new(),
         )
         .await;
         assert_eq!(memory["kind"], "saved", "{memory}");
-        let memory_id = memory["id"].as_str().unwrap().to_owned();
+        let memory_id = memory["memory"]["id"].as_str().unwrap().to_owned();
         let _ = recall_search(&client, &nonce).await;
 
-        let automatic_memory = Some(seed_automatic_memory(&client, &dirs.workspace, &connection_id).await);
+        let automatic_memory = None;
         let import_sources = Some(seed_import_sources(&client, &dirs.home).await);
 
         // 7. Workspace Checkpoint + Portable archive export.
@@ -5219,61 +5072,33 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             );
         }
 
-        // Exact personal memory sweep by ID + body (independent of chat Recall passages).
+        // Baka Memory v2: pre-v114 legacy memory tables are intentionally dropped without migration;
+        // v114+ capsules preserve their Baka Memory v2 record verbatim.
+        let has_baka_memory_v2 = manifest.migrations["runtime-rust.sqlite"].contains(&114);
         let memory = call(
             &client,
             "agent",
             "memory",
-            json!({"scope": {"kind": "personal"}, "id": manifest.memory_id}),
+            json!({"id": manifest.memory_id}),
             Attachments::new(),
         )
         .await;
-        assert_eq!(
-            memory["id"].as_str(),
-            Some(manifest.memory_id.as_str()),
-            "persisted personal memory id mismatch after upgrade: {memory}"
-        );
-        assert_eq!(
-            memory["body"].as_str(),
-            Some(manifest.memory_body.as_str()),
-            "persisted personal memory body mismatch after upgrade: {memory}"
-        );
-
-        let history = call(
-            &client, "agent", "memoryHistory",
-            json!({"scope": {"kind":"personal"}, "id":manifest.memory_id, "limit":1}),
-            Attachments::new(),
-        ).await;
-        let version = &history["versions"][0];
-        assert_eq!(version["generation"], "user_input");
-        assert_eq!(version["source"]["kind"], "user_operation");
-        let evidence = call(
-            &client, "agent", "memoryEvidence",
-            json!({"scope":{"kind":"personal"}, "id":manifest.memory_id, "assertion":memory["assertion"], "limit":1}),
-            Attachments::new(),
-        ).await;
-        assert_eq!(evidence["evidence"][0]["source"], version["source"]);
-
-        if let Some(automatic) = &manifest.automatic_memory {
-            let restored = call(
-                &client,
-                "agent",
-                "automaticMemory",
-                json!({"sessionId": automatic.session_id}),
-                Attachments::new(),
-            ).await;
-            assert_eq!(restored["enabled"], global_memory_policy, "{restored}");
-            for field in ["epoch", "settledThrough", "pendingThrough", "receipts"] {
-                assert_eq!(restored[field], automatic.status[field], "{restored}");
-            }
-            let authorization = call(
-                &client,
-                "receipts",
-                "read",
-                automatic.authorization.clone(),
-                Attachments::new(),
-            ).await;
-            assert_eq!(authorization["receipt"]["outcome"]["result"]["value"], automatic.status);
+        if has_baka_memory_v2 {
+            assert_eq!(
+                memory["id"].as_str(),
+                Some(manifest.memory_id.as_str()),
+                "persisted Baka memory id mismatch after upgrade: {memory}"
+            );
+            assert_eq!(
+                memory["content"].as_str(),
+                Some(manifest.memory_body.as_str()),
+                "persisted Baka memory content mismatch after upgrade: {memory}"
+            );
+        } else {
+            assert!(
+                memory.is_null(),
+                "legacy pre-v114 memory should not carry over after v114 reset: {memory}"
+            );
         }
 
         let recall_db = dirs.root.join("runtime-rust.sqlite");
@@ -5609,142 +5434,44 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         )
         .await;
         assert_eq!(enabled["kind"], "committed", "{enabled}");
-        let legacy_automatic = call(
-            &client,
-            "agent",
-            "automaticMemory",
-            json!({"sessionId": manifest.primary_session_id}),
-            Attachments::new(),
-        )
-        .await;
-        assert_eq!(legacy_automatic["enabled"], false);
-        assert!(legacy_automatic["pendingThrough"].is_null());
-        assert_eq!(legacy_automatic["receipts"], json!([]));
         if let Some(sources) = &manifest.import_sources {
-            let restored = call(&client, "agent", "imports", json!({"kind":"sources"}), Attachments::new()).await;
+            let restored = call(
+                &client,
+                "agent",
+                "imports",
+                json!({"kind":"sources"}),
+                Attachments::new(),
+            )
+            .await;
             assert_eq!(&restored, sources);
         }
-        {
-            let automatic = match &manifest.automatic_memory {
-                Some(automatic) => automatic.clone(),
-                None => seed_automatic_memory(&client, &dirs.workspace, &manifest.connection_id).await,
-            };
-            let continued = call(
-                &client, "agent", "submitMessage",
-                json!({"sessionId": automatic.session_id, "message": format!("{AUTOMATIC_MEMORY_PROMPT} Continue after upgrade.")}),
+        // Verify post-upgrade Baka Memory v2 CRUD + pin works cleanly on upgraded databases.
+        let target_memory_id = if has_baka_memory_v2 {
+            manifest.memory_id.clone()
+        } else {
+            let created = call(
+                &client,
+                "agent",
+                "changeMemory",
+                json!({
+                    "kind": "create",
+                    "content": manifest.memory_body,
+                    "pinned": false
+                }),
                 Attachments::new(),
-            ).await;
-            assert_eq!(continued["kind"], "queued", "{continued}");
-            wait_run_completed(&client, &automatic.session_id, continued["messageId"].as_str().unwrap()).await;
-            let after_continuation = call(
-                &client, "agent", "automaticMemory",
-                json!({"sessionId": automatic.session_id}),
-                Attachments::new(),
-            ).await;
-            assert_eq!(after_continuation["enabled"], true, "{after_continuation}");
-            assert_eq!(after_continuation["settledThrough"], automatic.status["settledThrough"]);
-            assert!(after_continuation["pendingThrough"].is_null());
-            let manual = call(&client, "agent", "compact", json!({
-                "sessionId":automatic.session_id,
-                "model":{"connectionId":manifest.connection_id,"modelId":"gpt-4.1"},
-                "prompt":MANUAL_COMPACT_PROMPT
-            }), Attachments::new()).await;
-            assert_eq!(manual["kind"], "started", "{manual}");
-            wait_work_completed(&client, &automatic.session_id, json!({"kind":"run","runId":manual["execution"]["runId"]})).await;
-            let after_manual = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
-            assert_eq!(after_manual, after_continuation, "manual compaction changed automatic coverage");
-            let marked = call(
-                &client, "agent", "submitMessage",
-                json!({"sessionId": automatic.session_id, "message": AUTOMATIC_USAGE_PROMPT}), Attachments::new(),
-            ).await;
-            wait_run_completed(&client, &automatic.session_id, marked["messageId"].as_str().unwrap()).await;
-            let receipt = tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    let state = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
-                    if let Some(row) = state["receipts"].as_array().unwrap().iter().find(|r| r["operationId"].is_string()
-                        && r["throughSequence"].as_u64().unwrap() > after_continuation["settledThrough"].as_u64().unwrap()) {
-                        break row.clone();
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }).await.expect("automatic usage did not settle after upgrade");
-            assert_eq!(receipt["outcome"]["kind"], "empty", "{receipt}");
-            let range = json!({"from":0,"to":9_007_199_254_740_991_u64,"sessionId":automatic.session_id,"through":null});
-            let usage = call(&client, "settings", "usage", json!({
-                "range":range, "selection":{"kind":"model","status":null,"search":""}, "cursor":null
-            }), Attachments::new()).await;
-            let attempts: Vec<_> = usage["attempts"].as_array().unwrap().iter().map(|row| &row["attempt"])
-                .filter(|row| row["origin"]["source"]["operation"] == receipt["operationId"]).collect();
-            assert_eq!(attempts.len(), 1, "{usage}");
-            assert_eq!(attempts[0]["outcome"], "success");
-            assert_eq!(attempts[0]["usage"]["input_tokens"], 23);
-            let report = call(&client, "settings", "usageSummary", json!({
-                "range":range, "group":"byModel", "cursor":null
-            }), Attachments::new()).await;
-            assert_eq!(report["summary"]["pending"]["models"], 0, "{report}");
-            let preference = call(&client, "agent", "compactionPrompt", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
-            let updated = call(&client, "agent", "setCompactionPrompt", json!({
-                "sessionId":automatic.session_id,"expectedRevision":preference["revision"],"prompt":AUTOMATIC_COMPACT_PROMPT
-            }), Attachments::new()).await;
-            assert_eq!(updated["kind"], "committed", "{updated}");
-            let unmarked = call(&client, "agent", "submitMessage", json!({
-                "sessionId":automatic.session_id,"message":COMPACT_MEMORY_INPUT
-            }), Attachments::new()).await;
-            assert_eq!(unmarked["kind"], "queued", "{unmarked}");
-            wait_run_completed(&client, &automatic.session_id, unmarked["messageId"].as_str().unwrap()).await;
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    let state = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
-                    if let Some(row) = state["receipts"].as_array().unwrap().iter().find(|r| r["afterSequence"] == receipt["throughSequence"]) {
-                        assert_eq!(row["outcome"]["kind"], "empty", "{state}");
-                        assert!(row["operationId"].is_string(), "{state}");
-                        assert_eq!(state["settledThrough"], row["throughSequence"], "{state}");
-                        assert!(state["pendingThrough"].is_null(), "{state}");
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }).await.expect("the unmarked overflow checkpoint did not extend automatic coverage");
-            let disabled = call(
-                &client, "agent", "setAutomaticMemory",
-                json!({"sessionId": automatic.session_id, "enabled": false}),
-                Attachments::new(),
-            ).await;
-            assert_eq!(disabled["enabled"], false);
-            assert!(disabled["epoch"].as_u64().unwrap() > automatic.status["epoch"].as_u64().unwrap());
-            assert!(disabled["settledThrough"].as_u64().unwrap() > automatic.status["settledThrough"].as_u64().unwrap());
-        }
-        let extraction_session = call(
-            &client, "agent", "create",
-            json!({
-                "title": "Compat memory extraction", "automaticTitle": false, "labels": [],
-                "workspace": {"kind": "directory", "path": dirs.workspace}
-            }),
-            Attachments::new(),
-        ).await;
-        assert_eq!(extraction_session["kind"], "created", "{extraction_session}");
-        let (empty, reference) = call_with_ref(
-            &client, "agent", "extractMemories",
-            json!({
-                "sessionId": extraction_session["session"]["id"],
-                "model": {"connectionId": manifest.connection_id, "modelId": "gpt-4.1"},
-                "scope": {"kind": "personal"},
-                "range": {"afterSequence": 0, "throughSequence": 0},
-                "intent": {"kind": "organize"}
-            }),
-            Attachments::new(),
-        ).await;
-        assert_eq!(empty, json!({"kind":"committed","results":[]}));
-        let recovered = call(&client, "receipts", "read", reference.unwrap(), Attachments::new()).await;
-        assert_eq!(recovered["receipt"]["outcome"]["result"]["value"], empty);
+            )
+            .await;
+            assert_eq!(created["kind"], "saved", "{created}");
+            created["memory"]["id"].as_str().unwrap().to_owned()
+        };
         let pin = call(
             &client,
             "agent",
             "changeMemory",
             json!({
-                "scope": {"kind": "personal"},
-                "edit": {"kind": "set_always", "id": manifest.memory_id,
-                    "expectedRevision": memory["revision"], "always": true}
+                "kind": "update",
+                "id": target_memory_id,
+                "pinned": true
             }),
             Attachments::new(),
         )
@@ -5754,13 +5481,12 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             &client,
             "agent",
             "memory",
-            json!({"scope": {"kind": "personal"}, "id": manifest.memory_id}),
+            json!({"id": target_memory_id}),
             Attachments::new(),
         )
         .await;
-        assert_eq!(pinned["mode"], "user_always", "{pinned}");
-        assert_eq!(pinned["assertion"], memory["assertion"]);
-        assert_eq!(pinned["revision"], pin["revision"]);
+        assert_eq!(pinned["pinned"], true, "{pinned}");
+        assert_eq!(pinned["content"], manifest.memory_body, "{pinned}");
 
         let observed = call(
             &client,
@@ -6270,40 +5996,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "recall did not index post-upgrade continuation: {post_recall}"
         );
 
-        if let Some(automatic) = &manifest.automatic_memory {
-            let grant = call(
-                &client, "agent", "setAutomaticMemory",
-                json!({"sessionId": automatic.session_id, "enabled": true}),
-                Attachments::new(),
-            ).await;
-            assert_eq!(grant["enabled"], true, "{grant}");
-            let project = call(
-                &client, "agent", "projects",
-                json!({"kind":"directory","path":dirs.workspace}), Attachments::new(),
-            ).await;
-            assert_eq!(project["kind"], "directory", "{project}");
-            let destination = dirs.workspace.join(format!("relocated-{post_nonce}"));
-            fs::create_dir(&destination).unwrap();
-            let relocated = call(
-                &client, "agent", "project",
-                json!({"kind":"relocate","project":project["location"]["project"]["reference"],
-                       "path":destination,"destination":null}), Attachments::new(),
-            ).await;
-            assert_eq!(relocated["kind"], "committed", "{relocated}");
-            let revoked = call(
-                &client, "agent", "automaticMemory",
-                json!({"sessionId":automatic.session_id}), Attachments::new(),
-            ).await;
-            assert_eq!(revoked["enabled"], false, "{revoked}");
-            assert!(revoked["pendingThrough"].is_null(), "{revoked}");
-            assert_eq!(revoked["receipts"], grant["receipts"]);
-            let rebound = call(
-                &client, "agent", "setAutomaticMemory",
-                json!({"sessionId":automatic.session_id,"enabled":true}), Attachments::new(),
-            ).await;
-            assert_eq!(rebound["enabled"], true, "{rebound}");
-            assert!(rebound["epoch"].as_u64().unwrap() > grant["epoch"].as_u64().unwrap());
-        }
+
 
         let groups_view = call(
             &client,
@@ -6895,8 +6588,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "cold startup must schedule Recall sparse block repack",
         );
         assert!(
-            upgraded_migrations["runtime-rust.sqlite"].contains(&98),
-            "cold startup must retire pending memory candidates",
+            upgraded_migrations["runtime-rust.sqlite"].contains(&114),
+            "cold startup must install Baka Memory v2 schema (0114)",
         );
         assert!(
             upgraded_migrations["configuration-rust.sqlite"].contains(&7),

@@ -317,6 +317,14 @@ pub enum Admission {
     StaleGeneration,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelInboxOrigin {
+    pub channel_kind: String,
+    pub conversation_id: String,
+    pub sender_id: String,
+    pub reply_target: Value,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingInbox {
     pub sequence: i64,
@@ -2163,6 +2171,35 @@ impl ConfigurationStore {
                 [operation_id],
                 |r| r.get(0),
             )?)
+        })
+        .await
+    }
+
+    pub async fn channel_inbox_origin_for_operation(
+        &self,
+        operation_id: Uuid,
+    ) -> Result<Option<ChannelInboxOrigin>> {
+        let operation_id = operation_id.to_string();
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            let mut stmt = tx.prepare_cached(
+                "SELECT a.channel_kind, i.conversation_id, i.sender_id, i.reply_target
+                 FROM channel_inbox i
+                 JOIN channel_accounts a ON a.id = i.account_id
+                 WHERE i.operation_id = ?",
+            )?;
+            let mut rows = stmt.query([operation_id])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let reply_target_raw: String = row.get(3)?;
+            let reply_target: Value = serde_json::from_str(&reply_target_raw)
+                .unwrap_or(Value::Object(Default::default()));
+            Ok(Some(ChannelInboxOrigin {
+                channel_kind: row.get(0)?,
+                conversation_id: row.get(1)?,
+                sender_id: row.get(2)?,
+                reply_target,
+            }))
         })
         .await
     }

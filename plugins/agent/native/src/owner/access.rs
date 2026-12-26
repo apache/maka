@@ -561,15 +561,6 @@ impl RunAccess {
             .await
             .map(|(current, _)| current)
     }
-    async fn current_configuration(&self) -> Result<ResolvedConfiguration, ToolError> {
-        let owner = self.owner().map_err(ToolError::Failed)?;
-        let session = owner
-            .session(&self.execution.session_id)
-            .await
-            .map_err(ToolError::Failed)?;
-        self.apply_session_configuration(&owner, session)
-    }
-
     pub(super) fn select_live_tools(
         catalog: &maka_tools::ToolCatalog,
         configuration: &ResolvedConfiguration,

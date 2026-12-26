@@ -148,6 +148,15 @@ pub trait DriverPorts: Send + Sync {
         target: maka_agent_facts::configuration::ModelSelection,
         candidate: Option<maka_agent_facts::context::SummaryOrigin>,
     ) -> BoxFuture<'a, Result<(), RunError>>;
+    /// Refreshes Baka's hot-tier memory snapshot when an in-run compaction checkpoint
+    /// is committed so prompt assembly, window checks, and `loadedMemories` share one
+    /// durable source of truth.
+    fn refresh_memory_for_compaction<'a>(
+        &'a self,
+        _view: &'a RunView,
+    ) -> BoxFuture<'a, Result<Option<maka_agent_facts::memory::MemoryProjection>, RunError>> {
+        Box::pin(async { Ok(None) })
+    }
     fn external_activation(&self) -> Option<&str> {
         None
     }

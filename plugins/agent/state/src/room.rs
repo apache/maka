@@ -390,7 +390,6 @@ impl Statement for CreateRoom {
         )? > 0;
         if changed {
             core::store_layout(c, &owner, &self.session, &self.layout)?;
-            crate::memory::automatic::revocation::disable(c, &owner, &self.session)?;
         }
         Ok(Prepared {
             value: (),

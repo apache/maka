@@ -132,8 +132,6 @@ const SESSION_RELEASES: &[Step] = &[
         "DELETE FROM agent_interaction_heads WHERE session=?1
          AND NOT EXISTS(SELECT 1 FROM agent_interaction_requests r WHERE r.session=?1)",
     ),
-    // Retirement retains session_control; automatic memory follows this owner-specific release.
-    Step::OwnerSession("DELETE FROM agent_memory_automatic_sessions WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_recall_heads WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_recall_gaps WHERE owner=?1 AND session=?2"),
     Step::OwnerSession(

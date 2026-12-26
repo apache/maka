@@ -54,7 +54,7 @@
 
 ## 记忆记录（Memory）
 
-用户可控的记忆接口（[`api/src/contract/memory.rs`](api/src/contract/memory.rs) 中的 `memories`、`memory`、`memoryHistory`、`changeMemory`、`memorySource` 与 `memoryEvidence`）在个人或项目作用域内管理持久化记忆。更新采用版本 CAS；抑制（Suppress）记录会将其从常规读取与历史展示中隐藏，同时保留底层审计记录。模型侧读取需同时具备有效执行权限并开启偏好设置中的 `memory.enabled` 与 `memory.agentReadEnabled`（关闭模型读取不影响用户管理）。客户端可通过 `changeMemory.add_evidence` 为断言绑定经校验的会话原文片段；会话创建参数 `create.incognito` 则声明由派生会话继承的不可变记忆隐私边界。
+Baka 独享的记忆接口（[`api/src/contract/memory.rs`](api/src/contract/memory.rs) 中的 `memories`、`memory`、`changeMemory`、`manageMemory` 与 `loadedMemories`）管理持久化在 `baka_memories` 表、刷新元数据表（`baka_memory_meta`）及派生 CJK+identifier FTS5 索引（`baka_memory_terms`）中的个人记忆。普通对话、Baka 派出的 worker 子会话、Room 与非 DM 群聊均与 Baka 记忆硬隔离。Baka 对话（同时覆盖内置模型与外部执行器）在热聊期间复用冻结的热层快照（最多 20 条/1,000 tokens 置顶 + 最多 40 条/1,500 tokens 非置顶且临时条目 ≤ 15）以保护 Prompt Cache，仅在显式变更、过期、压缩、切换或空闲 60 分钟且数据变化时刷新；冷层记忆按需通过 `ManageMemory(list)` 或 `Recall` 检索。模型侧读取需开启偏好设置中的 `memory.enabled` 与 `memory.agentReadEnabled`（关闭模型读取不影响用户管理）。
 
 自动压缩和模型标记的 Run 共用后台提取队列。
 

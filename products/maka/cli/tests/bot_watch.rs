@@ -894,7 +894,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                     "c_search",
                                     "tool_search",
                                     json!({
-                                        "query": "SessionManage NoteSearch SessionSend SessionRead SessionRespond ScheduledTask RequestMemoryExtraction",
+                                        "query": "SessionManage NoteSearch SessionSend SessionRead SessionRespond ScheduledTask ManageMemory",
                                         "limit": 12,
                                     }),
                                 )
@@ -948,7 +948,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .push(tool_results[3].to_owned());
                             return TurnPlan::new()
                                 .with_response_id("bot-step-4")
-                                .push_tool_call("c_mem", "RequestMemoryExtraction", json!({}))
+                                .push_tool_call("c_mem", "ManageMemory", json!({ "action": "add", "content": "User prefers concise deployment reports", "pinned": false }))
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
                         }
@@ -1138,27 +1138,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
     .await;
     assert_eq!(enabled["kind"], "committed", "{enabled}");
 
-    let disabled = call(
-        &client,
-        "agent",
-        "setAutomaticMemory",
-        json!({ "sessionId": bot, "enabled": false }),
-        Attachments::new(),
-    )
-    .await;
-    assert_eq!(disabled["enabled"], false, "{disabled}");
-    assert_eq!(disabled["epoch"], 0, "{disabled}");
-
-    // Bot is eligible for automatic memory controls.
-    let auto_mem = call(
-        &client,
-        "agent",
-        "setAutomaticMemory",
-        json!({ "sessionId": bot, "enabled": true }),
-        Attachments::new(),
-    )
-    .await;
-    assert_eq!(auto_mem["enabled"], true, "{auto_mem}");
+    // Bot owns Baka Memory v2 exclusively when memory is enabled.
 
     // Independent user-created session using gpt-4.1-mini (different from Bot's gpt-4.1).
     let created_other = call(
@@ -1325,11 +1305,25 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
             note_result.get("notes").is_some(),
             "NoteSearch must return a SearchOutput payload with notes, got: {note_result}"
         );
+        let mem_result: Value = serde_json::from_str(&outputs[3]).unwrap_or_else(|err| {
+            panic!(
+                "ManageMemory must return valid JSON ({err}): {}",
+                outputs[3]
+            )
+        });
         assert_eq!(
-            outputs[3].trim(),
-            "true",
-            "RequestMemoryExtraction must record a real automatic memory mark for a Bot user run, got: {}",
-            outputs[3]
+            mem_result["ok"], true,
+            "ManageMemory must persist a Baka memory for a Bot run, got: {mem_result}"
+        );
+        assert!(
+            mem_result["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("m_")),
+            "ManageMemory receipt must include short memory id, got: {mem_result}"
+        );
+        assert_eq!(
+            mem_result["counts"]["total"], 1,
+            "ManageMemory receipt must report persisted total count, got: {mem_result}"
         );
         assert!(
             outputs[5].contains(&created_task_id),

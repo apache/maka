@@ -257,16 +257,19 @@ async fn automatic_memory_authority_orders_independent_connections_and_survives_
     let reader = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     let writer = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     let initial = reader.memory_authority().await.unwrap();
-    assert!(!initial.enabled);
+    assert!(initial.enabled);
+    let default_epoch = initial.epoch;
     drop(initial);
 
     let policy = |enabled, agent_read_enabled| MemoryPolicy {
         enabled,
         agent_read_enabled,
     };
+    // Persisting the default enabled state must not spuriously bump memory_epoch.
     writer.set_memory(0, policy(true, true)).await.unwrap();
     let initial = reader.memory_authority().await.unwrap();
     assert!(initial.enabled);
+    assert_eq!(initial.epoch, default_epoch);
     let initial_epoch = initial.epoch;
     let mut disable = Box::pin(writer.set_memory(1, policy(true, false)));
     assert!(

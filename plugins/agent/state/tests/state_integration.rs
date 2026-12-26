@@ -20,6 +20,8 @@
 #[path = "support/recall_corpus.rs"]
 mod recall_corpus;
 
+#[path = "state_integration/baka_memory_v2.rs"]
+mod baka_memory_v2;
 #[path = "state_integration/bot_landmarks.rs"]
 mod bot_landmarks;
 #[path = "state_integration/cold_archive.rs"]
@@ -32,8 +34,6 @@ mod diagnostics_bootstrap;
 mod fork_snapshot;
 #[path = "state_integration/imported_context.rs"]
 mod imported_context;
-#[path = "state_integration/memory_recall_completeness.rs"]
-mod memory_recall_completeness;
 #[path = "state_integration/recall_differential.rs"]
 mod recall_differential;
 #[path = "state_integration/recall_head_divergence.rs"]

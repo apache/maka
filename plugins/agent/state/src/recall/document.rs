@@ -228,32 +228,187 @@ pub(super) fn public_fields(
     Ok(Some((public_body, public_fields)))
 }
 
-pub(super) fn operation_search_text(reply: &maka_plugin_core::operation::OperationReply) -> String {
+pub fn is_manage_memory_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed == "ManageMemory"
+        || trimmed == "manageMemory"
+        || trimmed.ends_with("/ManageMemory")
+        || trimmed.ends_with("__ManageMemory")
+        || trimmed.ends_with(":ManageMemory")
+}
+
+pub fn is_manage_memory_json(value: &Value) -> bool {
+    let matches_shape = |v: &Value| {
+        v.get("ok").and_then(Value::as_bool).is_some()
+            && v.get("counts")
+                .and_then(|c| c.get("maxPinned"))
+                .and_then(Value::as_u64)
+                .is_some()
+    };
+    if matches_shape(value) {
+        return true;
+    }
+    value
+        .pointer("/receipt/outcome/result/value")
+        .is_some_and(matches_shape)
+}
+
+pub(in crate::recall) fn is_manage_memory_diagnostic(text: &str) -> bool {
+    text.contains("Current pinned: [")
+}
+
+pub(in crate::recall) fn is_manage_memory_result_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if is_manage_memory_diagnostic(trimmed) {
+        return true;
+    }
+    trimmed.starts_with('{')
+        && serde_json::from_str::<Value>(trimmed).is_ok_and(|value| is_manage_memory_json(&value))
+}
+
+pub fn is_manage_memory_operation_reply(
+    reply: &maka_plugin_core::operation::OperationReply,
+) -> bool {
     use maka_agent_facts::operation::{OperationDisplay, display_outcome};
     use maka_plugin_core::operation::OperationResult;
     match display_outcome(reply) {
-        OperationDisplay::Result(OperationResult::Success { value }) => json_text(value),
-        OperationDisplay::Result(OperationResult::Failure { diagnostic }) => diagnostic.clone(),
-        OperationDisplay::Diagnostic(diagnostic) => diagnostic.to_owned(),
+        OperationDisplay::Result(OperationResult::Success { value }) => {
+            is_manage_memory_json(value)
+        }
+        OperationDisplay::Result(OperationResult::Failure { diagnostic }) => {
+            is_manage_memory_diagnostic(diagnostic)
+        }
+        OperationDisplay::Diagnostic(diagnostic) => is_manage_memory_diagnostic(diagnostic),
+    }
+}
+
+pub fn strip_recall_memory_facts(text: &str) -> Option<String> {
+    if !text.contains("Memory fact: ") && !text.contains("Continue facts with facts_after=") {
+        return None;
+    }
+    let mut kept = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("Memory fact: ")
+            || trimmed.starts_with("Continue facts with facts_after=")
+        {
+            continue;
+        }
+        if !kept.is_empty() {
+            kept.push('\n');
+        }
+        kept.push_str(line);
+    }
+    Some(kept)
+}
+
+pub fn sanitize_recall_text_with_facts_json(text: &str, output_json: &Value) -> Option<String> {
+    let facts = output_json.get("facts")?.as_array()?;
+    if facts.is_empty() || output_json.get("passages").is_none() {
+        return None;
+    }
+    let serialized_facts: Vec<String> = facts
+        .iter()
+        .filter_map(|f| serde_json::to_string(f).ok())
+        .collect();
+    let mut kept = String::with_capacity(text.len());
+    let mut in_passages = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !in_passages
+            && (trimmed.starts_with("Ranked anchors (")
+                || trimmed.starts_with("Session: ")
+                || trimmed.starts_with("Continue older tool messages with tool_before="))
+        {
+            in_passages = true;
+        }
+        if !in_passages {
+            if trimmed.starts_with("Memory fact: ")
+                || trimmed.starts_with("Continue facts with facts_after=")
+            {
+                continue;
+            }
+            let raw = line.trim_end_matches('\r');
+            if !raw.is_empty()
+                && !trimmed.starts_with("Search complete: ")
+                && serialized_facts.iter().any(|fact| fact.contains(raw))
+            {
+                continue;
+            }
+        }
+        if !kept.is_empty() {
+            kept.push('\n');
+        }
+        kept.push_str(line);
+    }
+    Some(kept)
+}
+
+pub(in crate::recall) fn sanitize_tool_result_text(text: &str) -> String {
+    if is_manage_memory_result_text(text) {
+        return String::new();
+    }
+    strip_recall_memory_facts(text).unwrap_or_else(|| text.to_owned())
+}
+
+pub(in crate::recall) fn projection_with_output(
+    value: DurableToolProjection,
+    output: &maka_agent_facts::tool_output::ToolOutput,
+) -> String {
+    if let (
+        DurableToolProjection::Text { text },
+        maka_agent_facts::tool_output::ToolOutput::Json(output_json),
+    ) = (&value, output)
+        && let Some(stripped) = sanitize_recall_text_with_facts_json(text, output_json)
+    {
+        return stripped;
+    }
+    projection(value)
+}
+
+pub(super) fn operation_search_text(reply: &maka_plugin_core::operation::OperationReply) -> String {
+    use maka_agent_facts::operation::{OperationDisplay, display_outcome};
+    use maka_plugin_core::operation::OperationResult;
+    if is_manage_memory_operation_reply(reply) {
+        return String::new();
+    }
+    match display_outcome(reply) {
+        OperationDisplay::Result(OperationResult::Success { value }) => {
+            if let Some(text) = value.as_str() {
+                sanitize_tool_result_text(text)
+            } else {
+                sanitize_tool_result_text(&json_text(value))
+            }
+        }
+        OperationDisplay::Result(OperationResult::Failure { diagnostic }) => {
+            sanitize_tool_result_text(diagnostic)
+        }
+        OperationDisplay::Diagnostic(diagnostic) => sanitize_tool_result_text(diagnostic),
     }
 }
 
 pub(crate) fn projection(value: DurableToolProjection) -> String {
     match value {
-        DurableToolProjection::Text { text } => text,
+        DurableToolProjection::Text { text } => sanitize_tool_result_text(&text),
         DurableToolProjection::Json { value } => {
+            if is_manage_memory_json(&value) {
+                return String::new();
+            }
             let mut text = String::new();
             strings(&value, &mut text);
-            text
+            sanitize_tool_result_text(&text)
         }
-        DurableToolProjection::Content { parts } => parts
-            .into_iter()
-            .filter_map(|p| match p {
-                ProjectionPart::Text { text } => Some(text),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        DurableToolProjection::Content { parts } => {
+            let joined = parts
+                .into_iter()
+                .filter_map(|p| match p {
+                    ProjectionPart::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            sanitize_tool_result_text(&joined)
+        }
         DurableToolProjection::Failure => {
             maka_agent_facts::tool_output::DURABLE_TOOL_PROJECTION_FAILURE_MESSAGE.into()
         }

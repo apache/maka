@@ -353,7 +353,6 @@ impl Owner {
             self.start_bot_choice_expiry();
             self.start_channels();
             self.start_completion_notifications();
-            self.start_automatic_memory();
             self.start_root_delivery();
             if let Some(network) = &self.network {
                 network.bind(joined_rooms::RoomReceiver(Arc::downgrade(self)));
@@ -995,7 +994,7 @@ impl Owner {
                 queue_revision
             };
             let mut contents = Vec::new();
-            let mut guard = guard;
+            let guard = guard;
             use maka_agent_facts::memory::MemoryAdmission;
             if queued.spec.budget_basis.is_none()
                 && matches!(
@@ -1003,42 +1002,43 @@ impl Owner {
                     MemoryAdmission::Enabled | MemoryAdmission::Disabled
                 )
             {
-                let policy = self
-                    .configuration
-                    .runtime_policy()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let eligible = matches!(queued.spec.backend, BackendSpec::Model { .. })
-                    && queued.spec.workspace == current.configuration.workspace.path
-                    && queued.spec.permission_basis == current.configuration.permission_basis();
-                let kind = self.memory_admission(&current.configuration, eligible, &policy);
-                queued.spec.memory_admission = kind;
                 queued.spec.memory_projection = None;
-                if kind == MemoryAdmission::Enabled {
-                    let capture = self
-                        .pin_capture(session, &current.configuration, policy.revision)
-                        .await?;
-                    let memory = writer
-                        .query(capture.clone())
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if let Some(memory) = memory {
-                        let blob = ContentBlob::json(&memory).map_err(|error| error.to_string())?;
+                if self.is_baka_memory_session(session) && self.memory_read_enabled().await? {
+                    queued.spec.memory_admission = MemoryAdmission::Enabled;
+                    let backend_changed =
+                        self.latest_session_run(session)
+                            .await?
+                            .is_some_and(|latest| {
+                                match (&latest.spec.backend, &queued.spec.backend) {
+                                    (
+                                        BackendSpec::Model { binding: prev, .. },
+                                        BackendSpec::Model { binding: curr, .. },
+                                    ) => prev != curr,
+                                    (
+                                        BackendSpec::Executor {
+                                            selection: prev, ..
+                                        },
+                                        BackendSpec::Executor {
+                                            selection: curr, ..
+                                        },
+                                    ) => {
+                                        prev.executor != curr.executor
+                                            || prev.settings != curr.settings
+                                    }
+                                    _ => true,
+                                }
+                            });
+                    if let Some(memory) = self
+                        .capture_baka_memory_projection(session, backend_changed, true)
+                        .await?
+                    {
+                        let blob = ContentBlob::json(memory.as_ref())
+                            .map_err(|error| error.to_string())?;
                         queued.spec.memory_projection = Some(blob.reference().clone());
                         contents.push(blob);
                     }
-                    guard = Some(Arc::new(capture));
-                    if self
-                        .configuration
-                        .runtime_policy()
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .revision
-                        != policy.revision
-                    {
-                        self.wake_notify.notify_one();
-                        return Ok(Admitted::Rescan);
-                    }
+                } else {
+                    queued.spec.memory_admission = MemoryAdmission::Disabled;
                 }
             }
             let mut admission = Admission::new(queued.spec, at, contents).with_queue(Consume {

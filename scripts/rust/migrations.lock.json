@@ -449,6 +449,10 @@
       "plugins/agent/state/migrations/0112_recall_user_origin.sql": {
         "version": 112,
         "sha384": "503d82683b17b7053f17c2995f4205325f949e6c23a6dcbe085f3c96b8c6f0c579ce8b584dfd5c11f267e0924c556f62"
+      },
+      "plugins/agent/state/migrations/0114_baka_memory_v2.sql": {
+        "version": 114,
+        "sha384": "ba410a66da7e768652fac8c9931bae49351f4b43daec98ff452b4ca5e5d9c414f809831164b0fb18abb8697af5b078d3"
       }
     },
     "checkpoint-repository": {

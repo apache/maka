@@ -188,12 +188,19 @@ impl Owner {
             run_id: RunId::new(),
         };
         let preference = BackendPreference::model(model, thinking);
+        let pin_capture = if actual.spec.memory_admission
+            == maka_agent_facts::memory::MemoryAdmission::Excluded
+        {
+            crate::owner::send::PinCapture::Excluded
+        } else {
+            crate::owner::send::PinCapture::Continuation
+        };
         let basis = self
             .capture_current_run(
                 &session_id,
                 Some(preference),
                 operation.fingerprint.clone(),
-                crate::owner::send::PinCapture::Continuation,
+                pin_capture,
                 parent,
             )
             .await?;
@@ -233,6 +240,12 @@ impl Owner {
             let (preview, _) = tokio::sync::watch::channel(None);
             original_model = Some(driver_model::DriverModel {
                 memory: basis.memory.clone(),
+                compacted_memory: Default::default(),
+                allow_memory_replay: self.is_baka_memory_session(&session_id)
+                    && basis.memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled,
+                exclude_memory_tools: !self.is_baka_memory_session(&session_id)
+                    || basis.memory_admission
+                        == maka_agent_facts::memory::MemoryAdmission::Excluded,
                 history: state.session_history(self.run_owner(), session_id.clone()),
                 state,
                 log: Arc::new(log),

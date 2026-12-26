@@ -345,7 +345,14 @@ impl DriverModel {
                     let mut system=directory.open(0);
                     while let Some(recipe)=system.next().await?{if matches!(recipe,MessageRecipe::System{..}){builder.append_recipe(&recipe).await?;}}
                 }
-                self.append_pinned(&mut builder).await?;
+                let active_memory = self.seed_compacted_memory(baseline, compacted);
+                if let Some(memory) = &active_memory
+                    && !memory.entries.is_empty()
+                {
+                    builder
+                        .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)
+                        .await?;
+                }
                 let summary_capture = self.append_compacted_material(&reader,view.run,compacted,target,frozen.language,&mut builder).await?;
                 let mut tail=directory.open(start);
                 while let Some(recipe) = tail.next().await? {
@@ -414,7 +421,12 @@ impl DriverModel {
                 preparation::prepare_wire(&settings,&mut prompt,&definitions,model.main_output_limit,&self.cancellation).await?;
                 let calibration=self.calibration(view,&capture,&model,Some(&checkpoint)).await?;
                 let prepared=preparation::prepare_request(&settings,prompt.clone(),definitions.clone(),preparation::OutputBudget::Compute(model.main_output_limit),ModelPurpose::Main,calibration)?;
-                self.check_pinned_window(&model, &prepared.context_breakdown)?;
+                let active_memory = self.seed_compacted_memory(baseline, compacted);
+                self.check_pinned_window(
+                    &model,
+                    &prepared.context_breakdown,
+                    active_memory.as_deref(),
+                )?;
                 let snapshot=preparation::snapshot_prompt(self.preparation_io()?,self.resources.clone(),&prepared.request.prompt,&self.cancellation).await?;
                 let (prompt,layout_chunks,layout_media,layout,cleanup)=snapshot.into_parts();
                 let evidence=self.cleanup.clone();
@@ -710,7 +722,14 @@ impl DriverModel {
             return Ok(None);
         };
         let result = async {
-            self.append_pinned(&mut seed_builder).await?;
+            let active_memory = self.seed_compacted_memory(baseline, compacted);
+            if let Some(memory) = &active_memory
+                && !memory.entries.is_empty()
+            {
+                seed_builder
+                    .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)
+                    .await?;
+            }
             self.append_compacted_material(
                 reader,
                 view.run,
@@ -767,7 +786,7 @@ impl DriverModel {
                 operation,
                 false,
             ))?;
-            let pinned = self.pinned_digest()?;
+            let pinned = self.pinned_digest(Some(baseline))?;
             let stable_when_sealed = capture_view
                 .tools
                 .values()
