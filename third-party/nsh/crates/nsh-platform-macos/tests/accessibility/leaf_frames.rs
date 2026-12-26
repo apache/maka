@@ -116,7 +116,7 @@ pub(super) fn run() {
         },
     );
     window.setContentView(Some(&app.view()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     app.load(Root::of::<Screen>().into());
     let root = app.view();
     until(|| EXPECTED.iter().all(|(id, _)| find(&root, id).is_some()));

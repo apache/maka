@@ -343,7 +343,7 @@ struct Shown {
 impl Shown {
     fn new(mtm: MainThreadMarker, fps: bool) -> Shown {
         let shown = Self::hidden(mtm);
-        shown.window.orderFrontRegardless();
+        crate::test_window::show_invisible(&shown.window);
         if fps {
             shown.app.set_fps_monitor(true);
         }

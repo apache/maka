@@ -352,7 +352,7 @@ fn embedded() {
     };
     let view = platform::AppView::new(mtm, options);
     window.setContentView(Some(&view.view()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     // The host's launch value and the app's own, as for the runner.
     view.load(
         platform::Root::of::<Content>()
@@ -438,7 +438,7 @@ fn host() {
     };
     let view = platform::AppView::new(mtm, options);
     window.setContentView(Some(&view.view()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     view.load(platform::Root::of::<Content>().into());
     until("the first mount", || content_view(&app).is_some());
     let launch = scheme(&app);

@@ -130,7 +130,7 @@ pub(super) fn run() {
     config.host = host;
     config.ui_sets = vec![nsh_base::registry()];
     view.load_with_config(config);
-    main.orderFrontRegardless();
+    crate::test_window::show_background(&main);
     let deadline = Instant::now() + Duration::from_secs(5);
     let popup = loop {
         pump();

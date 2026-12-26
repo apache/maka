@@ -204,7 +204,7 @@ pub(super) fn run() {
     let container = surface.view();
     window.setContentView(Some(&container));
     surface.load(platform::App::Rust(platform::Root::of::<Scene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
 
     until("the inner scroll view mounting", || {
         find(&container, "inner").is_some_and(|v| v.frame().size.height > 0.0)
@@ -268,7 +268,7 @@ pub(super) fn run() {
     let container = surface.view();
     window.setContentView(Some(&container));
     surface.load(platform::App::Rust(platform::Root::of::<EditorScene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     until("the editor mounting", || {
         find(&container, "editor").is_some_and(|v| v.frame().size.height > 0.0)
     });
@@ -326,7 +326,7 @@ pub(super) fn run() {
     let container = surface.view();
     window.setContentView(Some(&container));
     surface.load(platform::App::Rust(platform::Root::of::<DockScene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     until("the dock editor mounting", || {
         find(&container, "editor").is_some_and(|v| v.frame().size.height > 0.0)
     });

@@ -7,6 +7,9 @@
 #[cfg(target_os = "macos")]
 #[path = "support/display.rs"]
 mod display;
+#[path = "support/window.rs"]
+#[cfg(target_os = "macos")]
+mod test_window;
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -224,7 +227,7 @@ mod macos {
         );
         let view = app.view();
         window.setContentView(Some(&view));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         app.load(root.into());
         until("the animated target", || find(&view, "target").is_some());
         let target = find(&view, "target").expect("the animated target");

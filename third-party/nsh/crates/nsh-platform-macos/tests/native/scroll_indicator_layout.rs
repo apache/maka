@@ -291,7 +291,7 @@ pub(super) fn run() {
     window.setContentView(Some(&container));
     NARROW.store(0, Ordering::SeqCst);
     surface.load(platform::App::Rust(platform::Root::of::<Scene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     if surface.perf_monitor().is_some() {
         surface.set_fps_mode(FpsMode::Hidden);
     }

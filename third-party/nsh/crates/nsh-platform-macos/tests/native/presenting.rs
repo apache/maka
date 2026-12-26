@@ -115,7 +115,7 @@ pub(super) fn run() {
     };
     let surface = platform::AppView::new(mtm, options);
     window.setContentView(Some(&surface.view()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     surface.load(platform::App::Rust(platform::Root::of::<Anchored>()));
 
     let end = Instant::now() + Duration::from_secs(5);

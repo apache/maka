@@ -218,7 +218,7 @@ fn open_other_window(mtm: MainThreadMarker) {
         window.setReleasedWhenClosed(false);
         window
     };
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     OTHER.set(Some(window));
 }
 

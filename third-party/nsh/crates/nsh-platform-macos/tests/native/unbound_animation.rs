@@ -124,7 +124,7 @@ pub(super) fn run() {
     );
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<UnboundCard>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     pump(400);
 
     let content = surface.view();

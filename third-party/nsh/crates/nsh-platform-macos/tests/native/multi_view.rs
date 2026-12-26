@@ -155,7 +155,7 @@ fn check(mtm: MainThreadMarker, ns_app: &NSApplication, kind: Kind) {
         NSRect::new(NSPoint::new(20.0, 80.0), NSSize::new(520.0, 582.0)),
         NSRect::new(NSPoint::new(20.0, 670.0), NSSize::new(520.0, 80.0)),
     ];
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     let windows = visible_windows(ns_app);
     let first = embed(mtm, &content, kind, (520, 582), frames[0]);
     let second = embed(mtm, &content, kind, (260, 300), frames[1]);

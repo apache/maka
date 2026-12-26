@@ -128,7 +128,7 @@ pub(super) fn run() {
     );
     window.setContentView(Some(&app.view()));
     app.load(platform::App::Rust(platform::Root::of::<List>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     let root = app.view();
     until("the list's mount", || find(&root, "list").is_some());
     pump(300);

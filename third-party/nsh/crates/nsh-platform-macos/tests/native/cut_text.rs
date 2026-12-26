@@ -175,7 +175,7 @@ pub(super) fn run() {
     let container = app.view();
     window.setContentView(Some(&container));
     app.load(platform::App::Rust(platform::Root::of::<Scene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background_interactive(&window);
     until("the rows", || find(&container, "press").is_some());
     pump(100);
 

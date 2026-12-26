@@ -185,7 +185,7 @@ pub(super) fn run() {
         let surface = platform::AppView::new(mtm, platform::AppOptions::default());
         main.setContentView(Some(&surface.view()));
         surface.load(platform::App::Rust(platform::Root::of::<Opener>()));
-        main.orderFrontRegardless();
+        crate::test_window::show_invisible_interactive(&main);
         let mut popup = None;
         until("popup has a native text editor", || {
             popup = app.windows().iter().find(|w| {

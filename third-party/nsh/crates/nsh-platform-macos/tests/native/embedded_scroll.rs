@@ -159,7 +159,7 @@ fn check(app: fn() -> platform::Root, name: &str) -> (usize, f32) {
     window.setContentView(Some(&host));
     surface.load(platform::App::Rust(app()));
     // In front, but neither key nor active: the user's app keeps the focus.
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     pump(1500);
 
     // Stamped as the system stamps events: seconds since it started.

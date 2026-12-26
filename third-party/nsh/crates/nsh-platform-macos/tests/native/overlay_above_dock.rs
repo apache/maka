@@ -168,7 +168,7 @@ fn place_at(level: NSWindowLevel, x: f64, bottom: f64, height: f64) -> Placed {
     let surface = platform::AppView::new(mtm, options);
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Toolbar>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     // The panel opens once the core has the area and places the overlay in it.
     let placed =
         until(|| OVERLAY_BOTTOM.load(Ordering::SeqCst) != u32::MAX && panel_of(&window).is_some());

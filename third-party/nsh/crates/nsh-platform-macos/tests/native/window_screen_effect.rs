@@ -517,7 +517,7 @@ fn CloseChildApp() -> impl IntoElement {
 fn check_close_window_leaves_main_visible(mtm: MainThreadMarker, app: &NSApplication) {
     SHOW_CHILD.store(true, SeqCst);
     let (host, surface) = make_host(mtm, "NSH screen effect host d", (300, 200));
-    host.orderFrontRegardless();
+    crate::test_window::show_invisible(&host);
     surface.load(platform::App::Rust(platform::Root::of::<CloseChildApp>()));
 
     let main_win = until("main window d must appear", || {
@@ -889,7 +889,7 @@ fn DetachedApp() -> impl IntoElement {
 fn check_detached_surface(mtm: MainThreadMarker) {
     let (host, surface) = make_host(mtm, "NSH screen effect host i", (320, 240));
     host.setContentView(Some(&NSView::new(mtm)));
-    host.orderFrontRegardless();
+    crate::test_window::show_invisible(&host);
     surface.load(platform::App::Rust(platform::Root::of::<DetachedApp>()));
     let hroot = host_root(&surface);
     until("detached surface i must mount its ScreenEffect", || {

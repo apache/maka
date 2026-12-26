@@ -119,7 +119,7 @@ fn check(by_ref: bool) {
     let surface = platform::AppView::new(mtm, options);
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Opener>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background_interactive(&window);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline
@@ -240,7 +240,7 @@ fn pointer_and_keyboard_ownership() {
     config.host = host;
     config.ui_sets = vec![nsh_base::registry()];
     view.load_with_config(config);
-    main.orderFrontRegardless();
+    crate::test_window::show_background_interactive(&main);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let popup = loop {
