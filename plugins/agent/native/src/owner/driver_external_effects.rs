@@ -19,7 +19,7 @@
 
 //! Actual external Host effects: original capability, one admission, immutable evidence.
 use super::{Owner, RunAccess, now};
-use crate::executor::external::HostEffects;
+use crate::executor::external::{HostEffects, HostToolReturn};
 use futures_util::{FutureExt, future::BoxFuture};
 use maka_agent_engine::{RunError, cleanup::Evidence};
 use maka_agent_facts::{
@@ -29,7 +29,7 @@ use maka_agent_facts::{
         StoredExternalEffectDescriptor, StoredToolDefinition,
     },
     tool_call::{ToolOrigin, ToolSettlement},
-    tool_output::{DurableToolProjection, ReturnedToolResult, ToolOutput, ToolSuccess},
+    tool_output::{ReturnedToolResult, ToolOutput, ToolSuccess},
     tools::{ToolCallContext, ToolDefinition, ToolError},
 };
 use maka_agent_state::{Change, ContentBlob, DriverClaim, Head, fold::RunView};
@@ -52,7 +52,7 @@ use uuid::Uuid;
 
 const PROTOCOL: &str = "maka.external-host-effect";
 
-type EffectReply = oneshot::Sender<Result<ReturnedToolResult, ToolError>>;
+type EffectReply = oneshot::Sender<Result<HostToolReturn, ToolError>>;
 
 enum AppendError {
     RejectedBeforeCommit(ToolError),
@@ -260,7 +260,7 @@ impl NativeExternalEffects {
         definition: ToolDefinition,
         input: Value,
         cancellation: CancellationToken,
-    ) -> Result<ReturnedToolResult, ToolError> {
+    ) -> Result<HostToolReturn, ToolError> {
         let name = definition.name.clone();
         let key = self.key(&context)?;
         let view = self.access.fresh().await.map_err(ToolError::Failed)?;
@@ -306,9 +306,7 @@ impl NativeExternalEffects {
                 return Err(ToolError::Failed(rejected.diagnostic.clone()));
             }
             if let Some(output) = &effect.returned {
-                return self
-                    .read_return(key, &descriptor.name, output.clone())
-                    .await;
+                return self.read_return(key, output.clone()).await;
             }
             if effect.admitted {
                 if self.reconcile_owned_original(key).await? {
@@ -321,7 +319,7 @@ impl NativeExternalEffects {
                             ToolError::Persistence("Original external effect disappeared".into())
                         })?;
                     if let Some(output) = original.returned {
-                        return self.read_return(key, &descriptor.name, output).await;
+                        return self.read_return(key, output).await;
                     }
                     return Err(ToolError::OutcomeUnknown(
                         "The original Host effect still owns its return publication".into(),
@@ -429,7 +427,6 @@ impl NativeExternalEffects {
             return self
                 .settle(
                     key,
-                    &name,
                     Err(ToolError::Failed(
                         "External Host call cancelled before execution".into(),
                     )),
@@ -440,14 +437,12 @@ impl NativeExternalEffects {
         let running = match effect.begin(revision, cancellation.clone()) {
             Ok(running) => running,
             Err(error) => {
-                return self
-                    .settle(key, &name, Err(error), ToolSettlement::Rejected)
-                    .await;
+                return self.settle(key, Err(error), ToolSettlement::Rejected).await;
             }
         };
         if let Err(error) = self.current(&context, key, &name, &cancellation).await {
             return self
-                .settle_owned(key, &name, Err(error), ToolSettlement::Rejected, running)
+                .settle_owned(key, Err(error), ToolSettlement::Rejected, running)
                 .await;
         }
         let _progress = self
@@ -464,18 +459,17 @@ impl NativeExternalEffects {
                     "External Host worker panicked".into(),
                 ))
             });
-        self.settle_owned(key, &name, result, ToolSettlement::Failed, custody)
+        self.settle_owned(key, result, ToolSettlement::Failed, custody)
             .await
     }
 
     async fn settle_owned<G: Send + 'static>(
         &self,
         key: ExternalEffectKey,
-        name: &str,
         result: Result<ToolSuccess, ToolError>,
         failure: ToolSettlement,
         custody: G,
-    ) -> Result<ReturnedToolResult, ToolError> {
+    ) -> Result<HostToolReturn, ToolError> {
         let active = self
             .active
             .as_ref()
@@ -499,7 +493,7 @@ impl NativeExternalEffects {
         }
         // No shared-tracker task waits for its own Root settlement. The same
         // actual source and immutable T2 material stay in this Root-owned actor.
-        self.settle(key, name, result, failure).await
+        self.settle(key, result, failure).await
     }
 
     async fn finish_request(
@@ -921,9 +915,8 @@ impl NativeExternalEffects {
     pub(super) async fn read_return(
         &self,
         key: ExternalEffectKey,
-        name: &str,
         reference: ContentRef,
-    ) -> Result<ReturnedToolResult, ToolError> {
+    ) -> Result<HostToolReturn, ToolError> {
         let run = self.claim.run();
         let id = returned_fact_id(run, key);
         let original = self
@@ -950,12 +943,7 @@ impl NativeExternalEffects {
             .read_external_return(run, reference)
             .await
             .map_err(persistence)?;
-        let name = name.to_owned();
-        tokio::task::spawn_blocking(move || render_return(id, key, &name, returned))
-            .await
-            .map_err(|error| {
-                ToolError::Persistence(format!("Original return reader failed: {error}"))
-            })?
+        Ok(render_return(id, returned))
     }
 
     async fn reject_before_admission(
@@ -1102,7 +1090,7 @@ impl NativeExternalEffects {
             .revision)
     }
 
-    fn deliver(&self, result: Result<ReturnedToolResult, ToolError>) {
+    fn deliver(&self, result: Result<HostToolReturn, ToolError>) {
         if let Some(reply) = self
             .observation
             .lock()
@@ -1381,7 +1369,7 @@ impl NativeExternalEffects {
         key: ExternalEffectKey,
         descriptor: &ExternalEffectDescriptor,
         reference: Option<RecoveryRef>,
-    ) -> Result<ReturnedToolResult, ToolError> {
+    ) -> Result<HostToolReturn, ToolError> {
         let (reference, request) = match self
             .recovery_request(key, Some(descriptor), reference.as_ref())
             .await
@@ -1438,7 +1426,7 @@ impl NativeExternalEffects {
             .map_err(persistence)?
             .ok_or_else(|| ToolError::Persistence("Original external effect disappeared".into()))?;
         if let Some(reference) = original.returned {
-            return self.read_return(key, &descriptor.name, reference).await;
+            return self.read_return(key, reference).await;
         }
         Err(ToolError::Persistence(
             "Original canonical external return source is unavailable; receipt observation does not republish business output".into(),
@@ -1508,16 +1496,14 @@ impl NativeExternalEffects {
     pub(super) async fn settle(
         &self,
         key: ExternalEffectKey,
-        name: &str,
         result: Result<ToolSuccess, ToolError>,
         failure: ToolSettlement,
-    ) -> Result<ReturnedToolResult, ToolError> {
+    ) -> Result<HostToolReturn, ToolError> {
         match result {
             Ok(success) => {
                 let execution = self.access.execution().clone();
                 let run = self.claim.run();
                 let id = returned_fact_id(run, key);
-                let name = name.to_owned();
                 let (blob, artifacts, output, is_error, display_budget_chars, projection) =
                     tokio::task::spawn_blocking(move || {
                         let normalized = success
@@ -1553,20 +1539,13 @@ impl NativeExternalEffects {
                                 normalized.display_budget_chars,
                             );
                         let blob = ContentBlob::json(&stored).map_err(persistence)?;
-                        let projection = display_projection(
-                            id,
-                            key,
-                            &name,
-                            normalized.projection,
-                            normalized.display_budget_chars,
-                        );
                         Ok::<_, ToolError>((
                             blob,
                             normalized.artifacts,
                             normalized.output,
                             normalized.is_error,
                             normalized.display_budget_chars,
-                            projection,
+                            normalized.projection,
                         ))
                     })
                     .await
@@ -1587,12 +1566,15 @@ impl NativeExternalEffects {
                 }
                 self.publish_return_blob(key, blob, artifacts, self.finishes_turn && !is_error)
                     .await?;
-                Ok(ReturnedToolResult {
-                    output,
-                    is_error,
-                    projection: projection?,
-                    loaded_tools: Default::default(),
-                    display_budget_chars,
+                Ok(HostToolReturn::Output {
+                    id,
+                    returned: ReturnedToolResult {
+                        output,
+                        is_error,
+                        projection,
+                        loaded_tools: Default::default(),
+                        display_budget_chars,
+                    },
                 })
             }
             Err(
@@ -1630,13 +1612,11 @@ impl NativeExternalEffects {
                 Err(error)
             }
             Err(error) => {
+                let id = returned_fact_id(self.claim.run(), key);
                 let (blob, error) = tokio::task::spawn_blocking(move || {
                     let returned = ExternalReturn::Failure {
                         settlement: failure,
-                        diagnostic: match &error {
-                            ToolError::Failed(diagnostic) => diagnostic.clone(),
-                            _ => error.to_string(),
-                        },
+                        diagnostic: HostToolReturn::failure_diagnostic(&error).into_owned(),
                     };
                     let blob = ContentBlob::json(&returned).map_err(persistence)?;
                     Ok::<_, ToolError>((blob, error))
@@ -1648,7 +1628,7 @@ impl NativeExternalEffects {
                     ))
                 })??;
                 self.publish_return_blob(key, blob, vec![], false).await?;
-                Err(error)
+                Ok(HostToolReturn::PersistedFailure { id, error })
             }
         }
     }
@@ -1766,7 +1746,7 @@ impl HostEffects for NativeExternalEffects {
         definition: ToolDefinition,
         input: Value,
         cancellation: CancellationToken,
-    ) -> BoxFuture<'static, Result<ReturnedToolResult, ToolError>> {
+    ) -> BoxFuture<'static, Result<HostToolReturn, ToolError>> {
         let key = match self.key(&context) {
             Ok(key) => key,
             Err(error) => return Box::pin(async move { Err(error) }),
@@ -1801,8 +1781,11 @@ impl HostEffects for NativeExternalEffects {
             let result = owner
                 .invoke_original(catalog, context, definition, input, cancellation)
                 .await;
-            if let Err(error) = &result {
-                owner.cleanup.observe_tool(error);
+            match &result {
+                Ok(HostToolReturn::PersistedFailure { error, .. }) | Err(error) => {
+                    owner.cleanup.observe_tool(error);
+                }
+                Ok(HostToolReturn::Output { .. }) => {}
             }
             {
                 let mut source = call.lock().await;
@@ -1856,50 +1839,28 @@ fn returned_fact_id(run: RunId, key: ExternalEffectKey) -> FactId {
     FactId::try_from(Uuid::from_bytes(bytes)).expect("nonnil external return fact identity")
 }
 
-fn render_return(
-    id: FactId,
-    key: ExternalEffectKey,
-    name: &str,
-    returned: ExternalReturn,
-) -> Result<ReturnedToolResult, ToolError> {
-    let (output, is_error, projection, display_budget_chars) = match returned {
+fn render_return(id: FactId, returned: ExternalReturn) -> HostToolReturn {
+    match returned {
         ExternalReturn::Output {
             output,
             is_error,
             projection,
             display_budget_chars,
             ..
-        } => (output, is_error, projection, display_budget_chars),
-        ExternalReturn::Failure { diagnostic, .. } => return Err(ToolError::Failed(diagnostic)),
-    };
-    let projection = display_projection(id, key, name, projection, display_budget_chars)?;
-    Ok(ReturnedToolResult {
-        output,
-        is_error,
-        projection,
-        loaded_tools: Default::default(),
-        display_budget_chars,
-    })
-}
-
-fn display_projection(
-    id: FactId,
-    key: ExternalEffectKey,
-    name: &str,
-    projection: DurableToolProjection,
-    display_budget_chars: Option<usize>,
-) -> Result<DurableToolProjection, ToolError> {
-    match maka_agent_facts::archive::ArchivedPlaceholder::prepare_projection(
-        id.to_string(),
-        format!("external:{}:{}", key.task, key.operation),
-        name.to_owned(),
-        &projection,
-        display_budget_chars.unwrap_or(maka_agent_facts::read::MAX_PAGE_CHARS),
-    )
-    .map_err(persistence)?
-    {
-        Some(archived) => Ok(archived),
-        None => Ok(projection),
+        } => HostToolReturn::Output {
+            id,
+            returned: ReturnedToolResult {
+                output,
+                is_error,
+                projection,
+                loaded_tools: Default::default(),
+                display_budget_chars,
+            },
+        },
+        ExternalReturn::Failure { diagnostic, .. } => HostToolReturn::PersistedFailure {
+            id,
+            error: ToolError::Failed(diagnostic),
+        },
     }
 }
 
@@ -3132,5 +3093,138 @@ mod tests {
             "expected rejection: {rejected}"
         );
         assert_eq!(rejected["reason"], "history_unavailable");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persisted_failure_replays_same_fact_id_without_reexecuting() {
+        use maka_agent_facts::tools::{ToolExecutor, ToolFuture};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailingExecutor {
+            calls: Arc<AtomicUsize>,
+            diagnostic: String,
+        }
+        impl ToolExecutor for FailingExecutor {
+            fn names(&self) -> Vec<String> {
+                vec!["fail_probe".into()]
+            }
+            fn invoke(
+                &self,
+                _name: String,
+                _input: Value,
+                _cancellation: CancellationToken,
+            ) -> ToolFuture {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let diagnostic = self.diagnostic.clone();
+                Box::pin(async move { Err(ToolError::Failed(diagnostic)) })
+            }
+        }
+
+        let host = TestHost::open(NativeRegistry::default()).await;
+        let (session_id, _) = host.create_session("Persisted Failure Replay").await;
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+        let (_run, spec, claim, _head, task, activation, _) = host
+            .admit_external_task(&session_id, "run failing tool", &empty, 1_000)
+            .await;
+
+        let current_session = host.owner.session(&session_id).await.expect("load session");
+        let lease = host
+            .owner
+            .current_work_scope(&session_id, &current_session.configuration)
+            .await
+            .expect("work scope")
+            .accept(CancellationToken::new())
+            .0;
+        let access = host
+            .owner
+            .run_access(spec, claim.clone(), &lease)
+            .expect("run access");
+        let workers = TaskTracker::new();
+        let effects = NativeExternalEffects::new(
+            host.owner.clone(),
+            access.clone(),
+            claim,
+            Evidence::default(),
+            workers.clone(),
+            None,
+        )
+        .expect("external effects");
+
+        let diagnostic = "错误🦀".repeat(3_000);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let def = ToolDefinition {
+            name: "fail_probe".into(),
+            description: "failing probe".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let make_catalog = || {
+            ToolCatalog::new(std::iter::once(maka_tools::ToolRegistration {
+                definition: def.clone(),
+                nesting: ToolNesting::Nestable,
+                semantics: ToolSemantics::Parallel,
+                handler: ToolHandler::Immediate(Arc::new(FailingExecutor {
+                    calls: calls.clone(),
+                    diagnostic: diagnostic.clone(),
+                })),
+            }))
+            .expect("register fail_probe")
+        };
+        let op = Uuid::new_v4();
+        let make_context = || {
+            let operation_id = format!("external:{task}:{op}");
+            ToolCallContext {
+                execution: access.execution().clone(),
+                operation_id: operation_id.clone(),
+                call: ToolCallIdentity {
+                    tool_call_id: operation_id,
+                    origin: ToolOrigin::External {
+                        task,
+                        operation: op,
+                        package_id: "maka.agent.agent".into(),
+                        entry_id: "external".into(),
+                        activation: activation.clone(),
+                    },
+                },
+                custody: Some(access.custody().clone()),
+            }
+        };
+
+        let first = effects
+            .invoke(
+                make_catalog(),
+                make_context(),
+                def.clone(),
+                json!({}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("persisted failure");
+        let replay = effects
+            .invoke(
+                make_catalog(),
+                make_context(),
+                def,
+                json!({}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("replayed failure");
+        match (first, replay) {
+            (
+                HostToolReturn::PersistedFailure { id: id1, error: e1 },
+                HostToolReturn::PersistedFailure { id: id2, error: e2 },
+            ) => {
+                assert_eq!(id1, id2);
+                assert_eq!(HostToolReturn::failure_diagnostic(&e1), diagnostic);
+                assert_eq!(HostToolReturn::failure_diagnostic(&e2), diagnostic);
+            }
+            other => panic!("expected PersistedFailure pair, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        workers.close();
+        workers.wait().await;
     }
 }

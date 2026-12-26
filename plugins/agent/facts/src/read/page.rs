@@ -161,6 +161,39 @@ pub struct ReadPage {
     pub metadata: Option<super::ReadMetadata>,
 }
 
+/// Serializes a ReadPage with continuation metadata before content without changing ReadPage's
+/// default wire order for non-compact consumers under workspace serde_json/preserve_order.
+pub(crate) struct CompactPage<'a>(pub(crate) &'a ReadPage);
+
+impl Serialize for CompactPage<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let ReadPage {
+            content,
+            offset,
+            returned_lines,
+            total_lines,
+            partial_line,
+            next,
+            metadata,
+        } = self.0;
+        let count = 5 + usize::from(*partial_line) + usize::from(metadata.is_some());
+        let mut s = serializer.serialize_struct("ReadPage", count)?;
+        s.serialize_field("next", next)?;
+        s.serialize_field("offset", offset)?;
+        s.serialize_field("returnedLines", returned_lines)?;
+        s.serialize_field("totalLines", total_lines)?;
+        if *partial_line {
+            s.serialize_field("partialLine", partial_line)?;
+        }
+        if let Some(metadata) = metadata {
+            s.serialize_field("metadata", metadata)?;
+        }
+        s.serialize_field("content", content)?;
+        s.end()
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Position {
     byte: usize,
@@ -187,6 +220,18 @@ pub struct TextPageScan<'a> {
 }
 
 impl ReadRequest {
+    fn cursor(&self, position: usize, digest: &str) -> String {
+        let suffix = if self.compact_body_bytes.is_some() {
+            "&compact=1"
+        } else {
+            ""
+        };
+        format!(
+            "{PREFIX}{}?at={position}&sha={digest}{suffix}",
+            URL_SAFE_NO_PAD.encode(&self.path)
+        )
+    }
+
     pub fn scan_with_budget(&self, budget: usize) -> TextPageScan<'_> {
         self.scan_with_page_budget(PageBudget::SerializedPage(budget), 0)
     }
@@ -358,7 +403,9 @@ impl TextPageScan<'_> {
         let make_page = |stop: Position| {
             let complete = stop.byte >= end.byte;
             let next_line = offset.max(stop.line);
-            let boundary = stop.before_newline && stop.line == next_line;
+            let boundary = self.request.compact_body_bytes.is_none()
+                && stop.before_newline
+                && stop.line == next_line;
             let partial = !complete && !boundary;
             let returned_lines = if offset >= total_lines {
                 0
@@ -375,11 +422,9 @@ impl TextPageScan<'_> {
                 total_lines,
                 partial_line: partial || (offset < total_lines && start.byte > start.line_start),
                 next: (!complete).then(|| ReadInput {
-                    path: format!(
-                        "{PREFIX}{}?at={}&sha={digest}",
-                        URL_SAFE_NO_PAD.encode(&self.request.path),
-                        stop.utf16 + usize::from(!partial)
-                    ),
+                    path: self
+                        .request
+                        .cursor(stop.utf16 + usize::from(!partial), digest),
                     offset: None,
                     limit: self.request.limit.map(|limit| {
                         NonZeroUsize::new(limit.get() - returned_lines)
@@ -396,11 +441,7 @@ impl TextPageScan<'_> {
             total_lines,
             partial_line: offset < total_lines && start.byte > start.line_start,
             next: Some(ReadInput {
-                path: format!(
-                    "{PREFIX}{}?at={}&sha={digest}",
-                    URL_SAFE_NO_PAD.encode(&self.request.path),
-                    start.utf16
-                ),
+                path: self.request.cursor(start.utf16, digest),
                 offset: None,
                 limit: self.request.limit,
             }),
@@ -413,15 +454,22 @@ impl TextPageScan<'_> {
             return Ok((empty_incomplete_page(), None, self.prefix));
         }
 
-        let fits = |page: &ReadPage, limit: usize| match self.budget {
-            PageBudget::SerializedPage(_) => {
-                serde_json::to_string(page)
-                    .expect("ReadPage contains only JSON fields")
-                    .encode_utf16()
-                    .count()
-                    <= limit
+        let fits = |page: &ReadPage, limit: usize| {
+            if let Some(max_body_bytes) = self.request.compact_body_bytes
+                && escaped_page_body_bytes(&page.content) > max_body_bytes
+            {
+                return false;
             }
-            PageBudget::DisplayBody(_) => json_string_body_utf16_len(&page.content) <= limit,
+            match self.budget {
+                PageBudget::SerializedPage(_) => {
+                    serde_json::to_string(page)
+                        .expect("ReadPage contains only JSON fields")
+                        .encode_utf16()
+                        .count()
+                        <= limit
+                }
+                PageBudget::DisplayBody(_) => json_string_body_utf16_len(&page.content) <= limit,
+            }
         };
 
         let total_budget = self.budget.raw_limit();
@@ -451,9 +499,10 @@ impl TextPageScan<'_> {
             }
             let mut stop = self.candidates[low];
             let span = stop.byte - start.byte;
-            if let Some(relative) = self.content[..span]
-                .rfind('\n')
-                .filter(|relative| *relative * 2 >= span && !stop.before_newline)
+            if self.request.compact_body_bytes.is_none()
+                && let Some(relative) = self.content[..span]
+                    .rfind('\n')
+                    .filter(|relative| *relative * 2 >= span && !stop.before_newline)
             {
                 stop = *self
                     .candidates
@@ -506,4 +555,18 @@ pub fn json_char_utf16_len(ch: char) -> usize {
         '\u{00}'..='\u{1f}' => 6,
         _ => ch.len_utf16(),
     }
+}
+
+// Default escaped-byte cap for compact continuation cursors that cross nested JSON envelopes.
+pub const DEFAULT_COMPACT_BODY_BYTES: usize = 6_400;
+
+fn escaped_page_body_bytes(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' => 8,
+            8 | 12 | b'\n' | b'\r' | b'\t' => 5,
+            0..=31 => 9,
+            _ => 1,
+        })
+        .sum()
 }

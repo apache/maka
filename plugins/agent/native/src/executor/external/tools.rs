@@ -30,6 +30,36 @@ use maka_model::prompt::{ContentPart, FileData};
 use maka_plugin_core::{operation::OperationResult, work::WorkCustody};
 use maka_tools::ToolCatalog;
 
+mod agy;
+
+#[derive(Debug)]
+pub(crate) enum HostToolReturn {
+    Output {
+        id: maka_agent_facts::durable::FactId,
+        returned: ReturnedToolResult,
+    },
+    PersistedFailure {
+        id: maka_agent_facts::durable::FactId,
+        error: ToolError,
+    },
+}
+
+impl HostToolReturn {
+    pub(crate) fn failure_diagnostic(error: &ToolError) -> std::borrow::Cow<'_, str> {
+        match error {
+            ToolError::Failed(diagnostic) => std::borrow::Cow::Borrowed(diagnostic.as_str()),
+            other => std::borrow::Cow::Owned(other.to_string()),
+        }
+    }
+
+    pub(crate) fn into_failure_diagnostic(error: ToolError) -> String {
+        match error {
+            ToolError::Failed(diagnostic) => diagnostic,
+            other => other.to_string(),
+        }
+    }
+}
+
 /// The native owner owns canonical preparation, current access, one original T1,
 /// execution custody and the full immutable return/receipt/cleanup observations.
 pub(crate) trait HostEffects: Send + Sync {
@@ -40,7 +70,7 @@ pub(crate) trait HostEffects: Send + Sync {
         definition: ToolDefinition,
         input: Value,
         cancellation: CancellationToken,
-    ) -> BoxFuture<'static, Result<ReturnedToolResult, ToolError>>;
+    ) -> BoxFuture<'static, Result<HostToolReturn, ToolError>>;
 
     fn finish_signal(&self) -> CancellationToken;
 
@@ -59,7 +89,7 @@ pub(crate) struct HostTools {
 }
 
 pub(crate) struct Tools {
-    tools: Option<BoundTools>,
+    tools: Option<Box<BoundTools>>,
     execution: ExecutionIdentity,
     custody: Arc<dyn WorkCustody>,
     task: ExternalTaskId,
@@ -70,6 +100,7 @@ struct BoundTools {
     catalog: ToolCatalog,
     definitions: Vec<ToolDefinition>,
     effects: Arc<dyn HostEffects>,
+    antigravity: bool,
 }
 
 pub(crate) type RemoteToolInvoker = Arc<
@@ -172,11 +203,14 @@ impl Tools {
             let mut definitions =
                 maka_tools::CodeCells::cell_definitions_for(&bound, tools.code_language);
             definitions.extend(catalog.direct_only().definitions().cloned());
-            Some(BoundTools {
+            let antigravity = request.settings.runtime.as_deref()
+                == Some(maka_agent_api::executor::NativeRuntime::Antigravity.as_str());
+            Some(Box::new(BoundTools {
                 catalog,
                 definitions,
                 effects: tools.effects,
-            })
+                antigravity,
+            }))
         } else {
             None
         };
@@ -253,12 +287,14 @@ impl Tools {
         };
         let effects = tools.effects.clone();
         let catalog = tools.catalog.clone();
+        let agy = tools.antigravity;
         Box::pin(async move {
+            let (reply, fatal) = async {
             let result = effects
                 .invoke(catalog, context, definition, input, cancellation.clone())
                 .await;
             match result {
-                Ok(returned) => {
+                Ok(HostToolReturn::Output { id, returned }) => {
                     if let ToolOutput::Operation(reply) = &returned.output {
                         let failure = match &reply.receipt {
                             Receipt::Recorded {
@@ -308,16 +344,71 @@ impl Tools {
                             )),
                         };
                         if let Some((message, fatal)) = failure {
-                            return (
-                                mcp_error(
-                                    serde_json::json!({"message":message,"operationId":operation_id,"observation":reply}),
-                                ),
-                                fatal,
-                            );
+                            if !agy || fatal.is_some() || !agy::exceeds_budget(message.len()) {
+                                let error_reply = mcp_error(serde_json::json!({
+                                    "message": message,
+                                    "operationId": operation_id,
+                                    "observation": reply,
+                                }));
+                                if !agy || fatal.is_some() || agy::fits(&error_reply) {
+                                    return (error_reply, fatal);
+                                }
+                            }
+                            if let Some(diagnostic) =
+                                maka_agent_facts::tool_output::ended_unknown_diagnostic(reply)
+                            {
+                                return (
+                                    agy::bounded_ended_unknown(&operation_id, diagnostic),
+                                    None,
+                                );
+                            }
+                            return agy::render(
+                                effects.as_ref(),
+                                returned,
+                                &cancellation,
+                                id,
+                                name,
+                                true,
+                                &operation_id,
+                            )
+                            .await;
                         }
                     }
                     let is_error = returned.is_error
                         || matches!(&returned.projection, DurableToolProjection::Failure);
+                    if agy {
+                        return agy::render(
+                            effects.as_ref(),
+                            returned,
+                            &cancellation,
+                            id,
+                            name,
+                            is_error,
+                            &operation_id,
+                        )
+                        .await;
+                    }
+                    let mut returned = returned;
+                    match standard_display_projection(
+                        id,
+                        &operation_id,
+                        &name,
+                        returned.projection,
+                        returned.display_budget_chars,
+                    )
+                    .await
+                    {
+                        Ok(projection) => returned.projection = projection,
+                        Err(message) => {
+                            return (
+                                mcp_error(serde_json::json!({
+                                    "message": message,
+                                    "operationId": operation_id,
+                                })),
+                                Some(Error::Persistence(message)),
+                            );
+                        }
+                    }
                     if let DurableToolProjection::Text { text } = &returned.projection {
                         return (
                             mcp_content(vec![ContentPart::text(text)], is_error).await,
@@ -351,10 +442,85 @@ impl Tools {
                         ),
                     }
                 }
-                Err(error) => map_tool_error(&operation_id, error),
+                Ok(HostToolReturn::PersistedFailure { id, error }) => {
+                    if !agy
+                        || !agy::exceeds_budget(HostToolReturn::failure_diagnostic(&error).len())
+                    {
+                        let (reply, fatal) = map_tool_error(&operation_id, &error);
+                        if !agy || fatal.is_some() || agy::fits(&reply) {
+                            return (reply, fatal);
+                        }
+                    }
+                    let text = HostToolReturn::into_failure_diagnostic(error);
+                    agy::project(
+                        id,
+                        name,
+                        DurableToolProjection::Text { text },
+                        None,
+                        true,
+                        None,
+                    )
+                    .await
+                }
+                Err(error) => {
+                    if agy
+                        && let ToolError::OperationUnknown { observation, .. } = &error
+                        && let Some(diagnostic) =
+                            maka_agent_facts::tool_output::ended_unknown_diagnostic(observation)
+                    {
+                        if !agy::exceeds_budget(diagnostic.len()) {
+                            let (reply, fatal) = map_tool_error(&operation_id, &error);
+                            if agy::fits(&reply) {
+                                return (reply, fatal);
+                            }
+                        }
+                        return (agy::bounded_ended_unknown(&operation_id, diagnostic), None);
+                    }
+                    map_tool_error(&operation_id, &error)
+                }
             }
+            }
+            .await;
+            if agy && !agy::fits(&reply) {
+                return (
+                    mcp_error(serde_json::json!({
+                        "message": "Host diagnostic exceeds the inline MCP budget",
+                        "operationId": operation_id,
+                    })),
+                    fatal,
+                );
+            }
+            (reply, fatal)
         })
     }
+}
+
+async fn standard_display_projection(
+    id: maka_agent_facts::durable::FactId,
+    operation_id: &str,
+    tool_name: &str,
+    raw_projection: DurableToolProjection,
+    display_budget_chars: Option<usize>,
+) -> Result<DurableToolProjection, String> {
+    let id = id.to_string();
+    let call_id = operation_id.to_owned();
+    let tool_name = tool_name.to_owned();
+    let budget = display_budget_chars.unwrap_or(maka_agent_facts::read::MAX_PAGE_CHARS);
+    tokio::task::spawn_blocking(move || {
+        match maka_agent_facts::archive::ArchivedPlaceholder::prepare_projection(
+            id,
+            call_id,
+            tool_name,
+            &raw_projection,
+            budget,
+        ) {
+            Ok(Some(archived)) => Ok(archived),
+            Ok(None) => Ok(raw_projection),
+            Err(error) => Err(error.to_owned()),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn mcp(value: Value, error: bool) -> Value {
@@ -444,8 +610,8 @@ fn tool_result(content: Vec<Value>, error: bool) -> Value {
     }
     result
 }
-fn map_tool_error(operation_id: &str, error: ToolError) -> (Value, Option<Error>) {
-    let ended_unknown = match &error {
+fn map_tool_error(operation_id: &str, error: &ToolError) -> (Value, Option<Error>) {
+    let ended_unknown = match error {
         ToolError::OperationUnknown { observation, .. } => {
             maka_agent_facts::tool_output::ended_unknown_diagnostic(observation)
         }
@@ -454,7 +620,7 @@ fn map_tool_error(operation_id: &str, error: ToolError) -> (Value, Option<Error>
     let fatal = if ended_unknown.is_some() {
         None
     } else {
-        match &error {
+        match error {
             ToolError::OperationUnknown { .. } | ToolError::OutcomeUnknown(_) => {
                 Some(Error::Unknown)
             }
@@ -465,7 +631,7 @@ fn map_tool_error(operation_id: &str, error: ToolError) -> (Value, Option<Error>
             _ => None,
         }
     };
-    let observation = match &error {
+    let observation = match error {
         ToolError::OperationUnknown { observation, .. }
         | ToolError::OperationCleanupUnconfirmed { observation, .. } => {
             Some(serde_json::to_value(observation).expect("operation receipt is JSON"))
