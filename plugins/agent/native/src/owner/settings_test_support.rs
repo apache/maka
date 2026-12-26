@@ -331,6 +331,40 @@ impl Boundary {
         Self::open_full(mock, false, "danger_full_access", None, None, true, false).await
     }
 
+    pub(crate) async fn open_bot_with_decisions(
+        mock: MockAiServer,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            None,
+            false,
+            false,
+            decisions,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_bot_with_decisions_and_scheduled_tasks(
+        mock: MockAiServer,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            None,
+            true,
+            false,
+            decisions,
+        )
+        .await
+    }
+
     pub(super) async fn open_full(
         mock: MockAiServer,
         bot: bool,
@@ -339,6 +373,30 @@ impl Boundary {
         external: Option<Value>,
         scheduled_tasks: bool,
         recall: bool,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            bot,
+            access,
+            sandbox,
+            external,
+            scheduled_tasks,
+            recall,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_full_with_decisions(
+        mock: MockAiServer,
+        bot: bool,
+        access: &str,
+        sandbox: Option<SandboxMode>,
+        external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -473,6 +531,7 @@ impl Boundary {
             external,
             scheduled_tasks,
             recall,
+            decisions,
         )
         .await;
         Self {
@@ -521,6 +580,7 @@ impl Boundary {
         external: Option<Value>,
         scheduled_tasks: bool,
         recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
     ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -721,6 +781,66 @@ impl Boundary {
             instances["watch"] = json!({"key":Uuid::new_v4(),"package":{"source":"pinned","package":provider.application_ref()},"usePackage":"host"});
             packages.push(provider);
         }
+        if let Some(handler) = decisions {
+            let contract = maka_workspace_api::decisions_api::evaluate_contract();
+            let export_contract = contract.clone();
+            native
+                .insert(
+                    "test.decisions_api".into(),
+                    Arc::new(move |_, _| {
+                        let handler = handler.clone();
+                        let export_contract = export_contract.clone();
+                        Box::pin(async move {
+                            NativeActivation {
+                                exports: Ok(BTreeMap::from([(
+                                    maka_workspace_api::decisions_api::EXPORT.into(),
+                                    maka_plugin_core::runtime::Published {
+                                        contract: export_contract,
+                                        value: handler,
+                                    },
+                                )])),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert test decisions_api");
+            let dec_pkg = package(
+                "test.decisions_api",
+                EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.decisions_api".into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        maka_workspace_api::decisions_api::EXPORT.into(),
+                        Export {
+                            contract: contract.clone(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                },
+            );
+            imports.insert(
+                "decisions_api".into(),
+                Import {
+                    contract,
+                    cardinality: Cardinality::Optional,
+                },
+            );
+            bindings["decisions_api"] = json!([{
+                "kind": "instance",
+                "path": ["decisions_api"],
+                "export": maka_workspace_api::decisions_api::EXPORT
+            }]);
+            instances["decisions_api"] = json!({
+                "key": Uuid::new_v4(),
+                "usePackage": "host",
+                "package": { "source": "pinned", "package": dec_pkg.application_ref() }
+            });
+            packages.push(dec_pkg);
+        }
         let agent_pkg = package(
             "test.agent",
             EntryDeclaration {
@@ -905,6 +1025,7 @@ impl Boundary {
             external,
             false,
             self.recall,
+            None,
         )
         .await;
         self.revision += 1;
@@ -933,6 +1054,7 @@ impl Boundary {
             external,
             false,
             self.recall,
+            None,
         )
         .await;
         self.revision += 1;

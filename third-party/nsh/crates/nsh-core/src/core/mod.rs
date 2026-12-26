@@ -61,6 +61,7 @@ mod ui_scale;
 #[cfg(not(target_arch = "wasm32"))]
 mod video_source;
 mod viewport;
+pub use viewport::ScrollListenerSnapshot;
 mod views;
 mod watch;
 mod web_evaluation;
@@ -1165,6 +1166,9 @@ struct Rare {
     /// A text block: its attachments (inline views and images, in text
     /// order) whose native views are inside its own.
     attached: Vec<NodeId>,
+    /// Resolved horizontal auto margins `(left, right)` for a text node's
+    /// selection hit box ([`ViewProps::selection_margins`]).
+    selection_margins: (Points, Points),
     /// Paragraph settings of a text block or input; most leave them all
     /// as they are by default.
     paragraph: Paragraph,
@@ -1240,6 +1244,7 @@ impl Default for Rare {
             macos_backdrop: None,
             windows_backdrop: None,
             attached: Vec::new(),
+            selection_margins: (Points::ZERO, Points::ZERO),
             paragraph: Paragraph::default(),
             base_layout: None,
             ranked_children: Vec::new(),
@@ -1485,14 +1490,15 @@ impl Node {
         if let Some(overlay) = self.root.as_ref().and_then(|root| root.overlay.as_ref()) {
             props.overlay_anchor = overlay.native_anchor;
             props.beyond_root = overlay.beyond_root;
-            props.overlay_closing = overlay.beyond_root && overlay.closing;
             props.tab_after = overlay.tab_after;
         }
         props.key_parent = self.rare().key_parent;
+        props.selection_margins = self.rare().selection_margins;
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
-        if self.states & crate::tailwind::state::DISABLED != 0 {
+        props.disabled = self.states & crate::tailwind::state::DISABLED != 0;
+        if props.disabled {
             props.accessibility.state.disabled = true;
         }
         if self.spare || self.hidden_in_text || self.left_behind {
@@ -1788,9 +1794,14 @@ struct LaidText {
 }
 
 impl<P> TextContext<P> {
+    #[cfg(test)]
     fn new(text: Arc<AttributedText>) -> Self {
+        Self::new_for(text, false)
+    }
+
+    fn new_for(text: Arc<AttributedText>, merge_paint_spans: bool) -> Self {
         Self {
-            layout_hash: text.layout_hash(),
+            layout_hash: text.layout_hash_for(merge_paint_spans),
             alignments: Default::default(),
             options: Default::default(),
             spacers: Vec::new(),
@@ -2524,6 +2535,10 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// A view was disabled, or the focus or a view around it moved, since
+    /// the last commit round: the focus may be on a disabled input
+    /// (`focus::blur_disabled_input`).
+    disabled_focus: bool,
     /// The view the core blurred as it left the window, until it takes the
     /// focus again (`classes::blur_detached_focus`).
     blur_told: Option<NodeId>,

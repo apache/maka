@@ -43,7 +43,9 @@ members = [
     "products/maka/cli",
     "plugins/settings/store",
     "products/maka/desktop-shell",
+    "products/maka/mobile-core",
     "products/maka/ios-shell",
+    "products/maka/android-shell",
     "products/maka/host-shell",
     "products/maka/client",
     "products/maka/terminal-shell",
@@ -113,6 +115,7 @@ maka-python-runtime = { path = "platform/python-runtime" }
 maka-mcp = { path = "plugins/agent/mcp" }
 hex = "0.4.3"
 maka-app-client = { path = "products/maka/client" }
+maka-mobile-core = { path = "products/maka/mobile-core" }
 nsh-terminal = { path = "third-party/nsh/crates/nsh-terminal" }
 nsh-updater = { path = "third-party/nsh/crates/nsh-updater" }
 nsh-platform-linux = { path = "third-party/nsh/crates/nsh-platform-linux", default-features = false, features = ["js", "shader", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
@@ -152,7 +155,7 @@ maka-notes-native = { path = "plugins/application/notes/native" }
 maka-web-api = { path = "plugins/workspace/workspace-web/api" }
 maka-agent-api = { path = "plugins/agent/api" }
 maka-transport = { path = "platform/transport" }
-cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "619e28b5fdc5b4d124194c6e968ff7267f0f54e7" }
+cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "9ef3b19bd794b7176bd54e4df4f22404ca4707a7" }
 agent-client-protocol = { version = "5.7.0", default-features = false, features = ["unstable_protocol_v2", "unstable_quota", "unstable_session_options", "unstable_end_turn_token_usage"] }
 apply-patch = { path = "plugins/workspace/workspace-files/patch" }
 cap-fs-ext = "4.0.3"
@@ -352,8 +355,8 @@ nsh-core = { path = "third-party/nsh/crates/nsh-core" }
 nsh-platform-ios = { path = "third-party/nsh/crates/nsh-platform-ios" }
 nsh-platform-android = { path = "third-party/nsh/crates/nsh-platform-android" }
 nsh-system-controls = { path = "third-party/nsh-system-controls" }
-zbus = { git = "https://github.com/maka-agent/cua", rev = "619e28b5fdc5b4d124194c6e968ff7267f0f54e7" }
-nom = { git = "https://github.com/maka-agent/cua", rev = "619e28b5fdc5b4d124194c6e968ff7267f0f54e7" }
+zbus = { git = "https://github.com/maka-agent/cua", rev = "9ef3b19bd794b7176bd54e4df4f22404ca4707a7" }
+nom = { git = "https://github.com/maka-agent/cua", rev = "9ef3b19bd794b7176bd54e4df4f22404ca4707a7" }
 reqwest = { path = "third-party/reqwest" }
 gix-index = { path = "third-party/gix-index" }
 gix-discover = { path = "third-party/gix-discover" }

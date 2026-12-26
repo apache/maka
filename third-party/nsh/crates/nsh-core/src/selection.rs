@@ -119,6 +119,14 @@ pub trait SelectionTexts {
     /// Text `i`'s content box.
     fn frame(&self, i: usize) -> Bounds<Points>;
 
+    /// Text `i`'s hit box for pointer selection: its content box expanded by
+    /// any horizontal auto margins placing it inside its container. Defaults
+    /// to [`Self::frame`].
+    #[doc(hidden)]
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.frame(i)
+    }
+
     /// The UTF-16 offset of text `i` nearest `point` (inside its content
     /// box; the model clamps points into it first): the caret position a
     /// click there puts, as the text engine hit-tests its lines.
@@ -1149,6 +1157,29 @@ pub trait TextTree {
         let _ = view;
         (Point::default(), 1.0)
     }
+
+    /// Horizontal auto margins `(left, right)` expanding `view`'s selection
+    /// hit box in its own coordinates. Zero by default.
+    #[doc(hidden)]
+    fn selection_margins(&self, view: &Self::View) -> (Points, Points) {
+        let _ = view;
+        (Points::ZERO, Points::ZERO)
+    }
+}
+
+/// Expands a text's content box horizontally by its auto margins
+/// `(left, right)`.
+#[doc(hidden)]
+pub fn expand_hit_frame(frame: Bounds<Points>, margins: (Points, Points)) -> Bounds<Points> {
+    let left = margins.0.max(Points::ZERO);
+    let right = margins.1.max(Points::ZERO);
+    if left == Points::ZERO && right == Points::ZERO {
+        return frame;
+    }
+    Bounds::new(
+        point(frame.origin.x - left, frame.origin.y),
+        size(frame.size.width + left + right, frame.size.height),
+    )
 }
 
 /// A text [`list_texts`] listed.
@@ -1165,6 +1196,10 @@ pub struct ListedText<V> {
     pub zoom: f32,
     /// Its content box in the root's coordinates ([`SelectionTexts::frame`]).
     pub frame: Bounds<Points>,
+    /// Its hit box for pointer selection in the root's coordinates
+    /// ([`SelectionTexts::hit_frame`]).
+    #[doc(hidden)]
+    pub hit_frame: Bounds<Points>,
     /// The list marker beside it ([`marker_of`], [`SelectionTexts::marker`]).
     pub marker: Option<String>,
 }
@@ -1201,12 +1236,15 @@ pub fn list_texts<T: TextTree>(tree: &T, root: &T::View) -> Vec<ListedText<T::Vi
                 *chrome = Some((text.text.clone(), frame));
             } else {
                 let marker = marker_of(chrome.take().as_ref(), frame);
+                let (left, right) = tree.selection_margins(view);
+                let hit_frame = expand_hit_frame(frame, (left * zoom, right * zoom));
                 out.push(ListedText {
                     view: view.clone(),
                     text,
                     origin,
                     zoom,
                     frame,
+                    hit_frame,
                     marker,
                 });
             }
@@ -1352,10 +1390,15 @@ pub fn reading_order(runs: &[(Bounds<Points>, Range<usize>)]) -> Option<Vec<usiz
     Some(out)
 }
 
-/// Puts `items[start..]` in `order` ([`reading_order`]'s indices).
+/// Puts the items from `start` that `order` lists ([`reading_order`]'s
+/// indices) in that order. The items after them stay where they are: Android
+/// lists every text before it orders the first group.
 pub fn reorder<T>(items: &mut Vec<T>, start: usize, order: &[usize]) {
-    let mut taken: Vec<Option<T>> = items.drain(start..).map(Some).collect();
-    items.extend(order.iter().filter_map(|&i| taken[i - start].take()));
+    let mut taken: Vec<Option<T>> = items.drain(start..start + order.len()).map(Some).collect();
+    items.splice(
+        start..start,
+        order.iter().filter_map(|&i| taken[i - start].take()),
+    );
 }
 
 /// The virtual list rows a selection keeps rendered: the nodes of the
@@ -1513,8 +1556,27 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     let h_overlaps =
         |a: Bounds<Points>, b: Bounds<Points>| a.left() < b.right() && b.left() < a.right();
 
-    // 1. Inside a text's frame: topmost (last in paint order) wins when frames overlap.
-    if let Some(i) = (0..count).rfind(|&i| texts.frame(i).contains(&point)) {
+    // 1. Inside a text's own frame first, then inside an expanded auto-margin
+    // hit box: topmost (last in paint order) wins on own frames, and inside a
+    // margin box the nearest text whose own frame overlaps that box wins so an
+    // empty margin never steals hits beside an overlapping text.
+    if let Some(i) = (0..count)
+        .rfind(|&i| texts.frame(i).contains(&point))
+        .or_else(|| {
+            let i = (0..count).rfind(|&i| texts.hit_frame(i).contains(&point))?;
+            let area = texts.hit_frame(i);
+            (0..count)
+                .filter(|&j| {
+                    let f = texts.frame(j);
+                    h_overlaps(f, area) && f.top() < area.bottom() && area.top() < f.bottom()
+                })
+                .min_by(|&a, &b| {
+                    let dist = |i| (h_dist(texts.frame(i)) + v_dist(texts.frame(i))).0;
+                    dist(a).total_cmp(&dist(b))
+                })
+                .or(Some(i))
+        })
+    {
         return Some(at(i));
     }
 
@@ -1526,7 +1588,7 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     let mut col_below: Option<(usize, Points)> = None;
     let mut any_covering_x = false;
     for i in 0..count {
-        let frame = texts.frame(i);
+        let frame = texts.hit_frame(i);
         if h_dist(frame) != Points::ZERO {
             continue;
         }
@@ -1547,21 +1609,21 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     let nearest_in_column = |anchor: Bounds<Points>, above: bool, base: Option<(usize, Points)>| {
         let mut best = base;
         for i in 0..count {
-            let frame = texts.frame(i);
+            let frame = texts.hit_frame(i);
             if !h_overlaps(frame, anchor) {
                 continue;
             }
             if above && frame.bottom() <= point.y {
                 let d = point.y - frame.bottom();
                 if best.is_none_or(|(bi, b)| {
-                    d < b || (d == b && h_dist(frame) <= h_dist(texts.frame(bi)))
+                    d < b || (d == b && h_dist(frame) <= h_dist(texts.hit_frame(bi)))
                 }) {
                     best = Some((i, d));
                 }
             } else if !above && frame.top() > point.y {
                 let d = frame.top() - point.y;
                 if best.is_none_or(|(bi, b)| {
-                    d < b || (d == b && h_dist(frame) < h_dist(texts.frame(bi)))
+                    d < b || (d == b && h_dist(frame) < h_dist(texts.hit_frame(bi)))
                 }) {
                     best = Some((i, d));
                 }
@@ -1573,9 +1635,9 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
                            other_idx: Option<usize>,
                            above: bool,
                            base: Option<(usize, Points)>| {
-        let anchor = texts.frame(anchor_idx);
+        let anchor = texts.hit_frame(anchor_idx);
         let restrict = other_idx
-            .map(|o| texts.frame(o))
+            .map(|o| texts.hit_frame(o))
             .filter(|o| o.size.width < anchor.size.width && h_overlaps(*o, anchor));
         // Among texts overlapping `anchor` that sit closer vertically than
         // `base` (and stay within any narrower opposite-side column), pick the
@@ -1583,7 +1645,7 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         // pull in a closer text from a disjoint sibling column.
         let sub_anchor = (0..count)
             .filter(|&i| {
-                let frame = texts.frame(i);
+                let frame = texts.hit_frame(i);
                 if frame.size.width <= Points::ZERO || !h_overlaps(frame, anchor) {
                     return false;
                 }
@@ -1600,7 +1662,7 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
                 }
             })
             .min_by(|&a, &b| {
-                let (fa, fb) = (texts.frame(a), texts.frame(b));
+                let (fa, fb) = (texts.hit_frame(a), texts.hit_frame(b));
                 h_dist(fa)
                     .partial_cmp(&h_dist(fb))
                     .unwrap_or(std::cmp::Ordering::Equal)
@@ -1612,7 +1674,7 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
                     .then_with(|| if above { b.cmp(&a) } else { a.cmp(&b) })
             });
         match sub_anchor {
-            Some(sub) => nearest_in_column(texts.frame(sub), above, base),
+            Some(sub) => nearest_in_column(texts.hit_frame(sub), above, base),
             None => base,
         }
     };
@@ -1635,9 +1697,9 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
             col_above = refine_covering(b, None, true, None);
         }
     } else if let Some(anchor) = (0..count)
-        .filter(|&i| texts.frame(i).size.width > Points::ZERO)
+        .filter(|&i| texts.hit_frame(i).size.width > Points::ZERO)
         .min_by(|&a, &b| {
-            let (fa, fb) = (texts.frame(a), texts.frame(b));
+            let (fa, fb) = (texts.hit_frame(a), texts.hit_frame(b));
             h_dist(fa)
                 .partial_cmp(&h_dist(fb))
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1648,7 +1710,7 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
                 })
         })
     {
-        let anchor_frame = texts.frame(anchor);
+        let anchor_frame = texts.hit_frame(anchor);
         col_above = nearest_in_column(anchor_frame, true, None);
         col_below = nearest_in_column(anchor_frame, false, None);
     }
@@ -1658,7 +1720,7 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     // Where the row ends: the bottom of its tallest text.
     let mut row_bottom = Points::ZERO;
     for i in 0..count {
-        let frame = texts.frame(i);
+        let frame = texts.hit_frame(i);
         if point.y >= frame.top() && point.y < frame.bottom() {
             row_bottom = row_bottom.max(frame.bottom());
             let distance = h_dist(frame);
@@ -1668,7 +1730,7 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         }
     }
     if let Some((i, row_h_dist)) = nearest {
-        let row_frame = texts.frame(i);
+        let row_frame = texts.hit_frame(i);
         // Whether text `a` is the tail of the line just above the point's
         // row rather than a column of its own: it sits on one line with a
         // text above the point that is in the row's column (a key-value
@@ -1676,16 +1738,16 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         // `105 - 592.5  Lightning`). Past the end of the shorter row, the
         // point is on that row, as a browser hit-tests the row's line box.
         let tail_of_line_above = |a: usize| {
-            let af = texts.frame(a);
+            let af = texts.hit_frame(a);
             // The bottom of the line above the row, in the row's column.
             let line_above = (0..count)
-                .map(|q| texts.frame(q))
+                .map(|q| texts.hit_frame(q))
                 .filter(|qf| h_overlaps(*qf, row_frame) && qf.bottom() <= row_frame.top())
                 .map(|qf| qf.bottom())
                 .reduce(Points::max);
             line_above.is_some_and(|bottom| {
                 (0..count).any(|p| {
-                    let pf = texts.frame(p);
+                    let pf = texts.hit_frame(p);
                     p != a
                         && pf.bottom() == bottom
                         && h_overlaps(pf, row_frame)
@@ -1700,8 +1762,8 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         // right sidebar, or blank space in a 1-line table cell beside a
         // wrapped sibling cell).
         if let Some((a, to_above)) = col_above
-            && !h_overlaps(texts.frame(a), row_frame)
-            && h_dist(texts.frame(a)) < row_h_dist
+            && !h_overlaps(texts.hit_frame(a), row_frame)
+            && h_dist(texts.hit_frame(a)) < row_h_dist
             && !tail_of_line_above(a)
         {
             return Some(match col_below {
@@ -1710,8 +1772,8 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
                 // still on its own row.
                 Some((b, to_below))
                     if to_below < to_above
-                        && h_dist(texts.frame(b)) < row_h_dist
-                        && texts.frame(b).top() < row_bottom =>
+                        && h_dist(texts.hit_frame(b)) < row_h_dist
+                        && texts.hit_frame(b).top() < row_bottom =>
                 {
                     start_of(b)
                 }
@@ -1722,10 +1784,10 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     }
 
     // 4. Between rows, above all, or below all.
-    if (0..count).all(|i| texts.frame(i).bottom() > point.y) {
+    if (0..count).all(|i| texts.hit_frame(i).bottom() > point.y) {
         return Some(start_of(0));
     }
-    let below_all = (0..count).all(|i| texts.frame(i).bottom() <= point.y);
+    let below_all = (0..count).all(|i| texts.hit_frame(i).bottom() <= point.y);
     // Below and beside every text, in no text's column: the end, as a
     // browser's pointer past the end of a page's content selects to its end.
     if below_all && !any_covering_x {
@@ -1746,10 +1808,10 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
             // later sibling cells (e.g. a multi-column table), reach the end
             // of that row instead of truncating at column 1.
             let target = if below_all {
-                let af = texts.frame(a);
+                let af = texts.hit_frame(a);
                 (a..count)
                     .rev()
-                    .find(|&i| v_overlaps(texts.frame(i), af))
+                    .find(|&i| v_overlaps(texts.hit_frame(i), af))
                     .unwrap_or(a)
             } else {
                 a
@@ -1763,12 +1825,12 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     // Fallback when only zero-width or zero-height frames exist.
     let above = (0..count)
         .rev()
-        .find(|&i| texts.frame(i).bottom() <= point.y);
-    let below = (0..count).find(|&i| texts.frame(i).top() > point.y);
+        .find(|&i| texts.hit_frame(i).bottom() <= point.y);
+    let below = (0..count).find(|&i| texts.hit_frame(i).top() > point.y);
     Some(match (above, below) {
         (Some(a), Some(b)) => {
-            let to_above = point.y - texts.frame(a).bottom();
-            let to_below = texts.frame(b).top() - point.y;
+            let to_above = point.y - texts.hit_frame(a).bottom();
+            let to_below = texts.hit_frame(b).top() - point.y;
             if to_above <= to_below {
                 end_of(a)
             } else {
@@ -3589,6 +3651,10 @@ mod tests {
         let shifted: Vec<usize> = order.iter().map(|i| i + 1).collect();
         reorder(&mut items, 1, &shifted);
         assert_eq!(items, ["x", "a", "b", "c1", "c2"]);
+        // Texts listed after the group stay behind it.
+        let mut items = vec!["x", "c1", "c2", "a", "b", "y", "z"];
+        reorder(&mut items, 1, &shifted);
+        assert_eq!(items, ["x", "a", "b", "c1", "c2", "y", "z"]);
         // Already in order, a row, an overlay: mount order.
         let in_order = [
             (frame(0.0, 0.0, 10.0), 0..1),
@@ -4903,5 +4969,171 @@ mod tests {
                 black_box(copy_offset(black_box(&fake_texts), pos(n - 1, 15)));
             });
         }
+    }
+
+    struct HitFramed(Fake, Vec<(Points, Points)>);
+
+    impl SelectionTexts for HitFramed {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn content(&self, i: usize) -> &str {
+            self.0.content(i)
+        }
+
+        fn frame(&self, i: usize) -> Bounds<Points> {
+            self.0.frame(i)
+        }
+
+        fn hit_frame(&self, i: usize) -> Bounds<Points> {
+            expand_hit_frame(self.0.frame(i), self.1[i])
+        }
+
+        fn offset_at(&self, i: usize, point: Point<Points>) -> u32 {
+            self.0.offset_at(i, point)
+        }
+    }
+
+    #[test]
+    fn auto_margin_hit_frames_keep_aligned_table_cell_selection_inside_the_cell() {
+        // Three-column table: left [12..110], center [134..554], right [578..948].
+        // Short centered/right-aligned texts keep their natural width with auto margins
+        // filling the rest of their cell.
+        let spec: &[(&str, Frame)] = &[
+            ("a", (12.0, 0.0, 8.0, 20.0)),
+            ("C", (340.0, 0.0, 8.0, 20.0)),
+            ("1", (940.0, 0.0, 8.0, 20.0)),
+            ("long wrap", (12.0, 40.0, 72.0, 20.0)),
+            (
+                "This centered cell wraps narrow",
+                (134.0, 40.0, 420.0, 60.0),
+            ),
+            (
+                "This right cell wraps ending 42",
+                (578.0, 40.0, 370.0, 60.0),
+            ),
+            ("link", (12.0, 120.0, 32.0, 20.0)),
+            ("centered link", (292.0, 120.0, 104.0, 20.0)),
+            ("right link", (868.0, 120.0, 80.0, 20.0)),
+        ];
+        let margins = vec![
+            (Points::ZERO, Points::ZERO),
+            (Points(206.0), Points(206.0)),
+            (Points(362.0), Points::ZERO),
+            (Points::ZERO, Points::ZERO),
+            (Points::ZERO, Points::ZERO),
+            (Points::ZERO, Points::ZERO),
+            (Points::ZERO, Points::ZERO),
+            (Points(158.0), Points(158.0)),
+            (Points(290.0), Points::ZERO),
+        ];
+        let raw = Fake::new(spec);
+        let texts = HitFramed(Fake::new(spec), margins);
+
+        // Without hit_frame, dragging or double-clicking the empty left of an aligned cell
+        // falls through to the row above or the neighboring column.
+        let mut raw_model = SelectionModel::new();
+        raw_model.press(&raw, at(150.0, 130.0), 2, false);
+        assert_eq!(raw_model.text(&raw), "narrow");
+        raw_model.press(&raw, at(590.0, 10.0), 2, false);
+        assert_eq!(raw_model.text(&raw), "C");
+
+        // 1. Drag from the empty left of "centered link" across its text.
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(150.0, 130.0), 1, false);
+        model.drag(&texts, at(410.0, 130.0));
+        assert_eq!(model.text(&texts), "centered link");
+
+        // 2. Drag from inside "link" into the empty left of "centered link".
+        model.press(&texts, at(20.0, 130.0), 1, false);
+        model.drag(&texts, at(150.0, 130.0));
+        assert_eq!(model.text(&texts), "ink");
+
+        // 3. Double-click the empty left of "centered link".
+        model.press(&texts, at(150.0, 130.0), 2, false);
+        assert_eq!(model.text(&texts), "centered");
+
+        // 4. Double-click the empty left of "1".
+        model.press(&texts, at(590.0, 10.0), 2, false);
+        assert_eq!(model.text(&texts), "1");
+
+        // 5. Drag from the empty left of "right link" across its text.
+        model.press(&texts, at(590.0, 130.0), 1, false);
+        model.drag(&texts, at(948.0, 130.0));
+        assert_eq!(model.text(&texts), "right link");
+    }
+
+    #[test]
+    fn auto_margin_hit_frame_does_not_cover_text_drawn_over_its_empty_space() {
+        // Header with absolute "Back" at x=[8..40] drawn before centered "Title" at
+        // x=[280..320] whose mx(auto) expands its hit_frame across [0..600].
+        let spec: &[(&str, Frame)] = &[
+            ("Back", (8.0, 0.0, 32.0, 20.0)),
+            ("Title", (280.0, 0.0, 40.0, 20.0)),
+        ];
+        let margins = vec![(Points::ZERO, Points::ZERO), (Points(280.0), Points(280.0))];
+        let texts = HitFramed(Fake::new(spec), margins);
+
+        // Drag across "Back".
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(8.0, 10.0), 1, false);
+        model.drag(&texts, at(40.0, 10.0));
+        assert_eq!(model.text(&texts), "Back");
+
+        // Drag across the first half of "Back".
+        model.press(&texts, at(8.0, 10.0), 1, false);
+        model.drag(&texts, at(24.0, 10.0));
+        assert_eq!(model.text(&texts), "Ba");
+
+        // Double-click inside "Back".
+        model.press(&texts, at(16.0, 10.0), 2, false);
+        assert_eq!(model.text(&texts), "Back");
+
+        // Dragging right-to-left on "Back" ending 4pt past its left edge keeps "Back".
+        model.press(&texts, at(40.0, 10.0), 1, false);
+        model.drag(&texts, at(4.0, 10.0));
+        assert_eq!(model.text(&texts), "Back");
+
+        // Dragging from the middle of "Back" to 4pt past its left edge selects "Ba".
+        model.press(&texts, at(24.0, 10.0), 1, false);
+        model.drag(&texts, at(4.0, 10.0));
+        assert_eq!(model.text(&texts), "Ba");
+
+        // Dragging left-to-right starting 4pt before "Back" selects "Back".
+        model.press(&texts, at(4.0, 10.0), 1, false);
+        model.drag(&texts, at(40.0, 10.0));
+        assert_eq!(model.text(&texts), "Back");
+
+        // Double-clicking 4pt beside "Back" selects "Back", not "Title".
+        model.press(&texts, at(4.0, 10.0), 2, false);
+        assert_eq!(model.text(&texts), "Back");
+        model.press(&texts, at(44.0, 10.0), 2, false);
+        assert_eq!(model.text(&texts), "Back");
+
+        // Drag from empty space nearer "Title" across "Title" still selects "Title".
+        model.press(&texts, at(200.0, 10.0), 1, false);
+        model.drag(&texts, at(320.0, 10.0));
+        assert_eq!(model.text(&texts), "Title");
+
+        // Two stacked short lines beside a taller centered title: vertical distance
+        // breaks the horizontal tie so hits beside the lower line stay on it.
+        let stacked_spec: &[(&str, Frame)] = &[
+            ("Name", (8.0, 0.0, 40.0, 18.0)),
+            ("Role", (8.0, 22.0, 40.0, 18.0)),
+            ("Title", (240.0, 0.0, 80.0, 40.0)),
+        ];
+        let stacked_margins = vec![
+            (Points::ZERO, Points::ZERO),
+            (Points::ZERO, Points::ZERO),
+            (Points(240.0), Points(240.0)),
+        ];
+        let stacked = HitFramed(Fake::new(stacked_spec), stacked_margins);
+        let mut stacked_model = SelectionModel::new();
+        stacked_model.press(&stacked, at(48.0, 30.0), 1, false);
+        stacked_model.drag(&stacked, at(4.0, 30.0));
+        assert_eq!(stacked_model.text(&stacked), "Role");
+        stacked_model.press(&stacked, at(4.0, 30.0), 2, false);
+        assert_eq!(stacked_model.text(&stacked), "Role");
     }
 }

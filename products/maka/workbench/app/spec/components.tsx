@@ -29,7 +29,8 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
+import { Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
+import { WorkbenchInput as Input } from '../WorkbenchInput';
 import { ChoiceIndicator } from '../ChoiceIndicator';
 import { Icon } from '../Icon';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from '../codeBlockLook';
@@ -206,6 +207,7 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
         padding: pad(),
         gap: 12,
         ...specSheet(12),
+        overflow: 'hidden',
       }}
     >
       <If when={title() || description() || ctx.hasSlot('header')}>
@@ -597,15 +599,68 @@ function renderStatusLine(ctx: SpecElementRenderContext): JSX.Element {
     }
   };
 
+  const hasDetail = () => {
+    const detail = p().detail;
+    return typeof detail === 'string' && detail.length > 0;
+  };
+
   return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0 }}>
-      <Icon name={iconInfo().icon} color={iconInfo().color} />
-      <Text style={[{ ...secondaryTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}>
-        {String(p().label ?? '')}
-      </Text>
-      <If when={typeof p().detail === 'string' && p().detail}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{String(p().detail)}</Text>
-      </If>
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 8,
+        minWidth: 0,
+        maxWidth: '100%',
+        flexShrink: 1,
+      }}
+    >
+      <View
+        style={{
+          height: secondaryTextStyle.lineHeight,
+          justifyContent: 'center',
+          flexShrink: 0,
+        }}
+      >
+        <Icon name={iconInfo().icon} color={iconInfo().color} />
+      </View>
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          columnGap: 8,
+          rowGap: 2,
+        }}
+      >
+        <Text
+          style={{
+            ...secondaryTextStyle,
+            color: C.text,
+            flexShrink: 1,
+            minWidth: 0,
+            maxWidth: '100%',
+          }}
+        >
+          {String(p().label ?? '')}
+        </Text>
+        <If when={hasDetail()}>
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.muted,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: '100%',
+            }}
+          >
+            {String(p().detail)}
+          </Text>
+        </If>
+      </View>
     </View>
   );
 }

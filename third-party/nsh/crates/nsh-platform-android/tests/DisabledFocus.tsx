@@ -7,6 +7,7 @@ function App() {
   const log = signal("");
   let second: ViewRef | undefined;
   let never: ViewRef | undefined;
+  let said: ViewRef | undefined;
   // Typing an "x" turns the field off, as a form does while it submits.
   const field = (name: string) => ({
     testID: name,
@@ -33,6 +34,10 @@ function App() {
       <Input {...field("never")} ref={(node) => (never = node)} disabled autoFocus />
       <View testID="ask" onPress={() => never?.focus()} style={{ height: 36, margin: 4 }}>
         <Text>ask</Text>
+      </View>
+      <Input {...field("said")} ref={(node) => (said = node)} accessibilityState={{ disabled: true }} />
+      <View testID="ask-said" onPress={() => said?.focus()} style={{ height: 36, margin: 4 }}>
+        <Text>ask said</Text>
       </View>
     </View>
   );

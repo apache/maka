@@ -377,6 +377,9 @@ final class Native {
     static native void environment(long handle, float[] values, boolean dark, String locale, String timeZone,
             String languages, String regional, String shortDate, int[] accent);
 
+    /** The typefaces {@link TextLayouts} gives changed: texts and inputs are measured and sent again. */
+    static native void fontsChanged(long handle);
+
     static native void event(long handle, int id, int kind, String text, int count, float x, float y);
 
     static native void pluginStart(long parentHandle, int id, long childHandle, String source, String contentHash,

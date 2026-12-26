@@ -484,9 +484,21 @@ fn svg_drawing(
                 lease.replace(crate::image::Lease::none());
                 return;
             };
-            if let Some((drawing, held)) = crate::svg::drawings::now(&location) {
+            if let Some((drawing, source_key, held)) =
+                crate::svg::drawings::now_keyed(&location, &context)
+            {
                 shown.set(Some(drawing));
                 lease.replace(held);
+                if let Some(refresh) =
+                    crate::svg::drawings::revalidate(location, context, source_key)
+                {
+                    task.replace(Some(super::spawn(async move {
+                        if let Some((drawing, held)) = refresh.await {
+                            shown.set(Some(drawing));
+                            lease.replace(held);
+                        }
+                    })));
+                }
                 return;
             }
             let load = crate::svg::drawings::load(location, context);

@@ -115,8 +115,12 @@ impl ViewKeys {
     /// is; one whose owner resolves to `None` belongs to a detached host and is
     /// omitted until re-attached. Those of typed characters
     /// ([`ViewKey::typed`]) come second.
+    /// On a `desktop` OS the keys of the main window's focus
+    /// ([`KeyBinding::for_focus`]) stay in that window. Elsewhere there is
+    /// one window, and an Android dialog matches its keys by its own id.
     pub(crate) fn bindings(
         &mut self,
+        desktop: bool,
         mut owner_host_window: impl FnMut(
             super::Owner,
         ) -> (Option<crate::NodeId>, Option<crate::NodeId>),
@@ -160,7 +164,9 @@ impl ViewKeys {
                         }
                     },
                 };
-                if window == crate::ROOT_ID {
+                // The focus in the main window stays while another window has
+                // the keyboard, whose keys are not that focus' own.
+                if window == crate::ROOT_ID && !(desktop && k.binding.for_focus) {
                     return Some((typed, k.binding));
                 }
                 Some((typed, k.binding.in_window(window)))
@@ -244,7 +250,7 @@ mod tests {
         keys.set_pass_through(id, false);
         assert!(keys.changed);
         assert!(keys.handler(id).is_some());
-        let (published, _) = keys.bindings(|_| (Some(1), Some(crate::ROOT_ID)));
+        let (published, _) = keys.bindings(false, |_| (Some(1), Some(crate::ROOT_ID)));
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].id, id);
         assert!(!published[0].pass_through);
@@ -261,6 +267,38 @@ mod tests {
             false,
         );
         assert_ne!(id2, id);
+        owner.dispose();
+    }
+
+    #[test]
+    fn the_keys_of_the_main_windows_focus_stay_in_it_on_a_desktop() {
+        use crate::keymap::{KeyFocus, KeyMatch, Keymap};
+        let runtime = crate::element::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = crate::element::create_root(|| ());
+        let key = Keystroke::parse_with("backspace", false).unwrap();
+        let fires = |for_focus: bool, desktop: bool, window: crate::NodeId| {
+            let mut keys = ViewKeys::default();
+            keys.add(
+                |id| KeyBinding::new(id, key, When::Always, false).focus_keys(for_focus),
+                Rc::from("backspace"),
+                Rc::new(|_| {}),
+                None,
+                false,
+                owner,
+                false,
+            );
+            let (published, _) = keys.bindings(desktop, |_| (Some(1), Some(crate::ROOT_ID)));
+            let found = Keymap::new(published).find_with(window, key, KeyFocus::default(), false);
+            matches!(found, KeyMatch::Fire(_))
+        };
+        let other = crate::ROOT_ID + 7;
+        assert!(fires(true, true, crate::ROOT_ID));
+        assert!(!fires(true, true, other));
+        // Any other binding of the main window is the app's.
+        assert!(fires(false, true, other));
+        // An Android dialog's keys come with the dialog's id.
+        assert!(fires(true, false, other));
         owner.dispose();
     }
 }

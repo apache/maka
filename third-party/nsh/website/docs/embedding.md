@@ -79,6 +79,9 @@ So:
    }
    ```
 
+   To fall back when the app cannot go on, set `onAppError` and check `error.isFatal`: it is false for an uncaught
+   exception, which the app outlives ([iOS](./ios.md#nshappview)).
+
 The constraints decide the area: pin the view to part of the screen and the NSH app fills only that part. The complete
 sample is `examples/embed-ios`; [iOS](./ios.md#nshappview) lists the view's members.
 
@@ -148,8 +151,9 @@ function your crate exports. `AppView::load` runs a TSX bundle in the same view 
    }
    ```
 
-The layout parameters decide the area. The complete sample is `examples/embed-android`; [Android](./android.md#nshview)
-lists the view's methods. The AAR runs TSX only: a Rust app, or a TSX app with Rust code or Rust nshm, ships on
+The layout parameters decide the area. To fall back when the app cannot go on, set `setAppErrorListener` and check
+`error.isFatal()`. The complete sample is `examples/embed-android`; [Android](./android.md#nshview) lists the view's
+methods. The AAR runs TSX only: a Rust app, or a TSX app with Rust code or Rust nshm, ships on
 Android as the APK `nsh package --target android` builds.
 
 ## Desktop

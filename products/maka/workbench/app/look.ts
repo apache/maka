@@ -24,7 +24,7 @@
 // The colors picked are used as they are; the ones derived from them (steps of
 // the surfaces, the accent as text and the text on the accent) are made to
 // stay readable.
-import { paletteTokens, parseHex, toHex, type PaletteRecipe } from './colorPalette';
+import { paletteTokens, parseHex, toHex, type PaletteRecipe } from './colorPalette.ts';
 
 export type LookId =
   | 'default'
@@ -744,4 +744,94 @@ function actionTokens(fill: string, content: string) {
     actionHover = readable(mix(fill, away, 0.16), onAction, 4.5);
   }
   return { action: fill, actionHover, onAction };
+}
+
+export type SideMarkPalette = {
+  /** Soft inline wash behind an idle marked passage. */
+  tint: string;
+  /** Stronger inline wash behind an active (open/drafting) marked passage. */
+  activeTint: string;
+  /** Dashed underline color for an idle marked passage. */
+  underline: string;
+  /** Solid underline color for an active marked passage. */
+  activeUnderline: string;
+};
+
+function compositeHex(rgbaHex: string, background: string): string {
+  const fg = rgbaHex.slice(1);
+  const bg = background.slice(1);
+  const alpha = fg.length === 8 ? Number.parseInt(fg.slice(6, 8), 16) / 255 : 1;
+  const blend = (offset: number) => {
+    const f = Number.parseInt(fg.slice(offset, offset + 2), 16);
+    const b = Number.parseInt(bg.slice(offset, offset + 2), 16);
+    return Math.round(f * alpha + b * (1 - alpha))
+      .toString(16)
+      .padStart(2, '0');
+  };
+  return `#${blend(0)}${blend(2)}${blend(4)}`;
+}
+
+/**
+ * Derives readable, theme-harmonious colors for inline side-question marks across all preset
+ * and custom looks: uses luminous washes on light backgrounds and deep saturated washes on
+ * dark backgrounds so text and links remain readable over the composited wash, stays monochrome
+ * on monochrome looks, and shifts to cool teal when the look's link accent is warm yellow/amber.
+ */
+export function sideMarkPalette(
+  colors: Pick<LookColors, 'background' | 'foreground' | 'primary'>,
+  look?: Look | null,
+): SideMarkPalette {
+  const { background, foreground: text, primary: accent } = colors;
+  const dark = darkBackground(background);
+  const high = !!look && lookChoice(look, 'contrast') === 'high';
+  const minimum = high ? 7 : 4.5;
+  const [, aa, ab] = lab(accent);
+  const [, ba, bb] = lab(background);
+  const accentChroma = Math.hypot(aa, ab);
+  const bgChroma = Math.hypot(ba, bb);
+
+  if (accentChroma < 0.015 && bgChroma < 0.015) {
+    const tint = `${text}${high ? '1f' : dark ? '14' : '0f'}`;
+    const activeTint = `${text}${high ? '30' : dark ? '24' : '1a'}`;
+    const stroke = readable(text, compositeHex(activeTint, background), minimum);
+    return {
+      tint,
+      activeTint,
+      underline: `${stroke}${high ? 'e0' : 'a8'}`,
+      activeUnderline: stroke,
+    };
+  }
+
+  const warmYellowAccent = ab > 0.07 && aa > -0.04 && aa < 0.14;
+  if (warmYellowAccent) {
+    const wash = dark ? '#115e59' : '#99f6e4';
+    const tint = `${wash}${high ? (dark ? '38' : '52') : dark ? '29' : '42'}`;
+    const activeTint = `${wash}${high ? (dark ? '52' : '7a') : dark ? '40' : '66'}`;
+    const stroke = readable(
+      dark ? '#2dd4bf' : '#0f766e',
+      compositeHex(activeTint, background),
+      minimum,
+    );
+    return {
+      tint,
+      activeTint,
+      underline: `${stroke}${high ? 'e6' : dark ? 'bf' : 'b8'}`,
+      activeUnderline: stroke,
+    };
+  }
+
+  const wash = dark ? '#71300b' : '#fef08a';
+  const tint = `${wash}${high ? (dark ? '38' : '5c') : dark ? '29' : '4d'}`;
+  const activeTint = `${wash}${high ? (dark ? '52' : '8c') : dark ? '40' : '7a'}`;
+  const stroke = readable(
+    dark ? '#fbbf24' : '#b45309',
+    compositeHex(activeTint, background),
+    minimum,
+  );
+  return {
+    tint,
+    activeTint,
+    underline: `${stroke}${high ? 'e6' : dark ? 'bf' : 'b8'}`,
+    activeUnderline: stroke,
+  };
 }

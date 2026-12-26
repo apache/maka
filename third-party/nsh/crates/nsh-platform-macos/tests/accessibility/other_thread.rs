@@ -235,8 +235,12 @@ pub(super) fn run() {
     run_until("the reader's end", || DONE.load(Ordering::SeqCst));
     let (ticks, hits, reads) = reader.join().expect("the reader read without a panic");
     // Without the accessibility API (a process the system does not trust),
-    // only AppKit's getters are exercised.
-    assert!(hits != Some(0), "the hit tests found the ticker");
+    // only AppKit's getters are exercised. With the display asleep a hit
+    // test finds nothing.
+    assert!(
+        hits != Some(0) || crate::display::asleep(),
+        "the hit tests found the ticker"
+    );
 
     assert!(ticks > 0, "the reader saw the ticker's label");
     assert!(!reads.is_empty());

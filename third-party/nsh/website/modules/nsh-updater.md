@@ -203,7 +203,12 @@ Both `installAndRestart` and [`installOnQuit`](#installonquit) reject with these
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Check that `checkForUpdate()` returned an update with `canInstall: true` (`installOnQuit` is desktop only). |
 
 On Linux and macOS the whole directory or `.app` is replaced, keeping the name the user gave it; on Windows the files
-are replaced one by one and put back if one fails.
+are replaced one by one and put back if one fails. If the app itself holds a file in its installation open without
+delete sharing on Windows (such as a local video or audio file being played), `installAndRestart` waits until the
+app's windows close as it exits before swapping the files and starting the new version; if that swap still fails at
+exit, the installed app stays unchanged, the downloaded archive is kept, the failure is logged, and the app restarts
+as the previous version. If another program holds the file, `installAndRestart` rejects immediately, leaves the app
+open, and names the program when Windows reports it.
 
 ## installOnQuit
 

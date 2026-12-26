@@ -31,6 +31,7 @@ use crate::{
         virtual_list::{self, RowFn, SeparatorFn, VirtualListEl},
     },
     geometry::Points,
+    keymap::{KeyFocus, KeyMatch},
     list_diff::{ListDiff, longest_increasing},
     tailwind::ClassList,
 };
@@ -38,6 +39,10 @@ use crate::{
 /// Lowered styles kept for reuse (many elements have the same styles);
 /// cleared when full.
 const STYLE_CACHE: usize = 4096;
+
+/// The fewest nodes a page has for its release to wait for the next commit
+/// ([`Core::can_part`]): under it, a commit of its own costs more.
+const MIN_PARTED: usize = 64;
 
 /// Rounds of polls and updates per run of the tasks, at most.
 const MAX_TASK_ROUNDS: u32 = 64;
@@ -1567,6 +1572,12 @@ pub(super) struct Components {
     /// itself): slot nodes as JS's are, their props going to the fill's one
     /// element ([`Core::reconcile_wrapper`]).
     pub(super) fill_holders: FxHashSet<NodeId>,
+    /// Pages out of the tree, to release in the next commit
+    /// ([`Core::can_part`]).
+    pub(super) parted: Vec<Expanded>,
+    /// The engine commits again right after a commit that left some
+    /// ([`Core::set_page_parting`]).
+    pub(super) parts_pages: bool,
     styles: FxHashMap<StyleRefinement, std::rc::Rc<ClassList>>,
     /// The styles a component on another's host gets from each above it,
     /// merged (by the lists', which the entry keeps).
@@ -1849,6 +1860,8 @@ impl Default for Components {
             slot_placement_generation: 0,
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
+            parted: Vec::new(),
+            parts_pages: false,
             styles: FxHashMap::default(),
             merges: FxHashMap::default(),
             filling: None,
@@ -5880,6 +5893,7 @@ impl<M: TextEngine> Core<M> {
         // joins the nested host as JS children and slots do, so the nested
         // component's view places it.
         let nested = parent != host && self.is_host(parent);
+        let part = !nested && self.can_part(&old);
         for o in old.into_iter().flatten() {
             // What fills a slot this view placed there stays (another
             // view's): it leaves first.
@@ -5895,7 +5909,11 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             self.unplace_children(&o, inst);
-            self.release_expanded(o);
+            if part {
+                self.part_with(o);
+            } else {
+                self.release_expanded(o);
+            }
         }
         (out, placeholder)
     }
@@ -7946,6 +7964,95 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether `old`, what a parent no longer has, only leaves the tree now
+    /// and is released by the next commit, which the engine runs once this
+    /// one is on its way to the screen: a large plain page, the one a tab
+    /// switch leaves. Freeing a thousand nodes is work the new page need not
+    /// wait for. (A page's own view often becomes the next page's: what is
+    /// left of the old one is then its rows, so they count together.)
+    fn can_part(&self, old: &[Option<Expanded>]) -> bool {
+        if !self.components.parts_pages
+            // A shared element's move and an animated removal read how a
+            // view goes (deleted, with what it holds).
+            || self.has_shared_ends()
+            || self.layout_animation.is_some()
+        {
+            return false;
+        }
+        let mut nodes = 0;
+        old.iter().flatten().all(|e| self.parts_with(e, &mut nodes))
+            && nodes >= MIN_PARTED
+            // The focus in the page is dropped with its view: a blur of a
+            // view out of the window goes round the app first, the release
+            // with it. (Freed earlier in this commit, the focused view is
+            // still named here.)
+            && self
+                .focus
+                .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id))
+                .is_none_or(|(focus, _)| {
+                    old.iter().flatten().all(|e| {
+                        self.placed(e)
+                            .into_iter()
+                            .all(|id| self.key(id).is_ok_and(|k| !self.is_within(focus, k)))
+                    })
+                })
+    }
+
+    /// Takes `e` out of the tree, for the next commit to release
+    /// ([`Self::can_part`]).
+    fn part_with(&mut self, e: Expanded) {
+        for id in self.placed(&e) {
+            if let Ok(key) = self.key(id)
+                && self.nodes[key as usize].parent != NO_KEY
+            {
+                self.unlink(key, true);
+            }
+        }
+        self.components.parted.push(e);
+    }
+
+    /// Whether `e` is views and texts of its own view only, none of them
+    /// reachable from the app (a ref) or with more to it than its node:
+    /// nothing can tell when they are freed. An alert can: one deleted in
+    /// the batch that shows its text again is not read twice. Counts them
+    /// into `nodes`.
+    fn parts_with(&self, e: &Expanded, nodes: &mut usize) -> bool {
+        *nodes += 1;
+        match e.part {
+            Part::Raw => true,
+            Part::Region(region) => self.components.regions.get(&region).is_none_or(|r| {
+                r.fill.is_none() && r.children.iter().all(|c| self.parts_with(c, nodes))
+            }),
+            Part::Node => {
+                matches!(e.tag, Tag::View | Tag::Text)
+                    && !self.is_alias(e.id)
+                    && e.attrs.element_ref().is_none()
+                    && e.attrs.component_ref().is_none()
+                    && !self.components.fill_holders.contains(&e.id)
+                    && !self.is_alert(e.id)
+                    && e.children.iter().all(|c| self.parts_with(c, nodes))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_alert(&self, id: NodeId) -> bool {
+        self.key(id).is_ok_and(|key| {
+            self.nodes[key as usize]
+                .props
+                .as_ref()
+                .is_some_and(|p| p.accessibility.role == crate::AccessibilityRole::Alert)
+        })
+    }
+
+    /// Releases the pages the last commit took out of the tree
+    /// ([`Self::can_part`]).
+    pub(super) fn release_parted(&mut self) {
+        for e in std::mem::take(&mut self.components.parted) {
+            self.release_expanded(e);
+        }
+    }
+
     /// Frees an expanded element and what it rendered (a slot's node is
     /// JS's: it only leaves the tree).
     pub(super) fn release_expanded(&mut self, e: Expanded) {
@@ -9299,6 +9406,128 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Runs the handler of a view's binding, with the text typed or else the
+    /// keystroke as written.
+    fn run_view_key(&mut self, binding: u32, typed: Option<String>) {
+        let found = self.components.executor.keys.borrow().handler(binding);
+        // A binding removed since the platform matched it.
+        if let Some((text, handler)) = found {
+            let text = typed.map_or(text, Rc::from);
+            let result = caught(|| handler(&text));
+            self.apply_actions();
+            if let Err(message) = result {
+                log::error!(target: "js", "a keyboard shortcut failed: {message}");
+            }
+        }
+    }
+
+    /// The key that fired `binding` goes on to the bindings below it, as if
+    /// that one were not there.
+    fn pass_key(&mut self, binding: u32) {
+        let _entered = self.components.runtime.enter();
+        let keymap = self.keymap();
+        let Some((keystroke, bound)) =
+            keymap.bindings().iter().find(|b| b.id == binding).map(|b| {
+                (
+                    b.keystroke,
+                    b.window.or_else(|| self.window_of_binding(b.id)),
+                )
+            })
+        else {
+            return;
+        };
+        let focused = self
+            .focus
+            .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
+        // The key was pressed in the window of the view that passes it on.
+        // The focus last reported may be another window's: GTK reports none
+        // when a window that kept its own is made active again.
+        let window = bound
+            .or_else(|| focused.map(|(key, _)| self.key_window(key)))
+            .unwrap_or(crate::ROOT_ID);
+        let focused = focused.filter(|&(key, _)| self.key_window(key) == window);
+        let focus = KeyFocus {
+            editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
+            ..KeyFocus::default()
+        };
+        let mut below = binding;
+        loop {
+            let found = keymap.find_below(below, window, keystroke, focus, false);
+            let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
+                break;
+            };
+            if id < crate::element::keys::FIRST_ID {
+                self.events.push(JsEvent::Event(
+                    crate::ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
+                ));
+            } else {
+                self.run_view_key(id, None);
+            }
+            if matches!(found, KeyMatch::Fire(_)) {
+                return;
+            }
+            below = id;
+        }
+        // The platform took the key as used, so an Escape in a dialog, which
+        // closes it unused, goes back from here, in the dialog's window.
+        let escape = crate::keymap::Keystroke {
+            modifiers: crate::keymap::Modifiers::default(),
+            key: crate::keymap::Key::Escape,
+        };
+        let in_dialog = match focused {
+            Some((key, _)) => self.in_modal(key, window),
+            None => self.has_dialog(window),
+        };
+        if keystroke == escape && in_dialog {
+            let _ = self.apply_op(Op::Command {
+                id: window,
+                command: Command::Back,
+            });
+        }
+    }
+
+    /// The window the view that made binding `id` shows in; `None` for an
+    /// app-wide binding and JS's. ([`crate::keymap::KeyBinding::window`] is
+    /// `None` for the main window's views too.)
+    fn window_of_binding(&self, id: u32) -> Option<NodeId> {
+        let owner = {
+            let keys = self.components.executor.keys.borrow();
+            let key = keys.list.iter().find(|k| k.binding.id == id && !k.app)?;
+            key.owner
+        };
+        self.host_and_window_of_owner(owner).1
+    }
+
+    /// Whether `window` shows a dialog, which has the keyboard then.
+    fn has_dialog(&self, window: NodeId) -> bool {
+        self.roots.iter().any(|&key| {
+            let node = &self.nodes[key as usize];
+            node.kind == Kind::Modal
+                && node.id != window
+                && self.key_window(key) == window
+                && self.displayed_in_tree(key)
+        })
+    }
+
+    /// Whether `key` is inside a dialog of `window`, its window (whose own
+    /// root is a modal too, but no dialog).
+    fn in_modal(&self, key: Key, window: NodeId) -> bool {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.id == window {
+                return false;
+            }
+            if node.kind == Kind::Modal {
+                return true;
+            }
+            k = node.parent;
+        }
+        false
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
@@ -9315,6 +9544,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::FocusBack { to, from, past } => self.focus_back = Some((to, from, past)),
             Action::FocusOrigin { to } => self.note_focus_origin(to),
+            Action::PassKey { binding } => self.pass_key(binding),
             Action::Dialog(mut dialog, answer) => {
                 dialog.id = self.components.next_dialog;
                 self.components.next_dialog += 1;
@@ -10449,16 +10679,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     return true;
                 }
-                let found = self.components.executor.keys.borrow().handler(binding);
-                // A binding removed since the platform matched it.
-                if let Some((text, handler)) = found {
-                    let text = typed.map_or(text, Rc::from);
-                    let result = caught(|| handler(&text));
-                    self.apply_actions();
-                    if let Err(message) = result {
-                        log::error!(target: "js", "a keyboard shortcut failed: {message}");
-                    }
-                }
+                self.run_view_key(binding, typed);
                 true
             }
             // A view's menu item runs here; JS's go to JS. A context menu
@@ -11002,9 +11223,10 @@ impl<M: TextEngine> Core<M> {
             keys.clear_host_windows();
             return self.components.js_keymap.clone();
         }
+        let desktop = self.components.environment.os.is_desktop();
         let (views, typed) = {
             let _entered = self.components.runtime.enter();
-            keys.bindings(|owner| self.host_and_window_of_owner(owner))
+            keys.bindings(desktop, |owner| self.host_and_window_of_owner(owner))
         };
         drop(keys);
         // The overlays' Escape ids, counting down from `u32::MAX` by window
@@ -11549,6 +11771,9 @@ fn row_position(
 ) -> Position {
     match count_signal {
         Some(count) => {
+            if let Some(moves) = moves {
+                moves.before_children();
+            }
             let index = crate::element::signal(index);
             made.set(Some(index));
             Position::of_rows(index.node(), count.node(), moves)

@@ -26,6 +26,7 @@
 //!   "android.permission.CAMERA",
 //!   { name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" },
 //! ]
+//! features = [{ name = "android.hardware.camera.any", required = false }]
 //! queries = ['<intent><action android:name="android.media.action.IMAGE_CAPTURE"/></intent>']
 //! application = ['<service android:name="..." android:exported="false"/>']
 //! libraries = ["android/libs/scanner-glue.jar"]
@@ -55,6 +56,7 @@
 //! `macos.infoPlist`, `macos.infoPlistStrings`, `macos.entitlements` (named
 //! as in `nsh.json`, which has no `linkerArgs` of its own), `ios.linkerArgs`,
 //! `android.permissions` (checked and spelled out as `nsh.json`'s are),
+//! `android.features` (required when one of the crates requires it),
 //! `android.queries`
 //! (`<intent>`, `<package>` and `<provider>` elements) and
 //! `android.application` (`<service>`, `<receiver>`, `<provider>`,
@@ -82,7 +84,7 @@ use serde_json::{Map, Value};
 use crate::{
     android::Library,
     apple::ApplePlatform,
-    package::{AndroidPermission, AppConfig},
+    package::{AndroidFeature, AndroidPermission, AppConfig, merge_android_feature},
     ui,
 };
 
@@ -115,6 +117,9 @@ pub(crate) struct ModuleMeta {
     pub(crate) macos_strings: Map<String, Value>,
     /// Android permissions (`<uses-permission>`).
     pub(crate) android_permissions: Vec<AndroidPermission>,
+    /// Android features (`<uses-feature>`), each once, with the crate whose
+    /// entry it is.
+    pub(crate) android_features: Vec<AndroidFeature>,
     /// Elements of the manifest's `<queries>`.
     pub(crate) android_queries: Vec<String>,
     /// Elements of the manifest's `<application>`.
@@ -591,6 +596,13 @@ impl ModuleMeta {
                         merge_package_android_permission(package_permissions, &at, entry)?;
                     }
                 }
+                "features" => {
+                    let at = format!("{name}: {at} `android.features`");
+                    for mut feature in parse_android_features(value, &at, warnings)? {
+                        feature.owner = Some(name.to_owned());
+                        merge_android_feature(&mut self.android_features, feature);
+                    }
+                }
                 "queries" => {
                     let elements = strings()?;
                     for e in &elements {
@@ -724,6 +736,11 @@ impl ModuleMeta {
             &self.android_permissions,
             &self.owners,
         );
+        for feature in &self.android_features {
+            if !config.features.iter().any(|have| have.name == feature.name) {
+                config.features.push(feature.clone());
+            }
+        }
         join_strings(&mut config.queries, self.android_queries.clone());
         join_strings(&mut config.application, self.android_application.clone());
         // The app's own first, then the crates'.
@@ -1037,6 +1054,30 @@ fn parse_android_permissions(
         out.push(checked);
     }
     Ok(out)
+}
+
+/// Parses `[package.metadata.nsh.android].features`: each item is either a
+/// feature's name or an object `{ name, required? }`.
+fn parse_android_features(
+    value: &Value,
+    at: &str,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<AndroidFeature>> {
+    value
+        .as_array()
+        .with_context(|| format!("{at} is a list of feature names or objects"))?
+        .iter()
+        .map(|entry| {
+            let feature: AndroidFeature = serde_ignored::deserialize(entry, |key| {
+                warnings.push(format!(
+                    "{at}: unknown key `{key}` in {entry} is not something this nsh reads: left out"
+                ));
+            })
+            .map_err(|error| anyhow::anyhow!("{at}: {error}"))?;
+            feature.check(at)?;
+            Ok(feature)
+        })
+        .collect()
 }
 
 /// One of a crate's linker arguments: what the linker takes as one argument
@@ -1639,6 +1680,73 @@ mod tests {
             error.starts_with("scanner: [package.metadata.nsh] `android.permissions`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn crates_features_are_required_by_any_and_settled_by_the_app() {
+        let features = |list: Value| json!({ "nsh": { "android": { "features": list } } });
+        let (meta, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            (
+                "scanner",
+                features(json!([
+                    { "name": "android.hardware.camera", "required": false },
+                    { "name": "android.hardware.nfc", "required": false, "version": 2 },
+                ])),
+                &[],
+            ),
+            (
+                "studio",
+                features(json!([
+                    "android.hardware.camera",
+                    { "name": "android.hardware.nfc", "required": false },
+                ])),
+                &[],
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("scanner: ") && warnings[0].contains("unknown key `version`"),
+            "{warnings:?}"
+        );
+        let feature = |name: &str, required, owner: Option<&str>| AndroidFeature {
+            name: name.into(),
+            required,
+            owner: owner.map(str::to_owned),
+        };
+        assert_eq!(
+            meta.android_features,
+            [
+                feature("android.hardware.camera", true, Some("studio")),
+                feature("android.hardware.nfc", false, Some("scanner")),
+            ]
+        );
+
+        // The app's word is final, either way.
+        let mut config = AppConfig::default();
+        config.android.features = vec![feature("android.hardware.camera", false, None)];
+        meta.apply(&mut config, Platform::Android).unwrap();
+        assert_eq!(
+            config.android.features().unwrap(),
+            [
+                feature("android.hardware.camera", false, None),
+                feature("android.hardware.nfc", false, Some("scanner")),
+            ]
+        );
+
+        for bad in [
+            json!("android.hardware.camera"),
+            json!(["camera"]),
+            json!([{ "name": "android.hardware.camera", "required": "false" }]),
+        ] {
+            let error = ModuleMeta::from_metadata(&metadata(&[("scanner", features(bad), &[])]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("scanner: [package.metadata.nsh] `android.features`"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

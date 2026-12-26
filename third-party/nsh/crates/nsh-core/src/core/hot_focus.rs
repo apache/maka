@@ -193,7 +193,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The input with the keyboard focus.
-    fn focused_input(&self) -> Option<Key> {
+    pub(super) fn focused_input(&self) -> Option<Key> {
         let (key, id) = self.focus?;
         // Its id and key may be another view's since: that one never had
         // the focus.

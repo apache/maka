@@ -56,6 +56,8 @@ struct Texts {
     origins: Vec<((f32, f32), f32)>,
     /// Each text's content box in the area's coordinates.
     frames: Vec<Bounds<Points>>,
+    /// Each text's selection hit box in the area's coordinates.
+    hit_frames: Vec<Bounds<Points>>,
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
     /// Every line the area shows, when it mounts only those in view.
@@ -81,6 +83,10 @@ impl SelectionTexts for Texts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.frames[i]
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.hit_frames[i]
     }
 
     fn offset_at(&self, i: usize, p: Point<Points>) -> u32 {
@@ -147,6 +153,7 @@ fn collect(area: &NshView) -> Texts {
             .origins
             .push(((listed.origin.x.0, listed.origin.y.0), listed.zoom));
         texts.frames.push(listed.frame);
+        texts.hit_frames.push(listed.hit_frame);
         texts.markers.push(listed.marker);
     }
     texts
@@ -190,6 +197,10 @@ impl TextTree for Views {
     fn content_offset(&self, view: &NshView) -> (Point<Points>, f32) {
         let (x, y) = crate::scroll::bounds_origin(view);
         (point(Points(x), Points(y)), crate::scroll::zoom(view))
+    }
+
+    fn selection_margins(&self, view: &NshView) -> (Points, Points) {
+        view.state().props().selection_margins
     }
 }
 

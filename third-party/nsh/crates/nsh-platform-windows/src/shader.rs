@@ -1037,6 +1037,19 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
     }
 }
 
+/// Whether a shader in sight in `view` waits for a picture that ends its
+/// drawing: it does not animate, or its pipeline still compiles.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn picture_due(surface: &Surface, view: &NshView) -> bool {
+    let waits = view
+        .state()
+        .shader
+        .as_ref()
+        .is_some_and(|s| s.view.wants_frame() && (!s.view.animates() || s.view.compiling()));
+    (waits && in_sight_on(surface, view))
+        || view.with_children(|children| children.iter().any(|c| picture_due(surface, c)))
+}
+
 /// Whether `view` may show: attached to its surface, with neither it nor
 /// an ancestor hidden or concealed (screens below the top one).
 fn in_sight(view: &NshView) -> bool {
@@ -3745,5 +3758,99 @@ mod tests {
                 "opaque partial offscreen inside",
             );
         }
+    }
+
+    #[test]
+    fn picture_due_waits_for_still_and_compiling_shaders_only() {
+        let surface = Surface::new(Default::default());
+        if !surface.wait_for_shader_renderer() {
+            eprintln!("shader: no GPU, skipped");
+            return;
+        }
+        surface.resized((80, 60), 1.0);
+        let static_wgsl = "fn shade(uv: vec2f) -> vec4f { return vec4f(uv.x, uv.y, 0.0, 1.0); }";
+        let animated_wgsl =
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(abs(sin(nsh.time)), uv.y, 0.0, 1.0); }";
+        let mount = |id: NodeId, src: &str| {
+            let shader = Shader::compile(src).expect("shader compiles");
+            let layer = Arc::new(ShaderLayer::new(shader, &[], &mut Vec::new()));
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::geom::rect(0.0, 0.0, 40.0, 40.0),
+                    },
+                    MountItem::Shader {
+                        id,
+                        layer: Some(layer),
+                    },
+                ],
+            );
+        };
+
+        // 1. A non-animating shader waits until its first picture lands.
+        mount(2, static_wgsl);
+        assert!(
+            picture_due(&surface, &surface.root),
+            "still shader must mark picture_due before its first frame"
+        );
+        assert!(surface.animating());
+        let start = std::time::Instant::now();
+        let mut t = 1.0;
+        while picture_due(&surface, &surface.root)
+            && start.elapsed() < std::time::Duration::from_secs(10)
+        {
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !picture_due(&surface, &surface.root),
+            "still shader clears picture_due once rendered"
+        );
+        assert!(!surface.animating());
+
+        // 2. An animated shader stops marking picture_due once its pipeline is compiled.
+        mount(3, animated_wgsl);
+        let start = std::time::Instant::now();
+        // First step starts pipeline compilation (`compiling` is set by `render`).
+        surface.step_frame_clients_at(t);
+        t += 1.0 / 60.0;
+        while surface
+            .view(3)
+            .and_then(|v| v.state().shader.as_ref().map(|s| s.view.compiling()))
+            .unwrap_or(false)
+            && start.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+        }
+        let animated = surface.view(3).expect("animated shader view");
+        assert!(
+            animated
+                .state()
+                .shader
+                .as_ref()
+                .is_some_and(|s| s.view.animates() && s.view.wants_frame() && !s.view.compiling()),
+            "animated shader should remain live and compiled"
+        );
+        assert!(
+            !picture_due(&surface, &surface.root),
+            "compiled endless animated shader must not hold picture_due"
+        );
+        assert!(!surface.animating());
+
+        surface.stop();
     }
 }

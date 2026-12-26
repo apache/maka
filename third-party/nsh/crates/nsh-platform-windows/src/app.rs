@@ -802,7 +802,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     }
     wait_for_replaced_process();
     options.notifications = true;
-    run(Start::Source(source), options, None)
+    run(Start::Source(Box::new(source)), options, None)
 }
 
 /// Runs an embedding application's [`EngineConfig`] in a window until it is
@@ -822,7 +822,7 @@ pub fn run_app_with_config(
 }
 
 enum Start {
-    Source(AppSource),
+    Source(Box<AppSource>),
     Config(Box<EngineConfig>),
 }
 
@@ -1030,10 +1030,12 @@ fn run_on_this_thread(
     // The app to run, when it is known now (a dev server's comes later).
     let dev_host = matches!(&start, Start::Source(source) if source.is_dev_server());
     let app = match &start {
-        Start::Source(AppSource::Rust(root)) => Some(App::Rust(root.clone())),
-        Start::Source(AppSource::Bundle(bundle)) => Some(App::Js(bundle.clone())),
-        #[cfg(feature = "dev")]
-        Start::Source(AppSource::DevServer(_)) => None,
+        Start::Source(source) => match source.as_ref() {
+            AppSource::Rust(root) => Some(App::Rust(root.clone())),
+            AppSource::Bundle(bundle) => Some(App::Js(bundle.clone())),
+            #[cfg(feature = "dev")]
+            AppSource::DevServer(_) => None,
+        },
         Start::Config(config) => Some(config.app.clone()),
     };
     // A development host's window waits for its app, which brings the
@@ -1103,22 +1105,24 @@ fn run_on_this_thread(
     }
     crate::window::sync_size_now(view.surface(), view.hwnd());
     match start {
-        Start::Source(AppSource::Rust(root)) => view.load(App::Rust(root)),
-        Start::Source(AppSource::Bundle(bundle)) => {
-            // A bundle that fails to load runs no JS, so nothing opens the
-            // app's windows: say so and quit, rather than leave a process
-            // with no window (a bundle that calls a runtime it was not
-            // built for: an export of `nsh:rt` this runner does not have).
-            let title = options.title.clone();
-            view.surface().set_load_failed(Box::new(move |message| {
-                fatal_error(&format!("{title} could not start.\n\n{message}"));
-                // SAFETY: a plain call on this, the UI thread.
-                unsafe { PostQuitMessage(1) };
-            }));
-            view.load(App::Js(bundle))
-        }
-        #[cfg(feature = "dev")]
-        Start::Source(AppSource::DevServer(url)) => crate::dev::start(&view, url),
+        Start::Source(source) => match *source {
+            AppSource::Rust(root) => view.load(App::Rust(root)),
+            AppSource::Bundle(bundle) => {
+                // A bundle that fails to load runs no JS, so nothing opens the
+                // app's windows: say so and quit, rather than leave a process
+                // with no window (a bundle that calls a runtime it was not
+                // built for: an export of `nsh:rt` this runner does not have).
+                let title = options.title.clone();
+                view.surface().set_load_failed(Box::new(move |message| {
+                    fatal_error(&format!("{title} could not start.\n\n{message}"));
+                    // SAFETY: a plain call on this, the UI thread.
+                    unsafe { PostQuitMessage(1) };
+                }));
+                view.load(App::Js(bundle))
+            }
+            #[cfg(feature = "dev")]
+            AppSource::DevServer(url) => crate::dev::start(&view, url),
+        },
         Start::Config(config) => view.load_with_config(*config),
     }
     crate::system::environment_applied(view.surface());
@@ -1321,7 +1325,12 @@ mod tests {
         use nsh_core::platform::ColorScheme;
         let view = AppView::new(None, AppOptions::default()).unwrap();
         let surface = view.surface().clone();
-        let scheme = || surface.environment.get().color_scheme;
+        let scheme = || {
+            let app = surface.appearance.get();
+            app.resolve(surface.environment.get().color_scheme)
+        };
+        // What the engine hears, which resolves the app's own itself.
+        let system = || surface.environment.get().color_scheme;
         view.set_appearance(Appearance::Dark);
         assert_eq!(scheme(), ColorScheme::Dark);
         view.set_appearance(Appearance::Light);
@@ -1329,8 +1338,12 @@ mod tests {
         // The app's own appearance wins over the host's.
         crate::system::set_appearance(&surface, Appearance::Dark);
         assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(system(), ColorScheme::Light);
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(system(), ColorScheme::Dark);
         view.set_appearance(Appearance::Light);
         assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(system(), ColorScheme::Light);
         // Under "system" the host's again.
         crate::system::set_appearance(&surface, Appearance::System);
         assert_eq!(scheme(), ColorScheme::Light);

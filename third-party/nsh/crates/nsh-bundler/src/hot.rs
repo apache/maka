@@ -7,19 +7,19 @@
 //! code changed; the runtime runs them again in the live JS context.
 //!
 //! The transform makes top-level components (functions with a capitalized
-//! name whose body contains JSX) hot: each is registered with
-//! `__nsh_hot.component(module, name, fn, signature)`, which returns a stable
-//! proxy. The signature changes when the component's own code, or the
-//! module's code outside components, changes. Top-level `context()`
-//! calls go through `__nsh_hot.context` so contexts keep their identity;
-//! top-level `const`s made by `signal()` / `createNavStack()` go through
-//! `__nsh_hot.keep`, so a module that runs again keeps their state (and a
-//! navigator its screens) while their initializer's code is the same. A
-//! function passed to a top-level `mount()` is a component too (named
+//! name and JSX, other than factories that only return functions) hot: each
+//! is registered with `__nsh_hot.component(module, name, fn, signature)`,
+//! which returns a stable proxy. The signature changes when the component's
+//! own code, or the module's code outside components, changes. Top-level
+//! `context()` calls go through `__nsh_hot.context` so contexts keep their
+//! identity; top-level `const`s made by `signal()` / `createNavStack()` go
+//! through `__nsh_hot.keep`, so a module that runs again keeps their state
+//! (and a navigator its screens) while their initializer's code is the same.
+//! A function passed to a top-level `mount()` is a component too (named
 //! `mount#<n>`), so the hot runtime can keep the mounted tree.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
 };
 
@@ -27,14 +27,16 @@ use oxc::{
     allocator::{Allocator, ArenaVec},
     ast::{
         ast::{
-            Argument, ArrowFunctionExpression, AssignmentOperator, AssignmentTarget,
-            BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, Function,
-            IdentifierName, Program, Statement, VariableDeclaration, VariableDeclarationKind,
+            Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentOperator,
+            AssignmentTarget, BindingPattern, Declaration, ExportDefaultDeclarationKind,
+            Expression, Function, IdentifierName, JSXElement, JSXFragment, Program, Statement,
+            VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
         },
         builder::AstBuilder,
     },
-    ast_visit::{Visit, VisitMut, walk_mut},
+    ast_visit::{Visit, VisitMut, walk, walk_mut},
     span::{GetSpan, SPAN, Span},
+    syntax::scope::ScopeFlags,
 };
 
 /// Name of the hot runtime global.
@@ -57,11 +59,11 @@ const KEPT: &[&str] = &["signal", "createNavStack"];
 struct HasJsx(bool);
 
 impl<'a> Visit<'a> for HasJsx {
-    fn visit_jsx_element(&mut self, _: &oxc::ast::ast::JSXElement<'a>) {
+    fn visit_jsx_element(&mut self, _: &JSXElement<'a>) {
         self.0 = true;
     }
 
-    fn visit_jsx_fragment(&mut self, _: &oxc::ast::ast::JSXFragment<'a>) {
+    fn visit_jsx_fragment(&mut self, _: &JSXFragment<'a>) {
         self.0 = true;
     }
 }
@@ -70,16 +72,229 @@ pub(crate) fn is_component_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase())
 }
 
-pub(crate) fn function_has_jsx(f: &oxc::ast::ast::Function<'_>) -> bool {
+fn function_has_jsx(f: &Function<'_>) -> bool {
     let mut v = HasJsx::default();
-    v.visit_function(f, oxc::syntax::scope::ScopeFlags::empty());
+    v.visit_function(f, ScopeFlags::empty());
     v.0
 }
 
-pub(crate) fn expression_has_jsx(e: &Expression<'_>) -> bool {
+fn arrow_has_jsx(f: &ArrowFunctionExpression<'_>) -> bool {
+    let mut v = HasJsx::default();
+    v.visit_arrow_function_expression(f);
+    v.0
+}
+
+fn expression_has_jsx(e: &Expression<'_>) -> bool {
     let mut v = HasJsx::default();
     v.visit_expression(e);
     v.0
+}
+
+/// Whether `f` is a component body: it contains JSX, and is not a component
+/// factory or higher-order function whose own body has no JSX and only
+/// returns functions.
+pub(crate) fn is_component_function(f: &Function<'_>) -> bool {
+    function_has_jsx(f) && !function_returns_only_functions(f)
+}
+
+/// Whether `f` is an arrow component body ([`is_component_function`]).
+pub(crate) fn is_component_arrow(f: &ArrowFunctionExpression<'_>) -> bool {
+    arrow_has_jsx(f) && !arrow_returns_only_functions(f)
+}
+
+fn function_returns_only_functions(f: &Function<'_>) -> bool {
+    let Some(body) = &f.body else {
+        return false;
+    };
+    let mut locals = Locals::default();
+    for item in &f.params.items {
+        reject_pattern(&item.pattern, &mut locals.bindings);
+    }
+    locals.hoist_functions(&body.statements);
+    walk::walk_function(&mut locals, f, ScopeFlags::empty());
+
+    let mut check = CheckOwn::new(&locals.bindings);
+    walk::walk_function(&mut check, f, ScopeFlags::empty());
+    !check.has_jsx && check.returns > 0 && !check.non_fn_return
+}
+
+fn arrow_returns_only_functions(f: &ArrowFunctionExpression<'_>) -> bool {
+    let mut locals = Locals::default();
+    for item in &f.params.items {
+        reject_pattern(&item.pattern, &mut locals.bindings);
+    }
+    if let ArrowFunctionBody::FunctionBody(body) = &f.body {
+        locals.hoist_functions(&body.statements);
+    }
+    walk::walk_arrow_function_expression(&mut locals, f);
+
+    let mut check = CheckOwn::new(&locals.bindings);
+    walk::walk_arrow_function_expression(&mut check, f);
+    match &f.body {
+        ArrowFunctionBody::FunctionBody(_) => {
+            !check.has_jsx && check.returns > 0 && !check.non_fn_return
+        }
+        body => {
+            !check.has_jsx
+                && body
+                    .as_expression()
+                    .is_some_and(|expr| is_returned_function(expr, &locals.bindings))
+        }
+    }
+}
+
+/// Local bindings declared in a function's own scope (stopping at nested
+/// functions): `true` when known to hold a function and never reassigned.
+#[derive(Default)]
+struct Locals {
+    in_var_stmt: bool,
+    bindings: HashMap<String, bool>,
+}
+
+impl Locals {
+    fn hoist_functions(&mut self, stmts: &[Statement<'_>]) {
+        for stmt in stmts {
+            if let Statement::FunctionDeclaration(f) = stmt
+                && f.body.is_some()
+                && let Some(id) = &f.id
+            {
+                self.bindings.entry(id.name.to_string()).or_insert(true);
+            }
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Locals {
+    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    fn visit_block_statement(&mut self, block: &oxc::ast::ast::BlockStatement<'a>) {
+        self.hoist_functions(&block.body);
+        walk::walk_block_statement(self, block);
+    }
+
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        if let Statement::VariableDeclaration(v) = stmt {
+            let prev = std::mem::replace(&mut self.in_var_stmt, true);
+            walk::walk_statement(self, stmt);
+            self.in_var_stmt = prev;
+            for decl in &v.declarations {
+                if v.kind == VariableDeclarationKind::Const
+                    && let BindingPattern::BindingIdentifier(id) = &decl.id
+                    && let Some(init) = &decl.init
+                    && is_returned_function(init, &self.bindings)
+                {
+                    self.bindings.entry(id.name.to_string()).or_insert(true);
+                } else {
+                    reject_pattern(&decl.id, &mut self.bindings);
+                }
+            }
+        } else {
+            walk::walk_statement(self, stmt);
+        }
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if !self.in_var_stmt {
+            reject_pattern(&it.id, &mut self.bindings);
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_assignment_target(&mut self, it: &AssignmentTarget<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = it {
+            self.bindings.insert(id.name.to_string(), false);
+        }
+        walk::walk_assignment_target(self, it);
+    }
+}
+
+/// Checks a function's own body (stopping at nested functions) for JSX and
+/// `return` statements.
+struct CheckOwn<'l> {
+    locals: &'l HashMap<String, bool>,
+    has_jsx: bool,
+    returns: usize,
+    non_fn_return: bool,
+}
+
+impl<'l> CheckOwn<'l> {
+    fn new(locals: &'l HashMap<String, bool>) -> Self {
+        Self {
+            locals,
+            has_jsx: false,
+            returns: 0,
+            non_fn_return: false,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for CheckOwn<'_> {
+    fn visit_jsx_element(&mut self, _: &JSXElement<'a>) {
+        self.has_jsx = true;
+    }
+
+    fn visit_jsx_fragment(&mut self, _: &JSXFragment<'a>) {
+        self.has_jsx = true;
+    }
+
+    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    fn visit_return_statement(&mut self, ret: &oxc::ast::ast::ReturnStatement<'a>) {
+        self.returns += 1;
+        if !ret
+            .argument
+            .as_ref()
+            .is_some_and(|expr| is_returned_function(expr, self.locals))
+        {
+            self.non_fn_return = true;
+        }
+        walk::walk_return_statement(self, ret);
+    }
+}
+
+fn reject_pattern(pattern: &BindingPattern<'_>, locals: &mut HashMap<String, bool>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            locals.insert(id.name.to_string(), false);
+        }
+        BindingPattern::AssignmentPattern(a) => reject_pattern(&a.left, locals),
+        BindingPattern::ObjectPattern(o) => {
+            for p in &o.properties {
+                reject_pattern(&p.value, locals);
+            }
+            if let Some(rest) = &o.rest {
+                reject_pattern(&rest.argument, locals);
+            }
+        }
+        BindingPattern::ArrayPattern(a) => {
+            for el in a.elements.iter().flatten() {
+                reject_pattern(el, locals);
+            }
+            if let Some(rest) = &a.rest {
+                reject_pattern(&rest.argument, locals);
+            }
+        }
+    }
+}
+
+fn is_returned_function(expr: &Expression<'_>, locals: &HashMap<String, bool>) -> bool {
+    match expr.get_inner_expression() {
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+        Expression::Identifier(id) => locals.get(id.name.as_str()).copied().unwrap_or(false),
+        Expression::SequenceExpression(s) => s
+            .expressions
+            .last()
+            .is_some_and(|last| is_returned_function(last, locals)),
+        Expression::ConditionalExpression(c) => {
+            is_returned_function(&c.consequent, locals)
+                && is_returned_function(&c.alternate, locals)
+        }
+        _ => false,
+    }
 }
 
 fn hash(parts: &[&str]) -> String {
@@ -143,8 +358,18 @@ fn variable_targets(index: usize, v: &VariableDeclaration<'_>, out: &mut Vec<Tar
         let name = id.name.as_str();
         let Some(init) = &decl.init else { continue };
         match init {
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-                if is_component_name(name) && expression_has_jsx(init) =>
+            Expression::ArrowFunctionExpression(f)
+                if is_component_name(name) && is_component_arrow(f) =>
+            {
+                out.push(Target::Arrow {
+                    index,
+                    declarator: d,
+                    name: name.to_owned(),
+                    span: decl.span,
+                });
+            }
+            Expression::FunctionExpression(f)
+                if is_component_name(name) && is_component_function(f) =>
             {
                 out.push(Target::Arrow {
                     index,
@@ -175,10 +400,10 @@ fn variable_targets(index: usize, v: &VariableDeclaration<'_>, out: &mut Vec<Tar
     }
 }
 
-fn function_target(index: usize, f: &oxc::ast::ast::Function<'_>, out: &mut Vec<Target>) {
+fn function_target(index: usize, f: &Function<'_>, out: &mut Vec<Target>) {
     if let Some(id) = &f.id
         && is_component_name(&id.name)
-        && function_has_jsx(f)
+        && is_component_function(f)
     {
         out.push(Target::Function {
             index,
@@ -441,5 +666,112 @@ fn wrap_init<'a>(
             c.span = span;
         }
         d.init = Some(wrapped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oxc::{allocator::Allocator, codegen::Codegen, parser::Parser, span::SourceType};
+
+    use super::*;
+
+    fn transformed(source: &str) -> String {
+        let allocator = Allocator::default();
+        let mut program = Parser::new(&allocator, source, SourceType::tsx())
+            .parse()
+            .program;
+        transform(&allocator, &mut program, source, "App.tsx");
+        Codegen::new().build(&program).code
+    }
+
+    fn has_component(code: &str, name: &str) -> bool {
+        code.contains(&format!("__nsh_hot.component(\"App.tsx\", \"{name}\","))
+    }
+
+    #[test]
+    fn component_factories_are_not_wrapped_as_components() {
+        let code = transformed(
+            r#"import { mount, Text, View } from "nsh";
+function Speaker(name: string) {
+  return (props: { line: string }) => <Text>{`${name}: ${props.line}`}</Text>;
+}
+export const ArrowSpeaker = (name: string) => (props: { line: string }) => <Text>{`${name}: ${props.line}`}</Text>;
+const ExprSpeaker = function (name: string) {
+  return function (props: { line: string }) {
+    return <Text>{`${name}: ${props.line}`}</Text>;
+  };
+};
+function LocalConst(name: string) {
+  const Inner = (props: { line: string }) => <Text>{`${name}: ${props.line}`}</Text>;
+  return Inner;
+}
+function LocalFn(name: string) {
+  function Inner(props: { line: string }) {
+    return <Text>{`${name}: ${props.line}`}</Text>;
+  }
+  return Inner;
+}
+export function WithBox(Comp: any) {
+  return (props: any) => <View><Comp {...props} /></View>;
+}
+function Pick(loud: boolean) {
+  return loud
+    ? ((props: { line: string }) => <Text>{props.line}</Text>) as any
+    : (props: { line: string }) => <View><Text>{props.line}</Text></View>;
+}
+const Mio = Speaker("Mio");
+mount(() => <Mio line="hello" />);
+"#,
+        );
+        for factory in [
+            "Speaker",
+            "ArrowSpeaker",
+            "ExprSpeaker",
+            "LocalConst",
+            "LocalFn",
+            "WithBox",
+            "Pick",
+            "Mio",
+        ] {
+            assert!(!has_component(&code, factory), "{factory} in:\n{code}");
+        }
+        assert!(has_component(&code, "mount#0"), "{code}");
+    }
+
+    #[test]
+    fn components_with_jsx_callbacks_stay_hot_components() {
+        let code = transformed(
+            r#"import { Text, View } from "nsh";
+function EachItems(props: { xs: string[] }) {
+  return <Each of={props.xs}>{(x) => <Text>{x}</Text>}</Each>;
+}
+function MappedItems(props: { xs: string[] }) {
+  return props.xs.map((x) => <Text>{x}</Text>);
+}
+export const ArrowMapped = (props: { xs: string[] }) => props.xs.map((x) => <Text>{x}</Text>);
+function Gate(props: { show: boolean }) {
+  if (!props.show) return null;
+  return <Text>on</Text>;
+}
+function PartialAccessor(props: { show: boolean }) {
+  if (!props.show) return null;
+  return () => <Text>on</Text>;
+}
+function StatefulAccessor(props: { label: string }) {
+  const head = <Text>{props.label}</Text>;
+  return () => <View>{head}</View>;
+}
+"#,
+        );
+        for component in [
+            "EachItems",
+            "MappedItems",
+            "ArrowMapped",
+            "Gate",
+            "PartialAccessor",
+            "StatefulAccessor",
+        ] {
+            assert!(has_component(&code, component), "{component} in:\n{code}");
+        }
     }
 }

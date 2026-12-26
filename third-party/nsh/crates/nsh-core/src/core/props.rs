@@ -1255,7 +1255,10 @@ impl<M: TextEngine> Core<M> {
                     // where it is, over the time it has run so far.
                     Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
                         let elapsed = now.saturating_duration_since(since);
-                        state.run = Some((before, now - (d - elapsed), d));
+                        // A clock may not reach back past the computer's
+                        // start (Windows): a longer run starts over.
+                        let since = now.checked_sub(d - elapsed).unwrap_or(now);
+                        state.run = Some((before, since, d));
                         self.transition_starts.push(MountItem::ShaderTransition {
                             id,
                             duration,
@@ -1602,6 +1605,7 @@ impl<M: TextEngine> Core<M> {
                         ScrollProp::Bounces(on) => b.bounces = on,
                         ScrollProp::ScrollsToTop(on) => b.scrolls_to_top = on,
                         ScrollProp::SmoothWheel(on) => b.smooth_wheel = on,
+                        ScrollProp::WheelMomentum(on) => b.wheel_momentum = on,
                         ScrollProp::WheelLineHeight(h) => b.wheel_line_height = h.max(Points::ZERO),
                         ScrollProp::ContentInset(i) => b.content_inset = i,
                         ScrollProp::ScrollbarInset(i) => {
@@ -2541,9 +2545,6 @@ impl<M: TextEngine> Core<M> {
                     && state.closing != closing
                 {
                     state.closing = closing;
-                    if state.beyond_root {
-                        self.mark(key, dirty::VIEW_PROPS);
-                    }
                     if self.nodes[key as usize]
                         .events
                         .contains(EventKind::PressOutside)

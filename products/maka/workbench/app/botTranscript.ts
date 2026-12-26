@@ -24,6 +24,8 @@ import { createBotTranscriptCore } from './botTranscriptCore';
 export type { BotOutboxStatus, BotTranscriptMessage } from './botTranscriptCore';
 export {
   botChatHidesRow,
+  resolveBotHiddenTailAnchorKey,
+  botTurnActivity,
   botTurnEnding,
   reportedWorker,
 } from './botTranscriptCore';

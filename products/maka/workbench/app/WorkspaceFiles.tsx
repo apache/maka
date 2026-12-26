@@ -18,7 +18,7 @@
  */
 
 import { Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { type FileDrag, NativeFileTree } from './NativeFileTree';
 import { Icon } from './Icon';

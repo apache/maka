@@ -42,13 +42,13 @@ import {
 } from 'nsh';
 import {
   ContextMenu as BaseContextMenu,
-  Input as BaseInput,
   Menu as BaseMenu,
   Popover as BasePopover,
   Presence,
   ResizablePanel,
   ResizablePanelGroup,
 } from 'nsh/base';
+import { WorkbenchInput as BaseInput } from './WorkbenchInput';
 import brandMark from './assets/tray-bold.svg';
 import { C, dropdownMotionProps, lineWidth, motion, radius, SidebarToggle } from './ui';
 import { tr, isRtlLayout } from './locale';

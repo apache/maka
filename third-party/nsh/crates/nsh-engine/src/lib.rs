@@ -208,6 +208,7 @@ pub(crate) fn append_taken(
 /// stream of messages each handled more slowly than the next arrives, so
 /// that the queue never empties, no longer holds the turn off (its timers,
 /// its commit, its collection) for as long as the stream lasts.
+#[cfg(not(target_arch = "wasm32"))]
 const COALESCE_LONGEST: Duration = nsh_core::time::FRAME;
 
 /// The shortest time between two deliveries of mouse motion: a frame at
@@ -1056,7 +1057,18 @@ pub fn verify_package(
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
     runs_on(&package, host).map_err(|e| e.to_string())?;
-    unpack_verified_package(package, assets_root)
+    unpack_verified_package(package, assets_root).map_err(|e| match e {
+        UnpackError::Bundle(e) | UnpackError::Write(e) => e,
+    })
+}
+
+/// Why [`unpack_verified_package`] failed.
+#[cfg(feature = "js-core")]
+pub(crate) enum UnpackError {
+    /// The package's bundle cannot be read.
+    Bundle(String),
+    /// Its assets could not be written: they may be another time.
+    Write(String),
 }
 
 /// Whether `host` meets `package`'s requirements. Its minimum runtime was
@@ -1070,30 +1082,43 @@ pub(crate) fn runs_on(
     host.check(&package.requirements)
 }
 
+/// Held while a package's assets are written or deleted: callers at once do
+/// not write, or delete, the same ones.
+#[cfg(feature = "js-core")]
+pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// In the directory of a package's assets once they are all written.
+#[cfg(feature = "js-core")]
+pub(crate) const COMPLETE: &str = ".complete";
+
 /// Writes the assets of `package`, already verified, under `assets_root`
 /// (`<root>/<app id>/<package identity>/`, once per package): the second half
 /// of [`verify_package`], for callers that check the verified header first
-/// (`updates::open`) and so verify once.
+/// (`updates::open`) and so verify once. What a failure leaves there is not
+/// [`COMPLETE`]; it is not deleted, as another process may be writing it.
 #[cfg(feature = "js-core")]
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
     assets_root: &std::path::Path,
-) -> Result<LoadedPackage, String> {
-    let bundle = Bundle::from_package(&package)?;
+) -> Result<LoadedPackage, UnpackError> {
+    let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
-    let done = dir.join(".complete");
+    let done = dir.join(COMPLETE);
+    let _unpacked = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
     if !done.exists() {
-        let assets = dir.join("assets");
-        for (path, data) in &package.assets {
-            // Paths were checked (relative, no `..`) when the package was read.
-            let dest = assets.join(path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(&done, b"").map_err(|e| e.to_string())?;
+        let write = |path: &std::path::Path, data: &[u8]| {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, data))
+                .map_err(|err| format!("{}: {err}", path.display()))
+        };
+        // Paths were checked (relative, no `..`) when the package was read.
+        package
+            .assets
+            .iter()
+            .try_for_each(|(path, data)| write(&dir.join("assets").join(path), data))
+            .and_then(|()| write(&done, b""))
+            .map_err(UnpackError::Write)?;
     }
     Ok(LoadedPackage {
         bundle,
@@ -2182,9 +2207,14 @@ impl EngineConfig {
     /// install one, so a host process is not quit out from under it.
     #[doc(hidden)]
     pub fn __on_engine_panic(&mut self, hook: impl Fn() + Send + Sync + 'static) {
-        self.context = self.context.clone().with(OnEnginePanic {
-            hook: std::sync::Arc::new(hook),
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.context = self.context.clone().with(OnEnginePanic {
+                hook: std::sync::Arc::new(hook),
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = hook;
     }
 
     /// Where a runner opens the main window of an app with nsh.json
@@ -2417,7 +2447,7 @@ enum Message {
     /// data.
     HostEvent(String, nsh_core::JsonValue),
     /// A parent `<PluginSurface>` JSON message delivered to `SpaceBridge.onMessage`.
-    SpaceMessage(nsh_core::JsonValue),
+    SpaceJson(nsh_core::JsonValue),
     /// A parent `<PluginSurface>` raw binary frame delivered to `SpaceBridge.onBinary`.
     SpaceBinary(Vec<u8>),
     /// An event of one of this app's calls ([`HostSender`]): delivered as
@@ -3028,7 +3058,7 @@ impl EngineControl {
     /// Delivers a JSON control message from a parent `<PluginSurface>` into
     /// this child engine's `SpaceBridge.onMessage` listeners.
     pub fn send_space_message(&self, data: nsh_core::JsonValue) {
-        let _ = self.tx.send(Message::SpaceMessage(data));
+        let _ = self.tx.send(Message::SpaceJson(data));
     }
 
     /// Delivers raw bytes from a parent `<PluginSurface>` into this child
@@ -3049,11 +3079,13 @@ impl EngineControl {
 /// Runs on the engine thread after a panic is caught, before the thread
 /// returns. Installed by a platform backend
 /// ([`EngineConfig::__on_engine_panic`]). Not a public type.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 struct OnEnginePanic {
     hook: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OnEnginePanic {
     fn call(&self) {
         (self.hook)();
@@ -4256,6 +4288,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                         }),
                         host: Rc::new(host_bridge),
                         lazy_rows: config.content_culling,
+                        #[cfg(feature = "js-core")]
                         embedded: config.context.get::<EmbeddedHost>().is_some(),
                     }
                 };
@@ -4366,6 +4399,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     /// When the loop wakes next for timers or throttled work (excluding idle GC).
+    #[cfg(not(target_arch = "wasm32"))]
     fn work_deadline(&self) -> Option<Instant> {
         if self.clock.is_manual() {
             None
@@ -5063,7 +5097,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
+        // Only here: the pages this leaves are released below, before
+        // another message can reach what is in them (while quitting, by the
+        // next commit or with the core).
+        state.core.set_page_parting(true);
         let batch = state.commit(script);
+        state.core.set_page_parting(false);
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
@@ -5074,6 +5113,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The page this turn's batch replaced is freed now that the batch is
+        // on its way (`Core::set_page_parting`).
+        if !self.quitting && state.core.has_parted_pages() {
+            let batch = state.commit(script);
+            state.submit_mount(&**sink, batch);
         }
         // The trial's period is over: the main thread answers after this
         // turn's batch, and the answer tells the trial the app is healthy
@@ -5270,6 +5315,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// that one is due even with messages queued ([`drive`]): a quiet
     /// moment waits for an empty queue, and a queue that never empties
     /// would otherwise never collect.
+    #[cfg(not(target_arch = "wasm32"))]
     fn collection_overdue(&self) -> bool {
         self.last_gc.elapsed() >= self.gc_longest()
     }
@@ -7604,7 +7650,7 @@ fn handle<M: TextEngine>(
                 script.host_event(&name, data);
             }
         }
-        Message::SpaceMessage(data) => {
+        Message::SpaceJson(data) => {
             if let Some(script) = script {
                 script.deliver_space_message(&data);
             }

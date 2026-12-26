@@ -35,7 +35,10 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    `AbortError` and lets the blocking transfer stop at its next chunk, retry wait or stall timeout, deleting its `.part`
    files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
-   - On desktop, unpacks next to the app, checks the new app, swaps it in, then restarts the app as
+   - On desktop, unpacks next to the app, checks the new app, swaps it in (or, on Windows when Restart Manager confirms
+     that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
+     once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
+     immediately with the holding process names when known), then restarts the app as
      `Application.restart()` does (`DesktopCommand::Restart`): this run quits, and the new version starts once it has
      exited (`nsh_core::restart`). Or `installOnQuit` unpacks and checks it now (`Installation::stage`) and leaves the
      swap (`Staged::finish`) for when the app quits: the desktop runners call `nsh_core::restart::run_at_exit` once
@@ -109,6 +112,10 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    app build may run it), as an incompatible extension is. Such a kept `next.nshpkg` is verified again, and its
    refusal logged, at every launch until a download replaces it or an app build meets it: a full hash on the startup
    path, accepted as `current.nshpkg` is hashed at every launch already.
+   Only a refused package is deleted: one that cannot be read, or its assets written (a full disk), stays for the
+   next launch. A launch that runs `current.nshpkg` accepts its build if the trust store does not have it.
+   Extracted assets count only once `.complete` is in their directory: it is written last and deleted first
+   (`remove_unpacked`). Unpacking that fails deletes nothing, as another process may be writing the same package.
    On desktops the app may run already, which the platform finds out only later (single instance, links, files). The
    first process holds `updates/lock` until it exits. A launch that does not get it and will hand over and exit
    (`hands_over`, from `app.json`) changes nothing and picks `current.nshpkg`; another instance of an app that runs
@@ -119,7 +126,7 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    back), and so does a package whose requirements the engine's own UI sets do not meet, which runs no code (the
    launcher checked it against the profile of the same sets, so only an embedder running other sets gets there, and
    the engine's updater does not download it again); `TRIAL_PERIOD` (10 s) after the first frame, or the engine stopping before (the user quit), it is healthy:
-   its build is accepted in the trust store (`updates/trust`) and it becomes `current.nshpkg`. Past the period the
+   it becomes `current.nshpkg` and then its build is accepted in the trust store (`updates/trust`). Past the period the
    engine thread, on its own clock, hands the platform a main-thread task (`MountSink::run_on_main_thread`) whose
    answer (`Message::TrialHealthy`) tells the trial on the engine thread, so both threads must still run work. A
    process crash tells nothing, nor does an engine or a main thread that hangs (the task never runs), so the file
@@ -182,7 +189,14 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   holding the running executable or an open file (such as a file-backed font), but can rename the files themselves:
   `swap_entries` swaps entry by entry (descending into in-use directories and evacuating removed ones), undoes on
   failure, and records any nested directories that kept leftovers in `.nsh-updater-leftovers` so the next
-  `remove_leftovers` cleans only them without walking the whole installation.
+  `remove_leftovers` cleans only them without walking the whole installation. When a file opened without
+  `FILE_SHARE_DELETE` (such as a local media file played by Media Foundation) refuses renaming while the app runs,
+  `swap_entries` rolls back and queries Windows Restart Manager (`rstrtmgr`); `Staged::finish(&self)` returns
+  `io::ErrorKind::ResourceBusy` and keeps the unpacked stage only when rollback succeeded and this process alone holds
+  the lock, letting `installAndRestart` finish the stage in `run_at_exit` (retrying briefly for async handle release)
+  after the windows and views have been dropped. Locks held by other processes or of unknown ownership fail immediately
+  (keeping the app open and the downloaded archive on disk) and include the other process names in the error when
+  Restart Manager reports them.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is
@@ -222,6 +236,9 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
 - **Packages run on trial, by file name.** Renaming `next.nshpkg` to `trying.nshpkg` marks the trial in one step, and
   a download during a trial writes `next.nshpkg` without touching the package that runs. Accepting only once healthy
   keeps the rollback floor (`TrustStore::accept_receipt`) at a build that ran.
+- **Installed first, accepted second.** Between two writes the process can die or the disk fill up. Accepted first, the
+  next launch would delete `trying.nshpkg` as never proven and refuse the older `current.nshpkg` as rolled back.
+  Installed first, the worst left behind is a missing record, which the next launch writes.
 - **A package is never wider than the app.** Its capabilities are granted at most the shipped app's, its id must be the
   shipped app's, and the update source and roots come from the shipped app, so a package cannot redirect later
   updates.

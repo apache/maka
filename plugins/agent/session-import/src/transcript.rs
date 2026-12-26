@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("source attachment changed since preview")]
+    AttachmentChanged,
     #[error("source read failed ({primary}); file cleanup also failed ({cleanup})")]
     Cleanup {
         #[source]

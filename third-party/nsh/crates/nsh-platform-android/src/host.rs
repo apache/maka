@@ -27,9 +27,9 @@ use nsh_core::{
     platform::{Network, NetworkKind},
 };
 use nsh_engine::{
-    App, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine, EngineConfig, EngineControl,
-    Environment, HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy,
-    Root, TimeZone,
+    App, AppError, AppErrorKind, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine,
+    EngineConfig, EngineControl, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
+    LocaleSettings, MountSink, Policy, Root, TimeZone,
 };
 
 use crate::{
@@ -491,7 +491,20 @@ impl Host {
                 *self.answers.lock().expect("answers") = Some(engine.control());
                 *self.engine.lock().expect("engine") = Some(engine);
             }
-            Err(err) => log::error!("failed to start the engine: {err}"),
+            Err(err) => {
+                let message = format!("failed to start the engine: {err}");
+                log::error!("{message}");
+                with_env(|env| {
+                    let message = env.new_string(&message)?;
+                    env.call_method(
+                        self.view.as_obj(),
+                        "engineFailed",
+                        "(Ljava/lang/String;)V",
+                        &[JValue::Object(&message)],
+                    )
+                    .map(drop)
+                });
+            }
         }
     }
 
@@ -524,16 +537,24 @@ impl Host {
         });
     }
 
-    pub(crate) fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
         with_env(|env| {
-            let message = env.new_string(message)?;
+            let message = env.new_string(&error.message)?;
+            let stack = match &error.stack {
+                Some(stack) => JObject::from(env.new_string(stack)?),
+                None => JObject::null(),
+            };
             // SAFETY: matches the signature checked in `java::init`.
             unsafe {
                 env.call_method_unchecked(
                     self.view.as_obj(),
                     java().view_report_error,
                     ReturnType::Primitive(Primitive::Void),
-                    &[JValue::Object(&message).as_jni()],
+                    &[
+                        JValue::Int(app_error_kind(error)).as_jni(),
+                        JValue::Object(&message).as_jni(),
+                        JValue::Object(&stack).as_jni(),
+                    ],
                 )
             }
             .map(|_| ())
@@ -779,7 +800,7 @@ impl MountSink for Sink {
         }
     }
 
-    fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
         if let Some((control, id)) = self
             .0
             .plugin_error_target
@@ -791,20 +812,42 @@ impl MountSink for Sink {
                 id,
                 EventKind::Error,
                 EventPayload::Error {
-                    message: message.to_owned(),
+                    message: error.to_string(),
                 },
             );
             return;
         }
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.0.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
-            model.error(message);
+            model.error(error.to_string());
         }
         #[cfg(feature = "dev")]
         if let Some(dev) = self.0.dev.lock().ok().as_ref().and_then(|d| d.as_ref()) {
-            dev.show_error(&self.0, "Uncaught error", message);
+            dev.show_error(&self.0, "Uncaught error", &error.to_string());
         }
-        self.0.report_error(message);
+        self.0.report(error);
+    }
+}
+
+/// `NshAppError.java`'s `LOAD`, `UNCAUGHT`, `STOPPED`, `HOT_UPDATE` and
+/// `ASSET`.
+const APP_ERROR_LOAD: jint = 0;
+const APP_ERROR_UNCAUGHT: jint = 1;
+const APP_ERROR_STOPPED: jint = 2;
+const APP_ERROR_HOT_UPDATE: jint = 3;
+const APP_ERROR_ASSET: jint = 4;
+
+/// The `APP_ERROR_*` of `error`. A kind the engine has and Java does not is
+/// the one that says the same of whether the app goes on.
+fn app_error_kind(error: &AppError) -> jint {
+    match error.kind {
+        AppErrorKind::Load => APP_ERROR_LOAD,
+        AppErrorKind::Uncaught => APP_ERROR_UNCAUGHT,
+        AppErrorKind::Stopped => APP_ERROR_STOPPED,
+        AppErrorKind::HotUpdate => APP_ERROR_HOT_UPDATE,
+        AppErrorKind::Asset => APP_ERROR_ASSET,
+        _ if error.is_fatal() => APP_ERROR_STOPPED,
+        _ => APP_ERROR_UNCAUGHT,
     }
 }
 
@@ -1911,6 +1954,20 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
         if let Some(control) = child.control() {
             control.set_environment(child_env);
         }
+    }
+}
+
+/// The typefaces `TextLayouts` gives changed (the system's bold text): texts
+/// and inputs are measured and sent again.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_fontsChanged(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    if let Some(control) = unsafe { host(handle) }.control() {
+        control.fonts_changed();
     }
 }
 
@@ -4292,6 +4349,27 @@ fn with_app_json(bundle: Bundle, json: &str) -> Bundle {
         );
     }
     bundle.with_links(links)
+}
+
+#[cfg(test)]
+mod app_error_tests {
+    use super::*;
+
+    /// Every kind crosses as the value `NshAppError.java` gives it.
+    #[test]
+    fn app_error_kinds_cross_as_java_reads_them() {
+        let java = include_str!("../java/com/longbridge/nsh/NshAppError.java");
+        let value = |kind| app_error_kind(&AppError::new(kind, "x"));
+        let line = format!(
+            "static final int LOAD = {}, UNCAUGHT = {}, STOPPED = {}, HOT_UPDATE = {}, ASSET = {};",
+            value(AppErrorKind::Load),
+            value(AppErrorKind::Uncaught),
+            value(AppErrorKind::Stopped),
+            value(AppErrorKind::HotUpdate),
+            value(AppErrorKind::Asset),
+        );
+        assert!(java.contains(&line), "NshAppError.java has no `{line}`");
+    }
 }
 
 #[cfg(test)]

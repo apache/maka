@@ -28,25 +28,22 @@ import {
   windowSize,
   type ListRef,
 } from 'nsh';
-import { Input } from 'nsh/base';
 import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import type { CatalogModelReference } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ModelAction, ModelSettingsOwner } from './settings';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/index.js';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
-import { SettingsButton, SettingsRow } from './SettingsPage';
+import { SettingsButton, SettingsRow, SettingsSearch } from './SettingsPage';
 import {
   Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
-  controlStyle,
-  layered,
-  lineWidth,
-  quietFocusStyle,
+  quietActiveStyle,
   radius,
+  stateLayer,
 } from './ui';
 
 type CatalogModel = ServiceMethods['settings']['catalogModels']['output']['models'][number];
@@ -178,36 +175,23 @@ function CatalogModelPicker(props: {
         title={tr('Associate catalog model')}
         trailing={<DialogClose onPress={props.close} />}
       />
-      <Input
-        accessibilityLabel={tr('Search catalog models')}
+      <SettingsSearch
+        label={tr('Search catalog models')}
         value={query()}
-        placeholder={tr('Search catalog models')}
         autoFocus
-        onChange={({ value }) => {
+        change={(value) => {
           void search(value);
         }}
         onSubmit={() => {
           const model = models()[selected()];
           if (model) choose(model.reference);
         }}
-        submitBehavior="submit"
-        style={{
-          color: C.text,
-          height: 32,
-          backgroundColor: C.background,
-          paddingHorizontal: 12,
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: radius(8),
-          ...captionTextStyle,
-        }}
-        focusStyle={{ borderColor: C.accent }}
         onFocus={() => searchFocused.set(true)}
         onBlur={() => searchFocused.set(false)}
       />
       <List
         each={models()}
-        estimatedItemSize={64}
+        estimatedItemSize={56}
         onLoadMore={() => {
           if (!failure()) void search(query(), true);
         }}
@@ -228,16 +212,15 @@ function CatalogModelPicker(props: {
             disabled={props.settings.busy()}
             onPress={inputAction(choose, item().reference)}
             style={{
-              ...controlStyle(),
-              height: 64,
-              gap: 4,
+              height: 56,
+              paddingHorizontal: 10,
+              gap: 2,
               justifyContent: 'center',
               borderRadius: radius(8),
-              backgroundColor: selected() === index() ? layered(C.surface, 'hover') : C.surface,
+              backgroundColor: selected() === index() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
-            activeStyle={{ backgroundColor: layered(C.surface, 'press') }}
-            focusStyle={quietFocusStyle()}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
+            activeStyle={quietActiveStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Text

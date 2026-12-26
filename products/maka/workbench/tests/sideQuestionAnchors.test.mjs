@@ -19,16 +19,22 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import './settingsTestHost.mjs';
 import {
+  hasSettledSideAnswer,
   isRunningQuote,
+  mergeLoadedSideQuotes,
+  pendingSideQuotesForBotMessage,
+  pendingSideQuotesForRow,
   positionOfQuote,
   positionOfTurn,
   quoteFromSession,
+  sideQuotesForRow,
+  sideQuotesFromHistory,
+  sideQuotesNeedAnchoredTurn,
   turnHasPosition,
+  visibleSideNotes,
 } from '../app/sideQuestionAnchors.ts';
-
-const { hasSettledSideAnswer } = await import('../app/sideQuestions.ts');
+import { historyTurnKey } from '../app/history.ts';
 
 const live = (sequence, fact = `f${sequence}`, itemIndex = 0) => ({
   kind: 'live',
@@ -40,6 +46,7 @@ const live = (sequence, fact = `f${sequence}`, itemIndex = 0) => ({
 const snapshot = (sequence, fact = `s${sequence}`, itemIndex = 0) => ({
   kind: 'snapshot',
   path: ['snap-1'],
+  snapshot: 's0',
   sequence,
   fact,
   itemIndex,
@@ -60,13 +67,23 @@ test('positionOfTurn prefers body row, falls back to tool/snapshot row, and guar
   assert.deepEqual(positionOfTurn(rows, 't0', 't1'), live(1));
 });
 
-test('turnHasPosition matches snapshot turns even when byTurn uses a snapshot-prefixed key', () => {
-  const rows = [
-    { position: snapshot(4), field: 'tool_result', turnId: 't-snap', messageId: 'ts1' },
-  ];
-  const byTurn = new Map([['snap-1:t-snap', rows]]);
-  assert.equal(turnHasPosition(rows, byTurn, 't-snap', snapshot(4)), true);
-  assert.equal(turnHasPosition(rows, byTurn, 't-snap', live(9)), false);
+test('turnHasPosition resolves live and snapshot turns via historyTurnKey without scanning rows', () => {
+  const snapRow = {
+    position: snapshot(4),
+    field: 'tool_result',
+    turnId: 't-snap',
+    messageId: 'ts1',
+  };
+  const liveRow = { position: live(9), field: 'body', turnId: 't-snap', messageId: 'l9' };
+  const byTurn = new Map([
+    [historyTurnKey(snapRow), [snapRow]],
+    [historyTurnKey(liveRow), [liveRow]],
+  ]);
+  assert.equal(turnHasPosition(byTurn, 't-snap', snapshot(4)), true);
+  assert.equal(turnHasPosition(byTurn, 't-snap', snapshot(4), historyTurnKey(snapRow)), true);
+  assert.equal(turnHasPosition(byTurn, 't-snap', snapshot(4), historyTurnKey(liveRow)), false);
+  assert.equal(turnHasPosition(byTurn, 't-snap', live(9), historyTurnKey(liveRow)), true);
+  assert.equal(turnHasPosition(byTurn, 't-snap', live(99)), false);
 });
 
 test('positionOfQuote and quoteFromSession reject cross-session collisions', () => {
@@ -176,5 +193,143 @@ test('hasSettledSideAnswer requires an own assistant text reply and ignores thin
       { role: 'assistant', field: 'body', position: { kind: 'live' } },
     ]),
     true,
+  );
+});
+
+test('mergeLoadedSideQuotes preserves in-memory fork quotes and skips caching until first live user turn exists', () => {
+  const empty = new Map();
+  // Before the first user message commits, null leaves the map untouched so later refreshes retry.
+  assert.equal(mergeLoadedSideQuotes(empty, 'side-1', null), empty);
+
+  // Once the first user message exists with quotes, history load populates the cache.
+  const loaded = mergeLoadedSideQuotes(empty, 'side-1', [{ text: 'selected passage' }]);
+  assert.deepEqual(loaded.get('side-1'), [{ text: 'selected passage' }]);
+
+  // If ask() already populated richer in-memory quotes while history was in flight, do not overwrite.
+  const inMemory = new Map([
+    ['side-2', [{ text: 'in-flight passage', turnId: 't1', messageId: 'm1' }]],
+  ]);
+  assert.equal(mergeLoadedSideQuotes(inMemory, 'side-2', []), inMemory);
+  assert.deepEqual(inMemory.get('side-2'), [
+    { text: 'in-flight passage', turnId: 't1', messageId: 'm1' },
+  ]);
+});
+
+test('pendingSideQuotes helpers match active draft side-card quotes to the exact row or Bot message', () => {
+  const pending = [
+    {
+      text: 'agent passage',
+      sourceMessageId: 'm-body-2',
+      sourceTurnId: 't2',
+      source: { sessionId: 'main-1', sessionName: 'Main', capturedAt: 1, truncated: false },
+    },
+    {
+      text: 'bot passage',
+      sourceMessageId: 'bot/3',
+      sourceTurnId: 't-bot',
+      source: { sessionId: 'main-1', sessionName: 'Main', capturedAt: 2, truncated: false },
+    },
+    {
+      text: 'foreign passage',
+      sourceMessageId: 'm-body-2',
+      sourceTurnId: 't2',
+      source: { sessionId: 'other', sessionName: 'Other', capturedAt: 3, truncated: false },
+    },
+  ];
+
+  assert.deepEqual(
+    pendingSideQuotesForRow(pending, 'main-1', { messageId: 'm-body-2', turnId: 't2' }),
+    ['agent passage'],
+  );
+  assert.deepEqual(
+    pendingSideQuotesForRow(pending, 'main-1', { messageId: 'm-body-1', turnId: 't2' }),
+    [],
+  );
+  assert.deepEqual(pendingSideQuotesForBotMessage(pending, 'main-1', 't-bot', 3), ['bot passage']);
+  assert.deepEqual(pendingSideQuotesForBotMessage(pending, 'main-1', 't-bot', 2), []);
+});
+
+test('sideQuotesFromHistory preserves source provenance, filters foreign sessions, and handles truncation', () => {
+  const loaded = sideQuotesFromHistory(
+    [
+      {
+        text: 'cross-turn passage…',
+        truncated: true,
+        sourceMessageId: 'm-early',
+        sourceTurnId: 't1',
+        sourceSessionId: 'main-1',
+      },
+      {
+        text: 'foreign passage',
+        truncated: false,
+        sourceMessageId: 'm-other',
+        sourceTurnId: 't1',
+        sourceSessionId: 'other-session',
+      },
+      {
+        text: 'legacy passage...',
+        truncated: true,
+        sourceMessageId: null,
+        sourceTurnId: null,
+        sourceSessionId: null,
+      },
+    ],
+    'main-1',
+  );
+  assert.deepEqual(loaded, [
+    { text: 'cross-turn passage', turnId: 't1', messageId: 'm-early' },
+    { text: 'legacy passage' },
+  ]);
+  assert.equal(sideQuotesNeedAnchoredTurn([loaded[0]]), false);
+  assert.equal(sideQuotesNeedAnchoredTurn(loaded), true);
+  assert.deepEqual(sideQuotesForRow([loaded[0]], { messageId: 'm-early', turnId: 't1' }, false), [
+    'cross-turn passage',
+  ]);
+  assert.deepEqual(sideQuotesForRow([loaded[0]], { messageId: 'm-dup', turnId: 't1' }, true), []);
+});
+
+test('sideQuotesForRow matches exact message/turn in memory and falls back to anchored turn after reload', () => {
+  const inMemory = [
+    { text: 'first body row', turnId: 't1', messageId: 'm1' },
+    { text: 'turn-scoped', turnId: 't2' },
+  ];
+  assert.deepEqual(sideQuotesForRow(inMemory, { messageId: 'm1', turnId: 't1' }, true), [
+    'first body row',
+  ]);
+  assert.deepEqual(sideQuotesForRow(inMemory, { messageId: 'm2', turnId: 't1' }, true), []);
+  assert.deepEqual(sideQuotesForRow(inMemory, { messageId: 'm3', turnId: 't2' }, false), [
+    'turn-scoped',
+  ]);
+
+  const reloaded = [{ text: 'from earlier row in anchored turn' }];
+  assert.deepEqual(sideQuotesForRow(reloaded, { messageId: 'm1', turnId: 't1' }, true), [
+    'from earlier row in anchored turn',
+  ]);
+  assert.deepEqual(sideQuotesForRow(reloaded, { messageId: 'm9', turnId: 't9' }, false), []);
+});
+
+test('visibleSideNotes hides underlined questions while open or idle, but surfaces closed working/waiting/unread ones', () => {
+  const questions = [
+    { id: 'unmarked', activity: 'idle', hasUnread: false },
+    { id: 'idle-read', activity: 'idle', hasUnread: false },
+    { id: 'working', activity: 'working', hasUnread: false },
+    { id: 'waiting', activity: 'waiting', hasUnread: false },
+    { id: 'unread', activity: 'idle', hasUnread: true },
+  ];
+  const marked = new Set(['idle-read', 'working', 'waiting', 'unread']);
+
+  assert.deepEqual(
+    visibleSideNotes(questions, marked, 'working').map((item) => item.id),
+    ['unmarked', 'waiting', 'unread'],
+  );
+
+  assert.deepEqual(
+    visibleSideNotes(questions, marked, null).map((item) => item.id),
+    ['unmarked', 'working', 'waiting', 'unread'],
+  );
+
+  assert.deepEqual(
+    visibleSideNotes(questions, marked, 'unread').map((item) => item.id),
+    ['unmarked', 'working', 'waiting'],
   );
 });

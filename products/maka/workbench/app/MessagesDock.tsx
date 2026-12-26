@@ -21,7 +21,7 @@ import { Button, textTooltip } from './ui';
 import { errorText, message as uiMessage, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { keymap } from 'nsh';
 import { Clipboard } from 'nsh';
 import { platform } from 'nsh';

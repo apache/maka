@@ -7095,17 +7095,6 @@ pub(crate) fn clear_selected() {
     }
 }
 
-pub(crate) fn clear_surface(surface: &crate::surface::Surface) {
-    let selected = SELECTED.with_borrow(|s| {
-        s.as_ref()
-            .filter(|(key, _)| *key == surface.key())
-            .map(|(_, v)| v.clone())
-    });
-    if let Some(view) = selected {
-        select(surface.key(), &view, None);
-    }
-}
-
 /// Drops any TLS selection owned by `surface_key` when that surface stops or
 /// drops so a removed text view (and its cached D2D shadow effect) cannot
 /// outlive its surface.
@@ -7368,16 +7357,11 @@ pub(crate) fn key(
     }) else {
         return false;
     };
-    let ctrl = event.modifiers.ctrl
-        && !event.modifiers.alt
-        && !event.modifiers.shift
-        && !event.modifiers.meta;
+    let m = event.modifiers;
+    let ctrl = m.ctrl && !m.alt && !m.shift && !m.meta;
     // Unmatched Ctrl+Shift+C is routed here by keymap::key for terminal-style copy.
-    let copy_c = event.modifiers.ctrl && !event.modifiers.alt && !event.modifiers.meta;
-    let plain = !event.modifiers.ctrl
-        && !event.modifiers.alt
-        && !event.modifiers.shift
-        && !event.modifiers.meta;
+    let copy_c = m.ctrl && !m.alt && !m.meta;
+    let plain = !m.ctrl && !m.alt && !m.shift && !m.meta;
     match event.vk {
         VK_C if copy_c => {
             if let Some(text) = selected_text(&view) {
@@ -12066,10 +12050,187 @@ mod tests {
             assert_eq!(commands(&surface), 1);
             assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
             assert_eq!(commands(&surface), 1);
+
+            let field = crate::text_input::focused(&surface).expect("focused editor sink");
+            let apply_selection = |selection: Option<(u32, u32)>, text_val: &str| {
+                let mut props = field.state().props.clone();
+                props.accessibility.value = Some(nsh_core::AccessibilityValue {
+                    text: Some(text_val.into()),
+                    text_selection: selection,
+                    ..Default::default()
+                });
+                let old = std::mem::replace(&mut field.state_mut().props, props.clone());
+                crate::text_input::props_changed(&surface, &field, &old, &props);
+            };
+
+            // Direction 1 (editor selected first, then outside text selected — nsh#6663):
+            // keeping the editor's non-empty selection unchanged must NOT override
+            // the newer surrounding text selection.
+            apply_selection(Some((0, 6)), "Editor text");
+            select(surface.key(), &text_a, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            surface.take_events();
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+            assert_eq!(commands(&surface), 0);
+            assert_eq!(range(), Some((0, 5)));
+
+            // Direction 2 (outside text selected first, then editor selection changes to a
+            // new non-empty range): the newer editor selection clears the stale outside
+            // selection so Ctrl+C fires the editor's focus binding.
+            apply_selection(Some((7, 11)), "Editor text");
+            assert_eq!(range(), None);
+            assert!(!crate::text_input::copies_around(
+                &surface,
+                surface.input_root().id()
+            ));
+            surface.take_events();
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(commands(&surface), 1);
             crate::text_input::stopped(&surface);
         })
         .join()
         .expect("editor copy selection thread panicked");
+    }
+
+    #[test]
+    fn editor_selection_props_update_scopes_clearing_to_its_own_window() {
+        std::thread::spawn(|| {
+            use nsh_core::{
+                EventKind, MountItem, ViewKind,
+                keymap::{KeyBinding, Keymap, Keystroke, When},
+                platform::Os,
+            };
+
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.record_events();
+            let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+            let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+            let win7 = crate::app_window::root_view(surface, 7).unwrap();
+            let win8 = crate::app_window::root_view(surface, 8).unwrap();
+
+            // Mount the editor input sink in secondary window 7 through Mounter.
+            {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id: 41,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: 7,
+                        child: 41,
+                        before: None,
+                    },
+                    MountItem::Input {
+                        id: 41,
+                        config: Default::default(),
+                    },
+                ] {
+                    mounter.apply(surface, &item);
+                }
+            }
+            let field = win7
+                .with_children(|children| children.iter().find(|v| v.id() == 41).cloned())
+                .expect("mounted input");
+            crate::text_input::focus(&field);
+
+            let engine = engine();
+            let make_text = |id: u32, parent: &NshView| {
+                let view = NshView::new(id, ViewKind::Text);
+                view.state_mut().frame = crate::geom::rect(10.0, 10.0, 200.0, 40.0);
+                let mut content = text(&[("Hello selectable world", plain(15.0))]);
+                content.selectable = Some(true);
+                let content = Arc::new(content);
+                let (size, layout) = layout_of(&engine, &content, None);
+                set(
+                    &view,
+                    &content,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                view.insert_before(parent, None);
+                view
+            };
+            let text_7 = make_text(70, &win7);
+            let text_8 = make_text(80, &win8);
+
+            let binding = KeyBinding::new(
+                1,
+                Keystroke::parse("ctrl+c", Os::Windows).unwrap(),
+                When::Always,
+                true,
+            )
+            .focus_keys(true);
+            crate::keymap::set(surface, Arc::new(Keymap::new(vec![binding])));
+            let commands = || {
+                surface
+                    .take_events()
+                    .into_iter()
+                    .filter(|(_, kind, _)| *kind == EventKind::KeyCommand)
+                    .count()
+            };
+            let apply_selection = |selection: Option<(u32, u32)>, text_val: &str| {
+                let mut props = field.state().props.clone();
+                props.accessibility.value = Some(nsh_core::AccessibilityValue {
+                    text: Some(text_val.into()),
+                    text_selection: selection,
+                    ..Default::default()
+                });
+                surface
+                    .mounter
+                    .borrow_mut()
+                    .apply(surface, &MountItem::ViewProps { id: 41, props });
+            };
+
+            // With input_root still at ROOT_ID (as during WM_NSH_WAKE):
+            // 1. A selection in another window (window 8) must stay intact.
+            select(surface.key(), &text_8, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            assert_eq!(view_selection(&text_8).unwrap().range.get(), Some((0, 5)));
+
+            // 2. Selecting outside text in window 7 after the editor already had a
+            //    selection keeps the outside selection across unchanged prop updates (nsh#6663).
+            select(surface.key(), &text_7, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+                assert_eq!(commands(), 0);
+            }
+
+            // 3. Programmatic edits that shift text_selection along with a text change
+            //    (e.g. inserting before the selection) must leave the outside selection intact.
+            apply_selection(Some((2, 8)), "xxEditor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+                assert_eq!(commands(), 0);
+            }
+
+            // 4. Updating the editor selection to a new non-empty range with unchanged text
+            //    via MountItem::ViewProps while input_root is ROOT_ID clears window 7's
+            //    outside selection.
+            assert_eq!(surface.input_root().id(), nsh_core::ROOT_ID);
+            apply_selection(Some((9, 13)), "xxEditor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), None);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(commands(), 1);
+            }
+            crate::text_input::stopped(surface);
+        })
+        .join()
+        .expect("secondary window editor selection thread panicked");
     }
 
     #[test]
@@ -12231,19 +12392,69 @@ mod tests {
                     ..Default::default()
                 };
                 assert!(!key(surface, &with_mods(0x41, ctrl_shift))); // Ctrl+Shift+A
+                assert!(key(surface, &with_mods(0x43, ctrl_shift))); // Maka Keep-Local Ctrl+Shift+C copy
                 assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
                 assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
                 assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
-                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C (AltGr)
+                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C
                 assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
                 assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
                 assert_eq!(range(), Some((0, 5)));
-                // Unmatched Ctrl+Shift+C still copies the active selection (keymap.rs contract).
-                assert!(key(surface, &with_mods(0x43, ctrl_shift)));
 
                 assert!(key(surface, &key_down(0x41, true)));
                 assert_eq!(range(), Some((0, full_len)));
                 assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+
+                // 5. Through full input::key dispatch: with a focused field (empty selection)
+                // and surrounding selected text, modified shortcuts pass through intact;
+                // after blurring the field, modified Escape/Copy/Select All also pass through
+                // while exact Ctrl+A and plain Escape still act.
+                let field = NshView::new(73, ViewKind::Input);
+                crate::text_input::create(surface, &field);
+                field.insert_before(&win7, None);
+                crate::text_input::focus(&field);
+                crate::text_input::value(&field, "draft", 0);
+                select(surface.key(), &text_a, Some((0, 5)));
+                assert!(crate::text_input::copies_around(surface, 7));
+                let ctrl_only = crate::input::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                };
+                for (vk, mods) in [
+                    (0x41, ctrl_shift),
+                    (0x41, ctrl_meta),
+                    (0x43, ctrl_meta),
+                    (0x43, ctrl_alt),
+                    (0x2D, ctrl_shift),
+                    (0x2D, ctrl_meta),
+                    (0x1B, ctrl_only),
+                ] {
+                    assert!(!crate::input::key(surface, with_mods(vk, mods)));
+                    assert_eq!(range(), Some((0, 5)));
+                }
+                assert!(crate::input::key(surface, with_mods(0x43, ctrl_shift)));
+                assert_eq!(range(), Some((0, 5)));
+                crate::text_input::blur(&field);
+                assert!(!crate::text_input::copies_around(surface, 7));
+                for (vk, mods) in [
+                    (0x41, ctrl_shift),
+                    (0x41, ctrl_meta),
+                    (0x43, ctrl_meta),
+                    (0x43, ctrl_alt),
+                    (0x2D, ctrl_shift),
+                    (0x2D, ctrl_meta),
+                    (0x1B, shift_only),
+                    (0x1B, ctrl_only),
+                ] {
+                    assert!(!crate::input::key(surface, with_mods(vk, mods)));
+                    assert_eq!(range(), Some((0, 5)));
+                }
+                assert!(crate::input::key(surface, with_mods(0x43, ctrl_shift)));
+                assert_eq!(range(), Some((0, 5)));
+                assert!(crate::input::key(surface, key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+                assert!(crate::input::key(surface, key_down(0x1B, false)));
                 assert_eq!(range(), None);
             }
 

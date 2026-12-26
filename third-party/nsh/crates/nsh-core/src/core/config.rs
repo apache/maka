@@ -202,6 +202,7 @@ impl<M: TextEngine> Core<M> {
             focus_scratch: Vec::new(),
             focus_moved: false,
             blur_held: false,
+            disabled_focus: false,
             blur_told: None,
             focus_within_changed: false,
             modality: None,

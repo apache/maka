@@ -72,8 +72,9 @@ use windows::{
             MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY,
             MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
             MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_EVENT_SEEKED,
-            MF_MEDIA_ENGINE_EVENT_WAITING, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION, MFARGB,
-            MFCreateAttributes, MFCreateDXGIDeviceManager, MFSTARTUP_FULL, MFStartup,
+            MF_MEDIA_ENGINE_EVENT_SEEKING, MF_MEDIA_ENGINE_EVENT_WAITING,
+            MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION, MFARGB, MFCreateAttributes,
+            MFCreateDXGIDeviceManager, MFSTARTUP_FULL, MFStartup,
         },
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     },
@@ -111,6 +112,7 @@ const FRAME_WAIT: f64 = 3.0;
 
 /// A video: its media engine and the picture its view shows.
 pub(crate) struct VideoItem {
+    me: Weak<Self>,
     emitter: Emitter,
     key: u64,
     id: NodeId,
@@ -132,6 +134,9 @@ pub(crate) struct VideoItem {
     /// A paused video waits for a frame until then (the surface's clock):
     /// after a seek, for the first frame.
     want_frame: Cell<Option<f64>>,
+    /// A frame transferred while `engine.IsSeeking()` was still true, so
+    /// `MF_MEDIA_ENGINE_EVENT_SEEKED` can stop waiting once the seek finishes.
+    seek_frame_transferred: Cell<bool>,
     /// When `onProgress` was last sent.
     progress_at: Cell<f64>,
     /// The scrubber is being dragged.
@@ -166,7 +171,8 @@ struct Frame {
 
 impl VideoItem {
     pub(crate) fn new(surface: &Rc<Surface>, id: NodeId) -> Rc<Self> {
-        Rc::new(VideoItem {
+        Rc::new_cyclic(|me| VideoItem {
+            me: me.clone(),
             emitter: Emitter::new(surface, id),
             key: surface.key(),
             id,
@@ -179,6 +185,7 @@ impl VideoItem {
             natural: Cell::new((0, 0)),
             pumping: Cell::new(false),
             want_frame: Cell::new(None),
+            seek_frame_transferred: Cell::new(false),
             progress_at: Cell::new(f64::NEG_INFINITY),
             scrubbing: Cell::new(false),
         })
@@ -357,6 +364,7 @@ impl VideoItem {
         }
         self.natural.set((0, 0));
         self.want_frame.set(None);
+        self.seek_frame_transferred.set(false);
         self.progress_at.set(f64::NEG_INFINITY);
     }
 
@@ -369,13 +377,16 @@ impl VideoItem {
             // SAFETY: calls on a live engine.
             let was_ended =
                 self.status.ended.replace(false) || unsafe { engine.IsEnded().as_bool() };
+            self.seek_frame_transferred.set(false);
             // SAFETY: a call on a live engine.
             let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
-            if was_ended && self.status.playing.get() && !self.status.failed.get() {
-                // SAFETY: a call on a live engine.
-                let _ = unsafe { engine.Play() };
+            if !self.status.failed.get() {
+                if was_ended && self.status.playing.get() {
+                    // SAFETY: a call on a live engine.
+                    let _ = unsafe { engine.Play() };
+                }
                 if let Some(surface) = self.surface() {
-                    self.pump(&surface);
+                    self.request_frame(&surface);
                 }
             }
         }
@@ -500,8 +511,7 @@ impl VideoItem {
                 self.set_buffering(false);
                 self.emitter
                     .emit(EventKind::Load, || load_payload(duration, w, h));
-                self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
-                self.pump(surface);
+                self.request_frame(surface);
             }
             MF_MEDIA_ENGINE_EVENT_PLAYING => {
                 self.status.ended.set(false);
@@ -520,12 +530,25 @@ impl VideoItem {
                     self.set_buffering(true);
                 }
             }
-            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY | MF_MEDIA_ENGINE_EVENT_SEEKED => {
-                if event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY {
-                    self.poster.borrow_mut().take();
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => {
+                self.poster.borrow_mut().take();
+                self.request_frame(surface);
+            }
+            MF_MEDIA_ENGINE_EVENT_SEEKING => {
+                self.seek_frame_transferred.set(false);
+                self.request_frame(surface);
+            }
+            MF_MEDIA_ENGINE_EVENT_SEEKED => {
+                // SAFETY: a call on a live engine.
+                let still_seeking = unsafe { engine.IsSeeking().as_bool() };
+                if !still_seeking && self.seek_frame_transferred.replace(false) {
+                    if video_stream_tick(&engine) && self.transfer(&engine) {
+                        self.changed(surface);
+                    }
+                    self.want_frame.set(None);
+                } else {
+                    self.request_frame(surface);
                 }
-                self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
-                self.pump(surface);
             }
             MF_MEDIA_ENGINE_EVENT_PAUSE => self.changed(surface),
             MF_MEDIA_ENGINE_EVENT_ENDED => {
@@ -555,13 +578,20 @@ impl VideoItem {
         }
     }
 
+    /// Arms `want_frame` and starts the frame client so paused loads and seeks
+    /// call `OnVideoStreamTick` until a frame arrives or `FRAME_WAIT` elapses.
+    fn request_frame(&self, surface: &Rc<Surface>) {
+        self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
+        self.pump(surface);
+    }
+
     /// Runs the frame client (once) while the video plays or waits for a
     /// frame.
-    fn pump(self: &Rc<Self>, surface: &Rc<Surface>) {
+    fn pump(&self, surface: &Rc<Surface>) {
         if self.pumping.replace(true) {
             return;
         }
-        let weak: Weak<Self> = Rc::downgrade(self);
+        let weak: Weak<Self> = self.me.clone();
         surface.on_draw_frame(move |surface, now| {
             let Some(item) = weak.upgrade() else {
                 return false;
@@ -580,18 +610,25 @@ impl VideoItem {
         let Some(engine) = self.engine.borrow().clone() else {
             return false;
         };
-        let mut pts = 0i64;
-        // SAFETY: a call on a live engine; S_FALSE (no new frame) is a
-        // success code `windows` would not tell apart, hence the raw call.
-        let fresh = unsafe {
-            (Interface::vtable(&engine).OnVideoStreamTick)(engine.as_raw(), &mut pts) == S_OK
+        let fresh = video_stream_tick(&engine);
+        let transferred = fresh && self.transfer(&engine);
+        // SAFETY: calls on a live engine.
+        let (paused, ended, seeking) = unsafe {
+            (
+                engine.IsPaused().as_bool(),
+                engine.IsEnded().as_bool(),
+                engine.IsSeeking().as_bool(),
+            )
         };
-        if fresh && self.transfer(&engine) {
-            self.want_frame.set(None);
+        if transferred {
+            if seeking {
+                self.seek_frame_transferred.set(true);
+            } else {
+                self.seek_frame_transferred.set(false);
+                self.want_frame.set(None);
+            }
             self.changed(surface);
         }
-        // SAFETY: calls on a live engine.
-        let (paused, ended) = unsafe { (engine.IsPaused().as_bool(), engine.IsEnded().as_bool()) };
         let playing = !paused && !ended;
         if playing && self.status.loaded.get() {
             let interval = self
@@ -725,7 +762,7 @@ impl VideoItem {
     }
 
     /// Seeks to where `x` falls on the scrubber of a bar `width` wide.
-    fn scrub(&self, x: f32, width: f32) {
+    fn scrub(&self, surface: &Rc<Surface>, x: f32, width: f32) {
         if self.status.failed.get() {
             return;
         }
@@ -738,9 +775,11 @@ impl VideoItem {
         };
         if duration > 0.0 && end > start {
             self.status.ended.set(false);
+            self.seek_frame_transferred.set(false);
             let fraction = ((x - start) / (end - start)).clamp(0.0, 1.0) as f64;
             // SAFETY: a call on a live engine.
             let _ = unsafe { engine.SetCurrentTime(fraction * duration) };
+            self.request_frame(surface);
         }
     }
 
@@ -959,12 +998,12 @@ impl Hosted for VideoItem {
                     Some(BarHit::Mute) => self.toggle_mute(),
                     Some(BarHit::Scrubber) if !self.status.failed.get() => {
                         self.scrubbing.set(true);
-                        self.scrub(event.x, width);
+                        self.scrub(&surface, event.x, width);
                     }
                     _ => {}
                 }
             }
-            PointerKind::Move if self.scrubbing.get() => self.scrub(event.x, width),
+            PointerKind::Move if self.scrubbing.get() => self.scrub(&surface, event.x, width),
             PointerKind::Up | PointerKind::Cancel => self.scrubbing.set(false),
             _ => return false,
         }
@@ -1360,6 +1399,15 @@ fn media_error(code: u16, hr: i32) -> String {
     }
 }
 
+/// Polls `IMFMediaEngine::OnVideoStreamTick`, returning true only on `S_OK`
+/// (a new frame is ready; `S_FALSE` means no new frame).
+fn video_stream_tick(engine: &IMFMediaEngine) -> bool {
+    let mut pts = 0i64;
+    // SAFETY: a call on a live engine; S_FALSE (no new frame) is a
+    // success code `windows` would not tell apart, hence the raw call.
+    unsafe { (Interface::vtable(engine).OnVideoStreamTick)(engine.as_raw(), &mut pts) == S_OK }
+}
+
 /// Media Foundation, started once for the process.
 fn mf_started() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
@@ -1563,7 +1611,7 @@ fn read_video_bitmap(
         }
         let _ = cpu.Unmap();
         // D2D1_ALPHA_MODE_IGNORE does not guarantee alpha bytes are 255.
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         Ok(data)
@@ -2408,6 +2456,481 @@ mod tests {
             item.close();
         }
 
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    };
+
+    use windows::{
+        Win32::{
+            Foundation::{E_NOTIMPL, S_FALSE},
+            Media::MediaFoundation::{
+                IMFMediaEngine_Impl, IMFMediaEngineSrcElements, IMFMediaError, IMFMediaTimeRange,
+                MF_MEDIA_ENGINE_CANPLAY, MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED,
+                MF_MEDIA_ENGINE_ERR, MF_MEDIA_ENGINE_PRELOAD, MF_MEDIA_ENGINE_PRELOAD_NONE,
+                MFVideoNormalizedRect,
+            },
+        },
+        core::{BOOL, Ref},
+    };
+
+    struct FakeEngineState {
+        paused: AtomicBool,
+        ended: AtomicBool,
+        seeking: AtomicBool,
+        duration_bits: AtomicU64,
+        current_time_bits: AtomicU64,
+        fresh_frames: AtomicU32,
+        tick_calls: AtomicU32,
+        transfer_calls: AtomicU32,
+        set_current_time_calls: AtomicU32,
+    }
+
+    impl FakeEngineState {
+        fn new(duration: f64) -> Arc<Self> {
+            Arc::new(Self {
+                paused: AtomicBool::new(true),
+                ended: AtomicBool::new(false),
+                seeking: AtomicBool::new(false),
+                duration_bits: AtomicU64::new(duration.to_bits()),
+                current_time_bits: AtomicU64::new(0.0f64.to_bits()),
+                fresh_frames: AtomicU32::new(0),
+                tick_calls: AtomicU32::new(0),
+                transfer_calls: AtomicU32::new(0),
+                set_current_time_calls: AtomicU32::new(0),
+            })
+        }
+
+        fn current_time(&self) -> f64 {
+            f64::from_bits(self.current_time_bits.load(Ordering::Relaxed))
+        }
+    }
+
+    #[implement(IMFMediaEngine)]
+    struct FakeEngine {
+        state: Arc<FakeEngineState>,
+    }
+
+    impl IMFMediaEngine_Impl for FakeEngine_Impl {
+        fn GetError(&self) -> Result<IMFMediaError> {
+            Err(windows::core::Error::from_hresult(E_NOTIMPL))
+        }
+
+        fn SetErrorCode(&self, _error: MF_MEDIA_ENGINE_ERR) -> Result<()> {
+            Ok(())
+        }
+
+        fn SetSourceElements(&self, _psrcelements: Ref<IMFMediaEngineSrcElements>) -> Result<()> {
+            Ok(())
+        }
+
+        fn SetSource(&self, _purl: &BSTR) -> Result<()> {
+            Ok(())
+        }
+
+        fn GetCurrentSource(&self) -> Result<BSTR> {
+            Ok(BSTR::new())
+        }
+
+        fn GetNetworkState(&self) -> u16 {
+            0
+        }
+
+        fn GetPreload(&self) -> MF_MEDIA_ENGINE_PRELOAD {
+            MF_MEDIA_ENGINE_PRELOAD_NONE
+        }
+
+        fn SetPreload(&self, _preload: MF_MEDIA_ENGINE_PRELOAD) -> Result<()> {
+            Ok(())
+        }
+
+        fn GetBuffered(&self) -> Result<IMFMediaTimeRange> {
+            Err(windows::core::Error::from_hresult(E_NOTIMPL))
+        }
+
+        fn Load(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn CanPlayType(&self, _type: &BSTR) -> Result<MF_MEDIA_ENGINE_CANPLAY> {
+            Ok(MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED)
+        }
+
+        fn GetReadyState(&self) -> u16 {
+            4
+        }
+
+        fn IsSeeking(&self) -> BOOL {
+            self.state.seeking.load(Ordering::Relaxed).into()
+        }
+
+        fn GetCurrentTime(&self) -> f64 {
+            self.state.current_time()
+        }
+
+        fn SetCurrentTime(&self, seektime: f64) -> Result<()> {
+            self.state
+                .current_time_bits
+                .store(seektime.to_bits(), Ordering::Relaxed);
+            self.state
+                .set_current_time_calls
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn GetStartTime(&self) -> f64 {
+            0.0
+        }
+
+        fn GetDuration(&self) -> f64 {
+            f64::from_bits(self.state.duration_bits.load(Ordering::Relaxed))
+        }
+
+        fn IsPaused(&self) -> BOOL {
+            self.state.paused.load(Ordering::Relaxed).into()
+        }
+
+        fn GetDefaultPlaybackRate(&self) -> f64 {
+            1.0
+        }
+
+        fn SetDefaultPlaybackRate(&self, _rate: f64) -> Result<()> {
+            Ok(())
+        }
+
+        fn GetPlaybackRate(&self) -> f64 {
+            1.0
+        }
+
+        fn SetPlaybackRate(&self, _rate: f64) -> Result<()> {
+            Ok(())
+        }
+
+        fn GetPlayed(&self) -> Result<IMFMediaTimeRange> {
+            Err(windows::core::Error::from_hresult(E_NOTIMPL))
+        }
+
+        fn GetSeekable(&self) -> Result<IMFMediaTimeRange> {
+            Err(windows::core::Error::from_hresult(E_NOTIMPL))
+        }
+
+        fn IsEnded(&self) -> BOOL {
+            self.state.ended.load(Ordering::Relaxed).into()
+        }
+
+        fn GetAutoPlay(&self) -> BOOL {
+            false.into()
+        }
+
+        fn SetAutoPlay(&self, _autoplay: BOOL) -> Result<()> {
+            Ok(())
+        }
+
+        fn GetLoop(&self) -> BOOL {
+            false.into()
+        }
+
+        fn SetLoop(&self, _loop: BOOL) -> Result<()> {
+            Ok(())
+        }
+
+        fn Play(&self) -> Result<()> {
+            self.state.paused.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn Pause(&self) -> Result<()> {
+            self.state.paused.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn GetMuted(&self) -> BOOL {
+            false.into()
+        }
+
+        fn SetMuted(&self, _muted: BOOL) -> Result<()> {
+            Ok(())
+        }
+
+        fn GetVolume(&self) -> f64 {
+            1.0
+        }
+
+        fn SetVolume(&self, _volume: f64) -> Result<()> {
+            Ok(())
+        }
+
+        fn HasVideo(&self) -> BOOL {
+            true.into()
+        }
+
+        fn HasAudio(&self) -> BOOL {
+            false.into()
+        }
+
+        fn GetNativeVideoSize(&self, cx: *mut u32, cy: *mut u32) -> Result<()> {
+            // SAFETY: caller provides valid output pointers or null.
+            unsafe {
+                if !cx.is_null() {
+                    *cx = 4;
+                }
+                if !cy.is_null() {
+                    *cy = 4;
+                }
+            }
+            Ok(())
+        }
+
+        fn GetVideoAspectRatio(&self, cx: *mut u32, cy: *mut u32) -> Result<()> {
+            // SAFETY: caller provides valid output pointers or null.
+            unsafe {
+                if !cx.is_null() {
+                    *cx = 1;
+                }
+                if !cy.is_null() {
+                    *cy = 1;
+                }
+            }
+            Ok(())
+        }
+
+        fn Shutdown(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn TransferVideoFrame(
+            &self,
+            _pdstsurf: Ref<windows::core::IUnknown>,
+            _psrc: *const MFVideoNormalizedRect,
+            _pdst: *const RECT,
+            _pborderclr: *const MFARGB,
+        ) -> Result<()> {
+            self.state.transfer_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn OnVideoStreamTick(&self) -> Result<i64> {
+            self.state.tick_calls.fetch_add(1, Ordering::Relaxed);
+            let mut remaining = self.state.fresh_frames.load(Ordering::Relaxed);
+            loop {
+                if remaining == 0 {
+                    return Err(windows::core::Error::from_hresult(S_FALSE));
+                }
+                match self.state.fresh_frames.compare_exchange_weak(
+                    remaining,
+                    remaining - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Ok(1000),
+                    Err(actual) => remaining = actual,
+                }
+            }
+        }
+    }
+
+    fn install_fake_engine(item: &VideoItem, duration: f64) -> Arc<FakeEngineState> {
+        let state = FakeEngineState::new(duration);
+        let engine: IMFMediaEngine = FakeEngine {
+            state: state.clone(),
+        }
+        .into();
+        *item.engine.borrow_mut() = Some(engine);
+        state
+    }
+
+    #[test]
+    fn paused_seek_starts_frame_pump() {
+        let (app, _id, item) = mount_test_video(400.0, 200.0);
+        let surface = app.surface();
+        item.set(
+            surface,
+            &VideoProps {
+                paused: true,
+                ..Default::default()
+            },
+            None,
+        );
+        let state = install_fake_engine(&item, 10.0);
+        item.seek_frame_transferred.set(true);
+        assert!(item.want_frame.get().is_none());
+        assert!(!item.pumping.get());
+
+        item.seek(4.5);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.current_time(), 4.5);
+        assert!(!item.seek_frame_transferred.get());
+        assert!(item.want_frame.get().is_some());
+        assert!(item.pumping.get());
+
+        // Polling through the surface frame loop runs OnVideoStreamTick while
+        // keeping the frame client armed until a frame arrives or FRAME_WAIT passes.
+        surface.tick();
+        assert_eq!(state.tick_calls.load(Ordering::Relaxed), 1);
+        assert!(item.pumping.get());
+
+        // A failed video does not restart the frame pump on seek.
+        item.want_frame.set(None);
+        item.pumping.set(false);
+        item.status.failed.set(true);
+        item.seek(6.0);
+        assert!(item.want_frame.get().is_none());
+        assert!(!item.pumping.get());
+
+        // MF_MEDIA_ENGINE_EVENT_SEEKING also resets the seek-transfer flag and
+        // arms the frame pump.
+        item.status.failed.set(false);
+        item.seek_frame_transferred.set(true);
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_SEEKING.0 as u32,
+            0,
+            0,
+        );
+        assert!(!item.seek_frame_transferred.get());
+        assert!(item.want_frame.get().is_some());
+        assert!(item.pumping.get());
+
+        // close() clears seek_frame_transferred along with want_frame.
+        item.seek_frame_transferred.set(true);
+        item.close();
+        assert!(!item.seek_frame_transferred.get());
+        assert!(item.want_frame.get().is_none());
+
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn paused_scrub_starts_frame_pump() {
+        let (app, _id, item) = mount_test_video(400.0, 200.0);
+        let surface = app.surface();
+        item.set(
+            surface,
+            &VideoProps {
+                controls: true,
+                paused: true,
+                ..Default::default()
+            },
+            None,
+        );
+        let state = install_fake_engine(&item, 20.0);
+        let (start, end) = bar_layout(400.0, 0.0, 20.0).scrubber.expect("scrubber");
+        let pointer = |kind, x| ItemPointer {
+            kind,
+            x,
+            y: 200.0 - BAR / 2.0,
+            clicks: 1,
+            modifiers: crate::input::Modifiers::default(),
+            button: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+
+        item.seek_frame_transferred.set(true);
+        assert!(item.want_frame.get().is_none());
+        assert!(!item.pumping.get());
+
+        let mid = (start + end) / 2.0;
+        assert!(item.pointer(&pointer(PointerKind::Down, mid)));
+        assert!(item.scrubbing.get());
+        assert!((state.current_time() - 10.0).abs() < 1e-3);
+        assert!(!item.seek_frame_transferred.get());
+        assert!(item.want_frame.get().is_some());
+        assert!(item.pumping.get());
+
+        // Dragging further along the scrubber also resets seek_frame_transferred
+        // and re-arms the frame pump.
+        item.want_frame.set(None);
+        item.pumping.set(false);
+        item.seek_frame_transferred.set(true);
+        let three_quarters = start + (end - start) * 0.75;
+        assert!(item.pointer(&pointer(PointerKind::Move, three_quarters)));
+        assert!((state.current_time() - 15.0).abs() < 1e-3);
+        assert!(!item.seek_frame_transferred.get());
+        assert!(item.want_frame.get().is_some());
+        assert!(item.pumping.get());
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn seeked_clears_want_frame_only_after_seek_frame_transferred() {
+        let (app, id, item) = mount_test_video(400.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted view");
+        item.set(
+            surface,
+            &VideoProps {
+                paused: true,
+                ..Default::default()
+            },
+            None,
+        );
+        let state = install_fake_engine(&item, 10.0);
+        let notify = |event: MF_MEDIA_ENGINE_EVENT| {
+            item.notified(surface, item.serial.get(), event.0 as u32, 0, 0);
+        };
+
+        // Case 1: SEEKED arrives before any seek frame transferred -> keep pumping
+        // until a frame transfers and clears want_frame.
+        state.seeking.store(false, Ordering::Relaxed);
+        item.seek_frame_transferred.set(false);
+        item.want_frame.set(None);
+        item.pumping.set(false);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert!(item.want_frame.get().is_some());
+        assert!(item.pumping.get());
+
+        state.fresh_frames.store(1, Ordering::Relaxed);
+        surface.tick();
+        assert_eq!(state.transfer_calls.load(Ordering::Relaxed), 1);
+        assert!(item.want_frame.get().is_none());
+        assert!(!item.seek_frame_transferred.get());
+        assert!(!item.pumping.get());
+
+        // Case 2: a frame transfers while IsSeeking() is still true -> record
+        // seek_frame_transferred and keep want_frame armed across an early SEEKED.
+        item.seek(5.0);
+        state.seeking.store(true, Ordering::Relaxed);
+        state.fresh_frames.store(1, Ordering::Relaxed);
+        surface.tick();
+        assert_eq!(state.transfer_calls.load(Ordering::Relaxed), 2);
+        assert!(item.seek_frame_transferred.get());
+        assert!(item.want_frame.get().is_some());
+        assert!(item.pumping.get());
+
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert!(item.want_frame.get().is_some());
+        assert!(item.seek_frame_transferred.get());
+
+        // Case 3: SEEKED arrives once !IsSeeking() and seek_frame_transferred is true
+        // -> run one final OnVideoStreamTick check, transfer & invalidate if S_OK,
+        // then clear want_frame so the frame client stops on the next tick.
+        state.seeking.store(false, Ordering::Relaxed);
+        state.fresh_frames.store(1, Ordering::Relaxed);
+        let ticks_before = state.tick_calls.load(Ordering::Relaxed);
+        let changes_before = view.changes();
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(state.tick_calls.load(Ordering::Relaxed), ticks_before + 1);
+        assert_eq!(state.transfer_calls.load(Ordering::Relaxed), 3);
+        assert!(view.changes() > changes_before);
+        assert!(!item.seek_frame_transferred.get());
+        assert!(item.want_frame.get().is_none());
+
+        state.fresh_frames.store(0, Ordering::Relaxed);
+        surface.tick();
+        assert!(!item.pumping.get());
+
+        item.close();
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }

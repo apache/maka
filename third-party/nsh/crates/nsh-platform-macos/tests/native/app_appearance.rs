@@ -14,7 +14,10 @@
 //! - an embedded `AppView` under `"system"` follows the embedding app's
 //!   appearance (`AppView::set_appearance`) over its host window's, in its
 //!   views and its environment (`dark()`), until the app sets its own, and
-//!   follows the host window again once the embedding app gives `System`.
+//!   follows the host window again once the embedding app gives `System`;
+//! - an app that forced an appearance and follows the system again reads the
+//!   system's (`dark()`) on its next turn (#7999): the standalone runner's,
+//!   and an embedded view's whose host window changed meanwhile.
 //!
 //! Each case runs in a process of its own, so the application starts with
 //! no appearance of its own whatever other checks set:
@@ -35,14 +38,20 @@ use nsh_platform_macos::{
     objc2::{MainThreadMarker, MainThreadOnly, Message},
     objc2_app_kit::{
         NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-        NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask,
+        NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSView, NSWindow,
+        NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize},
 };
 
 /// What the app does next: set the scheme to 1 system, 2 light, 3 dark;
-/// 4 open a window of its own; 5 show an anchored popup overlay (0: nothing).
+/// 4 open a window of its own; 5 show an anchored popup overlay; 6 system,
+/// then read `dark()` on the next turn into [`NEXT_TURN`] (0: nothing).
 static ACTION: AtomicUsize = AtomicUsize::new(0);
+
+/// What `dark()` was on the turn after action 6: 1 light, 2 dark (0: not
+/// read yet).
+static NEXT_TURN: AtomicUsize = AtomicUsize::new(0);
 
 fn case() -> String {
     std::env::var("NSH_APP_APPEARANCE_CASE").unwrap()
@@ -68,6 +77,12 @@ fn Content() -> impl IntoElement {
                 }),
             )),
             5 => show_popup.set(true),
+            6 => {
+                set_color_scheme(Appearance::System);
+                set_timeout(Duration::ZERO, || {
+                    NEXT_TURN.store(1 + usize::from(nsh_core::element::dark()), SeqCst);
+                });
+            }
             _ => {}
         }
     });
@@ -267,6 +282,48 @@ fn standalone() {
     );
 }
 
+/// The standalone app forces the opposite of the system's appearance
+/// (stage 0), then follows the system again (1): `dark()` on its next turn
+/// is the system's (2).
+fn follow_again(stage: usize, system_dark: bool) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let ready = content_view(&app).is_some()
+        && ACTION.load(SeqCst) == 0
+        && (stage < 2 || NEXT_TURN.load(SeqCst) != 0);
+    if ready {
+        match stage {
+            0 => ACTION.store(if system_dark { 2 } else { 3 }, SeqCst),
+            1 => ACTION.store(6, SeqCst),
+            _ => {
+                let dark = NEXT_TURN.load(SeqCst) == 2;
+                println!("followed the system again {}", dark == system_dark);
+                platform::quit_app();
+                return;
+            }
+        }
+    }
+    // The engine's batch for the change reaches the main queue later.
+    dispatch2::DispatchQueue::main()
+        .after(dispatch2::DispatchTime::NOW.time(300_000_000), move || {
+            follow_again(stage + usize::from(ready), system_dark)
+        })
+        .unwrap();
+}
+
+/// The standalone runner under `"system"`: [`follow_again`].
+fn system(app: &NSApplication) {
+    follow_again(0, dark(Some(&app.effectiveAppearance())).unwrap());
+    let options = platform::AppOptions {
+        title: "App appearance check".into(),
+        ..Default::default()
+    };
+    let source = platform::AppSource::Rust(platform::Root::of::<App>());
+    assert_eq!(
+        platform::run_app(source, options),
+        std::process::ExitCode::SUCCESS
+    );
+}
+
 /// An embedded `AppView` launched in dark in a light host window: it
 /// reports the application's and the content's appearance at launch,
 /// under `"system"` (the host window's) and in dark again.
@@ -393,8 +450,22 @@ fn host() {
     let app_system = scheme(&app);
     view.set_appearance(Appearance::System);
     let system = scheme(&app);
+    // The host window turns dark while the app forces light.
+    let _ = after(&app, 2);
+    // SAFETY: an immutable AppKit constant.
+    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
+    window.setAppearance(dark.as_deref());
+    let forced = scheme(&app);
+    let _ = after(&app, 6);
+    until("the next turn", || NEXT_TURN.load(SeqCst) != 0);
+    let next_turn = NEXT_TURN.load(SeqCst) == 2;
+    // An app that starts where one forced light shows it as AppKit does.
+    let _ = after(&app, 2);
+    view.load(platform::Root::of::<Content>().into());
+    until("the next app's mount", || content_view(&app).is_some());
+    let reloaded = scheme(&app);
     println!(
-        "host launch {launch} dark {host_dark} app-light {app_light} app-system {app_system} system {system}"
+        "host launch {launch} dark {host_dark} app-light {app_light} app-system {app_system} system {system} forced {forced} next-turn {next_turn} reloaded {reloaded}"
     );
     view.stop();
     window.close();
@@ -413,12 +484,13 @@ pub(super) fn run_case() {
         "standalone" => standalone(),
         "embedded" => embedded(),
         "host" => host(),
+        "system" => system(&app),
         other => panic!("no app appearance case {other}"),
     }
 }
 
 pub(super) fn run() {
-    let cases: [(&str, &[&str]); 3] = [
+    let cases: [(&str, &[&str]); 4] = [
         // The application is dark from launch, unset under "system" (the
         // content then follows the system's), light in light.
         (
@@ -449,10 +521,15 @@ pub(super) fn run() {
             // Light from the host window, dark from the embedding app, light
             // from the app's own, dark again under "system", light again
             // from the host window once the embedding app gives `System`.
+            // Light stays while the app forces it over a host window turned
+            // dark, which the app shows on its next turn once it follows
+            // the system again. An app loaded where one left light forced
+            // is in light, its views and `dark()` alike.
             &[
-                "host launch false/false dark true/true app-light false/false app-system true/true system false/false",
+                "host launch false/false dark true/true app-light false/false app-system true/true system false/false forced false/false next-turn true reloaded false/false",
             ],
         ),
+        ("system", &["followed the system again true"]),
     ];
     for (case, expected) in cases {
         let output = Command::new(std::env::current_exe().unwrap())

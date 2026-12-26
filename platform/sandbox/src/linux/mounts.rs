@@ -537,7 +537,6 @@ fn home() -> Result<Option<PathBuf>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn open(dir: &Path) -> Registry {
         Registry::open_in(dir, vec![private_root(dir.to_owned()).unwrap()]).unwrap()
@@ -641,57 +640,35 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual Linux mount journal benchmark; run in release mode"]
-    fn benchmark_mount_journal() {
-        for (created, retained) in [(0, 0), (1, 0), (8, 0), (0, 1), (0, 8), (1, 8)] {
-            let temp = tempfile::tempdir().unwrap();
-            let dir = temp.path();
-            let shared: Vec<_> = (0..retained)
-                .map(|i| dir.join(format!("shared-{i}")))
-                .collect();
-            let fresh: Vec<_> = (0..created)
-                .map(|i| dir.join(format!("fresh-{i}")))
-                .collect();
-            let owner = if shared.is_empty() {
-                None
-            } else {
-                let mut owner = open(dir);
-                for path in &shared {
-                    owner.create(path, true).unwrap();
-                }
-                Some(finish(owner))
-            };
-            let measure = || {
-                let start = Instant::now();
-                let mut registry = open(dir);
-                for path in &shared {
-                    registry.retain(path).unwrap();
-                }
-                for path in &fresh {
-                    registry.create(path, true).unwrap();
-                }
-                let lease = finish(registry);
-                let elapsed = start.elapsed();
-                assert_eq!(
-                    read(&lease.directory).unwrap().len(),
-                    shared.len() + fresh.len()
-                );
-                lease.finish().unwrap();
-                elapsed.as_nanos()
-            };
-            measure();
-            let mut times = [0; 21];
-            for sample in &mut times {
-                *sample = measure();
+    fn concurrent_collection_preserves_the_current_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("target");
+        let moved = dir.join("moved");
+        let mut first = open(dir);
+        first.create(&path, true).unwrap();
+        let first = finish(first);
+        fs::rename(&path, &moved).unwrap();
+        let mut second = open(dir);
+        second.create(&path, true).unwrap();
+        let second = finish(second);
+        let mut borrower = open(dir);
+        borrower.retain(&path).unwrap();
+        let borrower = finish(borrower);
+        let empty = finish(open(dir));
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for lease in [first, second, empty] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    lease.finish().unwrap();
+                });
             }
-            times.sort_unstable();
-            println!(
-                "created={created} retained={retained} median_ns={}",
-                times[times.len() / 2]
-            );
-            if let Some(owner) = owner {
-                owner.finish().unwrap();
-            }
-        }
+        });
+        assert!(path.is_dir());
+        borrower.finish().unwrap();
+        assert!(!path.try_exists().unwrap());
+        assert!(moved.is_dir());
     }
 }

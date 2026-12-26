@@ -249,6 +249,37 @@ fn history_key_event_kind(kind: COREWEBVIEW2_KEY_EVENT_KIND) -> bool {
     )
 }
 
+/// Converts a WebView2 `AcceleratorKeyPressed` key-down event into an NSH
+/// [`KeyEvent`], folding `IsMenuKeyDown` into `alt` (without forcing `alt` on
+/// bare `F10`/`Shift+F10` `SYSTEM_KEY_DOWN` events) and marking
+/// `translated: false` (WebView2 never queues `WM_CHAR` on NSH's HWND).
+fn accelerator_key_event(
+    kind: COREWEBVIEW2_KEY_EVENT_KIND,
+    vk: u32,
+    status: COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    mut modifiers: Modifiers,
+) -> Option<crate::input::KeyEvent> {
+    if !history_key_event_kind(kind) {
+        return None;
+    }
+    let vk = u16::try_from(vk).ok()?;
+    let sys = kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+    if status.IsMenuKeyDown.as_bool() {
+        modifiers.alt = true;
+    }
+    Some(crate::input::KeyEvent {
+        vk,
+        down: true,
+        repeat: status.WasKeyDown.as_bool(),
+        modifiers,
+        scan: status.ScanCode as u16,
+        extended: status.IsExtendedKey.as_bool(),
+        sys,
+        translated: false,
+        time: None,
+    })
+}
+
 /// Resolves a WebView2 `AcceleratorKeyPressed` event to a history action,
 /// ignoring releases and auto-repeats and folding `IsMenuKeyDown` into Alt.
 fn accelerator_history_key(
@@ -862,6 +893,9 @@ fn remove_script(webview: &ICoreWebView2, id: &str) {
     let _ = unsafe { webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
 }
 
+/// Rebind attempts against one window before giving up for that move.
+const MAX_REBIND_ATTEMPTS: u8 = 3;
+
 /// A web view: its visuals and, once made, its controller.
 pub(crate) struct WebItem {
     emitter: Emitter,
@@ -1114,7 +1148,7 @@ impl WebItem {
             1
         };
         self.rebind_retry.set((owner, next));
-        if next < 3 && !self.closed.get() && !self.closing.get() {
+        if next < MAX_REBIND_ATTEMPTS && !self.closed.get() && !self.closing.get() {
             view.changed();
         }
     }
@@ -1130,7 +1164,7 @@ impl WebItem {
             return false;
         };
         let (last_target, attempts) = self.rebind_retry.get();
-        if last_target == owner && attempts >= 3 {
+        if last_target == owner && attempts >= MAX_REBIND_ATTEMPTS {
             return false;
         }
         let window = crate::app_window::window_of(surface, &view);
@@ -1217,8 +1251,29 @@ impl WebItem {
         };
         match made.and_then(|(hwnd, c)| Ok((hwnd, Portal::new(c)?))) {
             Ok((hwnd, portal)) => {
+                // A controller that already exists (a rebind after
+                // [`Self::rebind_to`] failed) attaches to the new portal
+                // here; a fresh one attaches when it is made
+                // (`sync_ready_host`).
+                if self.composition.borrow().is_some() {
+                    let (prev, attempts) = self.rebind_retry.get();
+                    if prev == hwnd && attempts >= MAX_REBIND_ATTEMPTS {
+                        return false;
+                    }
+                    if let Err(err) = self.attach_target(hwnd, portal.target()) {
+                        log::warn!("web view: cannot compose it: {err}");
+                        self.record_rebind_failure(&view, hwnd);
+                        return false;
+                    }
+                    if !self.is_active() {
+                        self.record_rebind_failure(&view, hwnd);
+                        return false;
+                    }
+                    portal.commit();
+                }
                 *self.portal.borrow_mut() = Some(portal);
                 self.host.set(Some((window, hwnd)));
+                self.rebind_retry.set((HWND::default(), 0));
                 true
             }
             Err(err) => {
@@ -1227,6 +1282,58 @@ impl WebItem {
                 false
             }
         }
+    }
+
+    /// Points the page's controller at `target` in `hwnd`: the parent
+    /// window first, then the root visual target. A later retry redoes
+    /// both calls.
+    fn attach_target(
+        &self,
+        hwnd: HWND,
+        target: &IDCompositionVisual2,
+    ) -> Result<(), windows::core::Error> {
+        let Some(controller) = self.composition.borrow().clone() else {
+            return Ok(());
+        };
+        // SAFETY: WebView2 calls on the live controller on its UI thread.
+        controller
+            .cast::<ICoreWebView2Controller>()
+            .and_then(|c| unsafe { c.SetParentWindow(hwnd) })
+            .and_then(|()| unsafe { controller.SetRootVisualTarget(target) })
+    }
+
+    /// Rebinds a bound page to `composition` (its surface's tree moved
+    /// into a host window's composition, or back onto its own window):
+    /// WebView2 draws into a new portal there. No controller yet: the
+    /// next frame's [`Self::bind`] makes the portal on the same
+    /// composition. A failure drops the binding (logged) so the next
+    /// frame binds again, rather than leave the old portal installed on
+    /// a detached composition.
+    pub(crate) fn rebind_to(&self, composition: Rc<crate::compose::Composition>) {
+        if self.closed.get() || self.closing.get() || self.host.get().is_none() {
+            return;
+        }
+        let failed = |err: &windows::core::Error| {
+            log::warn!("web view: cannot rebind composition: {err}");
+            self.portal.borrow_mut().take();
+            self.host.set(None);
+            self.at.set(None);
+            self.bounds.set(None);
+        };
+        let portal = match Portal::new(composition) {
+            Ok(portal) => portal,
+            Err(err) => return failed(&err),
+        };
+        let target = portal.target().clone();
+        let hwnd = self.host.get().map(|(_, h)| h).unwrap_or_default();
+        if let Err(err) = self.attach_target(hwnd, &target) {
+            return failed(&err);
+        }
+        portal.commit();
+        *self.portal.borrow_mut() = Some(portal);
+        self.at.set(None);
+        self.bounds.set(None);
+        self.rebind_retry.set((HWND::default(), 0));
     }
 
     /// Its view changed how it draws: the window it is in draws again.
@@ -2352,9 +2459,7 @@ impl WebItem {
             {
                 return Ok(());
             }
-            if let Some(way) = accelerator_history_key(kind, vk, status, crate::window::modifiers())
-                && (item.dialog_shown() || item.handle_history(way))
-            {
+            if item.handle_accelerator_key(kind, vk, status, crate::window::modifiers()) {
                 // SAFETY: a WebView2 call on the event's live object.
                 let _ = unsafe { args.SetHandled(true) };
             }
@@ -2379,7 +2484,68 @@ impl WebItem {
         })
     }
 
+    /// Whether this web view is active, belongs to `window`, and currently holds
+    /// WebView2 keyboard focus.
+    pub(crate) fn is_focused_in(&self, surface: &Surface, window: NodeId) -> bool {
+        self.is_active() && self.focused.get() && self.window_id(surface) == Some(window)
+    }
+
+    /// Routes a WebView2 `AcceleratorKeyPressed` key-down event through NSH's
+    /// shortcut pipeline (modal alerts, page/app history, window shortcuts, app
+    /// keymap bindings, and application menu shortcuts) so focusing a WebView2
+    /// never swallows workbench shortcuts while leaving normal text typing and
+    /// browser-native edit commands (Copy/Paste/Select All) to the page.
+    fn handle_accelerator_key(
+        &self,
+        kind: COREWEBVIEW2_KEY_EVENT_KIND,
+        vk: u32,
+        status: COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        modifiers: Modifiers,
+    ) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let Some(event) = accelerator_key_event(kind, vk, status, modifiers) else {
+            return false;
+        };
+        let Some(surface) = self.surface.upgrade() else {
+            return false;
+        };
+        if surface.input_paused.get() {
+            return true;
+        }
+        let window = self.window_id(&surface);
+        let _root = window.and_then(|w| crate::app_window::enter(&surface, w));
+        if window.is_some_and(|w| crate::system::dialog_shown_in(&surface, w)) {
+            let _ = crate::system::key(&surface, &event);
+            return true;
+        }
+        if let Some(way) = accelerator_history_key(kind, vk, status, modifiers)
+            && self.handle_history(way)
+        {
+            return true;
+        }
+        // Ensure `keymap::is_editing` treats this WebView2 as an editing/hosted
+        // surface even if `AcceleratorKeyPressed` arrives ahead of `GotFocus`.
+        struct TempFocus<'a>(&'a Cell<bool>);
+        impl Drop for TempFocus<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _temp_focus = (!self.focused.get()).then(|| {
+            self.focused.set(true);
+            TempFocus(&self.focused)
+        });
+        let window_shortcut = !crate::keyboard::captured(&surface, &event)
+            && surface.shortcuts.borrow().iter().any(|f| f(&event));
+        window_shortcut
+            || crate::keymap::key(&surface, &event)
+            || crate::chrome::shortcut(&surface, &event)
+    }
+
     /// Whether a system alert dialog currently covers this web view's window.
+    #[cfg(test)]
     fn dialog_shown(&self) -> bool {
         self.surface.upgrade().is_some_and(|surface| {
             self.window_id(&surface)
@@ -3752,6 +3918,9 @@ impl WebItem {
         }
         // Its visuals leave the composition (gone with the last web view).
         self.portal.borrow_mut().take();
+        if let Some(surface) = self.surface.upgrade() {
+            surface.note_host_closed();
+        }
         self.invalidate();
     }
 
@@ -4135,11 +4304,20 @@ impl Hosted for WebItem {
         !self.failed.get() && !self.closed.get() && !self.closing.get()
     }
 
+    fn wants_clips(&self) -> bool {
+        true
+    }
+
     fn visual(&self) -> Option<IDCompositionVisual2> {
         self.portal.borrow().as_ref().map(|p| p.visual().clone())
     }
 
-    fn compose_at_in(&self, owner: HWND, at: Option<&Placement>) -> bool {
+    fn compose_at_in(
+        &self,
+        owner: HWND,
+        at: Option<&Placement>,
+        clips: &[crate::compose::RoundedClip],
+    ) -> bool {
         // Ignore a late `compose_at_in(old_owner, None)` after another window
         // has already adopted this web view.
         if at.is_none() && self.host.get().is_some_and(|(_, h)| h != owner) {
@@ -4199,7 +4377,7 @@ impl Hosted for WebItem {
         }
         if let Some(portal) = &*self.portal.borrow() {
             match at {
-                Some(p) => portal.place(p),
+                Some(p) => portal.place(p, clips),
                 None => portal.hidden(),
             }
         }
@@ -4215,7 +4393,7 @@ impl Hosted for WebItem {
         at.is_some() && self.host.get().is_some_and(|(_, h)| h == owner)
     }
 
-    fn compose_at(&self, at: Option<&Placement>) {
+    fn compose_at(&self, at: Option<&Placement>, clips: &[crate::compose::RoundedClip]) {
         let owner = self
             .surface
             .upgrade()
@@ -4225,7 +4403,7 @@ impl Hosted for WebItem {
             })
             .or_else(|| self.hwnd())
             .unwrap_or_default();
-        let _ = self.compose_at_in(owner, at);
+        let _ = self.compose_at_in(owner, at, clips);
     }
 
     fn raw(&self) -> bool {
@@ -9708,6 +9886,244 @@ mod tests {
         crate::app_window::close_all(surface);
         // SAFETY: destroys this test's own hidden host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn accelerator_keys_route_keymap_and_menu_shortcuts_without_stealing_page_typing() {
+        use nsh_core::{
+            MountItem, ViewKind,
+            desktop::{DesktopCommand, MenuAction, MenuItem, MenuRole, Shortcut},
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{VK_ADD, VK_ESCAPE},
+            WindowsAndMessaging::DestroyWindow,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).expect("app");
+        let surface = app.surface();
+        surface.record_events();
+
+        let bounds = crate::geom::rect(0.0, 0.0, 600.0, 400.0);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 60,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 60,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 60,
+                    frame: bounds,
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+        }
+        let web = match surface.native.hosts.borrow().get(&60) {
+            Some(crate::native::Host::Web(item)) => item.clone(),
+            _ => panic!("expected WebView host for node 60"),
+        };
+        web.on_got_focus();
+        assert!(crate::keymap::is_editing(surface, ROOT_ID));
+
+        let bind = |id: u32, spec: &str, when: When| {
+            KeyBinding::new(
+                id,
+                Keystroke::parse(spec, Os::Windows).unwrap(),
+                when,
+                false,
+            )
+        };
+        crate::keymap::set(
+            surface,
+            Arc::new(Keymap::new(vec![
+                bind(10, "mod+p", When::Always),
+                bind(11, "escape", When::Always),
+                bind(12, "k", When::NotEditing),
+                bind(13, "a", When::Auto),
+            ])),
+        );
+        let menu_action = |id: u32, spec: &str, role: Option<MenuRole>| {
+            MenuItem::Action(MenuAction {
+                id,
+                label: format!("Menu {id}"),
+                shortcut: Some(Shortcut::parse(spec, false).unwrap()),
+                enabled: true,
+                checked: None,
+                role,
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        crate::chrome::command(
+            surface,
+            &DesktopCommand::SetMenu(Some(
+                vec![MenuItem::Submenu {
+                    label: "App".into(),
+                    enabled: true,
+                    items: vec![
+                        menu_action(20, "ctrl+w", None),
+                        menu_action(21, "ctrl+plus", None),
+                        menu_action(22, "ctrl+c", Some(MenuRole::Copy)),
+                    ],
+                    icon: None,
+                    symbol: None,
+                    inline: false,
+                }]
+                .into(),
+            )),
+        );
+        surface.take_events();
+
+        let status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        // App keymap shortcuts (`Ctrl+P`, `Escape`) fire when WebView2 is focused.
+        assert!(web.handle_accelerator_key(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            0x50, // 'P'
+            status,
+            ctrl,
+        ));
+        assert!(web.handle_accelerator_key(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            VK_ESCAPE.0 as u32,
+            status,
+            Modifiers::default(),
+        ));
+        // App menu shortcuts (`Ctrl+W`, `Ctrl+Numpad+`) also fire.
+        assert!(web.handle_accelerator_key(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            0x57, // 'W'
+            status,
+            ctrl,
+        ));
+        assert!(web.handle_accelerator_key(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            VK_ADD.0 as u32,
+            status,
+            ctrl,
+        ));
+
+        let events = surface.take_events();
+        assert!(
+            events.iter().any(|(_, kind, payload)| matches!(
+                (kind, payload),
+                (EventKind::KeyCommand, EventPayload::Value(PayloadValue::Number(n))) if *n == 10.0
+            )),
+            "expected Ctrl+P KeyCommand(10), got {events:?}"
+        );
+        assert!(
+            events.iter().any(|(_, kind, payload)| matches!(
+                (kind, payload),
+                (EventKind::KeyCommand, EventPayload::Value(PayloadValue::Number(n))) if *n == 11.0
+            )),
+            "expected Escape KeyCommand(11), got {events:?}"
+        );
+        let menu_ids: Vec<u32> = events
+            .iter()
+            .filter_map(|(_, kind, payload)| match (kind, payload) {
+                (EventKind::Menu, EventPayload::Map(map)) => map.iter().find_map(|(k, v)| {
+                    (*k == "id").then_some(match v {
+                        PayloadValue::Number(n) => *n as u32,
+                        _ => 0,
+                    })
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(menu_ids, vec![20, 21]);
+
+        // Plain typing keys (`NotEditing`, text-editing `Auto`), browser edit role
+        // (`Ctrl+C` Copy), and key-up events must fall through to WebView2.
+        assert!(!web.handle_accelerator_key(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            0x4B, // 'K'
+            status,
+            Modifiers::default(),
+        ));
+        assert!(!web.handle_accelerator_key(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            0x41, // 'A'
+            status,
+            Modifiers::default(),
+        ));
+        assert!(!web.handle_accelerator_key(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            0x43, // 'C'
+            status,
+            ctrl,
+        ));
+        assert!(!web.handle_accelerator_key(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP,
+            0x50,
+            status,
+            ctrl,
+        ));
+        assert!(surface.take_events().is_empty());
+
+        crate::keymap::clear(surface);
+        // SAFETY: destroys this test's own hidden host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn accelerator_key_event_distinguishes_bare_f10_from_alt_f10() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F10;
+
+        let bare_status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        let bare = accelerator_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+            VK_F10.0 as u32,
+            bare_status,
+            Modifiers::default(),
+        )
+        .expect("bare F10 key event");
+        assert!(bare.sys);
+        assert!(!bare.modifiers.alt);
+        assert!(!bare.modifiers.shift);
+
+        let shift_f10 = accelerator_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+            VK_F10.0 as u32,
+            bare_status,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        )
+        .expect("Shift+F10 key event");
+        assert!(shift_f10.sys);
+        assert!(!shift_f10.modifiers.alt);
+        assert!(shift_f10.modifiers.shift);
+
+        let alt_status = COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+            IsMenuKeyDown: windows::core::BOOL(1),
+            ..Default::default()
+        };
+        let alt_f10 = accelerator_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+            VK_F10.0 as u32,
+            alt_status,
+            Modifiers::default(),
+        )
+        .expect("Alt+F10 key event");
+        assert!(alt_f10.sys);
+        assert!(alt_f10.modifiers.alt);
     }
 }
 

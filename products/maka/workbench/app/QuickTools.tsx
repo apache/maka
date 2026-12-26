@@ -56,7 +56,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { settingsItems } from './settingsSearchCatalog';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createSettingsList } from './settingsList';
-import { IconButton, stateLayer } from './ui';
+import { IconButton, quietFocusStyle, stateLayer } from './ui';
 import { PluginIcon } from './PluginIcon';
 import type { PluginEntryGroup } from './pluginGrouping';
 import { displayText, localizedPresentation, searchLabels, tr } from './locale';
@@ -1025,7 +1025,7 @@ function QuickToolGroupList(props: {
         <View ref={subList.root} {...subList.focusProps} focusable>
           <Each of={props.plugin()?.tools ?? []} key={(item: UiContributionRef) => item.key}>
             {(item) => (
-              <SettingsAnchor id={item().key} onReveal={() => subList.focus(item().key)}>
+              <SettingsAnchor id={item().key} onReveal={() => subList.focus(item().key, true)}>
                 <View
                   ref={(node) =>
                     subList.row(item().key, node, () => {
@@ -1033,6 +1033,7 @@ function QuickToolGroupList(props: {
                     })
                   }
                   focusable
+                  focusVisibleStyle={quietFocusStyle()}
                   onFocus={() => subList.onRowFocus(item().key)}
                   style={{
                     backgroundColor:
@@ -1417,7 +1418,7 @@ export function QuickToolsSettings(props: {
             <View ref={list.root} {...list.focusProps} focusable>
               <Each of={plugins()} key={(item: QuickToolPlugin) => item.key}>
                 {(item) => (
-                  <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key)}>
+                  <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key, true)}>
                     <View
                       ref={(node) =>
                         list.row(item().key, node, () => {
@@ -1430,6 +1431,7 @@ export function QuickToolsSettings(props: {
                         })
                       }
                       focusable
+                      focusVisibleStyle={quietFocusStyle()}
                       onFocus={() => list.onRowFocus(item().key)}
                       style={{
                         backgroundColor:

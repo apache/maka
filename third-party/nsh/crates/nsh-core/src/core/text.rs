@@ -3,6 +3,11 @@
 use super::*;
 
 impl<M: TextEngine> Core<M> {
+    #[inline]
+    pub(super) fn merge_paint_spans(&self) -> bool {
+        self.text_engine.shapes_across_paint_spans()
+    }
+
     pub(super) fn text_cx(&mut self, layout: LayoutId) -> &mut TextContext<M::Prepared> {
         match self.layout.get_node_context_mut(layout) {
             Some(LeafContext::Text(cx)) => cx,
@@ -416,7 +421,12 @@ impl<M: TextEngine> Core<M> {
             next_baseline: 0,
         };
         let mut sources = SourceCollector::default();
-        self.collect_text(key, base, &mut text, &mut parts, &mut sources, None, false);
+        let mut acc = TextCollectAcc {
+            out: &mut text,
+            parts: &mut parts,
+            sources: &mut sources,
+        };
+        self.collect_text(key, base, &mut acc, None, false);
         let sources = sources.finish(&text.text);
         text.spans.shrink_to_fit();
         let TextAttachments {
@@ -454,6 +464,7 @@ impl<M: TextEngine> Core<M> {
             self.mark_enclosing_reader_dirty(key, false);
         }
         let colors_at_draw = self.text_engine.draws_colors_from_text();
+        let merge_paint_spans = self.text_engine.shapes_across_paint_spans();
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
         if sources_changed {
@@ -507,8 +518,9 @@ impl<M: TextEngine> Core<M> {
         }
         cx.metadata_changed = false;
         let can_overflow = cx.text.no_wrap || text.no_wrap;
-        let same_layout =
-            cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
+        let same_layout = cx.text.layout_eq_for(&text, merge_paint_spans)
+            && cx.alignments == alignments
+            && cx.options == options;
         let old_options = cx.options;
         cx.alignments = alignments;
         cx.options = options;
@@ -534,7 +546,8 @@ impl<M: TextEngine> Core<M> {
             p.reset();
         }
         if !same_layout {
-            cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
+            cx.layout_hash =
+                text_layout_hash(&cx.alignments, &cx.text, &cx.options, merge_paint_spans);
             let measured_in = cx.cache.take().map(|(width, _)| width);
             cx.baseline = None;
             cx.estimated_at = 0;
@@ -600,18 +613,19 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The text of `key`'s children into `out`, what it learns of their
-    /// attachments into `parts`; `in_press`: inside a span taking presses.
+    /// The text of `key`'s children into `acc.out`, what it learns of their
+    /// attachments into `acc.parts`; `in_press`: inside a span taking presses.
     pub(super) fn collect_text(
         &self,
         key: Key,
         style: ResolvedTextStyle,
-        out: &mut AttributedText,
-        parts: &mut TextAttachments<'_>,
-        sources: &mut SourceCollector,
+        acc: &mut TextCollectAcc<'_, '_>,
         inherited_source: Option<usize>,
         in_press: bool,
     ) {
+        let out = &mut *acc.out;
+        let parts = &mut *acc.parts;
+        let sources = &mut *acc.sources;
         let own_source = self
             .text_sources
             .get(&key)
@@ -690,7 +704,17 @@ impl<M: TextEngine> Core<M> {
                             }
                         };
                     pad(out, &mut parts.spacers, first, true);
-                    self.collect_text(c, inner, out, parts, sources, source, in_press || press);
+                    self.collect_text(
+                        c,
+                        inner,
+                        &mut TextCollectAcc {
+                            out,
+                            parts,
+                            sources,
+                        },
+                        source,
+                        in_press || press,
+                    );
                     pad(out, &mut parts.spacers, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes
@@ -968,6 +992,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
+        let hidden = created && self.displays_none(key);
         let width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
         let old = self.nodes[key as usize]
             .rare
@@ -994,11 +1019,7 @@ impl<M: TextEngine> Core<M> {
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
-                let children = std::mem::take(&mut self.nodes[a as usize].children);
-                for &child in &children {
-                    self.emit_frames(child);
-                }
-                self.nodes[a as usize].children = children;
+                self.emit_attachment_frames(a, hidden);
             }
         }
         // Views that left the block and were not moved natively elsewhere.
@@ -1066,11 +1087,7 @@ impl<M: TextEngine> Core<M> {
             }
             resized = true;
             if self.nodes[a as usize].created {
-                let children = std::mem::take(&mut self.nodes[a as usize].children);
-                for &child in &children {
-                    self.emit_frames(child);
-                }
-                self.nodes[a as usize].children = children;
+                self.emit_attachment_frames(a, false);
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);

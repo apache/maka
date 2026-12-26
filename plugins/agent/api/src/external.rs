@@ -211,7 +211,10 @@ pub enum Models {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AgentExternalAcpCandidatesRead")]
-pub struct ExternalAcpCandidatesRead {}
+pub struct ExternalAcpCandidatesRead {
+    #[serde(default)]
+    pub probe: bool,
+}
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -227,4 +230,7 @@ pub struct ExternalAcpCandidate {
     pub name: String,
     pub executable: String,
     pub args: Vec<String>,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_id: Option<String>,
 }

@@ -18,7 +18,8 @@
  */
 
 import { cleanup, signal, Text, View } from 'nsh';
-import { Input, MenuItem, MenuSeparator } from 'nsh/base';
+import { MenuItem, MenuSeparator } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -32,6 +33,7 @@ import {
   type SessionGroup,
 } from './sessionGroups';
 import { SettingsButton } from './SettingsPage';
+import { modalInputStyle } from './SettingsField';
 import { errorText, renderText, type UiText } from './text';
 import {
   Button,
@@ -39,9 +41,6 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   fontWeights,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -177,16 +176,7 @@ export function SessionGroupCreateDialog(props: {
         }}
         onSubmit={() => void submit()}
         placeholder={tr('Group name')}
-        style={{
-          height: 32,
-          color: C.text,
-          backgroundColor: C.background,
-          paddingHorizontal: 8,
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: inputBorderRadius(),
-          ...inputTextStyle,
-        }}
+        style={modalInputStyle(saving())}
         focusStyle={{ borderColor: C.accent }}
       />
       <If when={renderText(error())}>
@@ -275,16 +265,7 @@ export function SessionGroupRenameDialog(props: {
         }}
         onSubmit={() => void submit()}
         placeholder={tr('Group name')}
-        style={{
-          height: 32,
-          color: C.text,
-          backgroundColor: C.background,
-          paddingHorizontal: 8,
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: inputBorderRadius(),
-          ...inputTextStyle,
-        }}
+        style={modalInputStyle(saving())}
         focusStyle={{ borderColor: C.accent }}
       />
       <If when={renderText(error())}>
@@ -525,14 +506,7 @@ export function SessionMoveToGroupDialog(props: {
           placeholder={tr('New group')}
           style={{
             flex: 1,
-            height: 32,
-            color: C.text,
-            backgroundColor: C.background,
-            paddingHorizontal: 8,
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            borderRadius: inputBorderRadius(),
-            ...inputTextStyle,
+            ...modalInputStyle(saving()),
           }}
           focusStyle={{ borderColor: C.accent }}
         />

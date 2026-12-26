@@ -34,7 +34,7 @@ mount(() => (
 ```
 
 ```rust tabs
-use nsh_base::editor;
+use nsh_base::{EditorChange, editor};
 use nsh_core::prelude::*;
 
 const MAIN: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
@@ -44,7 +44,7 @@ fn code() -> impl IntoElement {
     editor()
         .value(move || Some(source.get()))
         .language("rust")
-        .on_change(move |value: &SharedString| source.set(value.clone()))
+        .on_change(move |change: &EditorChange| source.set(change.value.clone()))
         .flex_1()
 }
 ```
@@ -59,6 +59,27 @@ fn code() -> impl IntoElement {
 
 - **受控**：传入 `value`，并在 `onChange` 中重新设置它，`onChange` 报告完整的新文本。应用修改的 `value`（加载了文件、格式化工具的输出）会作为一次可撤销的编辑替换文本，远离修改处的光标和折叠保持原位。
 - **非受控**：传入 `defaultValue`，从 `onChange` 或 ref 的 `value()` 读取文本。
+
+如果应用自己保存一份文本（语法树、语言服务器的文档等），可以用 `onChange` 的 `edits` 更新它，不必对比前后两份文本：
+
+```tsx
+<Editor
+  defaultValue={text}
+  onChange={({ edits }) => {
+    for (const { range, text } of edits) copy.replace(range.start, range.end, text);
+  }}
+/>
+```
+
+```rust tabs
+editor().default_value(text).on_change(move |change: &EditorChange| {
+    for edit in &change.edits {
+        copy.replace(edit.range.start, edit.range.end, &edit.text);
+    }
+})
+```
+
+每处编辑包含改变前文本中的 `range`，以及替换它的 `text`。每个光标、`replaceAll` 替换的每处匹配各有一处编辑（相接的编辑合并为一处），撤销和重做也会报告。编辑从文本末尾向前排列，依次应用即可，不需要调整位置。“改变前的文本”是 `onChange` 上次报告的文本，或应用在那之后设置的 `value`。如果应用在 `onChange` 中设置了另一个 `value`，应以下一次报告的 `value` 重建自己的文本，因为期间发生的编辑针对的是更早的文本。
 
 换行符是 `\n`：传入文本中的 `\r\n` 和 `\r` 都变成 `\n`。
 
@@ -878,7 +899,7 @@ let editor!: EditorRef;
 
 | 事件 | Rust | 说明 |
 |---|---|---|
-| `onChange` | `.on_change(\|value: &SharedString\| ..)` | 文本改变了：`{ value }`，完整的新文本。 |
+| `onChange` | `.on_change(\|change: &EditorChange\| ..)` | 文本改变了：`{ value, edits }`，完整的新文本，以及产生它的[各处编辑](#the-text)。 |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | 选区改变了：`{ selections }`，所有选区，主选区在最后。 |
 | `onFocus`、`onBlur` | `.on_focus(\|\| ..)`、`.on_blur(\|\| ..)` | 编辑器获得或失去焦点。 |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | 搜索的匹配项改变了：`{ result }`，即 `{ count, current, error }`。 |

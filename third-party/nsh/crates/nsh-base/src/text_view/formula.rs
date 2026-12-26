@@ -47,6 +47,13 @@ static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
 static SVG_ENGINE: std::sync::OnceLock<SvgEngine> = std::sync::OnceLock::new();
 
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
+static CAN_TYPESET: std::sync::OnceLock<fn(&str, bool) -> bool> = std::sync::OnceLock::new();
+
+#[cfg(all(feature = "math", target_arch = "wasm32"))]
+static CACHED_CAN_TYPESET: std::sync::OnceLock<fn(&str, bool) -> Option<bool>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(feature = "math", target_arch = "wasm32"))]
 static FONTS: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
 
 /// The gate's work ([`super::install_math`]).
@@ -54,12 +61,49 @@ static FONTS: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::n
 pub fn install() {
     let _ = ENGINE.set(super::math::formula);
     let _ = SVG_ENGINE.set(super::math::render_svg);
+    let _ = CAN_TYPESET.set(super::math::can_typeset);
+    let _ = CACHED_CAN_TYPESET.set(super::math::cached_can_typeset);
 }
 
 /// The KaTeX fonts' pack the page handed over.
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 pub(super) fn fonts() -> &'static [u8] {
     FONTS.get().map_or(&[], |fonts| &fonts[..])
+}
+
+/// Cached result of [`can_typeset`] without invoking RaTeX on a miss.
+pub(super) fn cached_can_typeset(tex: &str, display: bool) -> Option<bool> {
+    #[cfg(all(feature = "math", target_arch = "wasm32"))]
+    return FONTS
+        .get()
+        .is_some()
+        .then(|| CACHED_CAN_TYPESET.get().and_then(|f| f(tex, display)))
+        .flatten();
+    #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
+    return super::math::cached_can_typeset(tex, display);
+    #[cfg(not(feature = "math"))]
+    {
+        let _ = (tex, display);
+        None
+    }
+}
+
+/// Whether `tex` can be typeset by the built-in formula engine right now.
+/// Returns `None` when the `math` feature is off or not yet loaded on web.
+pub(super) fn can_typeset(tex: &str, display: bool) -> Option<bool> {
+    #[cfg(all(feature = "math", target_arch = "wasm32"))]
+    return FONTS
+        .get()
+        .is_some()
+        .then(|| CAN_TYPESET.get().map(|f| f(tex, display)))
+        .flatten();
+    #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
+    return Some(super::math::can_typeset(tex, display));
+    #[cfg(not(feature = "math"))]
+    {
+        let _ = (tex, display);
+        None
+    }
 }
 
 /// `tex` typeset at the surrounding text's font size; `None` for TeX that
@@ -90,7 +134,7 @@ pub(super) async fn ensure_ready() -> bool {
         {
             let _ = FONTS.set(std::sync::Arc::clone(&fonts));
         }
-        return SVG_ENGINE.get().is_some() && !fonts().is_empty();
+        SVG_ENGINE.get().is_some() && !fonts().is_empty()
     }
     #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
     {
@@ -109,7 +153,7 @@ pub(super) fn render_svg(tex: &str, display: bool, size: f32) -> Option<String> 
         if fonts().is_empty() {
             return None;
         }
-        return SVG_ENGINE.get()?(tex, display, size);
+        SVG_ENGINE.get()?(tex, display, size)
     }
     #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
     return super::math::render_svg(tex, display, size);
