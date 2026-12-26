@@ -1164,6 +1164,7 @@
   "Earlier messages": "更早的消息",
   "Earlier settings actions must be resolved before another change.": "必须先解决先前的设置操作，才能进行其他更改。",
   "Edit": "编辑",
+  "Edit {name}": "编辑 {name}",
   "Edit /{name}": "编辑 /{name}",
   "Edit ACP agent": "编辑 ACP Agent",
   "Edit Goal": "编辑目标",

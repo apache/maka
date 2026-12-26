@@ -1164,6 +1164,7 @@
   "Earlier messages": "Messaggi precedenti",
   "Earlier settings actions must be resolved before another change.": "Le azioni precedenti sulle impostazioni devono essere risolte prima di un’altra modifica.",
   "Edit": "Modifica",
+  "Edit {name}": "Modifica {name}",
   "Edit /{name}": "Modifica /{name}",
   "Edit ACP agent": "Edit ACP agent",
   "Edit Goal": "Modifica obiettivo",
