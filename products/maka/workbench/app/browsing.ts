@@ -87,6 +87,7 @@ type CatalogRead = {
 };
 
 const MAX_CLEAN_STREAM_ENDS = 5;
+const STREAM_STABLE_MS = 1000;
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const REMOTE_REJECTION_PREFIX = 'Host rejected call or control request: ';
 
@@ -293,6 +294,7 @@ export function createBrowsing(
     const connect = async () => {
       if (!ownsGrouped()) return;
       let opened: Subscription | null = null;
+      let openedAt: number | null = null;
       let retry = true;
       try {
         // rootsOnly=false ensures explicitly grouped child conversations remain
@@ -309,6 +311,7 @@ export function createBrowsing(
           return;
         }
         groupedStream = opened;
+        openedAt = Date.now();
         let lastRevision: string | null = null;
         while (ownsGrouped()) {
           const next = await opened.next();
@@ -321,7 +324,6 @@ export function createBrowsing(
           }
           if (lastRevision === next.revision) {
             cleanEnds = 0;
-            delay = 250;
             continue;
           }
           let tail = next;
@@ -355,7 +357,6 @@ export function createBrowsing(
             groupedSessionsError.set('');
           });
           cleanEnds = 0;
-          delay = 250;
         }
       } catch (reason) {
         if (!ownsGrouped()) return;
@@ -364,9 +365,11 @@ export function createBrowsing(
           errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
         );
       } finally {
+        const stable = openedAt !== null && Date.now() - openedAt >= STREAM_STABLE_MS;
         if (opened && groupedStream === opened) groupedStream = null;
         if (opened) await opened.close().catch(() => {});
         if (retry && ownsGrouped()) {
+          if (stable) delay = 250;
           groupedStreamTimer = setTimeout(() => {
             groupedStreamTimer = undefined;
             void connect();
@@ -390,6 +393,7 @@ export function createBrowsing(
     const connect = async () => {
       if (!ownsWatch()) return;
       let opened: GroupSubscription | null = null;
+      let openedAt: number | null = null;
       let retry = true;
       try {
         opened = await host.subscribe('agent', 'watchSessionGroups', {});
@@ -398,6 +402,7 @@ export function createBrowsing(
           return;
         }
         groupStream = opened;
+        openedAt = Date.now();
         let lastRevision: string | null = null;
         while (ownsWatch()) {
           const next = await opened.next();
@@ -410,7 +415,6 @@ export function createBrowsing(
           }
           if (lastRevision === next.revision) {
             cleanEnds = 0;
-            delay = 250;
             continue;
           }
           lastRevision = next.revision;
@@ -421,7 +425,6 @@ export function createBrowsing(
           });
           syncGroupedSessionsStream();
           cleanEnds = 0;
-          delay = 250;
         }
       } catch (reason) {
         if (!ownsWatch()) return;
@@ -430,9 +433,11 @@ export function createBrowsing(
           errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
         );
       } finally {
+        const stable = openedAt !== null && Date.now() - openedAt >= STREAM_STABLE_MS;
         if (opened && groupStream === opened) groupStream = null;
         if (opened) await opened.close().catch(() => {});
         if (retry && ownsWatch()) {
+          if (stable) delay = 250;
           groupWatchTimer = setTimeout(() => {
             groupWatchTimer = undefined;
             void connect();
@@ -480,6 +485,7 @@ export function createBrowsing(
     const connect = async () => {
       if (!owns(read)) return;
       let opened: Subscription | null = null;
+      let openedAt: number | null = null;
       let retry = true;
       try {
         opened = await host.subscribe('agent', 'catalog', {
@@ -494,6 +500,7 @@ export function createBrowsing(
           return;
         }
         read.stream = opened;
+        openedAt = Date.now();
         if (needsProjects) {
           needsProjects = false;
           void loadProjects(true);
@@ -512,7 +519,6 @@ export function createBrowsing(
           }
           if (headRevision === next.revision) {
             cleanEnds = 0;
-            delay = 250;
             if (reconnectError) {
               reconnectError = false;
               error.set('');
@@ -587,7 +593,6 @@ export function createBrowsing(
           });
           syncMissingProjects(snapshot);
           cleanEnds = 0;
-          delay = 250;
           reconnectError = false;
           read.ready();
         }
@@ -605,6 +610,7 @@ export function createBrowsing(
           loading.set(false);
         });
       } finally {
+        const stable = openedAt !== null && Date.now() - openedAt >= STREAM_STABLE_MS;
         if (opened && read.stream === opened) {
           read.stream = null;
           await opened.close().catch(() => {});
@@ -613,6 +619,7 @@ export function createBrowsing(
           read.ready();
           if (retry) {
             needsProjects = true;
+            if (stable) delay = 250;
             read.reconnectTimer = setTimeout(() => {
               read.reconnectTimer = undefined;
               void connect();
