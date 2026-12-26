@@ -1271,6 +1271,26 @@ fn web_item(surface: &Surface, id: NodeId) -> Option<Rc<web::WebItem>> {
     }
 }
 
+/// Whether any active WebView2 inside `window` currently holds keyboard focus
+/// (even when the view is not a focus stop and therefore not in
+/// `keyboard::focused_in`).
+pub(crate) fn web_focused_in(surface: &Surface, window: NodeId) -> bool {
+    #[cfg(feature = "webview")]
+    {
+        surface
+            .native
+            .hosts
+            .borrow()
+            .values()
+            .any(|host| matches!(host, Host::Web(item) if item.is_focused_in(surface, window)))
+    }
+    #[cfg(not(feature = "webview"))]
+    {
+        let _ = (surface, window);
+        false
+    }
+}
+
 /// Whether view `id` holds a made component (its animated props wait until
 /// it does).
 pub(crate) fn has_component(surface: &Surface, id: NodeId) -> bool {

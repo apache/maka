@@ -82,10 +82,11 @@ use windows::{
             HiDpi::GetSystemMetricsForDpi,
             Input::KeyboardAndMouse::{
                 GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-                TrackMouseEvent, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-                VK_F1, VK_F24, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3,
-                VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
-                VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+                TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_DECIMAL, VK_DELETE, VK_DIVIDE,
+                VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
+                VK_NUMPAD0, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
+                VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
+                VK_RETURN, VK_RIGHT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -1725,6 +1726,11 @@ pub(crate) fn press_lost(surface: &Surface, hwnd: HWND) {
     if surface.chrome.nc_rbutton.get() == Some(hwnd) {
         surface.chrome.nc_rbutton.set(None);
     }
+    if let Some(shell) = crate::window::shell(hwnd)
+        && shell.pressed.replace(0) != 0
+    {
+        invalidate_buttons(surface, hwnd);
+    }
     if take_press(surface, hwnd).is_none() {
         return;
     }
@@ -2011,15 +2017,22 @@ pub(crate) fn nc_mouse(
             }
         }
         WM_NCRBUTTONUP => nc_context_menu_up(surface, hwnd),
-        WM_NCLBUTTONUP if is_button(code) => {
-            if shell.pressed.replace(0) == code
-                && let Some(control) = button_control(code)
-            {
-                let _ = window_control(surface, hwnd, control);
+        WM_NCLBUTTONUP => {
+            if is_button(code) {
+                if shell.pressed.replace(0) == code
+                    && let Some(control) = button_control(code)
+                {
+                    let _ = window_control(surface, hwnd, control);
+                }
+                crate::window::invalidate(hwnd);
+                surface.invalidate();
+                Some(LRESULT(0))
+            } else {
+                if shell.pressed.replace(0) != 0 {
+                    invalidate_buttons(surface, hwnd);
+                }
+                None
             }
-            crate::window::invalidate(hwnd);
-            surface.invalidate();
-            Some(LRESULT(0))
         }
         _ => None,
     }
@@ -2301,8 +2314,13 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
 /// The mouse moved over window `hwnd`'s client area: off the caption
 /// buttons.
 pub(crate) fn client_mouse_moved(surface: &Surface, hwnd: HWND) {
-    if crate::window::shell(hwnd).is_some_and(|s| s.hover.get() != 0) {
-        set_hover(surface, hwnd, 0);
+    if let Some(shell) = crate::window::shell(hwnd) {
+        let cleared_press = shell.pressed.replace(0) != 0;
+        if shell.hover.get() != 0 {
+            set_hover(surface, hwnd, 0);
+        } else if cleared_press {
+            invalidate_buttons(surface, hwnd);
+        }
     }
 }
 
@@ -2316,7 +2334,11 @@ pub(crate) fn nc_activate(
     lparam: LPARAM,
 ) -> Option<LRESULT> {
     if let Some(shell) = crate::window::shell(hwnd) {
-        shell.inactive.set(wparam.0 == 0);
+        let inactive = wparam.0 == 0;
+        shell.inactive.set(inactive);
+        if inactive {
+            shell.pressed.set(0);
+        }
     }
     crate::window::invalidate(hwnd);
     surface.invalidate();
@@ -3393,6 +3415,25 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
     })
 }
 
+/// The shortcut key of virtual key `vk` for matching incoming key-down events,
+/// including numpad digits and operators (kept separate from [`shortcut_key`]
+/// so `global_shortcut` continues to reverse-map keys to primary-keyboard VKs).
+fn matched_shortcut_key(vk: u16) -> Option<Key> {
+    shortcut_key(vk).or_else(|| {
+        Some(match VIRTUAL_KEY(vk) {
+            // `plus` is represented as `Key::Char('=')` in `Shortcut`.
+            VK_ADD => Key::Char('='),
+            VK_SUBTRACT => Key::Char('-'),
+            VK_DECIMAL => Key::Char('.'),
+            VK_DIVIDE => Key::Char('/'),
+            _ if (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&vk) => {
+                Key::Char((b'0' + (vk - VK_NUMPAD0.0) as u8) as char)
+            }
+            _ => return None,
+        })
+    })
+}
+
 /// A key pressed: the application menu's item with that shortcut is
 /// chosen (true), before the app gets the key; its role acts on the window
 /// the key was pressed in. Full screen's, in a window that cannot go full
@@ -3401,9 +3442,14 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if crate::keyboard::alt_graph(event) {
         return false;
     }
-    let Some(key) = shortcut_key(event.vk) else {
+    let Some(key) = matched_shortcut_key(event.vk) else {
         return false;
     };
+    let window = surface.input_root().id();
+    crate::text_input::flush_focused_in(surface, window);
+    if crate::text_input::composing_focused_in(surface, window) {
+        return false;
+    }
     let m = event.modifiers;
     let pressed = Shortcut {
         key,
@@ -3412,18 +3458,19 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         shift: m.shift,
         meta: m.meta,
     };
+    let editing = crate::keymap::is_editing(surface, window);
     let found = {
         let menu = surface.chrome.menu.borrow();
         let Some(items) = menu.as_deref() else {
             return false;
         };
-        // `plus` is the `=` key, which `shortcut_key` reads.
+        // `plus` is the `=` key, which `matched_shortcut_key` reads.
         MenuItem::find_shortcut(items, &pressed)
-            .filter(|a| !unsupported(a.role))
+            .filter(|a| !unsupported(a.role) && (!editing || a.fires_while_editing()))
             .map(|a| (a.id, a.role))
     };
     match found {
-        Some((id, role)) if !crate::keyboard::alt_graph(event) => {
+        Some((id, role)) => {
             let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
             if role == Some(MenuRole::ToggleFullScreen)
                 && !crate::app_window::full_screen_eligible(hwnd)
@@ -3431,9 +3478,12 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
                 return false;
             }
             choose(surface, hwnd, id, role, None);
+            if event.translated {
+                crate::keymap::drop_char(surface, window);
+            }
             true
         }
-        _ => false,
+        None => false,
     }
 }
 
@@ -4956,6 +5006,230 @@ mod tests {
         // SAFETY: host window belongs to this test thread.
         unsafe {
             let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn shortcut_respects_when_editing_ime_drop_char_and_numpad_keys() {
+        use nsh_core::{
+            EventMask, MountItem, ViewKind,
+            desktop::{MenuAction, MenuItem, Shortcut},
+            keymap::When,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, WM_CHAR, WM_IME_STARTCOMPOSITION,
+        };
+
+        // `matched_shortcut_key` maps numpad keys while `shortcut_key` stays
+        // primary-keyboard-only so `global_shortcut` reverse lookups stay unchanged.
+        assert_eq!(matched_shortcut_key(VK_ADD.0), Some(Key::Char('=')));
+        assert_eq!(matched_shortcut_key(VK_SUBTRACT.0), Some(Key::Char('-')));
+        assert_eq!(matched_shortcut_key(VK_NUMPAD0.0), Some(Key::Char('0')));
+        assert_eq!(matched_shortcut_key(VK_NUMPAD9.0), Some(Key::Char('9')));
+        assert_eq!(shortcut_key(VK_ADD.0), None);
+        assert_eq!(shortcut_key(VK_SUBTRACT.0), None);
+        assert_eq!(shortcut_key(VK_NUMPAD0.0), None);
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.record_events();
+
+        let action = |id: u32, spec: &str, when: When| {
+            MenuItem::Action(MenuAction {
+                id,
+                label: format!("Item {id}"),
+                shortcut: Some(Shortcut::parse(spec, false).unwrap()),
+                enabled: true,
+                checked: None,
+                role: None,
+                when,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        command(
+            &surface,
+            &DesktopCommand::SetMenu(Some(
+                vec![MenuItem::Submenu {
+                    label: "View".into(),
+                    enabled: true,
+                    items: vec![
+                        action(1, "ctrl+plus", When::Always),
+                        action(2, "ctrl+-", When::Always),
+                        action(3, "ctrl+0", When::Always),
+                        action(4, "k", When::NotEditing),
+                        action(5, "a", When::Auto),
+                        action(6, "ctrl+k", When::Auto),
+                    ],
+                    icon: None,
+                    symbol: None,
+                    inline: false,
+                }]
+                .into(),
+            )),
+        );
+
+        let key = |vk: u16, ctrl: bool, translated: bool| KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated,
+            time: None,
+        };
+
+        // Numpad zoom shortcuts fire menu items 1, 2, 3.
+        assert!(shortcut(&surface, &key(VK_ADD.0, true, false)));
+        assert!(shortcut(&surface, &key(VK_SUBTRACT.0, true, false)));
+        assert!(shortcut(&surface, &key(VK_NUMPAD0.0, true, false)));
+        let fired: Vec<u32> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, kind, payload)| match (kind, payload) {
+                (EventKind::Menu, EventPayload::Map(map)) => map.iter().find_map(|(k, v)| {
+                    (*k == "id").then_some(match v {
+                        PayloadValue::Number(n) => *n as u32,
+                        _ => 0,
+                    })
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fired, vec![1, 2, 3]);
+
+        // Focus an IME-enabled view (editing == true) so `When::NotEditing` and
+        // text-editing `When::Auto` shortcuts do not hijack input, while
+        // non-editing `When::Auto` (`Ctrl+K`) still fires and drops queued `WM_CHAR`.
+        let mut events = EventMask::default();
+        events.set(EventKind::TextInput, true);
+        events.set(EventKind::CompositionChange, true);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 50,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 50,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 50,
+                    frame: crate::geom::rect(0.0, 0.0, 200.0, 40.0),
+                },
+                MountItem::Events { id: 50, events },
+            ] {
+                m.apply(&surface, &item);
+            }
+        }
+        let ime_view = surface.view(50).expect("ime view");
+        ime_view.state_mut().props.focusable = Some(true);
+        assert!(crate::keyboard::focus_control(&surface, &ime_view));
+        assert!(crate::keymap::is_editing(&surface, ROOT_ID));
+        surface.take_events();
+
+        assert!(!shortcut(&surface, &key(0x4B, false, false))); // 'k' (NotEditing)
+        assert!(!shortcut(&surface, &key(0x41, false, false))); // 'a' (Auto, edits_text)
+        assert!(surface.take_events().is_empty());
+
+        // Translated shortcut must drain the queued `WM_CHAR` for the window.
+        // SAFETY: posts to this test's own window queue.
+        unsafe {
+            let _ = PostMessageW(Some(app.hwnd()), WM_CHAR, WPARAM('k' as usize), LPARAM(0));
+        }
+        assert!(shortcut(&surface, &key(0x4B, true, true))); // Ctrl+K (Auto, !edits_text)
+        let mut msg = MSG::default();
+        // SAFETY: peeks this test's own window queue.
+        let leftover =
+            unsafe { PeekMessageW(&mut msg, Some(app.hwnd()), WM_CHAR, WM_CHAR, PM_NOREMOVE) };
+        assert!(
+            !leftover.as_bool(),
+            "matched shortcut must drop queued WM_CHAR"
+        );
+        surface.take_events();
+
+        // While IME composition is active, even `When::Always` menu shortcuts wait.
+        let _ = crate::text_input::ime(
+            &surface,
+            app.hwnd(),
+            WM_IME_STARTCOMPOSITION,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        assert!(crate::text_input::composing_focused_in(&surface, ROOT_ID));
+        surface.take_events();
+        assert!(!shortcut(&surface, &key(VK_ADD.0, true, false)));
+        assert!(surface.take_events().is_empty());
+
+        app.stop();
+        // SAFETY: host window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn nc_lbuttonup_on_htcaption_clears_caption_button_pressed_state() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let hwnd = app.hwnd();
+        let shell = crate::window::shell(hwnd).expect("window shell");
+
+        // Press Close button -> pressed == HTCLOSE.
+        assert!(
+            nc_mouse(
+                &surface,
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                WPARAM(HTCLOSE as usize),
+                LPARAM(0)
+            )
+            .is_some()
+        );
+        assert_eq!(shell.pressed.get(), HTCLOSE);
+
+        // Release after dragging sideways onto HTCAPTION -> pressed must clear.
+        assert!(
+            nc_mouse(
+                &surface,
+                hwnd,
+                WM_NCLBUTTONUP,
+                WPARAM(HTCAPTION as usize),
+                LPARAM(0)
+            )
+            .is_none()
+        );
+        assert_eq!(shell.pressed.get(), 0);
+
+        // Window deactivation also clears any pressed caption button state.
+        shell.pressed.set(HTMAXBUTTON);
+        let _ = nc_activate(&surface, hwnd, WPARAM(0), LPARAM(0));
+        assert_eq!(shell.pressed.get(), 0);
+
+        // Client mouse movement also clears any lingering pressed state.
+        shell.pressed.set(HTMINBUTTON);
+        client_mouse_moved(&surface, hwnd);
+        assert_eq!(shell.pressed.get(), 0);
+
+        // `press_lost` (e.g. `WM_CANCELMODE`, window resize/activation loss) also clears `pressed`.
+        shell.pressed.set(HTCLOSE);
+        press_lost(&surface, hwnd);
+        assert_eq!(shell.pressed.get(), 0);
+
+        app.stop();
+        // SAFETY: host window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
     }
 }
