@@ -1677,6 +1677,10 @@ impl NshView {
         self.ivars().props.borrow().selectable_view
     }
 
+    pub(crate) fn detect_selection_data(&self) -> bool {
+        self.ivars().props.borrow().detect_selection_data
+    }
+
     /// The app's menu replacing the view's selection menu (`contextMenu`):
     /// `None` keeps the system's own.
     pub(crate) fn context_menu(&self) -> Option<std::sync::Arc<[nsh_core::desktop::MenuItem]>> {

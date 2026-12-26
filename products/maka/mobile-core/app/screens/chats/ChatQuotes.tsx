@@ -276,6 +276,7 @@ export function MessageBody(props: {
       <View
         ref={(ref) => (area = ref)}
         selectable={!props.selecting}
+        ios={{ detectSelectionData: true }}
         onSelectionChange={({ text }) => {
           const excerpt = trimHostWhitespace(text);
           selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);

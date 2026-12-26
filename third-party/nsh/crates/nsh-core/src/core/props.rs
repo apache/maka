@@ -2294,6 +2294,13 @@ impl<M: TextEngine> Core<M> {
                     key_ancestry = true;
                 }
             }
+            Prop::DetectSelectionData(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.detect_selection_data != value {
+                    props.detect_selection_data = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::SelectableView(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.selectable_view != value {

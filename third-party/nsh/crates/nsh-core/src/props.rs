@@ -584,6 +584,8 @@ pub struct ViewProps {
     /// selection, from text to text ([`crate::selection`]); an area inside
     /// another is part of the outer one. Texts outside areas select alone.
     pub selectable_view: bool,
+    /// Expand long presses to system-detected data on iOS.
+    pub detect_selection_data: bool,
     /// The app's menu of a selectable view's selection menu (`contextMenu`):
     /// plain items and separators, plus Copy / Select All roles with the
     /// system's labels and actions on the selection. Each app action's `id`

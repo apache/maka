@@ -1146,6 +1146,8 @@ export interface IOSHostProps {
   backdropMaterial?: BackdropMaterial;
   /** The scroll view the view floats over and the edge of it the view sits at (iOS 26: that scroll view's edge effect takes its shape from the view); `None`: none. */
   scrollEdgeElement?: ScrollEdgeElement;
+  /** Expand long presses in a selectable view to detected phone numbers, email addresses, dates and addresses. */
+  detectSelectionData?: boolean;
 }
 
 /** The props of every element inside `android={{…}}`. */
