@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { UserText } from './UserMessageBody';
 import { trimHostWhitespace } from '../../hostText';
 import {
   computed,
@@ -355,14 +356,11 @@ export function MessageBody(props: {
             />
           }
         >
-          <Text
-            textSource={
-              sourceId() ? { id: props.row.key, offset: props.row.first.offset } : undefined
-            }
-            style={{ ...type.body, color: token('foreground') }}
-          >
-            {props.row.text}
-          </Text>
+          <UserText
+            text={props.row.text}
+            source={sourceId() ? { id: props.row.key, offset: props.row.first.offset } : undefined}
+            onLink={props.onLink}
+          />
         </If>
       </View>
       <If when={!props.selecting && selectedExcerpt()}>
