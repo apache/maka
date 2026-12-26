@@ -30,6 +30,9 @@ export type DictationStatus = Output<'settings', 'dictationStatus'>;
 export type DictationChoice = DictationStatus['choices'][number];
 export type DictationResolved = NonNullable<DictationStatus['resolved']>;
 export type DictationAudioDestination = DictationChoice['audioDestination'];
+export type ManagedLocalModelStatus = NonNullable<DictationStatus['managedLocalModels']>[number];
+export type ManagedLocalModelPhase = ManagedLocalModelStatus['phase'];
+export type RecordingTargetPayload = ConnectionVersionBasis | { managedLocalModelId: string };
 
 export type DictationPolicyPatch = {
   target?: DictationTarget | null;
@@ -76,11 +79,17 @@ export type DictationPreferencesHost = {
   ): Promise<unknown>;
   settingsMutation(
     endpoint: 'settings',
-    method: 'updateAssistantPreferences',
-    input: {
-      expectedRevision: number;
-      mutation: { kind: 'dictation'; value: DictationPolicy };
-    },
+    method:
+      | 'updateAssistantPreferences'
+      | 'dictationManagedModelDownload'
+      | 'dictationManagedModelCancel'
+      | 'dictationManagedModelDelete',
+    input:
+      | {
+          expectedRevision: number;
+          mutation: { kind: 'dictation'; value: DictationPolicy };
+        }
+      | { modelId: string },
   ): Promise<unknown>;
 };
 
@@ -110,19 +119,37 @@ export function emptyDictationPolicy(): DictationPolicy {
   };
 }
 
+export function isConnectionTarget(
+  target: DictationTarget | null | undefined,
+): target is Extract<DictationTarget, { kind: 'connection' }> {
+  return target?.kind === 'connection';
+}
+
+export function isManagedLocalTarget(
+  target: DictationTarget | null | undefined,
+): target is Extract<DictationTarget, { kind: 'managed_local' }> {
+  return target?.kind === 'managed_local';
+}
+
 export function normalizeDictationPolicy(policy?: DictationPolicy | null): DictationPolicy {
   if (!policy) return emptyDictationPolicy();
-  const target: DictationTarget | null = policy.target
-    ? {
-        kind: 'connection',
-        connectionId: policy.target.connectionId.trim(),
-        protocol: policy.target.protocol,
-        model:
-          policy.target.protocol === 'deepseek_tools_asr'
-            ? null
-            : normalizeOptionalText(policy.target.model),
-      }
-    : null;
+  let target: DictationTarget | null = null;
+  if (isManagedLocalTarget(policy.target)) {
+    target = {
+      kind: 'managed_local',
+      modelId: policy.target.modelId.trim(),
+    };
+  } else if (isConnectionTarget(policy.target)) {
+    target = {
+      kind: 'connection',
+      connectionId: policy.target.connectionId.trim(),
+      protocol: policy.target.protocol,
+      model:
+        policy.target.protocol === 'deepseek_tools_asr'
+          ? null
+          : normalizeOptionalText(policy.target.model),
+    };
+  }
   return {
     target,
     allowLoopback: Boolean(policy.allowLoopback),
@@ -160,6 +187,44 @@ export function isLoopbackDestination(
   destination: DictationAudioDestination | null | undefined,
 ): boolean {
   return destination === 'host_loopback';
+}
+
+export function isDeviceOnlyDestination(
+  destination: DictationAudioDestination | null | undefined,
+): boolean {
+  return destination === 'device_only';
+}
+
+export function formatModelBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024 * 1024) {
+    return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+  }
+  if (bytes >= 1024 * 1024) {
+    return Math.round(bytes / (1024 * 1024)) + ' MB';
+  }
+  if (bytes >= 1024) {
+    return Math.round(bytes / 1024) + ' KB';
+  }
+  return Math.round(bytes) + ' B';
+}
+
+export function managedLocalModelProgressPercent(model: ManagedLocalModelStatus): number {
+  if (model.phase === 'installed' || model.phase === 'verifying') return 100;
+  if (!model.totalBytes || model.totalBytes <= 0) return 0;
+  const ratio = Math.max(0, Math.min(1, model.downloadedBytes / model.totalBytes));
+  return Math.round(ratio * 100);
+}
+
+export function hasActiveManagedDownload(models: readonly ManagedLocalModelStatus[]): boolean {
+  return models.some((model) => model.phase === 'downloading' || model.phase === 'verifying');
+}
+
+export function buildManagedLocalTarget(modelId: string): DictationTarget {
+  return {
+    kind: 'managed_local',
+    modelId: modelId.trim(),
+  };
 }
 
 const IPV4_LOOPBACK_RE =
@@ -204,7 +269,7 @@ export function buildConnectionTarget(
 ): DictationTarget {
   const protocol: DictationProtocol = choice.defaultProtocol;
   const preservedModel =
-    previousTarget &&
+    isConnectionTarget(previousTarget) &&
     previousTarget.connectionId === choice.basis.connectionId &&
     previousTarget.protocol === protocol
       ? normalizeOptionalText(previousTarget.model)
@@ -228,6 +293,9 @@ export type DictationBlockedMessageKey =
   | 'The selected connection is disabled. Re-enable it in Models or choose another.'
   | 'The selected connection was removed. Choose another connection.'
   | 'The selected connection no longer supports transcription. Choose another connection.'
+  | 'The selected local speech model is unavailable. Choose another model.'
+  | 'Download the selected local speech model before recording.'
+  | 'Local speech runtime is not installed on this device.'
   | 'The selected transcription connection is unavailable.';
 
 export function blockedReasonMessageKey(
@@ -249,6 +317,12 @@ export function blockedReasonMessageKey(
     case 'connection_not_eligible':
     case 'unsupported_protocol':
       return 'The selected connection no longer supports transcription. Choose another connection.';
+    case 'managed_model_unknown':
+      return 'The selected local speech model is unavailable. Choose another model.';
+    case 'managed_model_not_installed':
+      return 'Download the selected local speech model before recording.';
+    case 'local_runtime_unavailable':
+      return 'Local speech runtime is not installed on this device.';
     case null:
     case undefined:
     case '':
@@ -261,11 +335,15 @@ export function blockedReasonMessageKey(
 export function savedTextDraft(status: DictationStatus | null): DictationTextDraft {
   const policy = normalizeDictationPolicy(status?.policy);
   const resolved = status?.resolved ?? null;
-  const model = protocolSupportsModelAndHints(policy.target?.protocol)
-    ? (policy.target?.model ?? resolved?.model ?? '')
-    : protocolSupportsModelAndHints(resolved?.protocol)
-      ? (resolved?.model ?? '')
-      : '';
+  const isManagedLocal =
+    isManagedLocalTarget(policy.target) || Boolean(resolved?.managedLocalModelId);
+  const model = isManagedLocal
+    ? ''
+    : isConnectionTarget(policy.target) && protocolSupportsModelAndHints(policy.target.protocol)
+      ? (policy.target.model ?? resolved?.model ?? '')
+      : !policy.target && protocolSupportsModelAndHints(resolved?.protocol)
+        ? (resolved?.model ?? '')
+        : '';
   return {
     model,
     language: policy.language ?? '',
@@ -381,6 +459,7 @@ export function applyLegacyConnectionFallback(
  */
 export type RecordingResolution =
   | { kind: 'ready'; basis: DictationChoice['basis'] }
+  | { kind: 'managed_local'; modelId: string }
   | { kind: 'legacy' }
   | { kind: 'blocked'; messageKey: DictationBlockedMessageKey }
   | { kind: 'unconfigured' };
@@ -406,6 +485,9 @@ export function resolveRecordingTarget(
   }
   const resolved = effective.resolved;
   if (resolved) {
+    if (resolved.ready && resolved.managedLocalModelId) {
+      return { kind: 'managed_local', modelId: resolved.managedLocalModelId };
+    }
     if (resolved.ready && resolved.basis) {
       return { kind: 'ready', basis: resolved.basis };
     }
@@ -432,6 +514,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   const rawStatus = signal<DictationStatus | null>(null);
   const loading = signal(false);
   const busy = signal(false);
+  const pendingModelActions = signal<ReadonlySet<string>>(new Set());
   const error = signal('');
   const errorKind = signal<DictationErrorKind>(null);
   const committedListeners = new Set<(revision: number) => void>();
@@ -641,8 +724,39 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       (latest) => !latest.choices.some((item) => item.basis.connectionId === connectionId),
     );
 
+  const selectManagedLocalModel = (modelId: string) =>
+    patchDiscreteField(() => ({ target: buildManagedLocalTarget(modelId) }));
+
   const setAllowLoopback = (allowLoopback: boolean) =>
     patchDiscreteField(() => ({ allowLoopback }));
+
+  const isModelActionPending = (modelId: string): boolean => pendingModelActions().has(modelId);
+
+  const runManagedModelAction = async (
+    method:
+      | 'dictationManagedModelDownload'
+      | 'dictationManagedModelCancel'
+      | 'dictationManagedModelDelete',
+    modelId: string,
+  ): Promise<DictationStatus | null> => {
+    if (pendingModelActions().has(modelId)) return status();
+    const added = new Set(pendingModelActions());
+    added.add(modelId);
+    pendingModelActions.set(added);
+    try {
+      await initialize();
+      await host.settingsMutation('settings', method, { modelId });
+      return await refresh({ force: true });
+    } catch (reason) {
+      setError(String(reason), 'save');
+      return null;
+    } finally {
+      const removed = new Set(pendingModelActions());
+      if (removed.delete(modelId)) {
+        pendingModelActions.set(removed);
+      }
+    }
+  };
 
   /**
    * Multi-field text save (model, language, prompt) against the revision the user
@@ -671,7 +785,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       const basePolicy = normalizeDictationPolicy(currentRaw.policy);
       let nextTarget = basePolicy.target;
       if (fields.model !== undefined) {
-        if (nextTarget && protocolSupportsModelAndHints(nextTarget.protocol)) {
+        if (isConnectionTarget(nextTarget) && protocolSupportsModelAndHints(nextTarget.protocol)) {
           nextTarget = {
             ...nextTarget,
             model: normalizeOptionalText(fields.model),
@@ -679,6 +793,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         } else if (
           !nextTarget &&
           currentEffective.resolved &&
+          !currentEffective.resolved.managedLocalModelId &&
           protocolSupportsModelAndHints(currentEffective.resolved.protocol) &&
           currentEffective.resolved.basis !== null
         ) {
@@ -732,6 +847,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   const policy = (): DictationPolicy => status()?.policy ?? emptyDictationPolicy();
   const choices = (): DictationChoice[] => status()?.choices ?? [];
   const resolved = (): DictationResolved | null => status()?.resolved ?? null;
+  const managedLocalModels = (): ManagedLocalModelStatus[] => status()?.managedLocalModels ?? [];
 
   return {
     enabled,
@@ -743,8 +859,11 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     policy,
     choices,
     resolved,
+    managedLocalModels,
     loading,
     busy,
+    pendingModelActions,
+    isModelActionPending,
     error,
     errorKind,
     initialize,
@@ -758,6 +877,17 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         setError(String(e), 'save');
         return null;
       }),
+    selectManagedLocalModel: (modelId: string): Promise<DiscreteCommitOutcome | null> =>
+      selectManagedLocalModel(modelId).catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
+    downloadManagedModel: (modelId: string): Promise<DictationStatus | null> =>
+      runManagedModelAction('dictationManagedModelDownload', modelId),
+    cancelManagedModelDownload: (modelId: string): Promise<DictationStatus | null> =>
+      runManagedModelAction('dictationManagedModelCancel', modelId),
+    deleteManagedModel: (modelId: string): Promise<DictationStatus | null> =>
+      runManagedModelAction('dictationManagedModelDelete', modelId),
     setAllowLoopback: (allowed: boolean): Promise<DiscreteCommitOutcome | null> =>
       setAllowLoopback(allowed).catch((e) => {
         setError(String(e), 'save');
@@ -765,7 +895,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       }),
     saveTextFields,
     enableForConnection,
-    async recordingConnection(): Promise<ConnectionVersionBasis | undefined> {
+    async recordingConnection(): Promise<RecordingTargetPayload | undefined> {
       await initialize();
       if (!enabled()) throw new Error(tr('Dictation is off'));
       const latest = await refresh({ force: true });
@@ -779,6 +909,8 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       switch (outcome.kind) {
         case 'ready':
           return outcome.basis;
+        case 'managed_local':
+          return { managedLocalModelId: outcome.modelId };
         case 'legacy':
           return undefined;
         case 'blocked':

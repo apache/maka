@@ -51,11 +51,15 @@ pub struct DictationChoice {
     pub blocked_reason: Option<String>,
 }
 
+pub use crate::dictation::models::{ManagedLocalModelPhase, ManagedLocalModelStatus};
+
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsDictationResolved")]
 pub struct DictationResolved {
     pub connection_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_local_model_id: Option<String>,
     pub name: Option<String>,
     pub provider_name: Option<String>,
     pub basis: Option<ConnectionVersionBasis>,
@@ -76,12 +80,24 @@ pub struct DictationStatus {
     pub policy: maka_agent_facts::configuration::policy::DictationPolicy,
     pub choices: Vec<DictationChoice>,
     pub resolved: Option<DictationResolved>,
+    #[serde(default)]
+    pub managed_local_models: Vec<ManagedLocalModelStatus>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationManagedModelActionInput")]
+pub struct DictationManagedModelActionInput {
+    pub model_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DictationInput {
-    pub connection: ConnectionVersionBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ConnectionVersionBasis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_local_model_id: Option<String>,
     #[schemars(length(max = 34952536))]
     pub audio: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -670,6 +686,24 @@ pub fn contract() -> Contract {
                 (
                     "transcribeDictation".into(),
                     method::<DictationInput, String>(MethodMode::Query),
+                ),
+                (
+                    "dictationManagedModelDownload".into(),
+                    method::<DictationManagedModelActionInput, ManagedLocalModelStatus>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
+                    "dictationManagedModelCancel".into(),
+                    method::<DictationManagedModelActionInput, ManagedLocalModelStatus>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
+                    "dictationManagedModelDelete".into(),
+                    method::<DictationManagedModelActionInput, ManagedLocalModelStatus>(
+                        MethodMode::Mutation,
+                    ),
                 ),
                 (
                     "connectionUsageLimits".into(),

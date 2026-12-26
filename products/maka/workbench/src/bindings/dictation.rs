@@ -434,16 +434,22 @@ impl MessageDictation {
                     }
                 },
                 |wav| async move {
-                    if let Some((client, connection)) = model {
+                    if let Some((client, target)) = model {
+                        let payload = if let Some(model_id) =
+                            target.get("managedLocalModelId").and_then(|v| v.as_str())
+                        {
+                            serde_json::json!({
+                                "managedLocalModelId": model_id,
+                                "audio": STANDARD.encode(wav),
+                            })
+                        } else {
+                            serde_json::json!({
+                                "connection": target,
+                                "audio": STANDARD.encode(wav),
+                            })
+                        };
                         let result = client
-                            .query(
-                                "settings",
-                                "transcribeDictation",
-                                serde_json::json!({
-                                    "connection": connection,
-                                    "audio": STANDARD.encode(wav),
-                                }),
-                            )
+                            .query("settings", "transcribeDictation", payload)
                             .await
                             .map_err(|e| e.to_string())?;
                         result

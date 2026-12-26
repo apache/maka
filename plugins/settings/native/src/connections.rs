@@ -104,18 +104,22 @@ pub(crate) async fn dictation_connections(store: &ConfigurationStore) -> Result<
 
 pub(crate) async fn dictation_status(
     store: &ConfigurationStore,
+    managed_models: &crate::dictation::models::ManagedModelManager,
+    sidecar: &crate::dictation::sidecar::SidecarManager,
     input: Value,
 ) -> Result<Value, String> {
     let _: crate::preferences::Read =
         serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
-    crate::dictation::dictation_status_json(store).await
+    crate::dictation::dictation_status_json(store, managed_models, sidecar).await
 }
 
 pub(crate) async fn transcribe(
     store: &ConfigurationStore,
     input: DictationInput,
+    managed_models: &crate::dictation::models::ManagedModelManager,
+    sidecar: &crate::dictation::sidecar::SidecarManager,
 ) -> Result<Value, String> {
-    crate::dictation::transcribe(store, input).await
+    crate::dictation::transcribe(store, input, managed_models, sidecar).await
 }
 
 pub(crate) async fn usage_limits(

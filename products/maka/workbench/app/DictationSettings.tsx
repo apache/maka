@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { effect, signal, untracked, View, type JSX } from 'nsh';
+import { cleanup, effect, signal, Text, untracked, View, type JSX } from 'nsh';
 import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import {
@@ -28,22 +28,33 @@ import {
   blockedReasonMessageKey,
   defaultLanguagePlaceholder,
   defaultModelPlaceholder,
+  formatModelBytes,
+  hasActiveManagedDownload,
   hasRelevantLoopback,
+  isConnectionTarget,
+  isDeviceOnlyDestination,
   isLoopbackDestination,
+  isManagedLocalTarget,
   isTextDraftDirty,
+  managedLocalModelProgressPercent,
   nextBaselineAfterLocalDiscreteCommit,
   proprietaryProtocolLabelKey,
   protocolSupportsModelAndHints,
   resolveExpectedTextRevision,
   savedTextDraft,
   type DictationChoice,
+  type ManagedLocalModelStatus,
 } from './dictationSettingsCore';
 import { InlineCallout } from './Feedback';
+import { Icon } from './Icon';
+import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { SettingsAnchor } from './SettingsAnchor';
 import { createSettingsDiscard } from './settingsDiscard';
 import {
   SettingsBody,
+  SettingsButton,
+  SettingsConfirm,
   SettingsDiscard,
   SettingsFormFooter,
   SettingsInput,
@@ -53,6 +64,9 @@ import {
   SettingsSelect,
   SettingsSwitch,
 } from './SettingsPage';
+import { C, captionTextStyle, fontWeights } from './ui';
+
+const MANAGED_VALUE_PREFIX = 'managed:';
 
 export function createDictationDraft() {
   const model = signal('');
@@ -117,10 +131,16 @@ export function createDictationDraft() {
     }
   };
 
-  const supportsModelAndHints = () => {
+  const supportsConnectionModel = () => {
     const currentStatus = dictation.status();
+    const target = currentStatus?.policy.target;
+    if (isManagedLocalTarget(target) || currentStatus?.resolved?.managedLocalModelId) {
+      return false;
+    }
     const protocol =
-      currentStatus?.policy.target?.protocol ?? currentStatus?.resolved?.protocol ?? null;
+      (isConnectionTarget(target) ? target.protocol : null) ??
+      currentStatus?.resolved?.protocol ??
+      null;
     return protocolSupportsModelAndHints(protocol);
   };
 
@@ -149,7 +169,7 @@ export function createDictationDraft() {
     try {
       const outcome = await dictation.saveTextFields(
         {
-          ...(supportsModelAndHints() ? { model: model() } : {}),
+          ...(supportsConnectionModel() ? { model: model() } : {}),
           language: language(),
           prompt: prompt(),
         },
@@ -183,6 +203,36 @@ export function createDictationDraft() {
 
 export type DictationDraft = ReturnType<typeof createDictationDraft>;
 
+function managedModelDescription(model: ManagedLocalModelStatus): string {
+  const total = formatModelBytes(model.totalBytes);
+  switch (model.phase) {
+    case 'downloading':
+      return tr('Downloading · {percent}% ({downloaded} / {total})', {
+        percent: managedLocalModelProgressPercent(model),
+        downloaded: formatModelBytes(model.downloadedBytes),
+        total,
+      });
+    case 'verifying':
+      return tr('Verifying checksum…');
+    case 'installed':
+      return model.active
+        ? tr('Active · On device · {size}', { size: total })
+        : tr('Installed · {size}', { size: total });
+    case 'failed':
+    case 'not_installed':
+      if (model.resumable && model.downloadedBytes > 0) {
+        return tr('{downloaded} / {total} · Paused', {
+          downloaded: formatModelBytes(model.downloadedBytes),
+          total,
+        });
+      }
+      return tr('{languages} · {size}', {
+        languages: model.languages,
+        size: total,
+      });
+  }
+}
+
 export function DictationSettings(props: {
   draft?: DictationDraft;
   addConnection?: () => void;
@@ -190,6 +240,7 @@ export function DictationSettings(props: {
 }): JSX.Element {
   const draft = props.draft ?? createDictationDraft();
   const advancedOpen = signal(false);
+  const confirmDelete = signal<ManagedLocalModelStatus | null>(null);
 
   if (!props.managedLifecycle) {
     void dictation.refresh().catch(() => {});
@@ -203,24 +254,66 @@ export function DictationSettings(props: {
   const policy = () => dictation.policy();
   const choices = () => dictation.choices();
   const resolved = () => dictation.resolved();
+  const managedLocalModels = () => dictation.managedLocalModels();
   const busy = () => dictation.busy();
 
+  effect(() => {
+    if (!dictation.enabled() || !hasActiveManagedDownload(managedLocalModels())) return;
+    const timer = setInterval(() => void dictation.refresh({ force: true }).catch(() => {}), 750);
+    cleanup(() => clearInterval(timer));
+  });
+
+  const activeManagedModelId = (): string | null => {
+    const target = policy().target;
+    if (isManagedLocalTarget(target)) return target.modelId;
+    return resolved()?.managedLocalModelId ?? null;
+  };
+
   const activeChoice = (): DictationChoice | null => {
-    const targetId = policy().target?.connectionId ?? resolved()?.connectionId ?? null;
+    if (activeManagedModelId()) return null;
+    const target = policy().target;
+    const targetId =
+      (isConnectionTarget(target) ? target.connectionId : null) ?? resolved()?.connectionId ?? null;
     if (!targetId) return null;
     return choices().find((choice) => choice.basis.connectionId === targetId) ?? null;
   };
 
-  const selectedConnectionId = () =>
-    policy().target?.connectionId ?? resolved()?.connectionId ?? '';
+  const selectedConnectionValue = () => {
+    const localId = activeManagedModelId();
+    if (localId) return MANAGED_VALUE_PREFIX + localId;
+    const target = policy().target;
+    return (
+      (isConnectionTarget(target) ? target.connectionId : null) ?? resolved()?.connectionId ?? ''
+    );
+  };
 
   const connectionChoices = () => {
     const list = choices().map((choice) => ({
       value: choice.basis.connectionId,
       title: choice.name,
     }));
+    for (const model of managedLocalModels()) {
+      if (model.phase === 'installed') {
+        list.push({
+          value: MANAGED_VALUE_PREFIX + model.id,
+          title: model.name,
+        });
+      }
+    }
     const pinned = resolved();
-    if (pinned && !list.some((item) => item.value === pinned.connectionId)) {
+    if (pinned?.managedLocalModelId) {
+      const pinnedValue = MANAGED_VALUE_PREFIX + pinned.managedLocalModelId;
+      if (!list.some((item) => item.value === pinnedValue)) {
+        list.unshift({
+          value: pinnedValue,
+          title: pinned.name ?? tr('Removed local model'),
+        });
+      }
+    } else if (
+      pinned &&
+      pinned.connectionId &&
+      !list.some((item) => item.value === pinned.connectionId)
+    ) {
       list.unshift({
         value: pinned.connectionId,
         title: pinned.name ?? tr('Removed connection'),
@@ -229,10 +322,23 @@ export function DictationSettings(props: {
     return list;
   };
 
+  const activeProtocol = () => {
+    const target = policy().target;
+    return (
+      (isConnectionTarget(target) ? target.protocol : null) ??
+      resolved()?.protocol ??
+      activeChoice()?.defaultProtocol ??
+      null
+    );
+  };
+
   const destinationNote = (): string | undefined => {
     const current = resolved();
-    const hostLabel = current?.endpointHost ?? activeChoice()?.endpointHost ?? null;
     const dest = current?.audioDestination ?? activeChoice()?.audioDestination ?? null;
+    if (isDeviceOnlyDestination(dest)) {
+      return tr('On device');
+    }
+    const hostLabel = current?.endpointHost ?? activeChoice()?.endpointHost ?? null;
     if (!hostLabel || !dest) return undefined;
     const base = isLoopbackDestination(dest)
       ? tr('Local · {host}', { host: hostLabel })
@@ -248,10 +354,10 @@ export function DictationSettings(props: {
     return key ? tr(key) : null;
   };
 
-  const activeProtocol = () =>
-    policy().target?.protocol ?? resolved()?.protocol ?? activeChoice()?.defaultProtocol ?? null;
-
-  const supportsModelAndHints = () => protocolSupportsModelAndHints(activeProtocol());
+  const isManagedLocalActive = () => activeManagedModelId() !== null;
+  const supportsConnectionModel = () =>
+    !isManagedLocalActive() && protocolSupportsModelAndHints(activeProtocol());
+  const supportsAdvancedHints = () => isManagedLocalActive() || supportsConnectionModel();
 
   const modelPlaceholder = () =>
     activeChoice()?.defaultModel ?? defaultModelPlaceholder(activeProtocol());
@@ -262,11 +368,12 @@ export function DictationSettings(props: {
       : undefined;
 
   const languageDescription = () =>
-    activeProtocol() === 'volcengine_asr_flash'
+    !isManagedLocalActive() && activeProtocol() === 'volcengine_asr_flash'
       ? tr('Optional regional language code, such as zh-CN, en-US, or ja-JP.')
       : tr('Optional language code, such as en or zh.');
 
-  const languagePlaceholder = () => defaultLanguagePlaceholder(activeProtocol());
+  const languagePlaceholder = () =>
+    isManagedLocalActive() ? 'en' : defaultLanguagePlaceholder(activeProtocol());
 
   const advancedSummary = () => {
     const parts: string[] = [];
@@ -362,21 +469,46 @@ export function DictationSettings(props: {
                   label={tr('Connection')}
                   description={destinationNote()}
                   preview={
-                    <If when={previewProvider() !== null}>
-                      <BrandIcon id={previewProvider() ?? ''} size={16} />
+                    <If
+                      when={isManagedLocalActive()}
+                      else={
+                        <If when={previewProvider() !== null}>
+                          <BrandIcon id={previewProvider() ?? ''} size={16} />
+                        </If>
+                      }
+                    >
+                      <Icon name="mic" size={14} color={C.secondary} />
                     </If>
                   }
                   choicePreview={(value) => {
+                    if (value.startsWith(MANAGED_VALUE_PREFIX)) {
+                      return <Icon name="mic" size={14} color={C.secondary} />;
+                    }
                     const match = choices().find((c) => c.basis.connectionId === value);
                     return match ? <BrandIcon id={match.providerName} size={16} /> : null;
                   }}
-                  value={selectedConnectionId()}
+                  value={selectedConnectionValue()}
                   choices={connectionChoices()}
                   placeholder={tr('Choose a model connection')}
                   disabled={busy()}
                   change={(value) => {
-                    if (value === selectedConnectionId() && policy().target !== null) return;
-                    draft.confirm.leave(() => void dictation.selectConnection(value));
+                    if (value === selectedConnectionValue() && policy().target !== null) return;
+                    if (value.startsWith(MANAGED_VALUE_PREFIX)) {
+                      const modelId = value.slice(MANAGED_VALUE_PREFIX.length);
+                      draft.confirm.leave(
+                        () =>
+                          void dictation
+                            .selectManagedLocalModel(modelId)
+                            .then((outcome) => draft.adoptLocalDiscreteCommit(outcome)),
+                      );
+                      return;
+                    }
+                    draft.confirm.leave(
+                      () =>
+                        void dictation
+                          .selectConnection(value)
+                          .then((outcome) => draft.adoptLocalDiscreteCommit(outcome)),
+                    );
                   }}
                 />
                 <If when={!!props.addConnection}>
@@ -408,7 +540,7 @@ export function DictationSettings(props: {
               </SettingsAnchor>
             </If>
 
-            <If when={supportsModelAndHints()}>
+            <If when={supportsConnectionModel()}>
               <SettingsAnchor id="dictation-model">
                 <SettingsInput
                   label={tr('Model')}
@@ -422,6 +554,9 @@ export function DictationSettings(props: {
                   disabled={busy()}
                 />
               </SettingsAnchor>
+            </If>
+
+            <If when={supportsAdvancedHints()}>
               <SettingsRow
                 label={tr('Advanced')}
                 description={advancedSummary()}
@@ -454,6 +589,183 @@ export function DictationSettings(props: {
               </If>
             </If>
           </SettingsSection>
+
+          <If when={managedLocalModels().length > 0}>
+            <SettingsAnchor id="dictation-local-models">
+              <SettingsSection
+                title={tr('Local models')}
+                note={tr('Download open-source speech models to transcribe audio on this device.')}
+              >
+                <Each of={managedLocalModels()} key={(model) => model.id}>
+                  {(model) => {
+                    const modelBusy = () => dictation.isModelActionPending(model().id);
+                    const percent = () => managedLocalModelProgressPercent(model());
+                    const statusWarning = () =>
+                      model().phase === 'failed'
+                        ? model().error
+                          ? tr('Download failed: {error}', { error: model().error ?? '' })
+                          : tr('Download failed')
+                        : undefined;
+                    return (
+                      <SettingsRow
+                        label={model().name}
+                        description={managedModelDescription(model())}
+                        status={statusWarning()}
+                        below={
+                          <If
+                            when={model().phase === 'downloading' || model().phase === 'verifying'}
+                          >
+                            <View
+                              style={{
+                                marginTop: 6,
+                                height: 3,
+                                borderRadius: 2,
+                                backgroundColor: C.lineSoft,
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <View
+                                style={{
+                                  height: 3,
+                                  width: `${percent()}%`,
+                                  borderRadius: 2,
+                                  backgroundColor: C.accent,
+                                }}
+                              />
+                            </View>
+                          </If>
+                        }
+                        trailing={
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <If when={model().phase === 'not_installed'}>
+                              <SettingsButton
+                                label={model().resumable ? tr('Resume') : tr('Download')}
+                                accessibilityLabel={
+                                  model().resumable
+                                    ? tr('Resume {model}', { model: model().name })
+                                    : tr('Download {model}', { model: model().name })
+                                }
+                                disabled={modelBusy()}
+                                onPress={() => void dictation.downloadManagedModel(model().id)}
+                              />
+                              <If when={model().resumable}>
+                                <SettingsButton
+                                  label={tr('Cancel')}
+                                  accessibilityLabel={tr('Cancel download of {model}', {
+                                    model: model().name,
+                                  })}
+                                  tone="quiet"
+                                  disabled={modelBusy()}
+                                  onPress={() =>
+                                    void dictation.cancelManagedModelDownload(model().id)
+                                  }
+                                />
+                              </If>
+                            </If>
+                            <If when={model().phase === 'downloading'}>
+                              <SettingsButton
+                                label={tr('Cancel')}
+                                accessibilityLabel={tr('Cancel download of {model}', {
+                                  model: model().name,
+                                })}
+                                tone="quiet"
+                                disabled={modelBusy()}
+                                onPress={() =>
+                                  void dictation.cancelManagedModelDownload(model().id)
+                                }
+                              />
+                            </If>
+                            <If when={model().phase === 'verifying'}>
+                              <LoadingIndicator size={14} label={tr('Verifying checksum…')} />
+                              <SettingsButton
+                                label={tr('Cancel')}
+                                accessibilityLabel={tr('Cancel download of {model}', {
+                                  model: model().name,
+                                })}
+                                tone="quiet"
+                                disabled={modelBusy()}
+                                onPress={() =>
+                                  void dictation.cancelManagedModelDownload(model().id)
+                                }
+                              />
+                            </If>
+                            <If when={model().phase === 'failed'}>
+                              <SettingsButton
+                                label={tr('Retry')}
+                                accessibilityLabel={tr('Retry downloading {model}', {
+                                  model: model().name,
+                                })}
+                                disabled={modelBusy()}
+                                onPress={() => void dictation.downloadManagedModel(model().id)}
+                              />
+                              <If when={model().resumable}>
+                                <SettingsButton
+                                  label={tr('Cancel')}
+                                  accessibilityLabel={tr('Cancel download of {model}', {
+                                    model: model().name,
+                                  })}
+                                  tone="quiet"
+                                  disabled={modelBusy()}
+                                  onPress={() =>
+                                    void dictation.cancelManagedModelDownload(model().id)
+                                  }
+                                />
+                              </If>
+                            </If>
+                            <If when={model().phase === 'installed'}>
+                              <If
+                                when={model().active}
+                                else={
+                                  <SettingsButton
+                                    label={tr('Use')}
+                                    accessibilityLabel={tr('Use {model}', {
+                                      model: model().name,
+                                    })}
+                                    tone="primary"
+                                    disabled={busy() || modelBusy()}
+                                    onPress={() =>
+                                      draft.confirm.leave(
+                                        () =>
+                                          void dictation
+                                            .selectManagedLocalModel(model().id)
+                                            .then((outcome) =>
+                                              draft.adoptLocalDiscreteCommit(outcome),
+                                            ),
+                                      )
+                                    }
+                                  />
+                                }
+                              >
+                                <Text
+                                  style={{
+                                    ...captionTextStyle,
+                                    color: C.accent,
+                                    fontWeight: fontWeights.medium,
+                                    paddingHorizontal: 4,
+                                  }}
+                                >
+                                  {tr('In use')}
+                                </Text>
+                              </If>
+                              <SettingsButton
+                                label={tr('Delete')}
+                                accessibilityLabel={tr('Delete {model}', {
+                                  model: model().name,
+                                })}
+                                tone="quiet"
+                                disabled={modelBusy()}
+                                onPress={() => confirmDelete.set(model())}
+                              />
+                            </If>
+                          </View>
+                        }
+                      />
+                    );
+                  }}
+                </Each>
+              </SettingsSection>
+            </SettingsAnchor>
+          </If>
         </If>
 
         <If when={!!dictation.error()}>
@@ -467,6 +779,32 @@ export function DictationSettings(props: {
           />
         </If>
       </SettingsBody>
+
+      <If when={confirmDelete()}>
+        {(pending) => (
+          <SettingsConfirm
+            title={tr('Delete {model}?', { model: pending().name })}
+            body={
+              pending().active
+                ? tr(
+                    'This local speech model is currently in use. Dictation will stop working until you download it again or choose another model or connection.',
+                  )
+                : tr(
+                    'This removes the downloaded model files from this device. You can download it again later.',
+                  )
+            }
+            confirm={tr('Delete')}
+            destructive
+            disabled={dictation.isModelActionPending(pending().id)}
+            onConfirm={() => {
+              const target = pending();
+              confirmDelete.set(null);
+              void dictation.deleteManagedModel(target.id);
+            }}
+            onCancel={() => confirmDelete.set(null)}
+          />
+        )}
+      </If>
 
       <If when={draft.confirm.asking()}>
         <SettingsDiscard

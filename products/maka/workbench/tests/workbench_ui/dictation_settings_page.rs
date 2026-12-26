@@ -39,8 +39,10 @@ struct DictationHostState {
     created_connection_credential_configured: bool,
     allow_loopback: bool,
     target_connection_id: String,
+    target_managed_model_id: Option<String>,
     target_protocol: String,
     target_model: Option<String>,
+    managed_models: Vec<Value>,
     language: Option<String>,
     prompt: Option<String>,
     query_log: Vec<String>,
@@ -373,7 +375,30 @@ impl DictationTestHost {
                 }));
             }
 
-            let resolved = if state.target_connection_id == "conn-local" {
+            let resolved = if let Some(model_id) = state.target_managed_model_id.as_deref() {
+                let installed = state.managed_models.iter().any(|m| {
+                    m["id"].as_str() == Some(model_id) && m["phase"].as_str() == Some("installed")
+                });
+                let name = state
+                    .managed_models
+                    .iter()
+                    .find(|m| m["id"].as_str() == Some(model_id))
+                    .and_then(|m| m["name"].as_str())
+                    .map(str::to_owned);
+                json!({
+                    "connectionId": "",
+                    "managedLocalModelId": model_id,
+                    "name": name,
+                    "providerName": null,
+                    "basis": null,
+                    "protocol": "openai_audio_transcriptions",
+                    "model": model_id,
+                    "audioDestination": "device_only",
+                    "endpointHost": null,
+                    "ready": installed,
+                    "blockedReason": if installed { Value::Null } else { Value::String("managed_model_not_installed".into()) }
+                })
+            } else if state.target_connection_id == "conn-local" {
                 json!({
                     "connectionId": "conn-local",
                     "name": "Local Whisper",
@@ -453,21 +478,40 @@ impl DictationTestHost {
                 })
             };
 
+            let policy_target = if let Some(model_id) = state.target_managed_model_id.as_deref() {
+                json!({
+                    "kind": "managed_local",
+                    "modelId": model_id
+                })
+            } else {
+                json!({
+                    "kind": "connection",
+                    "connectionId": state.target_connection_id,
+                    "protocol": state.target_protocol,
+                    "model": state.target_model
+                })
+            };
+            let managed_local_models: Vec<Value> = state
+                .managed_models
+                .iter()
+                .map(|m| {
+                    let mut entry = m.clone();
+                    let is_active = state.target_managed_model_id.as_deref() == m["id"].as_str();
+                    entry["active"] = json!(is_active);
+                    entry
+                })
+                .collect();
             return Ok(json!({
                 "revision": state.revision,
                 "policy": {
-                    "target": {
-                        "kind": "connection",
-                        "connectionId": state.target_connection_id,
-                        "protocol": state.target_protocol,
-                        "model": state.target_model
-                    },
+                    "target": policy_target,
                     "allowLoopback": state.allow_loopback,
                     "language": state.language,
                     "prompt": state.prompt
                 },
                 "choices": choices,
-                "resolved": resolved
+                "resolved": resolved,
+                "managedLocalModels": managed_local_models
             }));
         }
         Ok(Value::Null)
@@ -535,6 +579,54 @@ impl DictationTestHost {
                 }
             }));
         }
+        if endpoint == "settings" && method == "dictationManagedModelDownload" {
+            let mut state = self.state.lock().unwrap();
+            let model_id = input["modelId"].as_str().unwrap_or("");
+            for model in &mut state.managed_models {
+                if model["id"].as_str() == Some(model_id) {
+                    model["phase"] = json!("installed");
+                    model["downloadedBytes"] = model["totalBytes"].clone();
+                    model["resumable"] = json!(false);
+                    model["error"] = Value::Null;
+                }
+            }
+            return Ok(json!({
+                "operationId": "op-download",
+                "reply": {
+                    "receipt": {
+                        "kind": "recorded",
+                        "outcome": {
+                            "kind": "returned",
+                            "result": { "kind": "success", "value": { "ok": true } }
+                        }
+                    }
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "dictationManagedModelDelete" {
+            let mut state = self.state.lock().unwrap();
+            let model_id = input["modelId"].as_str().unwrap_or("");
+            for model in &mut state.managed_models {
+                if model["id"].as_str() == Some(model_id) {
+                    model["phase"] = json!("not_installed");
+                    model["downloadedBytes"] = json!(0);
+                    model["resumable"] = json!(false);
+                    model["error"] = Value::Null;
+                }
+            }
+            return Ok(json!({
+                "operationId": "op-delete",
+                "reply": {
+                    "receipt": {
+                        "kind": "recorded",
+                        "outcome": {
+                            "kind": "returned",
+                            "result": { "kind": "success", "value": { "ok": true } }
+                        }
+                    }
+                }
+            }));
+        }
         if endpoint == "settings" && method == "updateAssistantPreferences" {
             let mut state = self.state.lock().unwrap();
             let expected_revision = input.get("expectedRevision").and_then(Value::as_u64);
@@ -564,16 +656,24 @@ impl DictationTestHost {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if let Some(target) = value.get("target") {
-                if let Some(id) = target.get("connectionId").and_then(Value::as_str) {
-                    state.target_connection_id = id.to_owned();
+                if target.get("kind").and_then(Value::as_str) == Some("managed_local") {
+                    state.target_managed_model_id = target
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                } else {
+                    state.target_managed_model_id = None;
+                    if let Some(id) = target.get("connectionId").and_then(Value::as_str) {
+                        state.target_connection_id = id.to_owned();
+                    }
+                    if let Some(proto) = target.get("protocol").and_then(Value::as_str) {
+                        state.target_protocol = proto.to_owned();
+                    }
+                    state.target_model = target
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                 }
-                if let Some(proto) = target.get("protocol").and_then(Value::as_str) {
-                    state.target_protocol = proto.to_owned();
-                }
-                state.target_model = target
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
             }
             state.language = value
                 .get("language")
@@ -1164,5 +1264,86 @@ fn hold_input_to_dictate_defaults_off_and_toggles_when_enabled() {
             .unwrap()
             .checked,
         Some(nsh_core::Checked::True)
+    );
+}
+
+#[test]
+fn managed_local_models_download_select_and_delete_confirm_fail_closed() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("managed-local:".into()),
+        revision: 1,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        managed_models: vec![
+            json!({
+                "id": "whisper-base",
+                "name": "Whisper Base",
+                "summary": "Fast multilingual speech recognition",
+                "languages": "Multilingual",
+                "totalBytes": 147_964_211u64,
+                "downloadedBytes": 0u64,
+                "phase": "not_installed",
+                "resumable": false,
+                "error": null,
+                "active": false,
+                "audioDestination": "device_only"
+            }),
+            json!({
+                "id": "sensevoice-small",
+                "name": "SenseVoice Small",
+                "summary": "Low-latency CJK and English",
+                "languages": "Chinese · English · Japanese · Korean",
+                "totalBytes": 239_656_120u64,
+                "downloadedBytes": 120_000_000u64,
+                "phase": "downloading",
+                "resumable": false,
+                "error": null,
+                "active": false,
+                "audioDestination": "device_only"
+            }),
+        ],
+        ..Default::default()
+    }));
+
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Local models").unwrap();
+    app.wait_for("text:Whisper Base").unwrap();
+    app.wait_for("text:SenseVoice Small").unwrap();
+
+    // Download Whisper Base -> transitions to Installed with Use + Delete controls.
+    app.press("role:button[Download Whisper Base]").unwrap();
+    app.wait_for("role:button[Use Whisper Base]").unwrap();
+
+    // Select Whisper Base -> destination becomes "On device" and row displays "In use".
+    app.press("role:button[Use Whisper Base]").unwrap();
+    app.wait_for("text:On device").unwrap();
+    app.wait_for("text:In use").unwrap();
+    assert_eq!(
+        state.lock().unwrap().target_managed_model_id.as_deref(),
+        Some("whisper-base")
+    );
+
+    // Delete active local model -> opens confirmation dialog first; cancelling preserves model.
+    app.press("role:button[Delete Whisper Base]").unwrap();
+    app.wait_for("text:Delete Whisper Base?").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone(
+        "text:Delete Whisper Base?",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    assert!(app.shows("In use"));
+
+    // Confirming delete removes the model and fails closed with blocked warning banner.
+    app.press("role:button[Delete Whisper Base]").unwrap();
+    app.wait_for("text:Delete Whisper Base?").unwrap();
+    app.press("role:button[Delete]").unwrap();
+    app.wait_for("text:Download the selected local speech model before recording.")
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().target_managed_model_id.as_deref(),
+        Some("whisper-base")
     );
 }

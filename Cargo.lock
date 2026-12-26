@@ -8476,6 +8476,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "hex",
+ "libc",
  "maka-agent-api",
  "maka-agent-facts",
  "maka-agent-ports",
@@ -8503,6 +8504,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

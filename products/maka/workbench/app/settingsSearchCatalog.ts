@@ -170,6 +170,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['dictation-connection', 'Connection', '语音转写 连接 听写模型 asr whisper'],
     ['dictation-allow-loopback', 'Allow local connections', '本机 本地 听写 loopback'],
     ['dictation-model', 'Model', '语音转写 模型 whisper'],
+    ['dictation-local-models', 'Local models', '本地模型 离线 语音模型 whisper sensevoice'],
   ],
   screenshot: [
     ['color', 'Color', '颜色'],

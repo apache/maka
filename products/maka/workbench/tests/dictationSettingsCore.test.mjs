@@ -24,7 +24,12 @@ import {
   applyLegacyConnectionFallback,
   blockedReasonMessageKey,
   buildConnectionTarget,
+  buildManagedLocalTarget,
   defaultLanguagePlaceholder,
+  formatModelBytes,
+  hasActiveManagedDownload,
+  isDeviceOnlyDestination,
+  managedLocalModelProgressPercent,
   defaultModelPlaceholder,
   proprietaryProtocolLabelKey,
   protocolSupportsModelAndHints,
@@ -1192,4 +1197,191 @@ test('holdToDictate defaults to false and persists locally under the dictation s
   const reloaded = makePrefs();
   await reloaded.initialize();
   assert.equal(reloaded.holdToDictate(), true);
+});
+
+test('managed local models resolve device-only recording targets, fail closed when blocked, and track concurrent model actions', async () => {
+  const readyManaged = {
+    revision: 4,
+    policy: {
+      target: buildManagedLocalTarget('whisper-base'),
+      allowLoopback: false,
+      language: 'zh',
+      prompt: 'Maka',
+    },
+    choices: [cloudChoice()],
+    resolved: {
+      connectionId: '',
+      managedLocalModelId: 'whisper-base',
+      name: 'Whisper Base',
+      providerName: null,
+      basis: null,
+      protocol: 'openai_audio_transcriptions',
+      model: 'whisper-base',
+      audioDestination: 'device_only',
+      endpointHost: null,
+      ready: true,
+      blockedReason: null,
+    },
+    managedLocalModels: [
+      {
+        id: 'whisper-base',
+        name: 'Whisper Base',
+        summary: 'Fast multilingual',
+        languages: 'Multilingual',
+        totalBytes: 147_964_211,
+        downloadedBytes: 147_964_211,
+        phase: 'installed',
+        resumable: false,
+        error: null,
+        active: true,
+        audioDestination: 'device_only',
+      },
+      {
+        id: 'sensevoice-small',
+        name: 'SenseVoice Small',
+        summary: 'Low-latency CJK',
+        languages: 'Chinese · English · Japanese · Korean',
+        totalBytes: 239_656_120,
+        downloadedBytes: 119_828_060,
+        phase: 'downloading',
+        resumable: false,
+        error: null,
+        active: false,
+        audioDestination: 'device_only',
+      },
+    ],
+  };
+
+  assert.equal(isDeviceOnlyDestination('device_only'), true);
+  assert.equal(isDeviceOnlyDestination('host_loopback'), false);
+  assert.equal(formatModelBytes(147_964_211), '141 MB');
+  assert.equal(formatModelBytes(1_500_000_000), '1.4 GB');
+  assert.equal(managedLocalModelProgressPercent(readyManaged.managedLocalModels[0]), 100);
+  assert.equal(managedLocalModelProgressPercent(readyManaged.managedLocalModels[1]), 50);
+  assert.equal(hasActiveManagedDownload(readyManaged.managedLocalModels), true);
+  assert.equal(hasActiveManagedDownload([readyManaged.managedLocalModels[0]]), false);
+
+  assert.deepEqual(resolveRecordingTarget(readyManaged, true), {
+    kind: 'managed_local',
+    modelId: 'whisper-base',
+  });
+
+  // Fail closed when local model is not installed or runtime is unavailable: never fall back to cloud/legacy.
+  for (const reason of [
+    'managed_model_not_installed',
+    'local_runtime_unavailable',
+    'managed_model_unknown',
+  ]) {
+    const key = blockedReasonMessageKey(reason);
+    assert.ok(key && key.length > 0);
+    assert.equal(/\b(above|below)\b/i.test(key), false);
+    const blocked = {
+      ...readyManaged,
+      resolved: {
+        ...readyManaged.resolved,
+        ready: false,
+        blockedReason: reason,
+      },
+    };
+    assert.deepEqual(resolveRecordingTarget(blocked, true), {
+      kind: 'blocked',
+      messageKey: key,
+    });
+  }
+
+  // savedTextDraft omits free-text model for managed_local while preserving language and prompt.
+  assert.deepEqual(savedTextDraft(readyManaged), {
+    model: '',
+    language: 'zh',
+    prompt: 'Maka',
+  });
+
+  const mutations = [];
+  const gates = new Map();
+  let currentStatus = structuredClone(readyManaged);
+  const prefs = createDictationPreferences({
+    host: {
+      dictationStoragePrefix: () => 'managed:',
+      legacyDictationKey: () => false,
+      query: async () => structuredClone(currentStatus),
+      settingsMutation: async (_endpoint, method, input) => {
+        mutations.push({ method, input });
+        if (method === 'dictationManagedModelDownload' && gates.has(input.modelId)) {
+          await gates.get(input.modelId);
+        }
+        if (method === 'updateAssistantPreferences') {
+          currentStatus = {
+            ...currentStatus,
+            revision: currentStatus.revision + 1,
+            policy: input.mutation.value,
+          };
+          return { reply: { kind: 'committed', revision: currentStatus.revision } };
+        }
+        return { reply: { kind: 'ok' } };
+      },
+    },
+    storage: makeMemoryStorage({ 'managed:enabled': 'true' }),
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  await prefs.refresh();
+  assert.deepEqual(await prefs.recordingConnection(), { managedLocalModelId: 'whisper-base' });
+
+  // Concurrent actions on two distinct models track pending state independently.
+  let releaseA;
+  let releaseB;
+  gates.set(
+    'whisper-base',
+    new Promise((resolve) => {
+      releaseA = resolve;
+    }),
+  );
+  gates.set(
+    'sensevoice-small',
+    new Promise((resolve) => {
+      releaseB = resolve;
+    }),
+  );
+  const pA = prefs.downloadManagedModel('whisper-base');
+  const pB = prefs.downloadManagedModel('sensevoice-small');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(prefs.isModelActionPending('whisper-base'), true);
+  assert.equal(prefs.isModelActionPending('sensevoice-small'), true);
+  releaseA();
+  await pA;
+  assert.equal(prefs.isModelActionPending('whisper-base'), false);
+  assert.equal(prefs.isModelActionPending('sensevoice-small'), true);
+  releaseB();
+  await pB;
+  assert.equal(prefs.isModelActionPending('sensevoice-small'), false);
+  gates.clear();
+
+  await prefs.cancelManagedModelDownload('sensevoice-small');
+  await prefs.deleteManagedModel('whisper-base');
+  await prefs.selectManagedLocalModel('sensevoice-small');
+  const textOutcome = await prefs.saveTextFields(
+    { language: 'ja', prompt: 'Antigravity' },
+    currentStatus.revision,
+  );
+  assert.equal(textOutcome.kind, 'committed');
+
+  assert.deepEqual(
+    mutations.map((m) => m.method),
+    [
+      'dictationManagedModelDownload',
+      'dictationManagedModelDownload',
+      'dictationManagedModelCancel',
+      'dictationManagedModelDelete',
+      'updateAssistantPreferences',
+      'updateAssistantPreferences',
+    ],
+  );
+  assert.deepEqual(currentStatus.policy, {
+    target: { kind: 'managed_local', modelId: 'sensevoice-small' },
+    allowLoopback: false,
+    language: 'ja',
+    prompt: 'Antigravity',
+  });
 });

@@ -17,6 +17,9 @@
  * under the License.
  */
 
+pub mod catalog;
+pub mod models;
+pub mod sidecar;
 mod transcribers;
 
 pub use transcribers::{
@@ -25,7 +28,8 @@ pub use transcribers::{
 };
 
 use crate::contract::{
-    DictationChoice, DictationConnection, DictationInput, DictationResolved, DictationStatus,
+    DictationChoice, DictationConnection, DictationInput, DictationManagedModelActionInput,
+    DictationResolved, DictationStatus,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_agent_facts::configuration::policy::{
@@ -37,8 +41,10 @@ use maka_agent_facts::configuration::{ConnectionCatalogEntry, ConnectionVersionB
 use maka_config::ConfigurationStore;
 use maka_plugin_core::scope::Scope;
 use maka_providers::AudioTranscriptionProtocol;
+use models::ManagedModelManager;
 use reqwest::Url;
 use serde_json::Value;
+use sidecar::SidecarManager;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -401,7 +407,7 @@ async fn execute_encoded_request(
     transcriber.parse_response(status, &headers, &body)
 }
 
-async fn read_bounded_response_body(
+pub(super) async fn read_bounded_response_body(
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, TranscriptionError> {
@@ -701,6 +707,14 @@ fn connection_endpoint_metadata(
 /// On-demand dictation status query backed by a single atomic SQLite read
 /// (policy + connection catalog + batched provider credential presence).
 pub async fn dictation_status(store: &ConfigurationStore) -> Result<DictationStatus, String> {
+    dictation_status_with_managed(store, None, None).await
+}
+
+pub async fn dictation_status_with_managed(
+    store: &ConfigurationStore,
+    managed_models: Option<&ManagedModelManager>,
+    sidecar: Option<&SidecarManager>,
+) -> Result<DictationStatus, String> {
     let snapshot = store
         .dictation_catalog_snapshot()
         .await
@@ -738,18 +752,85 @@ pub async fn dictation_status(store: &ConfigurationStore) -> Result<DictationSta
         });
     }
 
-    let resolved = resolve_policy_choice(&snapshot.policy, &snapshot.connections, &choices);
+    let active_managed_model_id = match &snapshot.policy.target {
+        Some(DictationTarget::ManagedLocal { model_id }) => Some(model_id.as_str()),
+        _ => None,
+    };
+    let managed_local_models = managed_models
+        .map(|mgr| mgr.statuses(active_managed_model_id))
+        .unwrap_or_default();
+    let runtime_available = sidecar.is_some_and(SidecarManager::is_runtime_available);
+    let resolved = resolve_policy_choice(
+        &snapshot.policy,
+        &snapshot.connections,
+        &choices,
+        managed_models,
+        runtime_available,
+    );
     Ok(DictationStatus {
         revision: snapshot.policy_revision,
         policy: snapshot.policy,
         choices,
         resolved,
+        managed_local_models,
     })
 }
 
-pub(crate) async fn dictation_status_json(store: &ConfigurationStore) -> Result<Value, String> {
-    let status = dictation_status(store).await?;
+pub(crate) async fn dictation_status_json(
+    store: &ConfigurationStore,
+    managed_models: &ManagedModelManager,
+    sidecar: &SidecarManager,
+) -> Result<Value, String> {
+    let status = dictation_status_with_managed(store, Some(managed_models), Some(sidecar)).await?;
     crate::connections::encode(status)
+}
+
+pub(crate) async fn managed_model_download(
+    store: &ConfigurationStore,
+    managed_models: &ManagedModelManager,
+    input: Value,
+) -> Result<Value, String> {
+    let req: DictationManagedModelActionInput =
+        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    let active = active_managed_model_id(store).await;
+    let status = managed_models.start_download(&req.model_id, active.as_deref())?;
+    crate::connections::encode(status)
+}
+
+pub(crate) async fn managed_model_cancel(
+    store: &ConfigurationStore,
+    managed_models: &ManagedModelManager,
+    input: Value,
+) -> Result<Value, String> {
+    let req: DictationManagedModelActionInput =
+        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    let active = active_managed_model_id(store).await;
+    let status = managed_models
+        .cancel_download(&req.model_id, true, active.as_deref())
+        .await?;
+    crate::connections::encode(status)
+}
+
+pub(crate) async fn managed_model_delete(
+    store: &ConfigurationStore,
+    managed_models: &ManagedModelManager,
+    sidecar: &SidecarManager,
+    input: Value,
+) -> Result<Value, String> {
+    let req: DictationManagedModelActionInput =
+        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    let active = active_managed_model_id(store).await;
+    let status = managed_models
+        .delete_model(&req.model_id, sidecar, active.as_deref())
+        .await?;
+    crate::connections::encode(status)
+}
+
+async fn active_managed_model_id(store: &ConfigurationStore) -> Option<String> {
+    match store.runtime_policy().await.ok()?.policy.dictation.target {
+        Some(DictationTarget::ManagedLocal { model_id }) => Some(model_id),
+        _ => None,
+    }
 }
 
 fn choice_auto_runnable(choice: &DictationChoice) -> bool {
@@ -766,7 +847,37 @@ fn resolve_policy_choice(
     policy: &DictationPolicy,
     catalog_connections: &[ConnectionCatalogEntry],
     choices: &[DictationChoice],
+    managed_models: Option<&ManagedModelManager>,
+    runtime_available: bool,
 ) -> Option<DictationResolved> {
+    if let Some(DictationTarget::ManagedLocal { model_id }) = &policy.target {
+        let spec = managed_models.and_then(|mgr| mgr.find_spec(model_id));
+        let installed = managed_models
+            .and_then(|mgr| mgr.installed_model_dir(model_id))
+            .is_some();
+        let blocked_reason = if spec.is_none() {
+            Some("managed_model_unknown".into())
+        } else if !installed {
+            Some("managed_model_not_installed".into())
+        } else if !runtime_available {
+            Some("local_runtime_unavailable".into())
+        } else {
+            None
+        };
+        return Some(DictationResolved {
+            connection_id: String::new(),
+            managed_local_model_id: Some(model_id.clone()),
+            name: spec.map(|s| s.name.clone()),
+            provider_name: None,
+            basis: None,
+            protocol: DictationProtocol::OpenaiAudioTranscriptions,
+            model: Some(model_id.clone()),
+            audio_destination: Some(DictationAudioDestination::DeviceOnly),
+            endpoint_host: None,
+            ready: blocked_reason.is_none(),
+            blocked_reason,
+        });
+    }
     if let Some(DictationTarget::Connection {
         connection_id,
         protocol,
@@ -807,6 +918,7 @@ fn resolve_policy_choice(
             };
             return Some(DictationResolved {
                 connection_id: choice.basis.connection_id.clone(),
+                managed_local_model_id: None,
                 name: Some(choice.name.clone()),
                 provider_name: Some(choice.provider_name.clone()),
                 basis: Some(choice.basis.clone()),
@@ -833,6 +945,7 @@ fn resolve_policy_choice(
             };
             return Some(DictationResolved {
                 connection_id: row.connection_id.clone(),
+                managed_local_model_id: None,
                 name: Some(row.name.clone()),
                 provider_name: Some(row.provider.name.clone()),
                 basis: Some(ConnectionVersionBasis {
@@ -850,6 +963,7 @@ fn resolve_policy_choice(
 
         return Some(DictationResolved {
             connection_id: connection_id.clone(),
+            managed_local_model_id: None,
             name: None,
             provider_name: None,
             basis: None,
@@ -870,6 +984,7 @@ fn resolve_policy_choice(
         let choice = runnable[0];
         return Some(DictationResolved {
             connection_id: choice.basis.connection_id.clone(),
+            managed_local_model_id: None,
             name: Some(choice.name.clone()),
             provider_name: Some(choice.provider_name.clone()),
             basis: Some(choice.basis.clone()),
@@ -932,8 +1047,10 @@ fn validate_request_hints(
 pub(crate) async fn transcribe(
     store: &ConfigurationStore,
     input: DictationInput,
+    managed_models: &ManagedModelManager,
+    sidecar: &SidecarManager,
 ) -> Result<Value, String> {
-    transcribe_inner(store, input)
+    transcribe_inner_with_managed(store, input, Some(managed_models), Some(sidecar))
         .await
         .map(Value::String)
         .map_err(|error| error.to_string())
@@ -943,14 +1060,71 @@ pub async fn transcribe_inner(
     store: &ConfigurationStore,
     input: DictationInput,
 ) -> Result<String, TranscriptionError> {
+    transcribe_inner_with_managed(store, input, None, None).await
+}
+
+pub async fn transcribe_inner_with_managed(
+    store: &ConfigurationStore,
+    input: DictationInput,
+    managed_models: Option<&ManagedModelManager>,
+    sidecar: Option<&SidecarManager>,
+) -> Result<String, TranscriptionError> {
     let policy = store
         .runtime_policy()
         .await
         .map_err(|_| TranscriptionError::NetworkConfig("Could not read dictation settings".into()))?
         .policy
         .dictation;
+
+    if let Some(model_id) = input.managed_local_model_id.as_deref() {
+        if input.connection.is_some() {
+            return Err(TranscriptionError::InvalidInput(
+                "Cannot specify both a model connection and a local model".into(),
+            ));
+        }
+        let model_id = model_id.trim();
+        catalog::validate_model_id(model_id).map_err(TranscriptionError::InvalidInput)?;
+        let Some(models) = managed_models else {
+            return Err(TranscriptionError::ConnectionNotEligible(
+                "Managed local models are unavailable".into(),
+            ));
+        };
+        let Some(sidecar) = sidecar else {
+            return Err(TranscriptionError::ConnectionNotEligible(
+                "Local speech runtime is unavailable".into(),
+            ));
+        };
+        let Some(model_dir) = models.installed_model_dir(model_id) else {
+            return Err(TranscriptionError::ConnectionNotEligible(
+                "Download the selected local speech model in Dictation settings first".into(),
+            ));
+        };
+        let (_, req_language, req_prompt) =
+            validate_request_hints(None, input.language, input.prompt)?;
+        let hints = TranscriptionHints {
+            language: req_language.or(policy.language),
+            prompt: req_prompt.or(policy.prompt),
+        };
+        let protocol = DictationProtocol::OpenaiAudioTranscriptions;
+        let encoded_audio = input.audio;
+        if encoded_audio.is_empty() || encoded_audio.len() > BatchAudio::max_base64_len(protocol) {
+            return Err(TranscriptionError::InvalidAudio(
+                "Invalid WAV recording".into(),
+            ));
+        }
+        let audio = tokio::task::spawn_blocking(move || {
+            BatchAudio::from_base64_wav(&encoded_audio, protocol)
+        })
+        .await
+        .map_err(|_| TranscriptionError::InvalidAudio("Invalid recording".into()))??;
+        return sidecar.transcribe(model_id, &model_dir, audio, hints).await;
+    }
+
+    let connection = input
+        .connection
+        .ok_or_else(|| TranscriptionError::InvalidInput("Missing transcription target".into()))?;
     let observation = store
-        .observe_usage(input.connection)
+        .observe_usage(connection)
         .await
         .map_err(|_| {
             TranscriptionError::ConnectionNotEligible("Could not read model connection".into())
@@ -1826,7 +2000,8 @@ mod tests {
         let blocked = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb.clone(),
+                connection: Some(lb.clone()),
+                managed_local_model_id: None,
                 audio: sample_wav_b64(),
                 protocol: Some(DictationProtocol::OpenaiAudioTranscriptions),
                 model: Some("whisper-large-v3".into()),
@@ -1858,7 +2033,8 @@ mod tests {
         let transcript = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb,
+                connection: Some(lb),
+                managed_local_model_id: None,
                 audio: sample_wav_b64(),
                 protocol: None,
                 model: None,
@@ -1918,7 +2094,8 @@ mod tests {
         let err = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb,
+                connection: Some(lb),
+                managed_local_model_id: None,
                 audio: sample_wav_b64(),
                 protocol: None,
                 model: None,
@@ -1988,7 +2165,8 @@ mod tests {
         let err = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb,
+                connection: Some(lb),
+                managed_local_model_id: None,
                 audio: sample_wav_b64(),
                 protocol: None,
                 model: None,
@@ -2033,7 +2211,8 @@ mod tests {
         let empty_err = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb.clone(),
+                connection: Some(lb.clone()),
+                managed_local_model_id: None,
                 audio: String::new(),
                 protocol: None,
                 model: None,
@@ -2048,7 +2227,8 @@ mod tests {
         let oversized_err = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb,
+                connection: Some(lb),
+                managed_local_model_id: None,
                 audio: "A".repeat(MAX_DICTATION_AUDIO_BASE64_CHARS + 4),
                 protocol: None,
                 model: None,
@@ -2915,7 +3095,8 @@ mod tests {
             let err = transcribe_inner(
                 &store,
                 DictationInput {
-                    connection: resolved.basis.clone().expect("resolved basis"),
+                    connection: Some(resolved.basis.clone().expect("resolved basis")),
+                    managed_local_model_id: None,
                     audio: sample_wav_b64(),
                     protocol: Some(protocol),
                     model: None,

@@ -110,6 +110,7 @@ pub fn provide_with_resources(
                             .map_err(|_| "settings_root_unavailable")?;
                         let storage_tracker_root_id =
                             (implementation == IMPLEMENTATION).then(|| root.root_id().to_owned());
+                        let models_dir = root.canonical_path().join("dictation-models");
                         let store = Arc::new(
                             maka_config::ConfigurationStore::for_root(injected.unwrap_or(root))
                                 .await
@@ -122,6 +123,12 @@ pub fn provide_with_resources(
                             log: persistence.store().clone(),
                             storage_tracker_root_id,
                             model_shares,
+                            dictation_models: Arc::new(
+                                dictation::models::ManagedModelManager::new(models_dir),
+                            ),
+                            dictation_sidecar: Arc::new(dictation::sidecar::SidecarManager::new(
+                                dictation::sidecar::SidecarRuntimeSpec::discover_default(),
+                            )),
                             channel_deployment: Arc::new(channels::DeploymentIndex::new(
                                 persistence.plan(),
                             )),

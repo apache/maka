@@ -4146,12 +4146,17 @@ export type SettingsAssistantPreferencesOutput_ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
-export type SettingsAssistantPreferencesOutput_DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: SettingsAssistantPreferencesOutput_DictationProtocol;
-  model?: string | null;
-};
+export type SettingsAssistantPreferencesOutput_DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: SettingsAssistantPreferencesOutput_DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'managed_local';
+      modelId: string;
+    };
 export type SettingsAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'
@@ -4286,12 +4291,47 @@ export type SettingsCreateModelShareInviteOutput_ExternalAgentShareScope =
       runtimes: string[];
     };
 export type SettingsCreateModelShareInviteOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
-export type SettingsDictationStatusOutput_DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: SettingsDictationStatusOutput_DictationProtocol;
-  model?: string | null;
-};
+export type SettingsDictationManagedModelCancelOutput_SettingsManagedLocalModelPhase =
+  | 'not_installed'
+  | 'downloading'
+  | 'verifying'
+  | 'installed'
+  | 'failed';
+export type SettingsDictationManagedModelCancelOutput_DictationAudioDestination =
+  | 'device_only'
+  | 'host_loopback'
+  | 'remote_endpoint';
+export type SettingsDictationManagedModelDeleteOutput_SettingsManagedLocalModelPhase =
+  | 'not_installed'
+  | 'downloading'
+  | 'verifying'
+  | 'installed'
+  | 'failed';
+export type SettingsDictationManagedModelDeleteOutput_DictationAudioDestination =
+  | 'device_only'
+  | 'host_loopback'
+  | 'remote_endpoint';
+export type SettingsDictationManagedModelDownloadOutput_SettingsManagedLocalModelPhase =
+  | 'not_installed'
+  | 'downloading'
+  | 'verifying'
+  | 'installed'
+  | 'failed';
+export type SettingsDictationManagedModelDownloadOutput_DictationAudioDestination =
+  | 'device_only'
+  | 'host_loopback'
+  | 'remote_endpoint';
+export type SettingsDictationStatusOutput_DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: SettingsDictationStatusOutput_DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'managed_local';
+      modelId: string;
+    };
 export type SettingsDictationStatusOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'
@@ -4299,8 +4339,15 @@ export type SettingsDictationStatusOutput_DictationProtocol =
   | 'dashscope_asr'
   | 'volcengine_asr_flash';
 export type SettingsDictationStatusOutput_DictationAudioDestination =
+  | 'device_only'
   | 'host_loopback'
   | 'remote_endpoint';
+export type SettingsDictationStatusOutput_SettingsManagedLocalModelPhase =
+  | 'not_installed'
+  | 'downloading'
+  | 'verifying'
+  | 'installed'
+  | 'failed';
 export type SettingsListModelSharesOutput_ModelShareStatus =
   | 'pending'
   | 'active'
@@ -4724,12 +4771,17 @@ export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
-export type SettingsWatchAssistantPreferencesOutput_DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: SettingsWatchAssistantPreferencesOutput_DictationProtocol;
-  model?: string | null;
-};
+export type SettingsWatchAssistantPreferencesOutput_DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: SettingsWatchAssistantPreferencesOutput_DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'managed_local';
+      modelId: string;
+    };
 export type SettingsWatchAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'
@@ -8266,6 +8318,63 @@ export interface ServiceMethods {
       input: {};
       output: SettingsDictationConnectionsOutput_DictationConnection[];
     };
+    dictationManagedModelCancel: {
+      mode: 'mutation';
+      input: {
+        modelId: string;
+      };
+      output: {
+        id: string;
+        name: string;
+        summary: string;
+        languages: string;
+        totalBytes: number;
+        downloadedBytes: number;
+        phase: SettingsDictationManagedModelCancelOutput_SettingsManagedLocalModelPhase;
+        resumable: boolean;
+        error: string | null;
+        active: boolean;
+        audioDestination: SettingsDictationManagedModelCancelOutput_DictationAudioDestination;
+      };
+    };
+    dictationManagedModelDelete: {
+      mode: 'mutation';
+      input: {
+        modelId: string;
+      };
+      output: {
+        id: string;
+        name: string;
+        summary: string;
+        languages: string;
+        totalBytes: number;
+        downloadedBytes: number;
+        phase: SettingsDictationManagedModelDeleteOutput_SettingsManagedLocalModelPhase;
+        resumable: boolean;
+        error: string | null;
+        active: boolean;
+        audioDestination: SettingsDictationManagedModelDeleteOutput_DictationAudioDestination;
+      };
+    };
+    dictationManagedModelDownload: {
+      mode: 'mutation';
+      input: {
+        modelId: string;
+      };
+      output: {
+        id: string;
+        name: string;
+        summary: string;
+        languages: string;
+        totalBytes: number;
+        downloadedBytes: number;
+        phase: SettingsDictationManagedModelDownloadOutput_SettingsManagedLocalModelPhase;
+        resumable: boolean;
+        error: string | null;
+        active: boolean;
+        audioDestination: SettingsDictationManagedModelDownloadOutput_DictationAudioDestination;
+      };
+    };
     dictationStatus: {
       mode: 'query';
       input: {};
@@ -8274,6 +8383,7 @@ export interface ServiceMethods {
         policy: SettingsDictationStatusOutput_DictationPolicy;
         choices: SettingsDictationStatusOutput_SettingsDictationChoice[];
         resolved: SettingsDictationStatusOutput_SettingsDictationResolved | null;
+        managedLocalModels: SettingsDictationStatusOutput_SettingsManagedLocalModelStatus[];
       };
     };
     listModelShares: {
@@ -8484,7 +8594,8 @@ export interface ServiceMethods {
     transcribeDictation: {
       mode: 'query';
       input: {
-        connection: Runtime.ConnectionVersionBasis;
+        connection?: Runtime.ConnectionVersionBasis | null;
+        managedLocalModelId?: string | null;
         audio: string;
         protocol?: Runtime.DictationProtocol | null;
         model?: string | null;
@@ -12657,6 +12768,7 @@ export interface SettingsDictationStatusOutput_ConnectionVersionBasis {
 }
 export interface SettingsDictationStatusOutput_SettingsDictationResolved {
   connectionId: string;
+  managedLocalModelId?: string | null;
   name: string | null;
   providerName: string | null;
   basis: SettingsDictationStatusOutput_ConnectionVersionBasis | null;
@@ -12666,6 +12778,19 @@ export interface SettingsDictationStatusOutput_SettingsDictationResolved {
   endpointHost: string | null;
   ready: boolean;
   blockedReason: string | null;
+}
+export interface SettingsDictationStatusOutput_SettingsManagedLocalModelStatus {
+  id: string;
+  name: string;
+  summary: string;
+  languages: string;
+  totalBytes: number;
+  downloadedBytes: number;
+  phase: SettingsDictationStatusOutput_SettingsManagedLocalModelPhase;
+  resumable: boolean;
+  error: string | null;
+  active: boolean;
+  audioDestination: SettingsDictationStatusOutput_DictationAudioDestination;
 }
 export interface SettingsListModelSharesOutput_ModelShareSummary {
   shareId: string;

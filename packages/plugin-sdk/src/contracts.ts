@@ -87798,6 +87798,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'managed_local',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'modelId'],
+                  },
                 ],
               },
               DictationProtocol: {
@@ -90975,6 +90989,258 @@ export const contracts: {
           },
           resources: {},
         },
+        dictationManagedModelCancel: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsDictationManagedModelActionInput',
+            type: 'object',
+            properties: {
+              modelId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['modelId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsManagedLocalModelStatus',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+              },
+              name: {
+                type: 'string',
+              },
+              summary: {
+                type: 'string',
+              },
+              languages: {
+                type: 'string',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              downloadedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              phase: {
+                $ref: '#/$defs/SettingsManagedLocalModelPhase',
+              },
+              resumable: {
+                type: 'boolean',
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+              active: {
+                type: 'boolean',
+              },
+              audioDestination: {
+                $ref: '#/$defs/DictationAudioDestination',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'id',
+              'name',
+              'summary',
+              'languages',
+              'totalBytes',
+              'downloadedBytes',
+              'phase',
+              'resumable',
+              'error',
+              'active',
+              'audioDestination',
+            ],
+            $defs: {
+              SettingsManagedLocalModelPhase: {
+                type: 'string',
+                enum: ['not_installed', 'downloading', 'verifying', 'installed', 'failed'],
+              },
+              DictationAudioDestination: {
+                type: 'string',
+                enum: ['device_only', 'host_loopback', 'remote_endpoint'],
+              },
+            },
+          },
+          resources: {},
+        },
+        dictationManagedModelDelete: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsDictationManagedModelActionInput',
+            type: 'object',
+            properties: {
+              modelId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['modelId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsManagedLocalModelStatus',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+              },
+              name: {
+                type: 'string',
+              },
+              summary: {
+                type: 'string',
+              },
+              languages: {
+                type: 'string',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              downloadedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              phase: {
+                $ref: '#/$defs/SettingsManagedLocalModelPhase',
+              },
+              resumable: {
+                type: 'boolean',
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+              active: {
+                type: 'boolean',
+              },
+              audioDestination: {
+                $ref: '#/$defs/DictationAudioDestination',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'id',
+              'name',
+              'summary',
+              'languages',
+              'totalBytes',
+              'downloadedBytes',
+              'phase',
+              'resumable',
+              'error',
+              'active',
+              'audioDestination',
+            ],
+            $defs: {
+              SettingsManagedLocalModelPhase: {
+                type: 'string',
+                enum: ['not_installed', 'downloading', 'verifying', 'installed', 'failed'],
+              },
+              DictationAudioDestination: {
+                type: 'string',
+                enum: ['device_only', 'host_loopback', 'remote_endpoint'],
+              },
+            },
+          },
+          resources: {},
+        },
+        dictationManagedModelDownload: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsDictationManagedModelActionInput',
+            type: 'object',
+            properties: {
+              modelId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['modelId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsManagedLocalModelStatus',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+              },
+              name: {
+                type: 'string',
+              },
+              summary: {
+                type: 'string',
+              },
+              languages: {
+                type: 'string',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              downloadedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              phase: {
+                $ref: '#/$defs/SettingsManagedLocalModelPhase',
+              },
+              resumable: {
+                type: 'boolean',
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+              active: {
+                type: 'boolean',
+              },
+              audioDestination: {
+                $ref: '#/$defs/DictationAudioDestination',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'id',
+              'name',
+              'summary',
+              'languages',
+              'totalBytes',
+              'downloadedBytes',
+              'phase',
+              'resumable',
+              'error',
+              'active',
+              'audioDestination',
+            ],
+            $defs: {
+              SettingsManagedLocalModelPhase: {
+                type: 'string',
+                enum: ['not_installed', 'downloading', 'verifying', 'installed', 'failed'],
+              },
+              DictationAudioDestination: {
+                type: 'string',
+                enum: ['device_only', 'host_loopback', 'remote_endpoint'],
+              },
+            },
+          },
+          resources: {},
+        },
         dictationStatus: {
           mode: 'query',
           input: {
@@ -91012,9 +91278,16 @@ export const contracts: {
                   },
                 ],
               },
+              managedLocalModels: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsManagedLocalModelStatus',
+                },
+                default: [],
+              },
             },
             additionalProperties: false,
-            required: ['revision', 'policy', 'choices', 'resolved'],
+            required: ['revision', 'policy', 'choices', 'resolved', 'managedLocalModels'],
             $defs: {
               DictationPolicy: {
                 type: 'object',
@@ -91062,6 +91335,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'managed_local',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'modelId'],
                   },
                 ],
               },
@@ -91151,13 +91438,16 @@ export const contracts: {
               },
               DictationAudioDestination: {
                 type: 'string',
-                enum: ['host_loopback', 'remote_endpoint'],
+                enum: ['device_only', 'host_loopback', 'remote_endpoint'],
               },
               SettingsDictationResolved: {
                 type: 'object',
                 properties: {
                   connectionId: {
                     type: 'string',
+                  },
+                  managedLocalModelId: {
+                    type: ['string', 'null'],
                   },
                   name: {
                     type: ['string', 'null'],
@@ -91214,6 +91504,66 @@ export const contracts: {
                   'ready',
                   'blockedReason',
                 ],
+              },
+              SettingsManagedLocalModelStatus: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  summary: {
+                    type: 'string',
+                  },
+                  languages: {
+                    type: 'string',
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  downloadedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  phase: {
+                    $ref: '#/$defs/SettingsManagedLocalModelPhase',
+                  },
+                  resumable: {
+                    type: 'boolean',
+                  },
+                  error: {
+                    type: ['string', 'null'],
+                  },
+                  active: {
+                    type: 'boolean',
+                  },
+                  audioDestination: {
+                    $ref: '#/$defs/DictationAudioDestination',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'name',
+                  'summary',
+                  'languages',
+                  'totalBytes',
+                  'downloadedBytes',
+                  'phase',
+                  'resumable',
+                  'error',
+                  'active',
+                  'audioDestination',
+                ],
+              },
+              SettingsManagedLocalModelPhase: {
+                type: 'string',
+                enum: ['not_installed', 'downloading', 'verifying', 'installed', 'failed'],
               },
             },
           },
@@ -95484,7 +95834,17 @@ export const contracts: {
             type: 'object',
             properties: {
               connection: {
-                $ref: '#/$defs/ConnectionVersionBasis',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ConnectionVersionBasis',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              managedLocalModelId: {
+                type: ['string', 'null'],
               },
               audio: {
                 type: 'string',
@@ -95511,7 +95871,7 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['connection', 'audio'],
+            required: ['audio'],
             $defs: {
               ConnectionVersionBasis: {
                 type: 'object',
@@ -96560,6 +96920,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'managed_local',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'modelId'],
                   },
                 ],
               },
@@ -100046,6 +100420,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'managed_local',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'modelId'],
                   },
                 ],
               },

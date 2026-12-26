@@ -37,6 +37,8 @@ pub(crate) struct Settings {
     pub configured_locale: maka_agent_facts::language::LanguagePreference,
     pub native_language: maka_agent_facts::language::Language,
     pub model_shares: Option<Arc<dyn super::model_shares::ModelShareNetwork>>,
+    pub dictation_models: Arc<super::dictation::models::ManagedModelManager>,
+    pub dictation_sidecar: Arc<super::dictation::sidecar::SidecarManager>,
 }
 
 fn rejected(reason: ConfigurationRejection) -> Result<Value, String> {
@@ -298,6 +300,8 @@ impl Handler for Settings {
         let configured_locale = self.configured_locale.clone();
         let native_language = self.native_language;
         let model_shares = self.model_shares.clone();
+        let dictation_models = self.dictation_models.clone();
+        let dictation_sidecar = self.dictation_sidecar.clone();
         let source = self.source.clone();
         let result = async move {
             match method.as_str() {
@@ -383,11 +387,42 @@ impl Handler for Settings {
                 }
                 "connection" => super::connections::detail(&store, input).await,
                 "dictationConnections" => super::connections::dictation_connections(&store).await,
-                "dictationStatus" => super::connections::dictation_status(&store, input).await,
+                "dictationStatus" => {
+                    super::connections::dictation_status(
+                        &store,
+                        &dictation_models,
+                        &dictation_sidecar,
+                        input,
+                    )
+                    .await
+                }
+                "dictationManagedModelDownload" => {
+                    context.operation().ok_or("settings_mutation_required")?;
+                    super::dictation::managed_model_download(&store, &dictation_models, input).await
+                }
+                "dictationManagedModelCancel" => {
+                    context.operation().ok_or("settings_mutation_required")?;
+                    super::dictation::managed_model_cancel(&store, &dictation_models, input).await
+                }
+                "dictationManagedModelDelete" => {
+                    context.operation().ok_or("settings_mutation_required")?;
+                    super::dictation::managed_model_delete(
+                        &store,
+                        &dictation_models,
+                        &dictation_sidecar,
+                        input,
+                    )
+                    .await
+                }
                 "transcribeDictation" => {
                     let request = serde_json::from_value(input).map_err(|_| "Invalid recording")?;
                     tokio::select! {
-                        result = super::connections::transcribe(&store, request) => result,
+                        result = super::connections::transcribe(
+                            &store,
+                            request,
+                            &dictation_models,
+                            &dictation_sidecar,
+                        ) => result,
                         _ = context.scope().cancellation.cancelled() => Err("Dictation cancelled".into()),
                     }
                 }
@@ -865,8 +900,12 @@ impl NativeOwner for Settings {
         let store = self.configuration.clone();
         let usage_limits_cache = self.usage_limits_cache.clone();
         let storage_tracker_root_id = self.storage_tracker_root_id.clone();
+        let dictation_models = self.dictation_models.clone();
+        let dictation_sidecar = self.dictation_sidecar.clone();
         let instance_id = self.log.instance_id();
         Box::pin(async move {
+            dictation_models.shutdown().await;
+            dictation_sidecar.shutdown().await;
             if let Some(root_id) = storage_tracker_root_id {
                 super::storage::evict_tracker_for_root(&root_id, instance_id);
             }

@@ -1958,12 +1958,17 @@ export type ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
-export type DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: DictationProtocol;
-  model?: string | null;
-};
+export type DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'managed_local';
+      modelId: string;
+    };
 export type DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'

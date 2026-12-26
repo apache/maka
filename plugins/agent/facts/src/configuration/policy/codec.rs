@@ -192,26 +192,54 @@ fn normalize_dictation_optional(
 }
 
 fn dictation(value: &mut DictationPolicy) -> Result<(), String> {
-    if let Some(DictationTarget::Connection {
-        connection_id,
-        protocol,
-        model,
-    }) = &mut value.target
-    {
-        if controls(connection_id) {
-            return Err("dictation.target.connectionId contains control characters".into());
+    match &mut value.target {
+        Some(DictationTarget::Connection {
+            connection_id,
+            protocol,
+            model,
+        }) => {
+            if controls(connection_id) {
+                return Err("dictation.target.connectionId contains control characters".into());
+            }
+            let trimmed_id = trim(connection_id);
+            if trimmed_id.is_empty() {
+                return Err("dictation.target.connectionId requires a non-empty identifier".into());
+            }
+            if trimmed_id != connection_id {
+                *connection_id = trimmed_id.to_owned();
+            }
+            normalize_dictation_optional("target.model", model, MAX_DICTATION_MODEL_CHARS)?;
+            if *protocol == DictationProtocol::DeepseekToolsAsr {
+                *model = None;
+            }
         }
-        let trimmed_id = trim(connection_id);
-        if trimmed_id.is_empty() {
-            return Err("dictation.target.connectionId requires a non-empty identifier".into());
+        Some(DictationTarget::ManagedLocal { model_id }) => {
+            if controls(model_id) {
+                return Err("dictation.target.modelId contains control characters".into());
+            }
+            let trimmed_id = trim(model_id);
+            if trimmed_id.is_empty() {
+                return Err("dictation.target.modelId requires a non-empty identifier".into());
+            }
+            if trimmed_id.len() > MAX_DICTATION_MANAGED_MODEL_ID_CHARS {
+                return Err(format!(
+                    "dictation.target.modelId exceeds {MAX_DICTATION_MANAGED_MODEL_ID_CHARS} characters"
+                ));
+            }
+            if trimmed_id == "."
+                || trimmed_id == ".."
+                || trimmed_id.contains("..")
+                || !trimmed_id.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+                })
+            {
+                return Err("dictation.target.modelId contains invalid characters".into());
+            }
+            if trimmed_id != model_id {
+                *model_id = trimmed_id.to_owned();
+            }
         }
-        if trimmed_id != connection_id {
-            *connection_id = trimmed_id.to_owned();
-        }
-        normalize_dictation_optional("target.model", model, MAX_DICTATION_MODEL_CHARS)?;
-        if *protocol == DictationProtocol::DeepseekToolsAsr {
-            *model = None;
-        }
+        None => {}
     }
     normalize_dictation_optional(
         "language",
@@ -586,6 +614,51 @@ mod tests {
             }))
             .is_err()
         );
+
+        let managed = normalize_mutation(json!({
+            "expectedRevision": 5,
+            "operation": {
+                "kind": "set_dictation",
+                "value": {
+                    "target": {
+                        "kind": "managed_local",
+                        "modelId": "  whisper-base  "
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let RuntimePolicyMutation::SetDictation { value: managed_val } = managed.operation else {
+            panic!("expected managed_local set_dictation");
+        };
+        assert_eq!(
+            managed_val.target,
+            Some(DictationTarget::ManagedLocal {
+                model_id: "whisper-base".into()
+            })
+        );
+        snapshot.policy.dictation = managed_val;
+        let managed_rt = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(decode_canonical_snapshot(managed_rt).unwrap(), snapshot);
+
+        for bad_id in ["", "   ", "../etc", "whisper/base", "UPPER", "bad\nid"] {
+            assert!(
+                normalize_mutation(json!({
+                    "expectedRevision": 5,
+                    "operation": {
+                        "kind": "set_dictation",
+                        "value": {
+                            "target": {
+                                "kind": "managed_local",
+                                "modelId": bad_id
+                            }
+                        }
+                    }
+                }))
+                .is_err(),
+                "expected invalid managed_local modelId {bad_id:?} to be rejected"
+            );
+        }
         assert!(
             normalize_mutation(json!({
                 "expectedRevision": 4,

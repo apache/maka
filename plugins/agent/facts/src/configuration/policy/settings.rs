@@ -142,6 +142,7 @@ impl ImageGenerationPolicy {
 pub const MAX_DICTATION_MODEL_CHARS: usize = 256;
 pub const MAX_DICTATION_LANGUAGE_CHARS: usize = 32;
 pub const MAX_DICTATION_PROMPT_CHARS: usize = 1024;
+pub const MAX_DICTATION_MANAGED_MODEL_ID_CHARS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -158,6 +159,7 @@ pub enum DictationProtocol {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "DictationAudioDestination")]
 pub enum DictationAudioDestination {
+    DeviceOnly,
     HostLoopback,
     RemoteEndpoint,
 }
@@ -176,6 +178,9 @@ pub enum DictationTarget {
         protocol: DictationProtocol,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+    },
+    ManagedLocal {
+        model_id: String,
     },
 }
 
