@@ -182,18 +182,23 @@ pub async fn read(
     let mut preferred = BTreeMap::<(TurnKey, String), Preference>::new();
     let mut cwd = None;
     let mut meta = super::MetaTracker::new(expected.to_owned());
-    // Calls that have a real result somewhere in the file.
-    let mut resolved = BTreeSet::<String>::new();
+    // Retained-turn real results keyed by call id with their source line number.
+    let mut resolved = BTreeMap::<String, Vec<(TurnKey, usize)>>::new();
     let mut rows = Rows::new_zstd(file);
     while let Some(raw) = rows.next().await {
         if let Some(row) = raw.value {
             let turn = plan.observe(&row, raw.number)?;
-            let payload = &row["payload"];
-            if payload["type"] == "custom_tool_call_output"
-                && !is_notification(payload)
-                && let Some(call) = payload["call_id"].as_str()
-            {
-                resolved.insert(call.to_owned());
+            if row["type"] == "response_item" {
+                let payload = &row["payload"];
+                if payload["type"] == "custom_tool_call_output"
+                    && !is_notification(payload)
+                    && let Some(call) = payload["call_id"].as_str()
+                {
+                    resolved
+                        .entry(call.to_owned())
+                        .or_default()
+                        .push((turn.clone(), raw.number));
+                }
             }
             if row["type"] == "session_meta" {
                 let payload = row
@@ -437,7 +442,14 @@ pub async fn read(
                                 let call = content::string(item, "call_id")?;
                                 if is_notification(item) && exec_calls.contains(call) {
                                     let text = content::string(item, "output")?.to_owned();
-                                    if calls.contains_key(call) && resolved.contains(call) {
+                                    let has_future_result =
+                                        resolved.get(call).is_some_and(|hits| {
+                                            hits.iter().any(|(result_turn, line)| {
+                                                *line > raw.number
+                                                    && plan.active.contains(result_turn)
+                                            })
+                                        });
+                                    if calls.contains_key(call) && has_future_result {
                                         pending.entry(call.to_owned()).or_default().push(text);
                                     } else {
                                         parts.push((
