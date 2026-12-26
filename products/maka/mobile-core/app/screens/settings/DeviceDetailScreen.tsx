@@ -65,9 +65,10 @@ export function DeviceDetailScreen(props: {
   const relayToken = signal('');
   const relayUrl = signal('');
   const showDiagnostics = signal(false);
-  const busy = signal(false);
+  const operation = signal<'connection' | 'rename' | null>(null);
+  const busy = () => operation() !== null;
   const editedName = signal<string | null>(null);
-  const savingName = signal(false);
+  const savingName = () => operation() === 'rename';
 
   const host = () => hostById(props.rootId);
   const relays = () => host()?.relays ?? [];
@@ -106,11 +107,20 @@ export function DeviceDetailScreen(props: {
   const copyText = (value: string, label: string) =>
     void copy(value, tr('{label} copied', { label }));
 
-  const handleConnect = async (withRelayToken = false) => {
-    if (busy() || hostConnectionProgress(props.rootId)) return;
-    if (!withRelayToken && host()?.mirrored && !conn()) return retryDisconnectedHosts(props.rootId);
-    busy.set(true);
+  const run = async (kind: 'connection' | 'rename', action: () => Promise<unknown>) => {
+    if (busy()) return;
+    operation.set(kind);
     try {
+      await action();
+    } finally {
+      operation.set(null);
+    }
+  };
+
+  const handleConnect = (withRelayToken = false) =>
+    run('connection', async () => {
+      if (hostConnectionProgress(props.rootId)) return;
+      if (!withRelayToken && host()?.mirrored && !conn()) return retryDisconnectedHosts(props.rootId);
       const resolvedRelayUrl = relayUrl().trim() || relays()[0]?.url || '';
       const ok = await connectSavedHost(
         props.rootId,
@@ -121,29 +131,19 @@ export function DeviceDetailScreen(props: {
         relayToken.set('');
         showRelayAuth.set(false);
       }
-    } finally {
-      busy.set(false);
-    }
-  };
+    });
 
-  const handleDisconnect = async () => {
-    busy.set(true);
-    try {
+  const handleDisconnect = () =>
+    run('connection', async () => {
       const ephemeral = host()?.ephemeral;
       if ((await disconnectSavedHost(props.rootId)) && ephemeral) props.onBack();
-    } finally {
-      busy.set(false);
-    }
-  };
+    });
 
-  const handleRename = async () => {
-    if (savingName() || !hasNameEdit()) return;
-    savingName.set(true);
-    try {
+  const handleRename = () => {
+    if (!hasNameEdit()) return;
+    return run('rename', async () => {
       if (await renameSavedHost(props.rootId, computerName())) editedName.set(null);
-    } finally {
-      savingName.set(false);
-    }
+    });
   };
 
   const handleRemove = async () => {
@@ -159,13 +159,9 @@ export function DeviceDetailScreen(props: {
       ],
     });
     if (action !== 'remove') return;
-    busy.set(true);
-    try {
-      const ok = await removeSavedHost(props.rootId);
-      if (ok) props.onBack();
-    } finally {
-      busy.set(false);
-    }
+    await run('connection', async () => {
+      if (await removeSavedHost(props.rootId)) props.onBack();
+    });
   };
 
   return (
@@ -185,7 +181,7 @@ export function DeviceDetailScreen(props: {
               {
                 key: 'save',
                 label: tr('Save'),
-                disabled: savingName(),
+                disabled: busy(),
                 onPress: () => void handleRename(),
               },
             ]
@@ -322,7 +318,7 @@ export function DeviceDetailScreen(props: {
                   <Input
                     accessibilityLabel={tr('Computer name')}
                     value={computerName()}
-                    disabled={savingName()}
+                    disabled={busy()}
                     returnKeyType="done"
                     onChange={({ value }) => editedName.set(value)}
                     onSubmit={() => void handleRename()}
@@ -340,7 +336,7 @@ export function DeviceDetailScreen(props: {
                       title={tr('Save')}
                       compact
                       variant="quiet"
-                      disabled={savingName()}
+                      disabled={busy()}
                       onPress={() => void handleRename()}
                     />
                   </If>
@@ -358,7 +354,7 @@ export function DeviceDetailScreen(props: {
                   tone="primary"
                   disabled={busy()}
                   divider
-                  onPress={() => void checkHostConnection(props.rootId)}
+                  onPress={() => void run('connection', () => checkHostConnection(props.rootId))}
                 />
                 <If when={props.settings && !host()?.ephemeral}>
                   <GroupRow
@@ -442,7 +438,7 @@ export function DeviceDetailScreen(props: {
               <GroupRow
                 title={tr('Remove Computer')}
                 tone="destructive"
-                disabled={busy() || savingName()}
+                disabled={busy()}
                 onPress={() => void handleRemove()}
               />
             </InsetGroup>
