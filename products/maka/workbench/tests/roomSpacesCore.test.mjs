@@ -296,7 +296,6 @@ test('base64 binary helpers round-trip arbitrary non-UTF8 bytes cleanly', () => 
   assert.deepEqual(Array.from(decodeBase64Bytes('')), []);
 });
 
-await import('./settingsTestHost.mjs');
 const { dispatchRoomModelShare } = await import('../app/roomModelShare.ts');
 const { createSpaceClient } = await import('../../../../packages/plugin-sdk/src/space.ts');
 

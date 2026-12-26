@@ -381,7 +381,7 @@ fn configured_search_path(config: &NativeCommand) -> Option<OsString> {
     configured_env(config, &["PATH"], |name| std::env::var_os(name))
 }
 
-pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
+fn candidate_paths(config: &NativeCommand, cwd: &str) -> Vec<Candidate> {
     let executable = std::path::Path::new(&config.executable);
     let mut candidates = Vec::new();
     let mut push_candidate = |path: PathBuf| {
@@ -426,7 +426,7 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
         add_candidates(std::path::Path::new(cwd).join(executable));
     } else {
         let Some(search) = configured_search_path(config) else {
-            return Resolution::Missing;
+            return candidates;
         };
         for directory in std::env::split_paths(&search) {
             if directory.as_os_str().is_empty() {
@@ -440,6 +440,66 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
             add_candidates(directory.join(executable));
         }
     }
+    candidates
+}
+
+async fn executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) struct Located {
+    pub(super) launcher: PathBuf,
+    pub(super) identity: PathBuf,
+}
+
+pub(super) async fn locate(config: &NativeCommand, cwd: &str) -> Option<Located> {
+    for candidate in candidate_paths(config, cwd) {
+        match candidate {
+            Candidate::Native(executable) => {
+                if executable_file(&executable).await {
+                    return Some(Located {
+                        identity: executable.clone(),
+                        launcher: executable,
+                    });
+                }
+            }
+            #[cfg(windows)]
+            Candidate::Batch(executable) => {
+                if !tokio::fs::metadata(&executable)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    continue;
+                }
+                if let Some((unwrapped, _, shim_target)) =
+                    unwrap_windows_cmd_shim(&executable, config, cwd).await
+                {
+                    return Some(Located {
+                        identity: shim_target.unwrap_or(unwrapped),
+                        launcher: executable,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
+    let candidates = candidate_paths(config, cwd);
     resolve_candidates(config, cwd, candidates).await
 }
 
@@ -455,24 +515,15 @@ async fn resolve_candidates<'a>(
     for candidate in candidates {
         match candidate {
             Candidate::Native(executable) => {
-                if let Ok(metadata) = tokio::fs::metadata(&executable).await {
-                    if !metadata.is_file() {
-                        continue;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if metadata.permissions().mode() & 0o111 == 0 {
-                            continue;
-                        }
-                    }
-                    return Resolution::Native(ResolvedCommand {
-                        executable,
-                        prefix_args: Vec::new(),
-                        shim_target: None,
-                        configuration: config,
-                    });
+                if !executable_file(&executable).await {
+                    continue;
                 }
+                return Resolution::Native(ResolvedCommand {
+                    executable,
+                    prefix_args: Vec::new(),
+                    shim_target: None,
+                    configuration: config,
+                });
             }
             #[cfg(windows)]
             Candidate::Batch(executable) => {
@@ -1073,6 +1124,37 @@ impl Pipe {
             retired: observation.retired.clone(),
             stop,
             observation: Some(observation),
+            exited: CancellationToken::new(),
+            failed,
+            watch_failed: CancellationToken::new(),
+            exit_deadline: None,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn duplex(
+        input: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        reader: BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+        stop: CancellationToken,
+        retired: CancellationToken,
+        failed: CancellationToken,
+    ) -> Self {
+        Self {
+            wire: Wire::Lines {
+                input,
+                reader,
+                buffer: Vec::new(),
+            },
+            next_id: 0,
+            line_bytes: 0,
+            parsing: None,
+            encoding: None,
+            events: Default::default(),
+            ignored_responses: Default::default(),
+            setup_usage: None,
+            cancellation: stop.clone(),
+            retired,
+            stop,
+            observation: None,
             exited: CancellationToken::new(),
             failed,
             watch_failed: CancellationToken::new(),

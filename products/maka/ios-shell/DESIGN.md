@@ -44,11 +44,13 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Change | Motion and Reduce Motion |
 | --- | --- |
 | Tabs and running chats | UIKit owns selection, scroll minimization, push and interactive pop, including cancellation. Keep the accessory mounted while navigating. Let system motion preferences govern these transitions. |
+| File and diff selection | VoiceOver uses the same checkmarks, range highlight and quote bar as taps and keyboard. Update in place without extra motion, including with Reduce Motion. UIKit owns context menu transitions. |
 | Chat drags | UIKit owns lift, cancellation, drop and Reduce Motion. Drag from the reply header, not selectable text. A lifted file returns to chat; only a drop adds a quote. Keep menu, tap and share actions available. |
 | Running chat actions | A single chat opens directly. For multiple chats, the body opens a native, expandable sheet from the pill; the trailing button opens the first chat. Use native dismissal or Close, with system reduced motion. Press feedback without a glass overlay; update the status, count and rows in place. |
 | New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
 | Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
+| Quote selection | UIKit owns menu presentation, press, dismissal and Reduce Motion. Keep the selection in place while the existing quote tray updates immediately, without moving focus. |
 | Select messages | A two-finger vertical stroke adds crossed, eligible messages to the current selection. Enter selection on lift so measured rows stay in place. Further strokes check rows as they cross. Do not start a stroke during search. Keep the Select messages menu and labeled checkboxes as the non-gesture path. |
 | Swipe to reply | A left pan moves the message and reveals local time at the touch height, even when quoting is unavailable. For eligible replies, reveal the arrow near 80 pt and tick once at that mark. Scale the arrow with the drag unless Reduce Motion is on. Release past that mark to quote or reply; retreat or cancel to dismiss. Spring home, or reset immediately under Reduce Motion. |
 | Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
@@ -68,3 +70,7 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Chat selection | Replace the tab bar and running accessory with the selection toolbar above the safe area or keyboard, even before the first check. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |
 | Two-finger batch selection | While dragging near a viewport edge, scroll in direct, unanimated steps and check newly crossed rows. Stop on leaving the edge, release or cancellation; no momentum, including with Reduce Motion. |
 | Notification categories and authorization | Native switches, system prompt and Settings transition follow iOS motion preferences. Keep rows fixed during saves; show the Settings action in place on denial. |
+
+Room invitation entry uses the existing native menu, alert and Room info sheet. The
+system owns presentation, dismissal, keyboard focus and reduced-motion behavior;
+preview and confirmation update in place.

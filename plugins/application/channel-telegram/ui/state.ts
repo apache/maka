@@ -317,6 +317,7 @@ export function createTelegramSettingsStore(
     return settingsValue(op.reply) as T;
   };
 
+  let loadedOnce = false;
   const load = async (silent = false): Promise<void> => {
     if (!settings || disposed) return;
     if (!silent) loading.set(true);
@@ -338,6 +339,7 @@ export function createTelegramSettingsStore(
       );
       accounts.set(own);
       installations.set(snapshot.installations ?? []);
+      loadedOnce = true;
       const validIds = new Set(own.map((ch) => ch.id));
       const nextProfiles: Record<string, TelegramAccountProfile> = {};
       for (const [id, profile] of Object.entries(profiles())) {
@@ -362,7 +364,7 @@ export function createTelegramSettingsStore(
       if (activeEdit !== null && !validIds.has(activeEdit)) {
         resetForm();
       }
-      if (!silent) clearError();
+      if (!silent || errorKey() === 'error.loadFailed') clearError();
     } catch {
       if (!disposed && !silent) errorKey.set('error.loadFailed');
     } finally {
@@ -800,7 +802,8 @@ export function createTelegramSettingsStore(
         if (!disposed) void load(true);
       }, REFRESH_INTERVAL_MS);
     }
-    void load(false);
+    if (loadedOnce) clearError();
+    void load(loadedOnce);
   };
 
   const unmount = () => {

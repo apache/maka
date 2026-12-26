@@ -116,6 +116,12 @@ impl From<String> for SharedString {
     }
 }
 
+impl From<crate::FontFeatureSettings> for SharedString {
+    fn from(settings: crate::FontFeatureSettings) -> Self {
+        settings.css().into()
+    }
+}
+
 impl From<Arc<str>> for SharedString {
     fn from(s: Arc<str>) -> Self {
         Self(Repr::Shared(s))

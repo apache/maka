@@ -45,7 +45,26 @@ impl Slice {
     pub fn size(&self) -> usize {
         self.content
             .size()
-            .saturating_sub(self.open_start + self.open_end)
+            .saturating_sub(self.open_start)
+            .saturating_sub(self.open_end)
+    }
+
+    /// Whether its open depths are levels its content has: `open_start`
+    /// nodes that take content down its first children, `open_end` down
+    /// its last ones.
+    pub(crate) fn opens_its_content(&self) -> bool {
+        fn spine(content: &Fragment, depth: usize, child: fn(&Fragment) -> Option<&Node>) -> bool {
+            let mut content = content;
+            (0..depth).all(|_| match child(content) {
+                Some(node) if !node.is_leaf() => {
+                    content = node.content();
+                    true
+                }
+                _ => false,
+            })
+        }
+        spine(&self.content, self.open_start, Fragment::first_child)
+            && spine(&self.content, self.open_end, Fragment::last_child)
     }
 
     /// The slice with `fragment` inserted at `pos` (in its own coordinates);
@@ -106,7 +125,8 @@ impl Slice {
         Value::Object(obj)
     }
 
-    /// Reads ProseMirror's JSON (null is the empty slice).
+    /// Reads ProseMirror's JSON (null, or no content, is the empty slice);
+    /// an error when it is open deeper than its content goes.
     pub fn from_json(schema: &Schema, json: &Value) -> Result<Slice, SchemaError> {
         if json.is_null() {
             return Ok(Slice::empty());
@@ -118,11 +138,20 @@ impl Slice {
                 .map(|n| n as usize)
                 .ok_or_else(|| SchemaError::Json("Invalid input for Slice.fromJSON".into())),
         };
-        Ok(Slice::new(
+        let slice = Slice::new(
             Fragment::from_json(schema, json.get("content").unwrap_or(&Value::Null))?,
             open("openStart")?,
             open("openEnd")?,
-        ))
+        );
+        if slice.content.size() == 0 {
+            return Ok(Slice::empty());
+        }
+        if !slice.opens_its_content() {
+            return Err(SchemaError::Json(
+                "Invalid input for Slice.fromJSON: open deeper than its content".into(),
+            ));
+        }
+        Ok(slice)
     }
 }
 
@@ -229,5 +258,27 @@ mod tests {
         assert_eq!(Slice::from_json(&s, &j).unwrap(), sl);
         assert_eq!(Slice::from_json(&s, &Value::Null).unwrap(), Slice::empty());
         assert_eq!(Slice::empty().to_json(), Value::Null);
+    }
+
+    #[test]
+    fn json_open_deeper_than_its_content_is_an_error() {
+        let s = schema();
+        let read = |content: Value, start: u64, end: u64| {
+            let json = serde_json::json!({"content": content, "openStart": start, "openEnd": end});
+            Slice::from_json(&s, &json)
+        };
+        let text = serde_json::json!([{"type": "text", "text": "x"}]);
+        let para = serde_json::json!([{"type": "paragraph"}]);
+        for (content, start, end) in [
+            (&text, 1, 1),
+            (&para, 2, 0),
+            (&para, 0, 2),
+            (&para, u64::MAX, u64::MAX),
+        ] {
+            assert!(read(content.clone(), start, end).is_err());
+        }
+        assert_eq!(read(para, 1, 1).unwrap().size(), 0);
+        // With no content nothing is open.
+        assert_eq!(read(serde_json::json!([]), 1, 1).unwrap(), Slice::empty());
     }
 }

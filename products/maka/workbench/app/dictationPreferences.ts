@@ -22,6 +22,7 @@ import { platform, signal, Storage } from 'nsh';
 import type { SettingsPreferencesUpdated } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   createDictationPreferences,
+  supportsDictationOnPlatform,
   type DiscreteCommitOutcome,
   type TextSaveOutcome,
 } from './dictationSettingsCore';
@@ -30,8 +31,7 @@ import { settingsValue } from './settingsOperations';
 
 export type { DiscreteCommitOutcome, TextSaveOutcome };
 
-export const supportsDictation = () =>
-  (platform.os === 'macos' || platform.os === 'windows') && platform.idiom !== 'terminal';
+export const supportsDictation = () => supportsDictationOnPlatform(platform.os, platform.idiom);
 
 const symbol = Symbol.for('maka.dictation.preferences');
 

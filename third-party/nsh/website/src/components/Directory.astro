@@ -54,7 +54,7 @@ const t = zh
 ---
 
 <div class="directory-page" data-directory>
-  <div class="directory-hero">
+  <div class="directory-hero page-head">
     <h1>{t.kicker}</h1>
     <p class="directory-lead">{t.lead}</p>
     <div class="directory-actions">
@@ -123,16 +123,18 @@ const t = zh
 </script>
 
 <style is:global>
-  .directory-page { max-width: 52rem; margin: 0 auto; padding: 3rem clamp(1rem, 3vw, 2.5rem) 4rem; color: var(--foreground); }
-  .directory-hero { margin-bottom: 2rem; }
-  .directory-hero h1 { margin: 0; font-size: 2rem; font-weight: 650; line-height: 1.2; letter-spacing: -0.01em; }
+  /* The nav's width, so the page's edge lines up with the logo; a list reads better narrower. */
+  .directory-page { width: min(100% - 3rem, var(--layout-max-width)); margin: 0 auto; padding: 3rem 0 4rem; color: var(--foreground); }
+  .directory-hero { max-width: 46rem; margin-bottom: 2.5rem; }
+  .directory-section { max-width: 60rem; }
   .directory-lead { margin: 0.75rem 0 0; color: var(--muted-foreground); font-size: 1rem; line-height: 1.65; }
   .directory-actions { display: flex; align-items: center; gap: 1rem; margin-top: 1.25rem; }
   .directory-count { color: var(--muted-foreground); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
   .directory-pending { padding: 3rem 1rem; border: 1px dashed var(--border); border-radius: var(--radius-card); color: var(--muted-foreground); text-align: center; }
   .directory-list { margin: 1rem 0 0; padding: 0; list-style: none; }
-  .directory-item { position: relative; display: flex; align-items: center; gap: 1rem; margin: 0; padding: 1rem 0.75rem; margin-inline: -0.75rem; border-radius: 0.5rem; transition: background-color 120ms; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
-  .directory-item:first-child { border-top: 0; }
+  .directory-item { position: relative; display: flex; align-items: center; gap: 1rem; margin: 0; padding: 1rem 0.75rem; margin-inline: -0.75rem; border-radius: 0.5rem; transition: background-color 120ms; overflow-wrap: anywhere; }
+  /* The hairline ends with the content; the hover fill reaches past it. */
+  .directory-item + .directory-item::before { content: ""; position: absolute; top: 0; inset-inline: 0.75rem; height: 1px; background: var(--border); }
   .directory-item[hidden] { display: none; }
   .directory-item__mark { display: grid; place-items: center; flex-shrink: 0; width: 2.5rem; height: 2.5rem; border-radius: 0.625rem; background: hsl(var(--mark-hue) 70% 94%); color: hsl(var(--mark-hue) 55% 34%); font-size: 1.0625rem; font-weight: 650; }
   .dark .directory-item__mark { background: hsl(var(--mark-hue) 35% 20%); color: hsl(var(--mark-hue) 70% 78%); }
@@ -141,9 +143,9 @@ const t = zh
   .directory-item__name { color: var(--foreground); font-weight: 600; text-decoration: none; }
   .directory-item__name::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
   .directory-item:hover { background: color-mix(in oklab, var(--foreground) 4%, transparent); }
-  .directory-item:hover + .directory-item, .directory-item:hover { border-top-color: transparent; }
-  .directory-item__arrow { width: 1rem; height: 1rem; color: var(--muted-foreground); transition: transform 120ms, color 120ms; }
-  .directory-item:hover .directory-item__arrow { color: var(--foreground); transform: translate(2px, -2px); }
+  .directory-item:hover + .directory-item::before, .directory-item:hover::before { background: transparent; }
+  .directory-item__arrow { width: 1rem; height: 1rem; color: var(--muted-foreground); transition: color 120ms; }
+  .directory-item:hover .directory-item__arrow { color: var(--foreground); }
   .directory-item__category { color: var(--muted-foreground); font-size: 0.75rem; }
   .directory-item__desc { margin: 0.25rem 0 0; color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.5; }
   .directory-item__side { display: flex; align-items: center; gap: 0.75rem; flex-shrink: 0; }
@@ -153,5 +155,5 @@ const t = zh
   .directory-empty p { margin: 0; }
   .directory-foot { margin: 1.5rem 0 0; color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.6; }
   .directory-page a:not([data-slot]):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-  @media (max-width: 640px) { .directory-item { align-items: start; } .directory-item__side .directory-item__stars { display: none; } }
+  @media (max-width: 640px) { .directory-page { width: calc(100% - 2rem); } .directory-item { align-items: start; } .directory-item__side .directory-item__stars { display: none; } }
 </style>

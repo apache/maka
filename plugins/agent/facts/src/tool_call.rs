@@ -484,13 +484,13 @@ impl<A: PartialEq> ToolStageReducer<A> {
                     self.call = Some(address);
                 }
             }
-            Some(ToolHistoryStage::Result(rank)) => {
-                if self.best_rank.is_none_or(|best| rank >= best) {
-                    self.best_rank = Some(rank);
-                    self.winner = Some(address);
-                }
+            Some(ToolHistoryStage::Result(rank))
+                if self.best_rank.is_none_or(|best| rank >= best) =>
+            {
+                self.best_rank = Some(rank);
+                self.winner = Some(address);
             }
-            None => {}
+            Some(ToolHistoryStage::Result(_)) | None => {}
         }
     }
 

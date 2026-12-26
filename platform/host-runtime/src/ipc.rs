@@ -25,7 +25,7 @@ mod unix;
 #[cfg(unix)]
 pub use tokio::net::UnixStream as LocalStream;
 #[cfg(unix)]
-pub use unix::{LocalListener, connect};
+pub use unix::{LocalListener, connect, raise_open_file_limit};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

@@ -1,0 +1,188 @@
+/* An effect's page (`EffectDetail.astro`). The wall has it too: a tile's picture grows into the stage there. */
+.effect { width: min(100% - 3rem, var(--layout-max-width)); margin-inline: auto; padding-bottom: 5rem; }
+.effect__bar { display: flex; align-items: center; justify-content: space-between; height: 3.25rem; margin-inline: -0.6rem; }
+.effect__bar nav { display: flex; }
+
+/* Fixed for the screen, so nothing below moves while the demo loads; the
+   name shows under it on the first screen. `svh`: a phone's address bar
+   coming and going does not resize the app. */
+.effect__stage {
+  /* What a low window shows under the bar and the row of links, with room below to scroll the page past the demo. */
+  --seen: max(16rem, 100svh - var(--nav-height) - 4.25rem);
+  position: relative;
+  max-height: var(--seen);
+  height: clamp(38rem, 100svh - var(--nav-height) - 11rem, 48rem);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--background);
+}
+/* On a tablet held upright it is not higher than wide, and has a little more of the width. */
+@media (min-width: 641px) and (max-width: 800px) {
+  .effect { width: calc(100% - 2rem); }
+  .effect__stage:not([data-stage="phone"]) { max-height: min(100vw - 2.25rem, var(--seen)); }
+}
+/* Nor higher for its width than the wide pictures are, on one held across. */
+@media (min-width: 900px) {
+  .effect__stage:not([data-stage="phone"]) { max-height: min((100vw - 3rem) * 0.597, var(--seen)); }
+}
+/* Its own box while the stage moves (`flight` in `lib/effects-pages.ts`). */
+.effect__clip { position: relative; height: 100%; }
+.effect__device { position: relative; height: 100%; }
+/* Over the demo until it has drawn; without JavaScript it stays. */
+.effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
+.effect__still img { display: block; width: 100%; height: 100%; object-fit: contain; }
+/* The openings, for a stage wider than high and for one higher than wide,
+   and some for others: each fills the stage, so its scene has the size
+   the demo gives it there. `shapeIn` chooses as these do. */
+.effect__still:has([data-opening]) { container-type: size; }
+.effect__still [data-opening] { object-fit: cover; }
+.effect__still [data-opening]:not([data-opening="wide"]) { display: none; }
+@container (max-aspect-ratio: 1/1) {
+  .effect__still:has([data-opening="tall"]) [data-opening="wide"] { display: none; }
+  .effect__still:has([data-opening="tall"]) [data-opening="tall"] { display: block; }
+}
+@container (min-aspect-ratio: 9/10) and (max-aspect-ratio: 6/5) {
+  .effect__still:has([data-opening="square"]) :is([data-opening="wide"], [data-opening="tall"]) { display: none; }
+  .effect__still:has([data-opening="square"]) [data-opening="square"] { display: block; }
+}
+/* A phone lower than most, whose scene follows the height from here on (731 for a width of 390). */
+@container (min-aspect-ratio: 8/15) and (max-aspect-ratio: 1/1) {
+  .effect__still:has([data-opening="short"]) [data-opening="tall"] { display: none; }
+  .effect__still:has([data-opening="short"]) [data-opening="short"] { display: block; }
+}
+/* One that lies on its side. */
+@container (min-aspect-ratio: 21/10) and (max-height: 480px) {
+  .effect__still:has([data-opening="flat"]) [data-opening="wide"] { display: none; }
+  .effect__still:has([data-opening="flat"]) [data-opening="flat"] { display: block; }
+}
+.effect__still[data-drawn] { visibility: hidden; opacity: 0; }
+/* While the demo loads the pointer says so, and after a moment a line (`waits` in `lib/effects-client.ts`). */
+.effect__still[data-loading] { pointer-events: auto; cursor: progress; }
+@media (prefers-reduced-motion: no-preference) {
+  .effect__still { transition: opacity 200ms ease, visibility 200ms; }
+}
+.effect__stage :is(.effect__needs:not([hidden]), .effect__loading) {
+  position: absolute;
+  inset: auto 0 1rem;
+  display: block;
+  width: fit-content;
+  max-width: calc(100% - 2rem);
+  height: auto;
+  margin-inline: auto;
+  padding: 0.4rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--background);
+  color: var(--foreground);
+}
+.effect__stage p.effect__loading[role] {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  pointer-events: none;
+}
+.effect__loading::before { content: ""; width: 0.375rem; height: 0.375rem; border-radius: 50%; background: currentColor; }
+/* Empty it is still there to a screen reader, which then speaks what comes into it. */
+.effect__stage .effect__loading:empty { opacity: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .effect__loading:not(:empty) { animation: effect-loading 200ms ease-out; }
+  .effect__loading::before { animation: effect-waits 2.4s ease-in-out infinite; }
+  @keyframes effect-loading { from { opacity: 0; } }
+  @keyframes effect-waits { 50% { opacity: 0.3; } }
+}
+.effect__stage iframe { display: block; width: 100%; height: 100%; border: 0; color-scheme: dark; }
+.effect__stage p { display: grid; place-content: center; gap: 0.5rem; height: 100%; margin: 0; padding: 1rem; color: var(--muted-foreground); font-size: 0.875rem; text-align: center; }
+.effect__stage code { color: var(--foreground); font: 0.8125rem/1.5 var(--font-mono); overflow-wrap: anywhere; }
+
+/* A phone of 390 by 844 points, scaled as a whole to the stage's height, so
+   the app keeps its layout. `tan(atan2(a, b))` is a / b without its unit. */
+.effect__stage[data-stage="phone"] { height: clamp(38rem, 100svh - var(--nav-height) - 11rem, 57rem); }
+@media (min-width: 641px) {
+  .effect__stage[data-stage="phone"] { container-type: size; background: var(--muted); }
+  [data-stage="phone"] .effect__clip { display: grid; place-items: center; }
+  [data-stage="phone"] .effect__device {
+    --scale: min(1, tan(atan2(100cqh - 2.5rem, 864px)));
+    box-sizing: content-box;
+    width: calc(390px * var(--scale));
+    height: calc(844px * var(--scale));
+    padding: calc(9px * var(--scale));
+    overflow: hidden;
+    border: 1px solid var(--border-hover);
+    border-radius: calc(53px * var(--scale));
+    background: var(--card);
+    box-shadow: var(--shadow-window);
+  }
+  /* The still is scaled as the demo is, so both fall on the same pixels. */
+  [data-stage="phone"] :is(iframe, .effect__still) {
+    width: 390px;
+    height: 844px;
+    border-radius: 44px;
+    transform: scale(var(--scale));
+    transform-origin: 0 0;
+  }
+  [data-stage="phone"] .effect__still { inset: calc(9px * var(--scale)) auto auto calc(9px * var(--scale)); }
+}
+
+.effect__about { display: flex; align-items: start; justify-content: space-between; gap: 1rem 2rem; padding-block: 1.5rem 2.5rem; }
+.effect__about h1 { margin: 0; font-size: clamp(2rem, 4vw, 3rem); font-weight: 660; line-height: 1.15; letter-spacing: -0.035em; }
+.effect__about p { max-width: 46rem; margin: 0.6rem 0 0; font-size: 1.1rem; line-height: 1.7; }
+.effect__about .effect__good { margin-top: 0.15rem; color: var(--muted-foreground); }
+.effect__about .effect__credit { margin-top: 0.25rem; color: var(--muted-foreground); font-size: 0.9rem; }
+/* As a link in the docs' prose. */
+.effect :is(.effect__credit, .effect__photos, .effect__set) a { color: var(--doc-link); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
+.effect :is(.effect__credit, .effect__photos, .effect__set) a:hover { text-decoration-color: currentColor; }
+.effect__actions { display: flex; flex-shrink: 0; gap: 0.5rem; padding-top: 0.25rem; }
+
+.effect__body { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 2.5rem 3rem; align-items: start; }
+.effect h2 { margin: 0; font-size: 1.5rem; font-weight: 620; line-height: 1.3; }
+.effect__code { margin-top: 0.75rem; }
+.effect__code pre { margin: 0; }
+.effect__code pre code { max-height: 36rem; overflow: auto; }
+/* A block of lines (`lib/effect-source.ts`): out of sight it only takes its room. */
+.effect__code .b { display: block; content-visibility: auto; contain-intrinsic-block-size: auto calc(var(--lines) * 1lh); }
+/* `lib/effect-source.ts` writes these classes for the site's code colors. */
+.effect__code .k { color: var(--code-keyword) !important; }
+.effect__code .s { color: var(--code-string) !important; }
+.effect__code .c { color: var(--code-comment) !important; }
+.effect__code .n { color: var(--code-number) !important; }
+.effect__code .f { color: var(--code-fn) !important; }
+.effect__code .p { color: var(--code-property) !important; }
+.effect__code .t { color: var(--code-type) !important; }
+.effect__code .d { color: var(--code-deletion) !important; }
+
+.effect__facts { display: grid; gap: 1.5rem; margin: 0; font-size: 0.875rem; line-height: 1.5; }
+.effect__facts dt { margin-bottom: 0.5rem; color: var(--foreground); font-weight: 600; }
+.effect__facts dd { margin: 0; color: var(--muted-foreground); }
+.effect__techniques { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+
+.effect__photos { display: grid; gap: 0.25rem; margin: 0 0 0.5rem; padding: 0; list-style: none; }
+
+.effect__more { margin-top: 3.5rem; }
+.effect__more > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem; margin-top: 0.75rem; }
+
+@media (max-width: 860px) {
+  .effect__body { grid-template-columns: minmax(0, 1fr); }
+  .effect__facts { grid-row: 1; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); }
+}
+@media (max-width: 640px) {
+  .effect { width: calc(100% - 2rem); }
+  /* As high for its width on every phone whose window has room for it. */
+  .effect__stage, .effect__stage[data-stage="phone"] { width: 100%; height: auto; max-height: min(50rem, var(--seen)); aspect-ratio: 358 / 720; }
+  /* On a phone's own screen the app has a phone's width as well, scaled to the stage's. */
+  [data-stage="phone"] .effect__device { container-type: size; }
+  [data-stage="phone"] :is(iframe, .effect__still) {
+    --scale: tan(atan2(100cqw, 390px));
+    width: 390px;
+    height: calc(100cqh / var(--scale));
+    transform: scale(var(--scale));
+    transform-origin: 0 0;
+  }
+  [data-stage="phone"] .effect__still { inset: 0 auto auto 0; }
+  [data-stage="phone"] .effect__still img { object-fit: cover; object-position: top; }
+  .effect__about { flex-direction: column; }
+  .effect__more > div { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* `rehearse` in `lib/effects-pages.ts`: drawn, one part after another, but fainter than a screen can show. */
+.effects-rehearsal { position: fixed; inset: 0; overflow: hidden; visibility: hidden; opacity: 0.002; pointer-events: none; }

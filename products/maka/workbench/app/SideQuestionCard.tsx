@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  context,
   createAnimatedValue,
   effect,
   keymap,
@@ -27,10 +28,11 @@ import {
   Text,
   untracked,
   View,
+  type GestureResponderEvent,
   type InputRef,
   type JSX,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { hasOpenModalSurface } from './ModalDialog';
 import type { AgentSession, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import {
@@ -70,6 +72,34 @@ import {
 
 const INSET = 16;
 const MAX_INPUT_HEIGHT = 120;
+
+export interface SideCardDragHandle {
+  enabled(): boolean;
+  dragging(): boolean;
+  start(event: GestureResponderEvent): void;
+  move(event: GestureResponderEvent): void;
+  release(event: GestureResponderEvent): void;
+  terminate(): void;
+}
+
+type SideCardDragContext = ReturnType<typeof context<SideCardDragHandle | null>>;
+const SIDE_CARD_DRAG_CONTEXTS_KEY = Symbol.for('maka.workbench.sideCardDragContexts');
+type GlobalWithSideCardDragContexts = typeof globalThis & {
+  [SIDE_CARD_DRAG_CONTEXTS_KEY]?: WeakMap<typeof context, SideCardDragContext>;
+};
+// Plugin views bundle their own copy of this module in the same NSH runtime, while separate
+// app instances/HMR create distinct `context` functions; keying by `context` shares one provider
+// across bundles without reusing a disposed instance's reactive graph.
+export const sideCardDragContext = (): SideCardDragContext => {
+  const host = globalThis as GlobalWithSideCardDragContexts;
+  const contexts = (host[SIDE_CARD_DRAG_CONTEXTS_KEY] ??= new WeakMap());
+  let current = contexts.get(context);
+  if (!current) {
+    current = context<SideCardDragHandle | null>(null);
+    contexts.set(context, current);
+  }
+  return current;
+};
 
 /**
  * The card a side question stands in: one step above the panel it is beside.
@@ -191,9 +221,10 @@ export function SideAskCard(props: {
   const text = signal('');
   const asking = signal(false);
   const failure = signal('');
+  const drag = sideCardDragContext()();
   const focused = signal(false);
   effect(() => {
-    if (focused() && !hasOpenModalSurface())
+    if (focused() && !hasOpenModalSurface() && !(drag?.dragging() ?? false))
       return keymap.bind('escape', () => props.close(), { when: 'always' });
   });
   const ask = () => {
@@ -252,6 +283,9 @@ export function SideAskCard(props: {
 
 /** A side question card's first row: what it is, and the ways out of it. */
 export function SideHeader(props: { title(): string; expand?(): void; close(): void }) {
+  const drag = sideCardDragContext()();
+  const canDrag = () => drag?.enabled() ?? false;
+  const isDragging = () => drag?.dragging() ?? false;
   const label = () => props.title() || tr('Side question');
   const rise = createRiseMotion({
     distance: captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
@@ -269,39 +303,59 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
       style={{
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 8,
         height: 40,
-        paddingLeft: 12,
         paddingRight: 4,
         borderBottomWidth: 1,
         borderBottomColor: C.lineSoft,
       }}
     >
-      <Icon name="ask" color={C.secondary} size={14} />
       <View
+        onStartShouldSetResponder={drag ? () => canDrag() : undefined}
+        onResponderTerminationRequest={drag ? () => false : undefined}
+        onResponderGrant={drag ? (event) => drag.start(event) : undefined}
+        onResponderMove={drag ? (event) => drag.move(event) : undefined}
+        onResponderRelease={drag ? (event) => drag.release(event) : undefined}
+        onResponderTerminate={drag ? () => drag.terminate() : undefined}
         style={{
           flex: 1,
           minWidth: 0,
-          opacity: rise.opacity,
-          transform: [{ translateY: rise.translateY }],
+          alignSelf: 'stretch',
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          paddingLeft: 12,
+          paddingRight: 8,
+          cursor: canDrag() ? (isDragging() ? 'grabbing' : 'grab') : undefined,
         }}
       >
-        <Text
+        <Icon name="ask" color={C.secondary} size={14} />
+        <View
           style={{
-            ...captionTextStyle,
-            fontWeight: fontWeights.medium,
-            color: C.secondary,
-            numberOfLines: 1,
-            textOverflow: 'ellipsis',
+            flex: 1,
+            minWidth: 0,
+            opacity: rise.opacity,
+            transform: [{ translateY: rise.translateY }],
           }}
         >
-          {label()}
-        </Text>
+          <Text
+            style={{
+              ...captionTextStyle,
+              fontWeight: fontWeights.medium,
+              color: C.secondary,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {label()}
+          </Text>
+        </View>
       </View>
-      <If when={props.expand !== undefined}>
-        <IconButton label={tr('Open as a conversation')} icon="expand" onPress={props.expand!} />
-      </If>
-      <IconButton label={tr('Close side question')} icon="close" onPress={props.close} />
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <If when={props.expand !== undefined}>
+          <IconButton label={tr('Open as a conversation')} icon="expand" onPress={props.expand!} />
+        </If>
+        <IconButton label={tr('Close side question')} icon="close" onPress={props.close} />
+      </View>
     </View>
   );
 }
@@ -313,6 +367,7 @@ function Reaction(props: {
   /** The label stands beside the emoji; without it the tooltip carries it. */
   labelled?: boolean;
   disabled?: boolean;
+  onPressStart?(): boolean | void;
   act(): void;
 }) {
   const scale = createAnimatedValue(1);
@@ -325,7 +380,8 @@ function Reaction(props: {
     tilt.stop();
   });
   const press = () => {
-    if (timer !== undefined) return;
+    if (props.disabled || timer !== undefined) return;
+    if (props.onPressStart?.() === false) return;
     if (!motionEnabled()) return props.act();
     scale.stop();
     tilt.stop();
@@ -397,13 +453,41 @@ function Reaction(props: {
  * ready follow-up, or settle where the side question goes.
  */
 export function SideReactions(props: {
-  followUp(item: SideFollowUp): void;
+  followUp(item: SideFollowUp): Promise<boolean> | boolean | void;
   attach(): void;
   /** Whether the reference was put in the main draft. */
   attached(): boolean;
   resolve(): void;
   archive(): void;
 }) {
+  const sendingFollowUp = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const submitFollowUp = (item: SideFollowUp) => {
+    let outcome: Promise<boolean> | boolean | void;
+    try {
+      outcome = props.followUp(item);
+    } catch {
+      if (alive) sendingFollowUp.set(false);
+      return;
+    }
+    if (outcome === false) {
+      if (alive) sendingFollowUp.set(false);
+      return;
+    }
+    if (outcome !== undefined && typeof outcome !== 'boolean') {
+      void Promise.resolve(outcome).then(
+        (started) => {
+          if (alive && !started) sendingFollowUp.set(false);
+        },
+        () => {
+          if (alive) sendingFollowUp.set(false);
+        },
+      );
+    }
+  };
   return (
     <View
       style={{
@@ -424,9 +508,15 @@ export function SideReactions(props: {
         {(item) => (
           <Reaction
             labelled
+            disabled={sendingFollowUp()}
             emoji={item().emoji}
             label={item().label}
-            act={() => props.followUp(item())}
+            onPressStart={() => {
+              if (sendingFollowUp()) return false;
+              sendingFollowUp.set(true);
+              return true;
+            }}
+            act={() => submitFollowUp(item())}
           />
         )}
       </Each>
@@ -536,7 +626,7 @@ export function SideComposer(props: {
 export function SideNotes(props: {
   /**
    * Those not underlined in the reply (asked about all of it, or about text not found in
-   * it), and underlined ones that are working, waiting or unread.
+   * it), and underlined ones that are working, waiting or unread while their card is closed.
    */
   questions(): readonly Pick<AgentSession, 'id' | 'title' | 'activity' | 'hasUnread'>[];
   /** The side question whose card is open. */

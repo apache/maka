@@ -32,13 +32,14 @@ export default function BaseDataTable() {
   const sorted = signal("none");
   const pressed = signal("none");
   const columnPress = signal("none");
+  const swapped = signal(false);
   let table!: DataTableRef;
   return (
     <View style={{ paddingTop: 20 }}>
       <View style={{ width: 390, height: 200 }}>
         <DataTable
           ref={r => (table = r)}
-          columns={columns}
+          columns={swapped() ? [columns[1], { ...columns[0], title: "Fruit" }, columns[2]] : columns}
           data={rows(sort()?.direction === "descending")}
           rowCount={5}
           dataStart={1}
@@ -87,6 +88,7 @@ export default function BaseDataTable() {
           }
         }}
       />
+      <View testID="swap-columns" style={{ height: 20 }} onPress={() => swapped.set(true)} />
       <View testID="scroll" style={{ height: 20 }} onPress={() => table.scrollToRow(2)} />
     </View>
   );

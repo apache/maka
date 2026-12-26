@@ -95,7 +95,8 @@ fn transcript(replies: Signal<Vec<SharedString>>) -> impl IntoElement {
 time the selection changes: `{ text, start, bounds, pageBounds, anchor, focus, dragging }`, what Copy would take, where it starts in the view's whole text,
 the box around it in the view and in the root view it is in (on macOS and Windows; an `Overlay` anchored at
 `pageBounds` is a bar of actions above the selection), the list items its ends are in (below), whether a pointer or handle drag is still extending the selection (`dragging`, flipping to `false` once the drag ends so an action bar can open without flickering mid-drag), and `""` once nothing is selected (a press elsewhere,
-Escape, another view selecting). It reports only changes, of the text, of its box, of its ends, or of `dragging`. In a selectable view inside another, the outer view
+Escape, another view selecting). A press on a button or another control outside the selectable view keeps the selection, so its
+action can use the selected text. It reports only changes, of the text, of its box, of its ends, or of `dragging`. In a selectable view inside another, the outer view
 reports, as it holds the one selection. A `selectable` [`TextView`](./text-view.md) reports its own the same way
 (`onSelectionChange`, `.on_selection_change(..)`). A chat uses it to quote the part of a reply the reader selected:
 
@@ -225,6 +226,15 @@ when it listens (or a view inside it around the text does), with the selection k
 selectable: the app shows its own menu with `Menu.popup`. On Windows, that menu's `copy` and `selectAll` roles act on
 the selection, beside the app's own items for what is selected. Without a listener, the platform's edit menu opens
 (Copy and Select All).
+
+`contextMenu` replaces the selection menu with the app's `MenuItem`s when set, on the phones and the desktops: the
+system's own items are not merged in, and an empty list shows no menu, for an app that draws its own bar of actions
+over `onSelectionChange`'s `pageBounds` while the highlight, the handles, copying, `clearSelection()`, `selectAll()`
+and `onSelectionChange` stay. Unset leaves the platform's own menu. The `copy` and `selectAll` roles keep the platform's
+labels and act on that selection; other roles, submenus, shortcuts and check marks are left out. Unlike `TextView`'s
+`contextMenu={[]}`, which leaves right clicks to the platform, this empty list opens no menu. In Rust it is
+`.context_menu(vec![..])` (empty: `.context_menu(Vec::new())`; unset: `.context_menu(None)` or not set). On the web the
+browser keeps its own menu.
 
 An [`Input`](./input.md)'s `onSelectionChange` is its own: the caret and selection in its text (`{ start, end }`).
 

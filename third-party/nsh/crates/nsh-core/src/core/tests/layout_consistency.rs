@@ -51,6 +51,8 @@ struct Node {
 struct Model {
     nodes: BTreeMap<NodeId, Node>,
     next: NodeId,
+    /// Whether some of its views have an `aspectRatio`.
+    ratios: bool,
 }
 
 impl Model {
@@ -197,7 +199,12 @@ fn style_of(id: NodeId, style: &[(&'static str, Value)]) -> Op {
 /// A random style for a view (or, `text`, a text): sizes fixed,
 /// relative or free, flex and grid containers, absolute positions,
 /// `display: none`, clipping, minimums and maximums.
-fn random_style(rng: &mut Rng, text: bool, fractions: bool) -> Vec<(&'static str, Value)> {
+fn random_style(
+    rng: &mut Rng,
+    text: bool,
+    fractions: bool,
+    ratios: bool,
+) -> Vec<(&'static str, Value)> {
     use Value::{N, S};
     // Fractional values, where rounding to whole points matters; the
     // same number of choices either way, so a seed makes the same tree
@@ -279,6 +286,12 @@ fn random_style(rng: &mut Rng, text: bool, fractions: bool) -> Vec<(&'static str
         "alignSelf",
         &[S("center"), S("stretch"), S("flex-end")],
     );
+    if ratios && rng.chance(25) {
+        style.push(("aspectRatio", rng.pick(&[N(0.5), N(2.0), N(3.0)])));
+        if rng.chance(30) {
+            style.push((rng.pick(&["minHeight", "minWidth"]), S("auto")));
+        }
+    }
     if rng.chance(10) {
         style.push(("position", S("absolute")));
         style.push((
@@ -339,7 +352,7 @@ fn change(rng: &mut Rng, model: &mut Model, fractions: bool) -> (Vec<Op>, String
                 Node {
                     parent: ROOT_ID,
                     text: raw.map(|raw| (raw, random_text(rng))),
-                    style: random_style(rng, text, fractions),
+                    style: random_style(rng, text, fractions, model.ratios),
                     children: Vec::new(),
                 },
             );
@@ -362,7 +375,7 @@ fn change(rng: &mut Rng, model: &mut Model, fractions: bool) -> (Vec<Op>, String
         0..=59 => {
             let id = rng.pick(&live);
             let text = model.nodes[&id].text.is_some();
-            let style = random_style(rng, text, fractions);
+            let style = random_style(rng, text, fractions, model.ratios);
             ops.push(style_of(id, &style));
             model.nodes.get_mut(&id).unwrap().style = style;
             format!("style {id}")
@@ -432,9 +445,12 @@ fn change(rng: &mut Rng, model: &mut Model, fractions: bool) -> (Vec<Op>, String
 /// `seed`'s run: `steps` commits of changes, each compared with a
 /// layout from scratch; with `fractions`, sizes and offsets that are
 /// not whole points.
-fn run(seed: u64, steps: usize, fractions: bool) {
+fn run(seed: u64, steps: usize, fractions: bool, ratios: bool) {
     let mut rng = Rng::new(seed);
-    let mut model = Model::default();
+    let mut model = Model {
+        ratios,
+        ..Model::default()
+    };
     model.nodes.insert(
         0,
         Node {
@@ -489,10 +505,20 @@ fn run(seed: u64, steps: usize, fractions: bool) {
 #[test]
 fn incremental_layout_equals_layout_from_scratch() {
     for seed in 0..24 {
-        run(seed, 60, true);
+        run(seed, 60, true, false);
     }
     // A view of a hidden subtree's absolutely positioned container
     // removed while the root was laid out again: Taffy's rounding pass
     // reached it through a list that still held it, and panicked.
-    run(39, 70, false);
+    run(39, 70, false, false);
+}
+
+/// As above, with `aspectRatio` on some of the views: a cross size that
+/// follows the size its item is flexed to is asked for again when only the
+/// direction of the container changed.
+#[test]
+fn incremental_layout_equals_layout_from_scratch_with_aspect_ratios() {
+    for seed in 100..124 {
+        run(seed, 60, true, true);
+    }
 }

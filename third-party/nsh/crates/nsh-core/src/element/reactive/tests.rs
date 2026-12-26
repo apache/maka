@@ -206,6 +206,392 @@ fn a_computation_disposed_while_it_runs_stops_quietly() {
 }
 
 #[test]
+fn a_removed_list_row_never_starts_its_queued_computation() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows)) = create_root(|| (signal(0), signal(0)));
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let retired = cell.clone();
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.get() == 1 {
+                retired.get().unwrap().dispose();
+            }
+        })
+    });
+    let runs = Rc::new(Cell::new(0));
+    let observed = runs.clone();
+    let (row, ()) = outer.run(|| {
+        create_root(move || {
+            moves.node().before_children();
+            let entry = signal(42);
+            computed(move || {
+                let _ = data.get();
+                observed.set(observed.get() + 1);
+                entry.get()
+            });
+        })
+    });
+    cell.set(Some(row));
+    assert_eq!(runs.get(), 1);
+    batch(|| {
+        // The row is queued first, before the structural memo. It must
+        // still settle that memo before starting, without cancellation.
+        data.set(1);
+        rows.set(1);
+    });
+    assert!(!row.is_live());
+    assert_eq!(runs.get(), 1, "the removed row never started again");
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+// A handler and a user effect both run inside an update round. Pulling a
+// row memo there must not settle the list in the middle of app code.
+#[test]
+fn a_row_removing_itself_can_finish_its_handler() {
+    row_removing_itself_can_finish(false);
+}
+
+#[test]
+fn a_row_removing_itself_can_finish_its_user_effect() {
+    row_removing_itself_can_finish(true);
+}
+
+fn row_removing_itself_can_finish(in_effect: bool) {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (rows, trigger)) = create_root(|| (signal(vec![0, 1, 2, 3, 4]), signal(false)));
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let retired = cell.clone();
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.with(Vec::len) < 5 {
+                retired.get().unwrap().dispose();
+            }
+        })
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let (row, action) = outer.run(|| {
+        create_root(move || {
+            moves.node().before_children();
+            let left = computed(move || rows.with(Vec::len));
+            let pressed = signal(0);
+            let action = Rc::new(move || {
+                rows.update(|rows| {
+                    rows.remove(0);
+                });
+                let count = left.get();
+                pressed.set(1);
+                log.borrow_mut().push((count, pressed.get()));
+            });
+            if in_effect {
+                let action = action.clone();
+                effect(move || {
+                    if trigger.get() {
+                        action();
+                    }
+                });
+            }
+            action
+        })
+    });
+    cell.set(Some(row));
+    if in_effect {
+        trigger.set(true);
+    } else {
+        crate::reactive::handler_batch(Rust, || row.scope(|| action()));
+    }
+    assert_eq!(
+        *seen.borrow(),
+        [(4, 1)],
+        "app code completed with fresh data"
+    );
+    assert!(
+        !row.is_live(),
+        "the row was disposed after app code finished"
+    );
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn a_failed_list_prerequisite_is_not_retried_for_every_row_binding() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, data) = create_root(|| signal(0));
+    let attempts = Rc::new(Cell::new(0));
+    let tries = attempts.clone();
+    let moves = outer.run(move || {
+        computed(move || {
+            let value = data.get();
+            tries.set(tries.get() + 1);
+            assert_ne!(value, 1, "list keys failed");
+        })
+    });
+    let reads = Rc::new(Cell::new(0));
+    let (row, ()) = outer.run(|| {
+        create_root(|| {
+            moves.node().before_children();
+            for _ in 0..10 {
+                let reads = reads.clone();
+                computed(move || {
+                    data.get();
+                    reads.set(reads.get() + 1);
+                });
+            }
+        })
+    });
+    assert_eq!(attempts.get(), 1);
+    data.set(1);
+    assert_eq!(attempts.get(), 2, "one failed attempt for this update");
+    assert_eq!(runtime.take_failures().len(), 1);
+    assert_eq!(reads.get(), 20, "all ten bindings ran");
+    data.set(2);
+    assert_eq!(attempts.get(), 3, "a new dependency value retries the list");
+    assert_eq!(reads.get(), 30);
+    assert!(runtime.take_failures().is_empty());
+    row.dispose();
+    outer.dispose();
+}
+
+#[test]
+fn a_pending_row_settles_its_list_before_looking_upstream() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows, marker)) = create_root(|| (signal(0), signal(0), signal(false)));
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let retired = cell.clone();
+    let (moves, derived) = outer.run(move || {
+        (
+            computed(move || {
+                if rows.get() == 1 {
+                    retired.get().unwrap().dispose();
+                }
+            }),
+            computed(move || data.get() % 2),
+        )
+    });
+    let (row, ()) = outer.run(|| {
+        create_root(|| {
+            moves.node().before_children();
+            computed(move || derived.get());
+        })
+    });
+    cell.set(Some(row));
+    outer.run(move || {
+        computed(move || {
+            if marker.get() {
+                assert!(!row.is_live(), "the earlier Pending row settled its list");
+            }
+        });
+    });
+    batch(|| {
+        data.set(2);
+        assert_eq!(derived.get(), 0); // Equal output leaves the row Pending.
+        marker.set(true);
+        rows.set(1);
+    });
+    assert!(!row.is_live());
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn settling_a_list_does_not_run_a_replacement_in_the_retired_rows_slot() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows, replacement_data)) = create_root(|| (signal(0), signal(0), signal(0)));
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let replacements = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (retired, made, seen) = (cell.clone(), replacements.clone(), log.clone());
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.get() == 1 {
+                retired.get().unwrap().dispose();
+                outer.run(|| {
+                    for _ in 0..4 {
+                        let seen = seen.clone();
+                        made.borrow_mut().push(computed(move || {
+                            if replacement_data.get() == 1 {
+                                seen.borrow_mut().push("replacement");
+                            }
+                        }));
+                    }
+                });
+                replacement_data.set(1);
+            }
+        })
+    });
+    let (row, old) = outer.run(|| {
+        create_root(|| {
+            moves.node().before_children();
+            computed(move || data.get())
+        })
+    });
+    cell.set(Some(row));
+    let seen = log.clone();
+    outer.run(move || {
+        computed(move || {
+            if data.get() == 1 {
+                seen.borrow_mut().push("marker");
+            }
+        });
+    });
+    batch(|| {
+        data.set(1); // Queue the old row before the marker and structure.
+        rows.set(1);
+    });
+    assert!(
+        replacements
+            .borrow()
+            .iter()
+            .any(|memo| memo.node().0.id == old.node().0.id)
+    );
+    assert_eq!(
+        *log.borrow(),
+        [
+            "marker",
+            "replacement",
+            "replacement",
+            "replacement",
+            "replacement"
+        ]
+    );
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn settling_a_list_does_not_rerun_a_reentered_rows_old_queue_entry() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows, marker)) = create_root(|| (signal(0), signal(0), signal(false)));
+    let target: Rc<Cell<Option<Memo<i32>>>> = Rc::default();
+    let pulled = target.clone();
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.get() == 1 {
+                untracked(|| pulled.get().unwrap().get());
+                data.set(2);
+            }
+        })
+    });
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let seen = log.clone();
+    let (row, memo) = outer.run(|| {
+        create_root(move || {
+            moves.node().before_children();
+            computed(move || {
+                let value = data.get();
+                if value != 0 {
+                    seen.borrow_mut().push(value);
+                }
+                value
+            })
+        })
+    });
+    target.set(Some(memo));
+    let seen = log.clone();
+    outer.run(move || {
+        computed(move || {
+            if marker.get() {
+                seen.borrow_mut().push(-1);
+            }
+        });
+    });
+    batch(|| {
+        data.set(1);
+        marker.set(true);
+        rows.set(1);
+    });
+    assert_eq!(
+        *log.borrow(),
+        [1, -1, 2],
+        "only the newly queued run follows the marker"
+    );
+    assert!(runtime.take_failures().is_empty());
+    row.dispose();
+    outer.dispose();
+}
+
+#[test]
+fn nested_list_row_computations_follow_their_updated_positions() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows, index)) = create_root(|| (signal(0), signal(0), signal(0)));
+    let moves = outer.run(move || computed(move || index.set(rows.get())));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let (row, (nested, ())) = outer.run(|| {
+        create_root(move || {
+            moves.node().before_children();
+            // The inner list's rows stay clean while the outer list moves.
+            let inner_moves = computed(|| ());
+            create_root(move || {
+                inner_moves.node().before_children();
+                computed(move || log.borrow_mut().push((data.get(), index.get())));
+            })
+        })
+    });
+    nested.dispose_with(row);
+    batch(|| {
+        data.set(1);
+        rows.set(7);
+    });
+    assert_eq!(*seen.borrow(), [(0, 0), (1, 7)]);
+    row.dispose();
+    data.set(2);
+    assert_eq!(seen.borrow().len(), 2, "the nested row was released");
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn a_list_prerequisite_does_not_follow_a_reused_slot() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows)) = create_root(|| (signal(0), signal(0)));
+    let (old_owner, old) = create_root(|| computed(|| ()));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let (row, ()) = outer.run(|| {
+        create_root(move || {
+            old.node().before_children();
+            computed(move || {
+                data.get();
+                log.borrow_mut().push("row");
+            });
+        })
+    });
+    old_owner.dispose();
+    let log = seen.clone();
+    let (replacement_owner, replacement) = create_root(move || {
+        computed(move || {
+            rows.get();
+            log.borrow_mut().push("replacement");
+        })
+    });
+    assert_eq!(
+        old.node().0.id,
+        replacement.node().0.id,
+        "the slot was reused"
+    );
+    assert_ne!(old.node().0.generation, replacement.node().0.generation);
+    seen.borrow_mut().clear();
+    batch(|| {
+        data.set(1);
+        rows.set(1);
+    });
+    assert_eq!(*seen.borrow(), ["row", "replacement"]);
+    row.dispose();
+    replacement_owner.dispose();
+    outer.dispose();
+}
+
+#[test]
 fn a_live_run_reading_a_disposed_node_is_still_a_failure() {
     let runtime = Runtime::default();
     let _entered = runtime.enter();
@@ -1211,4 +1597,141 @@ mod write_warnings {
             },
         );
     }
+}
+
+/// A cleanup reads what its owner made: before the owner runs again, when
+/// it is disposed, and when an owner around it is.
+#[test]
+fn a_cleanup_reads_and_writes_what_its_owner_made() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let again = signal(0);
+    // Outlives the owner and reads its signal: a cleanup's write does not
+    // wake it, as the signal goes right after.
+    let shown: Rc<Cell<Option<Signal<i32>>>> = Rc::default();
+    let (outer, handles) = create_root(|| {
+        let (seen, shown) = (log.clone(), shown.clone());
+        let handles = Rc::new(RefCell::new(Vec::new()));
+        let made = handles.clone();
+        effect(move || {
+            let run = again.get();
+            let count = signal(run);
+            let twice = computed(move || count.get() * 2);
+            let kept = stored(vec![run]);
+            // What the owner made goes before its own cleanups, the last
+            // made first.
+            for child in ["first", "last"] {
+                let seen = seen.clone();
+                effect(move || {
+                    let (seen, read) = (seen.clone(), count.get());
+                    cleanup(move || seen.borrow_mut().push(format!("{child} {read}")));
+                });
+            }
+            made.borrow_mut().push((count, twice, kept));
+            shown.set(Some(count));
+            let seen = seen.clone();
+            cleanup(move || {
+                let read = (count.get(), twice.get(), kept.with(|k| k.clone()));
+                seen.borrow_mut().push(format!("own {read:?}"));
+                count.set(-1);
+                kept.with(|k| k.push(7));
+                let read = (count.get_untracked(), kept.with(|k| k.len()));
+                seen.borrow_mut().push(format!("written {read:?}"));
+            });
+        });
+        handles
+    });
+    let taken = || std::mem::take(&mut *log.borrow_mut());
+    again.set(5);
+    assert_eq!(
+        taken(),
+        ["last 0", "first 0", "own (0, 0, [0])", "written (-1, 2)"]
+    );
+    let watched = Rc::new(RefCell::new(Vec::new()));
+    let (watcher, ()) = create_root(|| {
+        let (count, watched) = (shown.get().unwrap(), watched.clone());
+        effect(move || watched.borrow_mut().push(count.get()));
+    });
+    outer.dispose();
+    assert_eq!(
+        taken(),
+        ["last 5", "first 5", "own (5, 10, [5])", "written (-1, 2)"]
+    );
+    assert_eq!(*watched.borrow(), [5]);
+    // Once the cleanups ran they are gone, their slots with them.
+    for (count, twice, kept) in handles.borrow().iter() {
+        assert_eq!((count.try_get(), twice.try_get()), (None, None));
+        assert_eq!(kept.try_with(|_| ()), None);
+    }
+    watcher.dispose();
+    let (used, _) = graph().slots();
+    assert_eq!(used, 1, "only `again` is left");
+}
+
+#[test]
+fn a_cleanup_that_disposes_its_owner_leaves_no_value_behind() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let again = signal(0);
+    let root: Rc<Cell<Option<Owner>>> = Rc::default();
+    let read = Rc::new(Cell::new(None));
+    let (outer, ()) = create_root(|| {
+        let (root, read) = (root.clone(), read.clone());
+        effect(move || {
+            let count = signal(again.get());
+            let twice = computed(move || count.get() + 1);
+            let (root, read) = (root.clone(), read.clone());
+            cleanup(move || {
+                if let Some(root) = root.take() {
+                    root.dispose();
+                    read.set(twice.try_get());
+                }
+            });
+        });
+    });
+    root.set(Some(outer));
+    again.set(5);
+    assert_eq!(read.get(), Some(1));
+    let (used, _) = graph().slots();
+    assert_eq!(used, 1, "only `again` is left");
+}
+
+/// In a round, as every event handler is, what a write wakes runs once the
+/// owner's values are gone: a cleanup's write to one wakes nothing outside,
+/// which would read it then and panic.
+#[test]
+fn a_cleanup_writing_its_owners_signal_wakes_no_reader_outside() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let made: Rc<Cell<Option<Signal<i32>>>> = Rc::default();
+    let set = made.clone();
+    let (owner, ()) = create_root(|| {
+        let count = signal(1);
+        set.set(Some(count));
+        cleanup(move || assert!(count.try_set(-1)));
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (count, log) = (made.get().unwrap(), seen.clone());
+    let (reader, ()) = create_root(|| effect(move || log.borrow_mut().push(count.get())));
+    batch(|| owner.dispose());
+    assert_eq!(*seen.borrow(), [1]);
+    assert!(graph().data.failures.is_empty(), "the reader panicked");
+    reader.dispose();
+}
+
+/// A memo that never had a value reads as gone in a cleanup, not as a
+/// panic that ends the cleanup.
+#[test]
+fn a_cleanup_finds_a_failed_memo_gone() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let read = Rc::new(Cell::new(None));
+    let set = read.clone();
+    let (owner, ()) = create_root(|| {
+        let failed: Memo<i32> = computed(|| panic!("no value"));
+        cleanup(move || set.set(Some(failed.try_get())));
+    });
+    owner.dispose();
+    assert_eq!(read.get(), Some(None));
 }

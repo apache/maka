@@ -472,7 +472,7 @@ impl Owner {
                 thinking_level,
                 worker_tools,
                 ..
-            } = effect
+            } = *effect
             else {
                 return Err("scheduler_discovery_plan_required".into());
             };

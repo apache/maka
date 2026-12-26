@@ -56,6 +56,20 @@ final class LegacySystemBars {
         decor.setSystemUiVisibility(flags);
     }
 
+    /** Whether {@code view}'s window hides the status bar (below API 30). */
+    static boolean statusBarHidden(View view) {
+        return (view.getWindowSystemUiVisibility() & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0;
+    }
+
+    /** Hides the navigation bar over {@code decor}'s window as {@code under}'s does (below API 30). */
+    static void matchNavigationBar(View under, View decor) {
+        int mask = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+        int flags = under.getWindowSystemUiVisibility();
+        if ((flags & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0) return;
+        decor.setSystemUiVisibility(decor.getSystemUiVisibility() | flags & mask);
+    }
+
     /**
      * Hides both bars of {@code root}'s window, a swipe showing them for a moment (below API 30). Returns the flags
      * {@link #restoreBars} puts back.

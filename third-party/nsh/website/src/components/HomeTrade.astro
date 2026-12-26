@@ -1,0 +1,44 @@
+---
+// An app that exists already, drawn as blanks, and the one part of it that is an NSH view: a price chart. It plays a
+// day's prices, can be looked at closer, and is drawn as a line or as candles; features.js draws both.
+import type { Stock } from '../lib/home';
+
+interface Props { trade: { spans: string[]; looks: string[]; note: string }; stock: Stock }
+const { trade, stock } = Astro.props;
+// TSLA on 22 December 2026: the price at the end of every three minutes, from 9:30 to 16:00 in New York
+const day = '387.93 386.72 387.31 388.78 389.46 389.24 387.72 387.69 388.06 388.96 388.82 388.76 389.44 389.7 389.02 391.4 391.24 391.37 391.08 391.02 391.06 389.43 389.99 390.47 389.85 389.75 389.56 389.57 389.5 388.95 389.12 389.32 387.57 387.43 386.9 387.43 388.12 388.21 389.34 389.53 389.86 389.47 389.91 389.94 389.71 389.84 390.11 389.92 389.53 388.91 388.71 388.06 388.65 388.96 389.2 389.02 388.81 388.45 388.53 388.28 388.99 388.7 389.2 389.24 389.5 389.55 389.26 389.48 389.07 389.05 389.54 389.71 389.43 389.62 390.02 389.97 389.96 390.15 390.6 391.01 391.36 391.89 391.56 391.7 391.7 391.31 391.16 391.64 391.75 392.08 391.93 392.57 392.6 392.5 392.61 392.31 392.6 391.96 391.76 391.91 392.25 392.24 392.87 392.75 392.41 392.09 391.93 392.09 391.94 391.75 391.62 390.93 391.05 391.09 390.98 391.21 391.03 391.37 392.06 391.91 391.47 391.64 391.75 392.01 392.45 392.08 392.37 391.93 392.16 392.16'.split(' ').map(Number);
+const W = 318, H = 108, low = 386, high = 393.6, close = 391.53, r = (v: number) => Math.round(v * 10) / 10;
+const y = (price: number) => r(((high - price) / (high - low)) * H);
+const x = (minute: number) => r((minute / 390) * W);
+const at = day.map((price, i) => ({ x: x((i + 1) * 3), y: y(price) }));
+const line = at.map((p, i) => `${i ? 'L' : 'M'}${p.x} ${p.y}`).join('');
+const bar = (width: string) => `width:${width}`;
+---
+
+<div class="f-window f-trade">
+  <aside aria-hidden="true">
+    <p class="f-dots"><i></i></p>
+    {['62%', '78%', '54%', '70%', '58%', '74%'].map((width) => <p><i></i><i style={bar(width)}></i></p>)}
+  </aside>
+  <div class="f-body">
+    <div class="f-blank" aria-hidden="true"><i style={bar('84px')}></i><i style={bar('44px')}></i><i style={bar('44px')}></i></div>
+    <figure>
+      <figcaption><b>{stock[0]}</b><strong>{stock[2]}</strong><span class={stock[3].startsWith('−') ? 'down' : 'up'}>{stock[3]}</span><span class="f-pick" style="--of:2">{trade.looks.map((name, i) => <button type="button" aria-pressed={i === 0 ? 'true' : 'false'}>{name}</button>)}</span></figcaption>
+      <mark>{trade.note}</mark>
+      <svg class="f-line" aria-hidden="true" viewBox={`0 0 ${W + 34} ${H + 20}`} data-close={close} data-day={day.map((price, i) => `${(i + 1) * 3} ${price}`).join(',')}>
+        <clipPath id="f-line-box"><rect x="0" y="-6" width={W + 8} height={H + 6} /></clipPath>
+        <g class="rules"></g>
+        <path class="base" d={`M0 ${y(close)}H${W}`} />
+        <g clip-path="url(#f-line-box)">
+          <g class="trace"><path class="fill" d={`${line}V${H}H${at[0].x}Z`} /><path class="price" d={line} /></g>
+          <g class="bars"></g>
+        </g>
+        <path class="cross" d="" />
+        <circle class="pulse" cx={at.at(-1)!.x} cy={at.at(-1)!.y} r="3.5" />
+        <circle cx={at.at(-1)!.x} cy={at.at(-1)!.y} r="3.5" />
+      </svg>
+      <div class="f-spans"><span class="f-pick" style="--of:3">{trade.spans.map((span, i) => <button type="button" data-span={[390, 120, 60][i]} aria-pressed={i === 0 ? 'true' : 'false'}>{span}</button>)}</span><span class="f-when"></span></div>
+    </figure>
+    <div class="f-blank" aria-hidden="true"><i style="flex:1"></i><i style="flex:1"></i></div>
+  </div>
+</div>

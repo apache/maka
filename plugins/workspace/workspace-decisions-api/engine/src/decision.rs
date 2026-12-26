@@ -28,12 +28,43 @@ mod gemini;
 mod jev;
 mod openai;
 
+pub const QUICK_JUDGMENT_TIMEOUT: Duration = Duration::from_millis(4_000);
+pub const YES_NO_QUESTION: &str = "yes";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct YesNoDecision {
+    pub yes: bool,
+    pub probability: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DecisionsEvaluation")]
 pub struct Evaluation {
     pub input: Value,
     pub questions: BTreeMap<String, Question>,
+}
+impl Evaluation {
+    pub fn yes_no(
+        input: Value,
+        instructions: impl Into<String>,
+        when_true: impl Into<String>,
+        when_false: impl Into<String>,
+    ) -> Self {
+        Self {
+            input,
+            questions: BTreeMap::from([(
+                YES_NO_QUESTION.into(),
+                Question::Predicate {
+                    instructions: Value::String(instructions.into()),
+                    criteria: Some(BTreeMap::from([
+                        ("true".into(), Value::String(when_true.into())),
+                        ("false".into(), Value::String(when_false.into())),
+                    ])),
+                },
+            )]),
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -342,6 +373,16 @@ impl DecisionsApi {
         input: Evaluation,
         settings: Settings,
     ) -> Result<EvaluationResult, Error> {
+        self.configured_with_timeout(parent, input, settings, None)
+            .await
+    }
+    pub async fn configured_with_timeout(
+        &self,
+        parent: &call::Scope,
+        input: Evaluation,
+        settings: Settings,
+        timeout_cap: Option<Duration>,
+    ) -> Result<EvaluationResult, Error> {
         input.validate()?;
         settings.validate().map_err(|_| Error::Input)?;
         if !settings.enabled {
@@ -357,16 +398,75 @@ impl DecisionsApi {
             .filter(|s| !s.is_empty())
             .ok_or(Error::Unavailable)?;
         let secrets: Secrets = serde_json::from_str(&key).map_err(|_| Error::Unavailable)?;
+        self.execute_with_timeout(parent, &input, &settings, &secrets, timeout_cap)
+            .await
+    }
+    pub async fn judge_yes_no(
+        &self,
+        parent: &call::Scope,
+        input: Value,
+        instructions: impl Into<String>,
+        when_true: impl Into<String>,
+        when_false: impl Into<String>,
+        timeout_cap: Option<Duration>,
+    ) -> Result<Option<YesNoDecision>, Error> {
+        let (_, settings) = self
+            .settings
+            .settings()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if !settings.enabled {
+            return Ok(None);
+        }
+        let Some(key) = self
+            .settings
+            .credentials
+            .read(settings.credential_key())
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .and_then(|r| r.secret)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let secrets: Secrets = serde_json::from_str(&key).map_err(|_| Error::Unavailable)?;
+        let evaluation = Evaluation::yes_no(input, instructions, when_true, when_false);
+        evaluation.validate()?;
+        let cap = timeout_cap.unwrap_or(QUICK_JUDGMENT_TIMEOUT);
+        let result = self
+            .execute_with_timeout(parent, &evaluation, &settings, &secrets, Some(cap))
+            .await?;
+        let Some(Answer::Predicate { probability }) = result.answers.get(YES_NO_QUESTION) else {
+            return Ok(None);
+        };
+        if !probability.is_finite() {
+            return Ok(None);
+        }
+        Ok(Some(YesNoDecision {
+            yes: *probability >= 0.5,
+            probability: *probability,
+        }))
+    }
+    async fn execute_with_timeout(
+        &self,
+        parent: &call::Scope,
+        input: &Evaluation,
+        settings: &Settings,
+        secrets: &Secrets,
+        timeout_cap: Option<Duration>,
+    ) -> Result<EvaluationResult, Error> {
         secrets.validate().map_err(|_| Error::Unavailable)?;
         if let Some(header) = secrets.auth_header_conflict(settings.protocol) {
             return Err(Error::CredentialConflict(header));
         }
+        let configured_timeout = Duration::from_millis(settings.timeout_ms);
+        let timeout = timeout_cap.map_or(configured_timeout, |cap| configured_timeout.min(cap));
         let owned = call::Owned::new(parent.child().map_err(|_| Error::Denied)?);
         let scope = owned.scope();
         let result = tokio::select! {
             biased;
             _ = scope.cancellation.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(Duration::from_millis(settings.timeout_ms), self.request(&scope, &settings, &secrets, &input)) => result.unwrap_or(Err(Error::Timeout)),
+            result = tokio::time::timeout(timeout, self.request(&scope, settings, secrets, input)) => result.unwrap_or(Err(Error::Timeout)),
         };
         scope.cancellation.cancel();
         owned.finish().await.map_err(|_| Error::Settlement)?;
@@ -425,4 +525,325 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::future::BoxFuture;
+    use maka_capabilities::credentials;
+    use maka_plugin_core::storage::{self, Data, Mutation, Page, Record, Scan, StoreError};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    struct MemoryStore(Option<Value>);
+    impl storage::Store for MemoryStore {
+        fn scan(&self, _query: Scan) -> BoxFuture<'_, Result<Page, StoreError>> {
+            Box::pin(async {
+                Ok(Page {
+                    entries: Vec::new(),
+                    next_after: None,
+                })
+            })
+        }
+        fn read(&self, key: String) -> BoxFuture<'_, Result<Option<Record>, StoreError>> {
+            let value = (key == "settings").then(|| self.0.clone()).flatten();
+            Box::pin(async move {
+                Ok(value.map(|v| Record {
+                    revision: 1,
+                    data: Data::Present(v),
+                }))
+            })
+        }
+        fn batch(
+            &self,
+            _mutations: Vec<Mutation>,
+        ) -> BoxFuture<'_, Result<Vec<Record>, StoreError>> {
+            Box::pin(async { Err(StoreError::Unavailable("read-only test store".into())) })
+        }
+    }
+
+    struct MemoryCredentials(Option<String>);
+    impl credentials::Credentials for MemoryCredentials {
+        fn read(
+            &self,
+            _key: String,
+        ) -> BoxFuture<'_, Result<Option<credentials::Record>, StoreError>> {
+            let secret = self.0.clone();
+            Box::pin(async move {
+                Ok(secret.map(|secret| credentials::Record {
+                    revision: 1,
+                    secret: Some(secret),
+                }))
+            })
+        }
+        fn write(
+            &self,
+            _input: credentials::Write,
+        ) -> BoxFuture<'_, Result<credentials::WriteResult, StoreError>> {
+            Box::pin(async { Err(StoreError::Unavailable("read-only test credentials".into())) })
+        }
+    }
+
+    struct OneShotBody(Mutex<Option<Vec<u8>>>);
+    impl http::Body for OneShotBody {
+        fn next(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, http::Error>> {
+            Box::pin(async { Ok(self.0.lock().await.take()) })
+        }
+        fn cancel(&self) {}
+        fn close(&self) -> BoxFuture<'_, Result<(), http::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct FakeHttp {
+        calls: AtomicUsize,
+        delay: Duration,
+        body: Vec<u8>,
+    }
+    impl http::Client for FakeHttp {
+        fn request(
+            &self,
+            _call: call::Scope,
+            input: http::Request,
+        ) -> BoxFuture<'_, Result<http::Response, http::Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.delay;
+            let body = self.body.clone();
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(http::Response {
+                    head: http::Head {
+                        status: 200,
+                        url: input.url,
+                        headers: Vec::new(),
+                    },
+                    body: Arc::new(OneShotBody(Mutex::new(Some(body)))),
+                })
+            })
+        }
+    }
+
+    fn test_scope() -> call::Scope {
+        call::Issuer::default()
+            .issue(call::Identity::Native, Default::default())
+            .expect("test scope")
+    }
+
+    fn test_api(
+        settings: Settings,
+        api_key: Option<&str>,
+        delay: Duration,
+        body: Value,
+    ) -> (DecisionsApi, Arc<FakeHttp>) {
+        let http = Arc::new(FakeHttp {
+            calls: AtomicUsize::new(0),
+            delay,
+            body: serde_json::to_vec(&body).expect("response body"),
+        });
+        let secret = api_key.map(|key| {
+            serde_json::to_string(&Secrets {
+                api_key: Some(key.into()),
+                headers: BTreeMap::new(),
+            })
+            .expect("secret json")
+        });
+        let api = DecisionsApi {
+            settings: Repository {
+                store: Arc::new(MemoryStore(Some(
+                    serde_json::to_value(&settings).expect("settings json"),
+                ))),
+                credentials: Arc::new(MemoryCredentials(secret)),
+            },
+            http: http.clone(),
+        };
+        (api, http)
+    }
+
+    #[tokio::test]
+    async fn judge_yes_no_skips_when_disabled_or_unconfigured() {
+        let scope = test_scope();
+        let disabled = Settings {
+            enabled: false,
+            ..Settings::default()
+        };
+        let (api, http) = test_api(disabled, Some("sk-test"), Duration::ZERO, json!({}));
+        let res = api
+            .judge_yes_no(&scope, json!("hello"), "Check", "yes", "no", None)
+            .await
+            .expect("disabled skips");
+        assert_eq!(res, None);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 0);
+
+        let enabled = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
+        let (api, http) = test_api(enabled, None, Duration::ZERO, json!({}));
+        let res = api
+            .judge_yes_no(&scope, json!("hello"), "Check", "yes", "no", None)
+            .await
+            .expect("missing credential skips");
+        assert_eq!(res, None);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn judge_yes_no_supports_all_protocols() {
+        let scope = test_scope();
+
+        let jev_settings = Settings {
+            protocol: Protocol::Jev,
+            enabled: true,
+            ..Settings::default()
+        };
+        let (api, http) = test_api(
+            jev_settings,
+            Some("sk-jev"),
+            Duration::ZERO,
+            json!({
+                "model": "jev-latest",
+                "answers": { "yes": { "type": "noul", "noul": 0.91 } },
+                "usage": { "input_tokens": 10, "output_tokens": 2 }
+            }),
+        );
+        let verdict = api
+            .judge_yes_no(&scope, json!("evidence"), "Is true?", "yes", "no", None)
+            .await
+            .expect("jev verdict")
+            .expect("some verdict");
+        assert!(verdict.yes);
+        assert!((verdict.probability - 0.91).abs() < 1e-6);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+
+        let openai_settings = Settings {
+            protocol: Protocol::OpenAiDecisions,
+            enabled: true,
+            url: "https://api.openai.com/v1/decisions".into(),
+            model: "gpt-4.1-mini".into(),
+            timeout_ms: 8000,
+        };
+        let (api, _) = test_api(
+            openai_settings,
+            Some("sk-openai"),
+            Duration::ZERO,
+            json!({
+                "model": "gpt-4.1-mini",
+                "answers": [{ "type": "predicate", "name": "yes", "probability": 0.12 }],
+                "usage": { "input_tokens": 10, "output_tokens": 2 }
+            }),
+        );
+        let verdict = api
+            .judge_yes_no(&scope, json!("evidence"), "Is true?", "yes", "no", None)
+            .await
+            .expect("openai verdict")
+            .expect("some verdict");
+        assert!(!verdict.yes);
+        assert!((verdict.probability - 0.12).abs() < 1e-6);
+
+        let gemini_settings = Settings {
+            protocol: Protocol::GeminiDecisions,
+            enabled: true,
+            url: "https://generativelanguage.googleapis.com/v1beta/decisions".into(),
+            model: "gemini-2.5-flash".into(),
+            timeout_ms: 8000,
+        };
+        let (api, _) = test_api(
+            gemini_settings,
+            Some("sk-gemini"),
+            Duration::ZERO,
+            json!({
+                "model": "gemini-2.5-flash",
+                "answers": { "yes": { "type": "noul", "noul": 0.84, "confidence": 0.9 } },
+                "usage": { "total_input_tokens": 10, "total_output_tokens": 2 }
+            }),
+        );
+        let verdict = api
+            .judge_yes_no(&scope, json!("evidence"), "Is true?", "yes", "no", None)
+            .await
+            .expect("gemini verdict")
+            .expect("some verdict");
+        assert!(verdict.yes);
+    }
+
+    #[tokio::test]
+    async fn judge_yes_no_enforces_short_timeout_cap() {
+        let scope = test_scope();
+        let settings = Settings {
+            protocol: Protocol::Jev,
+            enabled: true,
+            timeout_ms: 8000,
+            ..Settings::default()
+        };
+        let (api, _) = test_api(
+            settings,
+            Some("sk-jev"),
+            Duration::from_millis(250),
+            json!({
+                "model": "jev-latest",
+                "answers": { "yes": { "type": "noul", "noul": 0.9 } },
+                "usage": { "input_tokens": 10, "output_tokens": 2 }
+            }),
+        );
+        let err = api
+            .judge_yes_no(
+                &scope,
+                json!("evidence"),
+                "Is true?",
+                "yes",
+                "no",
+                Some(Duration::from_millis(40)),
+            )
+            .await
+            .expect_err("must time out under cap");
+        assert!(matches!(err, Error::Timeout));
+    }
+
+    #[tokio::test]
+    async fn configured_permission_predicate_behavior_is_unchanged() {
+        let scope = test_scope();
+        let settings = Settings {
+            protocol: Protocol::Jev,
+            enabled: true,
+            ..Settings::default()
+        };
+        let (api, _) = test_api(
+            settings.clone(),
+            Some("sk-jev"),
+            Duration::ZERO,
+            json!({
+                "model": "jev-latest",
+                "answers": { "confirm": { "type": "noul", "noul": 0.96 } },
+                "usage": { "input_tokens": 12, "output_tokens": 3 }
+            }),
+        );
+        let eval = Evaluation {
+            input: json!({
+                "action": "click",
+                "controlRole": "button",
+                "controlSemantics": "Delete account"
+            }),
+            questions: BTreeMap::from([(
+                "confirm".into(),
+                Question::Predicate {
+                    instructions: Value::String("Needs confirmation?".into()),
+                    criteria: Some(BTreeMap::from([
+                        ("true".into(), Value::String("destructive".into())),
+                        ("false".into(), Value::String("navigation".into())),
+                    ])),
+                },
+            )]),
+        };
+        let res = api
+            .configured(&scope, eval, settings)
+            .await
+            .expect("permission eval");
+        assert!(matches!(
+            res.answers.get("confirm"),
+            Some(Answer::Predicate { probability }) if (*probability - 0.96).abs() < 1e-6
+        ));
+    }
 }

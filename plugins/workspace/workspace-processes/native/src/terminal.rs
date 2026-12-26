@@ -35,7 +35,7 @@ use maka_host_runtime::{
     application::{Context, Handler, HandlerError, HandlerResult, HandlerValue},
     shell::ShellError,
 };
-use maka_plugin_core::shell_run::ShellObservation;
+use maka_plugin_core::shell_run::{ShellObservation, ShellVisibility};
 use maka_workspace_api::terminal::*;
 use serde_json::Value;
 use std::sync::Arc;
@@ -218,7 +218,8 @@ impl Processes {
         self.terminal_session(&target.session_id, false, context)
             .await?;
         let id = self.terminal_id(target)?;
-        if let Some(Ok(live)) = self
+        let is_agent = context.native_context::<NativeCallContext>().is_some();
+        let observation: ShellObservation = if let Some(Ok(live)) = self
             .resources
             .get(&target.session_id, id)
             .and_then(|handle| handle.latest())
@@ -226,23 +227,38 @@ impl Processes {
         {
             // The worker owns active mutations and already carries its committed
             // row. Avoid decoding a full durable display for each live preview.
-            return Ok((*live).clone());
+            (*live).clone()
+        } else {
+            let record = self
+                .terminal_store(&target.session_id, context)
+                .await?
+                .read_shell_run(&target.session_id, id)
+                .await
+                .map_err(persistence)?
+                .ok_or_else(|| {
+                    failed("Terminal resource not found in this Session and provider")
+                })?;
+            if let Some(update) = self
+                .resources
+                .get(&target.session_id, id)
+                .and_then(|handle| handle.latest())
+            {
+                super::control::prefer_live(record, update)?
+            } else {
+                record.into()
+            }
+        };
+        if is_agent && observation.record.visibility != ShellVisibility::Model {
+            return Err(failed(
+                "Terminal resource not found in this Session and provider",
+            ));
         }
-        let record = self
-            .terminal_store(&target.session_id, context)
-            .await?
-            .read_shell_run(&target.session_id, id)
-            .await
-            .map_err(persistence)?
-            .ok_or_else(|| failed("Terminal resource not found in this Session and provider"))?;
-        if let Some(update) = self
-            .resources
-            .get(&target.session_id, id)
-            .and_then(|handle| handle.latest())
-        {
-            return super::control::prefer_live(record, update);
+        if !matches_human_only(observation.record.visibility, target.human_only) {
+            return Err(failed(
+                "Terminal resource not found in this visibility scope",
+            ));
         }
-        Ok(record.into())
+        Ok(observation)
     }
     fn terminal_id<'a>(&self, target: &'a Target) -> Result<&'a str, ToolError> {
         parse_ref(&target.reference)
@@ -264,8 +280,15 @@ impl Processes {
         loop {
             self.terminal_session(&input.session_id, false, context)
                 .await?;
+            let is_agent = context.native_context::<NativeCallContext>().is_some();
+            let visibility_filter = required_visibility_for_list(is_agent, input.human_only);
             let page = store
-                .query_shell_catalog(&input.session_id, &self.prefix, input.offset)
+                .query_shell_catalog(
+                    &input.session_id,
+                    &self.prefix,
+                    input.offset,
+                    visibility_filter,
+                )
                 .await
                 .map_err(persistence)?;
             let revision = page.revision.clone();
@@ -378,4 +401,251 @@ pub(super) fn completed(
     value: impl serde::Serialize,
 ) -> Result<Value, maka_agent_facts::tools::ToolError> {
     serde_json::to_value(Outcome::Completed { value }).map_err(persistence)
+}
+
+pub(super) fn required_visibility_for_list(
+    is_agent: bool,
+    human_only: Option<bool>,
+) -> Option<ShellVisibility> {
+    if is_agent {
+        return Some(ShellVisibility::Model);
+    }
+    match human_only {
+        Some(true) => Some(ShellVisibility::User),
+        Some(false) => Some(ShellVisibility::Model),
+        None => None,
+    }
+}
+
+pub(super) fn matches_human_only(visibility: ShellVisibility, human_only: Option<bool>) -> bool {
+    match human_only {
+        Some(true) => visibility == ShellVisibility::User,
+        Some(false) => visibility == ShellVisibility::Model,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod visibility_filter_tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_plugin_core::shell_run::{ShellOutput, ShellPermissions, ShellRun, ShellState};
+    use maka_plugin_core::terminal::{TerminalSize, display::Display};
+    use maka_sandbox::{
+        Sandbox,
+        workspace::{BindingStamp, PermissionBasis},
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_pty(
+        session_id: &str,
+        id: &str,
+        visibility: ShellVisibility,
+        basis: PermissionBasis,
+        cwd: &str,
+    ) -> ShellRun {
+        let size = TerminalSize::new(80, 24).expect("terminal size");
+        ShellRun {
+            id: id.to_owned(),
+            session_id: session_id.to_owned(),
+            source_work_id: None,
+            correlation: serde_json::json!({ "operationId": "op-test" }),
+            visibility,
+            permissions: ShellPermissions {
+                basis,
+                sandbox: Sandbox::Disabled,
+            },
+            cwd: cwd.to_owned(),
+            command: "/bin/zsh".to_owned(),
+            started_at: 1,
+            updated_at: 1,
+            timeout_ms: None,
+            revision: 1,
+            state: ShellState::Starting,
+            output: ShellOutput::Pty {
+                screen: Arc::new(Display::new(size)),
+            },
+        }
+    }
+
+    #[test]
+    fn matches_human_only_segregates_user_and_model_visibilities() {
+        assert!(matches_human_only(ShellVisibility::User, Some(true)));
+        assert!(!matches_human_only(ShellVisibility::Model, Some(true)));
+        assert!(matches_human_only(ShellVisibility::Model, Some(false)));
+        assert!(!matches_human_only(ShellVisibility::User, Some(false)));
+        assert!(matches_human_only(ShellVisibility::User, None));
+        assert!(matches_human_only(ShellVisibility::Model, None));
+
+        assert_eq!(
+            required_visibility_for_list(true, None),
+            Some(ShellVisibility::Model)
+        );
+        assert_eq!(
+            required_visibility_for_list(true, Some(true)),
+            Some(ShellVisibility::Model)
+        );
+        assert_eq!(
+            required_visibility_for_list(false, Some(true)),
+            Some(ShellVisibility::User)
+        );
+        assert_eq!(
+            required_visibility_for_list(false, Some(false)),
+            Some(ShellVisibility::Model)
+        );
+        assert_eq!(required_visibility_for_list(false, None), None);
+    }
+
+    #[tokio::test]
+    async fn agent_terminal_list_total_and_revision_exclude_hidden_user_terminals() {
+        let root_dir =
+            TempDir(std::env::temp_dir().join(format!("maka-term-list-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&root_dir.0).expect("temp root dir");
+        let namespaces = RootNamespaces::for_current_account().expect("root namespaces");
+        let owner = Arc::new(RootOwner::create(&root_dir.0, &namespaces).expect("open test root"));
+        let store = Arc::new(
+            RootStore::open(owner, ROOT_MIGRATIONS)
+                .await
+                .expect("open test root store"),
+        );
+        let cwd = root_dir.0.to_string_lossy().into_owned();
+        let binding = store
+            .attach_workspace("test-scope", &serde_json::json!({ "path": cwd }))
+            .await
+            .expect("attach workspace");
+        let basis = PermissionBasis {
+            boundary_revision: 0,
+            binding: BindingStamp {
+                id: binding.id,
+                permission_epoch: binding.permission_epoch_at_attach,
+            },
+        };
+        let session_id = "sess-terminal-list-sidechannel";
+        let session_store = store
+            .create_session(
+                session_id,
+                "fp-test",
+                &serde_json::json!({ "workspace": binding, "boundary_revision": 0 }),
+                1,
+            )
+            .await
+            .expect("create session");
+        let prefix = "proc_";
+
+        session_store
+            .create_shell_run(sample_pty(
+                session_id,
+                "proc_model-1",
+                ShellVisibility::Model,
+                basis,
+                &cwd,
+            ))
+            .await
+            .expect("persist model pty");
+
+        let baseline_agent = session_store
+            .query_shell_catalog(
+                session_id,
+                prefix,
+                0,
+                required_visibility_for_list(true, None),
+            )
+            .await
+            .expect("baseline agent catalog");
+        assert_eq!(baseline_agent.total, 1);
+        assert_eq!(baseline_agent.resources.len(), 1);
+        assert_eq!(baseline_agent.next_offset, None);
+
+        session_store
+            .create_shell_run(sample_pty(
+                session_id,
+                "proc_user-1",
+                ShellVisibility::User,
+                basis,
+                &cwd,
+            ))
+            .await
+            .expect("persist user pty 1");
+        session_store
+            .create_shell_run(sample_pty(
+                session_id,
+                "proc_user-2",
+                ShellVisibility::User,
+                basis,
+                &cwd,
+            ))
+            .await
+            .expect("persist user pty 2");
+
+        for requested_human_only in [None, Some(true), Some(false)] {
+            let agent_page = session_store
+                .query_shell_catalog(
+                    session_id,
+                    prefix,
+                    0,
+                    required_visibility_for_list(true, requested_human_only),
+                )
+                .await
+                .expect("agent catalog after user ptys");
+            assert_eq!(agent_page.total, 1);
+            assert_eq!(agent_page.resources.len(), 1);
+            assert_eq!(agent_page.resources[0].id, "proc_model-1");
+            assert_eq!(agent_page.next_offset, None);
+            assert_eq!(agent_page.revision, baseline_agent.revision);
+        }
+
+        let ui_human = session_store
+            .query_shell_catalog(
+                session_id,
+                prefix,
+                0,
+                required_visibility_for_list(false, Some(true)),
+            )
+            .await
+            .expect("ui human catalog");
+        assert_eq!(ui_human.total, 2);
+        assert_eq!(ui_human.resources.len(), 2);
+        assert!(
+            ui_human
+                .resources
+                .iter()
+                .all(|r| r.visibility == ShellVisibility::User)
+        );
+
+        let ui_workspace = session_store
+            .query_shell_catalog(
+                session_id,
+                prefix,
+                0,
+                required_visibility_for_list(false, Some(false)),
+            )
+            .await
+            .expect("ui workspace catalog");
+        assert_eq!(ui_workspace.total, 1);
+        assert_eq!(ui_workspace.resources.len(), 1);
+        assert_eq!(ui_workspace.resources[0].id, "proc_model-1");
+
+        let ui_all = session_store
+            .query_shell_catalog(
+                session_id,
+                prefix,
+                0,
+                required_visibility_for_list(false, None),
+            )
+            .await
+            .expect("ui unfiltered catalog");
+        assert_eq!(ui_all.total, 3);
+        assert_eq!(ui_all.resources.len(), 3);
+    }
 }

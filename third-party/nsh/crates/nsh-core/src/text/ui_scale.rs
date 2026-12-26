@@ -227,6 +227,10 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         self.inner.draws_colors_from_text()
     }
 
+    fn shapes_across_paint_spans(&self) -> bool {
+        self.inner.shapes_across_paint_spans()
+    }
+
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
         match self.scaled() {
             Some(s) => self.inner.layout(prepared, size * s),
@@ -279,6 +283,13 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
         self.inner.register_font(data)
+    }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        self.inner.register_font_file(resolve)
     }
 }
 

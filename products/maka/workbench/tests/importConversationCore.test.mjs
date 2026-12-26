@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  describeImportPreviewFailure,
   encodeImportSettingsPage,
   formatImportBytes,
   formatImportToolPreview,
@@ -142,6 +143,7 @@ test('probeDefaultImportSources registers existing tools and rolls back OpenCode
     '/Users/test/.claude',
     '/Users/test/.local/share/opencode',
     '/Users/test/.gemini/antigravity',
+    '/Users/test/.dsh',
   ]);
   const client = {
     async importDirectories(input) {
@@ -190,8 +192,10 @@ test('probeDefaultImportSources registers existing tools and rolls back OpenCode
   const result = await probeDefaultImportSources(client, 0, () => true);
   assert.deepEqual(
     result.sources.map((s) => s.location.kind),
-    ['claude_code', 'antigravity'],
+    ['claude_code', 'antigravity', 'deepseek_harness'],
   );
+  assert.equal(result.sources.at(-1).name, 'DeepSeek Harness');
+  assert.equal(result.sources.at(-1).location.path, '/Users/test/.dsh');
   assert.equal(formatImportBytes(512), '512 B');
   assert.equal(formatImportBytes(15360), '15 KB');
 });
@@ -368,6 +372,7 @@ test('encodeImportSettingsPage and parseImportSettingsPage round-trip targets sa
 
   assert.equal(parseImportSettingsPage('storage'), null);
   assert.deepEqual(parseImportSettingsPage('imports#not-valid-json'), {});
+  assert.equal(importToolDefaultPathHint(importToolSpec('deepseek_harness')), '~/.dsh');
   assert.equal(importToolDefaultPathHint(importToolSpec('antigravity')), '~/.gemini/antigravity');
   assert.equal(importToolDefaultPathHint(importToolSpec('open_code')), '~/.local/share/opencode');
 });
@@ -435,6 +440,7 @@ test('probeDefaultImportSources incrementally discovers newly supported tools wi
   assert.deepEqual(probedPaths, [
     '/Users/test/.local/share/opencode',
     '/Users/test/.gemini/antigravity',
+    '/Users/test/.dsh',
   ]);
 
   const parsed = parseProbedImportTools(
@@ -512,7 +518,7 @@ test('probeDefaultImportSources discovers Claude Desktop alongside existing Clau
   // Existing users who already probed all previous tools still discover Claude Desktop once.
   const result = await probeDefaultImportSources(client, revision, () => true, {
     existingSources: saved,
-    skipTools: new Set(['claude_code', 'codex', 'open_code', 'antigravity']),
+    skipTools: new Set(['claude_code', 'codex', 'open_code', 'antigravity', 'deepseek_harness']),
   });
   assert.equal(result.probed, true);
   assert.equal(result.sources.length, 2);
@@ -624,7 +630,7 @@ test('probeDefaultImportSources discovers Windows MSIX Claude Desktop package pa
 
   const result = await probeDefaultImportSources(client, revision, () => true, {
     existingSources: saved,
-    skipTools: new Set(['claude_code', 'codex', 'open_code', 'antigravity']),
+    skipTools: new Set(['claude_code', 'codex', 'open_code', 'antigravity', 'deepseek_harness']),
   });
   assert.equal(result.probed, true);
   assert.equal(result.sources.length, 2);
@@ -638,4 +644,35 @@ test('probeDefaultImportSources discovers Windows MSIX Claude Desktop package pa
     msixPath,
   ]);
   assert.equal(inferImportProbeId(result.sources[1]), 'claude_desktop');
+});
+
+test('describeImportPreviewFailure distinguishes invalid, unavailable, and detail text', () => {
+  assert.deepEqual(
+    describeImportPreviewFailure({
+      kind: 'invalid',
+      detail: '  Invalid JSONL record at line 752  ',
+    }),
+    {
+      key: 'This conversation format is not supported or the file is damaged.',
+      detail: 'Invalid JSONL record at line 752',
+    },
+  );
+  assert.deepEqual(
+    describeImportPreviewFailure({
+      kind: 'unavailable',
+      detail: 'Source file was not found',
+    }),
+    {
+      key: 'This conversation source is currently unavailable.',
+      detail: 'Source file was not found',
+    },
+  );
+  assert.deepEqual(describeImportPreviewFailure({ kind: 'invalid' }), {
+    key: 'This conversation format is not supported or the file is damaged.',
+    detail: '',
+  });
+  assert.deepEqual(describeImportPreviewFailure({ kind: 'unexpected' }), {
+    key: 'Could not load conversation preview.',
+    detail: '',
+  });
 });

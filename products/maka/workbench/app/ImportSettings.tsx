@@ -29,7 +29,8 @@ import {
   windowSize,
   type InputRef,
 } from 'nsh';
-import { Input, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentImportPreviewItem } from '../../../../packages/plugin-sdk/src/index.js';
 import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
@@ -937,11 +938,28 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
               when={currentPreview()}
               else={
                 <View
-                  style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}
+                  style={{
+                    flex: 1,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: 24,
+                    gap: 6,
+                  }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.danger }}>
+                  <Text style={{ ...captionTextStyle, color: C.danger, textAlign: 'center' }}>
                     {owner.previewError() || tr('Could not load conversation preview.')}
                   </Text>
+                  <If when={Boolean(owner.previewErrorDetail())}>
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        color: C.muted,
+                        textAlign: 'center',
+                      }}
+                    >
+                      {owner.previewErrorDetail()}
+                    </Text>
+                  </If>
                 </View>
               }
             >
@@ -1027,7 +1045,15 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     )}
                   />
                 </If>
-                <If when={owner.changedNotice()}>
+                <If when={currentPreview()!.attachmentsUnavailable}>
+                  <InlineCallout
+                    tone="warning"
+                    message={tr(
+                      'An attachment is missing or damaged. Restore it in the source folder and reopen this preview to import.',
+                    )}
+                  />
+                </If>
+                <If when={owner.changedNotice() && !currentPreview()!.attachmentsUnavailable}>
                   <InlineCallout
                     tone="warning"
                     message={tr(
@@ -1038,8 +1064,15 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                 <If when={Boolean(owner.previewError())}>
                   <InlineCallout
                     tone="danger"
-                    message={owner.previewError()}
-                    onDismiss={() => owner.previewError.set('')}
+                    message={
+                      owner.previewErrorDetail()
+                        ? owner.previewError() + ' (' + owner.previewErrorDetail() + ')'
+                        : owner.previewError()
+                    }
+                    onDismiss={() => {
+                      owner.previewError.set('');
+                      owner.previewErrorDetail.set('');
+                    }}
                   />
                 </If>
                 <If when={Boolean(owner.actionError())}>
@@ -1158,12 +1191,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       <ActionButton
                         label={owner.importing() ? tr('Importing…') : tr('Import & Open')}
                         tone="primary"
-                        disabled={
-                          owner.actionBusy() ||
-                          owner.loadingPreview() ||
-                          !currentPreview() ||
-                          !owner.targetWorkspacePath()
-                        }
+                        disabled={!owner.canImportCopy()}
                         onPress={() => void owner.runImportCopy()}
                       />
                     }
@@ -1171,12 +1199,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     <ActionButton
                       label={owner.importing() ? tr('Importing…') : tr('Import new copy')}
                       tone="quiet"
-                      disabled={
-                        owner.actionBusy() ||
-                        owner.loadingPreview() ||
-                        !currentPreview() ||
-                        !owner.targetWorkspacePath()
-                      }
+                      disabled={!owner.canImportCopy()}
                       onPress={() => void owner.runImportCopy()}
                     />
                     <ActionButton
@@ -1430,7 +1453,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       }}
                     >
                       {tr(
-                        'Choose a Claude Code, Codex, OpenCode, or Antigravity folder to browse and import conversations.',
+                        'Choose a Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity folder to browse and import conversations.',
                       )}
                     </Text>
                     {renderAddToolButtons()}

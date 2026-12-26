@@ -60,7 +60,7 @@ export function DragAndDropDemo() {
     paddingHorizontal: 10,
     height: 36,
     borderRadius: radius.inset,
-    backgroundColor: selected() === id ? alpha(colors.accent, 0.16) : colors.raised,
+    backgroundColor: selected() === id ? alpha(colors.text, 0.08) : colors.raised,
   });
 
   function BotRow(props: { id: string }) {

@@ -323,6 +323,12 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
     };
     assert_eq!(checked.icon, None);
     assert_eq!(icons(&checked.menu), ["https://cdn.example.com/a.png"]);
+    let Prop::ContextMenu(Some(checked)) =
+        c.check_prop(0, Prop::ContextMenu(Some(items().to_vec())))
+    else {
+        unreachable!()
+    };
+    assert_eq!(icons(&checked), ["https://cdn.example.com/a.png"]);
     // Without capabilities every icon loads as written.
     c.set_access(Arc::default());
     let mut menu = DesktopCommand::SetMenu(Some(items()));
@@ -331,6 +337,48 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
         unreachable!()
     };
     assert_eq!(icons(checked).len(), 3);
+}
+
+/// A notification's icon loads what the check granted too; one refused
+/// leaves the notification without it.
+#[test]
+fn a_notification_icon_loads_what_the_check_granted() {
+    use crate::notifications::Notification;
+    let shown = |c: &mut Core<FakeEngine>, uri: &str| {
+        let mut notification = Notification::new("a", "T", "B").icon(uri.to_owned());
+        c.resolve_notification_icon(&mut notification);
+        assert_eq!(notification.title, "T");
+        notification.icon.map(|i| i.uri.to_string())
+    };
+    let (granted, refused) = (
+        "https://cdn.example.com/a.png",
+        "https://evil.example/a.png",
+    );
+    let mut c = core();
+    assert_eq!(shown(&mut c, refused).as_deref(), Some(refused));
+    c.set_access(Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(
+            &serde_json::json!({ "network": { "hosts": ["cdn.example.com"] } }),
+        )
+        .unwrap(),
+        granted: None,
+    }));
+    assert_eq!(shown(&mut c, granted).as_deref(), Some(granted));
+    assert_eq!(shown(&mut c, refused), None);
+    // An asset in several densities loads the one for the screen.
+    c.set_environment(crate::element::Environment {
+        pixel_ratio: 2.0,
+        ..Default::default()
+    });
+    let mut notification = Notification::new("a", "T", "").icon(crate::element::ImageAsset {
+        url: "asset:/ada.png",
+        size: Size::new(px(8.0), px(8.0)),
+        scales: &[1.0, 2.0],
+    });
+    c.resolve_notification_icon(&mut notification);
+    let icon = notification.icon.expect("an icon");
+    assert_eq!(&*icon.uri, "asset:/ada@2x.png");
+    assert!(icon.scales.is_empty());
 }
 
 #[test]
@@ -867,9 +915,10 @@ fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
 }
 
 #[test]
-fn closing_overlay_keeps_its_origin_until_reopened() {
-    use crate::{OverlayProp, overlay::OverlayAnchor};
+fn closing_anchored_overlay_keeps_its_side_while_resizing_until_reopened() {
     use StyleValue::Number;
+
+    use crate::{OverlayProp, overlay::OverlayAnchor};
 
     let mut c = core();
     c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
@@ -881,16 +930,18 @@ fn closing_overlay_keeps_its_origin_until_reopened() {
         2,
         &[("width", Number(120.0)), ("height", Number(100.0))],
     );
-    let anchor = |y| {
-        overlay_prop(
+    apply(
+        &mut c,
+        vec![overlay_prop(
             2,
-            OverlayProp::Anchor(OverlayAnchor::Point(point(px(160.0), px(y)))),
-        )
-    };
-    apply(&mut c, vec![anchor(440.0)]);
+            OverlayProp::Anchor(OverlayAnchor::Point(point(px(160.0), px(440.0)))),
+        )],
+    );
     let batch = c.commit().unwrap();
+    // Default placement is Bottom, flipped to Top because 100pt does not fit below y=440.
     assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
 
+    // Shrinking while closing stays on Top anchored at y=440 instead of flipping below.
     apply(
         &mut c,
         vec![
@@ -899,17 +950,139 @@ fn closing_overlay_keeps_its_origin_until_reopened() {
         ],
     );
     let batch = c.commit().unwrap();
-    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 20.0)));
-    assert!(batch.items.iter().any(|item| matches!(
-        item, MountItem::ViewProps { id: 2, props } if props.overlay_closing
-    )));
-    apply(&mut c, vec![anchor(40.0)]);
-    c.commit();
-    assert_eq!(c.measure(2).unwrap().page, point(px(100.0), px(340.0)));
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 420.0, 120.0, 20.0)));
 
-    apply(&mut c, vec![overlay_prop(2, OverlayProp::Closing(false))]);
+    // Growing while closing expands upward above y=440 rather than covering the trigger.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[("width", Number(120.0)), ("height", Number(200.0))],
+        )],
+    );
     let batch = c.commit().unwrap();
-    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 40.0, 120.0, 20.0)));
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 240.0, 120.0, 200.0)));
+
+    // Reopening lets placement choose sides normally again.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(false)),
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 440.0, 120.0, 20.0)));
+}
+
+#[test]
+fn closing_anchored_overlay_keeps_last_anchor_when_trigger_is_removed() {
+    use StyleValue::Number;
+
+    use crate::{OverlayProp, overlay::OverlayAnchor};
+
+    let mut c = core();
+    c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("position", StyleValue::Str("absolute")),
+            ("left", Number(120.0)),
+            ("top", Number(440.0)),
+            ("width", Number(80.0)),
+            ("height", Number(20.0)),
+        ],
+    );
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(120.0)), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(2, OverlayProp::Anchor(OverlayAnchor::Node(3)))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 3,
+            },
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 420.0, 120.0, 20.0)));
+}
+
+#[test]
+fn closing_unanchored_overlay_keeps_following_its_insets_and_size() {
+    use StyleValue::Number;
+
+    use crate::OverlayProp;
+
+    let mut c = core();
+    c.set_viewport(Size::new(px(320.0), px(480.0)));
+    add(
+        &mut c,
+        2,
+        Tag::Overlay,
+        ROOT_ID,
+        &[
+            ("left", Number(0.0)),
+            ("right", Number(0.0)),
+            ("bottom", Number(200.0)),
+        ],
+    );
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(320.0)), ("height", Number(100.0))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 180.0, 320.0, 100.0)));
+
+    // Docked panel with bottom: 200 -> 0 (keyboard leaving) while closing.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            style_op(
+                2,
+                &[
+                    ("left", Number(0.0)),
+                    ("right", Number(0.0)),
+                    ("bottom", Number(0.0)),
+                ],
+            ),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 380.0, 320.0, 100.0)));
+
+    // Docked panel at bottom: 0 whose content shrinks 100 -> 60 stays on the bottom edge.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[("width", Number(320.0)), ("height", Number(60.0))],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 420.0, 320.0, 60.0)));
 }
 
 #[test]
@@ -2409,7 +2582,8 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
     wait(&mut c, 1);
     assert!(tooltip_shown(&c, 2));
     // The pointer comes to a tool inside another whose tooltip it shows
-    // (it left none): at once.
+    // (it left none): at once, and the outer one's gives way to it (only
+    // the innermost hovered tooltip shows).
     let inner = 20;
     add(
         &mut c,
@@ -2426,7 +2600,230 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
         tooltip_shown(&c, inner),
         "while one the pointer showed is up"
     );
-    assert!(tooltip_shown(&c, 2));
+    assert!(!tooltip_shown(&c, 2), "the innermost alone shows");
+}
+
+/// A row with a tooltip and an item in it with its own: only the innermost
+/// shows. The row's waits while the pointer is on the item, and comes back
+/// when the pointer returns to the row.
+#[test]
+fn only_the_innermost_tooltip_shows() {
+    use StyleValue::Number;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core_on(crate::platform::Os::Linux);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("marginTop", Number(100.0)),
+            ("width", Number(300.0)),
+            ("height", Number(40.0)),
+        ],
+    );
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(80.0)), ("height", Number(40.0))],
+    );
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        4,
+        &[("width", Number(20.0)), ("height", Number(20.0))],
+    );
+    // One at a time: the core's own ids for a tooltip's overlay come per commit.
+    give_tooltip(&mut c, 2, 10, "The row");
+    c.commit();
+    give_tooltip(&mut c, 4, 14, "The tab");
+    c.commit();
+    give_tooltip(&mut c, 6, 18, "The close");
+    c.commit();
+    assert_eq!(c.overlay_state.tooltips.len(), 3);
+    let rest = |c: &mut Core<FakeEngine>| {
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(600));
+        c.run_component_tasks();
+        c.commit()
+    };
+    // Which tooltip is up: its hint overlay's own state (the element's `tooltip`, `CoreTooltip`).
+    let shown = |c: &Core<FakeEngine>| -> Vec<String> {
+        [(2, "The row"), (4, "The tab"), (6, "The close")]
+            .iter()
+            .filter(|(on, _)| {
+                c.overlay_state
+                    .tooltips
+                    .get(on)
+                    .and_then(|t| c.key(t.overlay).ok())
+                    .and_then(|k| c.overlay(k))
+                    .is_some_and(|s| s.hint_shown())
+            })
+            .map(|(_, t)| t.to_string())
+            .collect()
+    };
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    // The pointer comes over the row, then onto the tab inside it.
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    c.component_event(4, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The tab"],
+        "the tab's alone, never the row's with it"
+    );
+    // Back onto the row (the tab left; the row never did): the row's comes once the pointer rests.
+    c.component_event(4, EventKind::MouseLeave, &mouse);
+    rest(&mut c);
+    assert_eq!(shown(&c), ["The row"]);
+    // Leaving the row hides its tooltip.
+    c.component_event(2, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(shown(&c).is_empty());
+    // Out-of-order MouseEnter across three levels (4, then 2, then 6):
+    // hovered_anchors records [4, 2, 6], yet leaving 6 must still return to
+    // the topological innermost ancestor (4), then leaving 4 returns to 2.
+    c.component_event(4, EventKind::MouseEnter, &mouse);
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The tab"],
+        "outer MouseEnter does not show over an already-hovered inner tooltip"
+    );
+    c.component_event(6, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The close"],
+        "innermost child wins over both outer ancestors"
+    );
+    c.component_event(6, EventKind::MouseLeave, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The tab"],
+        "leaving the innermost returns to the middle ancestor regardless of enter order"
+    );
+    c.component_event(4, EventKind::MouseLeave, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The row"],
+        "leaving the middle ancestor returns to the outermost"
+    );
+    c.component_event(2, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(shown(&c).is_empty());
+}
+
+/// A row with a tooltip holds a view whose item has its own. The pointer
+/// rests on the item, then the view around the item hides (or goes) with
+/// the pointer where it was: the item's tooltip no longer listens to the
+/// pointer, so no leave ever comes from it, and the row's tooltip comes
+/// back as when the pointer left the item.
+#[test]
+fn a_tooltip_comes_back_when_the_hovered_item_inside_hides() {
+    use StyleValue::{Number, Str};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core_on(crate::platform::Os::MacOs);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("marginTop", Number(100.0)),
+            ("width", Number(300.0)),
+            ("height", Number(40.0)),
+        ],
+    );
+    let wrapper = [("width", Number(80.0)), ("height", Number(40.0))];
+    add(&mut c, 4, Tag::View, 2, &wrapper);
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        4,
+        &[("width", Number(20.0)), ("height", Number(20.0))],
+    );
+    give_tooltip(&mut c, 2, 10, "The row");
+    c.commit();
+    give_tooltip(&mut c, 6, 18, "The item");
+    c.commit();
+    let rest = |c: &mut Core<FakeEngine>| {
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(600));
+        c.run_component_tasks();
+        c.commit()
+    };
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    // The pointer comes over the row and rests on the item.
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    c.component_event(6, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert!(tooltip_shown(&c, 6));
+    assert!(!tooltip_shown(&c, 2));
+    // The view around the item hides, the pointer still on the row.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[
+                ("width", Number(80.0)),
+                ("height", Number(40.0)),
+                ("display", Str("none")),
+            ],
+        )],
+    );
+    c.commit();
+    assert!(!tooltip_shown(&c, 6), "hidden with its item");
+    assert!(
+        hint_watched(&c, &[6]).is_empty(),
+        "a hidden item hears no pointer"
+    );
+    // The leave the platform no longer sends for it changes nothing.
+    c.component_event(6, EventKind::MouseLeave, &mouse);
+    rest(&mut c);
+    assert!(
+        tooltip_shown(&c, 2),
+        "the row's comes back once the pointer rests"
+    );
+    // Leaving the row hides it.
+    c.component_event(2, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(!tooltip_shown(&c, 2));
+    // Shown again: the item's gives way to nothing stale, and the row's
+    // gives way to it.
+    apply(&mut c, vec![style_op(4, &wrapper)]);
+    c.commit();
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    c.component_event(6, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert!(tooltip_shown(&c, 6));
+    assert!(!tooltip_shown(&c, 2));
+    // The view around the item goes with the pointer on it: the same.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+            Op::Release { id: 6 },
+        ],
+    );
+    c.commit();
+    rest(&mut c);
+    assert!(
+        tooltip_shown(&c, 2),
+        "the row's comes back after its item went"
+    );
+    assert_eq!(c.overlay_state.hovered_anchors.len(), 1);
 }
 
 #[test]
@@ -3930,4 +4327,379 @@ fn overlay_walk_skips_a_released_child_still_listed() {
     c.queue_overlays_in(overlay, true);
     c.queue_overlays_in(c.key(2).unwrap(), true);
     c.sync_overlays();
+}
+
+/// [`FakeEngine`] that keeps a text to its line limit.
+#[derive(Default)]
+struct ClampingEngine;
+
+impl TextEngine for ClampingEngine {
+    /// The characters of each paragraph and the line limit.
+    type Prepared = (Vec<usize>, u32);
+
+    fn prepare(&self, text: &AttributedText) -> (Vec<usize>, u32) {
+        let paragraphs = text.text.split('\n').map(|p| p.chars().count());
+        (paragraphs.collect(), text.max_lines)
+    }
+
+    fn measure(&self, prepared: &(Vec<usize>, u32), max: Option<Points>) -> Size<Points> {
+        let limit = prepared.1;
+        let max = max.map(|m| m.0).filter(|m| *m > 0.0);
+        let (mut width, mut lines) = (0.0f32, 0.0);
+        for &chars in &prepared.0 {
+            let w = chars as f32 * 8.0;
+            let max = max.unwrap_or(f32::INFINITY);
+            width = width.max(w.min(max));
+            lines += (w / max).ceil().max(1.0);
+        }
+        let lines = if limit > 0 {
+            lines.min(limit as f32)
+        } else {
+            lines
+        };
+        size_pt(width, lines * 16.0)
+    }
+
+    fn layout(&self, _: &(Vec<usize>, u32), _: Size<Points>) -> TextLayout {
+        TextLayout(std::sync::Arc::new(()))
+    }
+}
+
+/// The texts `batch` shows.
+fn shown_texts(batch: Option<MountBatch>) -> Vec<String> {
+    batch
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A text of node 2, `width` wide and `class`ed, in view 6, on a desktop.
+fn clamped(class: &str, width: f32, idiom: crate::platform::Idiom) -> Core<ClampingEngine> {
+    clamped_in(class, width, idiom).0
+}
+
+/// [`clamped`], with its first batch.
+fn clamped_in(
+    class: &str,
+    width: f32,
+    idiom: crate::platform::Idiom,
+) -> (Core<ClampingEngine>, MountBatch) {
+    let mut c = Core::new(ClampingEngine, Default::default());
+    c.set_viewport(size_pt(400.0, 300.0));
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        idiom,
+        ..crate::element::Environment::default()
+    });
+    for op in [
+        Op::Create {
+            id: 6,
+            tag: Tag::View,
+        },
+        Op::Create {
+            id: 2,
+            tag: Tag::Text,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Class(format!("{class} w-[{width}px]").into()),
+        },
+        Op::CreateText {
+            id: 4,
+            text: "Quarterly report".into(),
+        },
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+        Op::Insert {
+            parent: 6,
+            child: 2,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 6,
+            before: None,
+        },
+    ] {
+        c.apply(op).unwrap();
+    }
+    let batch = c.commit().unwrap();
+    (c, batch)
+}
+
+/// The pointer comes to text 2 (or leaves it) and rests past the delay.
+fn rest_on(c: &mut Core<ClampingEngine>, clock: &crate::time::Clock, kind: EventKind) {
+    c.component_event(2, kind, &EventPayload::None);
+    c.run_component_tasks();
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+}
+
+#[test]
+fn a_cut_text_shows_all_of_itself_under_the_pointer() {
+    use crate::platform::Idiom::Desktop;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    // 16 characters of 8 points: 128 points.
+    for class in ["truncate", "line-clamp-1", "truncate text-ellipsis"] {
+        let mut c = clamped(class, 60.0, Desktop);
+        let nodes = c.overlays.len();
+        assert_eq!(
+            nodes, 0,
+            "{class}: nothing is made before the pointer comes"
+        );
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert_eq!(
+            shown_texts(c.commit()),
+            ["Quarterly report"],
+            "{class}: the bubble shows the whole text"
+        );
+        rest_on(&mut c, &clock, EventKind::MouseLeave);
+        c.commit();
+        assert!(c.overlays.is_empty(), "{class}: released");
+        // And again.
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert_eq!(shown_texts(c.commit()), ["Quarterly report"], "{class}");
+        // A press puts it away until the pointer comes again.
+        c.component_event(2, EventKind::PressDown, &EventPayload::None);
+        c.commit();
+        assert_eq!(c.overlay_state.shown, 0, "{class}");
+    }
+    // Two lines are not enough for it either; three are.
+    for (class, shows) in [("line-clamp-2", true), ("line-clamp-3", false)] {
+        let mut c = clamped(class, 60.0, Desktop);
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert_eq!(!c.overlays.is_empty(), shows, "{class}");
+    }
+}
+
+#[test]
+fn only_a_text_that_can_be_cut_hears_the_pointer_for_it() {
+    use crate::platform::Idiom::{Desktop, Terminal};
+    for (class, idiom, hears) in [
+        ("truncate", Desktop, true),
+        ("line-clamp-3", Desktop, true),
+        ("", Desktop, false),
+        ("truncate text-clip", Desktop, false),
+        ("truncate", Terminal, false),
+    ] {
+        let (mut c, batch) = clamped_in(class, 60.0, idiom);
+        let events: Vec<_> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Events { id: 2, events } => Some(*events),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), usize::from(hears), "{class}: told once");
+        for events in events {
+            assert!(events.contains(EventKind::MouseEnter), "{class}");
+            assert!(events.contains(EventKind::MouseLeave), "{class}");
+            assert!(!events.contains(EventKind::Touch), "{class}");
+        }
+        assert!(c.commit().is_none(), "{class}: nothing more to tell");
+    }
+}
+
+#[test]
+fn a_text_that_is_not_cut_shows_nothing_under_the_pointer() {
+    use crate::platform::Idiom::{Desktop, Terminal};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    for (class, width, idiom) in [
+        // It fits, with room and exactly.
+        ("truncate", 200.0, Desktop),
+        ("truncate", 128.0, Desktop),
+        // No limit; cut without an ellipsis.
+        ("", 60.0, Desktop),
+        ("line-clamp-1 text-clip", 60.0, Desktop),
+        ("truncate", 60.0, Terminal),
+    ] {
+        let mut c = clamped(class, width, idiom);
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert!(shown_texts(c.commit()).is_empty(), "{class} {width}");
+        assert!(c.overlays.is_empty(), "{class} {width}");
+    }
+}
+
+#[test]
+fn a_cut_text_with_many_children_changes_under_the_pointer() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+    let append = |c: &mut Core<ClampingEngine>, id: NodeId| {
+        for op in [
+            Op::CreateText {
+                id,
+                text: "x".into(),
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+    };
+    // Enough children for a released one to be let go of later.
+    for i in 0..40 {
+        append(&mut c, 100 + i * 2);
+    }
+    c.commit();
+    rest_on(&mut c, &clock, EventKind::MouseEnter);
+    c.commit();
+    assert_eq!(c.overlay_state.shown, 1);
+    assert_eq!(
+        c.text_content(2),
+        format!("Quarterly report{}", "x".repeat(40)),
+        "the hint is no text of it"
+    );
+    // After the hint, which is not the last child when it goes.
+    append(&mut c, 200);
+    c.commit();
+    assert!(c.overlays.is_empty());
+    c.commit();
+}
+
+#[test]
+fn the_next_cut_text_shows_at_once() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+    for op in [
+        Op::Create {
+            id: 10,
+            tag: Tag::Text,
+        },
+        Op::SetProp {
+            id: 10,
+            prop: Prop::Class("truncate w-[60px]".into()),
+        },
+        Op::CreateText {
+            id: 12,
+            text: "Another long report".into(),
+        },
+        Op::Insert {
+            parent: 10,
+            child: 12,
+            before: None,
+        },
+        Op::Insert {
+            parent: 6,
+            child: 10,
+            before: None,
+        },
+    ] {
+        c.apply(op).unwrap();
+    }
+    c.commit();
+    rest_on(&mut c, &clock, EventKind::MouseEnter);
+    assert_eq!(shown_texts(c.commit()), ["Quarterly report"]);
+    // The pointer moves on to the next row, in one turn.
+    c.component_event(2, EventKind::MouseLeave, &EventPayload::None);
+    c.component_event(10, EventKind::MouseEnter, &EventPayload::None);
+    c.run_component_tasks();
+    assert_eq!(shown_texts(c.commit()), ["Another long report"]);
+    assert_eq!(c.overlay_state.shown, 1);
+    // And stays.
+    c.commit();
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+    c.commit();
+    assert_eq!(c.overlay_state.shown, 1);
+}
+
+#[test]
+fn newlines_at_the_end_are_nothing_cut() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    for (text, cut) in [("Report\n", false), ("Quarterly report\n", true)] {
+        let mut c = clamped("line-clamp-1", 60.0, crate::platform::Idiom::Desktop);
+        c.apply(Op::SetText {
+            id: 4,
+            text: text.into(),
+        })
+        .unwrap();
+        c.commit();
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert_eq!(!c.overlays.is_empty(), cut, "{text:?}");
+    }
+}
+
+#[test]
+fn a_hint_around_a_cut_text_shows_instead_of_its_text() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    // On the text itself, and on the view it is in.
+    for owner in [2, 6] {
+        let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+        for op in [
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: owner,
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::Node(8)),
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+        c.commit();
+        assert_eq!(c.overlays.len(), 1);
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        c.commit();
+        assert_eq!(c.overlays.len(), 1, "{owner}: the app's own only");
+    }
+}
+
+#[test]
+fn a_cut_texts_hint_goes_with_what_it_showed() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let shown = || {
+        let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        c.commit();
+        assert_eq!(c.overlay_state.shown, 1);
+        c
+    };
+    // The row took another item.
+    let mut c = shown();
+    c.apply(Op::SetText {
+        id: 4,
+        text: "Another long report".into(),
+    })
+    .unwrap();
+    c.commit();
+    assert!(c.overlays.is_empty());
+    // The text went, with the pointer on it.
+    let mut c = shown();
+    c.apply(Op::Remove {
+        parent: 6,
+        child: 2,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 2 }).unwrap();
+    c.commit();
+    assert!(c.overlays.is_empty());
+    // It names nothing for screen readers: the text says it all.
+    let c = shown();
+    let key = c.key(2).unwrap();
+    assert_eq!(
+        c.nodes[key as usize]
+            .props
+            .as_ref()
+            .and_then(|p| p.accessibility.label.clone()),
+        None
+    );
 }

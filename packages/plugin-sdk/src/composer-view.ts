@@ -48,6 +48,7 @@ export type ComposerReferenceInsertResult = 'applied' | 'composing' | 'rejected'
 
 export interface ComposerFocusHandle {
   focus(): void;
+  blur?(): void;
   bindKey(key: string, action: () => void, options?: { fallback?: boolean }): () => void;
   insertReference?(token: string): Promise<ComposerReferenceInsertResult>;
   insertText?(content: string): Promise<ComposerReferenceInsertResult>;

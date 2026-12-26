@@ -30,6 +30,7 @@ import {
 import {
   DISCORD_OP,
   DiscordProtocolError,
+  buildAddReactionRequest,
   buildCreateMessageRequest,
   buildGatewayWsUrl,
   buildGetCurrentUserRequest,
@@ -37,6 +38,7 @@ import {
   buildHeartbeatPayload,
   buildIdentifyPayload,
   buildPairingGuideMessage,
+  buildRemoveOwnReactionRequest,
   buildResumePayload,
   buildTypingRequest,
   describeFatalGatewayCloseCode,
@@ -360,6 +362,14 @@ export class DiscordAccountWorker {
   private readonly lastTypingSentAt = new Map<string, number>();
   private readonly lastPairingGuideAt = new Map<string, number>();
   private readonly seenMessageIds = new Map<string, true>();
+  private readonly ackReactions = new Map<
+    number,
+    {
+      target: { channelId: string; guildId: string | null; messageId: string | null };
+      inFlight: Promise<boolean>;
+    }
+  >();
+  private readonly settledAckSequences = new Map<number, true>();
 
   private token: string | null = null;
   private parsedConfig: ParsedDiscordConfig | null = null;
@@ -417,6 +427,8 @@ export class DiscordAccountWorker {
     this.lastTypingSentAt.clear();
     this.lastPairingGuideAt.clear();
     this.seenMessageIds.clear();
+    this.ackReactions.clear();
+    this.settledAckSequences.clear();
     this.gatewaySleeps.close();
     this.outboxPollSleeps.close();
     this.outboxBackoffSleeps.close();
@@ -971,6 +983,9 @@ export class DiscordAccountWorker {
     }
 
     if (admission.outcome === 'accepted') {
+      if (admission.feedbackStage === 'accepted') {
+        this.scheduleAckReaction(admission.sequence, msg.replyTarget);
+      }
       // Wake only idle/busy poll sleeps so active 429 Retry-After or error backoffs are preserved.
       this.outboxPollSleeps.wakeAll();
       return;
@@ -1031,9 +1046,15 @@ export class DiscordAccountWorker {
         if (pulled.feedback.length > 0) {
           let maxTerminalSeq = 0;
           for (const item of pulled.feedback) {
-            if (item.stage === 'typing') {
+            if (item.stage === 'accepted') {
+              const target = parseReplyTarget(item.replyTarget);
+              if (target) {
+                this.scheduleAckReaction(item.sequence, target);
+              }
+            } else if (item.stage === 'typing') {
               await this.maybeSendTyping(item.replyTarget);
             } else if (item.stage === 'completed' || item.stage === 'failed') {
+              this.clearAckReaction(item.sequence);
               if (item.sequence > maxTerminalSeq) {
                 maxTerminalSeq = item.sequence;
               }
@@ -1073,6 +1094,75 @@ export class DiscordAccountWorker {
         });
         await this.outboxBackoffSleeps.sleep(delayMs);
       }
+    }
+  }
+
+  private scheduleAckReaction(
+    sequence: number,
+    target: { channelId: string; guildId: string | null; messageId: string | null },
+  ): void {
+    const token = this.token;
+    const config = this.parsedConfig;
+    if (!token || !config || this.stopped || this.fatalStopped) return;
+    if (
+      !target.messageId ||
+      this.settledAckSequences.has(sequence) ||
+      this.ackReactions.has(sequence)
+    ) {
+      return;
+    }
+    const req = buildAddReactionRequest(config.apiBaseUrl, token, target);
+    if (!req) return;
+    const inFlight = (async (): Promise<boolean> => {
+      try {
+        const res = await this.sendRest(req);
+        if (!res.ok) {
+          this.logAckReactionFailure('add', `discord_http_${res.status}`);
+          return false;
+        }
+        return true;
+      } catch (error) {
+        this.logAckReactionFailure(
+          'add',
+          error instanceof Error ? error.message : 'reaction_failed',
+        );
+        return false;
+      }
+    })();
+    setBoundedMap(this.ackReactions, sequence, { target, inFlight }, MAX_TRACKED_THROTTLE_KEYS);
+  }
+
+  private clearAckReaction(sequence: number): void {
+    setBoundedMap(this.settledAckSequences, sequence, true, MAX_TRACKED_THROTTLE_KEYS);
+    const entry = this.ackReactions.get(sequence);
+    if (!entry) return;
+    this.ackReactions.delete(sequence);
+    const token = this.token;
+    const config = this.parsedConfig;
+    if (!token || !config || this.stopped || this.fatalStopped) return;
+    const req = buildRemoveOwnReactionRequest(config.apiBaseUrl, token, entry.target);
+    if (!req) return;
+    void (async () => {
+      const added = await entry.inFlight;
+      if (!added || this.stopped || this.fatalStopped) return;
+      try {
+        const res = await this.sendRest(req);
+        if (!res.ok && res.status !== 404) {
+          this.logAckReactionFailure('clear', `discord_http_${res.status}`);
+        }
+      } catch (error) {
+        this.logAckReactionFailure(
+          'clear',
+          error instanceof Error ? error.message : 'reaction_failed',
+        );
+      }
+    })();
+  }
+
+  private logAckReactionFailure(action: 'add' | 'clear', rawDetail: string): void {
+    const detail = redactDiagnostic(rawDetail, this.secretsForRedaction());
+    if (typeof globalThis.console?.debug === 'function') {
+      globalThis.console.debug(`[channel-discord] ack reaction ${action} skipped: ${detail}`);
     }
   }
 

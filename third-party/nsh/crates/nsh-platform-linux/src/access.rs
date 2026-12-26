@@ -1103,6 +1103,7 @@ mod tests {
     use nsh_core::{AccessibilityState, AccessibilityValue, EventPayload};
 
     use super::*;
+    use crate::gtk_test::flush;
 
     #[test]
     fn gtk_controls_names_the_direct_rows() {
@@ -1459,30 +1460,6 @@ mod tests {
                     .unwrap()
                     .push((EventKind::Press, payload.clone()));
             })
-    }
-
-    /// Flushes the engine again until it reports idle: a flush that ends
-    /// while something is still due (a timer coming due as it ran) answers
-    /// false once and nothing more.
-    fn flush(surface: &crate::surface::Surface) {
-        let (sent, received) = std::sync::mpsc::channel();
-        let send = || {
-            let sent = sent.clone();
-            surface.control(|control| {
-                control.flush(move |done| {
-                    let _ = sent.send(done);
-                });
-            });
-        };
-        send();
-        assert!(crate::gtk_test::wait_until(|| match received.try_recv() {
-            Ok(true) => true,
-            Ok(false) => {
-                send();
-                false
-            }
-            Err(_) => false,
-        }));
     }
 
     fn with_activation(

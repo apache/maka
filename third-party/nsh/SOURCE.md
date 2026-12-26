@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `f8a22fdf3201f2e95e7190604a991b509adf8dcb` (0.10.0).
+synchronized through revision `5adbb9e2c128fef505f2336b07817e14321c70b3` (0.11.0 + 179 commits).
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -37,10 +37,19 @@ the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
 Original licenses, source, resources, tests and independent workspaces retain
 their attribution.
 
-Earlier backports (`#6306`, `#6358`, `#6812`) and the 31 upstreamed patches
-(`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`) are now part
-of the synced upstream baseline `f8a22fdf3`. Other modules remain at their
-individual recorded revisions.
+Earlier backports (`#6306`, `#6358`, `#6812`), the 31 earlier upstreamed
+patches (`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`), fixes
+superseded by upstream 0.11.0 (inline Markdown image clamping `#7214`,
+multi-digit ordered list indent `#7260`, cross-platform `blob:`/`data:` video
+playback `#7801`, iOS navigation `TopChange`, Windows WebView2 `plan_place`
+and AltGr dead-key `Translation`), and the 24 newly upstreamed patches
+(`#7924`–`#7928`, `#7932`–`#7936`, `#7939`, `#7941`–`#7950`, `#8054`, `#8055`,
+`#8060`) are now part of the synced upstream baseline `5adbb9e2c`. `quickjs-jit` and `quickjs-jit-stdlib`
+align with upstream `=0.15.3`. Android local command opcodes sit at `77`–`79`
+after upstream `73`–`76`, and `EventKind` aligns upstream `TextInput = 111`
+ahead of local `Binary = 112`, `PointerLockChange = 113`, and
+`PointerDelta = 114`. Other modules remain at their individual recorded
+revisions.
 
 ## Upstream integration
 
@@ -147,6 +156,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  Passage marks highlight continuously across `Inline::Link` (suppressing
+  the outer link underline and leaving link press intact, without reporting
+  link-only matches as prose hits) and mark `Inline::Code` pills atomically.
   `TextView.headingOffset` reports the laid-out top of a heading by block
   index without switching the document to a virtual list.
   Custom Markdown image renderers expose their own accessible

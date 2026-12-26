@@ -304,6 +304,46 @@ fn a_removed_row_goes_and_the_rows_after_it_follow() {
     assert_eq!((MADE.with(Cell::get), GONE.with(Cell::get)), (6, 6));
 }
 
+/// Rows that come, stay for an update and go again before a commit (an
+/// editor's rows in view as it grows with text set on every change): the
+/// runs that made and kept them apply without them, with no row reported
+/// kept that is not there.
+#[test]
+fn rows_made_and_kept_then_gone_before_a_commit_are_not_looked_for() {
+    for start in [vec![(0, 0)], vec![]] {
+        let (mut c, parent) = mounted(Shape::Pair, &start);
+        let nodes = children(&c, parent);
+        let mut items = start.clone();
+        // Row 1 is made; the next run keeps it and makes row 2; the last
+        // drops them both.
+        items.push((1, 0));
+        write(&mut c, &items);
+        items.push((2, 0));
+        write(&mut c, &items);
+        write(&mut c, &start);
+        let batch = c.commit().map(|batch| batch.items).unwrap_or_default();
+        assert_eq!(c.components.kept_rows_gone.get(), 0, "{start:?}");
+        assert_eq!(children(&c, parent), nodes, "{start:?}");
+        assert!(!batch.iter().any(structural), "{start:?}: {batch:?}");
+        assert_eq!(
+            (MADE.with(Cell::get), GONE.with(Cell::get)),
+            (start.len() + 2, 2),
+            "{start:?}"
+        );
+        // A row the list has again is made anew.
+        set(&mut c, &[start.clone(), vec![(1, 1)]].concat());
+        let made = start.len() + 2;
+        let mut expected = vec!["before".to_owned()];
+        expected.extend(start.iter().map(|_| "0:0:0@0".to_owned()));
+        expected.extend(start.iter().map(|_| "/0".to_owned()));
+        expected.push(format!("{made}:1:1@{}", start.len()));
+        expected.push(format!("/{made}"));
+        expected.push("after".to_owned());
+        assert_eq!(shown(&c, parent), expected, "{start:?}");
+        assert_eq!(c.components.kept_rows_gone.get(), 0, "{start:?}");
+    }
+}
+
 #[test]
 fn moved_rows_keep_their_nodes_and_follow_their_places() {
     let start: Vec<Item> = (0..5).map(|key| (key, 0)).collect();

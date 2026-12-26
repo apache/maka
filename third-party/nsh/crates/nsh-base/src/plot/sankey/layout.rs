@@ -380,8 +380,12 @@ impl Generator {
         // Scale factor between flow value and pixels. d3 lets an over-crowded
         // column produce a negative ky; clamp to zero so heights never invert.
         let mut ky = f32::INFINITY;
+        let unit = value_unit(graph);
         for column in columns {
-            let value_sum: f64 = column.iter().map(|&index| graph.nodes[index].value).sum();
+            let value_sum: f64 = column
+                .iter()
+                .map(|&index| graph.nodes[index].value / unit)
+                .sum();
             if value_sum > 0. {
                 let k = (self.y1 - self.y0 - (column.len() - 1) as f32 * py) / value_sum as f32;
                 ky = ky.min(k);
@@ -395,7 +399,7 @@ impl Generator {
         for column in columns {
             let mut y = self.y0;
             for &index in column {
-                let node_height = graph.nodes[index].value as f32 * ky;
+                let node_height = (graph.nodes[index].value / unit) as f32 * ky;
                 let node = &mut graph.nodes[index];
                 node.y0 = y;
                 node.y1 = y + node_height;
@@ -414,7 +418,7 @@ impl Generator {
         }
 
         for link in &mut graph.links {
-            link.width = link.value as f32 * ky;
+            link.width = (link.value / unit) as f32 * ky;
         }
 
         for column in columns {
@@ -434,13 +438,14 @@ impl Generator {
         beta: f32,
         py: f32,
     ) {
+        let unit = value_unit(graph);
         for column in columns.iter_mut().skip(1) {
             for &target in column.iter() {
                 let mut y = 0.;
                 let mut w = 0.;
                 for &link_index in &graph.nodes[target].target_links {
                     let link = &graph.links[link_index];
-                    let v = link.value as f32
+                    let v = (link.value / unit) as f32
                         * (graph.nodes[target].layer as f32
                             - graph.nodes[link.source].layer as f32);
                     y += target_top(graph, link.source, target, py) * v;
@@ -468,6 +473,7 @@ impl Generator {
         beta: f32,
         py: f32,
     ) {
+        let unit = value_unit(graph);
         // Every column but the last, from right to left.
         for column in columns.iter_mut().rev().skip(1) {
             for &source in column.iter() {
@@ -475,7 +481,7 @@ impl Generator {
                 let mut w = 0.;
                 for &link_index in &graph.nodes[source].source_links {
                     let link = &graph.links[link_index];
-                    let v = link.value as f32
+                    let v = (link.value / unit) as f32
                         * (graph.nodes[link.target].layer as f32
                             - graph.nodes[source].layer as f32);
                     y += source_top(graph, source, link.target, py) * v;
@@ -548,7 +554,23 @@ fn compute_node_values(graph: &mut Graph) {
             .iter()
             .map(|&link| graph.links[link].value)
             .sum();
-        graph.nodes[index].value = outgoing.max(incoming);
+        // A sum past `f64::MAX` stays a number.
+        graph.nodes[index].value = outgoing.max(incoming).min(f64::MAX);
+    }
+}
+
+/// What the breadths divide the values by: only their shares matter, and
+/// values far from 1 are infinite or 0 in the `f32` of the positions. 1 for
+/// ordinary values.
+fn value_unit(graph: &Graph) -> f64 {
+    let largest = graph
+        .nodes
+        .iter()
+        .map(|node| node.value)
+        .fold(0.0, f64::max);
+    match largest > 0.0 && !(1e-20..=1e20).contains(&largest) {
+        true => largest,
+        false => 1.0,
     }
 }
 
@@ -611,9 +633,7 @@ fn sort_source_links(graph: &mut Graph, index: usize) {
     links.sort_unstable_by(|&a, &b| {
         let ya = graph.nodes[graph.links[a].target].y0;
         let yb = graph.nodes[graph.links[b].target].y0;
-        ya.partial_cmp(&yb)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
+        ya.total_cmp(&yb).then(a.cmp(&b))
     });
     graph.nodes[index].source_links = links;
 }
@@ -624,9 +644,7 @@ fn sort_target_links(graph: &mut Graph, index: usize) {
     links.sort_unstable_by(|&a, &b| {
         let ya = graph.nodes[graph.links[a].source].y0;
         let yb = graph.nodes[graph.links[b].source].y0;
-        ya.partial_cmp(&yb)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
+        ya.total_cmp(&yb).then(a.cmp(&b))
     });
     graph.nodes[index].target_links = links;
 }
@@ -650,12 +668,7 @@ fn reorder_node_links(graph: &mut Graph, index: usize) {
 }
 
 fn sort_column(graph: &Graph, column: &mut [usize]) {
-    column.sort_by(|&a, &b| {
-        graph.nodes[a]
-            .y0
-            .partial_cmp(&graph.nodes[b].y0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    column.sort_by(|&a, &b| graph.nodes[a].y0.total_cmp(&graph.nodes[b].y0));
 }
 
 /// Push overlapping nodes down (d3's resolveCollisionsTopToBottom).
@@ -871,6 +884,50 @@ mod tests {
         assert_eq!(
             (sankey.x0, sankey.y0, sankey.x1, sankey.y1),
             (0., 0., 1., 1.)
+        );
+    }
+
+    /// Values an `f32` cannot hold lay out as the same shares of ordinary
+    /// ones do.
+    #[test]
+    fn huge_and_tiny_values_lay_out_by_their_shares() {
+        let flows = |unit: f64| {
+            links(&[
+                (0, 3, 3.0 * unit),
+                (0, 4, unit),
+                (1, 3, 2.0 * unit),
+                (2, 4, 4.0 * unit),
+                (3, 5, 5.0 * unit),
+                (4, 5, 0.5 * unit),
+            ])
+        };
+        let sankey = sized(400., 300.);
+        let expected = sankey.layout(6, &flows(1.0)).unwrap();
+        for unit in [1e39, 1e300, 1e-60, 1e-300] {
+            let graph = sankey.layout(6, &flows(unit)).unwrap();
+            for (a, b) in graph.nodes.iter().zip(&expected.nodes) {
+                assert!((a.y0 - b.y0).abs() < 0.01, "{unit}: {a:?} {b:?}");
+                assert!((a.y1 - b.y1).abs() < 0.01, "{unit}: {a:?} {b:?}");
+            }
+        }
+        // Sums past `f64::MAX`, and every column of a crowded graph.
+        let mut crowded = Vec::new();
+        for i in 0..64 {
+            crowded.push((i, 64 + (i * 7) % 32, f64::MAX / (1 + i % 5) as f64));
+            crowded.push((64 + i % 32, 96 + (i * 5) % 48, 1e-3 * i as f64));
+        }
+        let graph = sankey.layout(144, &links(&crowded)).unwrap();
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .all(|n| n.y0.is_finite() && n.y1.is_finite())
+        );
+        assert!(
+            graph
+                .links
+                .iter()
+                .all(|l| l.y0.is_finite() && l.y1.is_finite())
         );
     }
 
