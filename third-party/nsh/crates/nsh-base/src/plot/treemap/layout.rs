@@ -126,27 +126,31 @@ impl Tree {
             true => v,
             false => 0.0,
         };
-        for &root in &tree.roots.clone() {
-            tree.sum(root, &|row| leaf_value(input.values[row]));
-        }
+        tree.sum(&|row| leaf_value(input.values[row]));
         tree
     }
 
-    /// Sums the leaves' values under `row` into each group's.
-    fn sum(&mut self, row: usize, leaf: &impl Fn(usize) -> f64) -> f64 {
-        let value = match self.children[row].is_empty() {
-            true => leaf(row),
-            false => {
-                let mut sum = 0.0;
-                for i in 0..self.children[row].len() {
-                    sum += self.sum(self.children[row][i], leaf);
-                }
+    /// Sums the leaves' values into each group's: every row after the ones
+    /// under it, without recursion (rows nest as deep as the app writes).
+    fn sum(&mut self, leaf: &impl Fn(usize) -> f64) {
+        let mut order = self.roots.clone();
+        let mut next = 0;
+        while let Some(&row) = order.get(next) {
+            next += 1;
+            order.extend(&self.children[row]);
+        }
+        for &row in order.iter().rev() {
+            let children = &self.children[row];
+            self.value[row] = match children.is_empty() {
+                true => leaf(row),
                 // A sum past `f64::MAX` stays a number.
-                sum.min(f64::MAX)
-            }
-        };
-        self.value[row] = value;
-        value
+                false => children
+                    .iter()
+                    .map(|&child| self.value[child])
+                    .sum::<f64>()
+                    .min(f64::MAX),
+            };
+        }
     }
 
     /// The row has children in the tree.
@@ -171,6 +175,11 @@ pub(super) struct Options {
     /// The band at the top of the groups of each level.
     pub(super) padding_top: Vec<f32>,
 }
+
+/// How deep groups are laid out: placing one recurses, and without a padding
+/// a group of one child is as large as the child, however deep. A group this
+/// deep is drawn as a leaf.
+const MAX_LEVELS: usize = 64;
 
 /// The value of each level of `levels` (the last for the deeper ones; 0
 /// without any).
@@ -416,7 +425,7 @@ fn place(
         y1 = y0;
     }
     let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(f32::round);
-    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+    if !(x1 - x0 >= 1.0 && y1 - y0 >= 1.0) {
         return None;
     }
     let at = out.nodes.len();
@@ -434,7 +443,10 @@ fn place(
     });
     out.content.push([x0, y0, x1, y1]);
     out.of_row[row] = Some(at);
-    let children = ordered(tree, &tree.children[row], options.sort);
+    let children = match depth + 1 < MAX_LEVELS {
+        true => ordered(tree, &tree.children[row], options.sort),
+        false => Vec::new(),
+    };
     if !children.is_empty() {
         let outer = at_level(&options.padding_outer, depth);
         let p = at_level(&options.padding_inner, depth + 1) / 2.0;
@@ -534,6 +546,11 @@ pub(super) fn squarify(values: &[f64], area: [f32; 4], ratio: f64) -> Vec<[f32; 
         // `dice`), else down its height (`slice`); the last row takes what
         // is left, so no sliver of rounding stays.
         let last = i1 >= n;
+        // Values too small beside the largest are 0 here, and may be a row.
+        let part = |length: f64, i: usize| match sum > 0.0 {
+            true => length * value(i) / sum,
+            false => 0.0,
+        };
         let share = match last {
             true => 1.0,
             false => sum / remaining,
@@ -547,7 +564,7 @@ pub(super) fn squarify(values: &[f64], area: [f32; 4], ratio: f64) -> Vec<[f32; 
             for (i, tile) in out.iter_mut().enumerate().take(i1).skip(i0) {
                 let nx = match i + 1 == i1 {
                     true => x1,
-                    false => x + dx * value(i) / sum,
+                    false => x + part(dx, i),
                 };
                 *tile = [x as f32, y0 as f32, nx as f32, ry1 as f32];
                 x = nx;
@@ -562,7 +579,7 @@ pub(super) fn squarify(values: &[f64], area: [f32; 4], ratio: f64) -> Vec<[f32; 
             for (i, tile) in out.iter_mut().enumerate().take(i1).skip(i0) {
                 let ny = match i + 1 == i1 {
                     true => y1,
-                    false => y + dy * value(i) / sum,
+                    false => y + part(dy, i),
                 };
                 *tile = [x0 as f32, y as f32, rx1 as f32, ny as f32];
                 y = ny;
@@ -642,6 +659,58 @@ mod tests {
             [[0.0, 0.0, 10.0, 5.0]]
         );
         assert!(squarify(&[], [0.0, 0.0, 10.0, 5.0], 1.0).is_empty());
+    }
+
+    /// Values too small beside the largest to count take nothing, and their
+    /// tiles are still places in the box.
+    #[test]
+    fn values_that_vanish_beside_the_largest_are_tiled_as_nothing() {
+        for values in [
+            &[1e308, 1e-100, 1e-100][..],
+            &[1e-100, 1e-100, 1e308],
+            &[1e308, 1e-100, 1e308, 1e-100, 1e-100],
+        ] {
+            for area in [[0.0, 0.0, 600.0, 400.0], [0.0, 0.0, 400.0, 600.0]] {
+                let tiles = squarify(values, area, 1.0);
+                assert!(tiles.iter().flatten().all(|v| v.is_finite()), "{tiles:?}");
+            }
+        }
+        let t = tree(&["a", "b", "c"], &["", "", ""], &[1e308, 1e-100, 1e-100]);
+        let l = layout(&t, &options(100.0, 50.0));
+        assert_eq!(l.nodes.len(), 1);
+    }
+
+    /// Groups nested as deep as the rows go are summed and laid out on the
+    /// stack of a small thread: the ones past the levels drawn are a leaf.
+    #[test]
+    fn a_deep_hierarchy_is_drawn_to_a_level() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let n = 50_000;
+                let ids: Vec<SharedString> = (0..n).map(|i| i.to_string().into()).collect();
+                let parents: Vec<SharedString> = (0..n)
+                    .map(|i| match i {
+                        0 => "".into(),
+                        i => (i - 1).to_string().into(),
+                    })
+                    .collect();
+                let mut values = vec![0.0; n];
+                values[n - 1] = 3.0;
+                let t = Tree::new(&Input {
+                    ids: &ids,
+                    parents: &parents,
+                    values: &values,
+                });
+                assert!(t.value.iter().all(|&v| v == 3.0));
+                let l = layout(&t, &options(100.0, 50.0));
+                assert_eq!(l.nodes.len(), MAX_LEVELS);
+                assert!(!l.nodes[MAX_LEVELS - 1].group);
+                assert!(l.nodes[MAX_LEVELS - 2].group);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// Groups' values are their leaves' sums, whatever they say

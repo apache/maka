@@ -70,7 +70,7 @@ use crate::{animation::UiAnimation, mount::Mounter, text::CoreTextEngine, view::
 enum Message {
     /// A batch, when the engine handed it over (while a performance
     /// monitor measures), and the pictures of its texts the engine thread
-    /// painted ([`crate::text::prerender`]).
+    /// painted ([`crate::text::prerender_into`]).
     Batch(MountBatch, Option<Instant>, crate::text::Rasters),
     /// The engine finished handling events up to this count.
     Handled(u64),
@@ -255,7 +255,7 @@ struct Sink {
     raster_state: Arc<Mutex<crate::text::RasterState>>,
     compaction: Compaction,
     /// Latest main-thread scroll offsets (`(x, y)` in points; `NaN` when
-    /// zoomed or unknown) shared with `Surface` so `prerender` can skip
+    /// zoomed or unknown) shared with `Surface` so `prerender_into` can skip
     /// off-screen overscan texts without waiting for `MountItem` echoes.
     raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
 }
@@ -275,18 +275,18 @@ impl MountSink for Sink {
         // The texts are painted here, off the main thread, which then only
         // shows them: Core Animation would draw each in its commit.
         let scale = f64::from_bits(self.raster_scale.load(Ordering::Relaxed));
-        let rasters = {
+        let sent = self.perf.load(Ordering::Relaxed);
+        {
             let mut state = self
                 .raster_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             state.sync_scrolls(&self.raster_scrolls);
-            let rasters = crate::text::prerender(&batch, scale, &mut state);
+            crate::text::prerender_into(batch, scale, &mut state, |batch, rasters| {
+                self.send(Message::Batch(batch, sent.then(Instant::now), rasters));
+            });
             self.compaction.batch(&state);
-            rasters
-        };
-        let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
-        self.send(Message::Batch(batch, sent, rasters));
+        }
     }
 
     fn handled(&self, events: u64) {
@@ -500,7 +500,7 @@ pub(crate) struct Surface {
     perf_on: Arc<AtomicBool>,
     /// The backing scale of its window (`f64` bits; its environment's
     /// pixel ratio until it has one), for the sink, on the engine thread,
-    /// which paints the texts of a batch at it ([`crate::text::prerender`]).
+    /// which paints the texts of a batch at it ([`crate::text::prerender_into`]).
     raster_scale: Arc<AtomicU64>,
     /// The environment's pixel ratio, for the text engine, which puts
     /// baselines on its device pixels. Set before the core hears of a new

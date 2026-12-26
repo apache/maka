@@ -861,6 +861,7 @@ fn install_input(surface: &Rc<Surface>, popup: &Rc<Popup>) {
         crate::input::popup_event(&surface, (!main).then_some(&root), event)
     });
     popup.popover.add_controller(legacy);
+    crate::window::drop_token_on_press(&popup.popover);
     let motion = gtk::EventControllerMotion::new();
     let weak = Rc::downgrade(surface);
     motion.connect_leave(move |_| {

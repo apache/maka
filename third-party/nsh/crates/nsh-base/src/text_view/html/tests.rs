@@ -1055,3 +1055,29 @@ fn an_aligned_paragraph_serializes_its_alignment() {
     assert_eq!(json[0]["align"], "center");
     assert!(json[1].get("align").is_none());
 }
+
+/// One wide row does not fill every other with as many empty cells: a row
+/// that misses many stays short, and all that is written is kept.
+#[test]
+fn a_very_wide_row_leaves_the_others_short() {
+    let cells = |source: &str| -> Vec<Vec<usize>> {
+        let [Block::Table(t)] = &doc(source)[..] else {
+            panic!("one table");
+        };
+        t.rows
+            .iter()
+            .map(|row| row.iter().map(TableCell::span).collect())
+            .collect()
+    };
+    let table = |wide: usize| {
+        let wide = "<td colspan=\"64\"></td>".repeat(wide);
+        format!("<table><tr>{wide}</tr><tr><td>a</td><td>b</td></tr></table>")
+    };
+    assert_eq!(cells(&table(1)), [vec![64], vec![1; 64]]);
+    assert_eq!(cells(&table(2)), [vec![64, 64], vec![1, 1]]);
+    // 6,400 columns in 5,000 rows, from 100 KB.
+    let wide = "<td colspan=\"64\"></td>".repeat(100);
+    let rows = "<tr><td>a</td></tr>".repeat(5_000);
+    let read = cells(&format!("<table><tr>{wide}</tr>{rows}</table>"));
+    assert_eq!(read.iter().map(Vec::len).sum::<usize>(), 5_100);
+}

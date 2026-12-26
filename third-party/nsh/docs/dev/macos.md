@@ -385,10 +385,13 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   batch's new or re-laid-out visible texts (culling descendants outside clipping/scroll ancestors' viewports plus a
   64 pt margin using live scroll offsets from `Surface::raster_scrolls`) at their tight ink bounds (`CoreTextLayout::tight`
   + `paint_margins`, clamped to the view's remembered size) into dynamic-width IOSurface atlases (`[512, 1024, 2048]`
-  px wide, `ATLAS_STEP = 32` px tall) at the window's backing scale (`text::prerender`, spread over a few threads)
-  before the batch leaves; the main thread sets a surface as the content layer's `contents` with
-  `kCAGravityBottomLeft` + `contentsRect` when the text draws (`text::show_raster`), while same-layout updates at the
-  same size keep the partial recolor path. Whatever a raster cannot know draws in the commit as before: a layer of
+  px wide, `ATLAS_STEP = 32` px tall) at the window's backing scale (`text::prerender_into`, spread over a few threads)
+  before the batch leaves. A batch with 64 or more texts of new views in atlases leaves once each has its place, and is painted
+  while the main thread puts its views in; `Mounter::end_batch` waits for the painting (`raster::Painting`) after the
+  pictures are set and before Core Animation's commit, so no frame shows a text that is not painted. The main thread
+  sets a surface as the content layer's `contents` with `kCAGravityBottomLeft` + `contentsRect` when the text draws
+  (`text::show_raster`), while same-layout updates at the same size keep the partial recolor path. Whatever a raster
+  cannot know draws in the commit as before: a layer of
   another size or density, a selection, an animated or transitioning color, and every later redraw. A text out of sight
   when its batch is applied (or resized while `cut`) drops its pending raster and clears its content layer's outdated
   `contents` (resetting `contentsRect` to the unit rect), so an unscaled `kCAGravityBottomLeft` picture cannot protrude

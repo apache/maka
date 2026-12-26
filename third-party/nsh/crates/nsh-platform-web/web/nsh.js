@@ -1692,6 +1692,78 @@ function copiesAround(copies, run, before, start, end) {
   return out;
 }
 
+/** Element children of an attachment-only text `el` excluding synthetic
+ * runs, backgrounds and border/inset overlays. */
+function copyOnlyChildren(el) {
+  const out = [];
+  for (const child of el?.children ?? []) {
+    const cls = child.classList;
+    if (cls?.contains("nsh-run") || cls?.contains("nsh-run-bg") || cls?.contains("nsh-inset") || cls?.contains("nsh-border")) {
+      continue;
+    }
+    out.push(child);
+  }
+  return out;
+}
+
+/** Deepest non-overlay element inside an attachment wrapper (e.g. a
+ * formula block's `<canvas>`). */
+function copyOnlyLeaf(el) {
+  let cur = el;
+  while (cur) {
+    let next = null;
+    for (const child of cur.children ?? []) {
+      const cls = child.classList;
+      if (cls?.contains("nsh-inset") || cls?.contains("nsh-border")) continue;
+      next = child;
+      break;
+    }
+    if (!next) break;
+    cur = next;
+  }
+  return cur;
+}
+
+/** The UTF-16 offset span `[from, to)` of an attachment-only text `el`
+ * covered by `range`, or `null` when `range` does not cover it. */
+function copyOnlySpan(el, range) {
+  if (!el || !range.intersectsNode(el)) return null;
+  if (typeof range.compareBoundaryPoints !== "function") return [0, Infinity];
+  const children = copyOnlyChildren(el);
+  if (!children.length) return [0, Infinity];
+  let firstSlot = Infinity;
+  let endSlot = -1;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    const leaf = copyOnlyLeaf(child);
+    if (!range.intersectsNode(leaf)) continue;
+    const sub = document.createRange();
+    if (leaf.parentNode) sub.selectNode(leaf);
+    else sub.selectNodeContents(child);
+    // Range.START_TO_START (0), Range.END_TO_END (2).
+    if (range.compareBoundaryPoints(0, sub) > 0) sub.setStart(range.startContainer, range.startOffset);
+    if (range.compareBoundaryPoints(2, sub) < 0) sub.setEnd(range.endContainer, range.endOffset);
+    if (!sub.collapsed) {
+      firstSlot = Math.min(firstSlot, i);
+      endSlot = i + 1;
+    }
+  }
+  if (firstSlot >= endSlot) return null;
+  if (firstSlot === 0 && endSlot >= children.length) return [0, Infinity];
+  const copies = el._copyTexts ?? [];
+  let from = Infinity;
+  let to = -1;
+  for (let k = 0; k < copies.length; k++) {
+    const entry = copies[k];
+    const slot = entry.length > 4 ? entry[4] : (copies.length === children.length ? k : entry[0]);
+    if (slot >= firstSlot && slot < endSlot) {
+      from = Math.min(from, entry[0]);
+      to = Math.max(to, entry[0] + 1);
+    }
+  }
+  return from < to ? [from, to] : null;
+}
+
 /** The name of text view `el`: its text, with the words of its inline views
  * (`_inline`) where they are in it. */
 function textLabel(el) {
@@ -1759,7 +1831,7 @@ function copyOrder(reached, range) {
   const end = range?.endContainer;
   const ended = (end?.nodeType === 1 ? end : end?.parentElement)?.closest(".nsh-run")?.parentNode;
   if (!ended?._inline) return out;
-  return out.filter(([run]) => run.parentNode === ended || !ended.contains(run) || run.contains(range.startContainer));
+  return out.filter(([run]) => run.parentNode === ended || !ended.contains(run) || (run._copyOnly ? run.parentNode : run).contains(range.startContainer));
 }
 
 /**
@@ -5888,6 +5960,16 @@ class Player {
       if (el._animation.color) span.style.color = el._animation.color;
       frag.append(span);
     });
+    if (!runs.length && el._copyTexts) {
+      // Placeholder run so `.nsh-run` selection walks visit attachment-only
+      // selectable texts (such as display formula blocks) in DOM order.
+      const span = document.createElement("span");
+      span.className = "nsh-run";
+      span._start = 0;
+      span._run = 0;
+      span._copyOnly = true;
+      frag.append(span);
+    }
     el._relinking = true;
     try {
       for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
@@ -8318,8 +8400,11 @@ class Player {
         }
         if (drawn !== child) freeCanvas(drawn);
       } else if (child.classList.contains("nsh-run")) {
-        if (cx.canvas._letters === false) cx.canvas._letters = reaches(cx, x, y, w, h);
-        this.paintRun(cx, child, cs, x, y, w);
+        // A run that only carries an attachment's copy text has no letters to paint.
+        if (child.textContent) {
+          if (cx.canvas._letters === false) cx.canvas._letters = reaches(cx, x, y, w, h);
+          this.paintRun(cx, child, cs, x, y, w);
+        }
       }
       // A view that clips its content (a scroll view among them) clips it here too.
       if (cs.clips) {
@@ -16501,7 +16586,14 @@ class Player {
       if (commonEl) {
         const single = commonEl.closest?.(".nsh-run");
         if (single && scope.contains(single)) return [single];
-        return commonEl.querySelectorAll(".nsh-run");
+        const inside = commonEl.querySelectorAll(".nsh-run");
+        if (inside.length) return inside;
+        const host = this.selectableText(commonEl);
+        if (host && scope.contains(host)) {
+          const run = host.querySelector(":scope > .nsh-run");
+          if (run?._copyOnly) return [run];
+        }
+        return inside;
       }
     }
     return scope.querySelectorAll(".nsh-run");
@@ -16600,8 +16692,9 @@ class Player {
       const cells = rows.at(-1).cells;
       cells[cells.length - 1] += s;
       if (find?.run === run && find.part === part) {
-        // Characters are taken from an offset on, copy texts up to their end.
-        const at = part === "text" ? find.skipped : s.length - find.length;
+        // Characters and an attachment-only text's copies are taken from an
+        // offset on, copy texts beside characters up to their end.
+        const at = part === "text" || run._copyOnly ? find.skipped : s.length - find.length;
         place = { row: rows.length - 1, cell: cells.length - 1, at: cells.at(-1).length - s.length + at };
       }
     };
@@ -16615,7 +16708,19 @@ class Player {
         const start = run._start + from, end = run._start + Math.max(from, to);
         covered.set(run.parentNode, span ? [Math.min(span[0], start), Math.max(span[1], end)] : [start, end]);
       }
-      for (const [run, text, from, to] of inline ? copyOrder(reached, range) : reached) {
+      for (const [run, text, from, to, slots] of inline ? copyOrder(reached, range) : reached) {
+        if (run._copyOnly) {
+          if (this._isRunHidden(run, ctx.ancestorHidden)) continue;
+          if (this._isFirstRun(run)) {
+            const marker = this._markerFor(run.parentNode, ctx.areaOf(run.parentNode), ctx);
+            if (marker) write(run, "marker", marker + " ");
+          }
+          visibleRuns.push(run);
+          const copies = (before, start, end) => copiesAround(run.parentNode._copyTexts, run._run, before, start, end);
+          write(run, "before", copies(true, ...slots), copies(true, 0, slots[0]).length);
+          write(run, "after", copies(false, ...slots), copies(false, 0, slots[0]).length);
+          continue;
+        }
         const span = covered.get(run.parentNode);
         // A text taken from its start gets its list marker before it.
         if (from === 0 && from < to && this._isFirstRun(run)) {
@@ -16644,14 +16749,16 @@ class Player {
     let text = null;
     let inline = null;
     for (const run of find ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range)) {
-      if (!(find || range.intersectsNode(run)) || !ctx.isSelectable(run)) continue;
+      if (!(find || run._copyOnly || range.intersectsNode(run)) || !ctx.isSelectable(run)) continue;
       // A link's characters are in a span inside the run; edge joiners
       // (`_join`) shape cursive runs in the DOM without being copied.
       const lead = (run._join & 1) ? 1 : 0;
       const tail = (run._join & 2) ? 1 : 0;
       const drawn = run.textContent;
       const chars = lead || tail ? drawn.slice(lead, drawn.length - tail) : drawn;
-      if (!chars) continue;
+      // One of an attachment-only text has none: its attachments are copied.
+      const span = !run._copyOnly ? null : find ? [0, Infinity] : copyOnlySpan(run.parentNode, range);
+      if (!chars && !span) continue;
       if (run.parentNode !== text) {
         text = run.parentNode;
         const outer = this.inlining ? outermostInline(text, this.root) : null;
@@ -16667,7 +16774,7 @@ class Player {
       const at = (node, offset) => Math.max(0, Math.min(chars.length, runOffset(run, node, offset) - lead));
       const from = !find && run.contains(range.startContainer) ? at(range.startContainer, range.startOffset) : 0;
       const to = !find && run.contains(range.endContainer) ? at(range.endContainer, range.endOffset) : chars.length;
-      reached.push([run, chars, from, to]);
+      reached.push([run, chars, from, to, span]);
     }
     take(reached, inline);
     if (!found) return null;
@@ -16732,11 +16839,14 @@ class Player {
     let right = -Infinity;
     let bottom = -Infinity;
     for (const run of runs) {
-      const part = document.createRange();
-      part.selectNodeContents(run);
-      if (run.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
-      if (run.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
-      for (const r of part.getClientRects()) {
+      const rects = run._copyOnly ? [ctx.rect(run.parentNode)] : (() => {
+        const part = document.createRange();
+        part.selectNodeContents(run);
+        if (run.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
+        if (run.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
+        return part.getClientRects();
+      })();
+      for (const r of rects) {
         // The empty box at a line's end where the selection only reaches its break.
         if (r.width <= 0 || r.height <= 0) continue;
         left = Math.min(left, r.left);
@@ -16766,7 +16876,8 @@ class Player {
     const ctx = this._selectionContext(area);
     const runs = [];
     for (const run of this._runsForRange(area, range)) {
-      if (!range.intersectsNode(run) || !ctx.isSelectable(run)) continue;
+      const hit = run._copyOnly ? !!copyOnlySpan(run.parentNode, range) : range.intersectsNode(run);
+      if (!hit || !ctx.isSelectable(run)) continue;
       if (this._isRunHidden(run, ctx.ancestorHidden)) continue;
       runs.push(run);
     }
@@ -17644,12 +17755,29 @@ class Player {
    * an absolutely placed run, a block of its own). False when `target` is
    * no selectable text's. */
   selectParagraph(target) {
-    const run = target?.closest?.(".nsh-run");
+    let run = target?.closest?.(".nsh-run");
+    if (!run) {
+      const candidate = this.selectableText(target)?.querySelector(":scope > .nsh-run");
+      if (candidate?._copyOnly) run = candidate;
+    }
     if (!run || !this.selectableText(run) || run.closest(".nsh-noselect")) return false;
+    if (run._copyOnly) {
+      const children = copyOnlyChildren(run.parentNode);
+      if (!children.length) return false;
+      const first = copyOnlyLeaf(children[0]);
+      const last = copyOnlyLeaf(children[children.length - 1]);
+      if (!first.parentNode || !last.parentNode) return false;
+      const from = Array.prototype.indexOf.call(first.parentNode.childNodes, first);
+      const to = Array.prototype.indexOf.call(last.parentNode.childNodes, last) + 1;
+      this.clearTextDrag();
+      getSelection()?.setBaseAndExtent(first.parentNode, from, last.parentNode, to);
+      return true;
+    }
     const [first, last] = paragraphRuns(run);
     const start = runEdge(first, false);
     const end = runEdge(last, true);
     if (!start || !end) return false;
+    this.clearTextDrag();
     getSelection()?.setBaseAndExtent(...start, ...end);
     return true;
   }
@@ -17688,13 +17816,56 @@ class Player {
     }
   }
 
-  /** Resolves and caches the drag's starting caret once (while `drag.from`
-   * still matches the initial viewport layout before scrolling), dropping the
-   * cache cleanly if the text node is later detached or shortened. */
+  /** The formula attachment pressed at viewport point (`x`, `y`) over `el`:
+   * the text, the attachment's view in it, and how far into the view the
+   * press is, so the selection's side can follow the pointer after a scroll.
+   * Null when the press is on none. */
+  _formulaAt(el, x, y) {
+    if (!el || !this.root.contains(el)) return null;
+    const own = this.selectableText(el);
+    const text = own?.querySelector?.(":scope > .nsh-run")?._copyOnly ? own : this._copyOnlyTextInRow(el, y);
+    const hit = text && this._nearestCopyOnlyChild(text, x, y);
+    return hit ? { el: text, child: hit[0], relX: x - hit[1].left } : null;
+  }
+
+  /** Whether the pointer of `drag` was ever away from where it went down. A
+   * scroll or a `selectionchange` before that extends no selection. */
+  _dragMoved(drag) {
+    return !!drag.moved || drag.from[0] !== drag.to[0] || drag.from[1] !== drag.to[1];
+  }
+
+  /** The pointer of the drag is at viewport point (`x`, `y`). */
+  _dragTo(x, y) {
+    const drag = this.textDrag;
+    drag.to = [x, y];
+    if (this._dragMoved(drag)) drag.moved = true;
+  }
+
+  /** The drag's starting caret: at the formula it started on, on the side the
+   * pointer left it by, or the caret beside a text's lines, resolved and
+   * cached once (while `drag.from` still matches the initial viewport layout
+   * before scrolling). The cache is dropped cleanly if its node is later
+   * detached or shortened. Null for a drag that started on a text's
+   * characters: the browser's own anchor stands. */
   dragAnchor(drag) {
+    if (drag.formula) {
+      const { el, child, relX } = drag.formula;
+      if (!child?.isConnected || !this.root.contains(child)) {
+        drag.formula = null;
+        return null;
+      }
+      const box = child.getBoundingClientRect();
+      return this._copyOnlyCaretForChild(el, child, box, box.left + relX, drag.to[0], drag.to[1]);
+    }
     if (!("anchor" in drag)) {
-      const el = this.textBlankAt(drag.from[0], drag.from[1]);
+      const hit = document.elementFromPoint(drag.from[0], drag.from[1]);
+      drag.formula = this._formulaAt(hit, drag.from[0], drag.from[1]);
+      const el = drag.formula ? null : this.textBlankTarget(hit);
       drag.anchor = el ? textCaretAt(el, drag.from[0], drag.from[1]) : null;
+      if (drag.formula) {
+        drag.synthetic = true;
+        return this.dragAnchor(drag);
+      }
     }
     const anchor = drag.anchor;
     if (!anchor) return null;
@@ -17746,12 +17917,16 @@ class Player {
       if (e.button === 0 && this.editable(e.target)
           && !e.target?.closest?.(".nsh-field, .nsh-dialog-input, iframe, video")) {
         const from = [e.clientX, e.clientY];
-        const anchorEl = e.shiftKey ? null : this.textBlankForEvent(e);
-        this.startTextDrag({
-          from,
-          to: [e.clientX, e.clientY],
-          anchor: anchorEl ? textCaretAt(anchorEl, from[0], from[1]) : null,
-        });
+        const pressed = this.textBlankForEvent(e);
+        const anchor = pressed && !e.shiftKey ? textCaretAt(pressed, from[0], from[1]) : null;
+        const drag = { from, to: [e.clientX, e.clientY], anchor };
+        const formula = e.shiftKey || anchor ? null
+          : this._formulaAt(e.target?.nodeType === 1 ? e.target : document.elementFromPoint(...from), ...from);
+        // The browser anchors no selection on a formula: the drag makes it all.
+        if (formula) Object.assign(drag, { formula, synthetic: true });
+        // A press beside a text's lines puts the caret there before any move.
+        else if (pressed) drag.pressed = pressed;
+        this.startTextDrag(drag);
       }
       return;
     }
@@ -17760,11 +17935,50 @@ class Player {
       this.clearTextDrag();
       return;
     }
-    this.textDrag.to = [e.clientX, e.clientY];
+    this._dragTo(e.clientX, e.clientY);
+    if (e.type === "pointermove") {
+      // A drag the browser selects nothing for has no `selectionchange` to mend.
+      if ((this.textDrag.synthetic || !getSelection()?.rangeCount) && this.mendTextSelection()) this.areaSelectionChanged();
+      return;
+    }
     if (e.type === "pointerup") {
-      this.mendTextSelection(this.textBlankForEvent(e));
+      if (this.mendTextSelection(this.textBlankForEvent(e))) this.areaSelectionChanged();
       this.clearTextDrag();
     }
+  }
+
+  /** Finds a single attachment-only selectable text wrapped by a small
+   * centering row (e.g. a formula block's `scroll().horizontal()` ->
+   * centering `view()`), in O(1) without scanning `.nsh-area`. */
+  _copyOnlyTextInRow(el, y) {
+    if (!el || el.classList?.contains("nsh-area") || !this.areaOf(el) || !this.areaGap(el)) {
+      return null;
+    }
+    const soleChild = (node) => {
+      let found = null;
+      for (const child of node?.children ?? []) {
+        const cls = child.classList;
+        if (cls?.contains("nsh-inset") || cls?.contains("nsh-border") || cls?.contains("nsh-track")) {
+          continue;
+        }
+        if (found) return null;
+        found = child;
+      }
+      return found;
+    };
+    let cur = el;
+    for (let depth = 0; depth < 2; depth++) {
+      const single = soleChild(cur);
+      if (!single) return null;
+      const run = single.querySelector?.(":scope > .nsh-run");
+      if (run?._copyOnly) {
+        if (!this.selectableText(run)) return null;
+        const box = single.getBoundingClientRect();
+        return y >= box.top - 8 && y <= box.bottom + 8 ? single : null;
+      }
+      cur = single;
+    }
+    return null;
   }
 
   /** While a mouse drag moves over the blank background of a selectable text
@@ -17776,10 +17990,17 @@ class Player {
       this.clearTextDrag();
       return;
     }
-    this.textDrag.to = [e.clientX, e.clientY];
+    this._dragTo(e.clientX, e.clientY);
     const el = getSelection()?.rangeCount ? this.textBlankForEvent(e) : null;
-    this.setMendingText(el);
+    this._setMendingBlank(el);
     if (el) this.mendTextSelection(el);
+  }
+
+  /** `setMendingText` for the blank text element `el` under a drag, but for
+   * an attachment-only text: what it selects is its own children, which
+   * would not be selectable with it. */
+  _setMendingBlank(el) {
+    this.setMendingText(el?.querySelector(":scope > .nsh-run")?._copyOnly ? null : el);
   }
 
   /** Re-evaluates `.nsh-mending` and the mended focus when a container scrolls
@@ -17790,25 +18011,74 @@ class Player {
   textDragScroll() {
     const drag = this.textDrag;
     const sel = getSelection();
-    if (!drag || !sel?.rangeCount) return;
+    if (!drag || !sel || !this._dragMoved(drag)) return;
     const [x, y] = drag.to;
     const wasMending = this._mendingText != null;
-    const el = this.textBlankAt(x, y);
-    this.setMendingText(el);
-    if (el) {
-      this.mendTextSelection(el);
-      return;
+    const el = sel.rangeCount ? this.textBlankAt(x, y) : null;
+    this._setMendingBlank(el);
+    if (!el && wasMending && !drag.synthetic) {
+      const run = document.elementFromPoint(x, y)?.closest?.(".nsh-run");
+      if (run && this.root.contains(run) && this.selectableText(run)) {
+        const focus = runCaretAt(run, run.getBoundingClientRect(), x, y);
+        if (!focus) return;
+        const [a, ao] = this.dragAnchor(drag) ?? [sel.anchorNode, sel.anchorOffset];
+        const [f, fo] = focus;
+        if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return;
+        sel.setBaseAndExtent(a, ao, f, fo);
+        return;
+      }
     }
-    if (!wasMending) return;
-    const hit = document.elementFromPoint(x, y);
-    const run = hit?.closest?.(".nsh-run");
-    if (!run || !this.root.contains(run) || !this.selectableText(run)) return;
-    const focus = runCaretAt(run, run.getBoundingClientRect(), x, y);
-    if (!focus) return;
-    const [a, ao] = this.dragAnchor(drag) ?? [sel.anchorNode, sel.anchorOffset];
-    const [f, fo] = focus;
-    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return;
-    sel.setBaseAndExtent(a, ao, f, fo);
+    if (this.mendTextSelection(el)) this.areaSelectionChanged();
+  }
+
+  /** The view of attachment-only text `el` nearest viewport point (`x`, `y`)
+   * and its box, or null when it has none. */
+  _nearestCopyOnlyChild(el, x, y) {
+    const children = copyOnlyChildren(el);
+    if (!children.length) return null;
+    let best = null;
+    let bestDist = Infinity;
+    for (const child of children) {
+      const box = child.getBoundingClientRect();
+      const dx = x < box.left ? box.left - x : x > box.right ? x - box.right : 0;
+      const dy = y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0;
+      const d = dy * 1e6 + dx;
+      if (d < bestDist) {
+        bestDist = d;
+        best = [child, box];
+      }
+    }
+    return best;
+  }
+
+  /** The caret beside `child`, a view (at `box`) of attachment-only text `el`,
+   * for a selection's end at `x` whose other end is at (`otherX`, `otherY`):
+   * on the side that takes the attachment in. */
+  _copyOnlyCaretForChild(el, child, box, x, otherX = x, otherY = box.top) {
+    const leaf = copyOnlyLeaf(child);
+    const parent = leaf.parentNode;
+    if (!parent) return null;
+    const idx = Array.prototype.indexOf.call(parent.childNodes, leaf);
+    if (idx < 0) return null;
+    const rtl = getComputedStyle(el).direction === "rtl";
+    let after;
+    if (x < box.left || x > box.right) {
+      after = (x > box.right) !== rtl;
+    } else if (otherY < box.top) {
+      after = true;
+    } else if (otherY > box.bottom) {
+      after = false;
+    } else if (Math.abs(otherX - x) < 4) {
+      after = (Math.min(x, otherX) >= (box.left + box.right) / 2) !== rtl;
+    } else {
+      after = (x > otherX) !== rtl;
+    }
+    return [parent, after ? idx + 1 : idx];
+  }
+
+  _copyOnlyCaretAt(el, x, y, otherX = x, otherY = y) {
+    const hit = this._nearestCopyOnlyChild(el, x, y);
+    return hit ? this._copyOnlyCaretForChild(el, hit[0], hit[1], x, otherX, otherY) : null;
   }
 
   /** While a mouse drag selects text: an end of the selection whose point
@@ -17818,18 +18088,84 @@ class Player {
    * the element, before every run, so a drag past the end of a short last
    * line selected back to the text's start. The selection is set only
    * when an end moves, so the `selectionchange` it makes mends nothing
-   * and sets nothing again. True when it was set. */
-  mendTextSelection(focusEl) {
+   * and sets nothing again. An end on a formula, whose element holds no
+   * characters, goes beside it, on the side that takes it in. `focusEl` is
+   * the text element the pointer is beside the lines of, when the caller
+   * knows it. True when the selection was set. */
+  mendTextSelection(focusEl = null) {
     const drag = this.textDrag;
     const sel = getSelection();
-    if (!drag || !sel?.rangeCount) return false;
-    const anchor = this.dragAnchor(drag);
-    const el = focusEl !== undefined ? focusEl : this.textBlankAt(drag.to[0], drag.to[1]);
-    const focus = el ? textCaretAt(el, drag.to[0], drag.to[1]) : null;
-    const [a, ao] = anchor ?? [sel.anchorNode, sel.anchorOffset];
-    const [f, fo] = focus ?? [sel.focusNode, sel.focusOffset];
-    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return false;
-    sel.setBaseAndExtent(a, ao, f, fo);
+    if (!drag || !sel) return false;
+    const moved = this._dragMoved(drag);
+    if (!moved && !(drag.pressed && sel.rangeCount)) return false;
+    const anchor = this.dragAnchor(drag)
+      ?? (sel.rangeCount ? [sel.anchorNode, sel.anchorOffset] : null);
+    const copyOnlyFocus = (targetEl, tx, ty) => {
+      if (drag.formula && drag.formula.el === targetEl && drag.formula.child?.isConnected) {
+        const fBox = drag.formula.child.getBoundingClientRect();
+        return this._copyOnlyCaretAt(targetEl, tx, ty, fBox.left + drag.formula.relX, (fBox.top + fBox.bottom) / 2);
+      }
+      if (anchor?.[0] && !targetEl.contains(anchor[0]) && typeof anchor[0].compareDocumentPosition === "function") {
+        const pos = anchor[0].compareDocumentPosition(targetEl);
+        if (pos & 4) return this._copyOnlyCaretAt(targetEl, tx, ty, drag.from[0], -Infinity);
+        if (pos & 2) return this._copyOnlyCaretAt(targetEl, tx, ty, drag.from[0], Infinity);
+      }
+      return this._copyOnlyCaretAt(targetEl, tx, ty, drag.from[0], drag.from[1]);
+    };
+    const [tx, ty] = drag.to;
+    let focusCaret = null;
+    const el = moved ? focusEl ?? document.elementFromPoint(tx, ty) : null;
+    if (!moved) {
+      focusCaret = drag.anchor ?? textCaretAt(drag.pressed, tx, ty);
+    } else if (el && this.root.contains(el)) {
+      const own = this.selectableText(el);
+      const beside = el.querySelector?.(":scope > .nsh-run");
+      if (own?.querySelector?.(":scope > .nsh-run")?._copyOnly) {
+        focusCaret = copyOnlyFocus(own, tx, ty);
+      } else if (own && (drag.synthetic || !sel.rangeCount || beside)) {
+        focusCaret = textCaretAt(beside ? el : own, tx, ty);
+      } else {
+        // A centered attachment-only text row (e.g. a formula block):
+        // dragging from its horizontal margins hits the centering view.
+        const rowText = this._copyOnlyTextInRow(el, ty);
+        if (rowText) {
+          focusCaret = copyOnlyFocus(rowText, tx, ty);
+        } else if (drag.synthetic && this.areaOf(el) && this.areaGap(el)) {
+          const area = this.areaOf(el);
+          for (const dy of [-12, 12, -24, 24]) {
+            const hit = document.elementFromPoint(tx, ty + dy);
+            if (!hit || !this.root.contains(hit) || this.areaOf(hit) !== area) continue;
+            const nearOwn = this.selectableText(hit);
+            if (nearOwn?.querySelector?.(":scope > .nsh-run")?._copyOnly) {
+              focusCaret = copyOnlyFocus(nearOwn, tx, ty + dy);
+            } else if (nearOwn) {
+              focusCaret = textCaretAt(nearOwn, tx, ty + dy);
+            } else {
+              const nearRow = this._copyOnlyTextInRow(hit, ty + dy);
+              if (nearRow) focusCaret = copyOnlyFocus(nearRow, tx, ty + dy);
+            }
+            if (focusCaret) break;
+          }
+        }
+      }
+    }
+    if (!focusCaret && drag.synthetic && drag.lastFocus) {
+      const [node, offset] = drag.lastFocus;
+      if (node.isConnected && this.root.contains(node) && offset <= (node.data ?? node.childNodes).length) {
+        focusCaret = drag.lastFocus;
+      }
+    }
+    const focus = focusCaret ?? (sel.rangeCount ? [sel.focusNode, sel.focusOffset] : null);
+    if (!anchor?.[0] || !focus?.[0]) return false;
+    if (focusCaret && (focus[0] !== anchor[0] || focus[1] !== anchor[1])) {
+      drag.lastFocus = focus;
+    }
+    if (!sel.rangeCount && anchor[0] === focus[0] && anchor[1] === focus[1]) return false;
+    if (sel.rangeCount && anchor[0] === sel.anchorNode && anchor[1] === sel.anchorOffset
+        && focus[0] === sel.focusNode && focus[1] === sel.focusOffset) {
+      return false;
+    }
+    sel.setBaseAndExtent(anchor[0], anchor[1], focus[0], focus[1]);
     return true;
   }
 

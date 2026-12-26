@@ -1197,6 +1197,14 @@ impl Drop for Load {
     }
 }
 
+fn unbundled_check(request: Request, key: &Key) -> Option<(Request, String)> {
+    (matches!(
+        &request.location,
+        nsh_core::image::loader::Location::File(_)
+    ) && key.source != request.location.key())
+    .then(|| (request, key.source.clone()))
+}
+
 /// Loads `source` at `want` with `look` for `surface`; `done` runs on the
 /// main thread. Returns the load while it runs, `None` when `done` already
 /// ran (in memory, or a source that cannot load).
@@ -1214,10 +1222,32 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(
+        surface, source, want, frames, look, priority, progress, done,
+    );
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
+    }
+    load
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    look: Look,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let progress = progress.map(|p| {
@@ -1253,40 +1283,38 @@ fn fetch(
     {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(Ok(hit));
-        return None;
+        return (None, None);
     }
-    if let Some((decoded, lease)) = images().cached(&request) {
+    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
         let hit = match look.plain() {
             true => Some((decoded.value, DisplayLease::from_lease(lease))),
             false if !transient => variants()
-                .get(&VariantKey::Static(
-                    look.variant(images().key_of(&request, decoded.natural)),
-                ))
+                .get(&VariantKey::Static(look.variant(key.clone())))
                 .map(|(picture, lease)| (picture, DisplayLease::from_lease(lease))),
             false => None,
         };
         if let Some(hit) = hit {
             PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+            let check = unbundled_check(request, &key);
             done(Ok(hit));
-            return None;
+            return (None, check);
         }
     }
     let (id, done) = on_main(move |result| {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result);
     });
-    let keyed = request.clone();
-    let ticket = images().load(
+    let ticket = images().load_keyed(
         request,
         Box::new(move |result| {
-            let (decoded, lease) = match result {
+            let (decoded, key, lease) = match result {
                 Ok(loaded) => loaded,
                 Err(e) => return done(Err(e)),
             };
             if look.plain() {
                 return done(Ok((decoded.value, DisplayLease::from_lease(lease))));
             }
-            let key = look.variant(images().key_of(&keyed, decoded.natural));
+            let key = look.variant(key);
             if transient {
                 if let Some(hit) = get_live_transient_variant(&key) {
                     return done(Ok(hit));
@@ -1315,10 +1343,13 @@ fn fetch(
             });
         }),
     );
-    Some(Load {
-        ticket: Some(ticket),
-        ids: (id, listener),
-    })
+    (
+        Some(Load {
+            ticket: Some(ticket),
+            ids: (id, listener),
+        }),
+        None,
+    )
 }
 
 /// ImageIO reports total plays for both formats, including the first
@@ -1766,6 +1797,8 @@ pub(crate) struct ImageState {
     lease: DisplayLease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Ticket>,
     /// The longest side the last larger size was asked for with (0 after it
     /// failed): the decoder may give less, and is not asked for it again.
     asked: u32,
@@ -1812,6 +1845,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = DisplayLease::none();
             image.load = None;
+            image.refresh = None;
             image.asked = 0;
             image.placeholder_lease = DisplayLease::none();
             image.placeholder_load = None;
@@ -1843,6 +1877,7 @@ pub(crate) fn filters_changed(view: &NshView) {
         }
         image.generation += 1;
         image.load = None;
+        image.refresh = None;
         image.asked = 0;
         image.pending = true;
     }
@@ -2052,7 +2087,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -2072,6 +2107,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(surface, view, id, generation, look, request, current_source);
         }
     }
     // The placeholder, until the image shows.
@@ -2215,8 +2252,9 @@ fn resized(surface: &Surface, view: &NshView) {
     // AppKit's scale includes it.
     let zoom = crate::scroll::zoom_around(view);
     let unzoomed = (crate::view::backing_scale_of(view.ns()) / zoom) as f32;
-    let (generation, source) = {
+    let (id, generation, source) = {
         let mut guard = view.state_mut();
+        let id = guard.id;
         let Some(image) = guard.image.as_mut() else {
             return;
         };
@@ -2235,7 +2273,8 @@ fn resized(surface: &Surface, view: &NshView) {
             return;
         };
         image.asked = longest;
-        (generation, source)
+        image.refresh = None;
+        (id, generation, source)
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
@@ -2266,7 +2305,7 @@ fn resized(surface: &Surface, view: &NshView) {
             resume(&view);
         }
     };
-    let load = fetch(
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -2276,12 +2315,96 @@ fn resized(surface: &Surface, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(surface, view, id, generation, look, request, current_source);
+    }
+}
+
+fn start_refresh(
+    surface: &Surface,
+    view: &NshView,
+    id: NodeId,
+    generation: u64,
+    look: Look,
+    request: Request,
+    current_source: String,
+) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh_surface = surface.key();
+    let refresh = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let Ok((decoded, key, lease)) = result else {
+                return;
+            };
+            let apply = move |result: (Picture, DisplayLease)| {
+                on_main_queue(move || {
+                    let Some(surface) = Surface::with_key(refresh_surface) else {
+                        return;
+                    };
+                    let view = surface.mounter.borrow().views.get(&id).cloned();
+                    if let Some(view) = view {
+                        refreshed(&view, generation, result);
+                    }
+                });
+            };
+            if look.plain() {
+                return apply((decoded.value, DisplayLease::from_lease(lease)));
+            }
+            let vkey = look.variant(key);
+            if let Some((picture, vlease)) = variants().get(&VariantKey::Static(vkey.clone())) {
+                return apply((picture, DisplayLease::from_lease(vlease)));
+            }
+            in_background(move || {
+                let picture = look.apply(&decoded.value);
+                drop(lease);
+                let cost = picture.cost();
+                let vlease = DisplayLease::from_lease(variants().insert(
+                    VariantKey::Static(vkey),
+                    picture.clone(),
+                    cost,
+                ));
+                apply((picture, vlease));
+            });
+        })),
+    );
+    if let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.refresh = refresh;
     }
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in or emitting duplicate load events.
+fn refreshed(view: &NshView, generation: u64, (picture, lease): (Picture, DisplayLease)) {
+    {
+        let mut guard = view.state_mut();
+        let s = &mut *guard;
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        let natural = natural(picture.natural, image.source.as_ref());
+        quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
+    }
+    view.changed();
 }
 
 /// The source of `view` loaded (or failed); `waited`: it was not cached,

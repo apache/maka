@@ -644,12 +644,12 @@ pub(crate) fn abort(cx: Ctx, s: Raw, reason: Raw) -> R<()> {
     };
     let mut dependents = Vec::new();
     for w in weak {
-        let d = js::invoke(cx, w.raw(), "deref", &[])?;
+        let d = super::weak_deref(cx, w.raw())?;
         if js::is_undefined(d.raw()) {
             continue;
         }
         let mut dep = signal(cx, d.raw())?;
-        if !dep.aborted {
+        if dep.dependent && !dep.aborted {
             dep.aborted = true;
             dep.reason = reason.clone_ref();
             drop(dep);
@@ -762,8 +762,6 @@ native!(
             }
         }
         signal(cx, result.raw())?.dependent = true;
-        let g = js::global(cx);
-        let weak_ref = js::get(cx, g.raw(), "WeakRef")?;
         for s in &signals {
             // A dependent signal's sources stand for it.
             let sources = {
@@ -782,7 +780,7 @@ native!(
                 if already {
                     continue;
                 }
-                let weak = js::construct(cx, weak_ref.raw(), &[result.raw()])?;
+                let weak = super::weak_ref(cx, result.raw())?;
                 let stale = {
                     let mut src = signal(cx, source.raw())?;
                     src.dependents.push(weak);
@@ -804,7 +802,7 @@ fn prune(cx: Ctx, s: Raw) -> R<()> {
     let weak = std::mem::take(&mut signal(cx, s)?.dependents);
     let mut alive = Vec::with_capacity(weak.len());
     for w in weak {
-        let d = js::invoke(cx, w.raw(), "deref", &[])?;
+        let d = super::weak_deref(cx, w.raw())?;
         if !js::is_undefined(d.raw()) {
             alive.push(w);
         }

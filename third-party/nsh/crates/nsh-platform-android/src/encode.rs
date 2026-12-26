@@ -1621,6 +1621,7 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::None => 16,
         Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
         Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
+        Cursor::VerticalText => 19,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.

@@ -68,6 +68,8 @@ enum Scope {
 pub(crate) struct Keymap {
     bindings: RefCell<Vec<Binding>>,
     next: Cell<u32>,
+    /// The view or component whose event handler runs.
+    event_view: Cell<Option<NodeId>>,
     /// The action keymap: the platform's defaults and the app's tables
     /// (made on first use).
     actions: RefCell<Option<ActionKeymap>>,
@@ -94,6 +96,20 @@ impl Keymap {
         self.bindings.borrow_mut().clear();
         self.handlers.borrow_mut().clear();
     }
+}
+
+/// Runs `f`, the handler of an event of node `view`: a `forFocus` binding it
+/// makes is of that view's window.
+pub(crate) fn in_event_of<T>(cx: Ctx, view: NodeId, f: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a Cell<Option<NodeId>>, Option<NodeId>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let at = &keymap(cx).event_view;
+    let _restore = Restore(at, at.replace(Some(view)));
+    f()
 }
 
 /// Runs `f` on the action keymap, made with the platform's defaults first.
@@ -310,7 +326,10 @@ native! {
             (
                 None,
                 crate::window::KeymapWindow::Surface | crate::window::KeymapWindow::None,
-            ) => None,
+            ) if !options.for_focus => None,
+            // The focus of a window stays while another has the keyboard,
+            // whose keys are not that focus' own.
+            (None, _) => crate::window::focus_window(cx, keymap(cx).event_view.get()),
         };
         let (os, apple) = (os(cx), apple(cx));
         // Every binding is checked before any is made.
@@ -680,7 +699,9 @@ export interface KeyBindingOptions {
    * (`onPress`), and other bindings of those keys give way to it; a
    * `forFocus` binding takes them first. Bind it while your view has the
    * focus (`onFocus`) and remove it as the focus leaves (`onBlur`): a tile
-   * whose Space flips its switch and whose Return opens it. */
+   * whose Space flips its switch and whose Return opens it. On the desktops
+   * it fires only in that view's window, which keeps its focus while another
+   * window has the keyboard. */
   forFocus?: boolean;
   /** What the binding takes from the control with the keyboard focus
    * (default false: a focused component's own binding of the keystroke and
@@ -705,7 +726,8 @@ export interface KeyBindingOptions {
   overFocused?: boolean | "pointer";
   /** Where the binding fires. By default it fires in the window it is bound
    * in (a component inside `<Window>`), and in every window when it is bound
-   * in the app root. `"app"`: every window, even when bound inside one.
+   * in the app root (a `forFocus` binding: in the window of the view with
+   * the focus). `"app"`: every window, even when bound inside one.
    * `"window"`: only the window it is bound in; binding it in the app root
    * is an error. */
   scope?: "app" | "window";

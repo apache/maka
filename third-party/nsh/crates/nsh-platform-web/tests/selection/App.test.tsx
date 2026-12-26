@@ -22,3 +22,21 @@ test("a selection across blocks keeps a blank line between them", async () => {
   const copy = app.texts().find((t) => t.startsWith("doc "))!;
   expect(copy).toMatch(/Paragraph two\.\\n\\n• Item one\\n• Item two"$/);
 });
+
+test("a display formula block copies alone and between paragraphs", async () => {
+  const app = await open("./App.tsx", { width: 600, height: 700 });
+  await app.waitFor("label:x^2 + 1");
+  const formula = app.layout("label:x^2 + 1")!;
+  // Selecting the formula block on its own (`app.drag` starts at its center).
+  await app.drag("label:x^2 + 1", { x: -(formula.width + 60), y: 0 });
+  await app.waitUntil(() => app.texts().some((t) => t.startsWith("math ") && t.includes("x^2 + 1")));
+  const alone = app.texts().find((t) => t.startsWith("math "))!;
+  expect(alone).toBe('math "$$\\nx^2 + 1\\n$$"');
+
+  // Selecting across both paragraphs and the formula block between them.
+  const mathDoc = app.layout("id:math")!;
+  await app.drag("text:After formula.", { x: -400, y: -mathDoc.height + 6 });
+  await app.waitUntil(() => app.texts().some((t) => t.startsWith("math ") && t.includes("After formula.")));
+  const across = app.texts().find((t) => t.startsWith("math "))!;
+  expect(across).toMatch(/Before formula\.\\n\\n\$\$\\nx\^2 \+ 1\\n\$\$\\n\\nAfter formula\."$/);
+});

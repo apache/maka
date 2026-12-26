@@ -130,7 +130,7 @@ const page = signal({ start: 0, rows: load(0) });
 />
 ```
 
-对于在末尾不断增长的列表，设置 `hasMore`：当视野中的行进入最后一行的 `loadMoreThreshold`（默认 `20`）范围内时，`onLoadMore` 会针对每个行数触发一次。`loading` 为 true 时它会等待，`loadingView` 插槽显示在行的上方，行仍可滚动，插槽没有绘制内容的地方行仍可点按。没有行时显示 `empty` 插槽。
+对于在末尾不断增长的列表，设置 `hasMore`：当视野中的行进入最后一行的 `loadMoreThreshold`（默认 `20`）范围内时，`onLoadMore` 会触发一次，行数变化后才会再次触发：加载失败不会自动重试，换成行数恰好相同的另一批数据也不会再次触发。`loading` 为 true 时它会等待，`loadingView` 插槽显示在行的上方，行仍可滚动，插槽没有绘制内容的地方行仍可点按。没有行时显示 `empty` 插槽。
 
 内容超过几百万点后，滚动条跨越的是缩放后的范围，所以一百万行仍然可以滚动到每一行。
 

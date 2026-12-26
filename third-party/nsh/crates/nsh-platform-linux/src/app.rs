@@ -837,6 +837,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             return;
         }
         if let Some((_, view)) = &*shown_open.borrow() {
+            crate::window::drop_activation_token();
             for file in files {
                 view.open_url(&file.uri());
             }
@@ -875,6 +876,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             return gtk::glib::ExitCode::SUCCESS;
         }
         if let Some((_, view)) = &*shown_line.borrow() {
+            crate::window::drop_activation_token();
             let cwd = cwd
                 .map(|cwd| cwd.to_string_lossy().into_owned())
                 .unwrap_or_default();
@@ -894,6 +896,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     app.connect_activate(move |app| {
         let Some(source) = source.borrow_mut().take() else {
             if let Some((_, view)) = &*shown.borrow() {
+                crate::window::drop_activation_token();
                 crate::window::reopen(&view.surface);
             }
             return;

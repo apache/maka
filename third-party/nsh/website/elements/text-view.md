@@ -612,11 +612,12 @@ stays a link.
 `Highlighted` and `MathView` (`highlighted` and `math_view` in Rust) stand for the app's own components (a
 highlighter, a formula renderer, or a component of its Rust crate). Without `renderMath` `TextView` typesets a formula itself (`math` and `mathBlock` parts) with KaTeX's TeX support and fonts, in the text's size and color, the same on every platform; TeX it cannot read shows as its source in monospace.
 
-A copy of a selected paragraph gives a formula in its text (`$…$`) as its source, `$x^2$`. Formula blocks (`$$…$$`)
-are not in a text and stay out of a copy. A formula of `renderMath` copies as its source when the
-view it returns has that as its [`copyText`](./text.md#inline-views-and-images):
+Copying a selection gives a typeset inline formula (`$…$`) as `$x^2$` and a typeset formula block (`$$…$$`) as
+`"$$\nx^2\n$$"`. TeX that cannot be typeset copies as its plain source without `$` delimiters. With `renderMath`,
+set [`copyText`](./text.md#inline-views-and-images) on the returned inline view to include its source in a copy:
 `` renderMath={(math) => <MathView tex={math.tex} copyText={`$${math.tex}$`} />} `` (in Rust,
-`.copy_text(format!("${}$", math.tex))`).
+`.copy_text(format!("${}$", math.tex))`). Formula blocks rendered by `renderMath` are standalone views and stay out
+of a copy.
 
 ## Markdown extensions
 

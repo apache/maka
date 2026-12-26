@@ -322,6 +322,29 @@ fn malformed_slice_data_reads_as_prosemirror_reads_it() {
     assert_eq!((odd.open_start, odd.open_end), (2, 2));
 }
 
+/// A context is a flat list: its length, not the HTML's depth, decides how
+/// deep the slice nests.
+#[test]
+fn a_long_context_wraps_no_deeper_than_html_nests() {
+    let depth = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let schema = starter::schema();
+            let parser = DomParser::from_schema(&schema);
+            let doc = parser.parse("<p>x</p>", &ParseOptions::default());
+            let at = doc.resolve(1).unwrap();
+            let context = vec!["&quot;blockquote&quot;,null"; 40_000].join(",");
+            let html = format!(r#"<p data-pm-slice="1 1 [{context}]">a</p>"#);
+            let slice = parser.parse_from_clipboard(&html, &at);
+            assert_eq!(slice.open_start, slice.open_end);
+            slice.open_start
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(depth, MAX_DEPTH);
+}
+
 /// A context node whose type has required attributes stops the
 /// wrapping (ProseMirror's `addContext`), even when the copy recorded
 /// them: its attributes cannot be trusted to make a valid node.

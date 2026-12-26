@@ -288,9 +288,14 @@ faster-hex@2.0.0												X
 fastrand@2.5.0		X										X							
 fax@0.2.7												X							
 fdeflate@0.3.7		X										X							
+fearless_simd@1.4.0		X										X							
 ff@0.14.0		X										X							
 field-offset@0.3.6		X										X							
 filetime@0.2.29		X										X							
+filtra_core@0.1.1		X										X							
+filtra_kernels@0.1.1		X										X							
+filtra_types@0.1.1		X										X							
+filtra@0.1.1		X										X							
 find-msvc-tools@0.1.18		X										X							
 fixedbitset@0.5.7		X										X							
 flagset@0.4.7		X																	
@@ -427,8 +432,8 @@ gzip-header@1.1.0		X										X
 h2@0.4.21												X							
 half@2.7.1		X										X							
 halfbrown@0.4.0		X										X							
-harfrust@0.12.0												X							
 harfrust@0.15.0												X							
+harfrust@0.16.2												X							
 hash32@0.2.1		X										X							
 hashbrown@0.14.5		X										X							
 hashbrown@0.15.5		X										X							
@@ -921,8 +926,8 @@ raw-window-metal@1.1.0		X										X
 rayon-core@1.13.0		X										X							
 rayon@1.12.0		X										X							
 rcgen@0.14.12		X										X							
-read-fonts@0.41.0		X										X							
 read-fonts@0.46.0		X										X							
+read-fonts@0.47.0		X										X							
 ref-cast-impl@1.0.27		X										X							
 ref-cast@1.0.27		X										X							
 referencing@0.46.10												X							
@@ -940,7 +945,7 @@ reloadable-state@0.1.0												X
 renderdoc-sys@1.1.0		X										X							
 reqwest@0.13.5		X										X							
 resb@0.1.2																X			
-resvg@0.48.1		X										X							
+resvg@0.51.0		X										X							
 rfc6979@0.6.0		X										X							
 rgb@0.8.53												X							
 ring@0.17.14		X									X								
@@ -1063,8 +1068,8 @@ simdutf8@0.1.5		X										X
 simple-dns@0.13.1												X							
 simplecss@0.2.2		X										X							
 siphasher@1.0.4		X										X							
-skrifa@0.44.0		X										X							
 skrifa@0.49.0		X										X							
+skrifa@0.50.0		X										X							
 slab@0.4.12												X							
 slotmap@1.1.1																			X
 smallvec@1.16.4		X										X							
@@ -1221,8 +1226,8 @@ ureq-proto@0.7.1		X										X
 ureq@3.5.2		X										X							
 url@2.5.9		X										X							
 urlpattern@0.4.2												X							
-usvg@0.48.1		X										X							
 usvg@0.50.0		X										X							
+usvg@0.51.0		X										X							
 utf-8@0.7.6		X										X							
 utf8_iter@1.0.4		X										X							
 utf8-zero@0.8.1		X										X							

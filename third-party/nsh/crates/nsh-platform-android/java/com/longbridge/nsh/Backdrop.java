@@ -41,7 +41,8 @@ import android.view.ViewTreeObserver;
  * whole), take the whole layer of every backdrop as damaged, replaying and
  * blurring each again (`RenderNode::prepareTreeImpl`). A picture is drawn in
  * software, which cannot draw a WebView, a video, a view with a render effect
- * or on a layer of its own, nor the blur of a backdrop over this one: when
+ * or on a layer of its own, a scroll view while it is stretched past its end,
+ * nor the blur of a backdrop over this one: when
  * the backdrop holds any of those ({@link #needsRenderNodes}), it is recorded
  * into the node directly, as it is every frame. So is a backdrop whatever is
  * behind it changes on frame after frame (an animation under it) when drawing
@@ -549,6 +550,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         }
         // A picture leaves out ripples (`Ripple.draw`): one animating here must show in the blur.
         if (Ripple.animatingIn(v) && overlapsRecorded(v)) return true;
+        // It leaves out the overscroll stretch too, a property of the scroller's render node.
+        if (v instanceof ScrollBox && ((ScrollBox) v).stretching() && overlapsRecorded(v)) return true;
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) v;
             placed = placed && placesAsLaidOut(v);
