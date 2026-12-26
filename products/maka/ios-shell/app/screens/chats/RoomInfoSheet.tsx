@@ -73,6 +73,7 @@ function activity(member: RoomMember) {
 export function RoomInfoSheet(props: {
   item: ScopedSession;
   ctrl: ReturnType<typeof createConversationController>;
+  invitesOnly?: boolean;
   onClose: () => void;
   onJump: (id: string) => void;
   onFiles: () => void;
@@ -82,8 +83,9 @@ export function RoomInfoSheet(props: {
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const generation = () => activeHostInfo(rootId)?.generation;
   const state = ctrl.roomState;
-  const catalog = resource(generation, async () =>
-    settingsRpc(rootId).query('agent', 'roles', { sessionId: session().id }),
+  const catalog = resource(
+    () => !props.invitesOnly && generation(),
+    async () => settingsRpc(rootId).query('agent', 'roles', { sessionId: session().id }),
   );
   const roles = () =>
     catalog.state() === 'ready'
@@ -266,6 +268,35 @@ export function RoomInfoSheet(props: {
       creating.set(false);
     }
   };
+  if (props.invitesOnly)
+    return (
+      <ConversationSheet title={tr('Invite to Room')} onClose={props.onClose} busy={busy()}>
+        <Scroll
+          contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+          style={{ flex: 1 }}
+          keyboardShouldPersistTaps="handled"
+        >
+          <Text
+            style={{
+              ...type.title2,
+              color: token('foreground'),
+              marginHorizontal: spacing.pageX,
+              marginBottom: 16,
+            }}
+          >
+            {session().title}
+          </Text>
+          <RoomInvites
+            rootId={rootId}
+            sessionId={session().id}
+            disabled={disabled()}
+            work={invitations}
+            initiallyExpanded
+          />
+        </Scroll>
+      </ConversationSheet>
+    );
+
   return (
     <ConversationSheet title={tr('Room info')} onClose={props.onClose} busy={busy()}>
       <Scroll
@@ -554,9 +585,10 @@ function RoomInvites(props: {
   sessionId: string;
   disabled: boolean;
   work: ReturnType<typeof settingsWork>;
+  initiallyExpanded?: boolean;
 }) {
   const { rootId, sessionId, work } = props;
-  const expanded = signal(false);
+  const expanded = signal(props.initiallyExpanded ?? false);
   const mode = signal<'collaborate' | 'chat_only'>('collaborate');
   const usesPreset = signal<'1' | '10' | 'custom'>('1');
   const customUses = signal('');

@@ -660,6 +660,32 @@ changes. The full `bounds` and the clipped rectangle `visible` are in the parent
 client pixels. Divide by `scale` for points. The host rounds the corners by `radius` pixels.
 Pause the renderer on `None` and resume on `Some`. NSH moves and clips the window itself.
 
+A composed component (`composed()` / `visual()` / `placed(&mut self, at: Option<Placement>)`)
+receives `Placement::size`, `clip` and `radii` in physical pixels already, so no scale is
+needed to size a swap chain. When a composed component needs the window's points-to-pixels
+scale (for text, line widths or mapping `Pointer` positions from points to pixels), pass it
+as a prop from `currentWindow()` with `pixelRatio()` as the fallback (in Rust:
+`current_window().state()` / `scale_factor`, falling back to `pixel_ratio()`), or read
+`nsh_platform_windows::element_bounds(node)` inside a function passed to `run_on_main_thread`
+(where `node` is the element's `ref` node passed in by the app):
+
+```tsx
+import { pixelRatio } from "nsh";
+import { currentWindow } from "nsh/desktop";
+
+function Preview() {
+  const win = currentWindow(); // while rendering
+  return <MyComponent scale={win.state()?.scaleFactor ?? pixelRatio()} />;
+}
+```
+
+`currentWindow()` follows the tree, so each window reports its own scale and `state()` updates
+when the window moves to a monitor with another scale. In an embedded `AppView` (and before a
+window first shows), `state()` is `null`, so `pixelRatio()` supplies the view's scale instead.
+If the host app sets an interface zoom (`set_ui_scale`), `pixelRatio()` includes it while
+`element_bounds` returns the scale without it. Because the prop can arrive a frame before or
+after `placed`, redraw when `set_prop("scale", ..)` changes.
+
 On Windows NSH draws every view itself with Direct2D, so a component either draws into its container with Direct2D
 (`draw`) or brings a window of its own (`window`: a map control, a third-party view), registered on the
 [`AppView`](./windows.md#embedding-in-a-win32-app) of `nsh-platform-windows`:
@@ -949,6 +975,9 @@ nsh-platform-android = { version = "0.6", default-features = false }
 
 The host registers the crate's components when it makes each view, before the code holding the view registers its
 own: a name registered on the view after that (`AppView::register_component`) replaces the crate's.
+
+An nshm built on another nshm's native component lists that nshm in its own `nsh.json`, so that every app registers
+the component ([Dependencies](./nshm.md#dependencies)).
 
 In the [terminal](./tui.md) (`nsh run --target tui`, `nsh test --target tui`, `nsh package --target tui`) the platform
 is `tui` and the components are those of `nsh_platform_tui`: a `NativeComponent` draws a ratatui widget into the Cells

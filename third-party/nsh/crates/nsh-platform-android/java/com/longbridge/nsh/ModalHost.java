@@ -230,6 +230,7 @@ final class ModalHost {
             window.setWindowAnimations(0);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            SystemUi.matchSecure(mounter.host, window);
             if (!WindowSetup.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, context.getApplicationInfo().targetSdkVersion)) {
                 LegacySystemBars.edgeToEdge(window);
             }
@@ -392,10 +393,11 @@ final class ModalHost {
         statusBar(style, hidden, night);
     }
 
-    /** The dialog's bar icons as the activity's. */
+    /** The dialog's bar icons as the activity's, and its navigation bar hidden where the app's window hides it. */
     private void matchSystemBars(Window window) {
         android.app.Activity activity = SystemUi.activity(mounter.context);
         if (window == null || activity == null) return;
+        SystemUi.matchNavigationBar(mounter.host, window);
         if (Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController from = activity.getWindow().getInsetsController();
             android.view.WindowInsetsController to = window.getInsetsController();

@@ -1045,7 +1045,8 @@ impl RichEditorPlugin {
 
     /// Asks `hook` to handle a paste itself (ProseMirror's `handlePaste`):
     /// `true` when it did (the editor inserts nothing), with what the
-    /// clipboard held.
+    /// clipboard held. The slice has no `content` when there is nothing to
+    /// insert, such as an image pasted in a terminal.
     pub(crate) fn handle_paste(
         this: Instance<Self>,
         #[args(slice, clipboard)] hook: Callback<(SliceJson, RichClipboardContent), bool>,

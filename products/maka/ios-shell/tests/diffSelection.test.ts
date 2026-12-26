@@ -46,11 +46,13 @@ test('arrows follow unified rows through a replacement', () => {
 test('Shift reverses at the anchor and never mixes the opposite side into a quote', () => {
   const anchor = diff.move(diff.defaultQuote, 1, false)!;
   const up = diff.move(anchor, -1, true)!;
+  assert.equal(diff.headText(up), 'same');
   assert.equal(diff.label(up), '10-11');
   assert.equal(diff.snippet(up), 'same\nbefore');
   const back = diff.move(up, 1, true)!;
   assert.equal(diff.snippet(back), 'before');
   const down = diff.move(back, 1, true)!;
+  assert.equal(diff.headText(down), 'tail');
   assert.equal(diff.snippet(down), 'before\ntail');
 });
 

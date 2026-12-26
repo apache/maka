@@ -71,7 +71,7 @@ use crate::{
     ops::{Op, OverlayProp},
     overlay::{
         HINT_DELAY, HINT_ENDLESS, HINT_GRACE_PERIOD, OverlayAnchor, OverlayConfig, Placed,
-        Placement, TooltipContent, inset, place, place_fitted,
+        Placement, TooltipContent, inset, place, place_fitted, place_fitted_on, place_on,
     },
     props::PointerEvents,
 };
@@ -3030,13 +3030,16 @@ impl<M: TextEngine> Core<M> {
         let Some(state) = self.overlay(key) else {
             return frame.origin;
         };
-        let previous = self.nodes[key as usize].frame;
-        if state.closing && !previous.origin.x.0.is_nan() {
-            return previous.origin;
-        }
         let (config, Some(host)) = (state.config, state.host) else {
             return frame.origin;
         };
+        let closing = state.closing;
+        let locked_side = closing
+            .then(|| state.placed.map(|(placed, _)| placed.placement))
+            .flatten();
+        let last_anchor = closing
+            .then(|| state.native_anchor.map(|anchor| anchor.bounds))
+            .flatten();
         let resolved_anchor = self.resolved_anchor(key);
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
@@ -3085,6 +3088,10 @@ impl<M: TextEngine> Core<M> {
                     _ => None,
                 }
             }
+        };
+        let anchor = match resolved_anchor {
+            OverlayAnchor::None => None,
+            _ => anchor.or(last_anchor),
         };
         let Some(anchor) = anchor else {
             // A terminal stacks an overlay's boxes over the page by its
@@ -3200,10 +3207,28 @@ impl<M: TextEngine> Core<M> {
                 };
                 let rtl = self.nodes[key as usize].rtl;
                 let horizontal = config.placement.is_horizontal();
-                match self.natural_extent(key, horizontal, frame.size, area, ring) {
+                match (
+                    locked_side,
+                    self.natural_extent(key, horizontal, frame.size, area, ring),
+                ) {
                     // Its size follows the room it is told: the side is
-                    // chosen at its natural size.
-                    Some(natural) => {
+                    // chosen at its natural size (or kept on its opened
+                    // side while closing so exiting content cannot flip).
+                    (Some(side), Some(natural)) => {
+                        let natural = match horizontal {
+                            true => Size {
+                                width: natural + ring.width * 2.0,
+                                ..framed
+                            },
+                            false => Size {
+                                height: natural + ring.height * 2.0,
+                                ..framed
+                            },
+                        };
+                        place_fitted_on(anchor, natural, area, &config, side, rtl)
+                    }
+                    (Some(side), None) => place_on(anchor, framed, area, &config, side, rtl),
+                    (None, Some(natural)) => {
                         let natural = match horizontal {
                             true => Size {
                                 width: natural + ring.width * 2.0,
@@ -3216,7 +3241,7 @@ impl<M: TextEngine> Core<M> {
                         };
                         place_fitted(anchor, natural, area, &config, rtl)
                     }
-                    None => place(anchor, framed, area, &config, rtl),
+                    (None, None) => place(anchor, framed, area, &config, rtl),
                 }
             }
         };

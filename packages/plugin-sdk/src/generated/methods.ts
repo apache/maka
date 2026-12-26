@@ -13653,6 +13653,7 @@ export interface SettingsStorageOverviewOutput_SettingsStorageOverviewDetails {
   memoryBytes: number;
   memoryEntryCount: number;
   databaseBytes: number;
+  databaseCoreBytes: number;
   databaseWalBytes: number;
   databaseFreelistBytes: number;
   pendingContentReleases: number;

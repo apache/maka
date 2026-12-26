@@ -26,7 +26,7 @@ import { useHost } from './host';
 import { forkTitle, sessionActionTarget, SessionRevisionConflict } from './sessionLifecycle';
 import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
 import { C } from './ui';
-import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { modalInputStyle } from './SettingsField';
 import { SettingsButton } from './SettingsPage';
 import { AppliedRoleDialog } from './AppliedRoleDetails';
@@ -60,17 +60,13 @@ export function SessionActions(props: {
   });
   const active = () => alive && props.current();
   const sameSession = (original: SessionActionTarget) => original.id === session().id;
-  const modal = useModalOpen(props.close);
   const back = (from: SessionMenuAction) => {
-    if (active() && !pending() && page() === from) {
-      if (from === 'rename' || from === 'fork' || from === 'remove') modal.dismiss();
-      else props.close();
-    }
+    if (active() && !pending() && page() === from) props.close();
   };
   const direct =
     action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore';
   const submit = async (action: SessionAction) => {
-    if (!active() || !modal.open() || pending() || !sameSession(action.session)) return;
+    if (!active() || pending() || !sameSession(action.session)) return;
     if (action.kind !== page()) return;
     if (
       (action.kind === 'rename' || action.kind === 'fork') &&
@@ -82,10 +78,7 @@ export function SessionActions(props: {
     error.set('');
     try {
       await props.change(currentAction);
-      if (active()) {
-        if (direct) props.close();
-        else modal.dismiss();
-      }
+      if (active()) props.close();
     } catch (reason) {
       if (!active()) return;
       error.set(errorText(reason, 'Could not update the conversation.'));
@@ -184,12 +177,7 @@ export function SessionActions(props: {
         />
       </If>
       <If when={page() === 'rename' || page() === 'fork'}>
-        <ModalDialog
-          open={modal.open()}
-          size="form"
-          onCancel={() => back(page())}
-          onClose={modal.onClose}
-        >
+        <ModalDialog size="form" onCancel={() => back(page())}>
           <DialogHeader
             title={page() === 'fork' ? tr('Fork conversation') : tr('Rename conversation')}
             detail={
@@ -237,12 +225,7 @@ export function SessionActions(props: {
         </ModalDialog>
       </If>
       <If when={page() === 'remove'}>
-        <ModalDialog
-          open={modal.open()}
-          size="alert"
-          onCancel={() => back('remove')}
-          onClose={modal.onClose}
-        >
+        <ModalDialog size="alert" onCancel={() => back('remove')}>
           <DialogHeader
             title={tr('Delete “{title}”?', {
               title: session().title || tr('Untitled conversation'),

@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    io::Write as _,
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -186,6 +187,9 @@ struct State {
 }
 
 const STATE_FILE: &str = "nsh-trust.json";
+/// A second copy of the state, read when [`STATE_FILE`] is damaged or
+/// missing.
+const BACKUP_FILE: &str = "nsh-trust.json.bak";
 
 /// The keys an app trusts, the revocations it knows and the builds it
 /// accepted: verifies packages ([`TrustStore::verify`]).
@@ -204,13 +208,27 @@ impl TrustStore {
     }
 
     /// A store whose revocations and accepted builds persist in `dir`
-    /// (`nsh-trust.json`; the directory is created).
+    /// (`nsh-trust.json`; the directory is created). A damaged or missing
+    /// file is read from its second copy (`nsh-trust.json.bak`); with that
+    /// one damaged too this fails, as starting over would accept old builds
+    /// and revoked packages.
     pub fn open(dir: impl Into<PathBuf>) -> Result<TrustStore, Error> {
         let dir = dir.into();
-        let state = match std::fs::read_to_string(dir.join(STATE_FILE)) {
-            Ok(json) => serde_json::from_str(&json).map_err(|e| Error::State(e.to_string()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-            Err(e) => return Err(Error::State(e.to_string())),
+        // `None`: the file is not there.
+        let read = |name: &str| match std::fs::read(dir.join(name)) {
+            Ok(json) => {
+                Some(serde_json::from_slice(&json).map_err(|e| Error::State(e.to_string())))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(Error::State(e.to_string()))),
+        };
+        let state = match read(STATE_FILE) {
+            Some(Ok(state)) => state,
+            Some(Err(err)) => match read(BACKUP_FILE) {
+                Some(Ok(state)) => state,
+                _ => return Err(err),
+            },
+            None => read(BACKUP_FILE).unwrap_or_else(|| Ok(State::default()))?,
         };
         Ok(TrustStore {
             roots: Vec::new(),
@@ -330,11 +348,22 @@ impl TrustStore {
         let Some(dir) = &self.dir else { return Ok(()) };
         std::fs::create_dir_all(dir).map_err(|e| Error::State(e.to_string()))?;
         let json = serde_json::to_vec_pretty(&self.state).expect("serializable");
-        // Written whole, then renamed: a crash never leaves half a file.
-        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
-        std::fs::write(&tmp, json).map_err(|e| Error::State(e.to_string()))?;
-        std::fs::rename(&tmp, dir.join(STATE_FILE)).map_err(|e| Error::State(e.to_string()))
+        write_whole(dir, STATE_FILE, &json).map_err(|e| Error::State(e.to_string()))?;
+        // The state is saved: without this copy only a damaged file is lost.
+        let _ = write_whole(dir, BACKUP_FILE, &json);
+        Ok(())
     }
+}
+
+/// Writes file `name` of `dir` whole, on disk before it replaces the one
+/// there: neither a crash nor a power cut leaves half a file.
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, dir.join(name))
 }
 
 impl Certified {

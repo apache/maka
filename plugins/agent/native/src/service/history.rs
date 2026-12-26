@@ -1836,7 +1836,17 @@ mod readable_context_tail_tests {
             origin: Option<MessageOrigin>,
             executor: Option<maka_agent_facts::executor::Selection>,
         ) -> (RunId, Head) {
-            let content = content.into();
+            self.admit_inputs(content.into(), origin, None, executor)
+                .await
+        }
+
+        async fn admit_inputs(
+            &mut self,
+            content: MessageInput,
+            origin: Option<MessageOrigin>,
+            steering: Option<MessageOrigin>,
+            executor: Option<maka_agent_facts::executor::Selection>,
+        ) -> (RunId, Head) {
             let msg_id = format!("msg-{}", self.ts);
             let source_msg = RootSourceMessage {
                 message: DeliveredMessage {
@@ -1855,10 +1865,18 @@ mod readable_context_tail_tests {
                 submitted_intent: None,
                 from_channel: false,
             };
+            let mut source_messages = vec![source_msg];
+            if let Some(origin) = steering {
+                let mut next = source_messages[0].clone();
+                next.message.message_id = format!("{msg_id}-steering");
+                next.message.origin = Some(origin);
+                next.disposition = MessageDisposition::Steering;
+                source_messages.push(next);
+            }
             let input = ContentBlob::json(&RunInput::Message {
                 content,
                 request_fingerprint: None,
-                source_messages: vec![source_msg],
+                source_messages,
             })
             .unwrap();
             let dummy_ref = self.dummy.reference().clone();
@@ -2026,6 +2044,61 @@ mod readable_context_tail_tests {
             let cut = self.history.capture().await.unwrap();
             let view = self.history.view_at(&cut, run).await.unwrap();
             (run, maka_agent_state::Head::from(&view))
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_chat_preserves_non_room_input_in_folded_groups() {
+        let room = MessageOrigin::Room {
+            root_id: None,
+            session_id: "room".into(),
+            message_id: "mention".into(),
+            author: maka_agent_facts::room::RoomAuthor::Human,
+            reply_to: None,
+            mentions: vec![],
+            hop_count: None,
+        };
+        let space = MessageOrigin::RoomSpace {
+            room_id: "room".into(),
+            space_id: "board".into(),
+            seat_id: "seat".into(),
+        };
+        let automation = MessageOrigin::Automation {
+            automation_id: "task".into(),
+            title: "Report".into(),
+        };
+        let worker = MessageOrigin::BotWorker {
+            session_id: "worker".into(),
+            run_id: None,
+        };
+        let mut fx = Fixture::open().await;
+        for (first, second) in [
+            (room.clone(), automation.clone()),
+            (space.clone(), automation.clone()),
+            (room.clone(), worker.clone()),
+            (space.clone(), worker.clone()),
+            (room.clone(), space.clone()),
+        ] {
+            fx.admit_inputs("update".into(), Some(first), Some(second), None)
+                .await;
+        }
+        let snap = fx.snapshot(fx.history.capture().await.unwrap()).await;
+        for position in [P::Start, P::Tail] {
+            let wire::Page::Ready { chunks, .. } =
+                snapshot_page(&snap, position, true, V::Chat, &CancellationToken::new())
+                    .await
+                    .unwrap();
+            let expected = [&automation, &automation, &worker, &worker, &room];
+            assert_eq!(chunks.len(), expected.len());
+            for (chunk, origin) in chunks.iter().zip(expected) {
+                assert_eq!(chunk.origin.as_ref(), Some(origin));
+                let work = chunk.work.as_ref().unwrap();
+                assert_eq!(work.messages, 2);
+                assert_eq!(
+                    work.reported_worker.as_deref(),
+                    (origin == &worker).then_some("worker")
+                );
+            }
         }
     }
 

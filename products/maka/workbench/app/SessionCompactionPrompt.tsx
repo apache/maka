@@ -25,7 +25,7 @@ import { SettingsEditor } from './SettingsField';
 import { SessionRevisionConflict } from './sessionLifecycle';
 import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
 import { createText, errorText } from './text';
-import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import { C, bodyTextStyle, captionTextStyle, isTouchIdiom } from './ui';
 
@@ -55,8 +55,7 @@ export function SessionCompactionPrompt(props: {
   cleanup(() => {
     alive = false;
   });
-  const modal = useModalOpen(props.close);
-  const current = () => alive && props.current() && modal.open();
+  const current = () => alive && props.current();
   const form = () => {
     const value = state();
     return 'form' in value ? value.form : null;
@@ -119,7 +118,7 @@ export function SessionCompactionPrompt(props: {
     });
   };
   const close = () => {
-    if (current() && !pending() && !composing()) modal.dismiss();
+    if (current() && !pending() && !composing()) props.close();
   };
   const save = async () => {
     const value = state();
@@ -132,7 +131,7 @@ export function SessionCompactionPrompt(props: {
         session: { ...target, revision: value.form.revision },
         prompt: prompt(value.form),
       });
-      if (current()) modal.dismiss();
+      if (current()) props.close();
     } catch (reason) {
       if (!current()) return;
       error.set(errorText(reason, 'Could not save compaction instructions.'));
@@ -144,13 +143,7 @@ export function SessionCompactionPrompt(props: {
   };
   void load();
   return (
-    <ModalDialog
-      open={modal.open()}
-      size="editor"
-      height={800}
-      onCancel={close}
-      onClose={modal.onClose}
-    >
+    <ModalDialog size="editor" height={800} onCancel={close}>
       <View style={{ gap: 8 }}>
         <DialogHeader title={tr('Conversation compaction prompt')} />
         <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
@@ -185,7 +178,7 @@ export function SessionCompactionPrompt(props: {
               label={tr('Use global settings')}
               tone="quiet"
               selected={value().choice.kind === 'inherited'}
-              disabled={!modal.open() || pending()}
+              disabled={pending()}
               accessibilityLabel={tr('Use global compaction prompt')}
               onPress={inputAction(inherit, null)}
             />
@@ -195,7 +188,6 @@ export function SessionCompactionPrompt(props: {
         <If when={state().kind === 'failed' || state().kind === 'conflict'}>
           <SettingsButton
             label={state().kind === 'conflict' ? tr('Reload (discard edits)') : tr('Retry')}
-            disabled={!modal.open()}
             onPress={() => void load()}
           />
         </If>
@@ -203,14 +195,14 @@ export function SessionCompactionPrompt(props: {
           label={tr('Cancel')}
           accessibilityLabel={tr('Cancel conversation compaction prompt')}
           tone="quiet"
-          disabled={!modal.open() || pending()}
+          disabled={pending()}
           onPress={close}
         />
         <SettingsButton
           label={state().kind === 'saving' ? tr('Saving…') : tr('Save')}
           accessibilityLabel={tr('Save conversation compaction prompt')}
           tone="primary"
-          disabled={!modal.open() || state().kind !== 'editing' || !dirty()}
+          disabled={state().kind !== 'editing' || !dirty()}
           onPress={() => void save()}
         />
       </DialogFooter>

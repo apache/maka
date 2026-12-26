@@ -666,7 +666,7 @@ fn quotes() -> impl IntoElement {
 `editor()` (feature `editor`, on by default) is a code editor with highlighting, folding, search and diagnostics.
 
 ```rust
-use nsh_base::{Editor, EditorApi, editor};
+use nsh_base::{Editor, EditorApi, EditorChange, editor};
 use nsh_core::prelude::*;
 
 fn code() -> impl IntoElement {
@@ -684,7 +684,7 @@ fn code() -> impl IntoElement {
             editor()
                 .value(move || Some(source.get()))
                 .language("rust")
-                .on_change(move |value: &SharedString| source.set(value.clone()))
+                .on_change(move |change: &EditorChange| source.set(change.value.clone()))
                 .read_only(false)
                 .soft_wrap(true)
                 .font_size(px(13.0))
@@ -695,7 +695,8 @@ fn code() -> impl IntoElement {
 ```
 
 - `.value` takes an `Option`, so its closure returns `Some(..)`. Each keystroke sends the whole text through `on_change`.
-  For a large file, use `.default_value(..)` and read the text only when saving.
+  For a large file, use `.default_value(..)` and read the text only when saving. `change.edits` has the separate edits,
+  for an app that keeps its own copy of the text (a syntax tree, a language server's document).
 - Give it `.flex_1()` or a height. It scrolls itself, so do not put it in a `scroll`.
 - `font_size`, `line_height` and `font_family` are props, not styles, because the editor measures text itself.
 - Part colors come from `.classes(..)` and `.styles(..)` (`EditorClasses`, `EditorStyles`).

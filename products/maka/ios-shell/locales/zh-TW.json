@@ -456,6 +456,7 @@
   "Quote limit reached ({count})": "已達引用上限（{count} 則）",
   "Quote line to chat": "引用此行至對話",
   "Quote line {line} to chat": "引用第 {line} 行至對話",
+  "Quote selection": "引用所選",
   "Quoted {path}": "已引用 {path}",
   "Quoted {path}:{line}": "已引用 {path}:{line}",
   "Rate limited": "已達請求頻率上限",
@@ -577,6 +578,13 @@
   "Settings": "設定",
   "Shadowed": "已被覆蓋",
   "Share or export full reply…": "分享或匯出完整回覆…",
+  "Select file": "選取檔案",
+  "Deselect file": "取消選取檔案",
+  "Select first line": "選取第一行",
+  "Previous line": "上一行",
+  "Next line": "下一行",
+  "Original, {line}: {text}": "原始版本，第 {line} 行：{text}",
+  "Updated, {line}: {text}": "新版本，第 {line} 行：{text}",
   "Select files": "選取檔案",
   "Extend selection up": "向上延伸選取範圍",
   "Extend selection down": "向下延伸選取範圍",
@@ -1078,5 +1086,9 @@
   "Editing {detail}": "正在編輯 {detail}",
   "Reading {detail}": "正在讀取 {detail}",
   "Worker running": "處理中",
-  "Expired": "已過期"
+  "Expired": "已過期",
+  "Join Room…": "加入房間…",
+  "Invite to Room…": "邀請加入房間…",
+  "Invite to Room": "邀請加入房間",
+  "Enter a valid Room invitation link.": "請輸入有效的房間邀請連結。"
 }

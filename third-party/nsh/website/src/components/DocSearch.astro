@@ -68,6 +68,8 @@ const starts = isZh
       showImages: false,
       resetStyles: false,
       showSubResults: true,
+      // Pagefind wants every word on the page: "how to" would drop most answers.
+      processTerm: (term: string) => term.replace(/^\s*how (?:to|do i|can i)\s+(?=\S)/i, ''),
       processResult: (result: any) => {
         result.url = withoutTrailingSlash(result.url);
         for (const sub of result.sub_results ?? []) {

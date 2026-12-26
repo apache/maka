@@ -5,8 +5,10 @@
 //!
 //! A window without web views or composed components draws its whole tree
 //! into its flip-model swap chain ([`crate::render::frame`]) and has no
-//! composition at all. The first of them in a surface makes its
-//! [`Composition`]: a
+//! composition at all, except a child of an NSH window (`AppView` embedded
+//! in another NSH window), which is composition-shown from creation so
+//! that it can later move into its host's tree. Otherwise the first web
+//! view or composed component in a surface makes its [`Composition`]: a
 //! DirectComposition target on the window, above the window's own swap
 //! chain, whose root holds, bottom to top, each web view's visual
 //! ([`Portal`], the WebView2 controller's root visual target) and after
@@ -42,6 +44,12 @@
 //! (`windows={{ backdrop }}`), it moves to the upper slot, above them, and
 //! the lower one holds the system's blur under those views
 //! ([`crate::backdrop`]); it moves back after the last one.
+//!
+//! An embedded `AppView` ([`crate::native`]) shown in a host window has no
+//! target of its own while it is shown there: its composition is nested
+//! ([`Composition::new_nested`]) under the panel's portal in the host's
+//! tree, so its web views and composed components stack inside the panel,
+//! under whatever the host draws after it.
 
 use std::{
     cell::{Cell, RefCell},
@@ -95,6 +103,14 @@ pub struct Placement {
     pub alpha: f32,
 }
 
+/// One clipping ancestor's rounded rectangle (window pixels): its bounds
+/// and its corner radii (clockwise from the top left).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RoundedClip {
+    pub(crate) rect: D2D_RECT_F,
+    pub(crate) radii: [f32; 4],
+}
+
 impl Placement {
     /// Its window rectangle (pixels) when it is only translated, as
     /// WebView2's bounds (pop-ups and the IME are placed from them).
@@ -115,15 +131,25 @@ impl Placement {
 static NEXT_COMPOSITION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The DirectComposition tree of one surface's window. Made with its first
-/// web view or composed component, gone with the last (each [`Portal`],
-/// and each composed component's item, holds it).
+/// web view or composed component, or at creation for a transparent
+/// window and a child window of an NSH host's
+/// ([`crate::window::create`] — kept with the window, and made anew when
+/// an embedding is left); a nested tree has no window of its own. A
+/// made-for-hosts tree is gone with the last web view or composed
+/// component (each [`Portal`], and each composed component's item,
+/// holds it).
 pub(crate) struct Composition {
     id: u64,
     device: IDCompositionDesktopDevice,
     /// The window, and the target on it: in its lower slot, or in its
     /// upper one while it shows backdrops ([`Composition::backdrops_placed`]).
+    /// An invalid window and no target: the tree is nested under a visual
+    /// of another window's composition ([`Composition::new_nested`],
+    /// `parent`).
     hwnd: HWND,
-    target: Option<RefCell<IDCompositionTarget>>,
+    target: RefCell<Option<IDCompositionTarget>>,
+    /// The visual this tree's root hangs under while nested.
+    parent: Option<IDCompositionVisual2>,
     topmost: Cell<bool>,
     root: IDCompositionVisual2,
     /// The layers made so far: layer `i` holds what is drawn after the
@@ -138,6 +164,8 @@ pub(crate) struct Composition {
     /// could not be made in this window (it is not tried again).
     backdrops: RefCell<Option<crate::backdrop::Backdrops>>,
     backdrops_failed: Cell<bool>,
+    /// A nested composition's backdrop views were reported (logged once).
+    nested_backdrops_logged: Cell<bool>,
     #[cfg(test)]
     release_count: Cell<u32>,
 }
@@ -172,21 +200,51 @@ impl Composition {
             let root = device.CreateVisual()?;
             target.SetRoot(&root)?;
             device.Commit()?;
-            Ok(Self::tree(hwnd, device, root, Some(target)))
+            Ok(Self::made(device, hwnd, Some(target), None, root))
         }
     }
 
-    fn tree(
-        hwnd: HWND,
+    /// A composition with no window of its own: its root hangs under
+    /// `parent`, a visual of `host`'s device (an embedded surface's tree
+    /// inside its host window's, [`crate::surface::Surface::embed_under`]).
+    /// Its layers, portals and base swap chain are made on that device and
+    /// stacked by [`Composition::arrange`] as any composition's are.
+    pub(crate) fn new_nested(
+        host: &Composition,
+        parent: &IDCompositionVisual2,
+    ) -> Result<Rc<Composition>> {
+        // SAFETY: plain calls on the host's live device and tree.
+        unsafe {
+            let device = host.device.clone();
+            let root = device.CreateVisual()?;
+            parent.AddVisual(&root, true, None)?;
+            if let Err(err) = device.Commit() {
+                let _ = parent.RemoveVisual(&root);
+                return Err(err);
+            }
+            Ok(Self::made(
+                device,
+                HWND::default(),
+                None,
+                Some(parent.clone()),
+                root,
+            ))
+        }
+    }
+
+    fn made(
         device: IDCompositionDesktopDevice,
-        root: IDCompositionVisual2,
+        hwnd: HWND,
         target: Option<IDCompositionTarget>,
-    ) -> Rc<Self> {
+        parent: Option<IDCompositionVisual2>,
+        root: IDCompositionVisual2,
+    ) -> Rc<Composition> {
         Rc::new(Composition {
             id: NEXT_COMPOSITION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             device,
             hwnd,
-            target: target.map(RefCell::new),
+            target: RefCell::new(target),
+            parent,
             topmost: Cell::new(false),
             root,
             layers: RefCell::default(),
@@ -194,9 +252,31 @@ impl Composition {
             base: RefCell::default(),
             backdrops: RefCell::default(),
             backdrops_failed: Cell::new(false),
+            nested_backdrops_logged: Cell::new(false),
             #[cfg(test)]
             release_count: Cell::new(0),
         })
+    }
+
+    /// Takes this tree out of its window (or out of its parent visual,
+    /// nested): nothing of it shows until it is put back.
+    pub(crate) fn detach(&self) {
+        // SAFETY: plain calls on the live tree, on its thread.
+        unsafe {
+            if let Some(target) = self.target.borrow().as_ref() {
+                let _ = target.SetRoot(None);
+            } else if let Some(parent) = &self.parent {
+                let _ = parent.RemoveVisual(&self.root);
+            }
+            let _ = self.device.Commit();
+        }
+    }
+
+    /// Whether this tree is nested under another composition's visual
+    /// ([`Composition::new_nested`]) rather than on a window of its own.
+    #[cfg(test)]
+    pub(crate) fn nested(&self) -> bool {
+        self.parent.is_some()
     }
 
     /// The bitmap layer `index` is drawn into this frame (made, resized or
@@ -363,6 +443,12 @@ impl Composition {
         }
     }
 
+    /// How many visuals the last `arrange` put in the tree.
+    #[cfg(test)]
+    pub(crate) fn arranged_count(&self) -> usize {
+        self.order.borrow().len()
+    }
+
     /// Shows `swap` (a transparent window's own swap chain, made again
     /// after a device loss) at the bottom of the tree, below the web views
     /// and their layers.
@@ -399,7 +485,13 @@ impl Composition {
     /// shows none from then on, its views' own backgrounds as before.
     pub(crate) fn backdrops_placed(&self, at: &[Placement]) {
         // Only the window root owns the two HWND composition slots.
-        if self.target.is_none() {
+        if self.target.borrow().is_none() {
+            if self.parent.is_some()
+                && !at.is_empty()
+                && !self.nested_backdrops_logged.replace(true)
+            {
+                log::warn!("compose: no backdrop in a nested composition");
+            }
             return;
         }
         let mut backdrops = self.backdrops.borrow_mut();
@@ -471,9 +563,11 @@ impl Composition {
         // SAFETY: plain calls on the live device, targets and tree, on
         // their thread; the old target is released once the root moved.
         unsafe {
+            let old = self.target.borrow().clone();
+            let Some(old) = old else {
+                return Ok(());
+            };
             let target = self.device.CreateTargetForHwnd(self.hwnd, topmost)?;
-            let slot = self.target.as_ref().expect("window composition");
-            let old = slot.borrow();
             old.SetRoot(None)?;
             if let Err(err) = target
                 .SetRoot(&self.root)
@@ -484,8 +578,7 @@ impl Composition {
                 let _ = old.SetRoot(&self.root);
                 return Err(err);
             }
-            drop(old);
-            *slot.borrow_mut() = target;
+            *self.target.borrow_mut() = Some(target);
         }
         self.topmost.set(topmost);
         Ok(())
@@ -531,6 +624,11 @@ impl Composition {
     #[cfg(test)]
     pub(crate) fn release_count_for_test(&self) -> u32 {
         self.release_count.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn order_len_for_test(&self) -> usize {
+        self.order.borrow().len()
     }
 
     /// Returns `(has_target, swap_alloc_id)` for overlay `layer` `index`.
@@ -596,16 +694,27 @@ pub(crate) fn composition_swap_chain(
     unsafe { factory.CreateSwapChainForComposition(&gfx.d3d, &desc, None) }
 }
 
-/// The outer visual clips against ancestors in window pixels and applies
-/// opacity. The inner visual transforms and rounds a page or plugin tree.
+/// A web view's visuals: an outer one with its ancestors' clip (window
+/// pixels) and its opacity, holding an inner one with its transform and
+/// rounded corners, which WebView2 draws the page into. Between them hang
+/// one clipped visual per rounded clipping ancestor, so an ancestor's
+/// corners cut the page as they cut nsh's own drawing.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
 pub(crate) struct Portal {
     /// Keeps the window's composition alive while it contains this item.
     composition: Rc<Composition>,
     outer: IDCompositionVisual2,
     inner: IDCompositionVisual2,
     corners: IDCompositionRectangleClip,
-    /// What was applied last.
-    applied: Cell<Option<Placement>>,
+    /// The ancestor-clip visuals between `outer` and `inner`, made as
+    /// placements first need them and kept (disabled past the last one a
+    /// placement uses).
+    clips: RefCell<Vec<(IDCompositionVisual2, IDCompositionRectangleClip)>>,
+    /// Making more ancestor-clip visuals failed (logged once): no
+    /// further growth is tried for this portal.
+    clips_failed: Cell<bool>,
+    /// What was applied last (placement and its ancestors' clips).
+    applied: RefCell<Option<(Placement, Rc<[RoundedClip]>)>>,
 }
 
 impl Portal {
@@ -623,7 +732,9 @@ impl Portal {
                 outer,
                 inner,
                 corners,
-                applied: Cell::new(None),
+                clips: RefCell::default(),
+                clips_failed: Cell::new(false),
+                applied: RefCell::default(),
                 composition,
             })
         }
@@ -634,15 +745,16 @@ impl Portal {
     }
 
     pub(crate) fn placement(&self) -> Option<Placement> {
-        self.applied.get()
+        self.applied.borrow().as_ref().map(|(p, _)| *p)
     }
 
     pub(crate) fn subtree(&self) -> Rc<Composition> {
-        Composition::tree(
-            self.owner(),
+        Composition::made(
             self.composition.device.clone(),
-            self.inner.clone(),
+            self.owner(),
             None,
+            None,
+            self.inner.clone(),
         )
     }
 
@@ -669,40 +781,138 @@ impl Portal {
         }
     }
 
-    /// Puts the visuals at `p` (committed by [`Composition::arrange`]).
-    pub(crate) fn place(&self, p: &Placement) {
-        if self.applied.replace(Some(*p)) == Some(*p) {
+    /// Puts the visuals at `p` under its clipping ancestors' rounded
+    /// rectangles `clips` (committed by [`Composition::arrange`]).
+    pub(crate) fn place(&self, p: &Placement, clips: &[RoundedClip]) {
+        if self
+            .applied
+            .borrow()
+            .as_ref()
+            .is_some_and(|(old, old_clips)| old == p && old_clips.as_ref() == clips)
+        {
             return;
         }
+        // Recorded below, after applying: a placement whose clip visuals
+        // could not be made is tried again at the next frame.
+        let clips_done = self.place_clips(clips);
         let (w, h) = (p.size.0 as f32, p.size.1 as f32);
         // SAFETY: plain calls on the live visuals, on their thread.
         unsafe {
             let _ = self.inner.SetTransform2(&p.matrix);
-            let c = &self.corners;
-            let _ = c.SetLeft2(0.0);
-            let _ = c.SetTop2(0.0);
-            let _ = c.SetRight2(w);
-            let _ = c.SetBottom2(h);
-            let [tl, tr, br, bl] = p.radii;
-            let _ = c.SetTopLeftRadiusX2(tl);
-            let _ = c.SetTopLeftRadiusY2(tl);
-            let _ = c.SetTopRightRadiusX2(tr);
-            let _ = c.SetTopRightRadiusY2(tr);
-            let _ = c.SetBottomRightRadiusX2(br);
-            let _ = c.SetBottomRightRadiusY2(br);
-            let _ = c.SetBottomLeftRadiusX2(bl);
-            let _ = c.SetBottomLeftRadiusY2(bl);
+            Self::set_clip(
+                &self.corners,
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w,
+                    bottom: h,
+                },
+                p.radii,
+            );
             let _ = self.outer.SetClip2(&p.clip);
             if let Ok(v) = self.outer.cast::<IDCompositionVisual3>() {
                 let _ = v.SetOpacity2(p.alpha.clamp(0.0, 1.0));
             }
+        }
+        if clips_done {
+            *self.applied.borrow_mut() = Some((*p, Rc::from(clips)));
+        } else {
+            // The visuals already moved: no stale record may survive.
+            *self.applied.borrow_mut() = None;
+        }
+    }
+
+    fn set_clip(clip: &IDCompositionRectangleClip, rect: &D2D_RECT_F, radii: [f32; 4]) {
+        // SAFETY: plain calls on a live clip, on its thread.
+        unsafe {
+            let _ = clip.SetLeft2(rect.left);
+            let _ = clip.SetTop2(rect.top);
+            let _ = clip.SetRight2(rect.right);
+            let _ = clip.SetBottom2(rect.bottom);
+            let [tl, tr, br, bl] = radii;
+            let _ = clip.SetTopLeftRadiusX2(tl);
+            let _ = clip.SetTopLeftRadiusY2(tl);
+            let _ = clip.SetTopRightRadiusX2(tr);
+            let _ = clip.SetTopRightRadiusY2(tr);
+            let _ = clip.SetBottomRightRadiusX2(br);
+            let _ = clip.SetBottomRightRadiusY2(br);
+            let _ = clip.SetBottomLeftRadiusX2(bl);
+            let _ = clip.SetBottomLeftRadiusY2(bl);
+        }
+    }
+
+    /// Puts the ancestor-clip visuals between `outer` and `inner` at
+    /// `clips` (window pixels; identities: no transform of their own):
+    /// made as a placement first needs more of them than any before it,
+    /// and disabled (an unbounded clip) past the last one it uses.
+    fn place_clips(&self, clips: &[RoundedClip]) -> bool {
+        let mut pool = self.clips.borrow_mut();
+        // SAFETY: plain calls on the live visuals, on their thread.
+        unsafe {
+            let grow = pool.len() < clips.len() && !self.clips_failed.get();
+            while pool.len() < clips.len() && !self.clips_failed.get() {
+                let visual = self.composition.device.CreateVisual();
+                let clip = self.composition.device.CreateRectangleClip();
+                let (Ok(visual), Ok(clip)) = (visual, clip) else {
+                    log::warn!("compose: no ancestor clip visual for a portal");
+                    self.clips_failed.set(true);
+                    break;
+                };
+                if visual.SetClip(&clip).is_err() {
+                    if !self.clips_failed.replace(true) {
+                        log::warn!("compose: no ancestor clip visual for a portal");
+                    }
+                    break;
+                }
+                pool.push((visual, clip));
+            }
+            if grow && !pool.is_empty() {
+                // Rehangs the chain outer -> clips... -> inner (the inner's
+                // content and tree below it are untouched by the move).
+                if let Err(err) = self.outer.RemoveAllVisuals() {
+                    log::warn!("compose: cannot rehang a portal's clips: {err}");
+                }
+                let mut parent = self.outer.clone();
+                for (visual, _) in pool.iter() {
+                    if let Err(err) = parent.AddVisual(visual, true, None) {
+                        log::warn!("compose: cannot rehang a portal's clips: {err}");
+                        break;
+                    }
+                    parent = visual.clone();
+                }
+                if (parent.as_raw() == self.outer.as_raw()
+                    || pool
+                        .last()
+                        .is_some_and(|(v, _)| parent.as_raw() == v.as_raw()))
+                    && let Err(err) = parent.AddVisual(&self.inner, true, None)
+                {
+                    log::warn!("compose: cannot rehang a portal's clips: {err}");
+                }
+            }
+            for (i, (_, clip)) in pool.iter().enumerate() {
+                let (rect, radii) = match clips.get(i) {
+                    Some(c) => (&c.rect, c.radii),
+                    // Disabled: clipped to a rectangle far past the window.
+                    None => (
+                        &D2D_RECT_F {
+                            left: -1.0e7,
+                            top: -1.0e7,
+                            right: 1.0e7,
+                            bottom: 1.0e7,
+                        },
+                        [0.0; 4],
+                    ),
+                };
+                Self::set_clip(clip, rect, radii);
+            }
+            pool.len() >= clips.len()
         }
     }
 
     /// The item was not drawn: its visual is out of the tree until it
     /// is drawn again (the next arrangement leaves it out).
     pub(crate) fn hidden(&self) {
-        self.applied.set(None);
+        *self.applied.borrow_mut() = None;
     }
 }
 
@@ -842,7 +1052,7 @@ mod tests {
             continuous: true,
             ..card()
         };
-        c.backdrops_placed(&[smooth]);
+        c.backdrops_placed(std::slice::from_ref(&smooth));
         assert!(c.has_backdrops());
         c.backdrops_placed(&[Placement {
             matrix: Matrix3x2::translation(20.0, 10.0),
@@ -865,6 +1075,7 @@ mod tests {
             assert!(other.CreateTargetForHwnd(hwnd, true).is_ok());
             assert!(other.CreateTargetForHwnd(hwnd, false).is_err());
         }
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
     }
@@ -889,6 +1100,7 @@ mod tests {
         c.backdrops_placed(&[card()]);
         assert!(!c.topmost());
         assert!(!c.has_backdrops());
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
     }
@@ -914,6 +1126,7 @@ mod tests {
         c.backdrops_placed(&[card()]);
         assert!(!c.has_backdrops());
         assert!(!c.topmost());
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
@@ -958,6 +1171,43 @@ mod tests {
         assert_eq!((b.left, b.top, b.right, b.bottom), (10, 21, 110, 71));
     }
 
+    /// A portal hangs one clipped visual per rounded clipping ancestor
+    /// between its outer and inner visuals, made as placements first need
+    /// them.
+    #[test]
+    fn a_portal_clips_to_its_rounded_ancestors() {
+        let (app, c) = see_through();
+        let portal = Portal::new(c.clone()).unwrap();
+        let clip = |left: f32| RoundedClip {
+            rect: r(left, 0.0, left + 100.0, 50.0),
+            radii: [6.0; 4],
+        };
+        let at = card();
+        portal.place(&at, &[clip(0.0), clip(10.0)]);
+        assert_eq!(portal.clips.borrow().len(), 2);
+        // Fewer ancestors than the pool: the extra visuals stay, disabled.
+        portal.place(&at, &[clip(20.0)]);
+        assert_eq!(portal.clips.borrow().len(), 2);
+        // More ancestors than before: the pool grows.
+        let three = [clip(0.0), clip(10.0), clip(20.0)];
+        portal.place(&at, &three);
+        assert_eq!(portal.clips.borrow().len(), 3);
+        let applied = portal.applied.borrow();
+        let (placed, clips) = applied.as_ref().expect("place recorded");
+        assert_eq!(*placed, at);
+        assert_eq!(clips.as_ref(), three.as_slice());
+        drop(applied);
+        portal.hidden();
+
+        let nested = Composition::new_nested(&c, portal.target()).unwrap();
+        assert!(nested.nested());
+        assert!(!c.nested());
+        nested.detach();
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
     #[test]
     fn release_surfaces_drops_both_layer_target_and_swap_and_restores() {
         let Ok(gfx) = crate::gfx::get() else {
@@ -988,6 +1238,66 @@ mod tests {
             assert!(layers[0].target.is_some());
             assert!(layers[0].swap.is_some());
         }
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// Releasing the last hosted item queues a whole frame that takes
+    /// the arranged layers out of a kept (`base`) tree: until that
+    /// frame draws they stay (no blank frame), after it they are gone
+    /// (a frame without a composition never arranges).
+    #[test]
+    fn closing_the_last_host_takes_layers_out_of_a_kept_tree() {
+        struct StubItem(IDCompositionVisual2);
+
+        impl crate::view::Hosted for StubItem {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn visual(&self) -> Option<IDCompositionVisual2> {
+                Some(self.0.clone())
+            }
+        }
+
+        let (app, c) = see_through();
+        let surface = app.surface();
+        surface.compose().expect("the base is picked up");
+        // SAFETY: a visual on the test's own device.
+        let visual = unsafe { c.device().CreateVisual() }.unwrap();
+        let view = crate::view::NshView::new(9, nsh_core::ViewKind::View);
+        view.insert_before(&surface.root, None);
+        {
+            let mut s = view.state_mut();
+            s.frame = crate::geom::rect(10.0, 10.0, 100.0, 50.0);
+            s.natives.push(crate::view::Native {
+                item: Rc::new(StubItem(visual)) as Rc<dyn crate::view::Hosted>,
+                rect: crate::geom::rect(10.0, 10.0, 100.0, 50.0),
+            });
+        }
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 120.0);
+        surface.paint();
+        let arranged = c.order.borrow().len();
+        assert!(arranged >= 1, "the item's visual is arranged");
+        view.state_mut().natives.clear();
+        let _ = surface.take_damage();
+        assert!(!surface.has_damage());
+        surface.note_host_closed();
+        assert!(surface.composition().is_none());
+        assert_eq!(
+            c.order.borrow().len(),
+            arranged,
+            "layers stay until the next frame takes them out"
+        );
+        assert!(surface.has_damage(), "a whole frame is queued");
+        // The hidden window's frame can sit in target/present retry
+        // after the release; pump so its retry timer fires.
+        assert!(
+            surface.paint_until(|| c.order.borrow().is_empty()),
+            "the next frame took them out"
+        );
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }

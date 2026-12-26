@@ -77,6 +77,77 @@ export function canOpenWorkspaceResource(
   return sessionId !== null && !(hideWorkspaceTools?.(sessionId) ?? false);
 }
 
+export function isHumanOnlyTerminalScope(
+  sessionId: string | null,
+  hideWorkspaceTools?: boolean,
+): boolean {
+  return sessionId === null || Boolean(hideWorkspaceTools);
+}
+
+export function resolveTerminalBackingSession(
+  sessionId: string | null,
+  sessions: readonly string[],
+  hideWorkspaceTools?: (sessionId: string) => boolean,
+  botSessionId?: string | null,
+): string | null {
+  if (sessionId !== null) return sessionId;
+  if (botSessionId) return botSessionId;
+  // Root scope only backs its human-only quick terminal with the hidden-workspace Bot
+  // session ($HOME); never borrow a regular workspace session.
+  return sessions.find((id) => hideWorkspaceTools?.(id) ?? false) ?? null;
+}
+
+export function canOpenTerminalSection(
+  sessionId: string | null,
+  backingSessionId: string | null,
+  options?: { hideWorkspaceTools?: boolean; localHost?: boolean },
+): boolean {
+  const humanOnly = isHumanOnlyTerminalScope(sessionId, options?.hideWorkspaceTools);
+  if (humanOnly && options?.localHost === false) return false;
+  return sessionId !== null || (backingSessionId !== null && backingSessionId !== '');
+}
+
+export function isPersonalTerminalForScope(
+  entry: {
+    initiator: 'user' | 'agent';
+    ownership: { kind: string };
+    visibility: 'user' | 'model';
+    result: { mode: string };
+  },
+  humanOnly: boolean,
+): boolean {
+  if (
+    entry.initiator !== 'user' ||
+    entry.ownership.kind !== 'local' ||
+    entry.result.mode !== 'pty'
+  ) {
+    return false;
+  }
+  return humanOnly ? entry.visibility === 'user' : entry.visibility === 'model';
+}
+
+export function terminalInventoryKey(sessionId: string, humanOnly: boolean): string {
+  return `${sessionId}:${humanOnly ? 'human' : 'workspace'}`;
+}
+
+export function isCurrentTerminalInventory<T>(
+  inventories: ReadonlyMap<string, T>,
+  sessionId: string,
+  humanOnly: boolean,
+  list: T,
+): boolean {
+  return inventories.get(terminalInventoryKey(sessionId, humanOnly)) === list;
+}
+
+export function pruneTerminalInventories<T extends { sessionId: string }>(
+  inventories: Map<string, T>,
+  activeSessionIds: ReadonlySet<string>,
+): void {
+  for (const [key, entry] of inventories) {
+    if (!activeSessionIds.has(entry.sessionId)) inventories.delete(key);
+  }
+}
+
 export function shouldDispatchFileToExtensionStage(
   hasAnchor: boolean,
   displaySession: string | null,

@@ -143,6 +143,9 @@ mod tests {
         fn draws_colors_from_text(&self) -> bool {
             self.0.draws_colors_from_text()
         }
+        fn shapes_across_paint_spans(&self) -> bool {
+            self.0.shapes_across_paint_spans()
+        }
         fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
             self.0.layout(prepared, size)
         }

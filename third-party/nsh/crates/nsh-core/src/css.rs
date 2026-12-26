@@ -8,6 +8,7 @@
 use crate::{
     canvas::FillRule,
     effects::{ClipInset, ClipPath},
+    element::MAX_EXPR_DEPTH,
     geometry::{Points, REM_SIZE, point},
     style::Color,
 };
@@ -211,6 +212,12 @@ pub(crate) fn with_current_color(s: &str, color: Color) -> String {
 
 /// Parses a CSS color.
 pub(crate) fn color(s: &str) -> Option<Color> {
+    color_in(s, 0)
+}
+
+/// Parses a CSS color inside `outer` color functions: one nested past
+/// [`MAX_EXPR_DEPTH`] is no color, which bounds the recursion.
+fn color_in(s: &str, outer: usize) -> Option<Color> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
         return parse_hex(hex.as_bytes());
@@ -218,12 +225,15 @@ pub(crate) fn color(s: &str) -> Option<Color> {
     if let Some(open) = s.find('(') {
         let name = s[..open].trim().to_ascii_lowercase();
         let args = s[open + 1..].strip_suffix(')')?;
+        if outer >= MAX_EXPR_DEPTH {
+            return None;
+        }
         return match name.as_str() {
             "rgb" | "rgba" => rgb(args),
             "hsl" | "hsla" => hsl(args),
             "oklch" => oklab(args, true),
             "oklab" => oklab(args, false),
-            "color-mix" => color_mix(args),
+            "color-mix" => color_mix(args, outer + 1),
             _ => None,
         };
     }
@@ -409,14 +419,12 @@ const ACHROMATIC: f32 = 1e-4;
 /// omitted 50 / 50, one omitted the rest of 100%, a sum other than 100%
 /// scaled to it and a sum below 100% kept as an alpha factor), channels
 /// interpolated with premultiplied alpha, a powerless hue taking the other
-/// color's.
-fn color_mix(args: &str) -> Option<Color> {
-    let [method, first, second] = split_top(args, ',')[..] else {
-        return None;
-    };
+/// color's. `depth` is the color functions nested here, this one included.
+fn color_mix(args: &str, depth: usize) -> Option<Color> {
+    let [method, first, second] = mix_args(args, depth)?;
     let (space, hue) = mix_method(method)?;
-    let (c1, p1) = mix_color(first)?;
-    let (c2, p2) = mix_color(second)?;
+    let (c1, p1) = mix_color(first, depth)?;
+    let (c2, p2) = mix_color(second, depth)?;
     let (p1, p2) = match (p1, p2) {
         (None, None) => (0.5, 0.5),
         (Some(p1), None) => (p1, 1.0 - p1),
@@ -473,6 +481,43 @@ fn mix_coords(
     (out, alpha)
 }
 
+/// The three arguments of a `color-mix()` at nesting `depth`, split at the
+/// commas outside parentheses and brackets; `None` for another count. Also
+/// `None` once the parentheses open show functions past [`MAX_EXPR_DEPTH`],
+/// which spares scanning a deep value once per level. This is only a
+/// shortcut: unmatched closing ones lower the count, so [`color_in`] checks
+/// the nesting itself.
+fn mix_args(args: &str, depth: usize) -> Option<[&str; 3]> {
+    let most = (MAX_EXPR_DEPTH - depth) as i32;
+    let mut parts = [""; 3];
+    let mut count = 0;
+    let mut open = 0i32;
+    let mut start = 0;
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'(' | b'[' => {
+                open += 1;
+                if open > most {
+                    return None;
+                }
+            }
+            b')' | b']' => open -= 1,
+            b',' if open == 0 => {
+                // The last part is what follows the second comma.
+                if count == 2 {
+                    return None;
+                }
+                parts[count] = args[start..i].trim();
+                count += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts[2] = args[start..].trim();
+    (count == 2).then_some(parts)
+}
+
 /// `in <space> [<hue-method> hue]?`; a hue method only for polar spaces.
 fn mix_method(s: &str) -> Option<(MixSpace, Option<HueMethod>)> {
     let lower = s.to_ascii_lowercase();
@@ -506,16 +551,16 @@ fn mix_method(s: &str) -> Option<(MixSpace, Option<HueMethod>)> {
 }
 
 /// `<color> <percentage>?` in either order; the percentage as a fraction,
-/// only within `0%..=100%`.
-fn mix_color(s: &str) -> Option<(Color, Option<f32>)> {
+/// only within `0%..=100%`. `depth` is the color functions around it.
+fn mix_color(s: &str, depth: usize) -> Option<(Color, Option<f32>)> {
     let percent = |w: &str| -> Option<f32> {
         let p = number(w.strip_suffix('%')?)?;
         (0.0..=100.0).contains(&p).then_some(p / 100.0)
     };
     match words(s).as_slice() {
-        [c] => Some((color(c)?, None)),
-        [a, b] if a.ends_with('%') => Some((color(b)?, Some(percent(a)?))),
-        [a, b] => Some((color(a)?, Some(percent(b)?))),
+        [c] => Some((color_in(c, depth)?, None)),
+        [a, b] if a.ends_with('%') => Some((color_in(b, depth)?, Some(percent(a)?))),
+        [a, b] => Some((color_in(a, depth)?, Some(percent(b)?))),
         _ => None,
     }
 }
@@ -1901,6 +1946,49 @@ mod tests {
         ] {
             assert_eq!(color(css), None, "{css}");
         }
+    }
+
+    /// Color functions nested past [`MAX_EXPR_DEPTH`] are no color,
+    /// whichever color of a mix they are, instead of overflowing the stack.
+    #[test]
+    fn color_mix_nesting_is_limited() {
+        let nest = |open: &str, leaf: &str, close: &str, mixes: usize| {
+            format!("{}{leaf}{}", open.repeat(mixes), close.repeat(mixes))
+        };
+        // A small stack, as threads other than the main one may have.
+        let check = move || {
+            for (open, close) in [
+                ("color-mix(in srgb, ", ", red)"),
+                ("color-mix(in srgb, ", " 40%, red)"),
+                ("color-mix(in srgb, red, ", ")"),
+                ("color-mix(in srgb, red, 40% ", ")"),
+                // Unmatched closing ones hide the nesting from a count of
+                // the parentheses.
+                ("color-mix(in srgb, red, ))", ")"),
+                ("color-mix(in srgb, red, ]]", ")"),
+                ("color-mix(in srgb, red, ])", ")"),
+                ("color-mix(in srgb, red, )))", ")"),
+            ] {
+                let max = MAX_EXPR_DEPTH;
+                assert_eq!(color(&nest(open, "red", close, max)), color("red"));
+                assert_eq!(color(&nest(open, "red", close, max + 1)), None);
+                // The innermost function counts too.
+                let leaf = "rgb(255 0 0)";
+                assert_eq!(color(&nest(open, leaf, close, max - 1)), color("red"));
+                assert_eq!(color(&nest(open, leaf, close, max)), None);
+
+                assert_eq!(color(&nest(open, "red", close, 10_000)), None);
+            }
+            let deep = nest("color-mix(in srgb, ", "red", ", red)", 10_000);
+            assert_eq!(box_shadows(&format!("0 1px 2px {deep}")), None);
+            assert_eq!(gradient(&format!("linear-gradient({deep}, blue)")), None);
+        };
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

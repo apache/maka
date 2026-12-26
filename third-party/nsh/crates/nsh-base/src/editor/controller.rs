@@ -10,8 +10,8 @@ use std::{
 use nsh_core::{element::Os, keymap::When, prelude::*};
 
 use super::{
-    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorPosition,
-    EditorProps, EditorSelection,
+    EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
+    EditorPosition, EditorProps, EditorSelection,
     commands::{Case, Command, EditOptions, Outcome},
     diagnostics,
     fold::FoldRange,
@@ -565,11 +565,20 @@ impl Ed {
             }
             // A text reported before the last one, from an app that passes
             // `onChange` back: an older report, the newer ones on their way.
-            // (An app that does not pass reports back sets its own texts.)
-            let key = (st.echoes && !st.unechoed.is_empty()).then(|| echo_key(value));
-            if let Some(i) = key.and_then(|key| st.unechoed.iter().position(|k| *k == key)) {
-                st.unechoed.drain(..=i);
-                return;
+            // Until a report has come back (`!st.echoes`), only the oldest
+            // pending report (`front`) counts, so an app that does not pass
+            // reports back still sets its own texts.
+            if !st.unechoed.is_empty() {
+                let key = echo_key(value);
+                let at = match st.echoes {
+                    true => st.unechoed.iter().position(|k| *k == key),
+                    false => (st.unechoed.front() == Some(&key)).then_some(0),
+                };
+                if let Some(i) = at {
+                    st.unechoed.drain(..=i);
+                    st.echoes = true;
+                    return;
+                }
             }
             st.unechoed.clear();
             let before = st.selections.clone();
@@ -577,6 +586,8 @@ impl Ed {
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
+            let st = &mut *st;
+            st.edit_log.reset(&st.buffer);
             changes
         };
         if !changes.is_empty() {
@@ -1773,7 +1784,7 @@ impl Ed {
     }
 
     fn report_text(&self) {
-        let text = {
+        let change = {
             let mut st = self.st.borrow_mut();
             let version = st.buffer.version();
             if st.reported.as_ref().is_some_and(|(v, _)| *v == version) {
@@ -1794,9 +1805,13 @@ impl Ed {
                 st.unechoed.push_back(echo_key(&last));
             }
             st.reported_pending = true;
-            text
+            let st = &mut *st;
+            EditorChange {
+                value: text,
+                edits: st.edit_log.take(&st.buffer),
+            }
         };
-        self.cx.emit(EditorEvent::Change(text));
+        self.cx.emit(EditorEvent::Change(change));
     }
 
     pub(crate) fn report_selections(&self) {

@@ -81,6 +81,13 @@ import {
   stateLayer,
 } from './ui';
 import { createDropSession, DragGhostOverlay } from './dragDrop';
+import {
+  bakaAvatarStatusKey,
+  deriveBakaAvatarState,
+  type BakaSessionSnapshot,
+} from './bakaAvatarState';
+import { BakaSidebarAvatar } from './BakaSidebarAvatar';
+import type { ObservedState } from './botTranscriptCore';
 import { Icon } from './Icon';
 import type {
   Browsing,
@@ -148,7 +155,7 @@ import {
   withinLimit,
   type ConversationGroup,
 } from './conversationGroups';
-import type { UnreadSummary } from './notifications';
+import { collectUnread, type UnreadSummary } from './notifications';
 import {
   sidebarPreferences,
   type SidebarFeature,
@@ -243,8 +250,14 @@ export type WorkspaceBrowserProps = {
   openAutomations?(): void;
   /** The Bot Session, listed only through its own entry. */
   botSession?(): string | null | undefined;
+  /** Current session snapshot for the local Bot itself (activity / unread / terminal state). */
+  botSelfSession?(): BakaSessionSnapshot | null;
   /** The conversations the Bot created; the running and waiting ones show under its entry. */
   botWorkers?(): readonly AgentSession[];
+  /** Live active direct child sessions of the local Bot (without sticky retained rows). */
+  botActiveWorkers?(): readonly AgentSession[];
+  /** Recent observed worker ending/progress receipts for the local Bot. */
+  botWorkerReceipts?(): ReadonlyMap<string, ObservedState>;
   /** Count of open Bot action items (choices + waiting workers) for the local root. */
   botOpenChoicesCount?(): number;
   /** Waiting (and currently viewed sticky) children eligible to bubble under their parent. */
@@ -267,8 +280,6 @@ export type WorkspaceBrowserProps = {
    */
   /** Shared unread summary driving the app badge and sidebar mark-read controls. */
   unread?(): UnreadSummary;
-  /** Root-catalog unread conversations eligible to merge into top-level sidebar groups. */
-  rootUnread?(): readonly AgentSession[];
   /** Whether the full app-wide unread snapshot (catalog + Bot head) is ready for bulk clear. */
   unreadReady?(): boolean;
   /** Marks specific conversations as read without switching to them. */
@@ -437,11 +448,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const listDockWidth = signal<number | null>(null);
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
-    const bot = props.botSession?.() ?? null;
-    const sessions = browser
-      .sessions()
-      .filter((session) => !session.archived && session.id !== bot && session.hasUnread);
-    return { sessions, bot: null, count: sessions.length };
+    return collectUnread(browser.sessions(), {
+      isBot: false,
+      sessionId: props.botSession?.() ?? null,
+      through: 0,
+      readThrough: 0,
+    });
   });
   const multiComputerUnread = computed(() => {
     const fleet = props.fleet;
@@ -502,15 +514,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'project';
   const showGroupsSection = () =>
     platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'group';
+  const bubbledChildren = () =>
+    platform.idiom === 'terminal' || browser.filter() !== 'all'
+      ? []
+      : (props.bubbledChildren?.() ?? []);
   const visibleSessions = computed(() => {
     const bot = props.botSession?.() ?? null;
     const loaded = browser.sessions();
-    const rootUnread = props.rootUnread?.() ?? [];
     const merged =
       browser.filter() === 'all' && browser.scope().kind === 'all'
         ? mergeUnreadSessions(
             sortByGroup() ? mergeGroupedSessions(loaded, browser.groupedSessions()) : loaded,
-            rootUnread,
+            unreadSummary().sessions,
+            bubbledChildren(),
           )
         : loaded;
     return workspaceSessions(merged, bot, browser.filter(), platform.idiom !== 'terminal');
@@ -526,6 +542,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const fleet = props.fleet;
     if (fleet) {
       for (const row of fleet.catalog.merged().rows) {
+        if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
+      }
+      for (const row of fleet.catalog.unreadSessions()) {
         if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
       }
     }
@@ -559,6 +578,45 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       roots: fleet.roots(),
       botStates: fleet.catalog.botStates(),
       computerFilter: fleet.computerFilter(),
+    });
+  });
+  const bakaAvatarState = computed(() => {
+    const fleet = props.fleet;
+    const localBotSession =
+      props.botSelfSession?.() ??
+      (browser.filter() === 'all'
+        ? (() => {
+            const botId = props.botSession?.() ?? null;
+            return botId ? (browser.sessions().find((s) => s.id === botId) ?? null) : null;
+          })()
+        : null);
+    const localWorkers = props.botActiveWorkers?.() ?? props.botWorkers?.() ?? [];
+    const localReceipts = props.botWorkerReceipts?.()?.values() ?? null;
+    const localBotUnread = unreadSummary().bot !== null;
+    if (!fleet) {
+      return deriveBakaAvatarState({
+        localBotSession,
+        localWorkers,
+        localReceipts,
+        localOpenChoiceCount: props.botOpenChoicesCount?.() ?? 0,
+        localBotUnread,
+        localBotSelected: botSelected(),
+      });
+    }
+    return deriveBakaAvatarState({
+      localBotSession,
+      localWorkers,
+      localReceipts,
+      localOpenChoiceCount: props.botOpenChoicesCount?.(),
+      localBotUnread,
+      fleet: {
+        localRootId: fleet.localRootId,
+        activeRootId: fleet.activeRootId(),
+        roots: fleet.roots(),
+        botStates: fleet.catalog.botStates(),
+        computerFilter: fleet.computerFilter(),
+        excludeUnreadRootId: botSelected() ? fleet.activeRootId() : null,
+      },
     });
   });
   // Running and waiting first-hand work of the Bot across connected computers, waiting first;
@@ -782,10 +840,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         scope: { kind: 'project', projectId: project.reference.id } as BrowserScope,
       })),
   ]);
-  const bubbledChildren = () =>
-    platform.idiom === 'terminal' || browser.filter() !== 'all'
-      ? []
-      : (props.bubbledChildren?.() ?? []);
   const sessionsById = computed(() => {
     const map = new Map(visibleSessions().map((session) => [session.id, session]));
     for (const child of bubbledChildren()) {
@@ -969,12 +1023,24 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const combinedRemoteRows = (() => {
       if (!useFleetData) return [];
       const baseRows = fleet.catalog.merged().rows;
-      if (!sortByGroup()) return baseRows;
-      const extraGrouped = fleet.catalog.groupedRows();
-      if (extraGrouped.length === 0) return baseRows;
+      const extraUnread = browser.filter() === 'all' ? fleet.catalog.unreadSessions() : [];
+      const extraGrouped = sortByGroup() ? fleet.catalog.groupedRows() : [];
+      if (extraUnread.length === 0 && extraGrouped.length === 0) return baseRows;
       const seen = new Set(baseRows.map((row) => remoteRowKey(row.ref)));
-      const missing = extraGrouped.filter((row) => !seen.has(remoteRowKey(row.ref)));
-      return missing.length > 0 ? [...baseRows, ...missing] : baseRows;
+      const extra: (typeof baseRows)[number][] = [];
+      for (const row of extraUnread) {
+        const key = remoteRowKey(row.ref);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        extra.push(row);
+      }
+      for (const row of extraGrouped) {
+        const key = remoteRowKey(row.ref);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        extra.push(row);
+      }
+      return extra.length > 0 ? [...baseRows, ...extra] : baseRows;
     })();
     const merged = mergeMultiComputerSidebar({
       localRootId: fleet.localRootId,
@@ -1575,7 +1641,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       botSelected() ||
       botUnread() ||
       botOpenChoiceCount() > 0 ||
-      activeBotWorkers().length > 0);
+      activeBotWorkers().length > 0 ||
+      bakaAvatarState() !== 'idle');
   const showAutomationsNav = () =>
     (props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined) &&
     (platform.idiom === 'terminal' ||
@@ -1818,8 +1885,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </Button>
         <If when={showBotNav()}>
           <Button
-            accessibilityLabel={tr('Baka')}
+            accessibilityLabel={tr(bakaAvatarStatusKey(bakaAvatarState()))}
             accessibilityState={{ current: botSelected() ? 'page' : undefined }}
+            tooltip={
+              platform.idiom === 'terminal'
+                ? undefined
+                : textTooltip(() => tr(bakaAvatarStatusKey(bakaAvatarState())))
+            }
             disabled={props.switching()}
             onPress={inputAction((origin: string | null) => openBotNav(origin), props.selected())}
             style={{
@@ -1843,29 +1915,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon
-              name="baka"
-              size={sidebarIconSize()}
-              color={botSelected() ? C.text : C.secondary}
-              filled={botSelected()}
+            <BakaSidebarAvatar
+              state={bakaAvatarState}
+              selected={botSelected}
+              size={sidebarIconSize}
+              cutoutColor={() => (botSelected() && sidebarSelectedUsesSheet() ? C.sheet : C.chrome)}
+              visible={() => props.visible?.() ?? true}
             />
             <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Baka')}</Text>
-            <If
-              when={botOpenChoiceCount() > 0}
-              else={
-                <If when={botUnread()}>
-                  <View
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 3,
-                      backgroundColor: C.accent,
-                      flexShrink: 0,
-                    }}
-                  />
-                </If>
-              }
-            >
+            <If when={botOpenChoiceCount() > 0}>
               <View
                 style={{
                   minWidth: 18,
@@ -3177,7 +3235,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       group: group(),
                       localRootId: fleet.localRootId,
                       roots: fleet.roots(),
-                      remoteRows: fleet.catalog.merged().rows,
+                      remoteRows: [
+                        ...fleet.catalog.unreadSessions(),
+                        ...fleet.catalog.merged().rows,
+                      ],
                       botStates: fleet.catalog.botStates(),
                     });
                   };

@@ -413,6 +413,7 @@ fn screen_config(config: &mut ScreenConfig, s: f32) {
 
 fn view_props(props: &mut crate::props::ViewProps, s: f32, ratio: f32) {
     props.hit_slop = edges(props.hit_slop, s);
+    props.selection_margins = (props.selection_margins.0 * s, props.selection_margins.1 * s);
     if let Some(anchor) = &mut props.overlay_anchor {
         // Root coordinates, rounded on device pixels like `MountItem::Frame` so
         // the gap between the overlay and its anchor stays in whole pixels.

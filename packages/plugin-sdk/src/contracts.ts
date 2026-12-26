@@ -15318,6 +15318,12 @@ export const contracts: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentExternalAcpCandidatesRead',
             type: 'object',
+            properties: {
+              probe: {
+                type: 'boolean',
+                default: false,
+              },
+            },
             additionalProperties: false,
           },
           output: {
@@ -15350,9 +15356,12 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  configured: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['name', 'executable', 'args'],
+                required: ['name', 'executable', 'args', 'configured'],
               },
             },
           },
@@ -22742,6 +22751,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
+                  },
                 ],
               },
               HistoryCompaction: {
@@ -25114,6 +25140,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -34154,6 +34197,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
+                  },
                 ],
               },
               HistoryCompaction: {
@@ -35525,6 +35585,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -44073,6 +44150,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -73424,6 +73518,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -75899,6 +76010,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -86861,6 +86989,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -87286,6 +87419,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -87510,6 +87648,11 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
                 default: 0,
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),\n`false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.',
               },
             },
             required: ['sessionId'],
@@ -87886,6 +88029,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -88234,6 +88382,11 @@ export const contracts: {
               },
               ref: {
                 type: 'string',
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
               },
             },
             required: ['sessionId', 'ref'],
@@ -88653,6 +88806,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -88865,6 +89023,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -88948,6 +89111,10 @@ export const contracts: {
               },
               cwd: {
                 type: ['string', 'null'],
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description: 'Launch as a human-only terminal invisible to the model.',
               },
             },
             required: ['sessionId'],
@@ -89321,6 +89488,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -89683,6 +89855,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -90035,6 +90212,11 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
                 default: 0,
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),\n`false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.',
               },
             },
             required: ['sessionId'],
@@ -90431,6 +90613,11 @@ export const contracts: {
                   },
                   ref: {
                     type: 'string',
+                  },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
                   },
                 },
                 required: ['sessionId', 'ref'],
@@ -98347,6 +98534,11 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  databaseCoreBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   databaseWalBytes: {
                     type: 'integer',
                     format: 'uint64',
@@ -98439,6 +98631,7 @@ export const contracts: {
                   'memoryBytes',
                   'memoryEntryCount',
                   'databaseBytes',
+                  'databaseCoreBytes',
                   'databaseWalBytes',
                   'databaseFreelistBytes',
                   'pendingContentReleases',

@@ -354,11 +354,15 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
       if (row.session.pinned) remotePinnedKeys.push(remoteRowKey(row.ref));
     }
   }
+  const localPinnedGroup = includeLocal ? localGroups.find((g) => g.pinned) : undefined;
+  const localPinnedNested = new Set(localPinnedGroup?.nested ?? []);
+  const pinnedSessions = mergeKeepingNested(
+    localPinnedGroup?.sessions ?? [],
+    localPinnedNested,
+    remotePinnedKeys,
+  );
 
   if (sortMode === 'time' || filter !== 'all') {
-    const localPinned = includeLocal ? (localGroups.find((g) => g.pinned)?.sessions ?? []) : [];
-    const pinnedSessions = sortKeysByUpdatedDesc([...localPinned, ...remotePinnedKeys]);
-
     const localRegularGroups = includeLocal ? localGroups.filter((g) => !g.pinned) : [];
     const localRegular = localRegularGroups.flatMap((g) => g.sessions);
     const localRegularNested = new Set(localRegularGroups.flatMap((g) => [...g.nested]));
@@ -376,7 +380,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         project: null,
         customGroup: null,
         pinned: true,
-        nested: new Set(),
+        nested: new Set(localPinnedNested),
         sessions: pinnedSessions,
         checkouts: [],
         headerComputer: null,
@@ -403,8 +407,6 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
 
   if (sortMode === 'group') {
     const groups: UnifiedSidebarGroup[] = [];
-    const localPinned = includeLocal ? (localGroups.find((g) => g.pinned)?.sessions ?? []) : [];
-    const pinnedSessions = sortKeysByUpdatedDesc([...localPinned, ...remotePinnedKeys]);
     if (pinnedSessions.length > 0) {
       groups.push({
         key: 'pinned',
@@ -414,7 +416,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         customGroup: null,
         logicalGroup: null,
         pinned: true,
-        nested: new Set(),
+        nested: new Set(localPinnedNested),
         sessions: pinnedSessions,
         checkouts: [],
         headerComputer: null,
@@ -726,8 +728,6 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
 
   // Projects sort mode: merge local projects and non-local projects by repoIdentity!
   const resultGroups: UnifiedSidebarGroup[] = [];
-  const localPinned = includeLocal ? (localGroups.find((g) => g.pinned)?.sessions ?? []) : [];
-  const pinnedSessions = sortKeysByUpdatedDesc([...localPinned, ...remotePinnedKeys]);
   if (pinnedSessions.length > 0) {
     resultGroups.push({
       key: 'pinned',
@@ -736,7 +736,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
       project: null,
       customGroup: null,
       pinned: true,
-      nested: new Set(),
+      nested: new Set(localPinnedNested),
       sessions: pinnedSessions,
       checkouts: [],
       headerComputer: null,
@@ -854,7 +854,10 @@ export type RootBotSummary = {
   readonly unreadThrough?: number | null;
   readonly hasUnreadSessionRow?: boolean;
   readonly openChoiceCount?: number;
+  readonly session?: CatalogSession | null;
+  readonly activeWorkers?: readonly CatalogSession[];
   readonly workers: readonly CatalogSession[];
+  readonly workerReceipts?: ReadonlyMap<string, import('./botTranscriptCore').ObservedState>;
 };
 
 export type FleetMarkReadTarget =

@@ -493,8 +493,6 @@ pub struct ViewProps {
     /// tree for focus, keys, hit testing and accessibility.
     #[doc(hidden)]
     pub beyond_root: bool,
-    #[doc(hidden)]
-    pub overlay_closing: bool,
     /// A shown overlay's place in the Tab order: right after this view
     /// and before its children, where the app put the overlay (a popover's
     /// content follows its trigger), not at the end of the root view its
@@ -507,6 +505,11 @@ pub struct ViewProps {
     /// recycles its cells, so in the tree they are not in their rows'
     /// order. Scroll views read their content so without it.
     pub screen_order: Option<crate::geometry::Axis>,
+    /// The `disabled` prop. `accessibility.state.disabled` says it too, but
+    /// also what the app only tells assistive technologies
+    /// (`accessibilityState`). Set by the core.
+    #[doc(hidden)]
+    pub disabled: bool,
     /// Which touches the view and its subtree receive.
     pub pointer_events: PointerEvents,
     /// Extends the touch area beyond the view's bounds.
@@ -596,6 +599,12 @@ pub struct ViewProps {
     /// and a double or triple click selects across them
     /// ([`crate::selection::SelectionTexts::continues`]).
     pub continues_text: bool,
+    /// Horizontal auto margins `(left, right)` placing a text box inside its
+    /// container, in the view's points: expands the text's hit box for
+    /// selection without stretching its drawn frame
+    /// ([`crate::selection::SelectionTexts::hit_frame`]).
+    #[doc(hidden)]
+    pub selection_margins: (Points, Points),
     /// Every line of the code a selectable view shows, when it mounts only
     /// those in view (`Element::__selection_document`): what a selection
     /// and its copy cover. Hidden: only components set it.

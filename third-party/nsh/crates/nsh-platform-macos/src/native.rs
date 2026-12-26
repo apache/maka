@@ -2777,12 +2777,7 @@ impl WebHandler {
         // for the navigation we deliberately converted into a download.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![err, domain], msg_send![err, code]) };
-        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
-        if (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
-            || (downloading
-                && code == 102
-                && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
-        {
+        if ignore_navigation_error(&domain, code, downloading) {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -2798,6 +2793,14 @@ impl WebHandler {
 /// The identity of a native object (a download, a navigation) in a map.
 fn download_key(download: &AnyObject) -> usize {
     download as *const AnyObject as usize
+}
+
+/// Whether a WebKit navigation error is a benign cancellation or download
+/// handoff that should not surface as `onError`.
+fn ignore_navigation_error(domain: &NSString, code: isize, downloading: bool) -> bool {
+    // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+    (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+        || (downloading && code == 102 && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
 }
 
 /// `{ url, title, loading, canGoBack, canGoForward }` of a WKWebView.
@@ -3919,5 +3922,34 @@ mod tests {
         assert!(components.factory(&"com.example.map".into()).is_some());
         assert!(components.factory(&"com.example.none".into()).is_none());
         assert_eq!(format!("{components:?}"), r#"{"com.example.map"}"#);
+    }
+
+    #[test]
+    fn ignores_cancelled_and_download_handoff_navigation_errors() {
+        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+        let url_domain = unsafe { NSURLErrorDomain };
+        let webkit_domain = ns_string!("WebKitErrorDomain");
+        let other_domain = ns_string!("OtherErrorDomain");
+
+        assert!(ignore_navigation_error(
+            url_domain,
+            NSURLErrorCancelled,
+            false
+        ));
+        assert!(ignore_navigation_error(
+            url_domain,
+            NSURLErrorCancelled,
+            true
+        ));
+        assert!(!ignore_navigation_error(url_domain, -1009, false));
+        assert!(!ignore_navigation_error(
+            other_domain,
+            NSURLErrorCancelled,
+            false
+        ));
+
+        assert!(ignore_navigation_error(webkit_domain, 102, true));
+        assert!(!ignore_navigation_error(webkit_domain, 102, false));
+        assert!(!ignore_navigation_error(webkit_domain, 101, true));
     }
 }

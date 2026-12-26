@@ -5063,6 +5063,11 @@ export type MessageOrigin =
   | {
       kind: 'discovery_report';
       sessionId: string;
+    }
+  | {
+      kind: 'discovery';
+      taskId: string;
+      title: string;
     };
 export type AgentRoomAuthor =
   | {
@@ -7002,7 +7007,9 @@ export interface AgentExternalRuntime {
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;
 }
-export interface AgentExternalAcpCandidatesRead {}
+export interface AgentExternalAcpCandidatesRead {
+  probe?: boolean;
+}
 export interface AgentExternalAcpCandidates {
   candidates: AgentExternalAcpCandidate[];
 }
@@ -7010,6 +7017,7 @@ export interface AgentExternalAcpCandidate {
   name: string;
   executable: string;
   args: string[];
+  configured: boolean;
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
@@ -9488,10 +9496,19 @@ export interface AgentGitDiffRead {
 export interface TerminalList {
   sessionId: string;
   offset?: number;
+  /**
+   * Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),
+   * `false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.
+   */
+  humanOnly?: boolean | null;
 }
 export interface TerminalTarget {
   sessionId: string;
   ref: string;
+  /**
+   * Optional visibility guard: when set, rejects resources outside that visibility scope.
+   */
+  humanOnly?: boolean | null;
 }
 /**
  * Exclusive cursor in this original target's native Data/Resize log. A Data
@@ -9517,6 +9534,10 @@ export interface TerminalStart {
   command?: string | null;
   size?: TerminalSize | null;
   cwd?: string | null;
+  /**
+   * Launch as a human-only terminal invisible to the model.
+   */
+  humanOnly?: boolean | null;
 }
 export interface TerminalController {
   target: TerminalTarget;

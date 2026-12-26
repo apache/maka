@@ -1,76 +1,15 @@
-import { effect, signal, Text, untracked, View } from "nsh";
-import { Animated, createAnimatedValue, Easing, LayoutAnimation } from "nsh";
+import { effect, LayoutAnimation, signal, Text, untracked, View } from "nsh";
 import { Icon } from "../../icons";
-import { alpha, Button, colors, finish, isDark, Press, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, tints } from "../../ui";
+import { alpha, Button, colors, finish, Press, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, tints } from "../../ui";
+import { type Account, feeOf, type Order, type Side } from "./account";
 import { grouped, type Stock, price } from "./market";
+import { amountsHidden, sharesOf, usd } from "./parts";
 
-export type Side = "buy" | "sell";
-
-/** Simulated buying power. */
-const POWER = 250_000;
-const quantities = [100, 500, 1000, 5000];
+const quantities = [50, 100, 500] as const;
 const sides = [
   { value: "buy" as const, label: "Buy" },
   { value: "sell" as const, label: "Sell" },
 ];
-
-/** A confirmation that drops in from the top and leaves by itself. */
-export function createBanner() {
-  const t = createAnimatedValue(0);
-  const message = signal({ title: "", detail: "", side: "buy" as Side });
-  const show = (title: string, detail: string, side: Side) => {
-    message.set({ title, detail, side });
-    Animated.sequence([
-      Animated.spring(t, { toValue: 1, stiffness: 260, damping: 22 }),
-      Animated.delay(2200),
-      Animated.timing(t, { toValue: 0, duration: 260, easing: Easing.in(Easing.cubic) }),
-    ]).start();
-  };
-  const view = (
-    <View
-      style={{
-        pointerEvents: "none",
-        position: "absolute",
-        top: terminal ? TERMINAL_ROW : 10,
-        left: terminal ? TERMINAL_COLUMN : 16,
-        right: terminal ? TERMINAL_COLUMN : 16,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 12,
-        paddingVertical: terminal ? 0 : 14,
-        paddingHorizontal: terminal ? TERMINAL_COLUMN : 14,
-        borderRadius: radius.inset + 3,
-        borderCurve: "continuous",
-        backgroundColor: colors.light,
-        opacity: t.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 1, 1] }),
-        translate: [0, t.interpolate({ inputRange: [0, 1], outputRange: [-90, 0] })],
-        // Whole Cells in the terminal: it does not grow in.
-        scale: terminal ? 1 : t.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }),
-      }}
-    >
-      <View
-        style={{
-          display: terminal ? "none" : "flex",
-          width: 34,
-          height: 34,
-          borderRadius: 17,
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: message().side === "buy" ? colors.up : colors.down,
-        }}
-      >
-        <Icon name="check" size={18} tint={isDark() ? "#111214" : "#ffffff"} />
-      </View>
-      <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ fontSize: 15, fontWeight: "600", color: colors.onLight }}>{message().title}</Text>
-        <Text style={{ numberOfLines: 1, fontSize: 13, color: isDark() ? "#4a4e55" : "#a4a8ae" }}>
-          {message().detail}
-        </Text>
-      </View>
-    </View>
-  );
-  return { show, view };
-}
 
 /** A square 44 pt stepper button; a text button in the terminal. */
 function Step(props: { icon: "plus" | "minus"; label: string; onPress: () => void }) {
@@ -98,12 +37,14 @@ function Line(props: { label: string; value: string; strong?: boolean }) {
 
 /**
  * The order ticket (the content of a sheet): side, a limit price stepper,
- * quantity chips and the estimated cost; reviewing expands the ticket (a
- * layout animation) and placing calls `onPlaced`. Nothing is sent anywhere.
+ * quantity chips and the estimated cost against what the account has;
+ * reviewing expands the ticket (a layout animation) and placing changes the
+ * simulated account, then calls `onPlaced`. Nothing is sent anywhere.
  */
-export function Ticket(props: { open: () => boolean; stock: Stock; side: () => Side; onSide: (side: Side) => void; onPlaced: (title: string, detail: string, side: Side) => void }) {
+export function Ticket(props: { open: () => boolean; account: Account; stock: Stock; side: () => Side; onSide: (side: Side) => void; onPlaced: (order: Order) => void }) {
   const limit = signal(props.stock.quote().last);
-  const quantity = signal(500);
+  /** Shares; null is all the account can buy or sell. */
+  const chosen = signal<number | null>(100);
   const review = signal(false);
   // Each opening starts from the last price, not reviewing.
   effect(() => {
@@ -114,8 +55,24 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
     });
   });
   const p = (v: number) => price(v, props.stock);
+  const buying = () => props.side() === "buy";
+  /** The most the cash buys at the limit, its fee included, or the shares held. */
+  const most = () => (buying() ? Math.max(0, Math.floor((props.account.power() - 1) / (limit() * 1.0003))) : props.account.sellable(props.stock));
+  const quantity = () => chosen() ?? most();
   const cost = () => limit() * quantity();
-  const fee = () => Math.max(1, cost() * 0.0003);
+  // The most is an amount of the account's, a quantity picked here is not.
+  const count = () => (chosen() === null ? sharesOf(quantity()) : grouped(quantity(), 0));
+  const amount = (value: number) => (chosen() === null ? usd(value) : `$${grouped(value)}`);
+  const fee = () => feeOf(cost());
+  /** Why the order cannot be placed, if so. */
+  const problem = () => {
+    if (quantity() > 0 && quantity() <= most()) return null;
+    if (buying()) return "Not enough buying power";
+    if (most()) return `You can sell up to ${sharesOf(most())} shares`;
+    return props.account.positions().some((p) => p.stock === props.stock) ? "Your orders to sell already take every share" : `You hold no ${props.stock.code} to sell`;
+  };
+  /** The share of the buying power or of the holding it takes. */
+  const share = () => (buying() ? cost() / Math.max(1, props.account.power()) : quantity() / Math.max(1, most()));
   const expand = (open: boolean) => {
     LayoutAnimation.configureNext({ duration: 380, update: { type: "spring", springDamping: 0.86 }, create: { type: "easeInEaseOut", property: "opacity" }, delete: { type: "easeInEaseOut", property: "opacity" } });
     review.set(open);
@@ -129,9 +86,9 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
         <Text style={{ flex: 1, fontSize: 20, fontWeight: "600", color: colors.text }}>
           {verb()} {props.stock.code}
         </Text>
-        <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>simulated · nothing is sent</Text>
+        <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>Simulated, nothing is sent</Text>
       </View>
-      <Segmented options={sides} value={props.side()} onChange={(s) => props.onSide(s)} />
+      <Segmented options={sides} value={props.side()} onChange={(s) => props.onSide(s)} fill />
       <View style={{ gap: terminal ? 0 : 8 }}>
         <View style={{ flexDirection: "row", alignItems: "baseline" }}>
           <Text style={{ flex: 1, fontSize: 14, color: colors.muted }}>Limit price</Text>
@@ -141,7 +98,7 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
             hitSlop={10}
             style={{ fontSize: 13, color: colors.accent, fontVariant: ["tabular-nums"] }}
           >
-            use last {p(props.stock.quote().last)}
+            Use last {p(props.stock.quote().last)}
           </Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: terminal ? TERMINAL_GAP : 10 }}>
@@ -155,26 +112,26 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
       <View style={{ gap: terminal ? 0 : 8 }}>
         <View style={{ flexDirection: "row", alignItems: "baseline" }}>
           <Text style={{ flex: 1, fontSize: 14, color: colors.muted }}>Quantity</Text>
-          <Text style={{ fontSize: 13, color: colors.faint, fontVariant: ["tabular-nums"] }}>{grouped(quantity(), 0)} sh</Text>
+          <Text style={{ fontSize: 13, color: colors.faint, fontVariant: ["tabular-nums"] }}>{count()} {quantity() === 1 ? "share" : "shares"}</Text>
         </View>
         <View style={{ flexDirection: "row", gap: terminal ? TERMINAL_GAP : 8 }}>
-          <Each of={quantities}>
+          <Each of={[...quantities, null]}>
             {(q) => (
               <View style={{ flex: 1 }}>
-                <Press onPress={() => quantity.set(q())} accessibilityLabel={`${q()} shares`} accessibilityState={{ selected: quantity() === q() }}>
+                <Press onPress={() => chosen.set(q())} accessibilityLabel={q() === null ? "As many as possible" : `${q()} shares`} accessibilityState={{ selected: chosen() === q() }}>
                   <View
                     style={{
                       height: terminal ? TERMINAL_ROW : 44,
                       borderRadius: radius.control,
                       alignItems: "center",
                       justifyContent: "center",
-                      backgroundColor: quantity() === q() ? alpha(colors.text, 0.08) : colors.raised,
+                      backgroundColor: chosen() === q() ? alpha(colors.text, 0.08) : colors.raised,
                       borderWidth: 1,
-                      borderColor: quantity() === q() ? colors.text : colors.border,
+                      borderColor: chosen() === q() ? colors.text : colors.border,
                     }}
                   >
-                    <Text style={{ fontSize: 14, fontWeight: "600", fontVariant: ["tabular-nums"], color: quantity() === q() ? colors.text : colors.muted }}>
-                      {q() >= 1000 ? `${q() / 1000}K` : `${q()}`}
+                    <Text style={{ fontSize: 14, fontWeight: "600", fontVariant: ["tabular-nums"], color: chosen() === q() ? colors.text : colors.muted }}>
+                      {q() ?? "Max"}
                     </Text>
                   </View>
                 </Press>
@@ -186,20 +143,20 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
       <View style={terminal ? undefined : { gap: 6, paddingTop: 2 }}>
         <View style={{ flexDirection: "row", alignItems: "baseline" }}>
           <Text style={{ flex: 1, fontSize: 14, color: colors.muted }}>Estimated {props.side() === "buy" ? "cost" : "proceeds"}</Text>
-          <Text style={{ fontSize: 22, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{grouped(cost())}</Text>
+          <Text style={{ fontSize: 22, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{amount(cost())}</Text>
         </View>
-        <If when={!terminal}>
+        <If when={!terminal && !amountsHidden()}>
           <View style={{ height: 6, borderRadius: 3, backgroundColor: colors.raised, overflow: "hidden" }}>
-            <View style={{ width: `${Math.min(100, (cost() / POWER) * 100)}%`, height: 6, borderRadius: 3, backgroundColor: cost() > POWER ? colors.danger : tone() }} />
+            <View style={{ width: `${Math.min(100, share() * 100)}%`, height: 6, borderRadius: 3, backgroundColor: problem() ? colors.danger : tone() }} />
           </View>
         </If>
-        <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-          {((cost() / POWER) * 100).toFixed(1)}% of {grouped(POWER, 0)} buying power
+        <Text style={{ fontSize: 12, color: problem() ? colors.danger : colors.faint, fontVariant: ["tabular-nums"] }}>
+          {problem() ?? (buying() ? amountsHidden() ? "Within your buying power" : `${(share() * 100).toFixed(1)}% of ${usd(props.account.power(), 0)} buying power` : `${count()} of ${sharesOf(most())} shares available`)}
         </Text>
       </View>
       <If
         when={review()}
-        else={<Button label={`Review ${verb().toLowerCase()}`} onPress={() => expand(true)} />}
+        else={<Button label={`Review ${verb().toLowerCase()}`} disabled={problem() !== null} onPress={() => expand(true)} />}
       >
         <View
           style={{
@@ -216,14 +173,14 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Text style={{ flex: 1, fontSize: 15, fontWeight: "600", color: tone() }}>
-              {verb()} {grouped(quantity(), 0)} {props.stock.code}
+              {verb()} {count()} {props.stock.code}
             </Text>
             <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>Limit, day</Text>
           </View>
           <View style={{ gap: terminal ? 0 : 2 }}>
             <Line label="Limit" value={p(limit())} />
-            <Line label="Fees (est.)" value={grouped(fee())} />
-            <Line label="Total" value={grouped(props.side() === "buy" ? cost() + fee() : cost() - fee())} strong />
+            <Line label="Fees (est.)" value={amount(fee())} />
+            <Line label="Total" value={amount(props.side() === "buy" ? cost() + fee() : cost() - fee())} strong />
           </View>
           <View style={{ flexDirection: "row", gap: terminal ? TERMINAL_GAP : 10, marginTop: terminal ? TERMINAL_ROW : 0 }}>
             <View style={{ flex: 1 }}>
@@ -232,9 +189,11 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
             <View style={{ flex: 2 }}>
               <Button
                 label={`Place ${verb().toLowerCase()} order`}
+                disabled={problem() !== null}
                 onPress={() => {
-                  props.onPlaced(`${verb()} order placed`, `${grouped(quantity(), 0)} ${props.stock.code} at ${p(limit())} · simulated`, props.side());
+                  const order = props.account.place(props.stock, props.side(), quantity(), limit());
                   expand(false);
+                  props.onPlaced(order);
                 }}
               />
             </View>

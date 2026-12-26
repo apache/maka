@@ -456,6 +456,7 @@
   "Quote limit reached ({count})": "Limite di citazioni raggiunto ({count})",
   "Quote line to chat": "Cita riga nella chat",
   "Quote line {line} to chat": "Cita riga {line} nella chat",
+  "Quote selection": "Cita selezione",
   "Quoted {path}": "{path} citato",
   "Quoted {path}:{line}": "{path}:{line} citato",
   "Rate limited": "Limite di richieste raggiunto",
@@ -577,6 +578,13 @@
   "Settings": "Impostazioni",
   "Shadowed": "Sovrascritto",
   "Share or export full reply…": "Condividi o esporta la risposta intera…",
+  "Select file": "Seleziona file",
+  "Deselect file": "Deseleziona file",
+  "Select first line": "Seleziona prima riga",
+  "Previous line": "Riga precedente",
+  "Next line": "Riga successiva",
+  "Original, {line}: {text}": "Originale, {line}: {text}",
+  "Updated, {line}: {text}": "Aggiornato, {line}: {text}",
   "Select files": "Seleziona file",
   "Extend selection up": "Estendi la selezione verso l’alto",
   "Extend selection down": "Estendi la selezione verso il basso",
@@ -1078,5 +1086,9 @@
   "Editing {detail}": "Modifica di {detail}",
   "Reading {detail}": "Lettura di {detail}",
   "Worker running": "In corso",
-  "Expired": "Scaduto"
+  "Expired": "Scaduto",
+  "Join Room…": "Entra nella stanza…",
+  "Invite to Room…": "Invita nella stanza…",
+  "Invite to Room": "Invita nella stanza",
+  "Enter a valid Room invitation link.": "Inserisci un link di invito a una stanza valido."
 }

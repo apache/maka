@@ -283,6 +283,7 @@ import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
+import { needsStandaloneBotSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBotWorkers } from '../../../../products/maka/workbench/app/botWorkers';
 import {
   activeWorkers,
@@ -336,7 +337,6 @@ import {
 } from '../../../../products/maka/workbench/app/notificationActivation';
 import {
   collectUnread,
-  isBotFamilySession,
   runWithConcurrency,
   watchNotifications,
   type BotHead,
@@ -2558,10 +2558,10 @@ export function createConversationUi(
   });
   let notificationCatalogs: readonly (() => readonly AgentSession[] | null)[] = [];
   const notificationSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
-  const notificationRootSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationBotHeadRef = signal<(() => BotHead | null) | null>(null);
+  const botSelfCatalogRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationSessionsSource = () => notificationSessionsRef()?.() ?? null;
-  const notificationRootSessionsSource = () => notificationRootSessionsRef()?.() ?? null;
+  const botSelfCatalogSource = () => botSelfCatalogRef()?.() ?? null;
   const notificationBotHead = () => notificationBotHeadRef()?.() ?? null;
   const resolvedBotHead = () =>
     notificationBotHead() ??
@@ -2570,10 +2570,6 @@ export function createConversationUi(
     const appSessions = notificationSessionsSource();
     const head = resolvedBotHead();
     return collectUnread(appSessions ?? browsing.sessions(), head);
-  });
-  const rootUnreadSessions = computed<readonly AgentSession[]>(() => {
-    const rootSessions = notificationRootSessionsSource();
-    return collectUnread(rootSessions ?? browsing.sessions(), resolvedBotHead()).sessions;
   });
   const unreadReady = computed(
     () =>
@@ -2603,13 +2599,32 @@ export function createConversationUi(
       if (sortByGroup()) return untracked(browsing.acquireGroupedSessions);
     });
   }
+  const bubbledChildren = computed(() => {
+    if (platform.idiom === 'terminal' || browsing.filter() !== 'all') return [];
+    const lineage = notificationSessionsSource();
+    const waitingById = new Map<string, AgentSession>();
+    for (const session of waitingChildren()) waitingById.set(session.id, session);
+    for (const session of unreadSummary().sessions) {
+      if (session.activity !== 'waiting' || session.parentSessionId === null) continue;
+      const existing = waitingById.get(session.id);
+      if (!existing || session.revision >= existing.revision) waitingById.set(session.id, session);
+    }
+    const known = lineage ? [...browsing.sessions(), ...lineage] : browsing.sessions();
+    return selectBubbledChildren(
+      [...waitingById.values()],
+      known,
+      botSession() ?? null,
+      stickyBubble(),
+    );
+  });
   const visibleWorkspaceSessions = computed(() => {
     const loaded = browsing.sessions();
     const merged =
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
         ? mergeUnreadSessions(
             sortByGroup() ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
-            rootUnreadSessions(),
+            unreadSummary().sessions,
+            bubbledChildren(),
           )
         : loaded;
     return workspaceSessions(
@@ -2617,15 +2632,6 @@ export function createConversationUi(
       botSession() ?? null,
       browsing.filter(),
       platform.idiom !== 'terminal',
-    );
-  });
-  const bubbledChildren = computed(() => {
-    if (platform.idiom === 'terminal' || browsing.filter() !== 'all') return [];
-    return selectBubbledChildren(
-      waitingChildren(),
-      visibleWorkspaceSessions(),
-      botSession() ?? null,
-      stickyBubble(),
     );
   });
   // Explicit ancestor ids of the selected conversation, resolved once per selection change
@@ -3160,19 +3166,6 @@ export function createConversationUi(
         activeOrUnread.ready() ? activeOrUnread() : null,
       );
       notificationSessionsRef.set(notificationSessions);
-      notificationRootSessionsRef.set(() => {
-        if (!activeOrUnread.ready()) return null;
-        const rows = activeOrUnread();
-        const botId = botHead()?.sessionId ?? botSession() ?? null;
-        const parents = botId
-          ? new Map(rows.map((row) => [row.id, row.parentSessionId ?? null]))
-          : undefined;
-        return rows.filter(
-          (row) =>
-            (row.parentSessionId === null || row.pinned) &&
-            !isBotFamilySession(row, botId, parents),
-        );
-      });
       watchNotifications({
         sessions: notificationSessions,
         bot: botHead,
@@ -3188,6 +3181,26 @@ export function createConversationUi(
         if (alive && head) botSession.set(head.sessionId ?? null);
       });
       notificationBotHeadRef.set(() => botHead());
+      // Independent active_or_unread root subscription whenever this local root is not
+      // already covered by ownTitleBar's activeOrUnread or by rootCatalog (e.g. Terminal
+      // fleets exclude localRootId), so switching to Archived or Needs you preserves Bot state.
+      const botSelfCatalog = createScopedCatalog(
+        host,
+        () => {
+          const fleet = effectiveFleet();
+          return needsStandaloneBotSelfCatalog({
+            hasAppActiveOrUnread: false,
+            hasBotSession: Boolean(botSession()),
+            hasFleet: Boolean(fleet),
+            fleetLocalRootId: fleet?.localRootId ?? null,
+            hostRootId: host.rootId,
+          })
+            ? { kind: 'all' }
+            : null;
+        },
+        { kind: 'agent', filter: 'active_or_unread', rootsOnly: true },
+      );
+      botSelfCatalogRef.set(() => (botSelfCatalog.ready() ? botSelfCatalog() : null));
     }
   }
   const recoverControls = async () => {
@@ -3874,7 +3887,22 @@ export function createConversationUi(
     automationsActive: automationsOpen,
     openAutomations: side ? undefined : () => openAutomations(null),
     botSession,
+    botSelfSession: () => {
+      const botId = botSession();
+      if (!botId) return null;
+      const activeOrUnread = notificationSessionsSource() ?? botSelfCatalogSource();
+      if (activeOrUnread) {
+        return activeOrUnread.find((session) => session.id === botId) ?? null;
+      }
+      const fromFleet = effectiveFleet()?.catalog.botStates().get(host.rootId)?.session ?? null;
+      if (fromFleet) return fromFleet;
+      return browsing.filter() === 'all'
+        ? (browsing.sessions().find((session) => session.id === botId) ?? null)
+        : null;
+    },
     botWorkers: botWorkers.sessions,
+    botActiveWorkers: botWorkers.activeSessions,
+    botWorkerReceipts: botWorkers.receipts,
     botOpenChoicesCount: () => botOpenChoices().length + localWaitingBotWorkersCount(),
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
@@ -3897,7 +3925,6 @@ export function createConversationUi(
       open(sessionId);
     },
     unread: unreadSummary,
-    rootUnread: rootUnreadSessions,
     unreadReady,
     markSessionsRead,
     markAllRead,
@@ -4498,6 +4525,7 @@ export function createConversationUi(
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
           },
+          botSession: () => botSession() ?? null,
           hideWorkspaceTools: (id) => Boolean(botSession()) && id === botSession(),
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,

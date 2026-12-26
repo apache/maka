@@ -26,7 +26,8 @@ import type {
   AgentSessionPage,
   AgentSessionPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { assembleChildren } from './botTranscriptCore';
+import { assembleChildren, type ObservedState } from './botTranscriptCore';
+import { trackWorkerProgress } from './workerProgress';
 import {
   mirrorPage,
   type MirrorProjects,
@@ -70,7 +71,10 @@ export type RootBotState = {
   readonly hasUnreadSessionRow: boolean;
   readonly openChoiceCount: number;
   readonly openChoices: readonly RootBotOpenChoice[];
+  readonly session?: CatalogSession | null;
+  readonly activeWorkers?: readonly CatalogSession[];
   readonly workers: readonly CatalogSession[];
+  readonly workerReceipts?: ReadonlyMap<string, ObservedState>;
 };
 
 type Window = {
@@ -94,10 +98,19 @@ type RootRead = {
   botUnread?: boolean;
   botUnreadThrough?: number | null;
   botOpenChoices?: readonly RootBotOpenChoice[];
+  botSelfStream?: RootSubscription<AgentSessionPage>;
+  botSelfTimer?: ReturnType<typeof setTimeout>;
+  botSelfSessionId?: string | null;
+  botSelfRow?: CatalogSession | null;
   botWorkerStream?: RootSubscription<AgentSessionPage>;
   botWorkerTimer?: ReturnType<typeof setTimeout>;
   botWorkerSessionId?: string | null;
   botWorkers?: CatalogSession[];
+  botReceiptStream?: RootSubscription<Output<'agent', 'watchWorkerProgress'>>;
+  botReceiptTimer?: ReturnType<typeof setTimeout>;
+  botReceiptSessionId?: string | null;
+  botReceiptReset?: () => void;
+  botWorkerReceipts?: ReadonlyMap<string, ObservedState>;
   window?: Window;
   mirrorCursor?: unknown | null;
   mirrorSyncedAt?: number;
@@ -173,13 +186,35 @@ export function createRootCatalog(
     read.botWorkerStream = undefined;
     void close(workerStream);
   };
+  const stopBotSelf = (read: RootRead) => {
+    clearTimeout(read.botSelfTimer);
+    read.botSelfTimer = undefined;
+    read.botSelfSessionId = null;
+    read.botSelfRow = null;
+    const selfStream = read.botSelfStream;
+    read.botSelfStream = undefined;
+    void close(selfStream);
+  };
+  const stopBotReceipts = (read: RootRead) => {
+    clearTimeout(read.botReceiptTimer);
+    read.botReceiptTimer = undefined;
+    read.botReceiptSessionId = null;
+    read.botReceiptReset?.();
+    read.botReceiptReset = undefined;
+    read.botWorkerReceipts = undefined;
+    const receiptStream = read.botReceiptStream;
+    read.botReceiptStream = undefined;
+    void close(receiptStream);
+  };
   const stopBot = (read: RootRead) => {
     clearTimeout(read.botTimer);
     read.botTimer = undefined;
     const botStream = read.botStream;
     read.botStream = undefined;
     void close(botStream);
+    stopBotSelf(read);
     stopBotWorkers(read);
+    stopBotReceipts(read);
   };
   const stopGroupedSessions = (read: RootRead) => {
     read.groupedToken = undefined;
@@ -428,6 +463,82 @@ export function createRootCatalog(
     }
   };
 
+  /**
+   * Tracks the Bot's own session via an active_or_unread root query independent of the
+   * sidebar's list filter (e.g. Archived) so running/waiting/failed Bot state is preserved.
+   */
+  const watchBotSelf = (read: RootRead, sessionId: string) => {
+    stopBotSelf(read);
+    read.botSelfSessionId = sessionId;
+    read.botSelfRow = null;
+    let delay = 250;
+    const stillWatching = () => owns(read) && read.botSelfSessionId === sessionId;
+    const client = rootClient(read.root.rootId);
+    const selfQuery = {
+      kind: 'agent' as const,
+      filter: 'active_or_unread' as const,
+      rootsOnly: true,
+      includeArchived: false,
+      scope: { kind: 'all' as const },
+    };
+    const connect = async () => {
+      if (!stillWatching()) return;
+      let stream: RootSubscription<AgentSessionPage> | undefined;
+      let lastRevision: string | null = null;
+      try {
+        stream = await client.subscribe('catalog', {
+          ...selfQuery,
+          position: { kind: 'start' },
+        });
+        if (!stillWatching()) {
+          void close(stream);
+          return;
+        }
+        read.botSelfStream = stream;
+        for (;;) {
+          const page = await stream.next();
+          if (!stillWatching() || page === null) break;
+          delay = 250;
+          if (page.revision === lastRevision) continue;
+          try {
+            let found = page.sessions.find((row) => row.id === sessionId) ?? null;
+            let tail = page;
+            const seenCursors = new Set<string>();
+            while (!found && tail.after && !seenCursors.has(tail.after)) {
+              seenCursors.add(tail.after);
+              const next = await client.query('agent', 'list', {
+                ...selfQuery,
+                position: { kind: 'after', cursor: tail.after },
+              });
+              if (!stillWatching()) break;
+              found = next.sessions.find((row) => row.id === sessionId) ?? null;
+              if (next.sessions.length === 0 || next.after === tail.after) break;
+              tail = next;
+            }
+            if (!stillWatching()) break;
+            lastRevision = page.revision;
+            read.botSelfRow = found && !found.archived ? found : null;
+            publish();
+          } catch {
+            // Keep the previous Bot self snapshot until the next push.
+          }
+        }
+      } catch {
+        // Reconnect with bounded backoff while this Root remains active.
+      } finally {
+        if (stream && read.botSelfStream === stream) {
+          read.botSelfStream = undefined;
+        }
+        await close(stream);
+        if (stillWatching()) {
+          read.botSelfTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
+      }
+    };
+    void connect();
+  };
+
   const watchBotWorkers = (read: RootRead, sessionId: string) => {
     stopBotWorkers(read);
     read.botWorkerSessionId = sessionId;
@@ -500,6 +611,60 @@ export function createRootCatalog(
     void connect();
   };
 
+  /**
+   * Reuses trackWorkerProgress for remote/web roots so transient worker receipts
+   * (e.g. 12s failed / retrying / blocked) match local Bot semantics without duplication.
+   */
+  const watchBotReceipts = (read: RootRead, sessionId: string) => {
+    stopBotReceipts(read);
+    read.botReceiptSessionId = sessionId;
+    read.botWorkerReceipts = new Map();
+    const stillWatching = () => owns(read) && read.botReceiptSessionId === sessionId;
+    const client = rootClient(read.root.rootId);
+    const tracker = trackWorkerProgress(
+      (run) => client.query('agent', 'execution', run),
+      () => {},
+      (rows) => {
+        if (!stillWatching()) return;
+        read.botWorkerReceipts = rows;
+        publish();
+      },
+    );
+    read.botReceiptReset = () => tracker.reset();
+    let delay = 250;
+    const connect = async () => {
+      if (!stillWatching()) return;
+      let stream: RootSubscription<Output<'agent', 'watchWorkerProgress'>> | undefined;
+      try {
+        stream = await client.subscribe('watchWorkerProgress', { parentSessionId: sessionId });
+        if (!stillWatching()) {
+          void close(stream);
+          return;
+        }
+        read.botReceiptStream = stream;
+        for (;;) {
+          const frame = await stream.next();
+          if (!stillWatching() || frame === null) break;
+          delay = 250;
+          tracker.accept(frame);
+        }
+      } catch {
+        // Reconnect with bounded backoff while this Root remains active.
+      } finally {
+        if (stream && read.botReceiptStream === stream) {
+          read.botReceiptStream = undefined;
+        }
+        await close(stream);
+        if (stillWatching()) {
+          tracker.clearProgress();
+          read.botReceiptTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
+      }
+    };
+    void connect();
+  };
+
   const watchBot = (read: RootRead) => {
     let delay = 250;
     const connect = async () => {
@@ -543,9 +708,13 @@ export function createRootCatalog(
           read.botOpenChoices = nextOpenChoices;
           if (idChanged) {
             if (nextBotId && read.root.rootId !== excludedCatalogRootId()) {
+              watchBotSelf(read, nextBotId);
               watchBotWorkers(read, nextBotId);
+              watchBotReceipts(read, nextBotId);
             } else {
+              stopBotSelf(read);
               stopBotWorkers(read);
+              stopBotReceipts(read);
               read.botWorkers = [];
             }
           }
@@ -1059,7 +1228,9 @@ export function createRootCatalog(
         workers = [...workers, extra.session];
       }
       const botId = read.botSessionId ?? null;
-      const botRow = botId ? read.window?.sessions.get(botId) : undefined;
+      const botWindowRow =
+        read.filter === 'all' && botId ? read.window?.sessions.get(botId) : undefined;
+      const botRow = read.botSelfRow ?? botWindowRow;
       const hasUnreadSessionRow = Boolean(
         botRow && !botRow.archived && botRow.hasUnread && botRow.tailMessageId,
       );
@@ -1072,7 +1243,10 @@ export function createRootCatalog(
         hasUnreadSessionRow,
         openChoiceCount: read.botOpenChoices?.length ?? 0,
         openChoices: read.botOpenChoices ?? [],
+        session: botRow && !botRow.archived ? botRow : null,
+        activeWorkers: read.botWorkers ?? [],
         workers,
+        workerReceipts: read.botWorkerReceipts ?? new Map(),
       });
     }
     return map;
@@ -1174,7 +1348,17 @@ export function createRootCatalog(
       const projects = new Map(
         [...sources].map(([rootId, read]) => [rootId, read.projects ?? []] as const),
       );
-      return groupLogicalProjects(merged().rows, projects, identities);
+      const baseRows = merged().rows;
+      const extraUnread = unreadSessions();
+      let combined = baseRows;
+      if (extraUnread.length > 0) {
+        const seen = new Set(baseRows.map((row) => `${row.ref.rootId}\0${row.ref.sessionId}`));
+        const missing = extraUnread.filter(
+          (row) => !seen.has(`${row.ref.rootId}\0${row.ref.sessionId}`),
+        );
+        if (missing.length > 0) combined = [...baseRows, ...missing];
+      }
+      return groupLogicalProjects(combined, projects, identities);
     }),
     errors: computed(() => {
       change();

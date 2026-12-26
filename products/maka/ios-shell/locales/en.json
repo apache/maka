@@ -456,6 +456,7 @@
   "Quote limit reached ({count})": "Quote limit reached ({count})",
   "Quote line to chat": "Quote line to chat",
   "Quote line {line} to chat": "Quote line {line} to chat",
+  "Quote selection": "Quote selection",
   "Quoted {path}": "Quoted {path}",
   "Quoted {path}:{line}": "Quoted {path}:{line}",
   "Rate limited": "Rate limited",
@@ -577,6 +578,13 @@
   "Settings": "Settings",
   "Shadowed": "Shadowed",
   "Share or export full reply…": "Share or export full reply…",
+  "Select file": "Select file",
+  "Deselect file": "Deselect file",
+  "Select first line": "Select first line",
+  "Previous line": "Previous line",
+  "Next line": "Next line",
+  "Original, {line}: {text}": "Original, {line}: {text}",
+  "Updated, {line}: {text}": "Updated, {line}: {text}",
   "Select files": "Select files",
   "Extend selection up": "Extend selection up",
   "Extend selection down": "Extend selection down",
@@ -1078,5 +1086,9 @@
   "Editing {detail}": "Editing {detail}",
   "Reading {detail}": "Reading {detail}",
   "Worker running": "Working",
-  "Expired": "Expired"
+  "Expired": "Expired",
+  "Join Room…": "Join Room…",
+  "Invite to Room…": "Invite to Room…",
+  "Invite to Room": "Invite to Room",
+  "Enter a valid Room invitation link.": "Enter a valid Room invitation link."
 }

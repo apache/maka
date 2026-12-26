@@ -268,6 +268,7 @@ import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
 import { selectionStroke } from './selectionStroke';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
+import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
@@ -1013,6 +1014,7 @@ export function ChatScreen(
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
   const quoteLimitReached = () => quotes().length >= quoteLimit;
+  const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   effect(() => {
@@ -1767,7 +1769,7 @@ export function ChatScreen(
     }
   };
 
-  const detailsOpen = signal(false);
+  const detailsOpen = signal<'info' | 'invites' | null>(null);
   const roomSpace = useRoomSpaceLayout({
     rootId,
     sessionId,
@@ -1832,19 +1834,19 @@ export function ChatScreen(
       icon: 'laptopcomputer',
     };
   };
-  const openDetails = () => {
-    if (!props.active()) return;
+  const openDetails = (section: 'info' | 'invites' = 'info') => {
+    if (!props.active() || detailsOpen()) return;
     closeSearch();
     closeThinking();
     inputRef?.blur();
-    detailsOpen.set(true);
+    detailsOpen.set(section);
     if (!ctrl.isRoom()) void ctrl.refreshDetails();
   };
   effect(() => {
     if (!props.active() || isPairingModalOpen() || dictation.active() || codeBlockOpen())
       closeSearch();
     if (!props.active()) {
-      detailsOpen.set(false);
+      detailsOpen.set(null);
       tocOpen.set(false);
     }
   });
@@ -1976,7 +1978,7 @@ export function ChatScreen(
   const selection = createMessageSelection({
     previewImage,
     generation: selectionGeneration,
-    canQuote: () => mainDraft() && !ctrl.sending() && !quoteLimitReached(),
+    canQuote,
     quote: addReplies,
     turns,
     hasMoreBefore,
@@ -2390,7 +2392,7 @@ export function ChatScreen(
         share={props.share}
         onSelectMessages={isFinalBody(props.row) ? props.onSelectMessages : undefined}
         selecting={selection.active()}
-        limitReached={quoteLimitReached()}
+        canQuote={canQuote()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
@@ -2683,57 +2685,64 @@ export function ChatScreen(
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
             style={{ width: '100%', gap: 4 }}
           >
-            <If
-              when={!selection.active() && props.hasReply}
-              else={
-                <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
-                  <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
-                </View>
-              }
+            <ReplyActions
+              menuEnabled={canShowSenderMenu({
+                selecting: selection.active(),
+                hasReply: props.hasReply,
+              })}
+              enabled={canShowReplyActions({
+                selecting: selection.active(),
+                hasReply: props.hasReply,
+                turn: props.turn,
+                activeRunId: ctrl.runTarget()?.runId,
+                isCompleteRow: isCompleteHistoryRow,
+              })}
+              drag={props.drag}
+              details={detailsAction(props.turn.key)}
+              onSelectMessages={props.onSelectMessages}
+              share={props.share}
+              bodies={props.turn.bodies}
+              actions={props.actions}
+              onQuote={quoteMessage}
+              fork={canFork() ? forkReply(props.turn.bodies) : undefined}
+              onAskSide={askAboutReply(props.turn.bodies)}
             >
-              <ReplyActions
-                drag={props.drag}
-                details={detailsAction(props.turn.key)}
-                onSelectMessages={props.onSelectMessages}
-                share={props.share}
-                bodies={props.turn.bodies}
-                actions={props.actions}
-                onQuote={quoteMessage}
-                fork={canFork() ? forkReply(props.turn.bodies) : undefined}
-                onAskSide={askAboutReply(props.turn.bodies)}
+              <CollapsibleActivity
+                activity={activity()}
+                history={{
+                  summary: historyActivitySummary(props.turn),
+                  expanded: expanded(),
+                  detail: detail(),
+                  onToggle: () => toggleActivity(props.turn.activityKey),
+                  onRetry: () => retryActivity(props.turn.activityKey),
+                }}
+                renderBody={(entry) => (
+                  <AssistantBody
+                    turn={props.turn}
+                    row={entry().row}
+                    projected={entry().projected}
+                  />
+                )}
               />
-            </If>
-            <CollapsibleActivity
-              activity={activity()}
-              history={{
-                summary: historyActivitySummary(props.turn),
-                expanded: expanded(),
-                detail: detail(),
-                onToggle: () => toggleActivity(props.turn.activityKey),
-                onRetry: () => retryActivity(props.turn.activityKey),
-              }}
-              renderBody={(entry) => (
-                <AssistantBody turn={props.turn} row={entry().row} projected={entry().projected} />
-              )}
-            />
-            <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => (
-                <AssistantBody
-                  turn={props.turn}
-                  row={row()}
-                  projected
-                  share={props.share}
-                  publishOutline={
-                    props.turn.bodies.length === 1 &&
-                    !expanded() &&
-                    (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-                      ? publishOutline
-                      : undefined
-                  }
-                  onSelectMessages={props.onSelectMessages}
-                />
-              )}
-            </Each>
+              <Each of={bodies().tail} key={(row) => row.key}>
+                {(row) => (
+                  <AssistantBody
+                    turn={props.turn}
+                    row={row()}
+                    projected
+                    share={props.share}
+                    publishOutline={
+                      props.turn.bodies.length === 1 &&
+                      !expanded() &&
+                      (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
+                        ? publishOutline
+                        : undefined
+                    }
+                    onSelectMessages={props.onSelectMessages}
+                  />
+                )}
+              </Each>
+            </ReplyActions>
             <Each of={props.turn.failures ?? []} key={(row) => row.key}>
               {(row) => <TurnFailure text={row().text} />}
             </Each>
@@ -2775,7 +2784,7 @@ export function ChatScreen(
                   details={detailsAction(props.turn.key)}
                   selecting={selection.active()}
                   onSelectMessages={props.onSelectMessages}
-                  limitReached={quoteLimitReached()}
+                  canQuote={canQuote()}
                   onQuote={quoteMessage}
                 />
               </UserMessageBody>
@@ -2927,6 +2936,12 @@ export function ChatScreen(
         ...(ctrl.isRoom()
           ? [
               { id: 'room-spaces', label: tr('Room spaces'), icon: 'square.grid.2x2' },
+              {
+                id: 'invite-room',
+                label: tr('Invite to Room…'),
+                icon: 'person.badge.plus',
+                disabled: generation() === undefined || session().archived,
+              },
               { id: 'usage', label: tr('Room info'), icon: 'info.circle' },
             ]
           : [
@@ -3003,6 +3018,10 @@ export function ChatScreen(
       case 'room-spaces':
         if (ctrl.isRoom()) roomSpace.openSpaces();
         return;
+      case 'invite-room':
+        if (ctrl.isRoom() && generation() !== undefined && !session().archived)
+          openDetails('invites');
+        return;
       case 'usage':
         return openDetails();
       case 'message-details':
@@ -3051,7 +3070,7 @@ export function ChatScreen(
                     key: 'info',
                     symbol: 'info.circle',
                     label: tr('Room info'),
-                    onPress: openDetails,
+                    onPress: () => openDetails(),
                   },
                 ]
               : showChatFilesEntry({ isRoom: false, isBot: isBot() }).headerButton
@@ -3523,7 +3542,7 @@ export function ChatScreen(
     const jumpTo = async (key: string, page = false) => {
       if (ctrl.isRoom()) openedTranscript = true;
       closeSearch();
-      detailsOpen.set(false);
+      detailsOpen.set(null);
       tocOpen.set(false);
       pagingDrag = undefined;
       const find = () => transcript().findIndex((item) => item.key === key);
@@ -5090,7 +5109,7 @@ export function ChatScreen(
                   width={usageWidth()}
                   limit={usageWindow()}
                   metrics={contextMetrics()}
-                  onPress={openDetails}
+                  onPress={() => openDetails()}
                 />
               </If>
 
@@ -5418,16 +5437,17 @@ export function ChatScreen(
           <RoomInfoSheet
             ctrl={ctrl}
             item={props.item}
-            onClose={() => detailsOpen.set(false)}
+            invitesOnly={detailsOpen() === 'invites'}
+            onClose={() => detailsOpen.set(null)}
             onJump={(id) => void jumpTo(id)}
             onFiles={() => {
-              detailsOpen.set(false);
+              detailsOpen.set(null);
               openFiles();
             }}
           />
         </If>
         <If when={detailsOpen() && props.active() && !ctrl.isRoom()}>
-          <ConversationSheet title={tr('Usage & Details')} onClose={() => detailsOpen.set(false)}>
+          <ConversationSheet title={tr('Usage & Details')} onClose={() => detailsOpen.set(null)}>
             <Scroll
               contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
               testID="chat-details-scroll"
