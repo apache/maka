@@ -682,9 +682,13 @@ export const bodyTextStyle = {
   lineHeight: platform.idiom === 'terminal' ? 16 : 24,
 };
 export const chatBodyTextStyle = () =>
-  platform.idiom !== 'terminal' && appearance.chatLineSpacing() === 'compact'
-    ? { ...bodyTextStyle, lineHeight: 22 }
-    : bodyTextStyle;
+  platform.idiom === 'terminal'
+    ? bodyTextStyle
+    : {
+        ...bodyTextStyle,
+        fontWeight: fontWeights.regular,
+        lineHeight: appearance.chatLineSpacing() === 'compact' ? 20 : 22.4,
+      };
 /** A conversation's text: the body style with the look's letter spacing. */
 export const readingTextStyle = () => {
   const spacing = letterSpacing();
@@ -2323,9 +2327,8 @@ export function Header(props: {
                   height: 24,
                   paddingHorizontal: 7,
                   borderRadius: radius(8),
-                  backgroundColor: C.card,
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
+                  backgroundColor: 'transparent',
+                  borderWidth: 0,
                 }
               : {}),
             flexDirection: 'row',
@@ -2337,10 +2340,10 @@ export function Header(props: {
             flexShrink: desktop ? 2 : 1,
           }}
           hoverStyle={
-            desktop ? { backgroundColor: layered(C.card, 'hover') } : { backgroundColor: C.surface }
+            desktop ? { backgroundColor: stateLayer('hover') } : { backgroundColor: C.surface }
           }
-          activeStyle={desktop ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
-          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
+          activeStyle={desktop ? { backgroundColor: stateLayer('press') } : quietActiveStyle()}
+          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
           <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
           <Text

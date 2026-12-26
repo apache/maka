@@ -200,7 +200,7 @@ export const defaultRuntimePalette = {
     surface: '#f3f5f8',
     raised: '#eaeef3',
     sidebar: '#f0f2f5',
-    text: '#141820',
+    text: '#1a1c1f',
     secondary: '#3b4250',
     muted: '#57606f',
     accent: '#2563eb',

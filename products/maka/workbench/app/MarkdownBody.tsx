@@ -53,7 +53,7 @@ import {
 } from './ui';
 
 /** Shared block gap for chat Markdown replies (regular conversations and Baka). */
-export const chatMarkdownBlockGap = (compact = false) => (compact ? 6 : 13);
+export const chatMarkdownBlockGap = (compact = false) => (compact ? 6 : 10);
 
 /**
  * Shared desktop & terminal Markdown stylesheet for chat replies.
@@ -95,26 +95,45 @@ export function chatMarkdownStyles(options: {
   const tableText = compact
     ? { fontSize: fontSizes.small, lineHeight: 18 }
     : { fontSize: fontSizes.secondary, lineHeight: 20 };
+  const desktopReply =
+    (platform.idiom === 'desktop' || platform.idiom === 'mac') && platform.os !== 'web' && !compact;
+  const proseStyles = desktopReply
+    ? {
+        headingAfterRule: { marginTop: 0 },
+        footnotes: {
+          fontSize: fontSizes.secondary,
+          lineHeight: 20,
+          color: C.muted,
+          marginTop: 4,
+          gap: 3,
+        },
+        footnoteLabel: { fontSize: fontSizes.secondary, lineHeight: 20 },
+        rule: { marginVertical: 6, borderColor: C.line },
+      }
+    : {
+        paragraph: reading,
+        rule: { backgroundColor: C.lineSoft },
+      };
 
   return {
     root: { ...reading, color },
-    paragraph: reading,
+    ...proseStyles,
     heading: {
-      ...headingStyle(fontSizes.title, 24, 22, -0.2, 2),
+      ...headingStyle(18, 26, 24, -0.25, 0),
       fontWeight: fontWeights.semibold,
       color,
     },
     heading1: headingStyle(fontSizes.heading, 28, 26, -0.35, 2),
-    heading2: headingStyle(fontSizes.title, 24, 22, -0.2, 2),
-    heading3: headingStyle(fontSizes.subtitle, 23, 21, -0.15, 2),
-    heading4: headingStyle(fontSizes.body, 22, 20, -0.1, 1),
-    heading5: headingStyle(fontSizes.body, 22, 20, -0.1, 1),
-    heading6: headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    heading2: headingStyle(18, 26, 24, -0.25, 0),
+    heading3: headingStyle(fontSizes.title, 23, 21, -0.18, 1),
+    heading4: headingStyle(fontSizes.body, 21, 19, -0.1, 1),
+    heading5: headingStyle(fontSizes.body, 21, 19, -0.1, 1),
+    heading6: headingStyle(fontSizes.body, 21, 19, -0.1, 1),
     ...(terminal
       ? {}
       : {
-          list: { gap: compact ? 4 : 7, paddingLeft: compact ? 0 : 4 },
-          listItemContent: { gap: compact ? 4 : 6 },
+          list: { gap: compact ? 2 : 4, paddingLeft: compact ? 0 : 4 },
+          ...(compact ? { listItemContent: { gap: 3 } } : {}),
           listMarker: { color: C.secondary },
         }),
     blockquote: { borderLeftColor: C.line, color: C.secondary },
@@ -152,14 +171,10 @@ export function chatMarkdownStyles(options: {
       color,
     },
     tableHeaderCell: {
-      ...(terminal
-        ? reading
-        : {
-            fontSize: fontSizes.small,
-            lineHeight: 18,
-          }),
+      ...(terminal ? reading : tableText),
       ...(terminal ? {} : tableRule(0, compact)),
-      color: terminal ? color : C.secondary,
+      ...(terminal || compact ? {} : { paddingVertical: 7 }),
+      color: terminal || !compact ? color : C.secondary,
       fontWeight: fontWeights.semibold,
     },
     tableHead: {
@@ -171,7 +186,6 @@ export function chatMarkdownStyles(options: {
             borderTopRightRadius: compact ? radius(7) : radius(9),
           }),
     },
-    rule: { backgroundColor: C.lineSoft },
   };
 }
 
