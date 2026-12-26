@@ -149,4 +149,6 @@ web; a relative path plays only on the web, as the page's.
 - On iOS, `audioSession="playback"` or `"mixWithOthers"` allows playback to continue in the background when the app's
   `Info.plist` includes `UIBackgroundModes: ["audio"]` (set through `ios.infoPlist` in `nsh.json` for packaged apps).
   Switching back to `"default"` restores the system's automatic background playback policy.
-- Android plays with MediaPlayer on a TextureView, with a MediaController for `controls`.
+- Android plays with MediaPlayer on a TextureView, with a MediaController for `controls`. The screen stays on while a video
+  plays. A video that is heard pauses when the headphones are unplugged or a Bluetooth headset disconnects; it plays again
+  when `paused` changes to `false`.

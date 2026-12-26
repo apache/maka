@@ -22,7 +22,6 @@
 
 pub(crate) mod key_mapping;
 mod permissions;
-pub(crate) mod relaunch;
 pub(crate) mod status_items;
 
 use crate::{
@@ -77,7 +76,7 @@ fn run_deferred(
     connect_rx: tokio::sync::oneshot::Receiver<Result<(Connection, Root), String>>,
     runtime: Runtime,
 ) -> Result<(), String> {
-    relaunch::remember_executable();
+    crate::relaunch::remember_executable();
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
     let (quit, mut quitting) = watch::channel(false);
@@ -264,7 +263,7 @@ fn run_deferred(
 }
 
 pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String> {
-    relaunch::remember_executable();
+    crate::relaunch::remember_executable();
     let admitted_root = root.path().to_owned();
     let directory = first
         .config
@@ -606,7 +605,7 @@ async fn follow(
         });
     }
     if let Some(bindings) = bindings {
-        if relaunch::RESTARTING.load(Ordering::Acquire) {
+        if crate::relaunch::is_restarting() {
             host::detach(bindings, &endpoint, epoch).await;
         } else if !*updating.borrow() {
             host::quit(bindings).await;

@@ -1,0 +1,7 @@
+{
+  "name": "Tools",
+  "id": "com.longbridge.nsh.extensionchecks.tools",
+  "version": "1.0.0",
+  "build": 1,
+  "entry": "Tools.tsx"
+}

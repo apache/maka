@@ -195,6 +195,42 @@ pub(crate) fn attach(surface: &Rc<Surface>, root: &NshView) {
     }
     root.add_controller(controller.clone());
     controllers.push((root.downgrade(), controller));
+    // The window runs global shortcuts from its own controllers once the
+    // root is in it.
+    match root.root().and_downcast::<gtk::Window>() {
+        Some(window) => no_mnemonics(&window),
+        None => {
+            root.connect_realize(|root| {
+                if let Some(window) = root.root().and_downcast::<gtk::Window>() {
+                    no_mnemonics(&window);
+                }
+            });
+        }
+    }
+}
+
+/// Stops `window`'s shortcut manager from treating Alt presses as
+/// mnemonics. GTK runs the global controllers' shortcuts (the app's
+/// bindings, a focused RichEditor's own) through the window's
+/// `gtk-shortcut-manager-*` controllers; while their mnemonics modifier
+/// (Alt) is the only one held, they go round the matching shortcuts, one
+/// per press, instead of trying them in order, so an app binding of
+/// Alt+Right that shares its key with a focused editor's ran at every
+/// other press (#7329). NSH labels have no mnemonics: no press carries
+/// Hyper, so none enables them.
+fn no_mnemonics(window: &gtk::Window) {
+    let controllers = window.observe_controllers();
+    for i in 0..controllers.n_items() {
+        if let Some(controller) = controllers
+            .item(i)
+            .and_downcast::<gtk::ShortcutController>()
+            && controller
+                .name()
+                .is_some_and(|n| n.starts_with("gtk-shortcut-manager-"))
+        {
+            controller.set_mnemonics_modifiers(gtk::gdk::ModifierType::HYPER_MASK);
+        }
+    }
 }
 
 /// Removes the surface's shortcuts (the app stopped).
@@ -422,8 +458,9 @@ pub(crate) fn raw(surface: &Rc<Surface>, event: &gtk::gdk::Event, repeat: bool) 
 /// their triggers matches, a passing one's either): its text is the
 /// character of the event's keyval (Shift's capital, a French layout's
 /// `é`, a Russian one's `ж`). An input method composes only in a text
-/// input, whose focus is editing: no binding takes typed text there.
-/// Reports the binding it fires; whether one took the key.
+/// input, whose focus is editing: while it composes, the key is the input
+/// method's, even for a binding that fires in text. Reports the binding
+/// it fires; whether one took the key.
 pub(crate) fn typed(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> bool {
     let keymap = surface.keymap.keymap.borrow().clone();
     let Some(keymap) = keymap.filter(|k| k.takes_typed()) else {
@@ -447,11 +484,18 @@ pub(crate) fn typed(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) ->
     if bound {
         return false;
     }
+    let focused = root.root().and_then(|r| r.focus());
+    let composing = crate::keyboard::ime_composing(surface)
+        || focused
+            .as_ref()
+            .and_then(|focus| focus.ancestor(NshView::static_type()))
+            .and_downcast::<NshView>()
+            .is_some_and(|view| crate::text_input::is_composing(&view));
+    if composing {
+        return false;
+    }
     let mut focus = KeyFocus::default();
-    focus.editing = root
-        .root()
-        .and_then(|r| r.focus())
-        .is_some_and(|focus| !focus.is::<NshView>());
+    focus.editing = is_editing(focused.as_ref());
     let modifiers = typed_modifiers(key.modifier_state(), key.consumed_modifiers());
     match keymap.find_typed(root.id(), &text, modifiers, focus, repeat, false) {
         KeyMatch::Fire(id) => {
@@ -566,7 +610,7 @@ fn fires<'a>(surface: &'a Surface, root: &NshView) -> impl Fn(&KeyBinding) -> bo
     let in_window = focus
         .as_ref()
         .is_none_or(|focus| focus.is_ancestor(root) || focus == root.upcast_ref::<gtk::Widget>());
-    let editing = focus.as_ref().is_some_and(|focus| !focus.is::<NshView>());
+    let editing = is_editing(focus.as_ref());
     let control = in_window
         && !editing
         && focus
@@ -574,6 +618,9 @@ fn fires<'a>(surface: &'a Surface, root: &NshView) -> impl Fn(&KeyBinding) -> bo
             .is_some_and(|focus| crate::key_focus::is_control(surface, focus));
     let window = root.id();
     move |binding| {
+        if crate::keyboard::ime_composing(surface) {
+            return false;
+        }
         let eligible =
             |b: &KeyBinding| b.window.is_none_or(|w| w == window) && (b.in_text || !editing);
         !composing
@@ -587,6 +634,16 @@ fn fires<'a>(surface: &'a Surface, root: &NshView) -> impl Fn(&KeyBinding) -> bo
                     .as_ref()
                     .is_none_or(|table| !table.gives_way(binding, eligible)))
     }
+}
+
+/// Whether `focus` is in a text input, hosted native widget, or a custom view
+/// listening with `onTextInput`.
+fn is_editing(focus: Option<&gtk::Widget>) -> bool {
+    focus.is_some_and(|focus| {
+        focus
+            .downcast_ref::<NshView>()
+            .is_none_or(crate::keyboard::custom_ime_listening)
+    })
 }
 
 /// How a shifted non-letter key resolves for a GTK shortcut trigger.
@@ -748,6 +805,67 @@ fn trigger(
 
 #[cfg(test)]
 mod tests {
+
+    /// Two global shortcuts of Alt+Right (an app's binding, the newest,
+    /// and a focused RichEditor's): GTK tries them in order at every
+    /// press, as it does other keys, instead of going round them one per
+    /// press as it does mnemonics (#7329).
+    // XTest drives the keys (dev builds, as CI tests them).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn alt_shortcuts_run_in_order_not_round_robin() {
+        use std::{cell::Cell, rc::Rc};
+
+        use gtk4::{self as gtk, prelude::*};
+
+        use crate::{
+            gtk_test::{run, wait_until},
+            xtest::{ALT_L, Xtest, key_keysym},
+        };
+        run(|| {
+            if gtk::gdk::Display::default().unwrap().type_().name() != "GdkX11Display" {
+                return;
+            }
+            Xtest::with(|x| {
+                let field = gtk::Text::new();
+                let window = gtk::Window::new();
+                window.set_child(Some(&field));
+                let counts = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+                for count in &counts {
+                    let count = count.clone();
+                    let controller = gtk::ShortcutController::new();
+                    controller.set_scope(gtk::ShortcutScope::Global);
+                    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+                    controller.add_shortcut(gtk::Shortcut::new(
+                        gtk::ShortcutTrigger::parse_string("<Alt>Right"),
+                        Some(gtk::CallbackAction::new(move |_, _| {
+                            count.set(count.get() + 1);
+                            gtk::glib::Propagation::Stop
+                        })),
+                    ));
+                    field.add_controller(controller);
+                }
+                super::no_mnemonics(&window);
+                window.present();
+                assert!(wait_until(|| window.is_mapped()));
+                x.focus(&window);
+                field.grab_focus_without_selecting();
+                assert!(wait_until(|| window.is_active()));
+                let right = key_keysym(nsh_core::keymap::Key::Right);
+                for press in 1..=4 {
+                    assert!(x.stroke(&[ALT_L], right));
+                    assert!(wait_until(|| counts[0].get() + counts[1].get() == press));
+                }
+                let counts = counts.each_ref().map(|c| c.get());
+                window.close();
+                assert!(
+                    counts == [4, 0] || counts == [0, 4],
+                    "one shortcut takes every press: {counts:?}"
+                );
+            })
+            .expect("X11 tests require the XTest extension and libXtst");
+        });
+    }
 
     /// An Edit menu command runs the bindings of the key an app writes for
     /// it (`mod+c` for Copy, #4177).

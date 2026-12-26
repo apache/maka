@@ -10,7 +10,7 @@ group: rust
 **nshm**（NSH 模块）为 Native Shell 应用提供组件、模块和类，就像 crate 为 Rust 程序提供代码。它有两种：
 
 - **Rust nshm** 是一个 Rust crate，发布在 crates.io 或 Git 上。应用可以在 TSX 和 Rust 中使用它：同一份实现，在每个平台上都是原生的。
-- **TSX nshm** 是用版本标签发布的 Git 仓库里的 TSX。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
+- **TSX nshm** 是 TSX 代码，发布为带版本标签的 Git 仓库，或发布到 crates.io。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
 
 例如 [nsh-omarchy](https://github.com/native-shell/nsh-omarchy) 为应用带来 [Omarchy](https://omarchy.org) 的风格：按钮、输入框、菜单、对话框、表格和图表，并随系统的 Omarchy 主题实时切换。
 
@@ -173,10 +173,10 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 | Feature | TSX | 作用 |
 |---|---|---|
 | `camera` | `Camera` | 在 iOS 和 Android 上用系统相机拍一张照片 |
-| `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS 和 Web |
+| `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android、Windows 和 Web |
 | `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
-| `share` | `Share` | 在 iOS、Android、macOS 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
+| `share` | `Share` | 在 iOS、Android、macOS、Windows 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
 
 ### Camera
@@ -201,7 +201,7 @@ if (await Camera.available()) {
 
 ### Location
 
-`Location` 在用户允许后读取设备的位置：用 `current` 读一次，或用 `watch` 在位置变化时持续收到，形式和浏览器的 `navigator.geolocation` 一致。macOS 和 iOS 用 CoreLocation 读取，Web 用浏览器的 `navigator.geolocation`；应用第一次读取时，系统或浏览器会询问用户。只在应用使用期间读取，不支持后台定位。
+`Location` 在用户允许后读取设备位置：用 `current` 读一次，或用 `watch` 在位置变化时持续收到，形式和浏览器的 `navigator.geolocation` 一致。macOS 和 iOS 用 CoreLocation 读取，Android 用系统的 `LocationManager`（Android 12 起用它的融合定位，不需要 Google Play 服务），Windows 用 `Windows.Devices.Geolocation.Geolocator`，Web 用浏览器的 `navigator.geolocation`；应用第一次读取时，系统或浏览器会询问用户。只在应用使用期间读取，不支持后台定位。
 
 ```sh
 nsh add nsh-extra --features location
@@ -223,13 +223,15 @@ if (await Location.available()) {
 }
 ```
 
-- `available()` 在打包时开启了该 feature 的 macOS、iOS 应用，以及有 `navigator.geolocation` 的浏览器中为 `true`；在 Android、Windows、Linux、终端、headless 运行，以及以裸二进制运行的 Apple 应用（`nsh run --target macos`，没有 `Info.plist`，系统不会询问）中为 `false`。
-- `authorization()` 不询问用户，直接给出当前允许的范围：`"notDetermined"`、`"whenInUse"`、`"always"`、`"denied"` 或 `"restricted"`。Web 只有 `"whenInUse"`（已允许）、`"denied"` 和 `"notDetermined"`（会询问）。`requestAuthorization()` 询问用户并给出回答；读取时会自动询问，只在想自己决定询问时机时才需要先调用。
-- `current({ accuracy, timeout })` 给出一个 `Position`（`coords.latitude`、`longitude`、以米为单位的 `accuracy`、`altitude`、`altitudeAccuracy`、`heading`、`speed`，设备不知道的为 `null`；以及自 epoch 起的毫秒数 `timestamp`）。`accuracy` 可以是 `"best"`、`"high"`、`"balanced"`（默认）或 `"low"`。
+- `available()` 在开启了该 feature 构建的 macOS、iOS、Android 应用（Android 上包括 `nsh run`）、Windows，以及有 `navigator.geolocation` 的浏览器中为 `true`；在 Linux、终端、headless 运行，以及以裸二进制运行的 Apple 应用（`nsh run --target macos`，没有 `Info.plist`，系统不会询问）中为 `false`。
+- `authorization()` 不询问用户，直接给出当前允许的范围：`"notDetermined"`、`"whenInUse"`、`"always"`、`"denied"` 或 `"restricted"`。Web 只有 `"whenInUse"`（已允许）、`"denied"` 和 `"notDetermined"`（会询问）。`requestAuthorization()` 询问用户并给出回答；读取时会自动询问，只在想自己决定询问时机时才需要先调用。Android 12 起用户可以选择精确位置或大致位置，两者都是 `"whenInUse"`；用户第一次拒绝后 Android 还允许应用再问一次，所以 `authorization()` 在用户第二次拒绝前为 `"notDetermined"`，之后为 `"denied"`。Windows 上用户在“设置 > 隐私和安全性 > 位置”中控制访问权限。
+- `current({ accuracy, timeout })` 给出一个 `Position`（`coords.latitude`、`longitude`、以米为单位的 `accuracy`、`altitude`、`altitudeAccuracy`、`heading`、`speed`，设备不知道的为 `null`；以及自 epoch 起的毫秒数 `timestamp`）。`altitude` 是海拔高度：Android 上取 Android 14 起定位结果携带的海拔（定位结果自身的高度是相对 WGS84 椭球面的），Windows 上取使用大地水准面（geoid）参考系时的海拔；没有时为 `null`。十秒内读到过的位置会立即返回。`accuracy` 可以是 `"best"`、`"high"`、`"balanced"`（默认）或 `"low"`。
 - `watch(listener, onError?, { accuracy, distanceFilter })` 每有新位置就调用 `listener`，返回一个停止它的函数。`onError` 收到使 watch 结束的错误。
 - 读取失败时得到一个 `Error`，其 `code` 为 `"EACCES"`（用户不允许）、`"ETIMEDOUT"`（`timeout` 内没有结果）、`"ERR_POSITION_UNAVAILABLE"`（设备找不到位置）或 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`（这里读不到位置）；选项超出范围时抛出 `RangeError`。
 
-该 feature 会在 iOS 和 macOS 应用的 `Info.plist` 中加入 `NSLocationWhenInUseUsageDescription`，并为沙盒化的 macOS 应用加入定位 entitlement。Rust 代码使用 `nsh_extra::location`：`available()`、`authorization().await`、`request_authorization().await`、`current(LocationRequest).await`，以及 `watch(LocationRequest)`，它的 `next().await` 给出每个位置（丢弃即停止）。
+该 feature 会在 iOS 和 macOS 应用的 `Info.plist` 中加入 `NSLocationWhenInUseUsageDescription`，为沙盒化的 macOS 应用加入定位 entitlement，并在 Android 清单中加入 `ACCESS_FINE_LOCATION` 和 `ACCESS_COARSE_LOCATION` 权限。Windows 非打包应用无需声明任何条目。Rust 代码使用 `nsh_extra::location`：`available()`、`authorization().await`、`request_authorization().await`、`current(LocationRequest).await`，以及 `watch(LocationRequest)`，它的 `next().await` 给出每个位置（丢弃即停止）。
+
+Rust 宿主可以通过 `nsh_extra::location::set_backend(Some(backend))` 为进程内的所有应用提供 `LocationBackend`。宿主负责请求授权和处理超时，通过 `LocationSink` 上报位置。`start` 为每次请求返回独立的 `LocationControl`。模块在 `current` 收到第一个结果后，或在应用停止或释放监听时，通过该句柄停止定位。`set_backend(None)` 让后续请求恢复使用平台定位服务。
 
 ### Photos
 
@@ -351,7 +353,7 @@ function closeConversation(threadId: string) {
 
 ### Share
 
-`Share` 把文本、链接或本地文件交给系统的分享面板，由用户继续发送：发给另一个应用、消息、邮件、AirDrop 或存成文件。iOS 上是 `UIActivityViewController`，Android 上是 `Intent.ACTION_SEND` 的选择器，macOS 上是分享菜单（`NSSharingServicePicker`），浏览器里是 `navigator.share`。
+`Share` 把文本、链接或本地文件交给系统的分享面板，由用户继续发送：发给另一个应用、消息、邮件、AirDrop 或存成文件。iOS 上是 `UIActivityViewController`，Android 上是 `Intent.ACTION_SEND` 的选择器，macOS 上是分享菜单（`NSSharingServicePicker`），Windows 上是系统分享面板（`DataTransferManager`），浏览器里是 `navigator.share`。
 
 ```sh
 nsh add nsh-extra --features share
@@ -405,11 +407,11 @@ function ShareButton(props: { trip: string }) {
 }
 ```
 
-- `show` 以用户的操作 resolve：`"shared"`，带上用户分享到的 `target`（iOS 上是 activity type，Android 上是应用的包名，macOS 上是服务的标题，平台不告诉时为 `null`）；或 `"dismissed"`，表示用户关掉了面板。关掉面板是用户的回答，不是失败。`"shared"` 的含义以平台能知道的为准：iOS 上目标已完成分享（取消的邮件为 `"dismissed"`）；macOS 上服务报告已完成，或服务没有报告结果而用户回到了弹出菜单的窗口（拷贝、加入列表之后，邮件草稿仍开着时也算），服务报告取消、或没有报告且用户十分钟内没有回来时为 `"dismissed"`；Android 上用户选了一个应用，Android 不告诉该应用之后做了什么；Web 上 `navigator.share` 已 resolve。
+- `show` 以用户的操作 resolve：`"shared"`，带上用户分享到的 `target`（iOS 上是 activity type，Android 上是应用的包名，macOS 上是服务的标题，Windows 上是所选应用的名称或 `AppUserModelId`，平台不告诉时为 `null`）；或 `"dismissed"`，表示用户关掉了面板。关掉面板是用户的回答，不是失败。`"shared"` 的含义以平台能知道的为准：iOS 上目标已完成分享（取消的邮件为 `"dismissed"`）；macOS 上服务报告已完成，或服务没有报告结果而用户回到了弹出菜单的窗口（拷贝、加入列表之后，邮件草稿仍开着时也算），服务报告取消、或没有报告且用户十分钟内没有回来时为 `"dismissed"`；Windows 上系统报告已完成，或用户选了目标后回到窗口（或窗口已关闭），取消、关闭面板或十分钟内没有回来时为 `"dismissed"`；Android 上用户选了一个应用，Android 不告诉该应用之后做了什么；Web 上 `navigator.share` 已 resolve。
 - `show` 在以下情况 reject：`text`、`url`、`files` 一个都没有（空文本视同没有），或 URL 解析不了、会运行代码（`javascript:`）、指向本地文件（`file:`；请用 `files` 分享）时为 `TypeError`；超过 100 个文件、文本或标题超过 1 MiB、URL 超过 16 KiB 时为 `RangeError`；`capabilities.fs.read` 没有授予的文件为 `ERR_ACCESS_DENIED`，不存在的文件为 `ENOENT`，文件夹为 `EISDIR`；没有分享面板的地方，或平台不分享的内容（Android 应用自有存储之外的文件、浏览器里的文件、浏览器在此不允许分享或仍在显示之前那次分享的面板）为 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。
-- 面板打开时再调用 `show`，之前的 promise 立即 resolve 为 `"dismissed"`。iOS 和 macOS 上新面板取代旧面板；Android 和 Web 上旧面板留到用户关掉为止，旧面板打开期间浏览器拒绝新的分享。
+- 面板打开时再调用 `show`，之前的 promise 立即 resolve 为 `"dismissed"`。iOS、macOS 和 Windows 上新面板取代旧面板；Android 和 Web 上旧面板留到用户关掉为止，旧面板打开期间浏览器拒绝新的分享。
 - iPad 和 macOS 上面板是 popover：把打开它的视图（分享按钮，可以在页面、标题栏、对话框或另一个窗口里）交给 `anchor`，没有时显示在窗口中央。
-- 应用的能力授予了分享时，iOS、Android、macOS（AppKit 窗口）以及提供 `navigator.share` 且页面允许 `web-share` 的浏览器里 `available()` resolve 为 `true`；Windows、Linux、GPUI 窗口、终端应用，以及测试作答之前的无界面运行中为 `false`，此时 `show` 以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject，应用可以提供别的方式（比如复制链接）。
+- 应用的能力授予了分享时，iOS、Android、macOS（AppKit 窗口）、支持分享面板的 Windows 以及提供 `navigator.share` 且页面允许 `web-share` 的浏览器里 `available()` resolve 为 `true`；Linux、GPUI 窗口、终端应用，以及测试作答之前的无界面运行中为 `false`，此时 `show` 以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject，应用可以提供别的方式（比如复制链接）。
 - 声明了 `"capabilities"` 的应用用 [`"share": true`](./sandbox-and-capabilities.md#share) 授予 `Share`，分享的每个文件也要能被 `fs.read` 读取。没有授予时 `available()` resolve 为 `false`，`show` 以一个 `Error` reject，其 `code` 为 `"ERR_ACCESS_DENIED"`，`permission` 为 `"share"`。
 
 | 平台 | 分享面板 | 文件 |
@@ -417,11 +419,14 @@ function ShareButton(props: { trip: string }) {
 | iOS | `UIActivityViewController`；iPad 上是 popover | 应用能读的任何文件 |
 | Android | `ACTION_SEND` 的选择器（多个文件时 `ACTION_SEND_MULTIPLE`） | 应用自己存储中的文件（`process.dataDir`、缓存），以 `content:` URI 分享 |
 | macOS | 分享菜单 `NSSharingServicePicker` | 应用能读的任何文件 |
+| Windows | 分享面板 `DataTransferManager` | 应用能读的任何文件 |
 | Web | 浏览器提供的 `navigator.share`，且页面允许 `web-share` | 文本和链接 |
 
 这个 feature 不需要任何声明。iOS 上，应用说明了写入相册的理由时，面板才提供把图片存到“照片”：在 `ios.infoPlist` 中写 `NSPhotoLibraryAddUsageDescription`（[Info.plist 键与 entitlements](./packaging.md#infoplist-键与-entitlements)）。
 
 Rust 代码使用 `nsh_extra::share`：`show(ShareRequest).await` 以 `ShareOutcome`（`action` 是 `ShareAction`，以及 `target`）或 `ShareError`（`code`、`message`）结束，`available().await` 告诉这里能否显示面板。
+
+Rust 宿主可以通过 `nsh_extra::share::set_backend(Some(backend))` 为进程内的所有应用提供 `ShareBackend`。模块先检查应用的权限和分享内容，再调用宿主。宿主返回的 `ShareFuture` 在用户完成分享、取消分享或分享失败时给出结果。同一引擎里的新分享会取消上一次分享并释放仍在等待的 Future。`set_backend(None)` 恢复使用平台分享面板。
 
 | TS | Rust |
 |---|---|
@@ -644,6 +649,8 @@ const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path 
 - **每个 crate 独立。** 它有自己的 `Cargo.toml`、依赖和测试（在它的目录里 `cargo test`），并在 `~/.nsh/builds` 里优化构建一次，直到它改变。应用根目录仍是 TSX 项目。
 - **接口小。** TSX 只能通过 `#[native_module]` 注册的内容访问 Rust，声明由 Rust 签名生成（`.nsh/types/<crate>.d.ts`），边界有类型，评审时一目了然。
 
+把 crate 的 `Cargo.lock` 一起提交：在一份新检出的代码里，第一次构建从它锁定的版本开始。`ext/` 里有多个 crate 时，把它们放进同一个 Cargo workspace，共用一个锁文件；各有各的锁文件时，构建不会采用其中任何一个。
+
 用 `cargo new --lib ext/<name>` 新增 crate，写上 `#[native_module("<name>")]`，再运行 `nsh add --path ext/<name>`。界面留在 TSX，需要原生性能、平台能力或 crates.io 生态的部分放进 Rust；必须原生的视图也可以由 crate 导出为组件（[Rust nshm](#rust-nshm)）。
 
 ## 编写 nshm
@@ -777,7 +784,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlist` | macOS 应用 `Info.plist` 的键，与 `nsh.json` 的 `macos.infoPlist` 相同 |
 | `macos.infoPlistStrings` | 这些键在其他语言下的文字，与 `ios.infoPlistStrings` 相同 |
 | `macos.entitlements` | macOS 应用的 entitlements |
-| `android.permissions` | `<uses-permission>` 元素，写法与 `nsh.json` 相同（`CAMERA` 即 `android.permission.CAMERA`） |
+| `android.permissions` | `<uses-permission>` 元素，写法与 `nsh.json` 相同（`CAMERA` 即 `android.permission.CAMERA`），支持字符串或 `{ name, maxSdkVersion?, usesPermissionFlags? }` 对象（例如 `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`） |
 | `android.queries` | manifest `<queries>` 里的 `<intent>`、`<package>`、`<provider>` 元素 |
 | `android.application` | `<application>` 里的 `<service>`、`<receiver>`、`<provider>`、`<activity>`、`<meta-data>` 元素；`${applicationId}` 是应用的包名，其他占位符取应用的 `android.manifestPlaceholders` |
 | `android.libraries` | Java 库：jar、Android 库（`.aar`）和 dex 文件，路径相对于 crate 的 `Cargo.toml`，打包方式与 `nsh.json` 的 `android.libraries` 相同（[Java 代码](./packaging.md#java-代码)） |
@@ -794,7 +801,7 @@ crate 不能设置 `android.manifestPlaceholders`，设置了会报错：占位�
 两个 crate 带了同一个 Android 库的不同版本时，用应用在自己的 `android.libraries` 里列出的那个版本。两个库定义了同名资源时，
 应用列出的库优先，其次是 crate 名排序靠前的（[Java 代码](./packaging.md#java-代码)）。
 
-应用自己的 `nsh.json` 优先：它设置过的键保留它的值，数组（例如 `UIBackgroundModes`）合并。两个 crate 给同一个键设置了不同的值时（例如两段不同的相机用途说明），由应用在 `ios.infoPlist`、`ios.entitlements`、`macos.infoPlist` 或 `macos.entitlements` 里写这个键来决定；应用没写之前，打包该平台应用会报错并指出这两个 crate。NSH 自己设置的键（包标识、版本等）不能由 crate 设置。
+应用自己的 `nsh.json` 优先：它设置过的键保留它的值，数组（例如 `UIBackgroundModes`）合并，`android.permissions` 里列出的权限也保留应用自己的属性（覆盖 crate 和 AAR 库的声明；NSH 为自身内置功能声明的权限始终保持无条件声明）。多个 crate 或 AAR 库声明同一权限时，`maxSdkVersion` 取更宽的范围（省略表示适用全部 API 级别）。两个 crate 给同一个键设置了不同的值（例如两段不同的相机用途说明），或多个 crate / AAR 库对同一 Android 权限设置了不同的 `usesPermissionFlags`（包括设置 `"neverForLocation"` 与省略的差异）时，由应用在 `ios.infoPlist`、`ios.entitlements`、`macos.infoPlist`、`macos.entitlements` 或 `android.permissions` 里写这个键来决定；应用没写之前，Android 构建（打包与 `nsh run --target android`）或对应 Apple 平台的打包会报错并指出冲突双方。NSH 自己设置的键（包标识、版本等）不能由 crate 设置。
 
 crate 翻译的是各 crate 在 `ios.infoPlist`（macOS 是 `macos.infoPlistStrings` 翻译 `macos.infoPlist`）里设置的键，按它们的措辞翻译；按应用开启的 feature 没有 crate 设置的键（例如所在 feature 没开），它的翻译会被略过并给出警告。应用只采用自己支持的语言的 crate 翻译，即 `locales` 里的语言或应用自己 `ios.infoPlistStrings`（`macos.infoPlistStrings`）里的语言（写一个空的 `{}` 就是只声明语言、不写自己的文字），所以 crate 可以带上很多语言，而不会给应用增加语言。应用自己设置了的键不采用任何 crate 的翻译，因为那些翻译说的不是应用自己的文字。两个 crate 对同一个键给出不同的翻译时，同样由应用在 `ios.infoPlistStrings`（`macos.infoPlistStrings`）里写这个键来决定。
 
@@ -851,7 +858,7 @@ fn main() {
 
 ### TSX nshm
 
-TSX nshm 是一个 Git 仓库，由其中的 `nsh.json` 描述：包名和版本、适用的 NSH 版本，以及导出的内容，即每个标识对应的 TSX 入口文件：
+TSX nshm 是一个文件夹，通常就是整个 Git 仓库，由其中的 `nsh.json` 描述：包名和版本、适用的 NSH 版本，以及导出的内容，即每个标识对应的 TSX 入口文件：
 
 ```json
 {
@@ -878,6 +885,28 @@ export function Badge(props: { label: string }) {
 ```
 
 导出的标识是包名本身或以它开头（`acme-badge`、`acme-badge/icons`），文件都在仓库之内。应用像导入自己的模块一样导入它，`nsh check` 用它的源码检查应用的 TSX。给版本打标签即发布（`git tag v0.1.0 && git push --tags`），标签的版本必须与 `nsh.json` 里的一致。
+
+`nsh add` 读取 Git 仓库根目录的 `nsh.json`。如果 nshm 放在大仓库的某个文件夹里，或者一个仓库有多个 nshm，就从各自的文件夹分别发布到 crates.io。在 `nsh.json` 旁放一个 `Cargo.toml` 和一个空的 `src/lib.rs`：
+
+```toml
+[package]
+name = "acme-badge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A rounded label for Native Shell apps"
+keywords = ["nshm"]
+include = ["nsh.json", "src/**"]
+```
+
+```json
+{
+  "nsh": ">=0.9",
+  "exports": { "acme-badge": "src/index.tsx" }
+}
+```
+
+这个 `nsh.json` 不写 `name` 和 `version`，它们取自 crate。用 `cargo publish` 发布后，应用运行 `nsh add acme-badge` 就能安装。crate 只用来携带 TSX，所以这些应用仍然不需要 Rust，但需要 NSH 0.9 或更高版本。
 
 Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports"` 的 `nsh.json`，写基于其原生模块的 TSX 辅助代码。这时它的名字和版本取自 crate。
 

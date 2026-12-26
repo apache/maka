@@ -79,6 +79,7 @@ fn table() -> impl IntoElement {
 | `fixed` | 其他列在它下面滚动时它固定在哪一侧：`true` 或 `"left"` 固定在左侧，排在其他列之前；`"right"` 固定在右侧，排在其他列之后（滚动列放得下时紧跟在它们后面，放不下时贴住表格右边缘）。固定列保持各自的顺序。 |
 | `resizable`、`movable` | 拖动它的边缘是否调整宽度，拖动它的标题是否移动。默认取表格的 `resizableColumns` 和 `movableColumns`。 |
 | `selectable` | 能否通过点击或按键选中该列或其中的单元格。按钮或复选框所在的列设为 `false`。默认 `true`。 |
+| `renderCell` | 用应用自己的内容绘制该列的单元格，优先于表格的 `renderCell`：`(cell: DataTableCell) => JSX.Element`。两者都没有的列显示原生文本。 |
 | `hidden` | 不显示该列：没有标题、单元格和宽度，也不参与选择。它的宽度和位置会保留，再次显示时恢复（`columnWidths()` 仍会给出它的宽度）；分组 `span` 按显示的列计算。默认 `false`。 |
 | `cellClass` | 该列单元格的 classes，排在 `cell` 部件之后：单列的内边距或对齐。 |
 | `headerClass` | 该列标题的 classes，排在 `headerCell` 部件之后。 |
@@ -129,7 +130,7 @@ const page = signal({ start: 0, rows: load(0) });
 />
 ```
 
-对于在末尾不断增长的列表，设置 `hasMore`：当视野中的行进入最后一行的 `loadMoreThreshold`（默认 `20`）范围内时，`onLoadMore` 会针对每个行数触发一次。`loading` 为 true 时它会等待，`loadingView` 插槽显示在行的上方。没有行时显示 `empty` 插槽。
+对于在末尾不断增长的列表，设置 `hasMore`：当视野中的行进入最后一行的 `loadMoreThreshold`（默认 `20`）范围内时，`onLoadMore` 会针对每个行数触发一次。`loading` 为 true 时它会等待，`loadingView` 插槽显示在行的上方，行仍可滚动，插槽没有绘制内容的地方行仍可点按。没有行时显示 `empty` 插槽。
 
 内容超过几百万点后，滚动条跨越的是缩放后的范围，所以一百万行仍然可以滚动到每一行。
 
@@ -170,7 +171,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 方向键、Escape 和 `copy()` 仍作用于表格自己的那一项选择。应用从自己的数据复制它保存的集合。
 
-行从数据中的 0 开始计数，列是它在 `columns` 中的索引，不受用户移动后顺序的影响。`onSelectionChange` 报告用户的选择（没有选择时为 `null`）。`selection` 属性由应用设置选择；不设置时由表格自己保存。`onDoublePress` 报告一行、一个单元格或一个标题被连按两次，`onContextMenu` 报告次要按下或长按，并给出应用打开 [`Menu`](./menu.md) 的位置。两者都指出指针下的单元格（`row` 和 `column`）、行号（只有 `row`）或标题（只有 `column`）。在下一次按下之前，请求菜单的单元格带有 `cellActive` 部件；单元格不可选时，则是它所在的行带有 `rowActive` 部件。
+行从数据中的 0 开始计数，列是它在 `columns` 中的索引，不受用户移动后顺序的影响。`onSelectionChange` 报告用户的选择（没有选择时为 `null`）。`selection` 属性由应用设置选择，从某个选择变为 `null` 会清除选择；始终不设置时由表格自己保存。`onDoublePress` 报告一行、一个单元格或一个标题被连按两次，`onContextMenu` 报告次要按下或长按，并给出应用打开 [`Menu`](./menu.md) 的位置。两者都指出指针下的单元格（`row` 和 `column`）、行号（只有 `row`）或标题（只有 `column`）。在下一次按下之前，请求菜单的单元格带有 `cellActive` 部件；单元格不可选时，则是它所在的行带有 `rowActive` 部件。
 
 屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），其表头和表体中的每一行都包含自己的分组标签、列标题和单元格；被选中的会读出为已选中。
 
@@ -203,6 +204,67 @@ const page = signal({ start: 0, rows: load(0) });
 
 `loopSelection`（默认 `true`）让方向键在两端循环。
 
+<a id="checkboxes-and-the-keyboard"></a>
+
+### 复选框的键盘操作
+
+应用自己维护勾选行集合，不要与 `selection`（表格的键盘光标）混用。给 `renderCell` 和 `renderHeaderCell` 中的选择复选框设置 `focusable={false}`（Rust：`.focusable(false)`）。
+这个继承自 host 的属性只移除复选框独立的 Tab 停靠点，保留鼠标按压和无障碍信息。表格原有的 Tab 导航不变。
+
+用继承的 `onFocusIn` 和 `onFocusOut` 把应用的按键绑定限制在当前表格内。它们跟随整个组件内部的焦点，包括命中层。下面用 Space 勾选当前行，Enter 仍用于 `onRowActivate`：
+
+```tsx
+import { Text, effect, keymap, signal } from "nsh";
+import { Checkbox, DataTable, type DataTableSelection } from "nsh/base";
+
+function CheckedRows() {
+  const checked = signal([false, false]);
+  const cursor = signal<DataTableSelection | null>(null);
+  const within = signal(false);
+  effect(() => {
+    const selected = cursor();
+    if (within() && selected?.row !== undefined && selected.column === undefined) {
+      const row = selected.row;
+      keymap.bind("space", () => {
+        checked.set(checked().map((value, index) => index === row ? !value : value));
+      }, { when: "notEditing", forFocus: true, overFocused: true });
+    }
+  });
+  return (
+    <DataTable
+      style={{ height: 160 }}
+      rowHeader={false}
+      columns={[
+        { key: "check", width: 80, selectable: false },
+        { key: "name", title: "Name", width: 120 },
+      ]}
+      data={[{ name: "Pear" }, { name: "Apple" }]}
+      onSelectionChange={({ selection }) => cursor.set(selection)}
+      onFocusIn={() => within.set(true)}
+      onFocusOut={() => within.set(false)}
+      renderCell={(cell) => cell.key === "check" ? (
+        <Checkbox
+          focusable={false}
+          accessibilityLabel={`Check row ${cell.row + 1}`}
+          checked={checked()[cell.row]}
+          onChange={({ checked: value }) => checked.set(checked().map((old, index) => index === cell.row ? value : old))}
+        ><Text>Check</Text></Checkbox>
+      ) : <Text>{cell.text}</Text>}
+    />
+  );
+}
+```
+
+`effect` 内的绑定会随条件变化清理。`overFocused` 让应用优先于表格现有的 Space 绑定处理按键。
+只在光标选中整行时绑定，选中列时仍由 Space 排序。没有选中行时，Space 不勾选任何项目。`when: "notEditing"` 不会接管输入框的文字输入。
+
+此例的单元格控件只有选择复选框。焦点进入和离开事件描述的是整个子树，不代表焦点一定在表格光标上。
+如果加入其他可聚焦的单元格控件，还应跟踪这些控件的焦点，并在它们获得焦点时暂停行绑定。
+排序时按业务 ID 保存勾选状态；只加载一页时还要处理 `dataStart`。标题复选框的全选操作仍由应用负责。
+
+Rust 中，在外层视图的 `ElementRef` 上注册 `on_focus_in` / `on_focus_out`。
+在 `effect` 中按相同的焦点与整行光标条件调用 `on_key_with("space", KeyOptions { when: When::NotEditing, for_focus: true, over_focused: OverFocused::Always, ..Default::default() }, handler)`。
+
 <a id="sorting"></a>
 
 ## 排序
@@ -226,13 +288,15 @@ const page = signal({ start: 0, rows: load(0) });
 
 ## 调整和移动列
 
-拖动列的尾部边缘会在 `minWidth` 和 `maxWidth` 之内调整宽度，`onColumnResize({ key, width })` 报告每一步。连续按两次边缘会把该列适配到最宽的文本和标题。拖动标题会移动列，并用一条线显示将放下的位置；`onColumnMove` 报告 `{ key, from, to, order }`，其中 `order` 是所有列当前顺序的 `key`。固定列只能在同一侧的固定列之间移动。`resizableColumns` 和 `movableColumns` 对整个表格开关这两项，列自己的 `resizable` 和 `movable` 优先。
+拖动列的尾部边缘会在 `minWidth` 和 `maxWidth` 之内调整宽度，`onColumnResize({ key, width })` 报告每一步。连续按两次边缘会把该列适配到最宽的文本和标题。拖动标题会移动列，并用一条线显示将放下的位置；`onColumnMove` 报告 `{ key, from, to, order }`，其中 `order` 按当前顺序包含所有列的 `key`，包括隐藏列。固定列只能在同一侧的固定列之间移动。`resizableColumns` 和 `movableColumns` 对整个表格开关这两项，列自己的 `resizable` 和 `movable` 优先。
+
+改变 `columns` 中 `key` 的顺序，表格会在各分区内按新顺序排列，列宽、标题、排序按钮和调整列宽的手柄都跟随 `key`。如果键的顺序不变，只改标题或显隐状态会保留用户拖动后的顺序。若要在拖动后重置或恢复列顺序，请在 `onColumnMove` 中按 `event.order` 同步调整 `columns` 中的列定义；重复传入上一次的键顺序不会重置表格。
 
 <a id="filling-the-width"></a>
 
 ## 铺满宽度
 
-应用事先不知道内容的列（查询结果、文件的字段）从内容和表格取得宽度。带 `autoFit` 的列在表格第一次有它的文字时，像 `fitColumn` 那样适配到最宽的文字和标题；在此之前用它的 `width`。每个 `key` 只适配一次：之后的数据不改变宽度，实时数据不会让列跳动；新 `key` 的列在它的行到来时适配。
+应用事先不知道内容的列（查询结果、文件的字段）从内容和表格取得宽度。`autoFit` 和 `fitColumn` 一样，测量视野中的行和前后各最多 500 行。若这些行里该列没有文字，列宽保持为 `width`。当你滚动到能看到该列文字的位置，或新数据在这个范围内补上文字时，表格会按标题和整个范围内最宽的文字适配列宽。每个 `key` 只适配一次，之后滚动或实时更新数据都不会改变适配出的宽度。新 `key` 的列在它的行到来时适配。
 
 各列比表格窄时，它们留出的宽度按 `grow` 的比例分给带 `grow` 的列，如同 CSS 的 `flex-grow`：加在它们的宽度（或适配出的宽度）上，各自不超过 `maxWidth`。份额随表格宽度变化；各列比表格宽时都不再伸长，表格横向滚动。用户调整过宽度、或应用设过宽度（`setColumnWidth`、`fitColumn`）的列保持那个宽度，不再伸长。伸长和自动适配本身不报告 `onColumnResize`；`columnWidths()` 给出显示的宽度。
 
@@ -271,24 +335,25 @@ const columns: DataTableColumn[] = [
 
 ## 绘制单元格和标题
 
-当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（表格原本会显示的文字）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
+原生文本单元格把连续的换行符显示为一个空格，包括 Unicode 行分隔符和段落分隔符。`autoFit` 和 `fitColumn` 按显示的单行文字测量列宽。`copy`、`dump` 和 `renderCell` 保留原文。
+
+当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
 
 ```tsx
-<DataTable
-  columns={columns}
-  data={rows()}
-  renderCell={(cell) =>
-    cell.key === "status" ? (
-      <View class={cell.text === "open" ? "rounded bg-green-500/20 px-2" : "rounded bg-muted px-2"}>
-        <Text class="text-xs">{cell.text}</Text>
-      </View>
-    ) : (
-      <Text class="px-2 text-sm">{cell.text}</Text>
-    )
-  }
-  class="flex-1"
-/>
+const status: DataTableColumn = {
+  key: "status",
+  title: "Status",
+  renderCell: (cell) => (
+    <View class={cell.text === "open" ? "rounded bg-green-500/20 px-2" : "rounded bg-muted px-2"}>
+      <Text class="text-xs">{cell.text}</Text>
+    </View>
+  ),
+};
+
+<DataTable columns={[...columns, status]} data={rows()} class="flex-1" />
 ```
+
+列自己的 `renderCell` 只绘制这一列；其他列保留原生文本、对齐、字体和正负号样式，也不调用 JavaScript。表格的 `renderCell` 绘制所有没有自己 `renderCell` 的列。Rust 中设置 `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`。`autoFit`、复制和 `dump()` 使用单元格原文，不使用渲染出的内容。
 
 单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。这类视图只收到 `onPress`，不显示悬停和按下状态的样式。
 
@@ -302,6 +367,8 @@ const columns: DataTableColumn[] = [
 
 | 方法 | 说明 |
 |---|---|
+| `scrollOffset()` | 返回 `Promise<Point>`。用 `await table.scrollOffset()` 读取偏移量 `{ x, y }`，单位为点。 |
+| `scrollToOffset({ x, y }, animated?)` | 滚动到指定偏移量，超出范围时停在边界。默认不播放动画。 |
 | `scrollToRow(row, animated?)` | 把一行滚动到视野中。 |
 | `scrollToColumn(key, animated?)` | 把一列滚动到视野中。 |
 | `selection()` | 当前的选择，没有时为 `null`。 |
@@ -431,7 +498,8 @@ const columns: DataTableColumn[] = [
 | `onContextMenu` | `.on_context_menu(\|event: &DataTableContextMenu\| ..)` | 请求了上下文菜单：`{ row?, column?, x, y }`，位置位于根视图中。 |
 | `onSortChange` | `.on_sort_change(\|sort: &Option<DataTableSort>\| ..)` | 按下了排序按钮：`{ sort }`，下一个排序 `{ key, direction }` 或 `null`。 |
 | `onColumnResize` | `.on_column_resize(\|key: &SharedString, width: &Points\| ..)` | 列被调整宽度（`{ key, width }`），拖动的每一步都会触发，适配设置宽度时再触发一次。 |
-| `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | 列被移动：`{ key, from, to, order }`。 |
+| `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | 列被移动：`{ key, from, to, order }`。`order` 包含所有列的键，包括隐藏列。 |
+| `onScroll` | `.on_scroll(\|e: &DataTableEvent\| ..)` | 布局完成时，以及偏移量或尺寸变化时，报告 `{ offset, contentSize, size }`。即使只滚动了半行也会触发。内容和视口尺寸均以点为单位，不含表头、行号和固定列。 |
 | `onVisibleRowsChange` | `.on_visible_rows_change(\|range: &DataTableRange\| ..)` | 视野中的行变了：`{ range }`，一个 `{ start, end }`。在这里获取行。 |
 | `onVisibleColumnsChange` | `.on_visible_columns_change(\|range: &DataTableRange\| ..)` | 视野中的滚动列变了：`{ range }`。 |
 | `onLoadMore` | `.on_load_more(\|\| ..)` | 在 `hasMore` 且未 `loading` 时，视野中的行进入了最后一行的 `loadMoreThreshold` 范围内。 |

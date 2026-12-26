@@ -39,7 +39,7 @@ export const commandClasses = {
   /** A row: quiet until hovered, tinted while highlighted, dimmed while disabled. */
   item:
     "group rounded-md border border-transparent transition-colors duration-100 motion-reduce:transition-none " +
-    "hover:bg-hover focus:border-brand/30 focus:bg-brand-tint active:opacity-70 disabled:opacity-50",
+    "hover:bg-hover focus:bg-accent active:opacity-70 disabled:opacity-50",
 };
 
 /**
@@ -61,11 +61,11 @@ export function CommandKeys(props: { label: string }) {
   return <Kbd label={props.label} />;
 }
 
-/** A section's heading: small capitals in the faint color. */
+/** A section's heading: small, in the faint color. */
 export function CommandHeading(props: { group: CommandGroup }) {
   return (
-    <Text style={{ fontSize: 11, fontWeight: "600", letterSpacing: 0.6, color: colors.faint }}>
-      {props.group.heading.toUpperCase()}
+    <Text style={{ fontSize: 12, fontWeight: "500", color: colors.faint }}>
+      {props.group.heading}
     </Text>
   );
 }

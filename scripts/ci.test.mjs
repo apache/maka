@@ -1060,6 +1060,7 @@ test('Linux consolidates root verification workers and reuses the root compiler 
     'native',
     'linux-desktop',
     'bridge',
+    'harness-bench',
   ]);
   assert.equal(worker.dependencies, 'headless');
   assert.equal(worker.javascript, true);
@@ -1155,7 +1156,36 @@ test('frontend workbench edits stay scoped to UI/product consumers and skip unre
   assert.ok(plan.suites.product);
   assert.ok(plan.suites.desktop);
   assert.match(plan.suites.root.filter, /package\(=maka-cli\)/);
+  assert.match(plan.suites.root.filter, /package\(=maka-workbench\)/);
   assert.doesNotMatch(plan.suites.root.filter, /package\(=maka-agent-native\)/);
+
+  const pluginUiPlan = createPlan({
+    root,
+    revision: 'head',
+    baseline: 'base',
+    changes: [
+      'plugins/agent/composer/ui/Composer.tsx',
+      'products/maka/workbench/app/MarkdownBody.tsx',
+    ],
+    metadata: {
+      root: {
+        packages,
+        workspace_members: packages.map((pkg) => pkg.id),
+        resolve: {
+          nodes: [
+            { id: 'maka-workbench', deps: [] },
+            { id: 'maka-cli', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-terminal-shell', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-desktop-shell', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-agent-native', deps: [] },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(pluginUiPlan.full, false);
+  assert.match(pluginUiPlan.suites.root.filter, /package\(=maka-workbench\)/);
+  assert.doesNotMatch(pluginUiPlan.suites.root.filter, /package\(=maka-agent-native\)/);
   assert.equal(plan.suites.bridge, undefined);
   assert.equal(plan.suites['agent-execution'], undefined);
   assert.equal(plan.suites['windows-skills'], undefined);
@@ -1396,22 +1426,202 @@ test('scheduled CI events plan full validation across all maintained workers', {
   );
 });
 
+function parseYamlScalar(raw, lineNumber) {
+  const trimmed = raw.trim();
+  assert.ok(trimmed.length > 0, `Empty YAML list item at line ${lineNumber}`);
+  if (trimmed.startsWith('"')) {
+    let value = '';
+    let closed = false;
+    let index = 1;
+    for (; index < trimmed.length; index += 1) {
+      const ch = trimmed[index];
+      if (ch === '\\') {
+        assert.ok(
+          index + 1 < trimmed.length,
+          `Unterminated escape in double-quoted YAML item at line ${lineNumber}`,
+        );
+        value += trimmed[++index];
+      } else if (ch === '"') {
+        closed = true;
+        index += 1;
+        break;
+      } else {
+        value += ch;
+      }
+    }
+    assert.ok(closed, `Unterminated double-quoted YAML item at line ${lineNumber}: ${trimmed}`);
+    const trailing = trimmed.slice(index).trim();
+    assert.ok(
+      !trailing || trailing.startsWith('#'),
+      `Unexpected trailing content in YAML item at line ${lineNumber}: ${trailing}`,
+    );
+    return value;
+  }
+  if (trimmed.startsWith("'")) {
+    let value = '';
+    let closed = false;
+    let index = 1;
+    for (; index < trimmed.length; index += 1) {
+      if (trimmed[index] === "'") {
+        if (trimmed[index + 1] === "'") {
+          value += "'";
+          index += 1;
+        } else {
+          closed = true;
+          index += 1;
+          break;
+        }
+      } else {
+        value += trimmed[index];
+      }
+    }
+    assert.ok(closed, `Unterminated single-quoted YAML item at line ${lineNumber}: ${trimmed}`);
+    const trailing = trimmed.slice(index).trim();
+    assert.ok(
+      !trailing || trailing.startsWith('#'),
+      `Unexpected trailing content in YAML item at line ${lineNumber}: ${trailing}`,
+    );
+    return value;
+  }
+  const commentIndex = trimmed.search(/\s+#/);
+  const unquoted = (commentIndex === -1 ? trimmed : trimmed.slice(0, commentIndex)).trim();
+  assert.ok(
+    unquoted.length > 0 &&
+      !unquoted.startsWith('#') &&
+      !/^[\[{]/.test(unquoted) &&
+      !/["']/.test(unquoted),
+    `Unsupported unquoted YAML list item at line ${lineNumber}: ${trimmed}`,
+  );
+  return unquoted;
+}
+
+function parseYamlAnchoredList(source, anchorName) {
+  const lines = source.split(/\r?\n/);
+  const headerPattern = new RegExp(`^(\\s*)paths:\\s*&${anchorName}(?:\\s+#.*)?\\s*$`);
+  const headerIndex = lines.findIndex((line) => headerPattern.test(line));
+  assert.notEqual(headerIndex, -1, `Could not find paths: &${anchorName}`);
+  const baseIndent = headerPattern.exec(lines[headerIndex])[1].length;
+  const items = [];
+  for (let i = headerIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const indent = /^(\s*)/.exec(line)[1].length;
+    if (indent <= baseIndent) break;
+    const match = /^\s*-\s+(.*)$/.exec(line);
+    assert.ok(match, `Unrecognized YAML list entry in &${anchorName} at line ${i + 1}: ${line}`);
+    items.push(parseYamlScalar(match[1], i + 1));
+  }
+  assert.ok(items.length > 0, `YAML list &${anchorName} must not be empty`);
+  return items;
+}
+
 test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
-  const selectsIos = (file) => {
+  const selectsIosPath = (path) => {
     const plan = createPlan({
       root,
-      changes: ['products/maka/workbench/app/' + file],
+      changes: [path],
       metadata: {},
       revision: 'test',
       baseline: 'base',
     });
     return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
   };
+  const selectsIos = (file) => selectsIosPath('products/maka/workbench/app/' + file);
+  assert.ok(selectsIos('agentLoader.ts'));
+  assert.ok(selectsIos('botChoicesCore.ts'));
   assert.ok(selectsIos('history.ts'));
   assert.ok(selectsIos('queueOrder.ts'));
   assert.ok(selectsIos('roomMessage.ts'));
   assert.ok(selectsIos('skillTokenText.ts'));
+  assert.ok(selectsIos('streamPacing.ts'));
   assert.equal(selectsIos('Conversation.tsx'), false);
+  assert.deepEqual(
+    parseYamlAnchoredList(
+      [
+        '  push:',
+        '    paths: &ios_paths # comment',
+        '      - "products/maka/workbench/app/a.ts" # inline',
+        "      - 'products/maka/workbench/app/b.ts' # single",
+        '      - products/maka/workbench/app/c.ts # bare',
+        '  pull_request:',
+      ].join('\n'),
+      'ios_paths',
+    ),
+    [
+      'products/maka/workbench/app/a.ts',
+      'products/maka/workbench/app/b.ts',
+      'products/maka/workbench/app/c.ts',
+    ],
+  );
+  assert.throws(() =>
+    parseYamlAnchoredList(
+      ['  push:', '    paths: &ios_paths', '      not-a-list-item', '  pull_request:'].join('\n'),
+      'ios_paths',
+    ),
+  );
+  const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
+  const iosPaths = parseYamlAnchoredList(workflow, 'ios_paths');
+  const sharedTsPaths = iosPaths.filter(
+    (entry) =>
+      entry.endsWith('.ts') &&
+      (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
+  );
+  assert.ok(sharedTsPaths.length > 0);
+  for (const sharedPath of sharedTsPaths) {
+    assert.equal(
+      sharedPath.includes('*'),
+      false,
+      `Unexpected wildcard shared TS entry in ios_paths: ${sharedPath}`,
+    );
+    assert.ok(selectsIosPath(sharedPath), `missing iOS root route for ${sharedPath}`);
+  }
+});
+
+test('harness-bench changes stay scoped to linux-checks and run all harness-bench tests with maka-mock-ai', async () => {
+  for (const input of [
+    'tools/harness-bench/run.mjs',
+    'tools/harness-bench/bench.test.mjs',
+    'tools/harness-bench/maka-ipc.test.mjs',
+  ]) {
+    const plan = createPlan({
+      root,
+      changes: [input],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    assert.equal(plan.full, false, input);
+    assert.deepEqual(Object.keys(plan.suites).sort(), ['harness-bench', 'tooling'], input);
+    assert.deepEqual(
+      plan.workers.map((worker) => ({ id: worker.id, suites: worker.suites })),
+      [{ id: 'linux-checks', suites: ['harness-bench'] }],
+      input,
+    );
+  }
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.prepare('harness-bench');
+  await exec.verify('harness-bench');
+  assert.deepEqual(calls[0], {
+    exe: 'cargo',
+    args: ['build', '--locked', '-p', 'maka-mock-ai', '--bin', 'maka-mock-ai'],
+  });
+  assert.equal(calls[1].exe, process.execPath);
+  assert.equal(calls[1].args[0], '--test');
+  const suiteTests = calls[1].args.slice(1).map((file) => file.replaceAll('\\', '/'));
+  assert.deepEqual(suiteTests, [
+    'tools/harness-bench/bench.test.mjs',
+    'tools/harness-bench/maka-ipc.test.mjs',
+    'tools/harness-bench/shared-servers.test.mjs',
+  ]);
+  const toolingCalls = [];
+  await executor(root, {}, { run: async (exe, args) => toolingCalls.push({ exe, args }) }).check(
+    'tooling-tests',
+  );
+  const toolingFiles = toolingCalls[0].args.slice(1).map((file) => file.replaceAll('\\', '/'));
+  assert.ok(toolingFiles.includes('tools/harness-bench/maka-ipc.test.mjs'));
+  assert.ok(toolingFiles.includes('tools/harness-bench/shared-servers.test.mjs'));
+  assert.equal(toolingFiles.includes('tools/harness-bench/bench.test.mjs'), false);
 });
 
 test('optional Live Activity packaging changes retain the full unmapped plan', () => {

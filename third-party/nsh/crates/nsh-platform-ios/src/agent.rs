@@ -7,13 +7,14 @@
 //! queue (`exec_sync`) and returns once the input is handed over.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    ffi::CStr,
     rc::Weak,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::{
     NodeId,
     geometry::{Bounds, Point, Points, Size, point},
@@ -22,10 +23,17 @@ use nsh_testing::{
     DragOptions,
     agent::{Key, Native, SystemName},
 };
-use objc2::{MainThreadMarker, Message, msg_send, rc::Retained};
+use objc2::{
+    MainThreadMarker, Message, msg_send,
+    rc::Retained,
+    runtime::{AnyClass, AnyObject, ProtocolObject},
+};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
 use objc2_foundation::NSObjectProtocol;
-use objc2_ui_kit::{UILabel, UIView, UIWindow};
+use objc2_ui_kit::{
+    UILabel, UIView, UIViewControllerContextTransitioning, UIViewControllerTransitionCoordinator,
+    UIViewControllerTransitionCoordinatorContext, UIWindow,
+};
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -70,14 +78,26 @@ pub(crate) fn register(key: u64, view: Weak<Inner>) {
 /// The prefix of the calls [`handle_test_calls`] handles.
 pub(crate) const TEST_CALLS: &str = "nsh.ios.";
 
-/// The name of the call [`handle_test_calls`] handles.
+/// The names of the calls [`handle_test_calls`] handles.
 const POP_TO_ROOT: &str = "nsh.ios.popToRoot";
+const HOLD_TRANSITION: &str = "nsh.ios.holdTransition";
+const RELEASE_TRANSITION: &str = "nsh.ios.releaseTransition";
 
 /// What a UIKit regression test of this crate (`tests/`) needs of UIKit
 /// that a user's input cannot do in a test, as calls the app under test
-/// makes (`host.call`), on the main thread: `nsh.ios.popToRoot` pops the
-/// stack that shows to its first page, animated, as UIKit does for the
-/// back button's menu (a touch the agent makes does not open that menu).
+/// makes (`host.call`), on the main thread:
+///
+/// - `nsh.ios.popToRoot` pops the stack that shows to its first page,
+///   animated, as UIKit does for the back button's menu (a touch the agent
+///   makes does not open that menu).
+/// - `nsh.ios.holdTransition` (data: a fraction from 0 to 1) holds the
+///   next push or pop of a stack in the window (the one running, if any)
+///   at that fraction of the way, once its first frame showed, until
+///   `nsh.ios.releaseTransition` lets it run on to its end: a transition
+///   UIKit runs by itself (the back button's pop) has no point a finger
+///   can hold it at, as it holds a back swipe, for a look at what moves
+///   along with it. One hold at a time; when none could be held, the
+///   release rejects with why, and so does every hold made before it.
 ///
 /// Not part of `nsh test`'s steps: only for a test session of an app that
 /// declares these calls (`capabilities.host`), as the platform's own tests
@@ -104,11 +124,324 @@ pub(crate) fn handle_test_calls(view: &Inner) {
             }
         });
     });
+    // A hot reload (`nsh test --attach`) loads the next bundle into the
+    // same host: a transition its test left held (it failed meanwhile)
+    // goes on. Each `open()` otherwise starts a new host.
+    let _ = release_transition();
+    for name in [HOLD_TRANSITION, RELEASE_TRANSITION] {
+        let container = Arc::new(MainThreadBound::new(view.container.clone(), mtm));
+        view.host().handle(name, move |call| {
+            let container = container.clone();
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("main queue");
+                if call.name() == RELEASE_TRANSITION {
+                    return match release_transition() {
+                        Ok(()) => call.resolve(nsh_core::JsonValue::Null),
+                        Err(e) => call.reject(e),
+                    };
+                }
+                let Some(window) = container.get(mtm).window() else {
+                    return call.reject("the app's view is in no window");
+                };
+                let Some(fraction) = call.data().as_f64().filter(|f| (0.0..=1.0).contains(f))
+                else {
+                    return call.reject("the fraction is a number from 0 to 1");
+                };
+                // One hold at a time: a second one is the test's mistake,
+                // and releasing the first for it would let that transition
+                // run on unseen.
+                let pending = HOLD.with(|h| match &*h.borrow() {
+                    None => None,
+                    Some(Hold::Failed(why)) => Some(why.clone()),
+                    Some(Hold::Waiting { .. } | Hold::Held(_)) => {
+                        Some("a transition is held or waited for already".into())
+                    }
+                });
+                if let Some(why) = pending {
+                    return call.reject(why);
+                }
+                let id = HOLDS.with(|n| {
+                    n.set(n.get() + 1);
+                    n.get()
+                });
+                HOLD.with(|h| {
+                    *h.borrow_mut() = Some(Hold::Waiting {
+                        fraction,
+                        id,
+                        seen: None,
+                    })
+                });
+                watch(MainThreadBound::new(window, mtm), id, Instant::now());
+                call.resolve(nsh_core::JsonValue::Null);
+            });
+        });
+    }
 }
 
-/// Takes [`handle_test_calls`]'s handler out of `view`'s channel again.
+thread_local! {
+    /// The transition `nsh.ios.holdTransition` waits for or holds (main
+    /// thread).
+    static HOLD: RefCell<Option<Hold>> = const { RefCell::new(None) };
+    /// How many holds started: the one a look for a transition is for.
+    static HOLDS: Cell<u64> = const { Cell::new(0) };
+}
+
+enum Hold {
+    /// None runs yet: the next one is held at `fraction`, by the looks of
+    /// hold `id`; `seen` is an animator they found not running.
+    Waiting {
+        fraction: f64,
+        id: u64,
+        seen: Option<Unrun>,
+    },
+    /// The animator of the one held, paused.
+    Held(Retained<AnyObject>),
+    /// Why none could be held: `nsh.ios.releaseTransition` rejects with it,
+    /// and so does every `nsh.ios.holdTransition` made before that.
+    Failed(String),
+}
+
+/// An animator a hold found a transition with but did not see run, as it
+/// last looked: should it never run, UIKit runs the transition without it.
+struct Unrun {
+    class: &'static AnyClass,
+    state: isize,
+    running: bool,
+}
+
+impl Unrun {
+    fn why(&self) -> String {
+        internals_changed(format!(
+            "{} never ran (state {}, running {})",
+            self.class.name().to_string_lossy(),
+            self.state,
+            self.running
+        ))
+    }
+}
+
+/// Why a hold failed where UIKit no longer works as the hook expects.
+fn internals_changed(what: String) -> String {
+    format!("UIKit's transition internals changed: {what}")
+}
+
+/// How long `nsh.ios.holdTransition` waits for a transition to start.
+const TRANSITION_STARTS: Duration = Duration::from_secs(10);
+
+/// `UIViewAnimatingStateActive`.
+const ANIMATING_ACTIVE: isize = 1;
+
+/// Holds the transition of a stack in `window` once one runs, looking for
+/// it every half frame, for hold `id`: its first frame shows before it is
+/// held.
+fn watch(window: MainThreadBound<Retained<UIWindow>>, id: u64, since: Instant) {
+    let mtm = MainThreadMarker::new().expect("main queue");
+    let Some(fraction) = HOLD.with(|h| match &*h.borrow() {
+        Some(Hold::Waiting {
+            fraction, id: of, ..
+        }) if *of == id => Some(*fraction),
+        _ => None,
+    }) else {
+        return;
+    };
+    if let Some(coordinator) = crate::navigation::navigation_transition(window.get(mtm)) {
+        let animator = match transition_animator(&coordinator) {
+            Ok(animator) => animator,
+            Err(e) => return fail(e),
+        };
+        // SAFETY: UIViewAnimating properties the animator answers to
+        // (checked).
+        let (state, running): (isize, bool) = unsafe {
+            (
+                msg_send![&*animator, state],
+                msg_send![&*animator, isRunning],
+            )
+        };
+        if state == ANIMATING_ACTIVE && running {
+            // SAFETY: the animator answers to both (checked), and runs:
+            // one that stopped throws on `pauseAnimation`, and one not
+            // started yet would start for it.
+            unsafe {
+                let _: () = msg_send![&*animator, pauseAnimation];
+                let _: () = msg_send![&*animator, setFractionComplete: fraction as CGFloat];
+            }
+            HOLD.with(|h| *h.borrow_mut() = Some(Hold::Held(animator)));
+            return;
+        }
+        // Not running yet, or done: the next look tells.
+        let unrun = Unrun {
+            class: animator.class(),
+            state,
+            running,
+        };
+        HOLD.with(|h| {
+            if let Some(Hold::Waiting { seen, .. }) = &mut *h.borrow_mut() {
+                *seen = Some(unrun);
+            }
+        });
+    }
+    if since.elapsed() > TRANSITION_STARTS {
+        return fail(HOLD.with(|h| match &*h.borrow() {
+            Some(Hold::Waiting {
+                seen: Some(unrun), ..
+            }) => unrun.why(),
+            _ => format!("no transition started in {} s", TRANSITION_STARTS.as_secs()),
+        }));
+    }
+    let when = DispatchTime::NOW.time(FRAME.as_nanos() as i64 / 2);
+    if DispatchQueue::main()
+        .after(when, move || watch(window, id, since))
+        .is_err()
+    {
+        fail("the main queue takes no later look".into());
+    }
+}
+
+/// Ends a hold that waits for a transition with `why`, for
+/// `nsh.ios.releaseTransition` to reject with.
+fn fail(why: String) {
+    log::warn!("nsh.ios.holdTransition: {why}");
+    HOLD.with(|h| *h.borrow_mut() = Some(Hold::Failed(why)));
+}
+
+/// The animator that runs the transition `coordinator` coordinates: what
+/// UIKit's animation of a push or pop answers for its context
+/// (`interruptibleAnimatorForTransition:`).
+///
+/// No public API gives out either: the coordinator is not the context,
+/// and `animateAlongsideTransition:` hands its blocks the coordinator
+/// again. So both are read from the instance variables UIKit keeps them
+/// in, checked by name and type, as found on the iOS 27.2 simulator: a
+/// test's hook, compiled into development hosts only. Where UIKit keeps
+/// them otherwise, this fails with what changed, and the test with it.
+fn transition_animator(
+    coordinator: &ProtocolObject<dyn UIViewControllerTransitionCoordinator>,
+) -> Result<Retained<AnyObject>, String> {
+    if !coordinator.isInterruptible() {
+        return Err("the transition is not interruptible".into());
+    }
+    // An object instance variable, read as such (no key-value coding,
+    // which a class may turn off).
+    let field = |object: &AnyObject, name: &CStr| -> Result<Retained<AnyObject>, String> {
+        let class = object.class();
+        let of = || {
+            format!(
+                "{}.{}",
+                class.name().to_string_lossy(),
+                name.to_string_lossy()
+            )
+        };
+        let ivar = class
+            .instance_variable(name)
+            .ok_or_else(|| internals_changed(format!("no {}", of())))?;
+        if !ivar.type_encoding().to_bytes().starts_with(b"@") {
+            return Err(internals_changed(format!(
+                "{} is a {}, not an object",
+                of(),
+                ivar.type_encoding().to_string_lossy()
+            )));
+        }
+        // SAFETY: an object instance variable of the object's class (or one
+        // it inherits), read on the main thread that owns the object, and
+        // retained before anything else runs there.
+        let value =
+            unsafe { Retained::retain(objc2::ffi::object_getIvar(object, ivar).cast_mut()) };
+        value.ok_or_else(|| internals_changed(format!("{} is nil", of())))
+    };
+    let coordinator: &AnyObject = coordinator.as_ref();
+    let context = field(coordinator, c"__mainContext")?;
+    let contextual = <dyn UIViewControllerContextTransitioning as objc2::ProtocolType>::protocol()
+        .ok_or_else(|| {
+            internals_changed("UIViewControllerContextTransitioning is not registered".into())
+        })?;
+    // SAFETY: `conformsToProtocol:` is NSObject's.
+    if !unsafe { msg_send![&*context, conformsToProtocol: contextual] } {
+        return Err(internals_changed(format!(
+            "{} is no UIViewControllerContextTransitioning",
+            context.class().name().to_string_lossy()
+        )));
+    }
+    let animation = field(&context, c"__animator")?;
+    let asks = objc2::sel!(interruptibleAnimatorForTransition:);
+    // SAFETY: `respondsToSelector:` is NSObject's.
+    if !unsafe { msg_send![&*animation, respondsToSelector: asks] } {
+        return Err(internals_changed(format!(
+            "{} gives no interruptible animator",
+            animation.class().name().to_string_lossy()
+        )));
+    }
+    // SAFETY: a UIViewControllerAnimatedTransitioning method, given the
+    // context of the transition it animates (checked).
+    let animator: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*animation, interruptibleAnimatorForTransition: &*context] };
+    let animator = animator.ok_or_else(|| {
+        internals_changed(format!(
+            "{} gives no interruptible animator",
+            animation.class().name().to_string_lossy()
+        ))
+    })?;
+    // A UIViewImplicitlyAnimating (not always a UIViewPropertyAnimator).
+    for asks in [
+        objc2::sel!(state),
+        objc2::sel!(isRunning),
+        objc2::sel!(pauseAnimation),
+        objc2::sel!(setFractionComplete:),
+        objc2::sel!(continueAnimationWithTimingParameters:durationFactor:),
+    ] {
+        // SAFETY: `respondsToSelector:` is NSObject's.
+        if !unsafe { msg_send![&*animator, respondsToSelector: asks] } {
+            return Err(internals_changed(format!(
+                "{} cannot be paused",
+                animator.class().name().to_string_lossy()
+            )));
+        }
+    }
+    Ok(animator)
+}
+
+/// Lets the transition held run on from where it is, at its own pace.
+fn release_transition() -> Result<(), String> {
+    match HOLD.with(|h| h.borrow_mut().take()) {
+        Some(Hold::Held(animator)) => {
+            // SAFETY: UIViewAnimating properties (checked).
+            let (state, running): (isize, bool) = unsafe {
+                (
+                    msg_send![&*animator, state],
+                    msg_send![&*animator, isRunning],
+                )
+            };
+            // One that stopped or ended takes no `continueAnimation…` (it
+            // throws), and one that runs again was not held to the end.
+            if state != ANIMATING_ACTIVE {
+                return Err("the transition held ended meanwhile".into());
+            }
+            if running {
+                return Err("the transition held runs again meanwhile".into());
+            }
+            let curve: Option<&AnyObject> = None;
+            // SAFETY: a paused animator that answers to it (checked); no
+            // timing parameters keep its own.
+            let _: () = unsafe {
+                msg_send![&*animator, continueAnimationWithTimingParameters: curve, durationFactor: 1.0 as CGFloat]
+            };
+            Ok(())
+        }
+        Some(Hold::Waiting {
+            seen: Some(unrun), ..
+        }) => Err(unrun.why()),
+        Some(Hold::Waiting { seen: None, .. }) => Err("no transition started to hold".into()),
+        Some(Hold::Failed(why)) => Err(why),
+        None => Err("no transition is held".into()),
+    }
+}
+
+/// Takes [`handle_test_calls`]'s handlers out of `view`'s channel again,
+/// letting a transition held go on.
 pub(crate) fn drop_test_calls(view: &Inner) {
-    view.host().remove_handler(POP_TO_ROOT);
+    let _ = release_transition();
+    for name in [POP_TO_ROOT, HOLD_TRANSITION, RELEASE_TRANSITION] {
+        view.host().remove_handler(name);
+    }
 }
 
 /// The view the agent acts on, by key (its calls must be `Send`).
@@ -231,13 +564,17 @@ impl IosNative {
         self.finger(to.0, to.1, Phase::Up);
     }
 
-    /// Waits for the system menus to go after a tap that `done` them.
-    fn menu_closed(&self, done: &str) -> Result<(), String> {
+    /// Waits for the system menus to go after a tap that `done` them, or for
+    /// a choice that `left_open` tells of (`closeOnSelect` false).
+    fn menu_closed(&self, done: &str, left_open: impl Fn() -> bool) -> Result<(), String> {
         let since = Instant::now();
         while self
             .on_main(|_, window| !system_menus(window).is_empty())
             .unwrap_or(false)
         {
+            if left_open() {
+                return Ok(());
+            }
             if since.elapsed() > SYSTEM_MOVES {
                 return Err(format!(
                     "the menu stays open after it was {done} (a disabled item?)"
@@ -261,7 +598,7 @@ impl IosNative {
 
 /// How long a menu takes to open a submenu or to close, or a screen to
 /// finish its push or pop, at most.
-const SYSTEM_MOVES: Duration = Duration::from_secs(2);
+const SYSTEM_MOVES: Duration = Duration::from_secs(5);
 
 /// The middle of `view` in `window`'s points.
 fn middle(view: &UIView, window: &UIWindow) -> (f64, f64) {
@@ -916,6 +1253,8 @@ impl Native for IosNative {
     }
 
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
+        let stayed_open = || crate::system_menu_button::STAYED_OPEN.load(Ordering::Relaxed);
+        let before = stayed_open();
         for (i, title) in path.iter().enumerate() {
             let title = title.clone();
             // A submenu's items show once it opens.
@@ -944,7 +1283,7 @@ impl Native for IosNative {
             }
             self.tap(x, y, TAP);
         }
-        self.menu_closed("chosen")
+        self.menu_closed("chosen", || stayed_open() != before)
     }
 
     fn close_menu(&self) -> Result<(), String> {
@@ -952,7 +1291,7 @@ impl Native for IosNative {
             .on_main(|_, window| outside_menus(window))
             .ok_or("the window is gone")?;
         self.tap(x, y, TAP);
-        self.menu_closed("closed")
+        self.menu_closed("closed", || false)
     }
 
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String> {

@@ -18,6 +18,7 @@
  */
 
 import {
+  batch,
   cleanup,
   computed,
   effect,
@@ -124,14 +125,15 @@ export function NewChatSheet(props: {
   const changeTitle = edit(title);
 
   effect(() => {
-    if (!props.open) return;
+    if (!props.open || targetRootId()) return;
     const scope = untracked(selectedScopeRootId);
-    const hosts = untracked(eligibleHosts);
+    const hosts = eligibleHosts();
     const preferred =
       hosts.find(({ host }) => host.rootId === scope) ??
       hosts.find(({ host }) => host.rootId === lastUsedRootId) ??
       hosts[0];
-    initialRootId = preferred?.host.rootId ?? '';
+    if (!preferred) return;
+    initialRootId = preferred.host.rootId;
     targetRootId.set(initialRootId);
   });
   effect(() => {
@@ -244,18 +246,34 @@ export function NewChatSheet(props: {
         subtitle: session.appliedRole?.name ?? undefined,
       })),
   ]);
+  const clearForm = () => {
+    batch(() => {
+      submission.set(null);
+      initialRootId = '';
+      targetRootId.set('');
+      createdRoom.set(null);
+      creating.set(false);
+      title.set('');
+      modeIndex.set(0);
+      advanced.set(false);
+      workspaces.set([]);
+      selectedWorkspaceId.set('');
+      roles.set([]);
+      selectedRoleSlug.set('');
+      memberIds.set([]);
+      readyGeneration.set(null);
+      loadingWorkspaces.set(false);
+      loadingRoles.set(false);
+      error.set(null);
+    });
+  };
   const reset = () => {
-    submission.set(null);
-    targetRootId.set('');
-    createdRoom.set(null);
-    title.set('');
-    modeIndex.set(0);
-    advanced.set(false);
-    selectedRoleSlug.set('');
-    readyGeneration.set(null);
-    error.set(null);
+    clearForm();
     props.onClose();
   };
+  effect(() => {
+    if (!props.open) untracked(clearForm);
+  });
   const dirty = () =>
     targetRootId() !== initialRootId ||
     !!title().trim() ||
@@ -330,6 +348,7 @@ export function NewChatSheet(props: {
       ),
     };
     submission.set(attempt);
+    const isCurrent = () => submission() === attempt;
     const { rootId, kind } = attempt.input;
 
     creating.set(true);
@@ -342,31 +361,38 @@ export function NewChatSheet(props: {
           generation,
           operationId: attempt.operationId,
         }));
+      if (!isCurrent()) return;
       if (kind === 'room' && attempt.members.length) {
         createdRoom.set(created);
         const sessionIds: string[] = [];
         for (const member of attempt.members) {
-          sessionIds.push(
+          const memberId =
             'role' in member
               ? await spawnRoomMember(created, generation, member)
-              : member.sessionId,
-          );
+              : member.sessionId;
+          if (!isCurrent()) return;
+          sessionIds.push(memberId);
         }
         await manageRoom(rootId, generation, created.session.id, {
           kind: 'add_members',
           memberSessionIds: sessionIds,
         });
+        if (!isCurrent()) return;
       }
       if (props.open && activeHostInfo(rootId)?.generation === generation)
         hapticNotification('success');
       finish(created);
     } catch (cause) {
-      if (!createdRoom() && cause instanceof MutationRejected) submission.set(null);
+      if (!isCurrent()) return;
       if (props.open && activeHostInfo(rootId)?.generation === generation)
         hapticNotification('error');
-      error.set(cause instanceof Error ? cause.message : String(cause));
+      batch(() => {
+        if (!createdRoom() && cause instanceof MutationRejected) submission.set(null);
+        error.set(cause instanceof Error ? cause.message : String(cause));
+        creating.set(false);
+      });
     } finally {
-      creating.set(false);
+      if (isCurrent()) creating.set(false);
     }
   };
 

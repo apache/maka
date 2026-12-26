@@ -240,6 +240,10 @@ fn clear_readonly_entry(path: &Path) -> io::Result<ReadonlyClear> {
         }
     }
     let mut permissions = meta.permissions();
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY, no POSIX mode bits"
+    )]
     permissions.set_readonly(false);
     match fs::set_permissions(path, permissions) {
         Ok(()) => Ok(ReadonlyClear::Cleared),
@@ -275,6 +279,10 @@ fn clear_readonly_tree(root: &Path) -> io::Result<bool> {
             };
             if !skip_shared {
                 let mut permissions = meta.permissions();
+                #[expect(
+                    clippy::permissions_set_readonly_false,
+                    reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY, no POSIX mode bits"
+                )]
                 permissions.set_readonly(false);
                 match fs::set_permissions(&current, permissions) {
                     Ok(()) => cleared = true,

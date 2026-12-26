@@ -26,6 +26,7 @@ import {
   notificationSlot,
   pendingNotices,
   requestCategory,
+  trackTurns,
 } from '../app/state/notificationPolicy.ts';
 import type { InboxItem } from '../app/state/inbox.ts';
 import type { AgentInteractionRecord } from '../app/bridge.ts';
@@ -140,4 +141,13 @@ test('only the original pending request on the same connection can produce a rev
     assert.equal(finishRequest(read, record, host, 2, [root[0]]), undefined);
     assert.equal(finishRequest(read, record, host, 2, [{ ...item, generation: 3 }]), undefined);
   }
+});
+
+test('iOS turn alerts skip history, replay and unfenced watches', () => {
+  const { end } = trackTurns(5);
+  const ended = (sequence: number) => ({ sequence, fact: { kind: 'ended', failed: false } });
+  assert.deepEqual(trackTurns(undefined).end([ended(6)]), []);
+  assert.deepEqual(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), []);
+  assert.deepEqual(end([ended(7), ended(8)]), [ended(8)]);
+  assert.deepEqual(end([ended(8)]), []);
 });

@@ -68,8 +68,8 @@ use nsh_core::{
     geometry::{Points, point},
     input::{
         self, AuxClickTracker, Candidate, ContextMenuTarget, Gate, Grab, GrabOptions, HitArea,
-        Link, PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, VelocityTracker, WheelLatch,
-        WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds, transforms,
+        Link, PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TapCounter, VelocityTracker,
+        WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds, transforms,
     },
     tailwind::state::{HOVERED, PRESSED},
 };
@@ -135,6 +135,8 @@ pub(crate) struct Input {
     control_press: RefCell<Option<(NshView, WindowControl)>>,
     /// The pointers that are down.
     pointers: RefCell<Vec<Pointer>>,
+    /// The taps of fingers, for their presses' click count.
+    taps: RefCell<TapCounter>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, u32>>,
     /// The views shown with the arrow while the mouse is on a scroll bar
@@ -221,6 +223,8 @@ struct Pointer {
     x: f32,
     y: f32,
     start: (f32, f32),
+    /// When it went down (ms).
+    start_time: f64,
     time: f64,
     velocity: VelocityTracker,
     /// The innermost view under it when it went down.
@@ -405,6 +409,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.window_press.borrow_mut().take();
     input.control_press.borrow_mut().take();
     input.pointers.borrow_mut().clear();
+    input.taps.take();
     input.aux_clicks.borrow_mut().cancel_all();
     input.two.borrow_mut().take();
     input.pinch.borrow_mut().take();
@@ -1209,8 +1214,13 @@ fn wheel_event(
 /// The edit menu of selectable text or a selectable view `target` (Copy,
 /// Select All, GTK's own labels), at `(x, y)` (root coordinates). Its
 /// items run the `clipboard.copy` / `selection.select-all` actions the
-/// target installs.
+/// target installs. A selectable view's `contextMenu` replaces the edit
+/// menu entirely with the app's items, and an empty list opens nothing.
 fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
+    let context = target.state().props.context_menu.clone();
+    if context.as_ref().is_some_and(|items| items.is_empty()) {
+        return true;
+    }
     let selected = if target.state().props.selectable_view {
         crate::selectable_view::has_selection(surface, target)
     } else {
@@ -1219,13 +1229,17 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
     let p = event_root(surface)
         .compute_point(target, &graphene::Point::new(x, y))
         .unwrap_or_else(|| graphene::Point::new(x, y));
-    let model = edit_menu_model(selected);
-    let app = app_menu(surface, target);
-    if let Some((section, _)) = &app {
-        model.append_section(None, section);
-    }
+    let (model, actions) = match context {
+        Some(items) => {
+            let Some((menu, actions)) = app_menu(surface, target, selected, &items) else {
+                return true;
+            };
+            (menu, Some(actions))
+        }
+        None => (edit_menu_model(selected), None),
+    };
     let popover = gtk::PopoverMenu::from_model(Some(&model));
-    if let Some((_, actions)) = &app {
+    if let Some(actions) = &actions {
         popover.insert_action_group("selection-menu", Some(actions));
     }
     popover.set_parent(target);
@@ -1238,20 +1252,58 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
         let menu = menu.clone();
         glib::idle_add_local_once(move || menu.unparent());
     });
-    popover.popup();
+    crate::key_focus::popup_menu(&popover);
     true
 }
 
-/// The app's items of a selectable view's menu (`selectionMenu`): a
+/// A selection role and its action, which forwards to the target's own
+/// selection action so `disabled` stays local to this menu.
+fn role_item(
+    target: &NshView,
+    selected: bool,
+    index: usize,
+    role: nsh_core::desktop::MenuRole,
+    item: &nsh_core::desktop::MenuAction,
+) -> Option<(String, gio::SimpleAction)> {
+    use nsh_core::desktop::MenuRole;
+    let (label, target_action) = match role {
+        MenuRole::Copy => (
+            glib::dgettext(Some("gtk40"), "_Copy").to_string(),
+            "clipboard.copy",
+        ),
+        MenuRole::SelectAll => (
+            glib::dgettext(Some("gtk40"), "Select _All").to_string(),
+            "selection.select-all",
+        ),
+        _ => return None,
+    };
+    let action = gio::SimpleAction::new(&format!("role-{index}"), None);
+    action.set_enabled(item.enabled && (role != MenuRole::Copy || selected));
+    let target = target.downgrade();
+    action.connect_activate(move |_, _| {
+        if let Some(target) = target.upgrade() {
+            let _ = target.activate_action(target_action, None);
+        }
+    });
+    let label = if item.label.is_empty() {
+        label
+    } else {
+        item.label.replace('_', "__")
+    };
+    Some((label, action))
+}
+
+/// The app's items of a selectable view's context menu (`contextMenu`): a
 /// section of them and the `selection-menu` actions they run, each
 /// reporting its item's id as the root's `Menu` event. `None` without
 /// items (selectable text alone has none).
 fn app_menu(
     surface: &Rc<Surface>,
     target: &NshView,
+    selected: bool,
+    items: &[nsh_core::desktop::MenuItem],
 ) -> Option<(gio::Menu, gio::SimpleActionGroup)> {
     use nsh_core::desktop::MenuItem;
-    let items = target.state().props.selection_menu.clone();
     if items.is_empty() {
         return None;
     }
@@ -1261,6 +1313,15 @@ fn app_menu(
     for (index, item) in items.iter().enumerate() {
         match item {
             MenuItem::Action(item) => {
+                if let Some(role) = item.role {
+                    let Some((label, action)) = role_item(target, selected, index, role, item)
+                    else {
+                        continue;
+                    };
+                    actions.add_action(&action);
+                    section.append(Some(&label), Some(&format!("selection-menu.role-{index}")));
+                    continue;
+                }
                 let name = format!("item-{index}");
                 let action = gio::SimpleAction::new(&name, None);
                 action.set_enabled(item.enabled && item.id != 0);
@@ -1371,7 +1432,7 @@ pub(crate) fn open_edit_menu(
         glib::idle_add_local_once(move || menu.unparent());
     });
     INPUT_EDIT_MENU.with(|m| *m.borrow_mut() = Some(popover.clone()));
-    popover.popup();
+    crate::key_focus::popup_menu(&popover);
 }
 
 /// Whether `focus` (a window's focus widget) is in the edit menu an input
@@ -2022,7 +2083,7 @@ fn rects_in(
         );
         // A `clipPath` bounds the view, its hit slop and what is in it.
         if let Some(clip) = s.style.clip_path() {
-            let b = clip.resolve(s.frame.size).0;
+            let b = clip.bounds(s.frame.size);
             let b = mapped(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
             match within(b, limit) {
                 Some(l) => limit = Some(l),
@@ -2255,6 +2316,7 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
             x,
             y,
             start: (x, y),
+            start_time: time,
             time,
             velocity: VelocityTracker::default(),
             target: view.clone(),
@@ -2274,9 +2336,11 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         put(surface, p);
         return;
     }
-    // A press clears a selection anywhere else; the mouse selects in the
-    // selectable view it presses in (`selectable_view.rs`).
-    let area = crate::selectable_view::pressed(surface, &hit.view, !touch, native);
+    // A press clears a selection anywhere else, except on a control, which
+    // may act on it; the mouse selects in the selectable view it presses in
+    // (`selectable_view.rs`).
+    let keeps = !native && keeps_selection(&hit.view, local(surface, &hit.view, x, y));
+    let area = crate::selectable_view::pressed(surface, &hit.view, !touch, native, keeps);
     // Mouse drags over selectable text or in a selectable view select it
     // (`text.rs`) rather than pan.
     let selects =
@@ -2348,19 +2412,25 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     let press = if native && !input_view {
         None
     } else {
-        let clicks = if touch {
-            1
-        } else {
-            click_count(input, x, y, time)
-        };
+        // A press that finds no view still counts for the mouse.
+        let mouse_clicks = (!touch).then(|| click_count(input, x, y, time));
         let pressable = if input_view {
             std::slice::from_ref(&hit.view)
         } else {
             &views[..]
         };
-        find_press(surface, &hit.view, pressable, x, y)
-            .map(|p| p.clicked(self::modifiers(modifiers), clicks))
+        find_press(surface, &hit.view, pressable, x, y).map(|p| {
+            let clicks = mouse_clicks.unwrap_or_else(|| {
+                let start = point(Points(x), Points(y));
+                let mut taps = input.taps.borrow_mut();
+                taps.press(p.node, start, time, double_click_time())
+            });
+            p.clicked(self::modifiers(modifiers), clicks)
+        })
     };
+    if touch && press.is_none() {
+        input.taps.take();
+    }
     if let Some(area) = &area {
         // Over a press target in the area a drag selects only once the
         // press is over.
@@ -2378,6 +2448,7 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         x,
         y,
         start: (x, y),
+        start_time: time,
         time,
         velocity: VelocityTracker::default(),
         target: hit.view,
@@ -2575,6 +2646,14 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                         press_in(surface, &mut press, at);
                     }
                     let inside = can_release && released_inside(surface, &press.view, p.x, p.y);
+                    if matches!(p.key, Key::Touch(_)) && inside && !press.long {
+                        surface.input.taps.borrow_mut().tapped(
+                            press.node,
+                            point(Points(p.start.0), Points(p.start.1)),
+                            p.start_time,
+                            press.clicks,
+                        );
+                    }
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -2767,6 +2846,39 @@ fn release_pressed(surface: &Surface, p: &mut Pointer) {
 
 // --- Presses ------------------------------------------------------------------------
 
+/// [`keeps_selection`] of a press at `(x, y)` in `root`'s coordinates, on
+/// the view under it.
+pub(crate) fn press_keeps_selection(root: &NshView, x: f32, y: f32) -> bool {
+    pick(root, x, y).is_some_and(|hit| {
+        let at = root.compute_point(&hit.view, &graphene::Point::new(x, y));
+        hit.native.is_none() && at.is_some_and(|p| keeps_selection(&hit.view, (p.x(), p.y())))
+    })
+}
+
+/// Whether a press at `(x, y)` (its coordinates) on `target` leaves the text
+/// selected elsewhere selected: it is on a link or a control
+/// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
+fn keeps_selection(target: &NshView, (x, y): (f32, f32)) -> bool {
+    {
+        let s = target.state();
+        if crate::text::selectable(&s) || crate::selectable_view::area_of(target).is_some() {
+            return false;
+        }
+        let link = s
+            .text
+            .as_ref()
+            .filter(|text| !text.text.links.is_empty())
+            .and_then(|text| text.text.link_at(crate::text::char_at(&s, x, y)?));
+        if link.is_some_and(|l| has_press(l.events)) {
+            return true;
+        }
+    }
+    nsh_core::input::keeps_selection(chain(target).iter().map(|v| {
+        let s = v.state();
+        (s.kind, s.events, s.props.focusable)
+    }))
+}
+
 /// The press a pointer down at `(x, y)` on `target` starts: the pressable
 /// text span under it, else the innermost enabled view listening to
 /// presses.
@@ -2860,14 +2972,16 @@ pub(crate) fn modifiers(state: gdk::ModifierType) -> nsh_core::keymap::Modifiers
     }
 }
 
+/// The system's double-click time (ms).
+fn double_click_time() -> f64 {
+    gtk::Settings::default().map_or(400, |s| s.gtk_double_click_time()) as f64
+}
+
 /// A mouse press's click count: 2 or 3 when it follows the last one
 /// quickly and close by, as GTK counts double clicks.
 fn click_count(input: &Input, x: f32, y: f32, time: f64) -> u32 {
-    let settings = gtk::Settings::default();
-    let interval = settings.as_ref().map_or(400, |s| s.gtk_double_click_time()) as f64;
-    let distance = settings
-        .as_ref()
-        .map_or(5, |s| s.gtk_double_click_distance()) as f32;
+    let interval = double_click_time();
+    let distance = gtk::Settings::default().map_or(5, |s| s.gtk_double_click_distance()) as f32;
     let count = match input.click.get() {
         Some((t, cx, cy, n))
             if time - t >= 0.0
@@ -3509,10 +3623,10 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(&inside) {
+    if input.wheel_listener.borrow().taker().is_some_and(inside) {
         input.wheel_listener.borrow_mut().clear();
     }
-    if input.pinch_listener.borrow().taker().is_some_and(&inside) {
+    if input.pinch_listener.borrow().taker().is_some_and(inside) {
         input.pinch_listener.borrow_mut().clear();
     }
     let keys: Vec<Key> = input
@@ -3536,7 +3650,7 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         finish(surface, p, true);
     }
     for p in input.pointers.borrow_mut().iter_mut() {
-        if p.pinch.as_ref().is_some_and(&inside) {
+        if p.pinch.as_ref().is_some_and(inside) {
             p.pinch = None;
         }
     }
@@ -4690,6 +4804,94 @@ mod tests {
             assert!(surface.input.two.borrow().is_none());
             up(&surface, Key::Touch(1), 50.0, 100.0, 32.0, false);
             assert_eq!(scroll.state().scroll.as_ref().unwrap().zoom, 2.0);
+            window.destroy();
+        });
+    }
+
+    /// A finger's quick taps on a view count up in its presses' `clicks`, as
+    /// on iOS and Android.
+    #[test]
+    fn a_fingers_consecutive_taps_count_up() {
+        use nsh_core::MountItem;
+
+        use super::*;
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let mut items = Vec::new();
+            for (id, y) in [(2, 0.0), (4, 100.0)] {
+                items.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                });
+                items.push(MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                });
+                items.push(MountItem::Frame {
+                    id,
+                    frame: frame(0.0, y, 200.0, 100.0),
+                });
+            }
+            apply(&surface, &items);
+            for id in [2, 4] {
+                let v = view(&surface, id);
+                v.state_mut().events.set(EventKind::Press, true);
+                v.state_mut().events.set(EventKind::LongPress, true);
+            }
+            let window = show(&surface);
+            let last = view(&surface, 4);
+            assert!(wait_until(|| last.is_mapped() && last.width() == 200));
+            let settings = gtk::Settings::default().unwrap();
+            settings.set_gtk_double_click_time(400);
+
+            let press = |finger, x, y, time| {
+                let none = gdk::ModifierType::empty();
+                down(&surface, Key::Touch(finger), x, y, time, none);
+                let pointers = surface.input.pointers.borrow();
+                pointers.last().unwrap().press.as_ref().unwrap().clicks
+            };
+            let lift = |finger, x, y, time| up(&surface, Key::Touch(finger), x, y, time, false);
+            let tap = |x, y, time| {
+                let clicks = press(1, x, y, time);
+                lift(1, x, y, time + 50.0);
+                clicks
+            };
+            // Quick taps at one place (as near as a finger lands), a pause.
+            assert_eq!(tap(50.0, 50.0, 0.0), 1);
+            assert_eq!(tap(62.0, 56.0, 200.0), 2);
+            assert_eq!(tap(50.0, 50.0, 1000.0), 1);
+            // Elsewhere on the view, then on another one close by.
+            assert_eq!(tap(150.0, 95.0, 1200.0), 1);
+            assert_eq!(tap(150.0, 105.0, 1400.0), 1);
+            // A tap on nothing pressable between two breaks the run.
+            assert_eq!(tap(50.0, 50.0, 2000.0), 1);
+            last.state_mut().events.set(EventKind::Press, false);
+            last.state_mut().events.set(EventKind::LongPress, false);
+            let none = gdk::ModifierType::empty();
+            down(&surface, Key::Touch(1), 50.0, 150.0, 2100.0, none);
+            lift(1, 50.0, 150.0, 2120.0);
+            assert_eq!(tap(50.0, 50.0, 2200.0), 1);
+            // Two fingers down together are no double tap.
+            assert_eq!(press(1, 50.0, 50.0, 3000.0), 1);
+            assert_eq!(press(2, 55.0, 50.0, 3010.0), 1);
+            lift(1, 50.0, 50.0, 3050.0);
+            lift(2, 55.0, 50.0, 3060.0);
+            // A drag is no tap to count on from, nor is a long press.
+            assert_eq!(press(1, 50.0, 50.0, 5000.0), 1);
+            motion(&surface, Key::Touch(1), 50.0, 80.0, 5050.0);
+            lift(1, 50.0, 50.0, 5100.0);
+            assert_eq!(tap(50.0, 50.0, 5200.0), 1);
+            assert_eq!(press(1, 50.0, 50.0, 7000.0), 1);
+            let long = || {
+                let pointers = surface.input.pointers.borrow();
+                pointers[0].press.as_ref().is_some_and(|p| p.long)
+            };
+            assert!(wait_until(long), "the finger's long press comes");
+            lift(1, 50.0, 50.0, 7100.0);
+            assert_eq!(tap(50.0, 50.0, 7200.0), 1);
             window.destroy();
         });
     }

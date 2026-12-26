@@ -676,9 +676,10 @@ fn focused_rich_editor_yields_copy_to_page_selection_and_keeps_select_all_copy_b
 
 #[test]
 fn bare_ctrl_c_copies_active_selection_before_app_interrupt_binding() {
+    use std::sync::Arc;
+
     use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
     use nsh_platform_tui::{AppOptions, Bundle, MouseButton::Left, MouseKind};
-    use std::sync::Arc;
 
     let code = nsh_bundler::compile_module(
         "App.tsx",

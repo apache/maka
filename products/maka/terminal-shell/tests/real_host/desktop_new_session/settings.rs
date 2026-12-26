@@ -164,7 +164,7 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     )
     .await;
     narrow.press("Expand session browser").await;
-    narrow.press("Open settings").await;
+    narrow.press_until("Open settings", "Back to app").await;
     let narrow_back = narrow.control("Back to app").await;
     let narrow_general = narrow.control("Settings section General").await;
     let narrow_content = narrow.control("Edit personalization").await;

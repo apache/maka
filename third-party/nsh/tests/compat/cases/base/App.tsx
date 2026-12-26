@@ -18,7 +18,9 @@ import BaseDialog from "./base-dialog";
 import BaseDialogBackdrop from "./base-dialog-backdrop";
 import BaseDataTable from "./base-data-table";
 import BaseDataTableActivate from "./base-data-table-activate";
+import BaseDataTableScroll from "./base-data-table-scroll";
 import BaseDataTableFitGrow from "./base-data-table-fit-grow";
+import BaseDataTableRender from "./base-data-table-render";
 import BaseDiff from "./base-diff";
 import BaseDock from "./base-dock";
 import BaseDockTabScroll from "./base-dock-tab-scroll";
@@ -29,7 +31,9 @@ import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
 import BaseEditorBlocks from "./base-editor-blocks";
 import BaseEditorPaste from "./base-editor-paste";
+import BaseEditorViewState from "./base-editor-view-state";
 import BaseEditorProps from "./base-editor-props";
+import BaseEditorOffset from "./base-editor-offset";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
@@ -42,6 +46,7 @@ import BaseNavStack from "./base-nav-stack";
 import BaseNavStackChange from "./base-nav-stack-change";
 import BaseNumberInput from "./base-number-input";
 import BaseOtpInput from "./base-otp-input";
+import BaseShortcutInput from "./base-shortcut-input";
 import BasePagination from "./base-pagination";
 import BasePopups from "./base-popups";
 import BaseMenuChecked from "./base-menu-checked";
@@ -63,6 +68,7 @@ import BaseRichEditorDetails from "./base-rich-editor-details";
 import BaseRichEditorKit from "./base-rich-editor-kit";
 import BaseRichEditorPasteHooks from "./base-rich-editor-paste-hooks";
 import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
+import BaseRichEditorDecorationView from "./base-rich-editor-decoration-view";
 import BaseRichEditorNodeView from "./base-rich-editor-node-view";
 import BaseRichEditorSession from "./base-rich-editor-session";
 import BaseRichEditorTables from "./base-rich-editor-tables";
@@ -116,7 +122,9 @@ import BaseTokenLineHeights from "./base-token-line-heights";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
 import BaseMenuPresentation from "./base-menu-presentation";
+import BaseMenuHeader from "./base-menu-header";
 import BaseDropdownPresentation from "./base-dropdown-presentation";
+import BaseDropdownHeader from "./base-dropdown-header";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -129,7 +137,9 @@ const cases: Record<string, () => JSX.Element> = {
   "base-dialog-backdrop": BaseDialogBackdrop,
   "base-data-table": BaseDataTable,
   "base-data-table-activate": BaseDataTableActivate,
+  "base-data-table-scroll": BaseDataTableScroll,
   "base-data-table-fit-grow": BaseDataTableFitGrow,
+  "base-data-table-render": BaseDataTableRender,
   "base-diff": BaseDiff,
   "base-dock": BaseDock,
   "base-dock-tab-scroll": BaseDockTabScroll,
@@ -140,7 +150,9 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor-fonts": BaseEditorFonts,
   "base-editor-blocks": BaseEditorBlocks,
   "base-editor-paste": BaseEditorPaste,
+  "base-editor-view-state": BaseEditorViewState,
   "base-editor-props": BaseEditorProps,
+  "base-editor-offset": BaseEditorOffset,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
   "base-host-props": BaseHostProps,
@@ -153,6 +165,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-nav-stack-change": BaseNavStackChange,
   "base-number-input": BaseNumberInput,
   "base-otp-input": BaseOtpInput,
+  "base-shortcut-input": BaseShortcutInput,
   "base-pagination": BasePagination,
   "base-popups": BasePopups,
   "base-menu-checked": BaseMenuChecked,
@@ -175,6 +188,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-kit": BaseRichEditorKit,
   "base-rich-editor-paste-hooks": BaseRichEditorPasteHooks,
   "base-rich-editor-readonly-input": BaseRichEditorReadonlyInput,
+  "base-rich-editor-decoration-view": BaseRichEditorDecorationView,
   "base-rich-editor-node-view": BaseRichEditorNodeView,
   "base-rich-editor-session": BaseRichEditorSession,
   "base-rich-editor-view": BaseRichEditorView,
@@ -231,7 +245,9 @@ const cases: Record<string, () => JSX.Element> = {
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
   "base-menu-presentation": BaseMenuPresentation,
+  "base-menu-header": BaseMenuHeader,
   "base-dropdown-presentation": BaseDropdownPresentation,
+  "base-dropdown-header": BaseDropdownHeader,
 };
 const shown = signal("");
 

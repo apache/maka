@@ -918,6 +918,32 @@ mod tests {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
+    /// The last view of a thread closes with its blur showing: the thread's
+    /// compositor goes with it, and a view opened later shows blurs again.
+    #[test]
+    fn closing_the_last_view_releases_the_compositor() {
+        if !crate::backdrop::supported() {
+            return;
+        }
+        std::thread::spawn(|| {
+            for _ in 0..2 {
+                let (app, c) = see_through();
+                c.backdrops_placed(&[card()]);
+                assert!(c.has_backdrops());
+                assert!(crate::backdrop::is_cached());
+                let hwnd = app.hwnd();
+                drop(c);
+                app.stop();
+                drop(app);
+                // SAFETY: the test's own window.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+                assert!(!crate::backdrop::is_cached());
+            }
+        })
+        .join()
+        .expect("isolated backdrop thread panicked");
+    }
+
     #[test]
     fn places_bounds_at_the_translation() {
         let p = Placement {

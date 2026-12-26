@@ -17,6 +17,26 @@ unsafe impl Send for CFStringKey {}
 // SAFETY: as above.
 unsafe impl Sync for CFStringKey {}
 
+struct SetKey(CFRetained<objc2_core_foundation::CFCharacterSet>);
+// SAFETY: immutable CFCharacterSet is thread-safe like CFString.
+unsafe impl Send for SetKey {}
+// SAFETY: as above.
+unsafe impl Sync for SetKey {}
+
+fn hard_break_set() -> &'static CFRetained<objc2_core_foundation::CFCharacterSet> {
+    static SET: OnceLock<SetKey> = OnceLock::new();
+    let s = SET.get_or_init(|| {
+        let chars = CFString::from_static_str("\n\r\u{b}\u{c}\u{85}\u{2028}\u{2029}");
+        // SAFETY: static allocator and valid string of the 7 break chars.
+        let set = unsafe {
+            objc2_core_foundation::CFCharacterSet::with_characters_in_string(None, Some(&chars))
+        }
+        .expect("mandatory break character set");
+        SetKey(set)
+    });
+    &s.0
+}
+
 fn static_key(slot: &'static OnceLock<CFStringKey>, name: &'static str) -> &'static CFString {
     &slot
         .get_or_init(|| CFStringKey(CFString::from_static_str(name)))
@@ -120,50 +140,58 @@ pub fn styled_face(
             100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900
         )
     {
-        with_weight(&mut font, style.font_weight);
+        with_axes(&mut font, &[(*b"wght", f32::from(style.font_weight))]);
     }
+    // After the weight: a `wght` among them wins, as in CSS.
+    with_axes(&mut font, style.font_variation_settings.axes());
     font
 }
 
-/// Set the OpenType weight coordinate on a variable face. A static face
-/// retains the platform's trait-based matching.
-fn with_weight(font: &mut CFRetained<CTFont>, weight: u16) {
+/// Set axes of a variable face, each within its range; the others keep their
+/// values, and an axis the face lacks is ignored. A static face retains the
+/// platform's trait-based matching.
+fn with_axes(font: &mut CFRetained<CTFont>, wanted: &[([u8; 4], f32)]) {
     use objc2_core_foundation::CFNumber;
     use objc2_core_text::{
         kCTFontVariationAxisIdentifierKey, kCTFontVariationAxisMaximumValueKey,
         kCTFontVariationAxisMinimumValueKey,
     };
+    if wanted.is_empty() {
+        return;
+    }
     // SAFETY: CoreText returns an array of axis dictionaries with string
-    // keys and numeric identifiers and bounds. The descriptor copy changes
-    // only the specified axis; size and matrix remain those of the font.
+    // keys and numeric identifiers and bounds. The descriptor copies change
+    // only the specified axes; size and matrix remain those of the font.
     unsafe {
-        if let Some(axes) = font.variation_axes() {
-            let axes: &objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>> =
-                axes.cast_unchecked();
-            for axis in axes.iter() {
-                let number = |key: &CFString| axis.get(key)?.downcast::<CFNumber>().ok();
-                let Some(id) = number(kCTFontVariationAxisIdentifierKey) else {
-                    continue;
-                };
-                if id.as_i32() != Some(i32::from_be_bytes(*b"wght")) {
-                    continue;
-                }
-                let Some(min) =
-                    number(kCTFontVariationAxisMinimumValueKey).and_then(|n| n.as_cgfloat())
-                else {
-                    break;
-                };
-                let Some(max) =
-                    number(kCTFontVariationAxisMaximumValueKey).and_then(|n| n.as_cgfloat())
-                else {
-                    break;
-                };
-                let descriptor = font
-                    .font_descriptor()
-                    .copy_with_variation(&id, (weight as CGFloat).clamp(min, max));
-                *font = font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor));
-                return;
-            }
+        let Some(axes) = font.variation_axes() else {
+            return;
+        };
+        let axes: &objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>> =
+            axes.cast_unchecked();
+        let mut descriptor = None;
+        for axis in axes.iter() {
+            let number = |key: &CFString| axis.get(key)?.downcast::<CFNumber>().ok();
+            let Some(id) = number(kCTFontVariationAxisIdentifierKey) else {
+                continue;
+            };
+            let Some(&(_, value)) = wanted
+                .iter()
+                .find(|(tag, _)| id.as_i32() == Some(i32::from_be_bytes(*tag)))
+            else {
+                continue;
+            };
+            let bound = |key| number(key).and_then(|n| n.as_cgfloat());
+            let (Some(min), Some(max)) = (
+                bound(kCTFontVariationAxisMinimumValueKey),
+                bound(kCTFontVariationAxisMaximumValueKey),
+            ) else {
+                continue;
+            };
+            let from = descriptor.take().unwrap_or_else(|| font.font_descriptor());
+            descriptor = Some(from.copy_with_variation(&id, CGFloat::from(value).clamp(min, max)));
+        }
+        if let Some(descriptor) = descriptor {
+            *font = font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor));
         }
     }
 }
@@ -960,6 +988,268 @@ pub fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool 
         })
 }
 
+/// UTF-16 end of the mandatory-break segment starting at `start` (the
+/// offset of the next mandatory line break at or after `start`, or the
+/// string's length): a line's text never reaches past this onto a later one.
+/// Found by CoreFoundation in one C call over its cached character set.
+pub fn segment_content_end(source: &CFAttributedString, start: CFIndex) -> CFIndex {
+    let len = source.length();
+    let start = start.clamp(0, len);
+    if start >= len {
+        return len;
+    }
+    let Some(chars) = source.string() else {
+        return len;
+    };
+    let mut found = CFRange {
+        location: len,
+        length: 0,
+    };
+    // SAFETY: valid string, cached character set and out range.
+    let hit = unsafe {
+        chars.find_character_from_set(
+            Some(hard_break_set()),
+            CFRange {
+                location: start,
+                length: len - start,
+            },
+            objc2_core_foundation::CFStringCompareFlags::empty(),
+            &mut found,
+        )
+    };
+    if hit { found.location } else { len }
+}
+
+/// Whether `line` draws an ellipsis token run (marked with [`ellipsis_key`]).
+pub fn line_has_ellipsis_token(line: &CTLine) -> bool {
+    let token: *const CFString = ellipsis_key();
+    // SAFETY: `line` is a valid CoreText line.
+    unsafe {
+        let runs = line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            if run.attributes().contains_ptr_key(token.cast()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The line's typographic width without its trailing whitespace, as drawn.
+pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
+    // SAFETY: `line` is a live CTLine.
+    let w = unsafe {
+        line.typographic_bounds(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    w - unsafe { line.trailing_whitespace_width() }
+}
+
+/// Whether a last line starting at `start` is cut in `Tail` mode right before
+/// another paragraph: the case where `clamped_last_line` draws that paragraph
+/// (without trailing whitespace) followed by an ellipsis rather than cutting
+/// across text. `measure` uses this to measure that line with its ellipsis.
+pub fn cuts_before_paragraph(
+    source: &CFAttributedString,
+    start: CFIndex,
+    ellipsize: nsh_core::EllipsizeMode,
+) -> bool {
+    if ellipsize != nsh_core::EllipsizeMode::Tail {
+        return false;
+    }
+    let len = source.length();
+    let start_c = start.clamp(0, len);
+    let seg_end = segment_content_end(source, start_c);
+    let chars = source.string();
+    // SAFETY: `seg_end` and `seg_end + 1` read only below `len`.
+    let unit = |i: CFIndex| chars.as_ref().map(|c| unsafe { c.character_at_index(i) });
+    let crlf = seg_end + 1 < len && unit(seg_end) == Some(0x0d) && unit(seg_end + 1) == Some(0x0a);
+    seg_end + if crlf { 2 } else { 1 } < len
+}
+
+/// The last line of a text cut by `numberOfLines` or the box's height, shared
+/// by `truncate` and `truncation_growth` so what is measured is what is drawn.
+/// `start` is the cut line's source start.
+///
+/// - Without another paragraph after the line's own (a break that ends the
+///   text starts none), and always for `Head` and `Middle`: the rest of the
+///   text, cut by `CTLineCreateTruncatedLine` (`Clip`: not cut).
+/// - Before another paragraph, which would continue on the line as its break
+///   has no width: the line's own paragraph without its trailing whitespace.
+///   `Tail` cuts it to `width`, or puts one `…` after it if it fits, as text
+///   is left out either way: an empty line is a bare `…`, as with the
+///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is.
+pub fn clamped_last_line(
+    source: &CFAttributedString,
+    typesetter: &objc2_core_text::CTTypesetter,
+    start: CFIndex,
+    ellipsize: nsh_core::EllipsizeMode,
+    attr_index: CFIndex,
+    width: CGFloat,
+) -> Option<CFRetained<CTLine>> {
+    use objc2_core_foundation::CFNumber;
+    use objc2_core_text::CTLineTruncationType;
+
+    let len = source.length();
+    let start_c = start.clamp(0, len);
+    let seg_end = segment_content_end(source, start_c);
+    let chars = source.string();
+    // SAFETY: only read at `0..len` below.
+    let unit = |i: CFIndex| chars.as_ref().map(|c| unsafe { c.character_at_index(i) });
+    let crlf = seg_end + 1 < len && unit(seg_end) == Some(0x0d) && unit(seg_end + 1) == Some(0x0a);
+    // A break that ends the text hides nothing: the line is cut as without it.
+    if seg_end + if crlf { 2 } else { 1 } >= len
+        || matches!(
+            ellipsize,
+            nsh_core::EllipsizeMode::Head | nsh_core::EllipsizeMode::Middle
+        )
+    {
+        // SAFETY: `start..len` lies within `source`.
+        let rest = unsafe {
+            typesetter.line(CFRange {
+                location: start,
+                length: len - start,
+            })
+        };
+        let kind = match ellipsize {
+            nsh_core::EllipsizeMode::Tail => Some(CTLineTruncationType::End),
+            nsh_core::EllipsizeMode::Head => Some(CTLineTruncationType::Start),
+            nsh_core::EllipsizeMode::Middle => Some(CTLineTruncationType::Middle),
+            nsh_core::EllipsizeMode::Clip => None,
+        };
+        let Some(kind) = kind else {
+            return Some(rest);
+        };
+        // SAFETY: valid line and token index.
+        return unsafe {
+            let token = ellipsis_token(source, attr_index);
+            rest.truncated_line(width, kind, Some(&token))
+        };
+    }
+
+    let mut trim_end = seg_end;
+    while trim_end > start_c
+        && unit(trim_end - 1)
+            .and_then(|u| char::from_u32(u32::from(u)))
+            .is_some_and(char::is_whitespace)
+    {
+        trim_end -= 1;
+    }
+    if ellipsize == nsh_core::EllipsizeMode::Clip {
+        // SAFETY: `start_c..trim_end` lies within `source`.
+        return Some(unsafe {
+            typesetter.line(CFRange {
+                location: start_c,
+                length: trim_end - start_c,
+            })
+        });
+    }
+    // `Tail`: cut `base` (`start_c..trim_end`) to `width` with CoreText first;
+    // when `base` is wider than the box it adds the token itself.
+    let idx = attr_index.clamp(0, (len - 1).max(0));
+    // SAFETY: `start_c..trim_end` lies within `source` and `idx` below `len`.
+    let (base, token) = unsafe {
+        (
+            typesetter.line(CFRange {
+                location: start_c,
+                length: trim_end - start_c,
+            }),
+            ellipsis_token(source, idx),
+        )
+    };
+    // SAFETY: valid line and token.
+    if let Some(cut) =
+        unsafe { base.truncated_line(width, CTLineTruncationType::End, Some(&token)) }
+        && line_has_ellipsis_token(&cut)
+    {
+        return Some(cut);
+    }
+    // `base` fits `width` on its own: append `…` once at `trim_end`, typeset
+    // once; when that overflows `width` cut that single line to `width`.
+    // SAFETY: `trim_end <= len` of `source`.
+    let prefix = unsafe {
+        CFAttributedString::with_substring(
+            None,
+            Some(source),
+            CFRange {
+                location: 0,
+                length: trim_end,
+            },
+        )
+    }?;
+    let string = CFMutableAttributedString::new(None, 0)?;
+    // SAFETY: `trim_end` is `string`'s length and `token_range` lies in it.
+    unsafe {
+        CFMutableAttributedString::replace_attributed_string(
+            Some(&string),
+            CFRange {
+                location: 0,
+                length: 0,
+            },
+            Some(&prefix),
+        );
+        CFMutableAttributedString::replace_string(
+            Some(&string),
+            CFRange {
+                location: trim_end,
+                length: 0,
+            },
+            Some(&CFString::from_static_str("\u{2026}")),
+        );
+    }
+    let token_range = CFRange {
+        location: trim_end,
+        length: 1,
+    };
+    // SAFETY: `idx` lies below `len` of `source` and `token_range` in `string`.
+    unsafe {
+        if let Some(attributes) = source.attributes(idx, std::ptr::null_mut()) {
+            CFMutableAttributedString::set_attributes(
+                Some(&string),
+                token_range,
+                Some(&attributes),
+                false,
+            );
+        }
+        CFMutableAttributedString::set_attribute(
+            Some(&string),
+            token_range,
+            Some(ellipsis_key()),
+            Some(CFNumber::new_i32(1).as_ref()),
+        );
+    }
+    // SAFETY: `start_c..trim_end + 1` lies within `string`.
+    let joined = unsafe {
+        CTFramesetter::with_attributed_string(&string)
+            .typesetter()
+            .line(CFRange {
+                location: start_c,
+                length: trim_end + 1 - start_c,
+            })
+    };
+    // SAFETY: valid line and out pointers.
+    let jw = unsafe {
+        joined.typographic_bounds(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if jw <= width {
+        return Some(joined);
+    }
+    // SAFETY: valid line and token.
+    unsafe {
+        joined
+            .truncated_line(width, CTLineTruncationType::End, Some(&token))
+            .or(Some(joined))
+    }
+}
+
 /// A strong right-to-left character (Hebrew, Arabic and the scripts near
 /// them), or one in a block that may hold one: a paragraph it starts lays
 /// out right to left.
@@ -1698,6 +1988,12 @@ pub fn placed_line_ascent(
     } else {
         (line_top - origin_y).max(ascent.round())
     }
+}
+
+/// A line's ascent, descent and leading (`CTLineGetTypographicBounds`).
+pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
+    // SAFETY: a valid line.
+    unsafe { line_bounds(line) }
 }
 
 /// Height CoreText omitted from the last line of `frame` (laid out in a
@@ -3934,5 +4230,143 @@ mod language_ranges_tests {
         assert_eq!(tagged("fi İstanbul", "tr"), ["fi İstanbul"]);
         assert_eq!(tagged("бб", "sr"), ["бб"]);
         assert!(tagged("", "tr").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hard_break_clamp_tests {
+    use super::*;
+
+    fn runs_info(line: &CTLine) -> Vec<(CFIndex, CFIndex, bool)> {
+        let token: *const CFString = ellipsis_key();
+        // SAFETY: valid line.
+        unsafe {
+            let runs = line.glyph_runs();
+            (0..runs.count())
+                .map(|i| {
+                    let r = &*runs.value_at_index(i).cast::<CTRun>();
+                    let sr = r.string_range();
+                    (
+                        sr.location,
+                        sr.location + sr.length,
+                        r.attributes().contains_ptr_key(token.cast()),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    fn attributed(text: &str) -> CFRetained<CFAttributedString> {
+        let font_name = CFString::from_str("Helvetica");
+        // SAFETY: font by name, no matrix.
+        let font = unsafe { CTFont::with_name(&font_name, 16.0, std::ptr::null()) };
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(
+            // SAFETY: static CoreText key.
+            &[unsafe { kCTFontAttributeName }],
+            &[font.as_ref()],
+        );
+        let text = CFString::from_str(text);
+        // SAFETY: fresh attributed string with valid attributes.
+        unsafe { CFAttributedString::new(None, Some(&text), Some(attrs.as_opaque())) }.unwrap()
+    }
+
+    #[test]
+    fn clamped_last_line_keeps_offsets_and_bounds_runs() {
+        let s = attributed("Line one two three\nSecond para here");
+        for width in [200.0, 60.0, 34.0, 20.0] {
+            // SAFETY: valid source.
+            let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
+            let l =
+                clamped_last_line(&s, &ts, 13, nsh_core::EllipsizeMode::Tail, 17, width).unwrap();
+            let info = runs_info(&l);
+            let tokens = info.iter().filter(|r| r.2).count();
+            assert_eq!(tokens, 1, "one token at width {width}: {info:?}");
+            for &(a, b, is_token) in &info {
+                if !is_token {
+                    assert!(
+                        a >= 13 && b <= 18,
+                        "non-token run out of bounds at {width}: {info:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clamped_last_line_leaves_soft_wrap_only_text_on_original_path() {
+        for text in [
+            "The quick brown fox jumps over the lazy dog",
+            "The quick brown fox jumps over the lazy dog\n",
+            "The quick brown fox jumps over the lazy dog\r\n",
+        ] {
+            cut_as_a_whole(text);
+        }
+    }
+
+    fn cut_as_a_whole(text: &str) {
+        let s = attributed(text);
+        // SAFETY: valid source and framesetter.
+        let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
+        // SAFETY: valid line and range.
+        let base = unsafe {
+            ts.line(CFRange {
+                location: 0,
+                length: text.len() as CFIndex,
+            })
+        };
+        let token = unsafe { ellipsis_token(&s, 10) };
+        let expected = unsafe {
+            base.truncated_line(
+                60.0,
+                objc2_core_text::CTLineTruncationType::End,
+                Some(&token),
+            )
+        }
+        .unwrap();
+        let got = clamped_last_line(&s, &ts, 0, nsh_core::EllipsizeMode::Tail, 10, 60.0).unwrap();
+        // SAFETY: valid lines.
+        let (w1, w2) = unsafe {
+            (
+                got.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                expected.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+            )
+        };
+        assert!((w1 - w2).abs() < 1e-6, "width {w1} vs {w2}");
+        assert_eq!(runs_info(&got), runs_info(&expected), "{text:?}");
+        assert!(line_has_ellipsis_token(&got), "{text:?}");
+    }
+
+    #[test]
+    fn clamped_last_line_strips_space_before_break() {
+        let s = attributed("First \nSecond");
+        // SAFETY: valid source.
+        let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
+        let l = clamped_last_line(&s, &ts, 0, nsh_core::EllipsizeMode::Tail, 4, 200.0).unwrap();
+        for (a, b, is_token) in runs_info(&l) {
+            if !is_token {
+                assert!(a >= 0 && b <= 5, "space before break drawn: {a}..{b}");
+            }
+        }
+    }
+
+    #[test]
+    fn segment_content_end_finds_every_mandatory_break_kind() {
+        for sep in [
+            "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let s = attributed(&format!("abc{sep}def"));
+            assert_eq!(segment_content_end(&s, 0), 3, "{sep:?}");
+            assert_eq!(segment_content_end(&s, 3), 3, "from break {sep:?}");
+        }
+        let plain = attributed("no breaks here");
+        assert_eq!(segment_content_end(&plain, 2), 14);
     }
 }

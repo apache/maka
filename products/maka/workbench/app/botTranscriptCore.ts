@@ -700,6 +700,43 @@ export function botChatHidesRow(row: { role: string; origin?: { kind: string } |
   );
 }
 
+export type BotReadAnchorEntry = {
+  readonly key: string;
+  readonly turnKey?: string | null;
+  readonly turnKeys?: readonly string[];
+  readonly group?: { readonly turnKey?: string | null };
+};
+
+/**
+ * Resolves the visible display-entry key that anchors read acknowledgement when Bot Chat
+ * hides `tail` (e.g. a partial assistant reply produced before a turn failed). Prefers the
+ * last visible entry of the same turn (such as the failure row or turn summary), falling
+ * back to the last visible display entry overall.
+ */
+export function resolveBotHiddenTailAnchorKey(
+  tail: {
+    readonly role: string;
+    readonly origin?: { readonly kind: string } | null;
+    readonly turnId?: string;
+  },
+  entries: readonly BotReadAnchorEntry[],
+): string | null {
+  if (!botChatHidesRow(tail)) return null;
+  if (tail.turnId) {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      if (
+        entry.turnKey === tail.turnId ||
+        entry.group?.turnKey === tail.turnId ||
+        entry.turnKeys?.includes(tail.turnId)
+      ) {
+        return entry.key;
+      }
+    }
+  }
+  return entries.length > 0 ? entries[entries.length - 1]!.key : null;
+}
+
 export type BotTurnEnding = 'running' | 'replied' | 'quiet' | 'unanswered' | 'other';
 export function botTurnEnding(turn: {
   /** The Turn has finished and is not the one running now. */

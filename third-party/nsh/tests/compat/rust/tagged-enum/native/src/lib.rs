@@ -28,7 +28,26 @@ pub enum RowChange {
     Reset,
 }
 
-/// Native module bridging [`RowChange`] values.
+/// An adjacently tagged cell value passed between TSX and Rust.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(tag = "type", content = "value", exact)]
+pub enum CellValue {
+    /// SQL NULL.
+    Null,
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// Inclusive integer range.
+    Range(i64, i64),
+    /// Structured error payload.
+    Error {
+        /// Numeric error code.
+        code: u32,
+        /// Human-readable message.
+        message: String,
+    },
+}
+
+/// Native module bridging [`RowChange`] and [`CellValue`] values.
 #[module]
 pub struct Changes;
 
@@ -37,6 +56,11 @@ impl Changes {
     /// Echoes a tagged enum value back to JS.
     pub fn echo(change: RowChange) -> RowChange {
         change
+    }
+
+    /// Echoes an adjacently tagged cell value back to JS.
+    pub fn echo_cell(cell: CellValue) -> CellValue {
+        cell
     }
 
     /// Formats a tagged enum value as a short summary string.

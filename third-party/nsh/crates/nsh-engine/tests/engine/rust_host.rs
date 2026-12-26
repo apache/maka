@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::{
     ChannelSink,
-    components::{shows, until},
+    components::{settle, shows, until},
 };
 
 /// What a call settled with: its value, or the error's code.
@@ -261,7 +261,7 @@ fn a_call_the_host_does_not_answer_in_time_times_out() {
     for call in held.lock().unwrap().drain(..) {
         call.resolve(json!("late"));
     }
-    let after = until(&rx, |_| false);
+    let after = settle(&rx);
     assert!(!texts(&after).iter().any(|t| t.contains("late")));
 }
 
@@ -292,7 +292,7 @@ fn a_listener_stops_with_its_owner() {
     host.send("stop", JsonValue::Null).unwrap();
     wait_for(&rx, "ticks 1 listening false");
     host.send("tick", JsonValue::Null).unwrap();
-    let after = until(&rx, |_| false);
+    let after = settle(&rx);
     assert!(!texts(&after).iter().any(|t| t.contains("ticks 2")));
 }
 

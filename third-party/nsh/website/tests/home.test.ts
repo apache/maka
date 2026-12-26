@@ -19,10 +19,10 @@ describe('home copy', () => {
   test('Chinese has the shape of the English', () => {
     expect(shape(zh)).toEqual(shape(en));
   });
-  test('every string is filled in, except the tables\' corner cells', () => {
+  test('every string is filled in', () => {
     for (const copy of [en, zh]) {
       const empty = strings(copy).filter((s) => !s.trim()).length;
-      expect(empty).toBe(2); // compareCols[0], sizeCols[0]
+      expect(empty).toBe(0);
     }
   });
 });

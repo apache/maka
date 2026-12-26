@@ -355,7 +355,7 @@ impl RoomReceiver {
         let (avatar_id, prepared) = match raw_bytes {
             Some(raw) => {
                 let run_owner = owner.run_owner();
-                let created_at: u64 = now().try_into().map_err(|_| "invalid clock")?;
+                let created_at = now();
                 let (avatar_id, prepared) = tokio::task::spawn_blocking(move || {
                     let normalized = super::room_avatar::normalize_room_avatar(&raw)?;
                     super::room_avatar::prepare_avatar_upload(

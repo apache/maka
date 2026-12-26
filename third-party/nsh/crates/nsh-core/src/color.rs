@@ -510,12 +510,14 @@ impl Hsla {
         }
     }
 
-    /// The opposite color: hue, saturation and lightness each `1 - x`
-    /// (gpui-kit's `invert`).
+    /// The opposite color: each RGB channel subtracted from 1, so red
+    /// becomes cyan; the alpha is kept (gpui-kit's `invert`).
     pub fn invert(&self) -> Self {
+        // Inverting every RGB channel turns the hue half way round, keeps
+        // the saturation and mirrors the lightness.
         Hsla {
-            h: 1.0 - self.h,
-            s: 1.0 - self.s,
+            h: (self.h + 0.5).rem_euclid(1.0),
+            s: self.s,
             l: 1.0 - self.l,
             a: self.a,
         }
@@ -919,6 +921,10 @@ mod tests {
         let c = hsl(90.0, 30.0, 20.0);
         assert_eq!(packed(c.invert().invert()), packed(c));
         assert!((c.invert_l().l - 0.8).abs() < 1e-6);
+        // The RGB complement: red becomes cyan, #336699 becomes #cc9966.
+        assert_eq!(packed(red().invert()), 0x00ff_ffff);
+        assert_eq!(packed(Hsla::from(Color(0x3366_99ff)).invert()), 0xcc99_66ff);
+        assert_eq!(packed(black().invert()), 0xffff_ffff);
     }
 
     #[test]

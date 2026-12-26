@@ -408,6 +408,12 @@ fn editing(window: &NSWindow, root: &crate::view::NshView) -> Option<bool> {
     if !crate::view::is_descendant(view, root.ns()) {
         return None;
     }
+    // A listening custom view takes typed text as a field does.
+    if crate::view::NshView::from_ns(view)
+        .is_some_and(|view| crate::text_input::custom_listening(&view))
+    {
+        return Some(true);
+    }
     Some(!crate::view::is_ours(view))
 }
 

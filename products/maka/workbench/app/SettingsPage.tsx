@@ -33,10 +33,13 @@ import {
   type JSX,
 } from 'nsh';
 import type { InputRef, ScrollRef, TextStyle, ViewRef } from 'nsh';
-import { Checkbox, Input, Select, Switch, Tab, Tabs } from 'nsh/base';
+import { Checkbox, Select, Switch, Tab, Tabs } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
+import { sidebarIconSize, sidebarRowHeight } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import { tr } from './locale';
 
 import {
@@ -66,6 +69,7 @@ import {
   menuRowStyle,
   motion,
   PILL,
+  prettyTextClass,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
@@ -500,6 +504,7 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
 export function SettingsLede(props: { children: string }) {
   return (
     <Text
+      class={prettyTextClass}
       style={{
         ...descriptionStyle,
         color: C.muted,
@@ -576,6 +581,7 @@ export function SettingsSection(props: {
             </If>
             <If when={props.subtitle}>
               <Text
+                class={prettyTextClass}
                 style={{
                   ...descriptionStyle,
                   color: C.muted,
@@ -605,6 +611,7 @@ export function SettingsSection(props: {
       </View>
       <If when={props.note}>
         <Text
+          class={prettyTextClass}
           style={{
             ...descriptionStyle,
             color: props.noteWarns ? C.warning : C.muted,
@@ -686,7 +693,9 @@ function renderSettingsRow(
         {props.label}
       </Text>
       <If when={props.description}>
-        <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+        <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+          {props.description}
+        </Text>
       </If>
       {props.detail}
     </View>
@@ -912,7 +921,9 @@ export function SettingsSelect(props: {
       <View style={[{ flex: 1, minWidth: 0, gap: textGap }, { pointerEvents: 'none' }]}>
         <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
         <If when={props.description}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.description}
+          </Text>
         </If>
       </View>
       <Select
@@ -1289,6 +1300,7 @@ export function SettingsSearch(props: {
   onFocus?: () => void;
   onBlur?: () => void;
   contained?: boolean;
+  sidebar?: boolean;
 }) {
   if (terminal) {
     return (
@@ -1327,8 +1339,8 @@ export function SettingsSearch(props: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        height: touch ? 36 : props.contained ? 28 : 30,
-        paddingHorizontal: 10,
+        height: props.sidebar ? sidebarRowHeight() : touch ? 36 : props.contained ? 28 : 30,
+        paddingHorizontal: props.sidebar ? 8 : 10,
         backgroundColor: focused()
           ? C.background
           : props.contained
@@ -1336,13 +1348,17 @@ export function SettingsSearch(props: {
             : C.surface,
         borderWidth: lineWidth(),
         borderColor: focused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
-        borderRadius: inputBorderRadius(),
+        borderRadius: props.sidebar ? radius(CONTROL_RADIUS) : inputBorderRadius(),
         ...controlShadow(),
         ...interactiveTransition(),
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
     >
-      <Icon name="search" size={14} color={focused() ? C.text : C.muted} />
+      <Icon
+        name="search"
+        size={props.sidebar ? sidebarIconSize() : 14}
+        color={focused() ? C.text : C.muted}
+      />
       <Input
         ref={(node) => {
           input = node;
@@ -1469,7 +1485,9 @@ export function SettingsInput(props: {
       >
         <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
         <If when={props.description}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.description}
+          </Text>
         </If>
       </View>
       <View
@@ -1550,6 +1568,7 @@ export function SettingsInput(props: {
                 props.commit?.();
               }}
               masked={isMasked()}
+              holdToDictate={!props.masked}
               readonly={props.readonly || props.disabled}
               autoCapitalize="none"
               autoCorrect={false}
@@ -1619,7 +1638,9 @@ export function SettingsInput(props: {
           <Text style={{ ...descriptionStyle, color: C.danger }}>{props.error}</Text>
         </If>
         <If when={!props.error && props.note}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.note}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.note}
+          </Text>
         </If>
         <If when={!props.error && props.action}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>

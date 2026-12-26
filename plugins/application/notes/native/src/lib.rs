@@ -2742,13 +2742,13 @@ fn is_yaml_block_header(value: &str) -> bool {
         return false;
     }
     let rest: String = chars.collect();
-    match rest.as_bytes() {
-        [] => true,
-        [b'+' | b'-'] => true,
-        [b'1'..=b'9'] => true,
-        [b'+' | b'-', b'1'..=b'9'] | [b'1'..=b'9', b'+' | b'-'] => true,
-        _ => false,
-    }
+    matches!(
+        rest.as_bytes(),
+        [] | [b'+' | b'-']
+            | [b'1'..=b'9']
+            | [b'+' | b'-', b'1'..=b'9']
+            | [b'1'..=b'9', b'+' | b'-']
+    )
 }
 
 pub(crate) fn normalize_frontmatter_status(raw: &str, was_quoted: bool) -> String {

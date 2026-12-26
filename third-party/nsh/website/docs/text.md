@@ -198,7 +198,7 @@ a nested `<Text>` they move its characters (a third or a fifth of the surroundin
 length moves them that far (`verticalAlign: 4`, `"0.25rem"`, a negative one lowers them; a percentage is of the
 span's line height). The line grows to hold the moved characters. The classes are `align-super`, `align-sub` and
 `align-[4px]`; in Rust `.align_super()` and `.align_sub()`. On an inline view or image they
-raise or lower the baseline it stands on. They are drawn on macOS, iOS, Android and the web; Linux, Windows and GPUI
+raise or lower the baseline it stands on. They are drawn on macOS, iOS, Windows, Android and the web; Linux and GPUI
 lay shifted characters on the baseline for now, and move inline views.
 
 ```tsx
@@ -248,6 +248,7 @@ baseline. A view without text (an image, a colored box) stands on its bottom edg
 | `textDecorationThickness`, `textUnderlineOffset` | Points, or `"auto"` (thickness also `"from-font"`) | `.text_decoration_thickness(px(..))`, `.underline_offset(px(..))` |
 | `textShadow` | CSS's `text-shadow`, a shadow behind the glyphs: `"2px 2px 4px rgb(0 0 0 / 0.6)"` (offsets, blur, color), or its layers as numbers, `[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`; several layers draw as the widest | `.text_shadow([TextShadow { .. }])`, `.text_shadow_sm()`, ..., `.text_shadow_color(..)` |
 | `fontVariant` | OpenType features: `["tabular-nums"]`, `"small-caps"`, `"oldstyle-nums"`, `"lining-nums"`, `"proportional-nums"` | `.tabular_nums()`, `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.proportional_nums()` |
+| `fontFeatureSettings`, `fontVariationSettings` | CSS text: OpenType features by tag (`"'liga' off"`), and the axes of a variable font (`"'GRAD' 150, 'wdth' 75"`); see [Fonts](./fonts.md#variable-fonts) | `.font_feature_settings(..)`, `.font_variation_settings(..)` |
 | `writingDirection` | `"auto"`, `"ltr"`, `"rtl"`: the base direction of the paragraph | `.writing_direction(WritingDirection::Rtl)` |
 | `fontSmoothing` | Inherited glyph rendering. The default is `"auto"`, which uses platform rendering. Choose `"antialiased"` for lighter grayscale rendering on macOS. | `.font_smoothing(FontSmoothing::Antialiased)` |
 
@@ -314,6 +315,8 @@ text(move || total.get())
 ```
 
 The Tailwind classes `line-clamp-*`, `text-ellipsis` and `text-clip` set the same keys, and `truncate` (`.truncate()`) is one line cut with an ellipsis; as style keys they also take state styles and variants.
+
+On the desktops and in desktop browsers, a text that is cut shows all of itself in a hint while the pointer rests on it, and a text that fits shows none. There is nothing to add or to work out: AppKit's expansion tooltips do the same. The hint has the theme's popover look. A [`tooltip`](../elements/tooltip.md) on the text or on an element around it shows instead, as does a link's destination, and a text with `textOverflow: "clip"` shows none.
 
 A text whose width comes from its content (absolutely positioned, or aligned to a side of a column rather than stretched across it) is never narrower than its longest word, as on the web: given less room, its words stay whole and the text takes the width of the longest. A text given its width (a width, a maximum width, or the width of a column it stretches across) keeps that width, and a word longer than it breaks between characters.
 
@@ -392,7 +395,7 @@ text(move || body.get()).on(EventKind::TextLayout, move |e: &EventPayload| {
 })
 ```
 
-Each line has `text`, `x`, `y`, `width`, `height`, `ascender`, `descender`, `capHeight` and `xHeight` (`cap_height` and `x_height` in Rust). Use it to show a "Read more" button only when text was cut, or to align other content with a baseline.
+Each line has `text`, `x`, `y`, `width`, `height`, `ascender`, `descender`, `capHeight` and `xHeight` (`cap_height` and `x_height` in Rust). Use it to align other content with a baseline or to follow how many lines a text takes. `text` holds the source characters of the line, also those an ellipsis stands for; a cut text [shows them itself](#truncation).
 
 ## Accessibility
 

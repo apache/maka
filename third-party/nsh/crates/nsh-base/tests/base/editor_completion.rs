@@ -108,6 +108,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let value = signal(props.text.clone());
     let requests = signal(0u32);
     let last = signal(String::from("-"));
+    let character = signal(String::new());
     let last_id = signal(0u32);
     let last_inline_id = signal(0u32);
     let accepted = signal(String::from("-"));
@@ -142,6 +143,27 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         api(&|a| a.set_value("other".into()))
     });
     on_key_with("f8", always(), move |_| value.set("other".into()));
+    on_key_with("f9", always(), move |_| {
+        api(&|a| {
+            let caret = |line| {
+                let p = EditorPosition::new(line, 1);
+                EditorSelection::new(p, p)
+            };
+            a.set_selections(vec![caret(1), caret(2)]);
+            a.show_completions();
+        });
+    });
+    // A reply arriving while the menu is open must not press outside it.
+    let delayed = props.items.clone();
+    on_key_with("f10", always(), move |_| {
+        api(&|a| {
+            a.present_completions(
+                last_id.get_untracked(),
+                delayed.clone().unwrap_or_else(items),
+                Some(true),
+            )
+        })
+    });
     let mut el = editor()
         .placeholder(props.placeholder.clone().map(SharedString::from))
         .decorations(
@@ -168,6 +190,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .on_completion_request(move |e: &EditorCompletionRequest| {
             requests.update(|n| *n += 1);
             last_id.set(e.id);
+            character.set(e.character.clone().unwrap_or_default());
             let trigger = match e.trigger {
                 EditorCompletionTrigger::Typing => "typing",
                 EditorCompletionTrigger::Character => "character",
@@ -205,6 +228,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Value {:?}", value.get())))
         .child(text(move || format!("Requests {}", requests.get())))
         .child(text(move || format!("Request {}", last.get())))
+        .child(text(move || format!("Trigger {}", character.get())))
         .child(text(move || format!("Accepted {}", accepted.get())))
         .child(text(move || format!("Selected {}", selected.get())))
         .child(text(move || format!("Inline {}", inline.get())))
@@ -677,6 +701,287 @@ fn arrows_move_the_selection_around_the_ends_and_tab_accepts() {
     // One undo step takes the insertion back to what was typed.
     app.press_key("ctrl+z").unwrap();
     see(&mut app, &value("x pr"));
+}
+
+#[test]
+fn additional_edits_follow_the_selected_item_and_undo_with_it() {
+    let suggestion = |source: &'static str| {
+        let mut item = EditorCompletionItem::new("Button");
+        item.additional_text_edits = Some(vec![EditorEdit::new(EditorRange::default(), source)]);
+        item
+    };
+    let mut app = start(HarnessProps {
+        items: Some(vec![suggestion("first\n"), suggestion("import Button\r\n")]),
+        ..props("let b = ")
+    });
+    typed_at_end(&mut app, "B");
+    see(&mut app, "Button");
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("import Button\nlet b = Button"));
+    see(&mut app, "Selected 1:14");
+    see(&mut app, "Accepted Button");
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("let b = B"));
+    see(&mut app, "Selected 0:9");
+    app.press_key("ctrl+y").unwrap();
+    see(&mut app, &value("import Button\nlet b = Button"));
+}
+
+fn first_line(start: u32, end: u32) -> EditorRange {
+    EditorRange::new(EditorPosition::new(0, start), EditorPosition::new(0, end))
+}
+
+#[test]
+fn additional_edits_move_snippet_stops_and_apply_once_on_press() {
+    let mut item = snippet("render", "render(${1:view})$0");
+    item.additional_text_edits = Some(vec![
+        EditorEdit::new(first_line(3, 4), " = "),
+        EditorEdit::new(first_line(0, 2), "import 界\r\n"),
+    ]);
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("😀x=")
+    });
+    typed_at_end(&mut app, "r");
+    see(&mut app, "render");
+    app.press("text:render").unwrap();
+    see(&mut app, &value("import 界\nx = render(view)"));
+    see(&mut app, "Selected 1:11-1:15");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 1:16");
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("😀x=r"));
+}
+
+#[test]
+fn additional_edits_apply_once_across_carets_and_cannot_overlap_either() {
+    for conflict in [false, true] {
+        let mut item = EditorCompletionItem::new("print");
+        let mut edits = vec![EditorEdit::new(EditorRange::default(), "use io\n")];
+        if conflict {
+            let p = EditorPosition::new(1, 0);
+            edits.push(EditorEdit::new(EditorRange::new(p, p), "conflict"));
+        }
+        item.additional_text_edits = Some(edits);
+        let mut app = start(HarnessProps {
+            items: Some(vec![item]),
+            ..props("//\np\np")
+        });
+        typed(&mut app, "");
+        app.press_key("f9").unwrap();
+        see(&mut app, "print");
+        app.press_key("tab").unwrap();
+        if conflict {
+            gone(&mut app, "print");
+            assert!(app.shows("Accepted -"));
+        } else {
+            see(&mut app, &value("use io\n//\nprint\nprint"));
+            see(&mut app, "Selected 2:5 3:5");
+            app.press_key("ctrl+z").unwrap();
+        }
+        see(&mut app, &value("//\np\np"));
+        see(&mut app, "Selected 1:1 2:1");
+    }
+}
+
+#[test]
+fn additional_edits_only_mirror_matching_suffixes_on_character_boundaries() {
+    for (secondary, primary, replaced) in [
+        ("pabc", "p界", "pabc"),
+        ("p😀", "pX", "p😀"),
+        ("p界", "p界", "print"),
+    ] {
+        let mut item = EditorCompletionItem::new("print");
+        item.range = Some(EditorRange::new(
+            EditorPosition::new(2, 0),
+            EditorPosition::new(2, 2),
+        ));
+        item.additional_text_edits =
+            Some(vec![EditorEdit::new(EditorRange::default(), "use io\n")]);
+        let mut app = start(HarnessProps {
+            items: Some(vec![item]),
+            ..props(&format!("//\n{secondary}\n{primary}"))
+        });
+        typed(&mut app, "");
+        app.press_key("f9").unwrap();
+        see(&mut app, "print");
+        app.press_key("enter").unwrap();
+        see(&mut app, &value(&format!("use io\n//\n{replaced}\nprint")));
+    }
+}
+
+#[test]
+fn additional_edits_reject_the_whole_item_for_bad_or_overlapping_ranges() {
+    let edit = |a, b| EditorEdit::new(first_line(a, b), "!");
+    for (main, extra) in [
+        (None, vec![edit(0, 0), edit(3, 4)]),
+        (None, vec![edit(0, 3), edit(2, 3)]),
+        (None, vec![edit(0, 0), edit(0, 0)]),
+        (None, vec![edit(1, 1)]),
+        (None, vec![edit(3, 2)]),
+        (None, vec![edit(5, 5)]),
+        (Some(first_line(3, 5)), vec![edit(0, 0)]),
+    ] {
+        let mut item = EditorCompletionItem::new("print");
+        item.range = main;
+        item.additional_text_edits = Some(extra);
+        let mut app = start(HarnessProps {
+            items: Some(vec![item]),
+            ..props("😀 ")
+        });
+        typed_at_end(&mut app, "p");
+        see(&mut app, "print");
+        app.press_key("enter").unwrap();
+        gone(&mut app, "print");
+        assert!(app.shows(&value("😀 p")));
+        assert!(app.shows("Accepted -"));
+        app.press_key("ctrl+z").unwrap();
+        see(&mut app, &value("😀 "));
+    }
+}
+
+#[test]
+fn a_complete_list_with_edits_filters_in_place_until_escape() {
+    let mut item = EditorCompletionItem::new("print");
+    item.additional_text_edits = Some(vec![EditorEdit::new(EditorRange::default(), "use io\n")]);
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, "p");
+    see(&mut app, "print");
+    typed(&mut app, "r");
+    see(&mut app, "Request 1 [p] typing at 3 from 2");
+    see(&mut app, "Requests 1");
+    see(&mut app, "print");
+    app.press_key("escape").unwrap();
+    gone(&mut app, "print");
+    assert!(app.shows(&value("x pr")));
+    assert!(app.shows("Accepted -"));
+}
+
+#[test]
+fn incomplete_lists_with_edits_stay_visible_and_drop_cancelled_replies() {
+    let mut item = EditorCompletionItem::new("print");
+    item.additional_text_edits = Some(vec![EditorEdit::new(EditorRange::default(), "use io\n")]);
+    let mut app = start(HarnessProps {
+        answer: false,
+        items: Some(vec![item]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, "pr");
+    see(&mut app, "Requests 1");
+    app.press_key("f10").unwrap();
+    see(&mut app, "Requests 2");
+    see(&mut app, "print");
+    app.press_key("f10").unwrap();
+    see(&mut app, "print");
+    typed(&mut app, "i");
+    see(&mut app, "Requests 3");
+    see(&mut app, "print");
+    app.press_key("f7").unwrap();
+    see(&mut app, &value("other"));
+    app.press_key("f10").unwrap();
+    assert!(!app.shows("print"));
+    assert!(app.shows("Accepted -"));
+    assert!(app.shows(&value("other")));
+}
+
+#[test]
+fn additional_edits_keep_the_trigger_and_escape_cancels_a_pending_refresh() {
+    let mut item = EditorCompletionItem::new("print");
+    item.additional_text_edits = Some(vec![EditorEdit::new(EditorRange::default(), "use io\n")]);
+    let mut app = start(HarnessProps {
+        answer: false,
+        items: Some(vec![item]),
+        ..props("x")
+    });
+    typed_at_end(&mut app, ".");
+    see(&mut app, "Requests 1");
+    typed(&mut app, "p");
+    app.press_key("f10").unwrap();
+    see(&mut app, "Requests 2");
+    see(&mut app, "Trigger .");
+    app.press_key("f10").unwrap();
+    see(&mut app, "print");
+    typed(&mut app, "r");
+    see(&mut app, "Requests 3");
+    see(&mut app, "Trigger .");
+    see(&mut app, "print");
+    app.press_key("escape").unwrap();
+    app.press_key("f10").unwrap();
+    assert!(!app.shows("print"));
+    assert!(app.shows(&value("x.pr")));
+}
+
+#[test]
+fn edits_after_the_word_follow_typing_and_deletion_in_request_coordinates() {
+    let mut item = EditorCompletionItem::new("print");
+    // Request after typing the first p into " 😀tail".
+    item.range = Some(first_line(0, 1));
+    item.additional_text_edits = Some(vec![EditorEdit::new(first_line(4, 8), "done")]);
+    let mut app = start(HarnessProps {
+        items: Some(vec![item, EditorCompletionItem::new("push")]),
+        ..props(" 😀tail")
+    });
+    typed(&mut app, "");
+    app.press_key("ctrl+home").unwrap();
+    typed(&mut app, "p");
+    see(&mut app, "push");
+    typed(&mut app, "ri");
+    gone(&mut app, "push");
+    app.press_key("backspace").unwrap();
+    see(&mut app, "print");
+    see(&mut app, "Requests 1");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("print 😀done"));
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("pr 😀tail"));
+}
+
+#[test]
+fn accepting_a_provisional_list_maps_edits_from_the_answered_request() {
+    let mut item = EditorCompletionItem::new("print");
+    item.additional_text_edits = Some(vec![EditorEdit::new(first_line(2, 6), "done")]);
+    let mut app = start(HarnessProps {
+        answer: false,
+        items: Some(vec![item]),
+        ..props(" tail")
+    });
+    typed(&mut app, "");
+    app.press_key("ctrl+home").unwrap();
+    typed(&mut app, "pr");
+    app.press_key("f10").unwrap();
+    see(&mut app, "Requests 2");
+    typed(&mut app, "i");
+    see(&mut app, "Requests 3");
+    see(&mut app, "print");
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("print done"));
+    app.press_key("f10").unwrap();
+    assert!(!app.shows("print"));
+}
+
+#[test]
+fn deleting_into_an_extra_edit_cancels_the_whole_completion() {
+    let mut item = EditorCompletionItem::new("print");
+    item.additional_text_edits = Some(vec![EditorEdit::new(first_line(1, 3), "gone")]);
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props(" abcd")
+    });
+    typed(&mut app, "");
+    app.press_key("ctrl+home").unwrap();
+    typed(&mut app, "p");
+    see(&mut app, "print");
+    app.press_key("delete").unwrap();
+    see(&mut app, &value("pabcd"));
+    see(&mut app, "print");
+    app.press_key("enter").unwrap();
+    gone(&mut app, "print");
+    assert!(app.shows(&value("pabcd")));
+    assert!(app.shows("Accepted -"));
 }
 
 #[test]

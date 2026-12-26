@@ -48,6 +48,7 @@
 
 mod offscreen;
 mod raster;
+mod tiles;
 
 use std::{cell::RefCell, f64::consts::TAU, rc::Rc, sync::Arc};
 
@@ -168,6 +169,8 @@ pub(crate) struct CanvasState {
     /// would only pay for an index it cannot reuse.
     seen: Option<u64>,
     serial: u64,
+    /// The drawing shown as tiles, when it is panned as a whole ([`tiles`]).
+    tiled: RefCell<Option<Box<tiles::Tiled>>>,
 }
 
 /// A canvas' recording and the device resources it draws with.
@@ -267,6 +270,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
     let mut load = Vec::new();
     let epoch = {
         let mut state = view.state_mut();
+        let id = state.id;
         let Some(c) = state.canvas.as_mut() else {
             return;
         };
@@ -294,6 +298,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             }
         }
         c.cache.get_mut().text.trim();
+        tiles::set(c, &drawing, Rc::downgrade(surface), id);
         c.drawing = Some(drawing);
         // A new drawing, a new index.
         c.index = None;
@@ -368,6 +373,7 @@ fn load_images(
                 };
                 *slot = Some(frame);
                 c.stale();
+                tiles::images_changed(c);
             }
             view.changed();
         });
@@ -384,6 +390,10 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) -> Dama
     let Some(canvas) = state.canvas.as_mut() else {
         return Damage::None;
     };
+    // A tiled drawing only moves its tiles: nothing is recorded again.
+    if let Some(changed) = tiles::set_args(canvas, values) {
+        return if changed { Damage::All } else { Damage::None };
+    }
     canvas.changed.clear();
     for &(k, value) in values {
         let i = k as usize;
@@ -976,6 +986,9 @@ fn draw_canvas(cx: &mut DrawCx<'_>, state: &ViewState) {
     if drawing.ops.is_empty() || w <= 0.0 || h <= 0.0 {
         return;
     }
+    if tiles::draw(cx, canvas, drawing, (w, h)) {
+        return;
+    }
     let mut cache = canvas.cache.borrow_mut();
     let generation = gfx::generation();
     let text_params_generation = crate::text::rendering_params_generation();
@@ -1063,8 +1076,14 @@ thread_local! {
     static POOL: RefCell<Pool> = RefCell::new(Pool::default());
 }
 
+/// Drops the bitmaps kept for the next tiles of a panned drawing.
+pub(crate) fn clear_spare_tiles() {
+    tiles::clear_spares();
+}
+
 pub(crate) fn clear_thread_cache() {
     let _ = POOL.try_with(|p| *p.borrow_mut() = Pool::default());
+    clear_spare_tiles();
 }
 
 /// Replays `ops` into a new command list; the ones before `from` only set
@@ -1131,6 +1150,124 @@ fn record_with_params(
     let list = replay.end_main();
     POOL.with(|p| *p.borrow_mut() = pool);
     result.and(list)
+}
+
+/// Records tile `wanted` of `ops`, panned by `pz`: every operation that sets
+/// the state, the transform `tile` (content points to the tile's pixels,
+/// [`nsh_core::canvas::tiles::tile_transform`]) in place of the pan and the
+/// zoom, and only the paints in `wanted` (in order). `blocks` ([`blocks`])
+/// lets it pass over a `save … restore` holding none of them at once.
+#[allow(clippy::too_many_arguments)]
+fn record_tile(
+    gfx: &Gfx,
+    ops: &[CanvasOp],
+    pz: &nsh_core::canvas::tiles::PanZoom,
+    tile: [f64; 6],
+    wanted: &[usize],
+    blocks: &[u32],
+    args: &[Option<AnimationValue>],
+    images: &FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    text: &mut TextCache,
+    text_params: Option<&IDWriteRenderingParams>,
+) -> windows::core::Result<ID2D1CommandList> {
+    let generation = gfx::generation();
+    let mut pool = POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    if pool.generation != generation {
+        pool = Pool {
+            generation,
+            ..Pool::default()
+        };
+    }
+    let mut replay = Replay {
+        gfx,
+        pool: &mut pool,
+        depth: 0,
+        main: None,
+        args,
+        images,
+        text,
+        text_params,
+        state: State::default(),
+        stack: Vec::new(),
+        path: PathBuf::default(),
+        clips: Vec::new(),
+    };
+    let mut result = replay.begin_main(None);
+    if result.is_ok() {
+        // What comes before the pan only sets the state (`pan_zoom`).
+        for op in &ops[..pz.index] {
+            if let Err(e) = replay.op(op) {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if result.is_ok() {
+        let [a, b, c, d, e, f] = tile;
+        replay.concat(Affine { a, b, c, d, e, f });
+        let start = pz.index + 1 + usize::from(pz.zoom.is_some());
+        let mut wanted = wanted.iter().copied().peekable();
+        let mut i = start;
+        while let Some(op) = ops.get(i) {
+            // A block that paints nothing here leaves the state as it found
+            // it: passed over whole.
+            if let Some(&end) = blocks.get(i)
+                && end != u32::MAX
+            {
+                while wanted.next_if(|&j| j < i).is_some() {}
+                if wanted.peek().is_none_or(|&j| j > end as usize) {
+                    i = end as usize + 1;
+                    continue;
+                }
+            }
+            if op.paints() {
+                while wanted.next_if(|&j| j < i).is_some() {}
+                if wanted.next_if_eq(&i).is_none() {
+                    i += 1;
+                    continue;
+                }
+            }
+            if let Err(e) = replay.op(op) {
+                result = Err(e);
+                break;
+            }
+            i += 1;
+        }
+    }
+    let list = replay.end_main();
+    POOL.with(|p| *p.borrow_mut() = pool);
+    result.and(list)
+}
+
+/// For each `save` of `ops`, the index of its `restore` when nothing between
+/// them touches the current path (which `restore` does not bring back);
+/// `u32::MAX` for every other operation. A tile passes over such a block
+/// when none of its paints is the tile's ([`record_tile`]).
+fn blocks(ops: &[CanvasOp]) -> Vec<u32> {
+    let mut out = vec![u32::MAX; ops.len()];
+    // Open saves, and whether a path operation was seen inside each.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            CanvasOp::Save => open.push((i, false)),
+            CanvasOp::Restore => {
+                if let Some((at, path)) = open.pop() {
+                    if !path {
+                        out[at] = i as u32;
+                    } else if let Some(outer) = open.last_mut() {
+                        outer.1 = true;
+                    }
+                }
+            }
+            CanvasOp::BeginPath | CanvasOp::Path(_) => {
+                if let Some(inner) = open.last_mut() {
+                    inner.1 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Applies the recording's text settings to a pooled context.
@@ -2436,12 +2573,18 @@ impl<'a> Replay<'a> {
                     dc.SetTransform(&r.state.transform.then(&place).d2d());
                     // Gradients run in user space.
                     if let Some(Brush::Plain(brush)) = r.brush(&dc, &paint, alpha, &to_layout)? {
-                        dc.DrawTextLayout(
-                            Vector2 { X: 0.0, Y: 0.0 },
-                            &layout,
-                            &brush,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        );
+                        let draw = || {
+                            dc.DrawTextLayout(
+                                Vector2 { X: 0.0, Y: 0.0 },
+                                &layout,
+                                &brush,
+                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            )
+                        };
+                        match r.color(&paint) {
+                            Some(c) => crate::text::with_text_color(&dc, &color_f(c), draw),
+                            None => draw(),
+                        }
                     }
                 }
                 Ok(())
@@ -3391,7 +3534,7 @@ mod tests {
     }
 
     /// What `lists` draw on a transparent 100 × 60 bitmap, as BGRA bytes.
-    fn pixels(gfx: &Gfx, lists: &[&ID2D1CommandList]) -> Vec<u8> {
+    pub(super) fn pixels(gfx: &Gfx, lists: &[&ID2D1CommandList]) -> Vec<u8> {
         use windows::Win32::Graphics::{
             Direct2D::{
                 Common::{

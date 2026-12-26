@@ -438,7 +438,8 @@ impl Owner {
             // Preserve the physical lease even if data preparation fails before the driver starts.
             // Pin the driver phase once per run so its reconciliation state is not carried
             // inline through the cleanup and queue futures during history replay.
-            let result = Box::pin(async {
+            let result = box_future(|| async {
+                let setup = box_future(|| async {
                 let access = self.run_access(Arc::new(view.spec.clone()), claim.clone(), &lease).map_err(RunError::InvalidInput)?;
                 let _progress = current.configuration.parent_session_id.as_deref().map(|parent| {
                     let run = worker_progress::Run::new(self.progress.group(parent), access.execution().clone());
@@ -508,7 +509,7 @@ impl Owner {
                     (None, Some(accepted)) => {
                         preflight_cells = cells.clone();
                         if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view).await? {
-                            return Ok(exit);
+                            return Ok(std::ops::ControlFlow::Break(exit));
                         }
                         let mut backend = match self.executors.restore(accepted) {
                             Ok(backend) => backend,
@@ -547,7 +548,7 @@ impl Owner {
                                     if matches!(&exit, DriverExit::Terminal { .. }) {
                                         self.wake_notify.notify_one();
                                     }
-                                    return Ok(exit);
+                                    return Ok(std::ops::ControlFlow::Break(exit));
                                 }
                                 preflight_stage = Some(AuthorityStage::BackendScope);
                                 return Err(RunError::InvalidInput(error.to_string()));
@@ -621,6 +622,13 @@ impl Owner {
                     self.title_after_message(access.execution().clone(), access.custody().clone());
                 }
                 preflight_stage = None;
+                Ok::<_, RunError>(std::ops::ControlFlow::Continue((state, driver, _progress)))
+                })
+                .await?;
+                let (state, driver, _progress) = match setup {
+                    std::ops::ControlFlow::Break(exit) => return Ok(exit),
+                    std::ops::ControlFlow::Continue(ready) => ready,
+                };
                 let engine = Engine::new(state.clone());
                 let mut changes = state.subscribe()?;
                 let mut model_changes = match &driver.backend {
@@ -642,7 +650,7 @@ impl Owner {
                         && let Err(error) = model.original_cleanup.reconcile_pending().await {
                             tracing::error!(run = %view.run, %error, "Original model cleanup publication remains unresolved");
                         }
-                    let driven = Box::pin(engine.drive(claim.clone(), driver.clone(), cancellation.clone())).await;
+                    let driven = box_future(|| engine.drive(claim.clone(), driver.clone(), cancellation.clone())).await;
                     match driven {
                         Err(RunError::PublicationUncertain { publication, source }) => {
                             if driver.holds_pending_publication(&publication).await {

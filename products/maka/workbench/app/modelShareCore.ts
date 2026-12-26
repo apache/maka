@@ -17,6 +17,10 @@
  * under the License.
  */
 
+import type { Host, Input } from './host';
+import { settingsValue } from './settingsReply.ts';
+import { ActionPending, UiError } from './text-value.ts';
+
 export type ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type ModelShareStatus = 'pending' | 'active' | 'revoked' | 'expired' | 'exhausted';
 export type ModelShareSourceStatus = ModelShareStatus;
@@ -511,4 +515,29 @@ export function classifyExpiry(
     return { kind: 'hours', count: Math.max(1, Math.ceil(remaining / HOUR_MS)) };
   }
   return { kind: 'days', count: Math.max(1, Math.ceil(remaining / DAY_MS)) };
+}
+
+export async function runInviteWithProgress<
+  M extends 'createModelShareInvite' | 'reissueModelShareInvite',
+>(
+  host: Host,
+  method: M,
+  input: Input<'settings', M>,
+): Promise<{ summary: ModelShareSummary; delivery: ModelShareUriDelivery | null }> {
+  const mutation = await host.beginSetting('settings', method, input, null);
+  let delivery: ModelShareUriDelivery | null = null;
+  for (;;) {
+    const event = await mutation.next();
+    if (!event) throw new ActionPending();
+    if (event.kind === 'not_dispatched') {
+      throw new UiError('The share request was cancelled before it started.');
+    }
+    if (event.kind === 'progress') {
+      const parsed = extractUriDelivery(event.value);
+      if (parsed) delivery = parsed;
+      continue;
+    }
+    const summary = settingsValue(event.reply) as ModelShareSummary;
+    return { summary, delivery };
+  }
 }

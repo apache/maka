@@ -298,7 +298,7 @@ fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
         let web = if NSApplication::sharedApplication(mtm).isActive() {
             None
         } else {
-            web_view_at(window, &event)
+            web_view_at(mtm, &event)
         };
         WEB_PRESS.set(web.clone());
         web
@@ -328,11 +328,11 @@ fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
     }
 }
 
-/// The web view (`WKWebView`) the press `event` lands in, picked as the
-/// window picks the view a click goes to (the root's `hitTest:`).
-fn web_view_at(window: &NSWindow, event: &NSEvent) -> Option<Retained<NSView>> {
+/// Hit-test the press in its own window. Over an overlay, `locationInWindow`
+/// is a point in the panel and only the panel's content can take the press.
+fn web_view_at(mtm: MainThreadMarker, event: &NSEvent) -> Option<Retained<NSView>> {
     let web_class = AnyClass::get(c"WKWebView")?;
-    let content = window.contentView()?;
+    let content = event.window(mtm)?.contentView()?;
     // `hitTest:` takes a point in the superview's coordinates.
     let p = match crate::view::superview(&content) {
         Some(outer) => outer.convertPoint_fromView(event.locationInWindow(), None),

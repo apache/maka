@@ -280,6 +280,13 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
         self.inner.register_font(data)
     }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        self.inner.register_font_file(resolve)
+    }
 }
 
 #[cfg(test)]
