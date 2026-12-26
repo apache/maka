@@ -82,6 +82,8 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  codeTextStyle,
+  fontSizes,
   lineWidth,
   quietFocusStyle,
   radius,
@@ -1083,9 +1085,62 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             <If
               when={!editingPlan() || editingPlan()!.task.schedule.kind === 'interval'}
               else={
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {tr('Discovery existing schedule')}
-                </Text>
+                <If
+                  when={editingPlan()?.task.schedule.kind === 'script'}
+                  else={
+                    <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      {tr('Discovery existing schedule')}
+                    </Text>
+                  }
+                >
+                  {() => (
+                    <View style={{ gap: 6 }}>
+                      <View style={{ gap: 2 }}>
+                        <Text
+                          style={{
+                            ...bodyTextStyle,
+                            color: C.text,
+                            fontWeight: fontWeights.medium,
+                          }}
+                        >
+                          {tr('Script condition')}
+                        </Text>
+                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          {(() => {
+                            const plan = editingPlan();
+                            if (!plan || plan.task.schedule.kind !== 'script') return '';
+                            return formatScheduleCaption(plan.task.schedule, plan.timezone, zone);
+                          })()}
+                        </Text>
+                      </View>
+                      <View
+                        style={{
+                          borderRadius: radius(8),
+                          backgroundColor: C.surface,
+                          borderWidth: lineWidth(),
+                          borderColor: C.lineSoft,
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <Scroll style={{ maxHeight: 200 }} contentStyle={{ padding: 12 }}>
+                          <Text
+                            style={{
+                              ...codeTextStyle,
+                              fontSize: fontSizes.caption,
+                              color: C.text,
+                              userSelect: 'text',
+                            }}
+                          >
+                            {(() => {
+                              const schedule = editingPlan()?.task.schedule;
+                              return schedule?.kind === 'script' ? schedule.source : '';
+                            })()}
+                          </Text>
+                        </Scroll>
+                      </View>
+                    </View>
+                  )}
+                </If>
               }
             >
               <SettingsSelect

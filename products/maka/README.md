@@ -48,7 +48,7 @@ With Clipboard History and the quick launcher enabled, type `cb` to search recen
 
 ## Proactive discovery
 
-Open **Proactive discovery** in the Bot header. Leave the direction blank for broad exploration, or enter a topic for focused checks. New interval plans wait 30 minutes after each run finishes. The editor also offers a fixed interval, manual checks, and pause or resume controls.
+Open **Proactive discovery** in the Bot header. Leave the direction blank for broad exploration, or enter a topic for focused checks. New interval plans wait 30 minutes after each run finishes. The editor also offers a fixed interval, manual checks, and pause or resume controls. Ask the Bot to watch a source with a script condition to create an event-triggered plan; its approval form shows the script and uses the same approved discovery tools.
 
 Choose **Read-only tools** or **Standard Session tools**, then select the tool groups shown below the preset. To let a new investigation install, replace or configure plugins, select **Install and manage plugins** separately. You can change the investigation model in the same form. **Show selected tools** lists their exact names. The terminal, desktop and extension tools you approve operate under the existing workspace and network permissions.
 
